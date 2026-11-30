@@ -1,0 +1,1561 @@
+"""本地候选资料、原文摘录与工作草稿的版本化仓储。"""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import tempfile
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from .output_language import read_value as read_output_language, workspace_words, template_words, PROFILE_LABELS
+from .material_briefs import BRIEF_COLUMNS, ITEMS as MATERIAL_ITEMS, MATERIAL_TABLE, item_view
+from . import material_catalog as catalog
+
+
+class WorkspaceError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+PAGE_SIZE = 50
+PREVIEW_SIZE = 100_000
+MAX_SOURCE_BYTES = 20 * 1024 * 1024
+MAX_TEXT_BYTES = 2 * 1024 * 1024
+MAX_OUTPUT_BYTES = 2 * 1024 * 1024
+KINDS = {
+    "research_memo": (
+        "调研备忘",
+        ("研究问题", "资料摘录", "观察与待核验判断", "证据缺口", "下一步"),
+    ),
+    "comparison": (
+        "方案对比",
+        ("比较目标与约束", "资料摘录", "候选方案", "比较维度", "待补证据"),
+    ),
+    "decision_record": (
+        "决策记录",
+        ("决策问题", "资料摘录", "备选路径", "判断依据与未知项", "决策与复核条件"),
+    ),
+    "briefing": (
+        "专题讲义",
+        ("主题与受众", "资料摘录", "核心概念", "讨论问题", "参考与待核验项"),
+    ),
+    "creation_studio": (
+        "创作台",
+        ("选题与核心论点", "资料摘录", "正文草稿", "配图与图表", "审计与定稿说明"),
+    ),
+}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _id() -> str:
+    return uuid.uuid4().hex
+
+
+class WorkspaceStore:
+    """每次操作独立连接；CAS 先持久化，SQLite 短事务只提交引用。"""
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.db_path = self.root / "runtime.sqlite"
+        self.objects = self.root / "objects" / "sha256"
+        self._withdraw_hooks: list[Callable[[dict[str, Any]], None]] = []
+
+    def add_withdraw_hook(self, hook: Callable[[dict[str, Any]], None]) -> None:
+        self._withdraw_hooks.append(hook)
+
+    @staticmethod
+    def _sync_dir(path: Path) -> None:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _mkdir(self, path: Path) -> None:
+        if path.exists():
+            return
+        self._mkdir(path.parent)
+        path.mkdir(mode=0o700, exist_ok=True)
+        self._sync_dir(path)
+        self._sync_dir(path.parent)
+
+    @contextmanager
+    def connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        db = sqlite3.connect(self.db_path, timeout=30)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA synchronous=FULL")
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def open(self) -> None:
+        self._mkdir(self.objects)
+        with self.connection() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("BEGIN IMMEDIATE")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version > 1:
+                raise WorkspaceError("工作区版本高于当前程序支持范围", 409)
+            for statement in (
+                """CREATE TABLE IF NOT EXISTS items (
+                    id TEXT PRIMARY KEY, revision_id TEXT NOT NULL, source_hash TEXT NOT NULL,
+                    domain TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(source_hash, domain),
+                    FOREIGN KEY (id, revision_id) REFERENCES item_revisions(item_id, revision_id)
+                        DEFERRABLE INITIALLY DEFERRED
+                )""",
+                """CREATE TABLE IF NOT EXISTS item_revisions (
+                    revision_id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES items(id),
+                    metadata TEXT NOT NULL, text_hash TEXT NOT NULL, UNIQUE(item_id, revision_id)
+                )""",
+                MATERIAL_TABLE,
+                """CREATE TABLE IF NOT EXISTS outputs (
+                    id TEXT PRIMARY KEY, revision_id TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    FOREIGN KEY (id, revision_id) REFERENCES output_revisions(output_id, revision_id)
+                        DEFERRABLE INITIALLY DEFERRED
+                )""",
+                """CREATE TABLE IF NOT EXISTS output_revisions (
+                    revision_id TEXT PRIMARY KEY, output_id TEXT NOT NULL REFERENCES outputs(id),
+                    metadata TEXT NOT NULL, body_hash TEXT NOT NULL,
+                    source_revision_id TEXT REFERENCES item_revisions(revision_id),
+                    UNIQUE(output_id, revision_id)
+                )""",
+                """CREATE TABLE IF NOT EXISTS requests (
+                    request_id TEXT PRIMARY KEY, payload_hash TEXT NOT NULL,
+                    revision_id TEXT NOT NULL REFERENCES output_revisions(revision_id)
+                )""",
+                """CREATE TABLE IF NOT EXISTS user_notes (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
+                    domain TEXT NOT NULL, citations_json TEXT NOT NULL,
+                    bookmarked INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                )""",
+                """CREATE TABLE IF NOT EXISTS output_chat_messages (
+                    id TEXT PRIMARY KEY, output_id TEXT NOT NULL REFERENCES outputs(id),
+                    role TEXT NOT NULL, content TEXT NOT NULL,
+                    model TEXT, duration_ms INTEGER, created_at TEXT NOT NULL
+                )""",
+                "CREATE INDEX IF NOT EXISTS items_recent ON items(updated_at DESC,id)",
+                "CREATE INDEX IF NOT EXISTS outputs_recent ON outputs(updated_at DESC,id)",
+                "CREATE INDEX IF NOT EXISTS user_notes_recent ON user_notes(updated_at DESC,id)",
+                "CREATE INDEX IF NOT EXISTS output_chat_idx ON output_chat_messages(output_id, created_at ASC)",
+            ):
+                db.execute(statement)
+            try:
+                db.execute(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS item_search USING fts5(item_id UNINDEXED, content, tokenize='trigram')"
+                )
+            except sqlite3.OperationalError:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS item_search (item_id TEXT PRIMARY KEY, content TEXT NOT NULL)"
+                )
+            item_cols = {r[1] for r in db.execute("PRAGMA table_info(items)")}
+            if "trust_tier" not in item_cols:
+                db.execute(
+                    "ALTER TABLE items ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'human_verified'"
+                )
+            if "anchor_confidence" not in item_cols:
+                db.execute(
+                    "ALTER TABLE items ADD COLUMN anchor_confidence TEXT NOT NULL DEFAULT 'exact'"
+                )
+            for statement in catalog.SCHEMA:
+                db.execute(statement)
+            db.execute("PRAGMA user_version=1")
+        self._sync_dir(self.root)
+
+    def _path(self, digest: str) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise WorkspaceError("对象摘要无效", 500)
+        return self.objects / digest[:2] / digest[2:]
+
+    def read_object(self, digest: str) -> bytes:
+        try:
+            data = self._path(digest).read_bytes()
+        except OSError as exc:
+            raise WorkspaceError("引用对象不可读取；资料保持不可核验状态", 409) from exc
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise WorkspaceError("引用对象完整性校验失败", 409)
+        return data
+
+    def write_object(self, data: bytes) -> str:
+        digest = hashlib.sha256(data).hexdigest()
+        target = self._path(digest)
+        self._mkdir(target.parent)
+        fd, name = tempfile.mkstemp(prefix=".pending-", dir=target.parent)
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(temp, target)  # 原子排他安装，不覆盖既有不可变对象。
+            except FileExistsError:
+                self.read_object(digest)
+            self._sync_dir(target.parent)
+            self._sync_dir(self.objects)
+        finally:
+            temp.unlink(missing_ok=True)
+            self._sync_dir(target.parent)
+        return digest
+
+    @staticmethod
+    def _item(db: sqlite3.Connection, item_id: str) -> sqlite3.Row:
+        row = db.execute(
+            "SELECT r.* FROM items i JOIN item_revisions r ON r.revision_id=i.revision_id WHERE i.id=?",
+            (item_id,),
+        ).fetchone()
+        if row is None:
+            raise WorkspaceError("资料不存在", 404)
+        return row
+
+    @staticmethod
+    def _output(db: sqlite3.Connection, output_id: str) -> sqlite3.Row:
+        row = db.execute(
+            "SELECT r.* FROM outputs o JOIN output_revisions r ON r.revision_id=o.revision_id WHERE o.id=?",
+            (output_id,),
+        ).fetchone()
+        if row is None:
+            raise WorkspaceError("工作产物不存在", 404)
+        return row
+
+    def overview(self) -> dict[str, Any]:
+        with self.connection() as db:
+            db.execute("BEGIN")
+            language_policy = read_output_language(db)
+            items = [
+                catalog.catalog_item_view(r, policy=language_policy)
+                for r in db.execute(
+                    f"SELECT {BRIEF_COLUMNS},{catalog.COLUMNS} {MATERIAL_ITEMS} {catalog.JOIN} WHERE {catalog.SCOPES['active']} ORDER BY i.updated_at DESC,i.id LIMIT ?",
+                    (PAGE_SIZE,),
+                )
+            ]
+            topics_map = catalog.load_item_topics_map(db, [it["id"] for it in items])
+            for it in items:
+                it["topics"] = catalog.merge_topics(
+                    it.get("domain") or "", topics_map.get(it["id"])
+                )
+            outputs = [
+                json.loads(r[0])
+                for r in db.execute(
+                    "SELECT r.metadata FROM outputs o JOIN output_revisions r ON r.revision_id=o.revision_id ORDER BY o.updated_at DESC,o.id LIMIT ?",
+                    (PAGE_SIZE,),
+                )
+            ]
+            counts = db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(json_extract(r.metadata,'$.status')='pending_review'),0) FROM items i JOIN item_revisions r ON r.revision_id=i.revision_id "
+                + catalog.JOIN + " WHERE " + catalog.SCOPES["active"]
+            ).fetchone()
+            return {
+                "items": items,
+                "outputs": outputs,
+                "domains": [
+                    r[0]
+                    for r in db.execute(
+                        """SELECT DISTINCT d FROM (
+                               SELECT domain AS d FROM items
+                               UNION
+                               SELECT topic AS d FROM item_topics
+                           ) WHERE d IS NOT NULL AND TRIM(d) <> '' ORDER BY d"""
+                    )
+                ],
+                "item_count": counts[0],
+                "review_count": counts[1],
+                "output_count": db.execute("SELECT COUNT(*) FROM outputs").fetchone()[
+                    0
+                ],
+            }
+
+    def list_items(self, *, query: str, domain: str, offset: int, scope: str = "active") -> dict[str, Any]:
+        if offset < 0 or len(query) > 500:
+            raise WorkspaceError("检索参数超出范围")
+        if scope not in catalog.SCOPES:
+            raise WorkspaceError("资料范围无效", 400)
+        clauses, args = [catalog.SCOPES[scope]], []
+        if domain:
+            clauses.append(catalog.DOMAIN)
+            args.extend(catalog.domain_args(domain))
+        for term in query.split():
+            escape = " ESCAPE '\\'" if any(char in term for char in "\\%_") else ""
+            clauses.append(
+                "i.id IN (SELECT item_id FROM item_search WHERE content LIKE ?"
+                + escape
+                + ")"
+            )
+            args.append(
+                "%"
+                + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                + "%"
+            )
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self.connection() as db:
+            db.execute("BEGIN")
+            total = db.execute("SELECT COUNT(*) FROM items i" + catalog.JOIN + where, args).fetchone()[
+                0
+            ]
+            rows = db.execute(
+                f"SELECT {BRIEF_COLUMNS},{catalog.COLUMNS} {MATERIAL_ITEMS} {catalog.JOIN}"
+                + where
+                + " ORDER BY i.updated_at DESC,i.id LIMIT ? OFFSET ?",
+                [*args, PAGE_SIZE, offset],
+            ).fetchall()
+            language_policy = read_output_language(db)
+            items = [catalog.catalog_item_view(r, policy=language_policy) for r in rows]
+            topics_map = catalog.load_item_topics_map(db, [it["id"] for it in items])
+            for it in items:
+                it["topics"] = catalog.merge_topics(
+                    it.get("domain") or "", topics_map.get(it["id"])
+                )
+        return {
+            "items": items,
+            "total": total,
+            "next_offset": offset + len(items) if offset + len(items) < total else None,
+        }
+
+    def get_item(self, item_id: str) -> dict[str, Any]:
+        with self.connection() as db:
+            language_policy = read_output_language(db)
+            row = db.execute(
+                f"SELECT {BRIEF_COLUMNS},r.text_hash,{catalog.COLUMNS} {MATERIAL_ITEMS} {catalog.JOIN} WHERE i.id=?",
+                (item_id,),
+            ).fetchone()
+            if row is None:
+                raise WorkspaceError("资料不存在", 404)
+            topics_map = catalog.load_item_topics_map(db, [item_id])
+        item = catalog.catalog_item_view(row, detail=True, policy=language_policy)
+        item["topics"] = catalog.merge_topics(
+            item.get("domain") or "", topics_map.get(item_id)
+        )
+        self.read_object(item["source_sha256"])
+        text = self.read_object(row["text_hash"]).decode("utf-8")
+        return {
+            "item": item,
+            "text": text[:PREVIEW_SIZE],
+            "truncated": len(text) > PREVIEW_SIZE,
+        }
+
+    def get_original(self, item_id: str) -> tuple[Path, str, str]:
+        with self.connection() as db:
+            item = json.loads(self._item(db, item_id)["metadata"])
+        self.read_object(item["source_sha256"])
+        return self._path(item["source_sha256"]), item["filename"], item["media_type"]
+
+    def import_item(
+        self,
+        *,
+        filename: str,
+        title: str,
+        domain: str,
+        media_type: str,
+        data: bytes,
+        text: str,
+        origin: str = "user_provided",
+        origin_url: str | None = None,
+        visibility: str = "local_only",
+        license_status: str = "unknown",
+        legacy: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        filename = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+        title, domain = title.strip(), domain.strip()
+        if (
+            not filename
+            or not title
+            or not domain
+            or max(len(filename), len(title), len(domain)) > 500
+        ):
+            raise WorkspaceError("文件名、标题与领域必须有效且不超过500字符")
+        if origin not in (
+            "user_provided",
+            "feed_metadata",
+            "external_readonly",
+            "studio_derived",
+            "signal_snapshot",
+        ):
+            raise WorkspaceError("资料来源类别无效")
+        if visibility not in ("local_only", "public_source"):
+            raise WorkspaceError("资料可见性取值无效")
+        text_bytes = text.encode("utf-8")
+        if legacy is not None:
+            if legacy.get("schema") != 1 or not legacy.get("path"):
+                raise WorkspaceError("旧版资料迁移元数据无效")
+            origin, visibility = "external_readonly", "local_only"
+            text_bytes = text_bytes[:MAX_TEXT_BYTES].decode("utf-8", errors="ignore").encode("utf-8")
+            text = text_bytes.decode("utf-8")
+        source_limit = 64 * 1024 * 1024 if legacy is not None else MAX_SOURCE_BYTES
+        if len(data) > source_limit or len(text_bytes) > MAX_TEXT_BYTES:
+            raise WorkspaceError("资料超过本地导入上限", 413)
+        source_hash, text_hash = self.write_object(data), self.write_object(text_bytes)
+        ts = _now()
+        status = "pending_review" if text.strip() else "text_unavailable"
+        if origin == "feed_metadata":
+            status = "metadata_only"
+        if legacy is not None:
+            status = "archived" if text.strip() else "text_unavailable"
+        item = dict(
+            id=_id(),
+            revision_id=_id(),
+            title=title,
+            filename=filename,
+            domain=domain,
+            media_type=media_type or "application/octet-stream",
+            origin=origin,
+            origin_url=origin_url,
+            visibility=visibility,
+            license_status=license_status,
+            created_at=ts,
+            updated_at=ts,
+            status=status,
+            summary=text[:240],
+            excerpt=None,
+            size_bytes=len(data),
+            source_sha256=source_hash,
+            start_line=None,
+            end_line=None,
+        )
+        if legacy is not None:
+            item.update(legacy=dict(legacy, migrated_at=ts),
+                        created_at=legacy["created_at"], updated_at=legacy["updated_at"])
+            ts = item["updated_at"]
+        with self.connection(write=True) as db:
+            existing = db.execute(
+                "SELECT id FROM items WHERE source_hash=? AND domain=?",
+                (source_hash, domain),
+            ).fetchone()
+            if existing:
+                return json.loads(self._item(db, existing[0])["metadata"])
+            db.execute(
+                "INSERT INTO items(id,revision_id,source_hash,domain,updated_at,trust_tier,anchor_confidence) VALUES (?,?,?,?,?,?,?)",
+                (
+                    item["id"],
+                    item["revision_id"],
+                    source_hash,
+                    domain,
+                    ts,
+                    "human_verified",
+                    "exact",
+                ),
+            )
+            db.execute(
+                "INSERT INTO item_revisions VALUES (?,?,?,?)",
+                (item["revision_id"], item["id"], _json(item), text_hash),
+            )
+            db.execute(
+                "INSERT INTO item_search(item_id,content) VALUES (?,?)",
+                (item["id"], "\n".join((title, filename, domain, text))),
+            )
+        return item
+
+    def review_item(
+        self, item_id: str, *, revision_id: str, excerpt: str
+    ) -> dict[str, Any]:
+        if not excerpt.strip() or len(excerpt) > 20_000:
+            raise WorkspaceError("请提供不超过20000字符的精确摘录")
+        with self.connection() as db:
+            row = self._item(db, item_id)
+        item = json.loads(row["metadata"])
+        if item["revision_id"] != revision_id:
+            raise WorkspaceError("资料版本已变更，请刷新后核对", 409)
+        if item.get("origin") == "feed_metadata":
+            raise WorkspaceError("这条记录是来源线索。核对摘录前请导入原始资料", 422)
+        self.read_object(item["source_sha256"])
+        text = self.read_object(row["text_hash"]).decode("utf-8")
+        start = text.find(excerpt)
+        if start < 0:
+            raise WorkspaceError("摘录不是当前版本抽取文本的精确子串", 422)
+        item.update(
+            revision_id=_id(),
+            updated_at=_now(),
+            status="excerpt_reviewed",
+            excerpt=excerpt,
+            start_line=text.count("\n", 0, start) + 1,
+            end_line=text.count("\n", 0, start + len(excerpt) - 1) + 1,
+        )
+        with self.connection(write=True) as db:
+            if self._item(db, item_id)["revision_id"] != revision_id:
+                raise WorkspaceError("资料版本已变更，请刷新后核对", 409)
+            db.execute(
+                "INSERT INTO item_revisions VALUES (?,?,?,?)",
+                (item["revision_id"], item_id, _json(item), row["text_hash"]),
+            )
+            db.execute(
+                "UPDATE items SET revision_id=?,updated_at=?,trust_tier='human_verified' WHERE id=?",
+                (item["revision_id"], item["updated_at"], item_id),
+            )
+        return item
+
+    def import_anchored_item(
+        self,
+        *,
+        filename: str,
+        title: str,
+        domain: str,
+        data: bytes,
+        text: str,
+        excerpt: str,
+        origin_url: str | None = None,
+        anchor_confidence: str = "exact",
+    ) -> dict[str, Any]:
+        """一键 L2 沉淀：写入原文快照并自动计算精确摘录起止行号（免除人工复制摘录）。"""
+        filename, title, domain = filename.strip(), title.strip(), domain.strip()
+        if not filename or not title or not domain:
+            raise WorkspaceError("文件名、标题与领域不能为空", 422)
+        if anchor_confidence not in ("exact", "fuzzy"):
+            anchor_confidence = "exact"
+        text_bytes = text.encode("utf-8")
+        if len(data) > MAX_SOURCE_BYTES or len(text_bytes) > MAX_TEXT_BYTES:
+            raise WorkspaceError("资料超过本地导入上限", 413)
+        start = text.find(excerpt) if excerpt.strip() else -1
+        if start < 0:
+            raise WorkspaceError("自动锚定的摘录不是当前文本子串", 422)
+        start_line = text.count("\n", 0, start) + 1
+        end_line = text.count("\n", 0, start + len(excerpt) - 1) + 1
+        source_hash = self.write_object(data)
+        text_hash = self.write_object(text_bytes)
+        ts = _now()
+        item = dict(
+            id=_id(),
+            revision_id=_id(),
+            title=title[:500],
+            filename=filename[:500],
+            domain=domain[:500],
+            media_type="text/plain",
+            origin="signal_snapshot",
+            origin_url=origin_url,
+            visibility="public_source",
+            license_status="public_source",
+            created_at=ts,
+            updated_at=ts,
+            status="ai_anchored",
+            trust_tier="ai_anchored",
+            anchor_confidence=anchor_confidence,
+            summary=text[:240],
+            excerpt=excerpt,
+            size_bytes=len(data),
+            source_sha256=source_hash,
+            start_line=start_line,
+            end_line=end_line,
+        )
+        with self.connection(write=True) as db:
+            existing = db.execute(
+                "SELECT id FROM items WHERE source_hash=? AND domain=?",
+                (source_hash, domain[:500]),
+            ).fetchone()
+            if existing:
+                return json.loads(self._item(db, existing[0])["metadata"])
+            db.execute(
+                "INSERT INTO items(id,revision_id,source_hash,domain,updated_at,trust_tier,anchor_confidence) VALUES (?,?,?,?,?,?,?)",
+                (
+                    item["id"],
+                    item["revision_id"],
+                    source_hash,
+                    domain[:500],
+                    ts,
+                    "ai_anchored",
+                    anchor_confidence,
+                ),
+            )
+            db.execute(
+                "INSERT INTO item_revisions VALUES (?,?,?,?)",
+                (item["revision_id"], item["id"], _json(item), text_hash),
+            )
+            db.execute(
+                "INSERT INTO item_search(item_id,content) VALUES (?,?)",
+                (item["id"], "\n".join((title, filename, domain, text))),
+            )
+        return item
+
+    @staticmethod
+    def _delete_pages_in_tx(
+        db: sqlite3.Connection, tables: set[str], page_ids: list[str]
+    ) -> None:
+        if not page_ids or "knowledge_pages" not in tables:
+            return
+        ph = ",".join("?" for _ in page_ids)
+        rev_ids = (
+            [
+                r[0]
+                for r in db.execute(
+                    f"SELECT revision_id FROM knowledge_revisions WHERE page_id IN ({ph})",
+                    page_ids,
+                ).fetchall()
+            ]
+            if "knowledge_revisions" in tables
+            else []
+        )
+        if "knowledge_claims" in tables:
+            db.execute(f"DELETE FROM knowledge_claims WHERE page_id IN ({ph})", page_ids)
+        if "impact_notices" in tables:
+            db.execute(f"DELETE FROM impact_notices WHERE page_id IN ({ph})", page_ids)
+        if "output_claim_refs" in tables:
+            db.execute(f"DELETE FROM output_claim_refs WHERE page_id IN ({ph})", page_ids)
+        if "domain_branches" in tables:
+            db.execute(
+                f"UPDATE domain_branches SET baseline_page_id=NULL WHERE baseline_page_id IN ({ph})",
+                page_ids,
+            )
+        if "signal_clusters" in tables:
+            db.execute(
+                f"UPDATE signal_clusters SET conflict_page_id=NULL WHERE conflict_page_id IN ({ph})",
+                page_ids,
+            )
+        if rev_ids and "knowledge_requests" in tables:
+            rph = ",".join("?" for _ in rev_ids)
+            db.execute(
+                f"DELETE FROM knowledge_requests WHERE revision_id IN ({rph})", rev_ids
+            )
+        if "knowledge_revisions" in tables:
+            db.execute(f"DELETE FROM knowledge_revisions WHERE page_id IN ({ph})", page_ids)
+        db.execute(f"DELETE FROM knowledge_pages WHERE id IN ({ph})", page_ids)
+
+    @staticmethod
+    def clean_topics(topics: list[str]) -> list[str]:
+        clean: list[str] = []
+        seen: set[str] = set()
+        for raw in topics:
+            if not isinstance(raw, str):
+                continue
+            t = raw.strip()[:80]
+            if t and t not in seen:
+                seen.add(t)
+                clean.append(t)
+            if len(clean) >= 12:
+                break
+        if not clean:
+            raise WorkspaceError("请至少保留一个专题标签", 422)
+        return clean
+
+    def update_item_topics(self, item_id: str, *, topics: list[str]) -> dict[str, Any]:
+        clean = self.clean_topics(topics)
+        primary = clean[0]
+        ts = _now()
+        with self.connection(write=True) as db:
+            row = self._item(db, item_id)
+            item_row = db.execute(
+                "SELECT source_hash, domain, revision_id FROM items WHERE id=?",
+                (item_id,),
+            ).fetchone()
+            if item_row is None:
+                raise WorkspaceError("资料不存在", 404)
+            if primary != item_row["domain"]:
+                conflict = db.execute(
+                    "SELECT id FROM items WHERE source_hash=? AND domain=? AND id<>?",
+                    (item_row["source_hash"], primary, item_id),
+                ).fetchone()
+                if conflict is not None:
+                    raise WorkspaceError(f"专题「{primary}」下已存在相同原文资料", 409)
+
+            meta = json.loads(row["metadata"])
+            meta["domain"] = primary
+            meta["topics"] = clean
+            meta["updated_at"] = ts
+
+            db.execute(
+                "UPDATE items SET domain=?, updated_at=? WHERE id=?",
+                (primary, ts, item_id),
+            )
+            db.execute(
+                "UPDATE item_revisions SET metadata=? WHERE revision_id=?",
+                (_json(meta), item_row["revision_id"]),
+            )
+            db.execute("DELETE FROM item_topics WHERE item_id=?", (item_id,))
+            for idx, topic in enumerate(clean):
+                db.execute(
+                    "INSERT INTO item_topics(item_id,topic,is_primary,created_at) VALUES (?,?,?,?)",
+                    (item_id, topic, 1 if idx == 0 else 0, ts),
+                )
+
+            try:
+                text = self.read_object(row["text_hash"]).decode("utf-8", errors="ignore")
+            except WorkspaceError:
+                text = ""
+            db.execute("DELETE FROM item_search WHERE item_id=?", (item_id,))
+            db.execute(
+                "INSERT INTO item_search(item_id,content) VALUES (?,?)",
+                (
+                    item_id,
+                    "\n".join(
+                        (
+                            meta.get("title") or "",
+                            meta.get("filename") or "",
+                            " ".join(clean),
+                            text,
+                        )
+                    ),
+                ),
+            )
+
+            tables = {
+                r[0]
+                for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if {"knowledge_pages", "knowledge_revisions"} <= tables:
+                linked = db.execute(
+                    """SELECT kp.id, kp.revision_id, kr.metadata
+                       FROM knowledge_pages kp
+                       JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id
+                       WHERE json_extract(kr.metadata,'$.source_item_id')=?""",
+                    (item_id,),
+                ).fetchall()
+                for lp in linked:
+                    pmeta = json.loads(lp["metadata"])
+                    pmeta["domain"] = primary
+                    pmeta["topics"] = clean
+                    pmeta["updated_at"] = ts
+                    db.execute(
+                        "UPDATE knowledge_pages SET domain=? WHERE id=?",
+                        (primary, lp["id"]),
+                    )
+                    db.execute(
+                        "UPDATE knowledge_revisions SET metadata=? WHERE revision_id=?",
+                        (_json(pmeta), lp["revision_id"]),
+                    )
+        return meta
+
+    def delete_item(self, item_id: str) -> dict[str, Any]:
+        with self.connection(write=True) as db:
+            self._item(db, item_id)
+            rev_ids = [
+                r[0]
+                for r in db.execute(
+                    "SELECT revision_id FROM item_revisions WHERE item_id=?",
+                    (item_id,),
+                ).fetchall()
+            ]
+            tables = {
+                r[0]
+                for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            linked_page_ids: list[str] = []
+            if {"knowledge_pages", "knowledge_revisions"} <= tables:
+                linked_page_ids = [
+                    r[0]
+                    for r in db.execute(
+                        """SELECT DISTINCT kp.id FROM knowledge_pages kp
+                           JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id
+                           WHERE json_extract(kr.metadata,'$.source_item_id')=?""",
+                        (item_id,),
+                    ).fetchall()
+                ]
+                self._delete_pages_in_tx(db, tables, linked_page_ids)
+
+            if "library_curation" in tables:
+                db.execute(
+                    "DELETE FROM library_curation WHERE item_id=? OR canonical_item_id=?",
+                    (item_id, item_id),
+                )
+            if "material_briefs" in tables:
+                db.execute("DELETE FROM material_briefs WHERE item_id=?", (item_id,))
+            if "item_topics" in tables:
+                db.execute("DELETE FROM item_topics WHERE item_id=?", (item_id,))
+            if rev_ids and "output_revisions" in tables:
+                rph = ",".join("?" for _ in rev_ids)
+                db.execute(
+                    f"UPDATE output_revisions SET source_revision_id=NULL WHERE source_revision_id IN ({rph})",
+                    rev_ids,
+                )
+            if "output_claim_refs" in tables:
+                db.execute(
+                    "DELETE FROM output_claim_refs WHERE evidence_item_id=?",
+                    (item_id,),
+                )
+            if "signal_clusters" in tables:
+                db.execute(
+                    "UPDATE signal_clusters SET kept_item_id=NULL WHERE kept_item_id=?",
+                    (item_id,),
+                )
+            if "delivery_receipts" in tables:
+                db.execute("DELETE FROM delivery_receipts WHERE item_id=?", (item_id,))
+            db.execute("DELETE FROM item_search WHERE item_id=?", (item_id,))
+            db.execute("DELETE FROM item_revisions WHERE item_id=?", (item_id,))
+            db.execute("DELETE FROM items WHERE id=?", (item_id,))
+        return {"deleted": item_id, "deleted_page_ids": linked_page_ids}
+
+    @staticmethod
+    def _output_preview(body_text: str) -> tuple[int, str]:
+        char_count = len(re.sub(r"\s+", "", body_text))
+        lines: list[str] = []
+        for raw in body_text.splitlines():
+            s = raw.strip()
+            if not s or s.startswith("<!--"):
+                continue
+            s = re.sub(r"^#{1,6}\s+", "", s)
+            s = re.sub(r"^[-*+>\d.)\s]+", "", s).strip()
+            if s:
+                lines.append(s)
+            if len(" ".join(lines)) >= 140:
+                break
+        excerpt = re.sub(r"\s+", " ", " ".join(lines)).strip()[:120]
+        return char_count, excerpt
+
+    def list_outputs(self, *, offset: int) -> dict[str, Any]:
+        if offset < 0:
+            raise WorkspaceError("分页偏移无效")
+        with self.connection() as db:
+            db.execute("BEGIN")
+            total = db.execute("SELECT COUNT(*) FROM outputs").fetchone()[0]
+            raw_rows = db.execute(
+                "SELECT o.id, r.metadata, r.body_hash FROM outputs o JOIN output_revisions r ON r.revision_id=o.revision_id ORDER BY o.updated_at DESC,o.id LIMIT ? OFFSET ?",
+                (PAGE_SIZE, offset),
+            ).fetchall()
+            outputs: list[dict[str, Any]] = []
+            if raw_rows:
+                ids = [r["id"] for r in raw_rows]
+                ph = ",".join("?" for _ in ids)
+                tables = {
+                    r[0]
+                    for r in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                rev_counts = {
+                    r[0]: r[1]
+                    for r in db.execute(
+                        f"SELECT output_id, COUNT(*) FROM output_revisions WHERE output_id IN ({ph}) GROUP BY output_id",
+                        ids,
+                    ).fetchall()
+                }
+                rel_counts = (
+                    {
+                        r[0]: r[1]
+                        for r in db.execute(
+                            f"SELECT output_id, COUNT(*) FROM studio_releases WHERE output_id IN ({ph}) GROUP BY output_id",
+                            ids,
+                        ).fetchall()
+                    }
+                    if "studio_releases" in tables
+                    else {}
+                )
+                var_counts: dict[str, tuple[int, int]] = {}
+                if "channel_variants" in tables:
+                    for r in db.execute(
+                        f"SELECT output_id, COUNT(*), COALESCE(SUM(CASE WHEN status IN ('approved','published_manually','pushed_to_draft') THEN 1 ELSE 0 END), 0) FROM channel_variants WHERE output_id IN ({ph}) GROUP BY output_id",
+                        ids,
+                    ).fetchall():
+                        var_counts[r[0]] = (r[1], r[2])
+                impact_counts = (
+                    {
+                        r[0]: r[1]
+                        for r in db.execute(
+                            f"SELECT output_id, COUNT(*) FROM impact_notices WHERE status='open' AND output_id IN ({ph}) GROUP BY output_id",
+                            ids,
+                        ).fetchall()
+                    }
+                    if "impact_notices" in tables
+                    else {}
+                )
+                claim_counts = (
+                    {
+                        r[0]: r[1]
+                        for r in db.execute(
+                            f"SELECT output_id, COUNT(DISTINCT claim_id) FROM output_claim_refs WHERE output_id IN ({ph}) GROUP BY output_id",
+                            ids,
+                        ).fetchall()
+                    }
+                    if "output_claim_refs" in tables
+                    else {}
+                )
+                for r in raw_rows:
+                    meta = json.loads(r["metadata"])
+                    oid = r["id"]
+                    try:
+                        body_text = self.read_object(r["body_hash"]).decode("utf-8", errors="ignore")
+                        char_count, excerpt = self._output_preview(body_text)
+                    except WorkspaceError:
+                        char_count, excerpt = 0, ""
+                    v_total, v_pub = var_counts.get(oid, (0, 0))
+                    meta["revision_count"] = rev_counts.get(oid, 1)
+                    meta["char_count"] = char_count
+                    meta["excerpt"] = excerpt
+                    meta["release_count"] = rel_counts.get(oid, 0)
+                    meta["variant_count"] = v_total
+                    meta["published_count"] = v_pub
+                    meta["open_impact_count"] = impact_counts.get(oid, 0)
+                    meta["claim_ref_count"] = claim_counts.get(oid, 0)
+                    outputs.append(meta)
+        return {
+            "outputs": outputs,
+            "total": total,
+            "next_offset": offset + len(outputs)
+            if offset + len(outputs) < total
+            else None,
+        }
+
+    def get_output(self, output_id: str) -> dict[str, Any]:
+        with self.connection() as db:
+            row = self._output(db, output_id)
+        return self._output_response(row)
+
+    def _output_response(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "output": json.loads(row["metadata"]),
+            "body": self.read_object(row["body_hash"]).decode("utf-8"),
+        }
+
+    @staticmethod
+    def _created_revision(
+        db: sqlite3.Connection, request_id: str, payload_hash: str
+    ) -> sqlite3.Row | None:
+        row = db.execute(
+            """SELECT r.metadata, r.body_hash, q.payload_hash
+               FROM requests q JOIN output_revisions r ON r.revision_id=q.revision_id
+               WHERE q.request_id=?""",
+            (request_id,),
+        ).fetchone()
+        if row is not None and row["payload_hash"] != payload_hash:
+            raise WorkspaceError("请求标识已用于不同内容", 409)
+        return row
+
+    def create_output(
+        self,
+        *,
+        kind: str,
+        title: str,
+        source_id: str | None,
+        request_id: str,
+        task_profile: dict[str, Any],
+        generated_body: str | None = None,
+        generated_title: str | None = None,
+    ) -> dict[str, Any]:
+        words = workspace_words(self)
+        title = title.strip()
+        source_id = source_id or None
+        if (
+            kind not in KINDS
+            or len(title) > 500
+            or not request_id
+            or len(request_id) > 200
+        ):
+            raise WorkspaceError("产物类型、标题或请求标识无效")
+        payload_hash = hashlib.sha256(
+            _json(dict(kind=kind, title=title, source_id=source_id)).encode()
+        ).hexdigest()
+        with self.connection() as db:
+            language = read_output_language(db)["language"]
+            words = template_words(language)
+            receipt = self._created_revision(db, request_id, payload_hash)
+            source = (
+                json.loads(self._item(db, source_id)["metadata"])
+                if source_id and receipt is None
+                else None
+            )
+        if receipt:
+            return self._output_response(receipt)
+
+        title = generated_title if generated_title is not None else title or words[kind]
+        if not isinstance(title, str) or not title.strip() or len(title) > 500:
+            raise WorkspaceError("生成标题须为1至500字符", 422)
+        title = title.strip()
+        source_revision_id = None
+        source_note = words["pending"]
+        if source:
+            self.read_object(source["source_sha256"])
+            source_revision_id = source["revision_id"]
+            source_note = (
+                f"{source['title']}\n\n{words['source']} ID {source['id']}\n{words['version']} {source_revision_id}\n"
+                f"SHA-256 {source['source_sha256']}\n\n"
+                + (source["excerpt"] or words["unverified"])
+            )
+        profile = task_profile["profile"]
+        labels = PROFILE_LABELS.get(language, PROFILE_LABELS["zh-CN"]).split("|")
+        depth = {"overview": "概览理解", "practical": "专业实践", "expert": "深入研究"}
+        languages = {"zh": "中文", "en": "英文"}
+        chinese_default = language in ("zh-CN", "source")
+        values = (
+            profile["task_title"], profile["goal"], profile["occupation"], "、".join(profile["domains"]),
+            depth[profile["depth"]] if chinese_default else profile["depth"],
+            "、".join(languages[code] for code in profile["languages"]) if chinese_default else ", ".join(profile["languages"]),
+            profile["task_question"], profile["private_constraints"],
+        )
+        task_context = "\n\n".join(f"**{label}**\n{value}" for label, value in zip(labels, values, strict=True) if value)
+        section_keys = {
+            "creation_studio": ("question", "evidence", "solutions", "tradeoffs", "next"),
+            "research_memo": ("question", "evidence", "open_questions", "missing", "next"),
+            "comparison": ("conditions", "evidence", "solutions", "matrix", "missing"),
+            "decision_record": ("question", "evidence", "solutions", "conditions", "next"),
+            "briefing": ("context", "evidence", "mechanism", "open_questions", "source"),
+        }
+        sections = [f"## {words['context']} (`local_only`)\n\n{task_context}"] + [
+            f"## {KINDS[kind][1][index] if words['creation_studio'] == '创作草稿' else words[key]}\n\n{source_note if key == 'evidence' else words['pending']}"
+            for index, key in enumerate(section_keys[kind])
+        ]
+        body = generated_body if generated_body is not None else (
+            f"# {title}\n\n> {words['draft_notice']}\n\n" + "\n\n".join(sections) + "\n"
+        )
+        if len(body.encode("utf-8")) > MAX_OUTPUT_BYTES:
+            raise WorkspaceError("产物正文超过本地上限", 413)
+        digest = self.write_object(body.encode("utf-8"))
+        ts = _now()
+        output = dict(
+            id=_id(),
+            revision_id=_id(),
+            title=title,
+            kind=kind,
+            source_id=source_id,
+            source_revision_id=source_revision_id,
+            profile_revision_id=task_profile["revision_id"],
+            visibility="local_only",
+            created_at=ts,
+            updated_at=ts,
+        )
+        with self.connection(write=True) as db:
+            receipt = self._created_revision(db, request_id, payload_hash)
+            if receipt is None:
+                if (
+                    source_id
+                    and self._item(db, source_id)["revision_id"] != source_revision_id
+                ):
+                    raise WorkspaceError("来源版本已变更，请重试", 409)
+                db.execute(
+                    "INSERT INTO outputs VALUES (?,?,?)",
+                    (output["id"], output["revision_id"], ts),
+                )
+                db.execute(
+                    "INSERT INTO output_revisions VALUES (?,?,?,?,?)",
+                    (
+                        output["revision_id"],
+                        output["id"],
+                        _json(output),
+                        digest,
+                        source_revision_id,
+                    ),
+                )
+                db.execute(
+                    "INSERT INTO requests VALUES (?,?,?)",
+                    (request_id, payload_hash, output["revision_id"]),
+                )
+        return (
+            self._output_response(receipt)
+            if receipt is not None
+            else {"output": output, "body": body}
+        )
+
+    def update_output(
+        self, output_id: str, *, revision_id: str, title: str, body: str
+    ) -> dict[str, Any]:
+        title = title.strip()
+        body_bytes = body.encode("utf-8")
+        if not title or len(title) > 500 or len(body_bytes) > MAX_OUTPUT_BYTES:
+            raise WorkspaceError("标题或正文超出范围", 413)
+        digest = self.write_object(body_bytes)
+        with self.connection(write=True) as db:
+            output = json.loads(self._output(db, output_id)["metadata"])
+            if output["revision_id"] != revision_id:
+                raise WorkspaceError("工作产物版本已变更，请刷新后保存", 409)
+            output.update(revision_id=_id(), title=title, updated_at=_now())
+            db.execute(
+                "INSERT INTO output_revisions VALUES (?,?,?,?,?)",
+                (
+                    output["revision_id"],
+                    output_id,
+                    _json(output),
+                    digest,
+                    output["source_revision_id"],
+                ),
+            )
+            db.execute(
+                "UPDATE outputs SET revision_id=?,updated_at=? WHERE id=?",
+                (output["revision_id"], output["updated_at"], output_id),
+            )
+        return {"output": output, "body": body}
+
+    def withdraw_item(
+        self, item_id: str, *, revision_id: str, reason: str
+    ) -> dict[str, Any]:
+        """撤回本地或外部授权资料，触发依赖检查并从检索中移除。"""
+        reason = reason.strip()
+        if not reason or len(reason) > 10_000:
+            raise WorkspaceError("请填写不超过10000字符的撤回原因", 422)
+        with self.connection(write=True) as db:
+            row = self._item(db, item_id)
+            item = json.loads(row["metadata"])
+            if item["revision_id"] != revision_id:
+                raise WorkspaceError("资料版本已变更，请刷新后操作", 409)
+            if item.get("status") == "withdrawn":
+                raise WorkspaceError("资料已撤回授权", 409)
+            ts = _now()
+            item.update(
+                revision_id=_id(),
+                updated_at=ts,
+                status="withdrawn",
+                withdrawn=True,
+                withdrawn_reason=reason,
+                withdrawn_at=ts,
+                excerpt=None,
+                start_line=None,
+                end_line=None,
+            )
+            db.execute(
+                "INSERT INTO item_revisions VALUES (?,?,?,?)",
+                (item["revision_id"], item_id, _json(item), row["text_hash"]),
+            )
+            db.execute(
+                "UPDATE items SET revision_id=?,updated_at=? WHERE id=?",
+                (item["revision_id"], ts, item_id),
+            )
+            db.execute("DELETE FROM item_search WHERE item_id=?", (item_id,))
+            db.execute("DELETE FROM material_briefs WHERE item_id=?", (item_id,))
+        for hook in self._withdraw_hooks:
+            hook(item)
+        return item
+
+    def list_notes(
+        self,
+        *,
+        query: str = "",
+        domain: str = "",
+        bookmarked_only: bool = False,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        if offset < 0 or len(query) > 500:
+            raise WorkspaceError("检索参数超出范围", 422)
+        clauses, args = [], []
+        if domain:
+            clauses.append("domain=?")
+            args.append(domain)
+        if bookmarked_only:
+            clauses.append("bookmarked=1")
+        for term in query.split():
+            clauses.append("(title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')")
+            pat = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            args.extend([pat, pat])
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self.connection() as db:
+            total = db.execute("SELECT COUNT(*) FROM user_notes" + where, args).fetchone()[0]
+            rows = db.execute(
+                "SELECT * FROM user_notes" + where + " ORDER BY updated_at DESC,id LIMIT ? OFFSET ?",
+                [*args, PAGE_SIZE, offset],
+            ).fetchall()
+        notes = [
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "body": r["body"],
+                "domain": r["domain"],
+                "citations": json.loads(r["citations_json"]),
+                "bookmarked": bool(r["bookmarked"]),
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+                "owner": "user_owned",
+            }
+            for r in rows
+        ]
+        return {
+            "notes": notes,
+            "total": total,
+            "next_offset": offset + len(notes) if offset + len(notes) < total else None,
+        }
+
+    def create_note(
+        self,
+        *,
+        title: str,
+        body: str,
+        domain: str = "",
+        citations: list[dict[str, Any]] | None = None,
+        bookmarked: bool = False,
+    ) -> dict[str, Any]:
+        title, body, domain = title.strip(), body.strip(), domain.strip()
+        if not title:
+            words = workspace_words(self)
+            title = words["qa_note" if citations else "note"]
+        if not title or not body or len(title) > 500 or len(body) > MAX_TEXT_BYTES:
+            raise WorkspaceError("笔记标题与正文不能为空或超出长度限制", 422)
+        ts = _now()
+        note_id = _id()
+        clean_citations = citations if isinstance(citations, list) else []
+        with self.connection(write=True) as db:
+            db.execute(
+                "INSERT INTO user_notes VALUES (?,?,?,?,?,?,?,?)",
+                (note_id, title, body, domain or "未分类", _json(clean_citations), int(bool(bookmarked)), ts, ts),
+            )
+        return {
+            "id": note_id,
+            "title": title,
+            "body": body,
+            "domain": domain or "未分类",
+            "citations": clean_citations,
+            "bookmarked": bool(bookmarked),
+            "created_at": ts,
+            "updated_at": ts,
+            "owner": "user_owned",
+        }
+
+    def workspace_write_conn(self):
+        return self.connection(write=True)
+
+    def update_note(
+        self,
+        note_id: str,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        domain: str | None = None,
+        bookmarked: bool | None = None,
+    ) -> dict[str, Any]:
+        with self.connection(write=True) as db:
+            row = db.execute("SELECT * FROM user_notes WHERE id=?", (note_id,)).fetchone()
+            if row is None:
+                raise WorkspaceError("笔记不存在", 404)
+            new_title = (title if title is not None else row["title"]).strip()
+            new_body = (body if body is not None else row["body"]).strip()
+            new_domain = (domain if domain is not None else row["domain"]).strip() or "未分类"
+            new_bookmarked = int(bool(bookmarked)) if bookmarked is not None else row["bookmarked"]
+            if not new_title or not new_body or len(new_title) > 500:
+                raise WorkspaceError("笔记标题与正文不能为空", 422)
+            ts = _now()
+            db.execute(
+                "UPDATE user_notes SET title=?,body=?,domain=?,bookmarked=?,updated_at=? WHERE id=?",
+                (new_title, new_body, new_domain, new_bookmarked, ts, note_id),
+            )
+            return {
+                "id": note_id,
+                "title": new_title,
+                "body": new_body,
+                "domain": new_domain,
+                "citations": json.loads(row["citations_json"]),
+                "bookmarked": bool(new_bookmarked),
+                "created_at": row["created_at"],
+                "updated_at": ts,
+                "owner": "user_owned",
+            }
+
+    def delete_note(self, note_id: str) -> dict[str, Any]:
+        with self.connection(write=True) as db:
+            cur = db.execute("DELETE FROM user_notes WHERE id=?", (note_id,))
+            if cur.rowcount == 0:
+                raise WorkspaceError("笔记不存在", 404)
+        return {"deleted": True, "id": note_id}
+
+    def promote_note_to_output(
+        self,
+        note_id: str,
+        *,
+        request_id: str,
+        task_profile: dict[str, Any],
+    ) -> dict[str, Any]:
+        with self.connection() as db:
+            row = db.execute("SELECT * FROM user_notes WHERE id=?", (note_id,)).fetchone()
+            if row is None:
+                raise WorkspaceError("笔记不存在", 404)
+        words = workspace_words(self)
+        citations = json.loads(row["citations_json"])
+        source_id = next((c.get("source_item_id") for c in citations if c.get("source_item_id")), None)
+        title = f"{words['research_memo']}: {row['title']}"
+        cite_lines = "\n".join(
+            f"- {c.get('title', words['quote'])} ({c.get('page_id', c.get('source_item_id', ''))}; {words['line']} {c.get('start_line', '?')}–{c.get('end_line', '?')}): {c.get('excerpt', '')[:200]}"
+            for c in citations
+        )
+        body = f"# {title}\n\n> {words['draft_notice']}\n\n## {words['note']}\n\n{row['body']}\n"
+        if cite_lines:
+            body += f"\n## {words['evidence']}\n\n{cite_lines}\n"
+        return self.create_output(kind="research_memo", title=f"调研备忘：{row['title']}", source_id=source_id,
+            request_id=request_id, task_profile=task_profile, generated_body=body, generated_title=title)
+
+    def create_comparison_output(
+        self,
+        *,
+        title: str,
+        knowledge_entries: list[dict[str, Any]],
+        request_id: str,
+        task_profile: dict[str, Any],
+    ) -> dict[str, Any]:
+        """多选知识页生成方案对比矩阵：缺失标 unknown，适用条件不同标不可比。"""
+        words = workspace_words(self)
+        supplied_title = title.strip()
+        title = supplied_title or words["comparison"]
+        if not knowledge_entries:
+            raise WorkspaceError("至少需要一条知识页", 422)
+        conditions_set = {str(e.get("conditions") or "").strip() for e in knowledge_entries}
+        incomparable = len({value for value in conditions_set if value}) > 1
+        rows_md = []
+        for entry in knowledge_entries:
+            condition = str(entry.get("conditions") or "").strip() or "unknown"
+            excerpt = str(entry.get("excerpt") or "").strip() or "unknown"
+            verdict = words["no_compare" if incomparable else "comparable"]
+            rows_md.append(f"| {entry.get('title', 'unknown')} | {condition} | {excerpt[:120].replace('|', '/')} | {verdict} | {entry.get('id')}@{entry.get('revision_id', '')[:8]} |")
+        constraints = task_profile.get("profile", {}).get("private_constraints") or "unknown"
+        matrix = (
+            f"# {title}\n\n> {words['draft_notice']}\n\n"
+            f"## {words['local_constraints']} (`local_only`)\n\n{constraints}\n\n"
+            f"## {words['matrix']}\n\n"
+            + (f"**{words['no_compare']}**\n\n" if incomparable else "")
+            + f"| {words['solutions']} | {words['conditions']} | {words['quote']} | {words['verdict']} | {words['version']} |\n"
+            + "|---|---|---|---|---|\n" + "\n".join(rows_md)
+            + f"\n\n## {words['missing']}\n\n{words['unverified']}\n"
+        )
+        return self.create_output(kind="comparison", title=supplied_title,
+            source_id=knowledge_entries[0].get("source_item_id"), request_id=request_id,
+            task_profile=task_profile, generated_body=matrix, generated_title=title)
+
+    def diff_output_revisions(
+        self, output_id: str, *, from_revision_id: str, to_revision_id: str
+    ) -> list[dict[str, Any]]:
+        with self.connection() as db:
+            self._output(db, output_id)
+            r1 = db.execute(
+                "SELECT body_hash FROM output_revisions WHERE output_id=? AND revision_id=?",
+                (output_id, from_revision_id),
+            ).fetchone()
+            r2 = db.execute(
+                "SELECT body_hash FROM output_revisions WHERE output_id=? AND revision_id=?",
+                (output_id, to_revision_id),
+            ).fetchone()
+            if r1 is None or r2 is None:
+                raise WorkspaceError("对比版本不存在", 404)
+        a_lines = self.read_object(r1["body_hash"]).decode("utf-8").splitlines()
+        b_lines = self.read_object(r2["body_hash"]).decode("utf-8").splitlines()
+        sm = difflib.SequenceMatcher(None, a_lines, b_lines)
+        rows: list[dict[str, Any]] = []
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "equal":
+                for k in range(i2 - i1):
+                    rows.append(
+                        {
+                            "op": "equal",
+                            "ln_a": i1 + k + 1,
+                            "ln_b": j1 + k + 1,
+                            "a": a_lines[i1 + k],
+                            "b": b_lines[j1 + k],
+                        }
+                    )
+            else:
+                span = max(i2 - i1, j2 - j1)
+                for k in range(span):
+                    rows.append(
+                        {
+                            "op": tag,
+                            "ln_a": i1 + k + 1 if i1 + k < i2 else None,
+                            "ln_b": j1 + k + 1 if j1 + k < j2 else None,
+                            "a": a_lines[i1 + k] if i1 + k < i2 else "",
+                            "b": b_lines[j1 + k] if j1 + k < j2 else "",
+                        }
+                    )
+        return rows
+
+    def delete_output_revisions(
+        self, output_id: str, *, revision_ids: list[str]
+    ) -> dict[str, Any]:
+        if not revision_ids:
+            raise WorkspaceError("请选择要删除的草稿版本", 422)
+        with self.connection(write=True) as db:
+            all_rows = db.execute(
+                "SELECT revision_id FROM output_revisions WHERE output_id=? ORDER BY rowid ASC",
+                (output_id,),
+            ).fetchall()
+            if not all_rows:
+                raise WorkspaceError("工作产物不存在", 404)
+            all_ids = [r["revision_id"] for r in all_rows]
+            target_set = set(revision_ids) & set(all_ids)
+            if len(target_set) >= len(all_ids):
+                raise WorkspaceError("至少须保留一份历史草稿版本", 409)
+            protected = {
+                r[0]
+                for r in db.execute(
+                    "SELECT revision_id FROM studio_releases WHERE output_id=?",
+                    (output_id,),
+                )
+            }
+            if target_set & protected:
+                raise WorkspaceError("已定稿版本受保护，禁止删除", 409)
+            for rid in target_set:
+                db.execute("DELETE FROM requests WHERE revision_id=?", (rid,))
+                db.execute("DELETE FROM studio_audits WHERE revision_id=?", (rid,))
+                db.execute(
+                    "DELETE FROM output_revisions WHERE output_id=? AND revision_id=?",
+                    (output_id, rid),
+                )
+            remaining = [rid for rid in all_ids if rid not in target_set]
+            latest_id = remaining[-1]
+            db.execute(
+                "UPDATE outputs SET revision_id=?, updated_at=? WHERE id=?",
+                (latest_id, _now(), output_id),
+            )
+        return {
+            "deleted": sorted(target_set),
+            "remaining_count": len(remaining),
+            "current_revision_id": latest_id,
+        }
+
+    def delete_output(self, output_id: str) -> dict[str, Any]:
+        with self.connection(write=True) as db:
+            self._output(db, output_id)
+            rev_ids = [
+                r[0]
+                for r in db.execute(
+                    "SELECT revision_id FROM output_revisions WHERE output_id=?",
+                    (output_id,),
+                ).fetchall()
+            ]
+            tables = {
+                r[0]
+                for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "channel_variants" in tables:
+                db.execute("DELETE FROM channel_variants WHERE output_id=?", (output_id,))
+            if "impact_notices" in tables:
+                db.execute("DELETE FROM impact_notices WHERE output_id=?", (output_id,))
+            if "output_claim_refs" in tables:
+                db.execute("DELETE FROM output_claim_refs WHERE output_id=?", (output_id,))
+            if "studio_releases" in tables:
+                db.execute("DELETE FROM studio_releases WHERE output_id=?", (output_id,))
+            if "studio_audits" in tables:
+                db.execute("DELETE FROM studio_audits WHERE output_id=?", (output_id,))
+            if "studio_ideas" in tables:
+                db.execute(
+                    "UPDATE studio_ideas SET project_ref=NULL, updated_at=? WHERE project_ref=?",
+                    (_now(), output_id),
+                )
+            for rid in rev_ids:
+                db.execute("DELETE FROM requests WHERE revision_id=?", (rid,))
+            db.execute("DELETE FROM output_chat_messages WHERE output_id=?", (output_id,))
+            db.execute("DELETE FROM output_revisions WHERE output_id=?", (output_id,))
+            db.execute("DELETE FROM outputs WHERE id=?", (output_id,))
+        if re.fullmatch(r"[0-9a-f]{32}", output_id):
+            fig_dir = self.root / "figures" / output_id
+            if fig_dir.is_dir() and not fig_dir.is_symlink():
+                shutil.rmtree(fig_dir, ignore_errors=True)
+        return {"deleted": output_id}
+
+    def _figure_dir(self, output_id: str) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{32}", output_id):
+            raise WorkspaceError("产物标识无效", 422)
+        d = self.root / "figures" / output_id
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def list_figures(self, output_id: str) -> list[dict[str, Any]]:
+        with self.connection() as db:
+            self._output(db, output_id)
+        d = self._figure_dir(output_id)
+        out = []
+        for p in sorted(d.iterdir()):
+            if p.is_file() and not p.is_symlink():
+                out.append(
+                    {
+                        "name": p.name,
+                        "path": f"/api/v1/outputs/{output_id}/figures/{p.name}",
+                        "size": p.stat().st_size,
+                    }
+                )
+        return out
+
+    def save_figure(
+        self, output_id: str, *, filename: str, data: bytes
+    ) -> dict[str, Any]:
+        with self.connection() as db:
+            self._output(db, output_id)
+        if not data or len(data) > MAX_SOURCE_BYTES:
+            raise WorkspaceError("配图文件为空或超过 20 MiB 限制", 413)
+        raw_name = Path(filename.replace("\\", "/")).name
+        ext = Path(raw_name).suffix.lower()
+        if ext not in (".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif"):
+            raise WorkspaceError("仅支持 png/jpg/webp/svg/gif 图片格式", 422)
+        stem = Path(raw_name).stem
+        if not stem or stem.lower() in ("image", "blob", "pasted", "screenshot", "clipboard"):
+            fname = f"paste_{_now()[:19].replace(':', '').replace('-', '').replace('T', '_')}_{_id()[:4]}{ext}"
+        else:
+            clean = re.sub(r'[\\/:*?"<>|\s]+', "_", stem).strip("._")[:60] or "fig"
+            fname = f"{clean}{ext}"
+        d = self._figure_dir(output_id)
+        target = d / fname
+        if target.exists():
+            fname = f"{target.stem}_{_id()[:4]}{ext}"
+            target = d / fname
+        target.write_bytes(data)
+        return {
+            "name": fname,
+            "path": f"/api/v1/outputs/{output_id}/figures/{fname}",
+            "size": len(data),
+        }
+
+    def get_figure_path(self, output_id: str, name: str) -> Path:
+        clean = Path(name.replace("\\", "/")).name
+        if not clean or clean in (".", ".."):
+            raise WorkspaceError("配图名称无效", 400)
+        d = self._figure_dir(output_id)
+        target = d / clean
+        if not target.is_file() or target.is_symlink():
+            raise WorkspaceError("配图不存在", 404)
+        return target
+
+    def delete_figure(self, output_id: str, name: str) -> dict[str, Any]:
+        target = self.get_figure_path(output_id, name)
+        target.unlink()
+        return {"deleted": target.name}
+
+    def list_output_chat(self, output_id: str) -> list[dict[str, Any]]:
+        with self.connection() as db:
+            self._output(db, output_id)
+            rows = db.execute(
+                "SELECT * FROM output_chat_messages WHERE output_id=? ORDER BY created_at ASC",
+                (output_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def append_output_chat(
+        self,
+        output_id: str,
+        *,
+        role: str,
+        content: str,
+        model: str = "",
+        duration_ms: int = 0,
+    ) -> dict[str, Any]:
+        msg = {
+            "id": _id(),
+            "output_id": output_id,
+            "role": role,
+            "content": content,
+            "model": model,
+            "duration_ms": duration_ms,
+            "created_at": _now(),
+        }
+        with self.connection(write=True) as db:
+            db.execute(
+                "INSERT INTO output_chat_messages VALUES (?,?,?,?,?,?,?)",
+                (
+                    msg["id"],
+                    output_id,
+                    role,
+                    content,
+                    model,
+                    duration_ms,
+                    msg["created_at"],
+                ),
+            )
+        return msg
+
+    def clear_output_chat(self, output_id: str) -> dict[str, Any]:
+        with self.connection(write=True) as db:
+            db.execute("DELETE FROM output_chat_messages WHERE output_id=?", (output_id,))
+        return {"cleared": True}

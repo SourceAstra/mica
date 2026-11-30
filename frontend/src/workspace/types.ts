@@ -1,0 +1,1039 @@
+export type ItemStatus =
+  | "pending_review"
+  | "excerpt_reviewed"
+  | "ai_anchored"
+  | "text_unavailable"
+  | "metadata_only"
+  | "withdrawn"
+  | "archived";
+
+export type MaterialCounts = { pending: number; ready: number; no_text: number; failed: number };
+export type MaterialProcessingResult = {
+  status: "pending" | "ready" | "no_text" | "failed";
+  updated_at: string | null;
+  method?: "local_extract";
+  language?: string;
+  target_language?: string;
+  language_mode?: "source" | "model";
+  model_uid?: string;
+  language_note?: string;
+  excerpts?: { text: string; start_line: number; end_line: number }[];
+  error?: string;
+};
+
+export type OutputLanguageSettingsRecord = {
+  value: { version: 1; language: string; private_model_uid: string };
+  revision_id: string;
+  updated_at: string | null;
+  options: { id: string; label: string }[];
+  default_titles?: Partial<Record<OutputKind | "impact" | "qa_note", string>>;
+};
+
+export type ItemCuration = {
+  disposition: "core" | "keep" | "review" | "merge" | "archive";
+  reason: string;
+  canonical_item_id: string | null;
+  batch_id: string;
+};
+
+export type Item = {
+  id: string;
+  revision_id: string;
+  title: string;
+  filename: string;
+  domain: string;
+  topics?: string[];
+  media_type: string;
+  origin?: "user_provided" | "feed_metadata" | "external_readonly" | "studio_derived";
+  origin_url?: string | null;
+  visibility: "local_only" | "public_source";
+  license_status?: string;
+  created_at: string;
+  updated_at: string;
+  status: ItemStatus;
+  trust_tier?: "ai_anchored" | "human_verified";
+  anchor_confidence?: "exact" | "fuzzy";
+  summary: string;
+  material?: MaterialProcessingResult;
+  text_extraction?: { method: "mupdf" | "offline_ocr" };
+  excerpt: string | null;
+  size_bytes: number;
+  source_sha256: string;
+  start_line: number | null;
+  end_line: number | null;
+  curation?: ItemCuration;
+};
+
+export type OutputKind =
+  | "creation_studio"
+  | "research_memo"
+  | "comparison"
+  | "decision_record"
+  | "briefing";
+
+export type Output = {
+  id: string;
+  revision_id: string;
+  title: string;
+  kind: OutputKind;
+  source_id: string | null;
+  created_at: string;
+  updated_at: string;
+  revision_count?: number;
+  char_count?: number;
+  excerpt?: string;
+  release_count?: number;
+  variant_count?: number;
+  published_count?: number;
+  open_impact_count?: number;
+  claim_ref_count?: number;
+};
+
+export type Workspace = {
+  items: Item[];
+  outputs: Output[];
+  domains: string[];
+  item_count: number;
+  review_count: number;
+  output_count: number;
+};
+
+export type VerificationCheck = {
+  dimension: string;
+  status: "PASS" | "FAIL" | "UNKNOWN" | "CONFLICT" | "NOT_APPLICABLE";
+  severity: "info" | "warning" | "block";
+  reason: string;
+  rule_version: string;
+};
+
+export type VerificationResult = {
+  id: string;
+  policy: string;
+  factual_verdict: string;
+  access_verdict: string;
+  distribution_verdict: string;
+  decision: "allow" | "review" | "block";
+  checks: VerificationCheck[];
+  created_at: string;
+};
+
+export type KnowledgeEntry = {
+  id: string;
+  revision_id: string;
+  base_revision_id?: string | null;
+  title: string;
+  domain: string;
+  topics?: string[];
+  branch?: string;
+  version_tag?: string;
+  excerpt: string;
+  conditions: string;
+  sections?: {
+    mechanism: string;
+    solutions_conditions: string;
+    tradeoffs: string;
+    open_questions: string;
+  };
+  claims?: {
+    claim_id: string;
+    subject: string;
+    assertion: string;
+    qualifiers: string;
+    source_family_id: string;
+    is_key: boolean;
+  }[];
+  source_item_id: string;
+  source_revision_id: string;
+  source_sha256: string;
+  source_family_id?: string;
+  start_line: number;
+  end_line: number;
+  updated_at: string;
+  status: "active" | "disputed" | "retracted";
+  change_kind: string;
+  phase?: "baseline" | "baseline_recent" | "steady";
+  visibility: "local_only" | "public_source";
+  verification_id?: string;
+  verification_decision?: string;
+  factual_verdict?: string;
+  trust_tier?: "ai_anchored" | "human_verified";
+  usage?: {
+    total: number;
+    output_count: number;
+    answer_count: number;
+    mcp_count: number;
+    weight_sum: number;
+  };
+  seq?: number;
+};
+
+export type KnowledgeDiff = {
+  page_id: string;
+  title: string;
+  domain: string;
+  base_release_id: string | null;
+  current_release_id: string;
+  change_kind: string;
+  phase: string;
+  status: string;
+  conditions_before: string | null;
+  conditions_after: string;
+  excerpt_before: string | null;
+  excerpt_after: string;
+  section_diffs: { section: string; label: string; before: string; after: string }[];
+  claim_diffs: {
+    claim_id: string;
+    target_claim_id: string | null;
+    is_key: boolean;
+    before_assertion: string | null;
+    after_assertion: string;
+    before_qualifiers: string | null;
+    after_qualifiers: string;
+  }[];
+};
+
+export type UserNote = {
+  id: string;
+  title: string;
+  body: string;
+  domain: string;
+  citations: {
+    page_id?: string;
+    source_item_id?: string;
+    title?: string;
+    excerpt?: string;
+    start_line?: number;
+    end_line?: number;
+  }[];
+  bookmarked: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type FeedSource = {
+  id: string;
+  revision_id: string;
+  title: string;
+  url: string;
+  domain: string;
+  status: "pending" | "ready" | "active" | "paused";
+  adapter: "rss" | "web" | "academic_arxiv" | "git_releases" | "tavily_search";
+  locked: boolean;
+  failures: number;
+  interval_hours: number;
+  keywords?: string[];
+  last_error: string | null;
+  last_run_at: string | null;
+  next_run_at: string | null;
+  entry_count: number;
+  usage?: {
+    recent_candidates_8w: number;
+    usage_score: number;
+    low_freq_protected: boolean;
+    evaluation_status: string;
+  };
+};
+
+export type SourceCandidate = {
+  id: string;
+  title: string;
+  url: string;
+  published_at: string | null;
+  seen_at: string;
+};
+
+export type IntelligenceView = "intelligence" | "pending" | "needs_excerpt" | "filtered";
+export type DiscoveryDateRange = "today" | "3d" | "7d" | "30d" | "all";
+
+export type IntelligenceBrief = {
+  version: 1 | 2 | 3 | 4;
+  title: string;
+  summary: string;
+  method: "model" | "source";
+  language?: string;
+  language_mode?: "model" | "source";
+  topic: string;
+  key_points: string[];
+  relevance?: number;
+  novelty?: number;
+  depth?: number;
+  signal_type?: string;
+  why_you?: string;
+  evidence_level?: "primary" | "secondary" | "noise";
+  topic_branch?: string;
+  knowledge_delta?: "new_evidence" | "data_update" | "counter_evidence" | "routine";
+  metrics?: string[];
+};
+
+export type CandidateAnalysis = {
+  stage: "unprocessed" | "passed" | "filtered";
+  substage: "needs_excerpt" | "pending" | "model" | "source" | "rule_filtered" | "model_filtered";
+  why_you: string;
+  relevance?: number | null;
+  novelty?: number | null;
+  depth?: number | null;
+  signal_type?: string;
+  evidence_level?: string;
+  topic_branch?: string;
+  knowledge_delta?: string;
+  metrics?: string[];
+};
+
+export type CandidateSignalLink = {
+  cluster_id: string;
+  day: string;
+  tier: "T0" | "T1" | "T2" | "T3";
+  score: number;
+  is_exploration: boolean;
+  is_headline: boolean;
+  kept_item_id: string | null;
+  dismissed: boolean;
+};
+
+export type DiscoveryFunnel = {
+  range: DiscoveryDateRange;
+  day: string;
+  today: string;
+  timezone: string;
+  raw_total: number;
+  unprocessed: number;
+  pending: number;
+  needs_excerpt: number;
+  filtered: number;
+  analyzed_passed: number;
+  signal_clusters: number;
+  headline_clusters: number;
+  explore_clusters: number;
+};
+
+export type DiscoveryCandidate = SourceCandidate & {
+  source_id: string;
+  source_title: string;
+  domain: string;
+  adapter: FeedSource["adapter"];
+  status: "pending" | "selected" | "filtered";
+  view: IntelligenceView;
+  reason: string | null;
+  screened_at: string | null;
+  model_uid: string | null;
+  collected_day: string;
+  excerpt: string;
+  excerpt_kind: "" | "feed" | "web" | "search";
+  brief: IntelligenceBrief | null;
+  analysis?: CandidateAnalysis;
+  signal?: CandidateSignalLink | null;
+  excerpt_processing?: {
+    attempts: number; next_attempt_at: string | null; last_attempt_at: string | null;
+    error: string | null; exhausted: number | boolean;
+  } | null;
+};
+
+export type SourceSuggestion = Pick<
+  FeedSource, "id" | "title" | "domain" | "url" | "adapter" | "interval_hours" | "keywords"
+> & { reason: string; selected: boolean };
+
+export type DiscoveryStage = {
+  enabled: boolean; time: string; model_uid: string; use_default_model?: boolean;
+  max_sources?: number; entries_per_source_run?: number; candidate_retention_limit?: number;
+  http_timeout_seconds?: number; http_total_timeout_seconds?: number; arxiv_results?: number;
+  source_backoff_hours?: number; source_backoff_max_hours?: number;
+  dedup_days?: number; dedup_reference_limit?: number; continuation_minutes?: number;
+  round_limit?: number; concurrency?: number; model_batch_size?: number;
+  excerpt_limit?: number; excerpt_attempts?: number; excerpt_timeout_seconds?: number;
+  excerpt_backoff_minutes?: number; excerpt_backoff_max_minutes?: number;
+  job_attempts?: number; job_backoff_minutes?: number; job_backoff_max_minutes?: number;
+};
+
+export type DiscoveryPolicy = {
+  version: 1;
+  timezone: string;
+  collection: DiscoveryStage;
+  screening: DiscoveryStage;
+};
+
+export type DiscoveryLimitField = {
+  key: Exclude<keyof DiscoveryStage, "enabled" | "time" | "model_uid" | "use_default_model">;
+  label: string;
+  default: number;
+  min: number;
+  max: number;
+};
+
+export type DiscoveryProcessingResult = {
+  processed: number; generated: number; filtered: number; missing_excerpt: number;
+  supplemented: number; failed: number; started: boolean; running: boolean;
+  error: string | null; retry_at: string | null; reason?: string;
+  model_uid?: string; interrupted?: boolean; waiting_for_model?: boolean; budget_exhausted?: boolean;
+};
+
+type DiscoveryJob<Result> = {
+  started_at: string;
+  finished_at: string | null;
+  running: boolean;
+  error: string | null;
+  result: Partial<Result>;
+  retry_at?: string | null;
+  attempts?: number;
+};
+
+export type DiscoveryCollectionToday = {
+  day: string;
+  timezone: string;
+  enabled_sources: number;
+  successful_sources: number;
+  failed_sources: number;
+  running_sources: number;
+  new_candidates: number;
+  pending_candidates: number;
+  latest_run_at: string | null;
+};
+
+export type DiscoveryOverview = {
+  revision_id: string;
+  value: DiscoveryPolicy;
+  limit_fields?: Record<"collection" | "screening", DiscoveryLimitField[]>;
+  jobs: {
+    recommend?: DiscoveryJob<{ sources: SourceSuggestion[]; model_uid: string; generated_at: string; budget_exhausted: boolean }>;
+    screening?: DiscoveryJob<DiscoveryProcessingResult>;
+  };
+  last_collection: { title: string; last_run_at: string; last_error: string | null } | null;
+  collection_today: DiscoveryCollectionToday;
+};
+
+export type DomainBranch = {
+  id: string;
+  domain: string;
+  name: string;
+  locked: boolean;
+  baseline_page_id: string | null;
+  created_at: string;
+};
+
+export type WatchTarget = {
+  id: string;
+  domain: string;
+  title: string;
+  target_type: "spec" | "repo" | "author" | "journal" | "product";
+  url: string;
+  urgent: boolean;
+  active: boolean;
+};
+
+export type QuestionProbe = {
+  id: string;
+  revision_id: string;
+  text: string;
+  keyword: string;
+  public_query: string;
+  domain: string;
+  origin: "user" | "qa_miss" | "studio_gap";
+  status: string;
+  demand_state:
+    | "suggested"
+    | "active"
+    | "satisfied"
+    | "insufficient"
+    | "dismissed"
+    | "closed";
+  matches: KnowledgeEntry[];
+  satisfied_by: string[];
+  cooldown_until: string | null;
+  suppressed_until: string | null;
+  answer?: { knowledge_id: string; knowledge_revision_id: string; title?: string };
+  updated_at: string;
+};
+
+export type InboxEntry = {
+  item_ref: string;
+  category: string;
+  title: string;
+  risk: "low" | "medium" | "high";
+  impact_score: number;
+  what_to_decide: string;
+  why_you: string;
+  consequence_if_ignored: string;
+  default_action_and_deadline: string;
+  route_hint: string;
+  target_id: string;
+  created_at: string;
+};
+
+export type StudioIdea = {
+  id: string;
+  title: string;
+  angle: string;
+  domain: string;
+  origin: string;
+  reason: string;
+  score: number;
+  readiness: {
+    status: string;
+    covered: number | null;
+    required: number | null;
+    doc_type?: "tech_doc" | "wechat_article" | "architecture_rfc" | "comparison";
+  };
+  knowledge_refs: {
+    type?: "knowledge_page" | "item";
+    id?: string;
+    item_id?: string;
+    page_id?: string | null;
+    revision_id?: string;
+    title: string;
+    trust_tier?: string;
+  }[];
+  gaps: string[];
+  saved: boolean;
+  dismissed: boolean;
+  research_state: string;
+  project_ref: string | null;
+  updated_at: string;
+};
+
+export type ImpactNotice = {
+  id: string;
+  output_id: string;
+  output_title: string;
+  release_id: string;
+  delta_id: string;
+  page_id: string;
+  severity: "high" | "medium" | "low";
+  status: "open" | "marked_valid" | "dismissed";
+  valid_reason: string;
+  created_at: string;
+};
+
+export type ChannelVariant = {
+  id: string;
+  output_id: string;
+  release_id: string;
+  channel: "wechat_official_account" | "markdown_blog" | "weibo";
+  title: string;
+  body: string;
+  status: string;
+  preflight: { passed?: boolean; issues?: string[]; checked_at?: string };
+  approval: { account_label?: string; approved_at?: string; published_manually_at?: string };
+  updated_at: string;
+};
+
+export type CreatorProfile = {
+  enabled: boolean;
+  identity: string;
+  channels: string[];
+  audiences: string[];
+  voice: string;
+  language: string;
+  daily_ideas: {
+    enabled: boolean;
+    display_window: string;
+    max_items: number;
+    allow_history_synthesis: boolean;
+    excluded_topics: string[];
+  };
+};
+
+export type DeliveryChannel = {
+  id: string;
+  name: string;
+  adapter: "webhook" | "smtp" | "private_rss" | "daily_markdown";
+  template: "feishu" | "wecom" | "dingtalk" | "slack" | "generic";
+  config: Record<string, unknown>;
+  privacy: "summary" | "full" | "generic_only";
+  enabled: boolean;
+  token: string | null;
+  consecutive_failures: number;
+};
+
+export type Connector = {
+  id: string;
+  name: string;
+  adapter: "markdown" | "obsidian" | "astrawiki";
+  scope_ref: string;
+  status: string;
+  last_probe_at: string | null;
+  last_scan_at: string | null;
+  last_error: string | null;
+};
+
+export type ProviderPreset = {
+  id: string;
+  name: string;
+  provider: string;
+  protocol: "openai" | "anthropic" | "ollama";
+  base_url: string;
+  default_env: string;
+};
+
+export type EnvKeyInfo = {
+  name: string;
+  masked: string;
+};
+
+export type ModelPoolEntry = {
+  uid: string;
+  label: string;
+  model_id: string;
+  provider: string;
+  protocol: "openai" | "anthropic" | "ollama";
+  base_url: string;
+  api_key_env: string;
+  api_key_configured?: boolean;
+  api_key_masked?: string;
+  new_api_key?: string;
+  is_private_boundary: boolean;
+  max_output_tokens: number;
+  timeout_seconds: number;
+  enabled: boolean;
+};
+
+export type ModelPoolResponse = {
+  models: ModelPoolEntry[];
+  active_model_uid: string;
+  revision_id: string;
+  presets: ProviderPreset[];
+  available_envs: EnvKeyInfo[];
+  env_base_url: string;
+};
+
+export type ModelTestResult = {
+  ok: boolean;
+  uid?: string;
+  latency_ms?: number;
+  reply_preview?: string;
+  error?: string;
+};
+
+export type FigureItem = {
+  name: string;
+  path: string;
+  size: number;
+};
+
+export type StudioChatMessage = {
+  id: string;
+  output_id: string;
+  role: "user" | "assistant";
+  content: string;
+  model: string;
+  duration_ms: number;
+  created_at: string;
+};
+
+export type DiffRow = {
+  op: string;
+  ln_a: number | null;
+  ln_b: number | null;
+  a: string;
+  b: string;
+};
+
+export type TavilyKeySlot = {
+  index: number;
+  fingerprint: string;
+  masked: string;
+  source: string;
+  status: "available" | "jailed";
+  is_active: boolean;
+  jailed_month: string;
+  jailed_until: string;
+  reason: string;
+  last_used_at: string;
+};
+
+export type TavilyPoolStatus = {
+  current_month: string;
+  next_reset_at: string;
+  total_keys: number;
+  available_keys: number;
+  jailed_keys: number;
+  active_fingerprint: string;
+  endpoint: string;
+  enabled: boolean;
+  daily_search_cap: number;
+  keys: TavilyKeySlot[];
+};
+
+export type DomainDocTypeConfig = {
+  id: string;
+  label: string;
+  rubric: string;
+};
+
+export type DomainPolicyConfig = {
+  positive_gate_mode: "broad_sources" | "all" | "off";
+  broad_source_patterns: string[];
+  min_relevance: number;
+  min_depth: number;
+  dedup_threshold: number;
+  max_per_source_in_briefing: number;
+  drop_routine_signals: boolean;
+  academic_engine: "auto" | "pubmed" | "arxiv" | "both" | "none";
+  audit_pass_score: number;
+  audit_weights: {
+    accuracy: number;
+    rigor: number;
+    depth: number;
+    clarity: number;
+  };
+  doc_types: DomainDocTypeConfig[];
+};
+
+export type DomainPromptsConfig = {
+  high_keywords: string[];
+  exclude_keywords: string[];
+  generated_for_domains: string[];
+  prompts: {
+    source_discovery: string;
+    digest_filter: string;
+    deep_intel?: string;
+    studio_coauthor: string;
+    audit_rubric: string;
+    visual_director?: string;
+  };
+  policy?: DomainPolicyConfig;
+};
+
+export type CatalogDomain = {
+  id: string;
+  name: string;
+  keywords: string[];
+  source_count: number;
+};
+
+export type SignalClusterMember = {
+  cluster_id: string;
+  is_primary: number;
+  candidate_id: string;
+  source_id: string;
+  title: string;
+  url: string;
+  published_at: string | null;
+  seen_at: string;
+  excerpt: string;
+  source_title: string;
+  adapter: FeedSource["adapter"];
+};
+
+export type ScoreBreakdown = {
+  quality: number;
+  taste: number;
+  vault: number;
+  anchor: number;
+  freshness: number;
+  matched_concepts?: string[];
+  suppressed_concepts?: string[];
+  evidence_level?: "primary" | "secondary" | "noise";
+  topic_branch?: string;
+  knowledge_delta?: "new_evidence" | "data_update" | "counter_evidence" | "routine";
+};
+
+export type SignalCluster = {
+  id: string;
+  cluster_key: string;
+  day: string;
+  domain: string;
+  title: string;
+  summary: string;
+  signal_type: string;
+  why_you: string;
+  metrics: string[];
+  depth: number;
+  relevance: number;
+  novelty: number;
+  score: number;
+  score_breakdown?: ScoreBreakdown;
+  evidence_level?: "primary" | "secondary" | "noise";
+  topic_branch?: string;
+  knowledge_delta?: "new_evidence" | "data_update" | "counter_evidence" | "routine";
+  tier: "T0" | "T1" | "T2" | "T3";
+  is_exploration: boolean;
+  matched_probes: { id: string; text: string; public_query: string }[];
+  conflict_page_id: string | null;
+  conflict_summary: string;
+  kept_item_id: string | null;
+  user_verdict: "useful" | "known" | "too_shallow" | "irrelevant" | null;
+  members: SignalClusterMember[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type BriefingFunnel = {
+  scanned_sources: number;
+  raw_candidates: number;
+  filtered_count: number;
+  noise_filtered_pct: number;
+  distilled_count: number;
+};
+
+export type BriefingIdea = {
+  id: string;
+  title: string;
+  reason: string;
+  cluster_id: string;
+  domain: string;
+};
+
+export type DailyBriefingResponse = {
+  day: string;
+  funnel: BriefingFunnel;
+  synthesis: string;
+  generated_at: string;
+  model_uid: string;
+  signals: SignalCluster[];
+  ideas: BriefingIdea[];
+  domain_counts: Record<string, number>;
+  probes: QuestionProbe[];
+  high_priority_inbox: {
+    items: InboxEntry[];
+    total: number;
+    snoozed_count: number;
+  };
+  taste_revision: number;
+};
+
+export type TasteTopic = {
+  name: string;
+  affinity: number;
+  depth_floor: number;
+  depth_label: string;
+  trend: "up" | "down" | "flat";
+  known_count?: number;
+};
+
+export type EditorialRule = {
+  id: string;
+  polarity: "prefer" | "suppress";
+  text: string;
+  evidence: string;
+  locked: boolean;
+};
+
+export type TasteDelta = {
+  action: string;
+  target: string;
+  effect: string;
+  at: string;
+};
+
+export type TasteModel = {
+  revision: number;
+  computed_at: string;
+  signal_count_30d: number;
+  exploration_quota: number;
+  topics: TasteTopic[];
+  concept_weights?: Record<string, { pos: number; neg: number; score: number; updated_at?: string }>;
+  signal_type_weights?: Record<string, { pos: number; neg: number; score: number }>;
+  editorial_rules: EditorialRule[];
+  active_anchors: string[];
+  recent_deltas: TasteDelta[];
+};
+
+export type SourceHealthItem = {
+  source_id: string;
+  title: string;
+  domain: string;
+  recent_candidates_8w: number;
+  usage_score: number;
+  locked: boolean;
+  low_freq_protected: boolean;
+  evaluation_status: string;
+  captured_30d: number;
+  selected_30d: number;
+  adopted_30d: number;
+  shallow_30d: number;
+  snr_pct: number | null;
+  recommendation: "core" | "healthy" | "protected" | "throttle";
+};
+
+export type RadarClustersResponse = {
+  clusters: SignalCluster[];
+  queue_counts: {
+    total_candidates: number;
+    filtered: number;
+    needs_excerpt: number;
+  };
+};
+
+export type ReaderChatMessage = {
+  id: string;
+  target_type: "item" | "knowledge_page";
+  target_id: string;
+  role: "user" | "assistant";
+  content: string;
+  model: string;
+  duration_ms: number;
+  created_at: string;
+};
+
+export type ResearchChatCitation = {
+  index: number;
+  target_type: "knowledge_page" | "item";
+  id: string;
+  page_id: string;
+  source_item_id: string;
+  title: string;
+  domain: string;
+  trust_tier: string;
+  excerpt: string;
+};
+
+export type ResearchChatSession = {
+  id: string;
+  title: string;
+  scope_domain: string;
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ResearchChatMessage = {
+  id: string;
+  session_id: string;
+  role: "user" | "assistant";
+  content: string;
+  citations: ResearchChatCitation[];
+  model: string;
+  duration_ms: number;
+  created_at: string;
+};
+
+export type WeChatMPConfig = {
+  enabled: boolean;
+  app_id: string;
+  author: string;
+  default_thumb_media_id: string;
+  need_open_comment: number;
+  only_fans_can_comment: number;
+  secret_configured: boolean;
+  secret_masked: string;
+  revision_id: string;
+  updated_at: string | null;
+};
+
+export type UnifiedVaultDoc = {
+  id: string;
+  target_type: "knowledge_page" | "item";
+  source_item_id?: string | null;
+  revision_id?: string | null;
+  title: string;
+  domain: string;
+  topics?: string[];
+  summary: string;
+  status: string;
+  trust_tier: "human_verified" | "ai_anchored" | "archived_vault";
+  visibility: "public_source" | "local_only";
+  filename?: string;
+  media_type?: string;
+  usage: {
+    output_count: number;
+    answer_count: number;
+    mcp_count: number;
+  };
+  updated_at: string;
+  curation?: ItemCuration;
+};
+
+export type RelatedDoc = {
+  id: string;
+  target_type: "knowledge_page" | "item";
+  source_item_id?: string | null;
+  title: string;
+  domain: string;
+  topics?: string[];
+  summary: string;
+  trust_tier: "human_verified" | "ai_anchored" | "archived_vault";
+  visibility: "public_source" | "local_only";
+  score: number;
+  shared_concepts: string[];
+  reason: string;
+  updated_at: string;
+};
+
+export type ColumnSubtopicDoc = {
+  id: string;
+  page_id?: string | null;
+  title: string;
+  summary: string;
+  trust_tier?: "human_verified" | "ai_anchored" | "archived_vault";
+};
+
+export type ColumnSubtopic = {
+  id: string;
+  domain: string;
+  title: string;
+  angle: string;
+  angle_type?: string;
+  lead_title?: string;
+  readiness_label?: string;
+  concepts: string[];
+  doc_count: number;
+  anchored_count: number;
+  recent_count: number;
+  score: number;
+  doc_type: "tech_doc" | "comparison";
+  docs: ColumnSubtopicDoc[];
+};
+
+export type VaultTopicCluster = {
+  domain: string;
+  is_archive?: boolean;
+  count: number;
+  anchored_count?: number;
+  l3_count?: number;
+  recent_count?: number;
+  recommended_title?: string;
+  top_concepts: string[];
+  subtopics?: ColumnSubtopic[];
+  sample_docs: ColumnSubtopicDoc[];
+};
+
+export type OutputDocType = string;
+
+export type OutputBrief = {
+  output_id: string;
+  doc_type: OutputDocType;
+  question: string;
+  audience: string;
+  falsifier_and_gaps: string;
+  updated_at: string;
+};
+
+export type AuditIssue = {
+  severity: "block" | "revise";
+  section: string;
+  quote: string;
+  problem: string;
+  fix_action: string;
+};
+
+export type MissingEvidence = {
+  gap: string;
+  suggested_query: string;
+};
+
+export type DeepIntelFinding = {
+  id: string;
+  target_type: "branch" | "output";
+  target_id: string;
+  target_title: string;
+  domain: string;
+  title: string;
+  url: string;
+  source: string;
+  published_at: string | null;
+  impact: "new_evidence" | "gap_fill" | "data_update" | "counter_evidence";
+  evidence_level: "primary" | "secondary";
+  key_params: string;
+  summary: string;
+  why_relevant: string;
+  suggested_action: string;
+  status: "new" | "kept" | "dismissed";
+  created_at: string;
+};
+
+export type VisualSuggestion = {
+  title: string;
+  target_section: string;
+  rationale: string;
+  diagram_type: string;
+  mermaid_code: string;
+};

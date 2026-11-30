@@ -1,0 +1,317 @@
+import { useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import {
+  Compass,
+  Home,
+  Inbox,
+  Layers,
+  Menu,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PenLine,
+  Search,
+  Settings,
+  Sparkles,
+  Sun,
+  X,
+} from "lucide-react";
+import type { WorkspaceRoute } from "./routes";
+import "./shell.css";
+
+export type { WorkspaceRoute } from "./routes";
+
+const routes = [
+  { id: "today", label: "今日简报", icon: Home },
+  { id: "discover", label: "雷达", icon: Compass },
+  { id: "library", label: "智库", icon: Layers },
+  { id: "outputs", label: "工坊", icon: PenLine },
+] as const;
+
+const PHONE = "(max-width: 760px)";
+const TABLET = "(max-width: 1100px)";
+const SIDEBAR_PREF = "mica-sidebar-collapsed";
+
+function readSidebarPreference(): boolean | null {
+  try {
+    const stored = localStorage.getItem(SIDEBAR_PREF);
+    return stored === "true" ? true : stored === "false" ? false : null;
+  } catch {
+    return null;
+  }
+}
+
+export function WorkspaceShell({
+  route,
+  light,
+  inboxCount,
+  tasteRevision,
+  openSearch,
+  openTaste,
+  openSettings,
+  toggleTheme,
+  children,
+}: {
+  route: WorkspaceRoute;
+  light: boolean;
+  inboxCount: number;
+  tasteRevision?: number;
+  openSearch: () => void;
+  openTaste: () => void;
+  openSettings: () => void;
+  toggleTheme: () => void;
+  children: ReactNode;
+}) {
+  const [preference, setPreference] = useState(readSidebarPreference);
+  const [tablet, setTablet] = useState(() => window.matchMedia(TABLET).matches);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const sidebar = useRef<HTMLElement>(null);
+  const drawerTrigger = useRef<HTMLButtonElement>(null);
+  const drawerClose = useRef<HTMLButtonElement>(null);
+  const main = useRef<HTMLElement>(null);
+  const collapsed = preference ?? tablet;
+
+  useEffect(() => {
+    const width = window.matchMedia(TABLET);
+    const update = () => setTablet(width.matches);
+    update();
+    width.addEventListener("change", update);
+    return () => width.removeEventListener("change", update);
+  }, []);
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const screen = window.matchMedia(PHONE);
+    const trigger = drawerTrigger.current;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    drawerClose.current?.focus();
+    const handleResize = () => { if (!screen.matches) setDrawerOpen(false); };
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setDrawerOpen(false);
+      }
+      if (event.key !== "Tab" || !sidebar.current) return;
+      const controls = [...sidebar.current.querySelectorAll<HTMLElement>("a[href], button:not(:disabled)")]
+        .filter((control) => control.getClientRects().length > 0);
+      const first = controls[0];
+      const last = controls.at(-1);
+      if (event.shiftKey && document.activeElement === first && last) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last && first) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    screen.addEventListener("change", handleResize);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      screen.removeEventListener("change", handleResize);
+      document.removeEventListener("keydown", handleKey);
+      document.body.style.overflow = overflow;
+      if (screen.matches) trigger?.focus();
+    };
+  }, [drawerOpen]);
+
+  const toggleSidebar = () => {
+    const next = !collapsed;
+    setPreference(next);
+    try {
+      localStorage.setItem(SIDEBAR_PREF, String(next));
+    } catch {
+      // 浏览器限制存储时，本次会话仍保留侧栏状态。
+    }
+  };
+
+  const launch = (action: () => void) => {
+    setDrawerOpen(false);
+    action();
+  };
+  const sidebarLabel = collapsed ? "展开侧栏" : "收起侧栏";
+  const themeLabel = light ? "切换深色主题" : "切换浅色主题";
+  const searchKey = /Mac/i.test(navigator.platform) ? "⌘K" : "Ctrl K";
+
+  return (
+    <div className="workspace-shell" data-sidebar-collapsed={collapsed} data-drawer-open={drawerOpen}>
+      {drawerOpen && (
+        <div className="workspace-drawer-shade" aria-hidden="true" onClick={() => setDrawerOpen(false)} />
+      )}
+      <aside
+        id="workspace-sidebar"
+        className="workspace-sidebar"
+        ref={sidebar}
+        aria-label="工作区导航"
+        role={drawerOpen ? "dialog" : undefined}
+        aria-modal={drawerOpen || undefined}
+      >
+        <div className="workspace-sidebar-head">
+          <a href="#today" className="workspace-sidebar-brand" aria-label="Mica 首页" onClick={() => setDrawerOpen(false)}>
+            <span className="workspace-sidebar-mark" aria-hidden="true">m.</span>
+            <span className="workspace-sidebar-brand-name">Mica</span>
+          </a>
+          <button
+            type="button" className="workspace-sidebar-toggle workspace-icon" aria-label={sidebarLabel} title={sidebarLabel}
+            aria-expanded={!collapsed} aria-controls="workspace-main-nav" onClick={toggleSidebar}
+          >
+            {collapsed ? <PanelLeftOpen size={17} aria-hidden="true" /> : <PanelLeftClose size={17} aria-hidden="true" />}
+          </button>
+          <button type="button" className="workspace-drawer-close workspace-icon" ref={drawerClose}
+            aria-label="关闭导航" onClick={() => setDrawerOpen(false)}>
+            <X size={20} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="workspace-sidebar-scroll">
+          <button type="button" className="workspace-side-item workspace-side-search" onClick={() => launch(openSearch)}
+            aria-current={route === "search" ? "page" : undefined}
+            aria-label="AI 对话与检索" title={`AI 对话与检索 · ${searchKey}`} aria-keyshortcuts="Control+K Meta+K">
+            <Search size={18} aria-hidden="true" />
+            <span className="workspace-side-label">对话与搜索</span>
+            <kbd className="workspace-side-shortcut">{searchKey}</kbd>
+          </button>
+          <nav id="workspace-main-nav" className="workspace-side-nav" aria-label="工作空间">
+            {routes.map(({ id, label, icon: Icon }) => (
+              <a key={id} href={`#${id}`} className="workspace-side-item" aria-label={label} title={label}
+                aria-current={route === id ? "page" : undefined} onClick={() => setDrawerOpen(false)}>
+                <Icon size={19} aria-hidden="true" />
+                <span className="workspace-side-label">{label}</span>
+              </a>
+            ))}
+          </nav>
+        </div>
+
+        <div className="workspace-sidebar-tools" role="group" aria-label="工作区工具">
+          <button
+            type="button"
+            className="workspace-side-item"
+            onClick={() => launch(openTaste)}
+            aria-label="AI 认知画像"
+            title={`AI 认知画像${tasteRevision ? ` v${tasteRevision}` : ""}`}
+          >
+            <Sparkles size={19} aria-hidden="true" />
+            <span className="workspace-side-label">认知画像</span>
+            {tasteRevision ? (
+              <span className="workspace-side-count" aria-hidden="true">v{tasteRevision}</span>
+            ) : null}
+          </button>
+          <a href="#inbox" className="workspace-side-item" onClick={() => setDrawerOpen(false)}
+            aria-current={route === "inbox" ? "page" : undefined}
+            aria-label={`待办 ${inboxCount} 项`} title={`待办 ${inboxCount} 项`}>
+            <Inbox size={19} aria-hidden="true" />
+            <span className="workspace-side-label">待办</span>
+            {inboxCount > 0 && <span className="workspace-side-count" aria-hidden="true">{inboxCount > 99 ? "99+" : inboxCount}</span>}
+          </a>
+          <button type="button" className="workspace-side-item" onClick={() => launch(openSettings)} aria-label="设置" title="设置"
+            aria-current={route === "settings" ? "page" : undefined}>
+            <Settings size={19} aria-hidden="true" />
+            <span className="workspace-side-label">设置</span>
+          </button>
+          <button type="button" className="workspace-side-item" onClick={toggleTheme} aria-label={themeLabel} title={themeLabel}>
+            {light ? <Moon size={19} aria-hidden="true" /> : <Sun size={19} aria-hidden="true" />}
+            <span className="workspace-side-label">{light ? "深色主题" : "浅色主题"}</span>
+          </button>
+        </div>
+      </aside>
+
+      <div className="workspace-content" inert={drawerOpen}>
+        <a href="#workspace-content" className="workspace-skip" onClick={(event) => {
+          event.preventDefault();
+          main.current?.focus();
+        }}>跳到正文</a>
+        <header className="v5-topbar">
+          <div className="v5-topbar-left">
+            <a href="#today" className="v5-topbar-brand-link" aria-label="Mica 首页">
+              <span className="workspace-sidebar-mark" aria-hidden="true">m.</span>
+              <span className="v5-topbar-brand">mica</span>
+            </a>
+            <span className="v5-topbar-sub">Personal AI Think Tank · 让知识主动到来，创造价值</span>
+          </div>
+          <nav className="v5-topbar-nav" aria-label="主工作台">
+            {routes.map(({ id, label }) => (
+              <a key={id} href={`#${id}`} aria-current={route === id ? "page" : undefined}>
+                {label}
+              </a>
+            ))}
+          </nav>
+          <div className="v5-topbar-tools">
+            <button
+              type="button"
+              className="v5-search-pill"
+              aria-current={route === "search" ? "page" : undefined}
+              onClick={openSearch}
+            >
+              <Search size={14} aria-hidden="true" />
+              <span>AI 对话与检索</span>
+              <kbd>{searchKey}</kbd>
+            </button>
+            <button type="button" className="v5-taste-pill" onClick={openTaste}>
+              <Sparkles size={13} aria-hidden="true" />
+              <span>认知画像{tasteRevision ? ` v${tasteRevision}` : ""}</span>
+            </button>
+            <a
+              href="#inbox"
+              className="v5-topbar-icon"
+              aria-current={route === "inbox" ? "page" : undefined}
+              aria-label={`待办 ${inboxCount} 项`}
+              title={`待办 ${inboxCount} 项`}
+            >
+              <Inbox size={16} aria-hidden="true" />
+              {inboxCount > 0 && (
+                <span className="v5-topbar-badge" aria-hidden="true">
+                  {inboxCount > 99 ? "99+" : inboxCount}
+                </span>
+              )}
+            </a>
+            <button
+              type="button"
+              className="v5-topbar-icon"
+              onClick={openSettings}
+              aria-current={route === "settings" ? "page" : undefined}
+              aria-label="设置"
+              title="设置"
+            >
+              <Settings size={16} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="v5-topbar-icon"
+              onClick={toggleTheme}
+              aria-label={themeLabel}
+              title={themeLabel}
+            >
+              {light ? <Moon size={16} aria-hidden="true" /> : <Sun size={16} aria-hidden="true" />}
+            </button>
+          </div>
+        </header>
+        <header className="workspace-phone-bar">
+          <button type="button" className="workspace-icon" ref={drawerTrigger} aria-label="打开导航"
+            aria-expanded={drawerOpen} aria-controls="workspace-sidebar" onClick={() => setDrawerOpen(true)}>
+            <Menu size={22} aria-hidden="true" />
+          </button>
+          <span className="workspace-phone-brand">mica · 智库</span>
+          <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+            <button type="button" className="v5-taste-pill" style={{ padding: "4px 9px", fontSize: 11.5 }} onClick={openTaste}>
+              <Sparkles size={12} aria-hidden="true" /> 画像
+            </button>
+            <button type="button" className="workspace-icon" aria-label="全局检索" onClick={openSearch}>
+              <Search size={20} aria-hidden="true" />
+            </button>
+          </div>
+        </header>
+        <main id="workspace-content" className="workspace-main" tabIndex={-1} ref={main}>
+          {children}
+        </main>
+        <nav className="v5-mobile-bottom" aria-label="移动端主导航">
+          {routes.map(({ id, label, icon: Icon }) => (
+            <a key={id} href={`#${id}`} aria-current={route === id ? "page" : undefined}>
+              <Icon size={19} aria-hidden="true" />
+              <span>{label === "今日简报" ? "头条" : label}</span>
+            </a>
+          ))}
+        </nav>
+      </div>
+    </div>
+  );
+}

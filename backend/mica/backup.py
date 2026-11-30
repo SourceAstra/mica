@@ -1,0 +1,286 @@
+"""本地工作区一致性备份；不启动应用，不修改来源工作区。
+
+归档含 SQLite online backup 快照及全部有效 CAS 对象，包括历史与未引用对象。
+归档可能包含私材；仅写用户指定本地路径，不提供外发能力。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+import tempfile
+import time
+import zipfile
+from contextlib import closing
+from pathlib import Path
+
+DEFAULT_DATA = Path(__file__).resolve().parents[2] / "workspace-data"
+FORMAT = "mica.workspace-backup/1"
+MAX_FILES = 100_000
+MAX_BYTES = 20 * 1024**3
+MAX_MANIFEST = 32 * 1024**2
+DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+OBJECT = re.compile(r"objects/sha256/([0-9a-f]{2})/([0-9a-f]{62})\Z")
+REFERENCES = {
+    "items": ("source_hash",),
+    "item_revisions": ("text_hash",),
+    "output_revisions": ("body_hash",),
+    "knowledge_revisions": ("body_hash",),
+    "studio_audits": ("object_hash",),
+    "studio_releases": ("object_hash",),
+}
+
+
+class BackupError(Exception):
+    pass
+
+
+def _safe_path(path: Path) -> Path:
+    path = Path(os.path.abspath(path))
+    for part in (path, *path.parents):
+        if part.is_symlink():
+            raise BackupError("路径及其父目录不得为符号链接")
+    return path
+
+
+def _hash(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _connect(path: Path):
+    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)
+    db.execute("PRAGMA trusted_schema=OFF")
+    return db
+
+
+def _check_database(path: Path, digests: set[str]) -> None:
+    with closing(_connect(path)) as db:
+        try:
+            if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise BackupError("SQLite 完整性校验失败")
+            if db.execute("PRAGMA foreign_key_check").fetchone():
+                raise BackupError("SQLite 引用完整性校验失败")
+            if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+                raise BackupError("工作区数据库版本不受支持")
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"items", "item_revisions", "outputs", "output_revisions"} <= tables:
+                raise BackupError("归档不含完整工作区主表")
+            for table, columns in REFERENCES.items():
+                if table not in tables:
+                    continue
+                actual = {row[1] for row in db.execute(f'PRAGMA table_info("{table}")')}
+                if not set(columns) <= actual:
+                    raise BackupError(f"工作区表结构不兼容：{table}")
+                for column in columns:
+                    for (digest,) in db.execute(f'SELECT DISTINCT "{column}" FROM "{table}"'):
+                        if not isinstance(digest, str) or not DIGEST.fullmatch(digest) or digest not in digests:
+                            raise BackupError(f"CAS 引用缺失或无效：{table}.{column}")
+            # 历史元数据中的原始资料摘要也是不可变对象引用。
+            for table in ("item_revisions", "knowledge_revisions"):
+                if table not in tables:
+                    continue
+                for (raw,) in db.execute(f'SELECT metadata FROM "{table}"'):
+                    metadata = json.loads(raw)
+                    digest = metadata.get("source_sha256")
+                    if not isinstance(digest, str) or digest not in digests:
+                        raise BackupError(f"历史原始资料对象缺失：{table}")
+        except (sqlite3.Error, ValueError, TypeError, AttributeError) as exc:
+            raise BackupError("工作区数据库结构或元数据无效") from exc
+
+
+def _inventory(data: Path) -> dict[str, Path]:
+    root = _safe_path(data / "objects" / "sha256")
+    if not root.is_dir():
+        raise BackupError("CAS 对象目录不存在")
+    files = {}
+    for prefix in root.iterdir():
+        if prefix.is_symlink() or not prefix.is_dir() or not re.fullmatch(r"[0-9a-f]{2}", prefix.name):
+            raise BackupError("CAS 目录含非规范路径")
+        for path in prefix.iterdir():
+            if path.name.startswith(".pending-") and not path.is_symlink():
+                continue  # 原子安装前的临时文件不属于持久 CAS。
+            if path.is_symlink() or not path.is_file() or not re.fullmatch(r"[0-9a-f]{62}", path.name):
+                raise BackupError("CAS 目录含非规范对象；请在写入结束后重试")
+            files[path.relative_to(data).as_posix()] = path
+            if len(files) >= MAX_FILES:
+                raise BackupError("归档对象数量超过上限")
+    return files
+
+
+def create(archive: Path, data_dir: Path = DEFAULT_DATA) -> dict:
+    data, archive = _safe_path(data_dir), _safe_path(archive)
+    source = _safe_path(data / "runtime.sqlite")
+    if not source.is_file() or archive.exists():
+        raise BackupError("工作区数据库不存在，或归档目标已存在")
+    if not archive.parent.is_dir():
+        raise BackupError("归档父目录不存在")
+    with tempfile.TemporaryDirectory(prefix=".mica-backup-", dir=archive.parent) as temp_name:
+        temp = Path(temp_name)
+        snapshot = temp / "runtime.sqlite"
+        started = time.monotonic()
+        def progress(status, remaining, total):
+            if time.monotonic() - started > 120:
+                raise BackupError("数据库备份超过120秒，请稍后重试")
+        source_db, target_db = _connect(source), sqlite3.connect(snapshot)
+        try:
+            source_db.backup(target_db, pages=256, progress=progress, sleep=0.1)
+        finally:
+            target_db.close()
+            source_db.close()
+        files = {"runtime.sqlite": snapshot, **_inventory(data)}
+        manifest_files = {}
+        total = 0
+        for name, path in files.items():
+            size, digest = path.stat().st_size, _hash(path)
+            total += size
+            if total > MAX_BYTES:
+                raise BackupError("归档超过20 GiB上限")
+            match = OBJECT.fullmatch(name)
+            if match and digest != "".join(match.groups()):
+                raise BackupError("CAS 对象内容摘要不匹配")
+            manifest_files[name] = {"size": size, "sha256": digest}
+        _check_database(snapshot, {"".join(OBJECT.fullmatch(name).groups()) for name in files if OBJECT.fullmatch(name)})
+        manifest = {"format": FORMAT, "files": manifest_files, "scope": "sqlite-snapshot-and-all-valid-cas", "private": True}
+        encoded = json.dumps(manifest, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        if len(encoded) > MAX_MANIFEST:
+            raise BackupError("归档清单超过上限")
+        staged = temp / "archive.zip"
+        with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as bundle:
+            bundle.writestr("manifest.json", encoded)
+            for name, path in files.items():
+                bundle.write(path, name)
+        os.chmod(staged, 0o600)
+        _validate(staged, temp / "verification")
+        with staged.open("rb") as stream:
+            os.fsync(stream.fileno())
+        os.link(staged, archive)  # 排他发布，拒绝覆盖既有归档。
+        _sync(archive.parent)
+    return {"archive": str(archive), "files": len(files), "bytes": total}
+
+
+def _sync(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _validate(archive: Path, stage: Path) -> dict:
+    stage.mkdir(mode=0o700)
+    try:
+        with zipfile.ZipFile(archive) as bundle:
+            entries = bundle.infolist()
+            names = [entry.filename for entry in entries]
+            if len(names) != len(set(names)) or len(names) > MAX_FILES + 1 or "manifest.json" not in names:
+                raise BackupError("归档文件清单重复、缺失或超过上限")
+            if bundle.getinfo("manifest.json").file_size > MAX_MANIFEST:
+                raise BackupError("归档清单超过上限")
+            manifest = json.loads(bundle.read("manifest.json"))
+            if not isinstance(manifest, dict) or manifest.get("format") != FORMAT or not isinstance(manifest.get("files"), dict):
+                raise BackupError("归档格式或版本不受支持")
+            files = manifest["files"]
+            if set(names) != {"manifest.json", *files} or "runtime.sqlite" not in files:
+                raise BackupError("归档内容与清单不一致")
+            total = 0
+            digests = set()
+            for entry in entries:
+                mode = entry.external_attr >> 16
+                if entry.flag_bits & 1 or entry.is_dir() or stat.S_ISLNK(mode) or (stat.S_IFMT(mode) not in (0, stat.S_IFREG)):
+                    raise BackupError("归档包含不支持的路径或文件类型")
+                name = entry.filename
+                if name == "manifest.json":
+                    continue
+                match = OBJECT.fullmatch(name)
+                if name != "runtime.sqlite" and match is None:
+                    raise BackupError("归档包含未经允许的路径")
+                record = files[name]
+                if not isinstance(record, dict) or type(record.get("size")) is not int or record["size"] < 0 or not isinstance(record.get("sha256"), str) or not DIGEST.fullmatch(record["sha256"]) or record["size"] != entry.file_size:
+                    raise BackupError("归档文件描述无效")
+                total += entry.file_size
+                if total > MAX_BYTES:
+                    raise BackupError("归档超过20 GiB上限")
+                target = stage / name
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                digest, size = hashlib.sha256(), 0
+                with bundle.open(entry) as source, target.open("xb") as output:
+                    os.chmod(target, 0o600)
+                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                        size += len(chunk)
+                        if size > record["size"]:
+                            raise BackupError("归档展开大小超过清单")
+                        digest.update(chunk)
+                        output.write(chunk)
+                    output.flush()
+                    os.fsync(output.fileno())
+                if size != record["size"] or digest.hexdigest() != record["sha256"]:
+                    raise BackupError("归档文件摘要校验失败")
+                if match:
+                    if digest.hexdigest() != "".join(match.groups()):
+                        raise BackupError("CAS 路径与对象摘要不一致")
+                    digests.add(digest.hexdigest())
+            _check_database(stage / "runtime.sqlite", digests)
+            for directory, _, _ in os.walk(stage, topdown=False):
+                _sync(Path(directory))
+            return {"format": FORMAT, "files": len(files), "bytes": total}
+    except (zipfile.BadZipFile, ValueError, TypeError, KeyError, RuntimeError, RecursionError) as exc:
+        raise BackupError("归档损坏、清单无效或解压校验失败") from exc
+
+
+def verify(archive: Path) -> dict:
+    archive = _safe_path(archive)
+    with tempfile.TemporaryDirectory(prefix="mica-verify-") as directory:
+        return _validate(archive, Path(directory) / "verified")
+
+
+def restore(archive: Path, new_dir: Path) -> dict:
+    archive, target = _safe_path(archive), _safe_path(new_dir)
+    if target.exists() or not target.parent.is_dir():
+        raise BackupError("恢复目标必须为不存在的新目录，且父目录须存在")
+    with tempfile.TemporaryDirectory(prefix=".mica-restore-", dir=target.parent) as directory:
+        stage = Path(directory) / "verified"
+        result = _validate(archive, stage)
+        target.mkdir(mode=0o700)  # 全部校验通过后才排他占用目标。
+        try:
+            os.replace(stage, target)
+        except BaseException:
+            target.rmdir()
+            raise
+        _sync(target.parent)
+    return {**result, "data_dir": str(target)}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="本地工作区备份、校验与恢复；归档含私有资料，请自行安全保管")
+    parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("create", "verify", "restore"):
+        command = commands.add_parser(name)
+        command.add_argument("archive", type=Path)
+        command.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS)
+        if name == "restore":
+            command.add_argument("new_dir", type=Path)
+    args = parser.parse_args()
+    try:
+        if args.command == "create":
+            result = create(args.archive, args.data_dir)
+        elif args.command == "verify":
+            result = verify(args.archive)
+        else:
+            result = restore(args.archive, args.new_dir)
+    except (BackupError, OSError, sqlite3.Error) as exc:
+        parser.exit(1, f"备份操作失败：{exc}\n")
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

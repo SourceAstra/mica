@@ -1,0 +1,13 @@
+[project]
+name = "mica"
+version = "0.1.0"
+description = "Mica Personal Knowledge Workspace"
+requires-python = ">=3.12"
+dependencies = [
+  "starlette",
+  "uvicorn",
+  "python-multipart",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]

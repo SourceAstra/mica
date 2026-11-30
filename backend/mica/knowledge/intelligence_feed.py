@@ -1,0 +1,292 @@
+"""按收录日与来源读取得到公开情报和处理队列。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from .intelligence import BRIEF_READY_SQL
+from .output_language import read_value as read_output_language
+from .workspace import WorkspaceError
+
+PAGE_SIZE = 40
+_VIEWS = ("intelligence", "pending", "needs_excerpt", "filtered")
+_ENTRIES = f"""
+    WITH entries AS (
+        SELECT c.id,c.source_id,c.title,c.url,c.published_at,c.seen_at,c.excerpt,c.excerpt_kind,
+               s.title AS source_title,s.domain,s.adapter,
+               COALESCE(f.decision,'pending') AS status,f.reason,f.screened_at,f.model_uid,f.score_json,
+               CASE WHEN f.decision='selected' AND {BRIEF_READY_SQL} THEN f.brief_json END AS brief_json,
+               a.attempts AS excerpt_attempts,a.next_attempt_at AS excerpt_retry_at,
+               a.last_attempt_at AS excerpt_attempted_at,a.error AS excerpt_error,a.exhausted AS excerpt_exhausted,
+               CASE
+                   WHEN f.decision='filtered' THEN 'filtered'
+                   WHEN c.excerpt='' THEN 'needs_excerpt'
+                   WHEN {BRIEF_READY_SQL} THEN 'intelligence'
+                   ELSE 'pending'
+               END AS reader_view
+        FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id
+        LEFT JOIN discovery_screenings f
+            ON f.candidate_id=c.id AND f.material_revision=c.material_revision
+        LEFT JOIN discovery_excerpt_attempts a ON a.candidate_id=c.id AND c.excerpt=''
+        WHERE (:domain='' OR s.domain=:domain) AND (:source_id='' OR c.source_id=:source_id)
+          AND (:start='' OR (c.seen_at>=:start AND c.seen_at<:end))
+          AND (:query='' OR instr(lower(c.title || ' ' || s.title || ' ' || c.excerpt
+                                        || ' ' || COALESCE(json_extract(f.brief_json,'$.title'),'')
+                                        || ' ' || COALESCE(json_extract(f.brief_json,'$.summary'),'')
+                                        || ' ' || COALESCE(json_extract(f.brief_json,'$.topic'),'')), lower(:query))>0)
+    ), ranked AS (
+        SELECT *, ROW_NUMBER() OVER (
+            PARTITION BY reader_view,domain,CASE WHEN reader_view='intelligence' THEN url ELSE id END
+            ORDER BY (excerpt_kind='search'),seen_at DESC,id DESC
+        ) AS position FROM entries
+    )
+"""
+
+
+def _bounds(day: str, zone: ZoneInfo) -> tuple[str, str]:
+    if not day:
+        return "", ""
+    try:
+        start = date.fromisoformat(day)
+        if day != start.isoformat():
+            raise ValueError
+        end = start + timedelta(days=1)
+        lower, upper = (
+            datetime.combine(value, time.min, tzinfo=zone).astimezone(timezone.utc).isoformat(timespec="microseconds")
+            for value in (start, end)
+        )
+        return lower, upper
+    except (ValueError, OverflowError) as exc:
+        raise WorkspaceError("收录日期须为 YYYY-MM-DD", 422) from exc
+
+
+def collection_bounds(zone: str, *, day: str = "", date_range: str = "", now: datetime | None = None) -> tuple[str, str]:
+    """将工作区日历日范围转为 UTC 半开区间；精确日期取交集。"""
+    if date_range not in ("", "today", "3d", "7d", "30d", "all"):
+        raise WorkspaceError("日期范围须为 today / 3d / 7d / 30d / all", 422)
+    local_zone = ZoneInfo(zone)
+    day_start, day_end = _bounds(day, local_zone)
+    if date_range in ("", "all"):
+        return day_start, day_end
+    today = (now or datetime.now(timezone.utc)).astimezone(local_zone).date()
+    days = {"today": 1, "3d": 3, "7d": 7, "30d": 30}[date_range]
+    start, _ = _bounds((today - timedelta(days=days - 1)).isoformat(), local_zone)
+    _, end = _bounds(today.isoformat(), local_zone)
+    return (max(start, day_start), min(end, day_end)) if day else (start, end)
+
+
+def _has_table(db: sqlite3.Connection, name: str) -> bool:
+    return bool(
+        db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+    )
+
+
+def _build_analysis(
+    view: str,
+    model_uid: str,
+    brief: dict[str, Any] | None,
+    score_meta: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if view == "filtered":
+        stage = "filtered"
+        substage = "model_filtered" if model_uid else "rule_filtered"
+    elif view == "intelligence":
+        stage = "passed"
+        substage = "model" if (brief and brief.get("method") == "model") else "source"
+    else:
+        stage = "unprocessed"
+        substage = "needs_excerpt" if view == "needs_excerpt" else "pending"
+
+    s = score_meta or {}
+    b = brief or {}
+    return {
+        "stage": stage,
+        "substage": substage,
+        "why_you": s.get("why_you") or b.get("why_you") or "",
+        "relevance": s.get("relevance") if "relevance" in s else b.get("relevance"),
+        "novelty": s.get("novelty") if "novelty" in s else b.get("novelty"),
+        "depth": s.get("depth") if "depth" in s else b.get("depth"),
+        "signal_type": s.get("signal_type") or b.get("signal_type") or "",
+        "evidence_level": s.get("evidence_level") or b.get("evidence_level") or "",
+        "topic_branch": s.get("topic_branch") or b.get("topic_branch") or "",
+        "knowledge_delta": s.get("knowledge_delta") or b.get("knowledge_delta") or "",
+        "metrics": list(s.get("metrics") if "metrics" in s else (b.get("metrics") or [])),
+    }
+
+
+def read_pipeline_funnel(
+    db: sqlite3.Connection,
+    *,
+    zone: str,
+    day: str = "",
+    date_range: str = "",
+    domain: str = "",
+    source_id: str = "",
+) -> dict[str, Any]:
+    timezone_info = ZoneInfo(zone)
+    today_local = datetime.now(timezone.utc).astimezone(timezone_info).date().isoformat()
+    start, end = collection_bounds(zone, day=day, date_range=date_range)
+    params = {
+        "domain": domain,
+        "source_id": source_id,
+        "start": start,
+        "end": end,
+        "query": "",
+        "language": read_output_language(db)["language"],
+    }
+    counts = dict.fromkeys(_VIEWS, 0)
+    counts.update(dict(db.execute(
+        _ENTRIES + "SELECT reader_view,COUNT(*) FROM ranked WHERE position=1 GROUP BY reader_view",
+        params,
+    ).fetchall()))
+    unprocessed = counts["pending"] + counts["needs_excerpt"]
+    analyzed_passed = counts["intelligence"]
+    filtered = counts["filtered"]
+    raw_total = unprocessed + analyzed_passed + filtered
+
+    signal_clusters = 0
+    headline_clusters = 0
+    if _has_table(db, "signal_clusters") and _has_table(db, "signal_cluster_members"):
+        cluster_rows = db.execute(
+            """SELECT sc.day, sc.tier
+               FROM signal_clusters sc
+               WHERE sc.dismissed=0
+                 AND (:domain='' OR sc.domain=:domain)
+                 AND (
+                     (:start='' AND :source_id='')
+                     OR EXISTS (
+                         SELECT 1 FROM signal_cluster_members m
+                         JOIN feed_candidates c ON c.id=m.candidate_id
+                         WHERE m.cluster_id=sc.id
+                           AND (:start='' OR (c.seen_at>=:start AND c.seen_at<:end))
+                           AND (:source_id='' OR c.source_id=:source_id)
+                     )
+                 )""",
+            params,
+        ).fetchall()
+        signal_clusters = len(cluster_rows)
+        headline_clusters = sum(
+            1 for r in cluster_rows if r["day"] == today_local and r["tier"] in ("T0", "T1")
+        )
+
+    return {
+        "range": date_range or "all",
+        "day": day,
+        "today": today_local,
+        "timezone": zone,
+        "raw_total": raw_total,
+        "unprocessed": unprocessed,
+        "pending": counts["pending"],
+        "needs_excerpt": counts["needs_excerpt"],
+        "filtered": filtered,
+        "analyzed_passed": analyzed_passed,
+        "signal_clusters": signal_clusters,
+        "headline_clusters": headline_clusters,
+        "explore_clusters": max(0, signal_clusters - headline_clusters),
+    }
+
+
+def read_intelligence_feed(
+    db: sqlite3.Connection,
+    *,
+    zone: str,
+    status: str,
+    domain: str,
+    source_id: str,
+    day: str,
+    query: str,
+    offset: int,
+    date_range: str = "",
+) -> dict[str, Any]:
+    if status not in (*_VIEWS, "unprocessed", "current", "all", "selected"):
+        raise WorkspaceError("未知的情报状态", 422)
+    timezone_info = ZoneInfo(zone)
+    today_local = datetime.now(timezone.utc).astimezone(timezone_info).date().isoformat()
+    start, end = collection_bounds(zone, day=day, date_range=date_range)
+    params = {
+        "domain": domain, "source_id": source_id, "start": start, "end": end,
+        "query": query.strip()[:160], "status": status, "offset": offset, "limit": PAGE_SIZE + 1,
+        "language": read_output_language(db)["language"],
+    }
+    counts = dict.fromkeys(_VIEWS, 0)
+    counts.update(dict(db.execute(
+        _ENTRIES + "SELECT reader_view,COUNT(*) FROM ranked WHERE position=1 GROUP BY reader_view", params
+    ).fetchall()))
+    rows = db.execute(
+        _ENTRIES + """
+        SELECT * FROM ranked WHERE position=1
+          AND (:status='all'
+               OR (:status='unprocessed' AND reader_view IN ('pending','needs_excerpt'))
+               OR (:status='current' AND status<>'filtered')
+               OR (:status='selected' AND status='selected')
+               OR reader_view=:status)
+        ORDER BY seen_at DESC,id DESC LIMIT :limit OFFSET :offset
+        """,
+        params,
+    ).fetchall()
+    page_rows = rows[:PAGE_SIZE]
+    signal_by_candidate: dict[str, dict[str, Any]] = {}
+    if page_rows and _has_table(db, "signal_clusters") and _has_table(db, "signal_cluster_members"):
+        candidate_ids = [r["id"] for r in page_rows]
+        placeholders = ",".join("?" for _ in candidate_ids)
+        sig_rows = db.execute(
+            f"""SELECT m.candidate_id, sc.id AS cluster_id, sc.day, sc.tier, sc.score,
+                       sc.is_exploration, sc.kept_item_id, sc.dismissed
+                FROM signal_cluster_members m
+                JOIN signal_clusters sc ON sc.id=m.cluster_id
+                WHERE m.candidate_id IN ({placeholders})
+                ORDER BY sc.day DESC, sc.updated_at DESC""",
+            candidate_ids,
+        ).fetchall()
+        for sr in sig_rows:
+            cid = sr["candidate_id"]
+            if cid in signal_by_candidate:
+                continue
+            dismissed = bool(sr["dismissed"])
+            signal_by_candidate[cid] = {
+                "cluster_id": sr["cluster_id"],
+                "day": sr["day"],
+                "tier": sr["tier"],
+                "score": sr["score"],
+                "is_exploration": bool(sr["is_exploration"]),
+                "is_headline": bool(
+                    sr["day"] == today_local and sr["tier"] in ("T0", "T1") and not dismissed
+                ),
+                "kept_item_id": sr["kept_item_id"],
+                "dismissed": dismissed,
+            }
+
+    candidates = []
+    for row in page_rows:
+        entry = dict(row)
+        entry.pop("position")
+        view = entry.pop("reader_view")
+        entry["view"] = view
+        brief_json = entry.pop("brief_json")
+        score_json = entry.pop("score_json")
+        brief = json.loads(brief_json) if brief_json else None
+        score_meta = json.loads(score_json) if score_json else None
+        entry["brief"] = brief
+        entry["analysis"] = _build_analysis(view, entry.get("model_uid") or "", brief, score_meta)
+        entry["signal"] = signal_by_candidate.get(entry["id"])
+        attempts = entry.pop("excerpt_attempts")
+        attempt = {
+            "attempts": attempts,
+            "next_attempt_at": entry.pop("excerpt_retry_at"),
+            "last_attempt_at": entry.pop("excerpt_attempted_at"),
+            "error": entry.pop("excerpt_error"),
+            "exhausted": bool(entry.pop("excerpt_exhausted")),
+        }
+        entry["excerpt_processing"] = attempt if attempts is not None else None
+        entry["collected_day"] = datetime.fromisoformat(row["seen_at"]).astimezone(timezone_info).date().isoformat()
+        candidates.append(entry)
+    return {
+        "candidates": candidates,
+        "counts": counts,
+        "timezone": zone,
+        "next_offset": offset + PAGE_SIZE if len(rows) > PAGE_SIZE else None,
+    }

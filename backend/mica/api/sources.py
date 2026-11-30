@@ -1,0 +1,369 @@
+"""公开来源授权、多协议采集、领域分支与监视目标接口。"""
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from mica.knowledge.catalog import list_catalog_domains, match_catalog_for_domains
+from mica.knowledge.workspace import WorkspaceError
+from .workspace import _field, _object_body, _offset
+
+
+async def catalog_domains(_request: Request) -> JSONResponse:
+    """列出系统内置跨学科领域及默认关键词概要（零 Token 成本）。"""
+    return JSONResponse({"domains": list_catalog_domains()})
+
+
+async def catalog_match(request: Request) -> JSONResponse:
+    """根据所选领域零成本匹配内置权威知识源与预设关键词。"""
+    body = await _object_body(request)
+
+    def _run() -> dict:
+        domains = body.get("domains")
+        if not isinstance(domains, list) or not domains:
+            snap = request.app.state.profiles.snapshot()
+            prof = (snap.get("draft") or snap.get("active") or {}).get("profile") or {}
+            domains = prof.get("domains") or []
+        existing_urls = {
+            str(s.get("url") or "")
+            for s in request.app.state.sources.list()
+            if isinstance(s, dict)
+        }
+        return match_catalog_for_domains(
+            [str(d) for d in domains if str(d).strip()], existing_urls=existing_urls
+        )
+
+    return JSONResponse(await run_in_threadpool(_run))
+
+
+async def recommend_sources(request: Request) -> JSONResponse:
+    """根据已启用的人物画像推荐待确认的主动发现知识源（不直接写入 feed_sources）。"""
+    return JSONResponse(await run_in_threadpool(
+        request.app.state.discovery.recommend, request.state.active_profile["profile"]
+    ))
+
+
+async def discovery_candidates(request: Request) -> JSONResponse:
+    filters = request.query_params
+    try:
+        offset = int(filters.get("offset", "0"))
+    except ValueError as exc:
+        raise WorkspaceError("分页位置无效", 400) from exc
+    return JSONResponse(await run_in_threadpool(
+        request.app.state.discovery.candidates,
+        status=filters.get("status", "current"),
+        domain=filters.get("domain", ""),
+        source_id=filters.get("source_id", ""),
+        day=filters.get("day", ""),
+        date_range=filters.get("range", ""),
+        query=filters.get("q", ""),
+        offset=_offset(offset),
+    ))
+
+
+async def discovery_funnel(request: Request) -> JSONResponse:
+    filters = request.query_params
+    return JSONResponse(
+        await run_in_threadpool(
+            request.app.state.discovery.funnel,
+            date_range=filters.get("range", ""),
+            day=filters.get("day", ""),
+            domain=filters.get("domain", ""),
+            source_id=filters.get("source_id", ""),
+        )
+    )
+
+
+async def process_discovery(request: Request) -> JSONResponse:
+    await _object_body(request)
+    return JSONResponse(await run_in_threadpool(request.app.state.discovery.process_now))
+
+
+async def rescreen_discovery(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    days = body.get("days", 14)
+    if type(days) is not int or not 1 <= days <= 60:
+        days = 14
+    include_unscored = body.get("include_unscored", True) is not False
+    return JSONResponse(
+        await run_in_threadpool(
+            request.app.state.discovery.rescreen_recent,
+            days=days,
+            include_unscored=include_unscored,
+        )
+    )
+
+
+async def list_deep_intel(request: Request) -> JSONResponse:
+    params = request.query_params
+    items = await run_in_threadpool(
+        request.app.state.deep_intel.list_findings,
+        target_type=params.get("target_type", ""),
+        target_id=params.get("target_id", ""),
+        status=params.get("status", ""),
+    )
+    return JSONResponse({"findings": items})
+
+
+async def run_deep_intel(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    scope = _field(body, "scope")
+    if scope == "featured":
+        res = await run_in_threadpool(request.app.state.deep_intel.hunt_featured_branches)
+        return JSONResponse(res)
+    target_type = _field(body, "target_type") or "branch"
+    target_id = _field(body, "target_id")
+    if target_type not in ("branch", "output") or not target_id:
+        raise WorkspaceError("请提供有效的深挖目标类型与编号", 422)
+    extra_gaps = _field(body, "extra_gaps")
+    model_uid = _field(body, "model_uid")
+    res = await run_in_threadpool(
+        request.app.state.deep_intel.hunt,
+        target_type=target_type,
+        target_id=target_id,
+        extra_gaps=extra_gaps,
+        model_uid=model_uid,
+    )
+    return JSONResponse(res)
+
+
+async def keep_deep_intel(request: Request) -> JSONResponse:
+    await _object_body(request)
+    return JSONResponse(
+        await run_in_threadpool(
+            request.app.state.deep_intel.keep_finding, request.path_params["finding_id"]
+        )
+    )
+
+
+async def dismiss_deep_intel(request: Request) -> JSONResponse:
+    await _object_body(request)
+    return JSONResponse(
+        await run_in_threadpool(
+            request.app.state.deep_intel.dismiss_finding, request.path_params["finding_id"]
+        )
+    )
+
+
+async def sources_health(request: Request) -> JSONResponse:
+    health = await run_in_threadpool(request.app.state.usage.source_health)
+    return JSONResponse({"sources": health})
+
+
+async def sources(request: Request) -> JSONResponse:
+    store = request.app.state.sources
+    if request.method == "GET":
+        items = await run_in_threadpool(store.list)
+        contribs = {
+            c["source_id"]: c
+            for c in await run_in_threadpool(
+                request.app.state.usage.source_contributions
+            )
+        }
+        for s in items:
+            s["usage"] = contribs.get(s["id"])
+        return JSONResponse({"sources": items})
+    body = await _object_body(request)
+    source = await run_in_threadpool(
+        store.add,
+        title=_field(body, "title"),
+        domain=_field(body, "domain"),
+        url=_field(body, "url"),
+        interval_hours=body.get("interval_hours", 24),
+        adapter=_field(body, "adapter") or "rss",
+        locked=body.get("locked") is True,
+        keywords=body.get("keywords"),
+    )
+    return JSONResponse({"source": source})
+
+
+async def source_item(request: Request) -> JSONResponse:
+    source_id = request.path_params["source_id"]
+    store = request.app.state.sources
+    if request.method == "PATCH":
+        body = await _object_body(request)
+        source = await run_in_threadpool(
+            store.update_source,
+            source_id,
+            revision_id=_field(body, "revision_id"),
+            title=_field(body, "title"),
+            domain=_field(body, "domain"),
+            interval_hours=body.get("interval_hours", 24),
+            keywords=body.get("keywords") if "keywords" in body else None,
+        )
+        return JSONResponse({"source": source})
+    rev = request.query_params.get("revision_id")
+    if not rev:
+        body = await _object_body(request)
+        rev = _field(body, "revision_id")
+    return JSONResponse(
+        await run_in_threadpool(store.delete_source, source_id, revision_id=rev)
+    )
+
+
+async def source_action(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    action = request.path_params["action"]
+    store = request.app.state.sources
+    source_id = request.path_params["source_id"]
+    revision = _field(body, "revision_id")
+    if action in ("enable", "pause"):
+        result = {
+            "source": await run_in_threadpool(
+                store.set_status, source_id, revision_id=revision, active=action == "enable"
+            )
+        }
+    elif action == "lock":
+        result = {
+            "source": await run_in_threadpool(
+                store.set_lock, source_id, revision_id=revision, locked=body.get("locked") is True
+            )
+        }
+    else:
+        result = await run_in_threadpool(
+            store.collect, source_id, revision_id=revision, sample=action == "sample"
+        )
+    return JSONResponse(result)
+
+
+async def candidates(request: Request) -> JSONResponse:
+    result = await run_in_threadpool(
+        request.app.state.sources.candidates, request.path_params["source_id"]
+    )
+    return JSONResponse({"candidates": result})
+
+
+async def keep_candidate(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    source_id = request.path_params["source_id"]
+    candidate_id = request.path_params["candidate_id"]
+    if body.get("mode") == "anchored":
+        result = await run_in_threadpool(
+            request.app.state.briefing.keep_candidate_l2,
+            source_id,
+            candidate_id,
+            request_id=_field(body, "request_id"),
+        )
+        return JSONResponse(result)
+    item = await run_in_threadpool(
+        request.app.state.sources.keep,
+        source_id,
+        candidate_id,
+    )
+    return JSONResponse({"item": item})
+
+
+async def branches(request: Request) -> JSONResponse:
+    store = request.app.state.branches
+    if request.method == "GET":
+        return JSONResponse(
+            {
+                "branches": await run_in_threadpool(
+                    store.list, request.query_params.get("domain", "")
+                )
+            }
+        )
+    body = await _object_body(request)
+    branch = await run_in_threadpool(
+        store.create,
+        domain=_field(body, "domain"),
+        name=_field(body, "name"),
+        locked=body.get("locked") is True,
+    )
+    return JSONResponse({"branch": branch})
+
+
+async def branch_lock(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    branch = await run_in_threadpool(
+        request.app.state.branches.set_lock,
+        request.path_params["branch_id"],
+        locked=body.get("locked") is True,
+    )
+    return JSONResponse({"branch": branch})
+
+
+async def branch_delete(request: Request) -> JSONResponse:
+    return JSONResponse(
+        await run_in_threadpool(
+            request.app.state.branches.delete, request.path_params["branch_id"]
+        )
+    )
+
+
+async def watch_targets(request: Request) -> JSONResponse:
+    store = request.app.state.watches
+    if request.method == "GET":
+        return JSONResponse({"watches": await run_in_threadpool(store.list)})
+    body = await _object_body(request)
+    watch = await run_in_threadpool(
+        store.create,
+        domain=_field(body, "domain"),
+        title=_field(body, "title"),
+        target_type=_field(body, "target_type") or "spec",
+        url=_field(body, "url"),
+        urgent=body.get("urgent") is True,
+    )
+    return JSONResponse({"watch": watch})
+
+
+async def watch_item(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    watch = await run_in_threadpool(
+        request.app.state.watches.toggle,
+        request.path_params["watch_id"],
+        active=body.get("active") if isinstance(body.get("active"), bool) else None,
+        urgent=body.get("urgent") if isinstance(body.get("urgent"), bool) else None,
+    )
+    return JSONResponse({"watch": watch})
+
+
+def source_routes() -> list[Route]:
+    prefix = "/api/v1/sources"
+    routes = [
+        Route("/api/v1/catalog/domains", catalog_domains, methods=["GET"]),
+        Route("/api/v1/catalog/match", catalog_match, methods=["POST"]),
+        Route("/api/v1/discovery/candidates", discovery_candidates, methods=["GET"]),
+        Route("/api/v1/discovery/funnel", discovery_funnel, methods=["GET"]),
+        Route("/api/v1/discovery/process", process_discovery, methods=["POST"]),
+        Route("/api/v1/discovery/rescreen", rescreen_discovery, methods=["POST"]),
+        Route("/api/v1/deep-intel", list_deep_intel, methods=["GET"]),
+        Route("/api/v1/deep-intel/run", run_deep_intel, methods=["POST"]),
+        Route("/api/v1/deep-intel/{finding_id}/keep", keep_deep_intel, methods=["POST"]),
+        Route("/api/v1/deep-intel/{finding_id}/dismiss", dismiss_deep_intel, methods=["POST"]),
+        Route(f"{prefix}/health", sources_health, methods=["GET"]),
+        Route(prefix, sources, methods=["GET", "POST"]),
+        Route(f"{prefix}/recommend", recommend_sources, methods=["POST"]),
+        Route(f"{prefix}/{{source_id}}", source_item, methods=["PATCH", "DELETE"]),
+    ]
+    for action in ("sample", "enable", "pause", "collect", "lock"):
+
+        async def endpoint(request, selected=action):
+            request.path_params["action"] = selected
+            return await source_action(request)
+
+        routes.append(Route(f"{prefix}/{{source_id}}/{action}", endpoint, methods=["POST"]))
+    routes.extend(
+        (
+            Route(f"{prefix}/{{source_id}}/candidates", candidates, methods=["GET"]),
+            Route(
+                f"{prefix}/{{source_id}}/candidates/{{candidate_id}}/keep",
+                keep_candidate,
+                methods=["POST"],
+            ),
+            Route("/api/v1/domains/branches", branches, methods=["GET", "POST"]),
+            Route(
+                "/api/v1/domains/branches/{branch_id}/lock",
+                branch_lock,
+                methods=["POST"],
+            ),
+            Route(
+                "/api/v1/domains/branches/{branch_id}",
+                branch_delete,
+                methods=["DELETE"],
+            ),
+            Route("/api/v1/watch-targets", watch_targets, methods=["GET", "POST"]),
+            Route("/api/v1/watch-targets/{watch_id}", watch_item, methods=["PATCH"]),
+        )
+    )
+    return routes

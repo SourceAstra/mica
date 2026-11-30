@@ -1,0 +1,35 @@
+# ---- 密钥与敏感配置 ----
+config/secrets.env
+.env
+.env.*
+**/.secrets.json
+
+# ---- 运行数据（含全部文章库，1.4G+，私有）----
+data/
+/data-*/
+/workspace-data/
+library-exports/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+
+# ---- 本机缓存 / 工具目录 ----
+backups/
+logs/
+.venv/
+.astramap/
+.zcode/
+**/__pycache__/
+*.pyc
+*.tsbuildinfo
+
+# ---- 前端构建产物 ----
+frontend/node_modules/
+frontend/build/
+frontend/.deploy-build.*/
+
+# ---- 杂项 ----
+*.log
+/*.png
+.DS_Store

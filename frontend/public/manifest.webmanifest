@@ -1,0 +1,17 @@
+{
+  "name": "mica · 你的个人智库",
+  "short_name": "Mica",
+  "description": "本地资料、任务画像与工作产物",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#121a17",
+  "theme_color": "#121a17",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

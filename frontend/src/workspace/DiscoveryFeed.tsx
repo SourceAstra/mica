@@ -1,0 +1,291 @@
+import { useEffect, useRef, useState } from "react";
+import { Filter, Search, X } from "lucide-react";
+import { api, message } from "./api";
+import { formatRelativeDay } from "./discoveryDisplay";
+import { IntelligenceCard } from "./IntelligenceCard";
+import type { DiscoveryCandidate, DiscoveryDateRange, FeedSource, IntelligenceView, Item, KnowledgeEntry } from "./types";
+import { Empty } from "./ui";
+import "./intelligence.css";
+
+export type RawFeedStatus = "all" | "unprocessed" | "intelligence" | "filtered";
+type GroupBy = "domain" | "day" | "topic";
+type Counts = Record<IntelligenceView, number>;
+type CandidatePage = {
+  candidates: DiscoveryCandidate[];
+  counts: Counts;
+  timezone: string;
+  next_offset: number | null;
+};
+
+const views: { id: RawFeedStatus; label: string }[] = [
+  { id: "all", label: "全部采集" },
+  { id: "unprocessed", label: "仅采集·待分析" },
+  { id: "intelligence", label: "已通过画像分析" },
+  { id: "filtered", label: "已被画像过滤" },
+];
+
+export function DiscoveryFeed({
+  domains,
+  sources,
+  sourceId,
+  changeSource,
+  dateRange,
+  day,
+  today,
+  status,
+  onChangeStatus,
+  refreshKey,
+  manageSources,
+  onKept,
+  onOpenKnowledge,
+  onOpenSignals,
+}: {
+  domains: string[];
+  sources: FeedSource[];
+  sourceId: string;
+  changeSource: (id: string) => void;
+  dateRange: DiscoveryDateRange;
+  day: string;
+  today?: string;
+  status: RawFeedStatus;
+  onChangeStatus: (status: RawFeedStatus) => void;
+  refreshKey: number;
+  manageSources: () => void;
+  onKept: (item: Item, entry: DiscoveryCandidate) => void;
+  onOpenKnowledge: (id: string) => void;
+  onOpenSignals: () => void;
+}) {
+  const [domain, setDomain] = useState("");
+  const [queryDraft, setQueryDraft] = useState("");
+  const [query, setQuery] = useState("");
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [groupBy, setGroupBy] = useState<GroupBy>("day");
+  const [entries, setEntries] = useState<DiscoveryCandidate[]>([]);
+  const [counts, setCounts] = useState<Counts | null>(null);
+  const [timezone, setTimezone] = useState("");
+  const [nextOffset, setNextOffset] = useState<number | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState("");
+  const [keptMap, setKeptMap] = useState<Record<string, { itemId: string; pageId?: string }>>({});
+  const [error, setError] = useState("");
+  const request = useRef<AbortController | null>(null);
+
+  const load = (offset: number) => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    const filters = new URLSearchParams({
+      status, domain, day, range: dateRange, q: query, source_id: sourceId, offset: String(offset),
+    });
+    if (offset === 0) {
+      setEntries([]);
+      setCounts(null);
+      setNextOffset(null);
+    }
+    setLoading(true);
+    setError("");
+    void api<CandidatePage>(`/discovery/candidates?${filters}`, { signal: controller.signal })
+      .then((page) => {
+        if (controller.signal.aborted) return;
+        setEntries((current) => {
+          if (offset === 0) return page.candidates;
+          const existing = new Set(current.map((item) => item.id));
+          return [...current, ...page.candidates.filter((item) => !existing.has(item.id))];
+        });
+        setCounts(page.counts);
+        setTimezone(page.timezone);
+        setNextOffset(page.next_offset);
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setError(message(e));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+  };
+
+  useEffect(() => {
+    load(0);
+    return () => request.current?.abort();
+  }, [domain, day, dateRange, query, sourceId, status, refreshKey]);
+
+  const keep = async (entry: DiscoveryCandidate) => {
+    setError("");
+    setSaving(entry.id);
+    try {
+      const res = await api<{ item: Item; knowledge_page?: KnowledgeEntry | null }>(
+        `/sources/${entry.source_id}/candidates/${entry.id}/keep`,
+        { method: "POST", body: JSON.stringify({ mode: "anchored", request_id: crypto.randomUUID() }) },
+      );
+      setKeptMap((prev) => ({
+        ...prev,
+        [entry.id]: { itemId: res.item.id, pageId: res.knowledge_page?.id },
+      }));
+      onKept(res.item, entry);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setSaving("");
+    }
+  };
+
+  const groups = new Map<string, DiscoveryCandidate[]>();
+  for (const entry of entries) {
+    const headings: Record<GroupBy, string> = {
+      domain: entry.domain,
+      day: entry.collected_day,
+      topic: entry.brief?.topic || entry.domain,
+    };
+    const heading = headings[groupBy];
+    const group = groups.get(heading);
+    if (group) group.push(entry);
+    else groups.set(heading, [entry]);
+  }
+
+  const total = counts ? Object.values(counts).reduce((sum, count) => sum + count, 0) : null;
+  const unprocessedCount = counts ? counts.pending + counts.needs_excerpt : null;
+  const bucketCount = (id: RawFeedStatus): number | null => {
+    if (!counts) return null;
+    if (id === "all") return total;
+    if (id === "unprocessed") return unprocessedCount;
+    return counts[id];
+  };
+  const activeFilters = [domain, sourceId].filter(Boolean).length;
+
+  return (
+    <section className="workspace-card intelligence-reader" aria-label="原始采集流水">
+      <div className="intelligence-toolbar">
+        <div className="intelligence-views" role="group" aria-label="加工阶段筛选">
+          {views.map(({ id, label }) => {
+            const count = bucketCount(id);
+            return (
+              <button key={id} type="button" aria-pressed={status === id} onClick={() => onChangeStatus(id)}>
+                {label}{count !== null && <span>{count}</span>}
+              </button>
+            );
+          })}
+        </div>
+        <div className="intelligence-tools">
+          <form className="intelligence-search" role="search" onSubmit={(e) => { e.preventDefault(); setQuery(queryDraft.trim()); }}>
+            <input
+              value={queryDraft}
+              maxLength={160}
+              onChange={(e) => setQueryDraft(e.target.value)}
+              placeholder="搜索标题、摘要或原文关键词"
+              aria-label="搜索采集线索"
+            />
+            {(queryDraft || query) && (
+              <button type="button" aria-label="清除搜索" onClick={() => { setQueryDraft(""); setQuery(""); }}><X size={15} /></button>
+            )}
+            <button type="submit" aria-label="应用搜索"><Search size={17} /></button>
+          </form>
+          <select className="intelligence-group-select" aria-label="线索分组" value={groupBy} onChange={(e) => setGroupBy(e.target.value as GroupBy)}>
+            <option value="day">按收录日期</option>
+            <option value="domain">按领域</option>
+            <option value="topic">按主题</option>
+          </select>
+          <button
+            type="button"
+            className="workspace-btn"
+            aria-expanded={filtersOpen}
+            aria-controls="intelligence-filters"
+            onClick={() => setFiltersOpen((value) => !value)}
+          >
+            <Filter size={15} aria-hidden="true" /> 筛选{activeFilters ? ` (${activeFilters})` : ""}
+          </button>
+        </div>
+      </div>
+
+      <div id="intelligence-filters" className="intelligence-filters" hidden={!filtersOpen}>
+        <label className="intelligence-field">领域
+          <select value={domain} onChange={(e) => setDomain(e.target.value)}>
+            <option value="">全部领域</option>
+            {domains.map((value) => <option key={value}>{value}</option>)}
+          </select>
+        </label>
+        <label className="intelligence-field">知识源
+          <select value={sourceId} onChange={(e) => changeSource(e.target.value)}>
+            <option value="">全部知识源</option>
+            {sources.map((source) => <option key={source.id} value={source.id}>{source.title}</option>)}
+          </select>
+        </label>
+        <button
+          type="button"
+          className="workspace-btn"
+          disabled={!activeFilters}
+          onClick={() => {
+            setDomain("");
+            changeSource("");
+          }}
+        >
+          清除筛选
+        </button>
+      </div>
+
+      {error && <p className="workspace-error" role="alert">{error}</p>}
+
+      {[...groups.entries()].map(([heading, group]) => (
+        <details key={`${groupBy}:${heading}`} className="intelligence-group" open>
+          <summary className="intelligence-group-head">
+            <span className="intelligence-group-title">
+              {groupBy === "day" ? formatRelativeDay(heading, today) : heading}
+            </span>
+            <span className="intelligence-group-count">{group.length} 条</span>
+            <span className="intelligence-group-chevron" aria-hidden="true" />
+          </summary>
+          <div className="intelligence-group-items">
+            {group.map((entry) => {
+              const kept = keptMap[entry.id];
+              return (
+                <IntelligenceCard
+                  key={entry.id}
+                  entry={entry}
+                  timezone={timezone}
+                  showDomain={groupBy !== "domain"}
+                  saving={saving === entry.id}
+                  busy={Boolean(saving)}
+                  isKept={Boolean(kept)}
+                  keptPageId={kept?.pageId}
+                  onKeep={() => void keep(entry)}
+                  onOpenKnowledge={onOpenKnowledge}
+                  onOpenSignals={onOpenSignals}
+                />
+              );
+            })}
+          </div>
+        </details>
+      ))}
+
+      {loading && <p className="intelligence-loading workspace-note" role="status">正在读取原始采集流水…</p>}
+      {!loading && !error && entries.length === 0 && (
+        <div className="intelligence-empty">
+          <Empty>
+            {status === "all"
+              ? "当前时间范围暂无采集记录，可放宽上方时间跨度或查看知识源。"
+              : "当前时间范围暂无此加工阶段的记录。"}
+          </Empty>
+          <div className="workspace-actions">
+            {status === "intelligence" && unprocessedCount ? (
+              <button type="button" className="workspace-btn" onClick={() => onChangeStatus("unprocessed")}>
+                查看待分析线索 ({unprocessedCount})
+              </button>
+            ) : null}
+            {status !== "all" && total ? (
+              <button type="button" className="workspace-btn" onClick={() => onChangeStatus("all")}>
+                查看全部采集 ({total})
+              </button>
+            ) : null}
+            {total === 0 && !domain && !sourceId && !query && (
+              <button type="button" className="workspace-btn" onClick={manageSources}>管理知识源</button>
+            )}
+          </div>
+        </div>
+      )}
+      {nextOffset !== null && (
+        <button type="button" className="workspace-btn intelligence-more" onClick={() => load(nextOffset)} disabled={loading}>
+          加载更多
+        </button>
+      )}
+    </section>
+  );
+}

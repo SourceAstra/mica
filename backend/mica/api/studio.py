@@ -1,0 +1,1186 @@
+"""Mica Studio：审计、定稿、灵感池、活文档提醒、证据附录、分享卡、多渠道发布与创作台 HTTP 边界。"""
+
+from pathlib import Path
+import re
+
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.routing import Route
+
+from mica.api.workspace import (
+    WORKSPACE_API,
+    _field,
+    _object_body,
+    _offset,
+    _upload_form,
+)
+from mica.knowledge.source_recommendations import parse_json_block
+from mica.knowledge.studio import StudioStore
+from mica.knowledge.wechat_mp import WeChatMPClient, markdown_to_share_html
+from mica.knowledge.workspace import (
+    KINDS,
+    MAX_OUTPUT_BYTES,
+    MAX_SOURCE_BYTES,
+    WorkspaceError,
+    WorkspaceStore,
+    _json,
+    _now,
+)
+
+
+def _store(request: Request) -> StudioStore:
+    return request.app.state.studio
+
+
+async def audit_output(request: Request) -> JSONResponse:
+    output_id = request.path_params["output_id"]
+    if request.method == "GET":
+        audit = await run_in_threadpool(_store(request).get_audit, output_id)
+    else:
+        body = await _object_body(request)
+        audit = await run_in_threadpool(
+            _store(request).audit,
+            output_id,
+            revision_id=_field(body, "revision_id"),
+            outlet=_field(body, "outlet") or "internal",
+            mode=_field(body, "mode") or "ai",
+            pinned_context=_field(body, "pinned_context"),
+            model_uid=_field(body, "model_uid"),
+        )
+    return JSONResponse({"audit": audit})
+
+
+async def output_brief(request: Request) -> JSONResponse:
+    output_id = request.path_params["output_id"]
+    if request.method == "GET":
+        brief = await run_in_threadpool(_store(request).get_brief, output_id)
+    else:
+        body = await _object_body(request)
+        brief = await run_in_threadpool(_store(request).update_brief, output_id, body)
+    return JSONResponse({"brief": brief})
+
+
+async def diagnose_visuals(request: Request) -> JSONResponse:
+    output_id = request.path_params["output_id"]
+    body = await _object_body(request)
+    model_uid = _field(body, "model_uid").strip()
+
+    def _run() -> dict:
+        ws = _ws(request)
+        settings = request.app.state.settings
+        doc = ws.get_output(output_id)
+        output = doc["output"]
+        text = (doc.get("text") or doc.get("body") or "").strip()
+        if not text:
+            raise WorkspaceError("文稿正文为空，无法诊断配图节点", 422)
+        pool = settings.get_model_pool()
+        enabled = {
+            m["uid"]: m for m in pool.get("models", []) if m.get("enabled") and m.get("api_key_configured")
+        }
+        chosen_uid = (
+            model_uid
+            if model_uid in enabled
+            else (pool.get("active_model_uid") if pool.get("active_model_uid") in enabled else next(iter(enabled), ""))
+        )
+        if not chosen_uid:
+            raise WorkspaceError("请先在设置中配置并启用至少一个对话模型后再使用 AI 视觉结构诊断", 409)
+
+        has_local_only = output.get("visibility") == "local_only" or ("local_only" in text.lower())
+        dp_val = settings.get_domain_prompts().get("value") or {}
+        vis_rubric = str((dp_val.get("prompts") or {}).get("visual_director") or "").strip()
+        reply = settings.invoke_pool_model(
+            model_uid=chosen_uid,
+            strict_model=False,
+            has_local_only=has_local_only,
+            system=(
+                "你是 Mica 创作台的独立视觉结构导演（适用于医学、科研、工程、金融等专业文稿）。\n"
+                "从读者认知卡点出发，通读下文并诊断 2 至 4 个最需要可视化降维解释的章节节点（如机理通路、诊疗/决策流、系统架构、时序交互或方案对比）。\n"
+                + (f"领域视觉指引：{vis_rubric}\n" if vis_rubric else "")
+                + "严格约束：\n"
+                "1. 只使用支持的 Mermaid 图表类型：flowchart TD / flowchart LR / sequenceDiagram / stateDiagram-v2 / classDiagram / erDiagram；\n"
+                "2. 为避免语法错误，节点标签中包含括号、空格或特殊符号时务必用双引号包裹，如 A[\"核心输入 (条件边界)\"]，严禁使用 HTML 标签（<br/>等）；\n"
+                "3. 严禁输出任何 [配图占位] 文本，不编造文中不存在的量化数值。\n"
+                "必须只输出严格 JSON 对象：{\"suggestions\": [{\"title\": \"图题\", \"target_section\": \"建议插入位置或章节标题\", "
+                "\"rationale\": \"读者卡点与配图价值(1句)\", \"diagram_type\": \"flowchart\", \"mermaid_code\": \"flowchart TD\\n...\"}]}"
+            ),
+            messages=[
+                {
+                    "role": "user",
+                    "content": f"文稿标题：{output['title']}\n\n正文内容：\n{text[:18000]}",
+                }
+            ],
+        )
+        parsed = parse_json_block(reply["reply"])
+        raw_list = parsed.get("suggestions") if isinstance(parsed, dict) else []
+        suggestions = []
+        for item in (raw_list if isinstance(raw_list, list) else [])[:4]:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("mermaid_code") or "").strip()
+            code = re.sub(r"^```(?:mermaid)?\s*|\s*```$", "", code, flags=re.I | re.S).strip()
+            code = re.sub(r"<br\s*/?>", " ", code, flags=re.I)
+            if not code:
+                continue
+            suggestions.append(
+                {
+                    "title": str(item.get("title") or "系统结构图")[:120],
+                    "target_section": str(item.get("target_section") or "核心章节")[:120],
+                    "rationale": str(item.get("rationale") or "将抽象架构或流程转化为直观拓扑")[:240],
+                    "diagram_type": str(item.get("diagram_type") or "flowchart")[:40],
+                    "mermaid_code": code[:4000],
+                }
+            )
+        return {
+            "output_id": output_id,
+            "model_uid": reply.get("model_uid") or chosen_uid,
+            "suggestions": suggestions,
+        }
+
+    return JSONResponse(await run_in_threadpool(_run))
+
+
+async def finalize_output(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    release = await run_in_threadpool(
+        _store(request).finalize,
+        request.path_params["output_id"],
+        revision_id=_field(body, "revision_id"),
+        audit_id=_field(body, "audit_id"),
+        confirm=body.get("confirm"),
+        outlet=_field(body, "outlet") or "internal",
+        saved_time_band=_field(body, "saved_time_band"),
+        key_claims=body.get("key_claims") if isinstance(body.get("key_claims"), list) else None,
+    )
+    return JSONResponse({"release": release})
+
+
+async def releases(request: Request) -> JSONResponse:
+    result = await run_in_threadpool(
+        _store(request).list_releases, request.path_params["output_id"]
+    )
+    return JSONResponse({"releases": result})
+
+
+async def all_releases(request: Request) -> JSONResponse:
+    return JSONResponse({"releases": await run_in_threadpool(_store(request).list_all_releases)})
+
+
+async def revisions(request: Request) -> JSONResponse:
+    result = await run_in_threadpool(
+        _store(request).list_revisions, request.path_params["output_id"]
+    )
+    return JSONResponse({"revisions": result})
+
+
+async def read_revision(request: Request) -> JSONResponse:
+    result = await run_in_threadpool(
+        _store(request).get_revision,
+        request.path_params["output_id"],
+        request.path_params["revision_id"],
+    )
+    return JSONResponse(result)
+
+
+async def export_release(request: Request) -> Response:
+    content, media_type, filename = await run_in_threadpool(
+        _store(request).export,
+        request.path_params["output_id"],
+        request.path_params["release_id"],
+        format=request.query_params.get("format", "markdown"),
+    )
+    return Response(
+        content,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+async def creator_profile(request: Request) -> JSONResponse:
+    if request.method == "GET":
+        return JSONResponse(await run_in_threadpool(_store(request).get_creator_profile))
+    body = await _object_body(request)
+    return JSONResponse(
+        await run_in_threadpool(_store(request).update_creator_profile, body)
+    )
+
+
+async def today_ideas(request: Request) -> JSONResponse:
+    return JSONResponse(
+        await run_in_threadpool(
+            _store(request).get_today_ideas,
+            request.query_params.get("date") or None,
+        )
+    )
+
+
+async def ideas_collection(request: Request) -> JSONResponse:
+    if request.method == "GET":
+        try:
+            offset = int(request.query_params.get("offset", "0"))
+        except ValueError as exc:
+            raise WorkspaceError("分页位置无效", 400) from exc
+        return JSONResponse(
+            await run_in_threadpool(
+                _store(request).list_ideas,
+                domain=request.query_params.get("domain", ""),
+                saved_only=request.query_params.get("saved") == "1",
+                include_dismissed=request.query_params.get("include_dismissed") == "1",
+                offset=_offset(offset),
+            )
+        )
+    body = await _object_body(request)
+    idea = await run_in_threadpool(
+        _store(request).create_idea,
+        title=_field(body, "title"),
+        angle=_field(body, "angle"),
+        domain=_field(body, "domain"),
+    )
+    return JSONResponse({"idea": idea})
+
+
+async def generate_ideas(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    res = await run_in_threadpool(
+        _store(request).generate_idea_batch,
+        trigger=_field(body, "trigger") or "manual",
+        request_id=_field(body, "request_id"),
+        local_date=_field(body, "local_date") or None,
+    )
+    return JSONResponse(res)
+
+
+async def generate_column_ideas(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    raw_count = body.get("count", 3)
+    count = int(raw_count) if isinstance(raw_count, (int, float)) else 3
+    res = await run_in_threadpool(
+        _store(request).generate_column_ideas,
+        domain=_field(body, "domain"),
+        count=count,
+    )
+    return JSONResponse(res)
+
+
+
+
+async def update_idea(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    idea = await run_in_threadpool(
+        _store(request).update_idea,
+        request.path_params["idea_id"],
+        saved=body.get("saved") if isinstance(body.get("saved"), bool) else None,
+        dismissed=body.get("dismissed") if isinstance(body.get("dismissed"), bool) else None,
+        angle=body.get("angle") if isinstance(body.get("angle"), str) else None,
+    )
+    return JSONResponse({"idea": idea})
+
+
+async def promote_idea(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    res = await run_in_threadpool(
+        _store(request).promote_idea,
+        request.path_params["idea_id"],
+        request_id=_field(body, "request_id"),
+        kind=_field(body, "kind") or "research_memo",
+        task_profile=request.state.active_profile,
+    )
+    return JSONResponse(res)
+
+
+
+
+async def research_idea(request: Request) -> JSONResponse:
+    res = await run_in_threadpool(
+        _store(request).research_idea,
+        request.path_params["idea_id"],
+        question_store=request.app.state.questions,
+    )
+    return JSONResponse(res)
+
+
+
+
+async def impact_notices(request: Request) -> JSONResponse:
+    notices = await run_in_threadpool(
+        _store(request).list_impact_notices,
+        request.query_params.get("status", ""),
+    )
+    return JSONResponse({"notices": notices})
+
+
+async def impact_valid(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    notice = await run_in_threadpool(
+        _store(request).mark_impact_valid,
+        request.path_params["notice_id"],
+        reason=_field(body, "reason"),
+    )
+    return JSONResponse({"notice": notice})
+
+
+async def impact_dismiss(request: Request) -> JSONResponse:
+    notice = await run_in_threadpool(
+        _store(request).dismiss_impact, request.path_params["notice_id"]
+    )
+    return JSONResponse({"notice": notice})
+
+
+async def impact_revise(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    res = await run_in_threadpool(
+        _store(request).create_revision_from_impact,
+        request.path_params["notice_id"],
+        request_id=_field(body, "request_id"),
+        task_profile=request.state.active_profile,
+    )
+    return JSONResponse(res)
+
+
+
+
+async def variants_list(request: Request) -> JSONResponse:
+    return JSONResponse({"variants": await run_in_threadpool(_store(request).list_variants)})
+
+
+async def create_variant(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    variant = await run_in_threadpool(
+        _store(request).create_variant,
+        output_id=request.path_params["output_id"],
+        release_id=request.path_params["release_id"],
+        channel=_field(body, "channel"),
+    )
+    return JSONResponse({"variant": variant})
+
+
+async def preflight_variant(request: Request) -> JSONResponse:
+    variant = await run_in_threadpool(
+        _store(request).preflight_variant, request.path_params["variant_id"]
+    )
+    return JSONResponse({"variant": variant})
+
+
+async def render_variant(request: Request) -> JSONResponse:
+    rendered = await run_in_threadpool(
+        _store(request).render_variant_html, request.path_params["variant_id"]
+    )
+    return JSONResponse(rendered)
+
+
+async def approve_variant(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    variant = await run_in_threadpool(
+        _store(request).approve_variant,
+        request.path_params["variant_id"],
+        account_label=_field(body, "account_label"),
+        confirm=body.get("confirm") is True,
+    )
+    return JSONResponse({"variant": variant})
+
+
+async def mark_variant_published(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    variant = await run_in_threadpool(
+        _store(request).mark_published_manually,
+        request.path_params["variant_id"],
+        note=_field(body, "note"),
+    )
+    return JSONResponse({"variant": variant})
+
+
+async def export_appendix(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    res = await run_in_threadpool(
+        _store(request).generate_evidence_appendix,
+        output_id=_field(body, "output_id"),
+        release_id=_field(body, "release_id"),
+        format=_field(body, "format") or "markdown",
+    )
+    return JSONResponse(res)
+
+
+
+
+async def export_share_card(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    res = await run_in_threadpool(
+        _store(request).generate_share_card,
+        kind=_field(body, "kind"),
+        target_id=_field(body, "target_id"),
+        confirm_public=body.get("confirm_public") is True,
+    )
+    return JSONResponse(res)
+
+
+
+
+def _ws(request: Request) -> WorkspaceStore:
+    return request.app.state.workspace
+
+
+def _strip_code_fence(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\n?", "", cleaned)
+        cleaned = re.sub(r"\n?```$", "", cleaned).strip()
+    return cleaned
+
+
+def _run_studio_chat(
+    request: Request,
+    *,
+    output_id: str,
+    message: str,
+    model_uid: str,
+    mode: str,
+    selected_excerpt: str,
+    strip_private: bool,
+    pinned_refs: list[dict] | None = None,
+) -> dict:
+    ws = _ws(request)
+    studio = _store(request)
+    settings = request.app.state.settings
+    knowledge = request.app.state.knowledge
+    usage = request.app.state.usage
+    taste = request.app.state.taste
+    doc = ws.get_output(output_id)
+    out = doc["output"]
+    body = doc["body"]
+    source_id = out.get("source_id")
+    source_is_local = False
+    if source_id:
+        try:
+            src = ws.get_item(source_id)["item"]
+            source_is_local = src.get("visibility") == "local_only"
+        except WorkspaceError:
+            source_is_local = False
+
+    # 加载用户在创作台钉选的核心智库参考文档（支持 knowledge_page 与 item 混合钉选）
+    pinned_blocks: list[str] = []
+    pinned_is_local = False
+    for ref in (pinned_refs or [])[:6]:
+        if not isinstance(ref, dict):
+            continue
+        r_type = str(ref.get("target_type") or "").strip()
+        r_id = str(ref.get("id") or "").strip()
+        if not r_id:
+            continue
+        try:
+            if r_type == "knowledge_page":
+                detail = knowledge.get(r_id)
+                entry = detail["entry"]
+                if entry.get("visibility") != "public_source":
+                    pinned_is_local = True
+                raw_extra = ""
+                if entry.get("source_item_id"):
+                    try:
+                        raw_extra = (ws.get_item(entry["source_item_id"]).get("text") or "")[:2000]
+                    except WorkspaceError:
+                        pass
+                pinned_blocks.append(
+                    f"#### [智库认知页] {entry['title']}（{entry['domain']}）\n"
+                    f"适用条件：{entry.get('conditions', '')}\n"
+                    f"{detail.get('markdown', '')[:2200]}\n"
+                    + (f"绑定原文节选：\n{raw_extra}" if raw_extra else "")
+                )
+                usage.record_event(
+                    target_type="knowledge_page",
+                    target_id=entry["id"],
+                    release_id=entry["revision_id"],
+                    action="cited_in_output",
+                    context_ref=output_id,
+                )
+                taste.apply_signal_feedback(
+                    domain=entry.get("domain", ""),
+                    topic=entry.get("domain", ""),
+                    title=entry["title"],
+                    summary=str(entry.get("conditions") or "")[:160],
+                    verdict="cited_in_output",
+                    weight=1.0,
+                )
+            elif r_type == "item":
+                idoc = ws.get_item(r_id)
+                it = idoc["item"]
+                if it.get("visibility") != "public_source":
+                    pinned_is_local = True
+                txt = (idoc.get("text") or it.get("summary") or it.get("excerpt") or "").strip()
+                pinned_blocks.append(
+                    f"#### [智库参考文档] {it['title']}（{it.get('domain', '')}）\n{txt[:3200]}"
+                )
+        except WorkspaceError:
+            continue
+
+    active_profile = getattr(request.state, "active_profile", None) or {}
+    profile_data = active_profile.get("profile") or {}
+    priv_constraints = (profile_data.get("private_constraints") or "").strip()
+    has_local_only = source_is_local or pinned_is_local or (bool(priv_constraints) and not strip_private)
+
+    creator = studio.get_creator_profile()
+    figures = ws.list_figures(output_id)
+    kind_label = KINDS.get(out.get("kind", ""), ("创作台",))[0]
+    domain_prompts = settings.get_domain_prompts()["value"]
+    coauthor_prompt = (domain_prompts.get("prompts") or {}).get("studio_coauthor", "").strip()
+    audit_rubric = (domain_prompts.get("prompts") or {}).get("audit_rubric", "").strip()
+
+    sys_parts = [
+        coauthor_prompt
+        or "你是 Mica 创作台的深度共创编辑助手，兼顾逻辑严谨性、结构节奏与可读性。",
+        f"当前产物：{out.get('title', '')}（类型：{kind_label}）",
+    ]
+    if audit_rubric:
+        sys_parts.append(f"本领域核查与证据准绳：{audit_rubric}")
+    if creator.get("default_audience") or creator.get("default_tone"):
+        sys_parts.append(
+            f"创作者偏好：目标受众={creator.get('default_audience') or '未指定'}，基调={creator.get('default_tone') or '未指定'}。"
+        )
+    if not strip_private and priv_constraints:
+        sys_parts.append(f"任务私有约束：{priv_constraints}")
+    if figures:
+        fig_refs = ", ".join(f"![{f['name']}]({f['path']})" for f in figures[:20])
+        sys_parts.append(f"本篇已上传配图清单：{fig_refs}")
+    if mode == "revise":
+        sys_parts.append(
+            "【工作模式：AI 一键改稿】请根据用户修改意见，直接输出修订后的完整 Markdown 正文（不要输出解释性前后缀或代码块包裹），保留既有事实锚点与已插入配图语法。"
+        )
+    else:
+        sys_parts.append(
+            "【工作模式：实时讨论】请针对当前草稿与用户关注点给出具体、可执行的修改建议或段落示例。"
+        )
+    if pinned_blocks:
+        joined_pinned = "\n\n".join(pinned_blocks)[:16000]
+        sys_parts.append(
+            "=== 本篇钉选的核心智库参考资料（请严格依据这些资料细节进行论述、对比与改稿，禁止编造未提及数字） ===\n"
+            + joined_pinned
+        )
+    sys_parts.append(f"--- 当前正文草稿 ---\n{body[:12000]}")
+
+    history = ws.list_output_chat(output_id)[-12:]
+    prompt_msgs = [{"role": m["role"], "content": m["content"]} for m in history if m["role"] in ("user", "assistant")]
+    user_content = f"（针对段落：{selected_excerpt.strip()}）\n{message}" if selected_excerpt.strip() else message
+    prompt_msgs.append({"role": "user", "content": user_content})
+
+    res = settings.invoke_pool_model(
+        model_uid=model_uid,
+        system="\n\n".join(sys_parts),
+        messages=prompt_msgs,
+        has_local_only=has_local_only,
+    )
+    user_msg = ws.append_output_chat(output_id, role="user", content=user_content)
+    assistant_msg = ws.append_output_chat(
+        output_id,
+        role="assistant",
+        content=res["reply"],
+        model=res["model_uid"],
+        duration_ms=res["duration_ms"],
+    )
+
+    updated = None
+    if mode == "revise":
+        revised = _strip_code_fence(res["reply"])
+        if revised:
+            updated = ws.update_output(
+                output_id,
+                revision_id=out["revision_id"],
+                title=out["title"],
+                body=revised,
+            )
+    return {
+        "user_message": user_msg,
+        "assistant_message": assistant_msg,
+        "updated": updated,
+        "model_uid": res["model_uid"],
+        "duration_ms": res["duration_ms"],
+    }
+
+
+async def diff_revisions(request: Request) -> JSONResponse:
+    from_id = (request.query_params.get("from") or "").strip()
+    to_id = (request.query_params.get("to") or "").strip()
+    if not from_id or not to_id:
+        raise WorkspaceError("请指定两个对比版本 ID", 400)
+    rows = await run_in_threadpool(
+        _ws(request).diff_output_revisions,
+        request.path_params["output_id"],
+        from_revision_id=from_id,
+        to_revision_id=to_id,
+    )
+    return JSONResponse({"rows": rows})
+
+
+async def delete_revisions(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    raw_ids = body.get("revision_ids")
+    if not isinstance(raw_ids, list) or not all(isinstance(x, str) and x.strip() for x in raw_ids):
+        raise WorkspaceError("请提供有效的版本 ID 列表", 422)
+    res = await run_in_threadpool(
+        _ws(request).delete_output_revisions,
+        request.path_params["output_id"],
+        revision_ids=[x.strip() for x in raw_ids],
+    )
+    return JSONResponse(res)
+
+
+
+
+async def import_draft(request: Request) -> JSONResponse:
+    output_id = request.path_params["output_id"]
+    async with request.app.state.upload_slot:
+        form = await _upload_form(request)
+        try:
+            upload = form.get("file")
+            if not isinstance(upload, UploadFile) or not upload.filename:
+                raise WorkspaceError("请选择 Markdown 或文本草稿文件", 400)
+            suffix = Path(upload.filename.replace("\\", "/")).suffix.lower()
+            if suffix not in (".md", ".markdown", ".txt", ".rst", ".adoc"):
+                raise WorkspaceError("仅支持 .md / .txt / .rst / .adoc 草稿导入", 415)
+            raw = await upload.read(MAX_OUTPUT_BYTES + 1)
+            if len(raw) > MAX_OUTPUT_BYTES:
+                raise WorkspaceError("导入文稿超过最大长度限制", 413)
+            try:
+                text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+            except UnicodeError as exc:
+                raise WorkspaceError("文稿需为 UTF-8 编码", 422) from exc
+            if "\x00" in text:
+                raise WorkspaceError("文稿包含二进制内容", 422)
+        finally:
+            await form.close()
+
+    def _apply() -> dict:
+        doc = _ws(request).get_output(output_id)
+        out = doc["output"]
+        return _ws(request).update_output(
+            output_id,
+            revision_id=out["revision_id"],
+            title=out["title"],
+            body=text,
+        )
+
+    return JSONResponse(await run_in_threadpool(_apply))
+
+
+async def list_output_figures(request: Request) -> JSONResponse:
+    figs = await run_in_threadpool(_ws(request).list_figures, request.path_params["output_id"])
+    return JSONResponse({"figures": figs})
+
+
+async def upload_output_figure(request: Request) -> JSONResponse:
+    output_id = request.path_params["output_id"]
+    async with request.app.state.upload_slot:
+        form = await _upload_form(request)
+        try:
+            upload = form.get("file")
+            if not isinstance(upload, UploadFile):
+                raise WorkspaceError("请选择要上传的配图", 400)
+            filename = upload.filename or "paste.png"
+            data = await upload.read(MAX_SOURCE_BYTES + 1)
+        finally:
+            await form.close()
+    fig = await run_in_threadpool(
+        _ws(request).save_figure, output_id, filename=filename, data=data
+    )
+    return JSONResponse({"figure": fig})
+
+
+async def output_figure_item(request: Request) -> Response:
+    output_id = request.path_params["output_id"]
+    name = request.path_params["name"]
+    if request.method == "DELETE":
+        res = await run_in_threadpool(_ws(request).delete_figure, output_id, name)
+        return JSONResponse(res)
+
+
+    path = await run_in_threadpool(_ws(request).get_figure_path, output_id, name)
+    headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"}
+    if path.suffix.lower() == ".svg":
+        headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'"
+        return FileResponse(path, media_type="image/svg+xml", headers=headers)
+    return FileResponse(path, headers=headers)
+
+
+async def output_chat(request: Request) -> JSONResponse:
+    output_id = request.path_params["output_id"]
+    if request.method == "GET":
+        msgs = await run_in_threadpool(_ws(request).list_output_chat, output_id)
+        return JSONResponse({"messages": msgs})
+    if request.method == "DELETE":
+        res = await run_in_threadpool(_ws(request).clear_output_chat, output_id)
+        return JSONResponse(res)
+
+
+    body = await _object_body(request)
+    msg = _field(body, "message").strip()
+    if not msg:
+        raise WorkspaceError("请输入讨论或修改要求", 422)
+    mode = (_field(body, "mode") or "discuss").strip()
+    if mode not in ("discuss", "revise"):
+        mode = "discuss"
+    pinned_refs = body.get("pinned_refs") if isinstance(body.get("pinned_refs"), list) else []
+    res = await run_in_threadpool(
+        _run_studio_chat,
+        request,
+        output_id=output_id,
+        message=msg,
+        model_uid=_field(body, "model_uid"),
+        mode=mode,
+        selected_excerpt=_field(body, "selected_excerpt"),
+        strip_private=body.get("strip_private") is True,
+        pinned_refs=pinned_refs,
+    )
+    return JSONResponse(res)
+
+
+_DOC_TYPE_SPECS = {
+    "tech_doc": (
+        "research_memo",
+        "专业综述 / 报告",
+        "请基于所选多篇资料与笔记，融合撰写出结构严谨的专业分享/综述文档："
+        "包含「1. 问题背景与核心矛盾」「2. 核心机制与细节拆解」「3. 关键指标/样本实证」「4. 边界条件与适用局限」「5. 参考来源」。",
+    ),
+    "architecture_rfc": (
+        "research_memo",
+        "深度方案 / 路径规范",
+        "请基于所选多篇资料，撰写出严谨的深度方案或路径决策文档："
+        "包含「背景与目标」「备选路径对比」「关键指标、禁忌/风险边界」「推荐决策与前置条件」「引用出处」。",
+    ),
+    "paper_review": (
+        "research_memo",
+        "文献 / 论文精读",
+        "请基于所选一手文献与精读笔记，用本领域专业语言直观拆解核心原理、研究设计/实验方法、关键实证数据与局限边界，避免翻译腔。",
+    ),
+    "comparison": (
+        "comparison",
+        "多方案 / 路线对比",
+        "请把所选多篇文档放到同一评价口径中进行横向对比："
+        "输出至少一张清晰的 Markdown 对比矩阵表，逐一分析机理差异、量化收益、隐含代价/风险及适用拐点。",
+    ),
+    "wechat_article": (
+        "creation_studio",
+        "深度长文 / 公众科普",
+        "请基于所选多篇权威资料与笔记，撰写一篇兼顾专业深度与可读性的深度长文："
+        "开头直击真实痛点与核心判断；正文用清晰层次讲透机理与实证依据；结尾给出可执行启发，严禁空洞口号。",
+    ),
+}
+
+
+async def synthesize_output(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    raw_pages = body.get("page_ids") or []
+    raw_items = body.get("item_ids") or []
+    raw_notes = body.get("note_ids") or []
+    if not isinstance(raw_pages, list) or not isinstance(raw_items, list) or not isinstance(raw_notes, list):
+        raise WorkspaceError("文档 ID 列表格式无效", 422)
+    page_ids = [str(x).strip() for x in raw_pages if str(x).strip()][:8]
+    item_ids = [str(x).strip() for x in raw_items if str(x).strip()][:8]
+    note_ids = [str(x).strip() for x in raw_notes if str(x).strip()][:5]
+    if not (page_ids or item_ids or note_ids):
+        raise WorkspaceError("请至少选择一篇智库文档、原始资料或精读笔记", 422)
+
+    doc_type = (_field(body, "doc_type") or "tech_doc").strip()
+    custom_title = _field(body, "title").strip()
+    audience = _field(body, "audience").strip() or "领域专业读者 / 同行专家"
+    instructions = _field(body, "instructions").strip()
+    model_uid = _field(body, "model_uid").strip()
+    request_id = _field(body, "request_id").strip()
+
+    def _run() -> dict:
+        ws = _ws(request)
+        knowledge = request.app.state.knowledge
+        settings = request.app.state.settings
+        usage = request.app.state.usage
+        taste = request.app.state.taste
+        active = request.state.active_profile
+
+        dp_val = settings.get_domain_prompts().get("value") or {}
+        policy_docs = {d["id"]: d for d in ((dp_val.get("policy") or {}).get("doc_types") or []) if isinstance(d, dict) and d.get("id")}
+        kind, type_label, type_prompt = _DOC_TYPE_SPECS.get(
+            doc_type,
+            ("research_memo", doc_type, "请基于所选资料严谨融合撰写完整专业文档，所有关键数据须可溯源。"),
+        )
+        if doc_type in policy_docs:
+            type_label = str(policy_docs[doc_type].get("label") or type_label)
+            if policy_docs[doc_type].get("rubric"):
+                type_prompt = f"{type_prompt}\n附加评审侧重点：{policy_docs[doc_type]['rubric']}"
+
+        corpus_blocks: list[str] = []
+        titles: list[str] = []
+        primary_source_id: str | None = None
+        has_local_only = False
+        cited_pages: list[dict] = []
+
+        for pid in page_ids:
+            detail = knowledge.get(pid)
+            entry = detail["entry"]
+            titles.append(entry["title"])
+            cited_pages.append(entry)
+            if entry.get("visibility") != "public_source":
+                has_local_only = True
+            if primary_source_id is None and entry.get("source_item_id"):
+                primary_source_id = entry["source_item_id"]
+            block = [
+                f"### [智库资产] {entry['title']}（领域：{entry['domain']}）",
+                f"- 适用边界：{entry.get('conditions') or '未标注'}",
+                detail.get("markdown", "")[:4500],
+            ]
+            if entry.get("source_item_id"):
+                try:
+                    raw_src = ws.get_item(entry["source_item_id"])
+                    raw_txt = (raw_src.get("text") or "").strip()
+                    if raw_txt:
+                        block.append(f"#### 原始文本技术细节节选\n{raw_txt[:4000]}")
+                except WorkspaceError:
+                    pass
+            corpus_blocks.append("\n".join(block))
+
+        for iid in item_ids:
+            doc = ws.get_item(iid)
+            item = doc["item"]
+            titles.append(item["title"])
+            if item.get("visibility") != "public_source":
+                has_local_only = True
+            if primary_source_id is None:
+                primary_source_id = item["id"]
+            text_part = (doc.get("text") or item.get("summary") or item.get("excerpt") or "").strip()
+            corpus_blocks.append(
+                f"### [原始资料] {item['title']}（领域：{item.get('domain', '')}）\n{text_part[:5500]}"
+            )
+
+        if note_ids:
+            with ws.connection() as db:
+                for nid in note_ids:
+                    row = db.execute("SELECT * FROM user_notes WHERE id=?", (nid,)).fetchone()
+                    if row:
+                        titles.append(row["title"])
+                        corpus_blocks.append(
+                            f"### [精读笔记] {row['title']}\n{str(row['body'])[:3000]}"
+                        )
+
+        joined_corpus = "\n\n---\n\n".join(corpus_blocks)[:26000]
+        draft_title = custom_title or (
+            f"{titles[0][:40]} · {type_label}"
+            if len(titles) == 1
+            else f"{titles[0][:24]} 等 {len(titles)} 篇融合{type_label}"
+        )
+
+        pool = settings.get_model_pool()
+        enabled_models = [m for m in pool.get("models", []) if m.get("enabled") and m.get("api_key_configured")]
+        used_model = ""
+        generated_body = ""
+        if enabled_models:
+            coauthor_rubric = str((dp_val.get("prompts") or {}).get("studio_coauthor") or "").strip()
+            sys_prompt = (
+                f"你是跨学科资深专业主编与领域专家。\n"
+                f"任务类型：{type_label}\n"
+                f"目标受众：{audience}\n"
+                f"{type_prompt}\n"
+                + (f"工作区写作风格口径：{coauthor_rubric}\n" if coauthor_rubric else "")
+                + (f"用户补充写作要求：{instructions}\n" if instructions else "")
+                + "约束：\n"
+                "1. 严格以所给多篇资料为唯一事实依据，严禁编造文献、样本/实验指标或不存在的结论；\n"
+                "2. 直接输出完整的 Markdown 正文（首行为 `# 标题`），无需额外客套前后缀；\n"
+                "3. 关键专业术语保留原词并用准确中文讲清机制与边界。"
+            )
+            res = settings.invoke_pool_model(
+                model_uid=model_uid,
+                system=sys_prompt,
+                messages=[{"role": "user", "content": f"拟定主题：{draft_title}\n\n以下是精选的多篇资料全文与笔记：\n\n{joined_corpus}"}],
+                has_local_only=has_local_only,
+            )
+            generated_body = (res.get("reply") or "").strip()
+            used_model = res.get("model_uid") or ""
+
+        if not generated_body:
+            generated_body = (
+                f"# {draft_title}\n\n"
+                f"> 注：当前工作区未启用可用的生成模型（或仅在本地合成框架），以下已为你汇总全部所选智库文档骨架，可打开右上角 AI 共创或检查模型设置后继续精修。\n\n"
+                + joined_corpus
+            )
+
+        first_line = generated_body.splitlines()[0].strip() if generated_body else ""
+        if not custom_title and first_line.startswith("# "):
+            draft_title = first_line[2:].strip()[:300] or draft_title
+
+        out = ws.create_output(
+            kind=kind,
+            title=draft_title,
+            source_id=primary_source_id,
+            request_id=request_id or f"synth:{'-'.join(page_ids + item_ids)[:24]}:{_now()}",
+            task_profile=active,
+            generated_body=generated_body,
+            generated_title=draft_title,
+        )
+        out_id = out["output"]["id"]
+        _store(request).update_brief(
+            out_id,
+            {
+                "doc_type": doc_type,
+                "question": instructions[:300] if instructions else draft_title,
+                "audience": audience,
+                "falsifier_and_gaps": "",
+            },
+        )
+        for entry in cited_pages:
+            usage.record_event(
+                target_type="knowledge_page",
+                target_id=entry["id"],
+                release_id=entry["revision_id"],
+                action="cited_in_output",
+                context_ref=out_id,
+            )
+            taste.apply_signal_feedback(
+                domain=entry.get("domain", ""),
+                topic=entry.get("domain", ""),
+                title=entry["title"],
+                summary=str(entry.get("conditions") or "")[:160],
+                verdict="cited_in_output",
+                weight=1.0,
+            )
+        return {**out, "model_uid": used_model}
+
+    return JSONResponse(await run_in_threadpool(_run))
+
+
+async def share_output_html(request: Request) -> Response:
+    output_id = request.path_params["output_id"]
+    download = request.query_params.get("download") == "1"
+
+    def _run() -> dict:
+        doc = _ws(request).get_output(output_id)
+        out = doc["output"]
+        title = out.get("title") or "Mica 技术文档"
+        kind_label = KINDS.get(out.get("kind", ""), ("技术文档",))[0]
+        html_doc = markdown_to_share_html(
+            doc.get("body") or "",
+            title=title,
+            subtitle=f"{kind_label} · 更新于 {out.get('updated_at', '')[:10]}",
+        )
+        safe_name = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff_-]+", "_", title).strip("_")[:48] or "mica-doc"
+        return {"title": title, "html": html_doc, "filename": f"{safe_name}.html"}
+
+    data = await run_in_threadpool(_run)
+    if download:
+        return Response(
+            data["html"].encode("utf-8"),
+            media_type="text/html; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="mica-share-{output_id[:8]}.html"',
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-store",
+            },
+        )
+    return JSONResponse(data)
+
+
+async def push_output_wechat_draft(request: Request) -> JSONResponse:
+    output_id = request.path_params["output_id"]
+    body = await _object_body(request)
+    if body.get("confirm_public") is not True:
+        raise WorkspaceError("推送到微信公众号草稿箱前，必须先确认本文可公开发布（P01 守恒）", 422)
+
+    title_override = _field(body, "title").strip()
+    author = _field(body, "author").strip()
+    digest = _field(body, "digest").strip()
+    thumb_media_id = _field(body, "thumb_media_id").strip()
+    use_first_figure = body.get("use_first_figure", True) is True
+    strip_private = body.get("strip_private", True) is True
+
+    def _run() -> dict:
+        ws = _ws(request)
+        doc = ws.get_output(output_id)
+        out = doc["output"]
+        if out.get("source_id"):
+            try:
+                src = ws.get_item(out["source_id"])["item"]
+                if src.get("visibility") == "local_only":
+                    raise WorkspaceError(
+                        "P01 隐私拦截：该文稿绑定了 local_only 私有资料，禁止直接推送至外部公众号草稿箱",
+                        403,
+                    )
+            except WorkspaceError as exc:
+                if exc.status == 403:
+                    raise
+        content_md = doc.get("body") or ""
+        if strip_private:
+            content_md = re.sub(
+                r"\n## (?:任务背景[^\n]*|[^\n]*`local_only`[^\n]*)\n[\s\S]*?(?=\n## |\Z)",
+                "",
+                content_md,
+            ).strip()
+
+        app_id, app_secret, cfg = request.app.state.settings.resolve_wechat_credentials()
+        chosen_thumb = thumb_media_id or str(cfg.get("default_thumb_media_id") or "").strip()
+        cover_path = None
+        if not chosen_thumb and use_first_figure:
+            for fig in ws.list_figures(output_id):
+                cand = ws.get_figure_path(output_id, fig["name"])
+                if cand.suffix.lower() in (".png", ".jpg", ".jpeg"):
+                    cover_path = cand
+                    break
+
+        return WeChatMPClient.push_draft(
+            app_id=app_id,
+            app_secret=app_secret,
+            title=title_override or out.get("title") or "技术深度解析",
+            content_md=content_md,
+            author=author or str(cfg.get("author") or ""),
+            digest=digest,
+            thumb_media_id=chosen_thumb,
+            cover_image_path=cover_path,
+            need_open_comment=int(cfg.get("need_open_comment", 1)),
+            only_fans_can_comment=int(cfg.get("only_fans_can_comment", 0)),
+        )
+
+    return JSONResponse(await run_in_threadpool(_run))
+
+
+async def push_variant_wechat_draft(request: Request) -> JSONResponse:
+    variant_id = request.path_params["variant_id"]
+    body = await _object_body(request)
+    if body.get("confirm_public") is not True:
+        raise WorkspaceError("推送到微信公众号草稿箱前，必须确认可公开发布", 422)
+
+    def _run() -> dict:
+        ws = _ws(request)
+        studio = _store(request)
+        with ws.connection() as db:
+            row = db.execute("SELECT * FROM channel_variants WHERE id=?", (variant_id,)).fetchone()
+            if row is None:
+                raise WorkspaceError("渠道派生稿不存在", 404)
+            v = studio._variant_view(row)
+
+        app_id, app_secret, cfg = request.app.state.settings.resolve_wechat_credentials()
+        chosen_thumb = _field(body, "thumb_media_id").strip() or str(cfg.get("default_thumb_media_id") or "").strip()
+        cover_path = None
+        if not chosen_thumb:
+            for fig in ws.list_figures(v["output_id"]):
+                cand = ws.get_figure_path(v["output_id"], fig["name"])
+                if cand.suffix.lower() in (".png", ".jpg", ".jpeg"):
+                    cover_path = cand
+                    break
+
+        pushed = WeChatMPClient.push_draft(
+            app_id=app_id,
+            app_secret=app_secret,
+            title=v["title"],
+            content_md=v["body"],
+            author=_field(body, "author").strip() or str(cfg.get("author") or ""),
+            digest=_field(body, "digest").strip(),
+            thumb_media_id=chosen_thumb,
+            cover_image_path=cover_path,
+            need_open_comment=int(cfg.get("need_open_comment", 1)),
+            only_fans_can_comment=int(cfg.get("only_fans_can_comment", 0)),
+        )
+        approval = dict(v.get("approval") or {})
+        approval["wechat_draft_media_id"] = pushed["media_id"]
+        approval["pushed_at"] = pushed["pushed_at"]
+        with ws.connection(write=True) as db:
+            db.execute(
+                "UPDATE channel_variants SET status='pushed_to_draft', approval_json=?, updated_at=? WHERE id=?",
+                (_json(approval), _now(), variant_id),
+            )
+            updated_row = db.execute("SELECT * FROM channel_variants WHERE id=?", (variant_id,)).fetchone()
+        return {"variant": studio._variant_view(updated_row), "draft": pushed}
+
+    return JSONResponse(await run_in_threadpool(_run))
+
+
+def studio_routes() -> list[Route]:
+    prefix = f"{WORKSPACE_API}/outputs/{{output_id}}"
+    return [
+        Route(f"{prefix}/audit", audit_output, methods=["GET", "POST"]),
+        Route(f"{prefix}/brief", output_brief, methods=["GET", "PATCH"]),
+        Route(f"{prefix}/diagnose-visuals", diagnose_visuals, methods=["POST"]),
+        Route(f"{prefix}/finalize", finalize_output, methods=["POST"]),
+        Route(f"{prefix}/releases", releases, methods=["GET"]),
+        Route(f"{prefix}/revisions", revisions, methods=["GET"]),
+        Route(f"{prefix}/revisions/delete", delete_revisions, methods=["POST"]),
+        Route(f"{prefix}/revisions/{{revision_id}}", read_revision, methods=["GET"]),
+        Route(f"{prefix}/diff", diff_revisions, methods=["GET"]),
+        Route(f"{prefix}/import-draft", import_draft, methods=["POST"]),
+        Route(f"{prefix}/figures", list_output_figures, methods=["GET"]),
+        Route(f"{prefix}/figures/upload", upload_output_figure, methods=["POST"]),
+        Route(f"{prefix}/figures/{{name}}", output_figure_item, methods=["GET", "DELETE"]),
+        Route(f"{prefix}/chat", output_chat, methods=["GET", "POST", "DELETE"]),
+        Route(f"{prefix}/share-html", share_output_html, methods=["GET"]),
+        Route(f"{prefix}/wechat-draft", push_output_wechat_draft, methods=["POST"]),
+        Route(
+            f"{prefix}/releases/{{release_id}}/export", export_release, methods=["GET"]
+        ),
+        Route(f"{WORKSPACE_API}/creator/profile", creator_profile, methods=["GET", "PUT"]),
+        Route(f"{WORKSPACE_API}/studio/synthesize", synthesize_output, methods=["POST"]),
+        Route(f"{WORKSPACE_API}/studio/ideas/today", today_ideas, methods=["GET"]),
+        Route(f"{WORKSPACE_API}/studio/ideas", ideas_collection, methods=["GET", "POST"]),
+        Route(f"{WORKSPACE_API}/studio/idea-batches", generate_ideas, methods=["POST"]),
+        Route(f"{WORKSPACE_API}/studio/column-ideas", generate_column_ideas, methods=["POST"]),
+        Route(f"{WORKSPACE_API}/studio/ideas/{{idea_id}}", update_idea, methods=["PATCH"]),
+        Route(
+            f"{WORKSPACE_API}/studio/ideas/{{idea_id}}/promote",
+            promote_idea,
+            methods=["POST"],
+        ),
+        Route(
+            f"{WORKSPACE_API}/studio/ideas/{{idea_id}}/research",
+            research_idea,
+            methods=["POST"],
+        ),
+        Route(f"{WORKSPACE_API}/studio/releases", all_releases, methods=["GET"]),
+        Route(f"{WORKSPACE_API}/studio/impact-notices", impact_notices, methods=["GET"]),
+        Route(
+            f"{WORKSPACE_API}/studio/impact-notices/{{notice_id}}/valid",
+            impact_valid,
+            methods=["POST"],
+        ),
+        Route(
+            f"{WORKSPACE_API}/studio/impact-notices/{{notice_id}}/dismiss",
+            impact_dismiss,
+            methods=["POST"],
+        ),
+        Route(
+            f"{WORKSPACE_API}/studio/impact-notices/{{notice_id}}/revise",
+            impact_revise,
+            methods=["POST"],
+        ),
+        Route(f"{WORKSPACE_API}/studio/variants", variants_list, methods=["GET"]),
+        Route(
+            f"{WORKSPACE_API}/studio/masters/{{output_id}}/{{release_id}}/variants",
+            create_variant,
+            methods=["POST"],
+        ),
+        Route(
+            f"{WORKSPACE_API}/studio/variants/{{variant_id}}/preflight",
+            preflight_variant,
+            methods=["POST"],
+        ),
+        Route(
+            f"{WORKSPACE_API}/studio/variants/{{variant_id}}/render",
+            render_variant,
+            methods=["GET"],
+        ),
+        Route(
+            f"{WORKSPACE_API}/studio/variants/{{variant_id}}/approve",
+            approve_variant,
+            methods=["POST"],
+        ),
+        Route(
+            f"{WORKSPACE_API}/studio/variants/{{variant_id}}/published-manually",
+            mark_variant_published,
+            methods=["POST"],
+        ),
+        Route(
+            f"{WORKSPACE_API}/studio/variants/{{variant_id}}/push-wechat-draft",
+            push_variant_wechat_draft,
+            methods=["POST"],
+        ),
+        Route(
+            f"{WORKSPACE_API}/exports/evidence-appendix",
+            export_appendix,
+            methods=["POST"],
+        ),
+        Route(f"{WORKSPACE_API}/exports/share-card", export_share_card, methods=["POST"]),
+    ]
