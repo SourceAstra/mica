@@ -16,19 +16,29 @@ Open Source · Self-Hosted · Evidence-Backed
 
 Independent Core · Open Ecosystem
 
-[Quick Start](#getting-started) · [Browse the design showcase](docs/assets/03-today.png) · [简体中文](README.zh-CN.md)
+[Quick Start](#getting-started) · [See the examples](#see-what-mica-helps-you-keep) · [简体中文](README.zh-CN.md)
 
-## Stop re-running Deep Research every morning
+## See what mica helps you keep
 
-Say you’re deciding whether to upgrade an inference runtime. You need to know what changed since your last review, which results apply to your hardware, and what your team still needs to test. The answer should still be useful the next time a release lands.
+Follow a real change in mica itself. Commit **b3fab36** changed when discovery screening runs. The examples below show how the same source can become a discovery brief, a reading note, and an upgrade memo.
 
-With mica, follow the project’s releases and relevant papers. When something looks worth your time, open the technical reading alongside the available source and check the mechanism, benchmark conditions, and limits. Save it to your library and reuse the reading report when the source and report version match. Then bring in your own test notes and use Studio to build a decision memo with three sections: what the upstream evidence supports, what you observed, and what you still need to measure.
+[![Discovery brief on mica's screening schedule](docs/product-samples/discover.png)](docs/product-samples/discover.png)
 
-*Illustrative workflow. The [Today showcase](docs/assets/03-today.png) is a design preview.*
+*Chinese-language samples based on public source code. The cards are prepared examples of the workflow.* [View the change](https://github.com/SourceAstra/mica/commit/b3fab3662a2658098ccb6a889e2db224d93e9a4f)
+
+| Read the source | Carry it into an upgrade memo |
+| :--- | :--- |
+| [![Reading note with two source lines and the conclusion they support](docs/product-samples/reading.png)](docs/product-samples/reading.png) | [![Upgrade memo with facts, advice, and follow-up checks](docs/product-samples/studio.png)](docs/product-samples/studio.png) |
+| The screening code checks that the job is enabled and that its scheduled window is due. [Open the source](https://github.com/SourceAstra/mica/blob/b3fab3662a2658098ccb6a889e2db224d93e9a4f/backend/mica/knowledge/discovery.py#L377-L390) | Set screening after collection if you want to see results the same day, then check the run times and remaining candidates. [Manual processing](https://github.com/SourceAstra/mica/blob/b3fab3662a2658098ccb6a889e2db224d93e9a4f/backend/mica/knowledge/discovery.py#L392-L397) |
+
+[Try it with one of your sources](#getting-started) · [Download source ZIP](https://github.com/SourceAstra/mica/archive/refs/heads/master.zip)
 
 ## How mica works in the source
 
 The diagram follows the public implementation. Start with one source, read an item, and carry what you learned into your library and Studio.
+
+<details>
+<summary>View the code flow</summary>
 
 ```mermaid
 flowchart LR
@@ -43,6 +53,8 @@ flowchart LR
     H --> I["Follow-up searches"]
     I --> B
 ```
+
+</details>
 
 ### Discover what matters
 

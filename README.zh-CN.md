@@ -16,19 +16,29 @@
 
 独立内核 · 开放生态
 
-[快速开始](#开始使用) · [浏览设计样板](docs/assets/03-today.png) · [English](README.md)
+[快速开始](#开始使用) · [看真实案例样张](#一条真实更新怎样变成下次能用的研究) · [English](README.md)
 
-## 下次做判断，用得上这次做过的研究
+## 一条真实更新，怎样变成下次能用的研究
 
-假设你正在决定要不要升级团队的推理框架。上游刚发了新版本，相关论文称吞吐量有所提升。你需要弄清的是，上次评估以来改了什么，论文里的结果能不能和你的硬件、并发量放在一起比较，以及升级前还需要补做哪些测试。
+从 mica 自己的公开变更 **b3fab36** 看起。这次变更调整了发现筛选的触发方式。同一份源码可以先做成发现卡，再对照原文读清规则，最后写成下一次升级能用的备忘录。
 
-在 mica 里，你可以持续关注上游发布和相关论文。有值得看的更新，先对照原文做技术精读，弄清机制、实验条件和局限，再决定要不要收藏。收进智库后，符合版本条件的报告可以继续用。把自己的压测记录也带进来，在工坊写成一份升级备忘录，分别说明公开资料支持什么、本机测到了什么、哪些问题还需要补测。下次版本更新时，你可以从这份记录接着做。
+[![发现样张，新候选到了，筛选何时开始](docs/product-samples/discover.png)](docs/product-samples/discover.png)
 
-*以上为使用场景示例。[「今日」样板](docs/assets/03-today.png)为设计预览。*
+*样张依据公开源码编制，由人工编写，用于展示工作流及产物形态。* [查看实际提交](https://github.com/SourceAstra/mica/commit/b3fab3662a2658098ccb6a889e2db224d93e9a4f)
+
+| 对照原文精读 | 把结论写进备忘录 |
+| :--- | :--- |
+| [![精读样张，候选入库与筛选，分开看](docs/product-samples/reading.png)](docs/product-samples/reading.png) | [![工坊样张，已知事实、操作建议与升级后观察](docs/product-samples/studio.png)](docs/product-samples/studio.png) |
+| 自动筛选要满足两个条件：开关已启用，并且命中配置的时间窗口。 [定位源码](https://github.com/SourceAstra/mica/blob/b3fab3662a2658098ccb6a889e2db224d93e9a4f/backend/mica/knowledge/discovery.py#L377-L390) | 想当天看到筛选结果，可把筛选排在采集之后，再核对运行时间与未处理候选。 [查看手动处理路径](https://github.com/SourceAstra/mica/blob/b3fab3662a2658098ccb6a889e2db224d93e9a4f/backend/mica/knowledge/discovery.py#L392-L397) |
+
+[用你关注的一个来源开始](#开始使用) · [下载源码 ZIP](https://github.com/SourceAstra/mica/archive/refs/heads/master.zip)
 
 ## 从源码看 mica 怎样工作
 
 从一个实际关注的信源开始，读懂一条更新，收进智库，再把依据带到工坊。下图对应仓库公开源码中的调用关系。
+
+<details>
+<summary>查看源码流程图</summary>
 
 ```mermaid
 flowchart LR
@@ -43,6 +53,8 @@ flowchart LR
     H --> I["补搜任务"]
     I --> B
 ```
+
+</details>
 
 ### 主动发现知识
 
