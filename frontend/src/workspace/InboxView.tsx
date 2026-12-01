@@ -61,7 +61,7 @@ export function InboxView({
 
       {!loading && items.length === 0 && (
         <Empty>
-          当前没有待处理事项。{snoozedCount ? `（另有 ${snoozedCount} 项已延后提醒）` : ""}
+          当前没有待处理事项。{snoozedCount ? ` · 另有 ${snoozedCount} 项已延后提醒` : ""}
         </Empty>
       )}
 

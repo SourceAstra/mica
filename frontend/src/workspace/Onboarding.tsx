@@ -2,16 +2,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { api, itemStatusLabels, kinds, message, parseApiKey } from "./api";
 import { adapterLabels } from "./discoveryDisplay";
-import { findPoolModel, importPoolModels, modelChoiceLabel, modelConnection, modelCredentialLabel } from "./modelPool";
+import { findPoolModel, importPoolModels, modelChoiceLabel, modelConnection, modelKeyStatusLabel } from "./modelPool";
 import type {
   CatalogDomain,
-  EnvKeyInfo,
   ModelPoolEntry,
   ModelPoolResponse,
   ModelTestResult,
   Output,
   ProviderPreset,
 } from "./types";
+import { MicaLogoMark } from "./ui";
 import "./onboarding.css";
 
 export type Persona = {
@@ -147,11 +147,10 @@ export function WorkspaceEntry({
   const [activeModelUid, setActiveModelUid] = useState("");
   const [poolRevision, setPoolRevision] = useState("");
   const [presets, setPresets] = useState<ProviderPreset[]>([]);
-  const [availableEnvs, setAvailableEnvs] = useState<EnvKeyInfo[]>([]);
   const [discProvider, setDiscProvider] = useState("bigmodel");
   const [discProtocol, setDiscProtocol] = useState<"" | "openai" | "anthropic" | "ollama">("");
   const [discBaseUrl, setDiscBaseUrl] = useState("https://open.bigmodel.cn/api/anthropic");
-  const [discKeyInput, setDiscKeyInput] = useState("$BIGMODEL_API_KEY");
+  const [discKeyInput, setDiscKeyInput] = useState("");
   const [discovered, setDiscovered] = useState<string[]>([]);
   const [discBusy, setDiscBusy] = useState(false);
   const [manualModelId, setManualModelId] = useState("");
@@ -207,12 +206,7 @@ export function WorkspaceEntry({
       setActiveModelUid(mp.active_model_uid || models[0]?.uid || "");
       setPoolRevision(mp.revision_id);
       setPresets(mp.presets || []);
-      setAvailableEnvs(mp.available_envs || []);
       setCatalogDomains(cd.domains || []);
-      const envs = mp.available_envs || [];
-      const bigmodelKey = envs.find((entry) => entry.name === "BIGMODEL_API_KEY") ||
-        envs.find((entry) => /^BIGMODEL\d+_API_KEY$/.test(entry.name));
-      if (bigmodelKey) setDiscKeyInput((key) => key === "$BIGMODEL_API_KEY" ? `$${bigmodelKey.name}` : key);
     } catch (err) {
       setError(message(err));
     }
@@ -602,8 +596,10 @@ export function WorkspaceEntry({
   return (
     <div className="mica-onboarding">
       <header className="onb-header">
-        <a className="onb-brand" href="/">
-          Mica
+        <a className="onb-brand" href="/" aria-label="Mica 首页">
+          <MicaLogoMark size={26} />
+          <span className="onb-brand-name">mica</span>
+          <span className="onb-brand-sub">Personal AI Think Tank</span>
         </a>
         <button type="button" onClick={toggleTheme}>
           {light ? "深色模式" : "浅色模式"}
@@ -994,30 +990,10 @@ export function WorkspaceEntry({
                                 setDiscProvider(p.provider);
                                 setDiscProtocol(p.protocol);
                                 setDiscBaseUrl(p.base_url);
-                                if (p.default_env) setDiscKeyInput(`$${p.default_env}`);
+                                if (p.protocol === "ollama") setDiscKeyInput("");
                               }}
                             >
                               {p.name}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-
-                      {availableEnvs.length > 0 && (
-                        <div className="onb-chiprow">
-                          <span className="onb-muted">已检测到环境变量 Key：</span>
-                          {availableEnvs.map((env) => (
-                            <button
-                              key={env.name}
-                              type="button"
-                              className={
-                                discKeyInput.trim() === `$${env.name}`
-                                  ? "onb-chip active"
-                                  : "onb-chip"
-                              }
-                              onClick={() => setDiscKeyInput(`$${env.name}`)}
-                            >
-                              ${env.name} ({env.masked})
                             </button>
                           ))}
                         </div>
@@ -1033,11 +1009,12 @@ export function WorkspaceEntry({
                           />
                         </label>
                         <label>
-                          API Key 或 $环境变量
+                          API Key
                           <input
+                            type="password"
                             value={discKeyInput}
                             onChange={(e) => setDiscKeyInput(e.target.value)}
-                            placeholder="$BIGMODEL_API_KEY 或 sk-..."
+                            placeholder="输入 API Key 或 $环境变量名"
                           />
                         </label>
                       </div>
@@ -1099,9 +1076,9 @@ export function WorkspaceEntry({
                                   checked={activeModelUid === m.uid}
                                   onChange={() => setActiveModelUid(m.uid)}
                                 />
-                                <strong>{m.model_id}</strong>
+                                <strong>{modelChoiceLabel(m, poolModels)}</strong>
                                 <span className="onb-muted">
-                                  ({m.protocol} · {modelCredentialLabel(m, poolModels)})
+                                  ({m.protocol} · {modelKeyStatusLabel(m)})
                                 </span>
                               </label>
                               <div className="onb-inlinebtns">

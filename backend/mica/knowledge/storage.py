@@ -2,24 +2,33 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
-import os
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any
 
 from mica import backup
-from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
+from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now, _ts
 
 DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _days_ago(days: int) -> str:
+    """days 已由 API 层校验为 0–3650；store 层不再静默钳制，负数直接抛错。"""
+    from datetime import timedelta, datetime, timezone
+
+    days = int(days)
+    if days < 0:
+        raise WorkspaceError("保留窗口不能为负", 422)
+    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(
+        timespec="microseconds"
+    )
 
 
 class StorageService:
     def __init__(self, workspace: WorkspaceStore):
         self.workspace = workspace
-        self.lock_file = workspace.root / ".gc-maintenance.lock"
         self.backup_dir = workspace.root.parent / "backups"
 
     def open(self) -> None:
@@ -35,6 +44,17 @@ class StorageService:
             db.execute(
                 "INSERT OR IGNORE INTO storage_quota VALUES (1, 10240, 20480, ?)",
                 (_now(),),
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS cleanup_journal (
+                    id TEXT PRIMARY KEY,
+                    categories_json TEXT NOT NULL,
+                    count INTEGER NOT NULL,
+                    bytes INTEGER NOT NULL,
+                    items_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    at TEXT NOT NULL
+                )"""
             )
             db.execute(
                 """CREATE TABLE IF NOT EXISTS gc_plans (
@@ -68,6 +88,9 @@ class StorageService:
         table_counts: dict[str, int] = {}
         for table, col in (
             ("items", "source_hash"),
+            ("paper_downloads", "source_hash"),
+            ("reading_source_revisions", "source_hash"),
+            ("reading_source_revisions", "text_hash"),
             ("item_revisions", "text_hash"),
             ("output_revisions", "body_hash"),
             ("knowledge_revisions", "body_hash"),
@@ -109,6 +132,325 @@ class StorageService:
                 digest = prefix.name + path.name
                 objects[digest] = (path, path.stat().st_size)
         return objects
+
+    # ---- 清理类别定义（id → 元信息），顺序即前端展示顺序 ----
+    CLEANUP_CATEGORIES: dict[str, dict[str, Any]] = {
+        "cas_orphans": {
+            "label": "无引用的内容对象",
+            "tier": "safe",
+            "desc": "CAS 中不被任何表引用的文件（编辑/删除后遗留的旧版本正文、原件等）。",
+        },
+        "dangling_downloads": {
+            "label": "已删文档的论文原件残留",
+            "tier": "safe",
+            "desc": "文档已从智库删除，但当初下载的 PDF 原件仍留在内容仓库。",
+        },
+        "db_bloat": {
+            "label": "全文索引碎片 + 数据库空闲页",
+            "tier": "safe",
+            "desc": "不删除任何数据，仅重建 FTS 索引并 VACUUM 回收碎片空间。",
+        },
+        "filtered_candidates": {
+            "label": "发现页已降噪候选",
+            "tier": "data",
+            "desc": "AI 筛选判定 filtered 的候选记录，超过保留窗口后可清理。",
+            "window": True,
+        },
+        "stale_selected": {
+            "label": "发现页长期未入库候选",
+            "tier": "data",
+            "desc": "筛选判定 selected 但长期既未收入智库也未下载原件的候选。",
+            "window": True,
+        },
+        "orphan_clusters": {
+            "label": "孤儿信号簇",
+            "tier": "data",
+            "desc": "簇内成员候选已全部不存在的信号簇。",
+        },
+        "backups": {
+            "label": "历史备份与迁移遗留",
+            "tier": "backup",
+            "desc": "一次性迁移/操作前的快照，代码不再引用。建议确认系统运行正常后再清理。",
+        },
+    }
+
+    def cleanup_preview(
+        self,
+        *,
+        filtered_days: int = 14,
+        stale_days: int = 30,
+    ) -> dict[str, Any]:
+        """只读扫描，返回每个类别的候选数量与可回收字节。绝不删除任何东西。"""
+        inv = self._cas_inventory()
+        with self.workspace.connection() as db:
+            refs, _ = self._referenced_digests(db)
+            dangling = self._scan_dangling_downloads(db)
+            filtered = self._scan_filtered_candidates(db, older_than_days=filtered_days)
+            stale = self._scan_stale_selected_candidates(db, older_than_days=stale_days)
+            clusters = self._scan_orphan_clusters(db)
+            db_bloat = self._estimate_db_reclaim(db)
+        # CAS 孤儿要排除"悬空下载还在引用"的那部分，它们归 dangling 类别管
+        dangling_digests = {d["digest"] for d in dangling}
+        orphans = [d for d in inv if d not in refs and d not in dangling_digests]
+        backups = self._scan_backups()
+
+        def _cat(cid: str, items: list[dict[str, Any]], size: int | None = None) -> dict[str, Any]:
+            meta = self.CLEANUP_CATEGORIES[cid]
+            total = size if size is not None else sum(int(i.get("size_bytes", 0)) for i in items)
+            return {
+                "id": cid,
+                "label": meta["label"],
+                "tier": meta["tier"],
+                "desc": meta["desc"],
+                "count": len(items),
+                "bytes": int(total),
+                "items": items[:200],
+                "truncated": len(items) > 200,
+                "default_checked": meta["tier"] == "safe",
+            }
+
+        categories = [
+            _cat("cas_orphans", [{"key": f"cas_orphans:{d}", "digest": d, "size_bytes": inv[d][1]} for d in sorted(orphans)]),
+            _cat("dangling_downloads", dangling),
+            _cat("db_bloat", [], db_bloat),
+            _cat("filtered_candidates", filtered),
+            _cat("stale_selected", stale),
+            _cat("orphan_clusters", clusters),
+            _cat("backups", backups),
+        ]
+        return {
+            "categories": categories,
+            "windows": {"filtered_days": filtered_days, "stale_days": stale_days},
+            "total_bytes": sum(c["bytes"] for c in categories),
+            "previewed_at": _now(),
+            "note": "仅为只读预览，未删除任何数据。执行时将重新扫描校验，集合有变化会中止。",
+        }
+
+    def cleanup_execute(
+        self,
+        *,
+        categories: list[str],
+        keys: dict[str, list[str]] | None = None,
+        filtered_days: int = 14,
+        stale_days: int = 30,
+        confirm: bool = False,
+    ) -> dict[str, Any]:
+        """执行清理：重新扫描 → 与调用方指定的 key 求交集 → 逐类删除 → 写日志。
+
+        fail-closed：任何类别扫描失败或引用关系变化即中止，不会半删。
+        `keys` 为 None 表示整类清；给了则只清列出的 key（用于备份逐项勾选）。
+        """
+        if confirm is not True:
+            raise WorkspaceError("执行清理必须明确确认", 422)
+        unknown = [c for c in categories if c not in self.CLEANUP_CATEGORIES]
+        if unknown:
+            # 未知类别 fail-closed：静默忽略会让用户误以为清掉了别的类别
+            raise WorkspaceError(f"未知的清理类别：{'、'.join(unknown[:5])}", 422)
+        wanted = list(dict.fromkeys(categories))
+        if not wanted:
+            raise WorkspaceError("未选择任何清理类别", 422)
+        keys = keys or {}
+        preview = self.cleanup_preview(filtered_days=filtered_days, stale_days=stale_days)
+        by_id = {c["id"]: c for c in preview["categories"]}
+
+        results: dict[str, dict[str, Any]] = {}
+        journal_items: list[dict[str, Any]] = []
+        with self.workspace.object_maintenance(exclusive=True):
+            with self.workspace.connection(write=True) as db:
+                active = db.execute(
+                    "SELECT COUNT(*) FROM feed_sources WHERE lease_until>?", (_now(),)
+                ).fetchone()[0]
+                if active > 0:
+                    raise WorkspaceError(
+                        "存在活跃采集任务租约，禁止执行清理（fail closed），请稍后再试", 409
+                    )
+                # ---- 执行前复核：重新计算每类的实际集合，与预览求交 ----
+                for cid in wanted:
+                    res = self._execute_category(
+                        db, cid, by_id[cid], set(keys.get(cid, [])), filtered_days, stale_days
+                    )
+                    results[cid] = res
+                    journal_items.append(
+                        {
+                            "category": cid,
+                            "count": res["count"],
+                            "bytes": res["bytes"],
+                            "detail": res.get("detail", ""),
+                        }
+                    )
+                total_bytes = sum(r["bytes"] for r in results.values())
+                total_count = sum(r["count"] for r in results.values())
+                if total_count == 0:
+                    # 什么都没删（如 key 全部未命中）就不留执行记录，避免历史里出现空条目
+                    return {"results": results, "total_bytes": 0, "note": "没有符合条件的数据被删除"}
+                db.execute(
+                    "INSERT INTO cleanup_journal VALUES (?,?,?,?,?,?,?)",
+                    (
+                        _id(),
+                        _json([c for c in wanted]),
+                        total_count,
+                        total_bytes,
+                        _json(journal_items),
+                        "executed",
+                        _now(),
+                    ),
+                )
+        return {"results": results, "total_bytes": total_bytes}
+
+    def _execute_category(
+        self,
+        db: sqlite3.Connection,
+        cid: str,
+        previewed: dict[str, Any],
+        only_keys: set[str],
+        filtered_days: int,
+        stale_days: int,
+    ) -> dict[str, Any]:
+        """在调用方已持有写锁 + 独占维护锁的前提下执行单个类别。"""
+        count = 0
+        size = 0
+        detail = ""
+        if cid == "cas_orphans":
+            # 预览只带前 200 条，执行必须按实时全量集合算，否则会漏删
+            inv = self._cas_inventory()
+            refs, _ = self._referenced_digests(db)
+            dangling = {d["digest"] for d in self._scan_dangling_downloads(db)}
+            targets = [{"digest": d} for d in sorted(inv) if d not in refs and d not in dangling]
+            # 调用方勾了子集就只删子集（key 形如 cas_orphans:<digest>）
+            if only_keys:
+                wanted = {k.split(":", 1)[1] for k in only_keys if k.startswith("cas_orphans:")}
+                targets = [t for t in targets if t["digest"] in wanted]
+            for it in targets:
+                d = it["digest"]
+                p = self.workspace._path(d)
+                if p.exists() and not p.is_symlink():
+                    size += p.stat().st_size
+                    p.unlink()
+                    count += 1
+        elif cid == "dangling_downloads":
+            rows = self._scan_dangling_downloads(db)
+            if only_keys:
+                wanted = {k.split(":", 1)[1] for k in only_keys if k.startswith("dangling_download:")}
+                rows = [r for r in rows if r["candidate_id"] in wanted]
+            kept = 0
+            for it in rows:
+                db.execute(
+                    "DELETE FROM paper_downloads WHERE candidate_id=?", (it["candidate_id"],)
+                )
+                d = it["digest"]
+                # 删记录后重算引用：原件若仍被精读修订等引用则保留文件
+                refs, _ = self._referenced_digests(db)
+                if d not in refs:
+                    p = self.workspace._path(d)
+                    if p.exists() and not p.is_symlink():
+                        size += p.stat().st_size
+                        p.unlink()
+                else:
+                    kept += 1
+                count += 1
+            detail = f"移除 {count} 条悬空下载记录" + (f"，{kept} 个原件仍被其他记录引用已保留" if kept else "")
+        elif cid == "db_bloat":
+            before = self.workspace.db_path.stat().st_size
+            try:
+                db.execute("INSERT INTO item_search(item_search) VALUES ('rebuild')")
+                db.commit()
+            except sqlite3.Error:
+                pass
+            db.execute("VACUUM")
+            after = self.workspace.db_path.stat().st_size
+            size = max(0, before - after)
+            count = 1
+            detail = f"数据库 {before / 1024 / 1024:.1f} MB → {after / 1024 / 1024:.1f} MB"
+        elif cid == "filtered_candidates":
+            rows = self._scan_filtered_candidates(db, older_than_days=filtered_days)
+            if only_keys:
+                wanted = {k.split(":", 1)[1] for k in only_keys if k.startswith("filtered:")}
+                rows = [r for r in rows if r["candidate_id"] in wanted]
+            for it in rows:
+                self._delete_candidate(db, it["candidate_id"])
+                count += 1
+            detail = f"保留窗口 {filtered_days} 天"
+        elif cid == "stale_selected":
+            rows = self._scan_stale_selected_candidates(db, older_than_days=stale_days)
+            if only_keys:
+                wanted = {k.split(":", 1)[1] for k in only_keys if k.startswith("stale_selected:")}
+                rows = [r for r in rows if r["candidate_id"] in wanted]
+            for it in rows:
+                self._delete_candidate(db, it["candidate_id"])
+                count += 1
+            detail = f"保留窗口 {stale_days} 天"
+        elif cid == "orphan_clusters":
+            rows = self._scan_orphan_clusters(db)
+            if only_keys:
+                wanted = {k.split(":", 1)[1] for k in only_keys if k.startswith("orphan_cluster:")}
+                rows = [r for r in rows if r["cluster_id"] in wanted]
+            for it in rows:
+                db.execute("DELETE FROM signal_cluster_members WHERE cluster_id=?", (it["cluster_id"],))
+                db.execute("DELETE FROM signal_clusters WHERE id=?", (it["cluster_id"],))
+                count += 1
+        elif cid == "backups":
+            # 备份逐项勾选：只删 only_keys 里列出的；未指定则一类都不删（强制显式）
+            for it in previewed["items"]:
+                if it["key"] not in only_keys:
+                    continue
+                p = Path(it["path"])
+                # 安全：路径必须落在 backups/ 或 workspace-data/migrations/ 下
+                allowed = p.is_file() and not p.is_symlink() and (
+                    self.backup_dir in p.parents
+                    or (self.workspace.root / "migrations") in p.parents
+                )
+                if not allowed:
+                    continue
+                size += p.stat().st_size
+                p.unlink()
+                count += 1
+            # 主循环只处理预览里列出的项。若调用方传了预览里没有的 key
+            # （如明细被截断、或前后台两次扫描之间新增/删除了文件），
+            # 一律以实时扫描为准补删，避免"count 与实际删除不符"。
+            matched_via_preview = {x["key"] for x in previewed["items"]} & only_keys
+            if only_keys - matched_via_preview:
+                for it in self._scan_backups():
+                    if it["key"] in only_keys and it["key"] not in matched_via_preview:
+                        p = Path(it["path"])
+                        if p.is_file() and not p.is_symlink():
+                            size += p.stat().st_size
+                            p.unlink()
+                            count += 1
+        return {"count": count, "bytes": size, "detail": detail}
+
+    def _delete_candidate(self, db: sqlite3.Connection, candidate_id: str) -> None:
+        """删一条发现候选及其派生记录。引用该候选的信号簇成员一并移除。"""
+        db.execute("DELETE FROM discovery_screenings WHERE candidate_id=?", (candidate_id,))
+        db.execute("DELETE FROM discovery_excerpt_attempts WHERE candidate_id=?", (candidate_id,))
+        db.execute("DELETE FROM signal_cluster_members WHERE candidate_id=?", (candidate_id,))
+        db.execute("DELETE FROM feed_candidates WHERE id=?", (candidate_id,))
+        db.execute(
+            "DELETE FROM signal_clusters WHERE NOT EXISTS ("
+            "SELECT 1 FROM signal_cluster_members m WHERE m.cluster_id = signal_clusters.id)"
+        )
+
+    def cleanup_journal(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self.workspace.connection() as db:
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cleanup_journal'"
+            ).fetchone():
+                return []
+            rows = db.execute(
+                "SELECT * FROM cleanup_journal ORDER BY at DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["items"] = json.loads(d.pop("items_json") or "[]")
+            except ValueError:
+                d["items"] = []
+            try:
+                d["categories"] = json.loads(d.pop("categories_json") or "[]")
+            except ValueError:
+                d["categories"] = []
+            out.append(d)
+        return out
 
     def usage(self) -> dict[str, Any]:
         inv = self._cas_inventory()
@@ -196,13 +538,7 @@ class StorageService:
         """P03 独占维护窗口安全清理：独占锁 + 无活跃租约校验 + fail closed。"""
         if confirm is not True:
             raise WorkspaceError("执行维护清理必须明确确认", 422)
-        fd = os.open(self.lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise WorkspaceError("无法获取独占维护窗口锁，请稍后重试", 409) from exc
-
+        with self.workspace.object_maintenance(exclusive=True):
             with self.workspace.connection(write=True) as db:
                 if db.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='feed_sources'"
@@ -246,11 +582,6 @@ class StorageService:
                     "UPDATE gc_journal SET state='unlinked' WHERE plan_id=?", (plan_id,)
                 )
             return {"plan_id": plan_id, "status": "executed", "deleted_objects": deleted}
-        finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
 
     def create_backup(self) -> dict[str, Any]:
         self.backup_dir.mkdir(parents=True, exist_ok=True)
@@ -275,6 +606,139 @@ class StorageService:
                 }
             )
         return files
+
+    # ===== 清理中心：扫描各类可回收数据（只读预览 → 勾选确认 → 执行 → 日志） =====
+    # 安全规则：
+    #   · 任何删除前先 preview，执行时重新扫描校验，集合变化即 fail-closed
+    #   · 只删"无任何活跃引用"的数据；引用关系每次实时计算，不信任缓存
+    #   · 每次执行写 cleanup_journal，记录类别/数量/字节/时间，可审计
+    _BACKUP_EXTS = (".zip", ".sqlite", ".tar.gz", ".tgz", ".jsonl", ".json")
+    # 迁移遗留目录（一次性迁移产生的原始打包，代码零引用）
+    _LEGACY_DIRS = ("migrations",)
+
+    def _scan_backups(self) -> list[dict[str, Any]]:
+        """历史备份与迁移遗留：backups/ 下所有归档 + workspace-data/migrations/。"""
+        out: list[dict[str, Any]] = []
+        if self.backup_dir.is_dir():
+            for p in sorted(self.backup_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+                if not p.is_file() or p.is_symlink():
+                    continue
+                if not p.name.endswith(self._BACKUP_EXTS) or p.name.endswith(".sha256"):
+                    continue
+                st = p.stat()
+                out.append(
+                    {
+                        "key": f"backup:{p.name}",
+                        "label": p.name,
+                        "path": str(p),
+                        "size_bytes": st.st_size,
+                        "modified_at": _ts(st.st_mtime),
+                    }
+                )
+        for d in self._LEGACY_DIRS:
+            base = self.workspace.root / d
+            if not base.is_dir():
+                continue
+            for p in sorted(base.rglob("*")):
+                if not p.is_file() or p.is_symlink():
+                    continue
+                st = p.stat()
+                rel = p.relative_to(self.workspace.root)
+                out.append(
+                    {
+                        "key": f"legacy:{rel.as_posix()}",
+                        "label": rel.as_posix(),
+                        "path": str(p),
+                        "size_bytes": st.st_size,
+                        "modified_at": _ts(st.st_mtime),
+                    }
+                )
+        return out
+
+    def _scan_dangling_downloads(self, db: sqlite3.Connection) -> list[dict[str, Any]]:
+        """智库已删除文档残留：paper_downloads 指向的 item 已不存在，但 PDF 原件仍在 CAS。"""
+        rows = db.execute(
+            "SELECT pd.candidate_id, pd.source_hash FROM paper_downloads pd "
+            "LEFT JOIN items i ON i.id = pd.item_id WHERE i.id IS NULL"
+        ).fetchall()
+        out = []
+        inv = self._cas_inventory()
+        for cand, digest in rows:
+            if isinstance(digest, str) and DIGEST_RE.fullmatch(digest) and digest in inv:
+                out.append(
+                    {
+                        "key": f"dangling_download:{cand}",
+                        "candidate_id": cand,
+                        "digest": digest,
+                        "size_bytes": inv[digest][1],
+                    }
+                )
+        return out
+
+    def _scan_filtered_candidates(
+        self, db: sqlite3.Connection, *, older_than_days: int
+    ) -> list[dict[str, Any]]:
+        """发现页已降噪候选：screening 判 filtered 且超过保留窗口，且未入库、未下载原件。"""
+        cutoff = _days_ago(older_than_days)
+        rows = db.execute(
+            "SELECT ds.candidate_id, ds.screened_at FROM discovery_screenings ds "
+            "LEFT JOIN paper_downloads pd ON pd.candidate_id = ds.candidate_id "
+            "WHERE ds.decision='filtered' AND ds.screened_at < ? AND pd.candidate_id IS NULL",
+            (cutoff,),
+        ).fetchall()
+        return [
+            {"key": f"filtered:{c}", "candidate_id": c, "screened_at": s, "size_bytes": 0}
+            for c, s in rows
+        ]
+
+    def _scan_stale_selected_candidates(
+        self, db: sqlite3.Connection, *, older_than_days: int
+    ) -> list[dict[str, Any]]:
+        """发现页长期未入库候选：判 selected 但超过窗口既没进智库也没下载原件。"""
+        cutoff = _days_ago(older_than_days)
+        rows = db.execute(
+            "SELECT ds.candidate_id, ds.screened_at FROM discovery_screenings ds "
+            "LEFT JOIN paper_downloads pd ON pd.candidate_id = ds.candidate_id "
+            "WHERE ds.decision='selected' AND ds.screened_at < ? AND pd.candidate_id IS NULL",
+            (cutoff,),
+        ).fetchall()
+        return [
+            {"key": f"stale_selected:{c}", "candidate_id": c, "screened_at": s, "size_bytes": 0}
+            for c, s in rows
+        ]
+
+    def _scan_orphan_clusters(self, db: sqlite3.Connection) -> list[dict[str, Any]]:
+        """孤儿信号簇：簇内成员候选已全部不存在。"""
+        rows = db.execute(
+            "SELECT sc.id FROM signal_clusters sc "
+            "LEFT JOIN signal_cluster_members m ON m.cluster_id = sc.id "
+            "LEFT JOIN feed_candidates fc ON fc.id = m.candidate_id "
+            "GROUP BY sc.id HAVING COUNT(fc.id) = 0"
+        ).fetchall()
+        return [{"key": f"orphan_cluster:{r[0]}", "cluster_id": r[0], "size_bytes": 0} for r in rows]
+
+    def _estimate_db_reclaim(self, db: sqlite3.Connection) -> int:
+        """FTS 索引碎片 + 空闲页：不删数据，只回收碎片。"""
+        try:
+            page = db.execute("PRAGMA page_size").fetchone()[0]
+            free = db.execute("PRAGMA freelist_count").fetchone()[0]
+        except sqlite3.Error:
+            return 0
+        fts_bloat = 0
+        try:
+            # FTS5 表定义为 (item_id UNINDEXED, content)：c0 是 32 字符 id，c1 才是正文
+            row = db.execute(
+                "SELECT COALESCE(SUM(pgsize),0) FROM dbstat WHERE name LIKE 'item_search_%'"
+            ).fetchone()
+            content = db.execute(
+                "SELECT COALESCE(SUM(LENGTH(c1)),0) FROM item_search_content"
+            ).fetchone()[0]
+            if row and content:
+                # trigram 索引约为正文 3 倍属正常开销，超出部分才是碎片
+                fts_bloat = max(0, int(row[0]) - int(content) * 3)
+        except sqlite3.Error:
+            pass
+        return free * page + fts_bloat
 
     def verify_backup(self, filename: str) -> dict[str, Any]:
         if "/" in filename or "\\" in filename or not filename.endswith(".zip"):

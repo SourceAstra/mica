@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 from .profile import _normalize_sources
 from .workspace import WorkspaceError
@@ -19,6 +20,7 @@ class DiscoveryModels(Protocol):
         self,
         *,
         model_uid: str = "",
+        app: str = "",
         system: str,
         messages: list[dict[str, str]],
         has_local_only: bool = False,
@@ -46,6 +48,7 @@ def recommend_sources_for_profile(
     *,
     existing_urls: set[str] | None = None,
     model_uid: str = "",
+    review_focus: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """根据公开人物画像维度（剥离 private_constraints）由大模型推荐公开权威知识发现源。"""
     domains = profile.get("domains") or []
@@ -62,6 +65,8 @@ def recommend_sources_for_profile(
         "task_title": profile.get("task_title", ""),
         "task_question": profile.get("task_question", ""),
     }
+    if review_focus:
+        public_persona["review_focus"] = [focus for focus in review_focus if focus["domain"] in domains]
     dp_val = settings.get_domain_prompts()["value"]
     discovery_hint = (dp_val.get("prompts") or {}).get("source_discovery", "").strip()
     high_kw = dp_val.get("high_keywords") or []
@@ -84,9 +89,12 @@ def recommend_sources_for_profile(
         system += f"\n\n用户微调后的领域搜索策略补充要求：\n{discovery_hint}"
     if high_kw:
         system += f"\n建议重点覆盖以下高权重领域关键词：{', '.join(high_kw[:20])}"
+    if public_persona.get("review_focus"):
+        system += "\n针对 review_focus 优先推荐持续产出可核对数据、实现或边界证据的公开来源，有多个独立反馈支持的方向优先。"
     res = settings.invoke_pool_model(
+        app="collection",
         model_uid=model_uid,
-        strict_model=True,
+        strict_model=bool(model_uid),
         system=system,
         messages=[
             {
@@ -118,6 +126,14 @@ def recommend_sources_for_profile(
     )
     if existing_urls:
         recommended = [s for s in recommended if s["url"] not in existing_urls]
+    proven = [focus for focus in (public_persona.get("review_focus") or []) if focus.get("origin_host")]
+    if proven:
+        def recent_hits(source: dict[str, Any]) -> int:
+            host = urlsplit(source["url"]).hostname or ""
+            return max((focus["useful_articles"] for focus in proven if focus["domain"] == source["domain"]
+                        and (host == focus["origin_host"] or host.endswith("." + focus["origin_host"]))), default=0)
+
+        recommended.sort(key=recent_hits, reverse=True)
     return {
         "sources": recommended,
         "model_uid": res["model_uid"],

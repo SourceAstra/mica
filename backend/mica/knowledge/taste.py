@@ -326,20 +326,14 @@ class TasteModelService:
                 _bump_concept(term, 0.3, 0.0)
             effect = f"未降热度，已强化「{terms_preview}」兴趣并将深度底线抬至 {self.depth_label(new_floor)}"
         elif verdict == "too_shallow":
-            new_aff = max(0.2, round(old_aff - 0.02, 2))
+            new_aff = old_aff
             new_floor = min(4.0, round(old_floor + 0.5, 1))
             matched["trend"] = "flat"
-            _bump_type(signal_type, 0.0, 0.6)
-            effect = f"已拉高「{matched['name']}」深度底线至 {self.depth_label(new_floor)} 并抑制浅层摘要"
+            effect = f"已记录「{matched['name']}」需要更深的依据，深度底线为 {self.depth_label(new_floor)}"
         elif verdict == "irrelevant":
-            # 降噪精确锚定到具体概念与形态，避免单篇误杀整个大领域
-            new_aff = max(0.15, round(old_aff - 0.06, 2))
+            new_aff = old_aff
             new_floor = old_floor
-            matched["trend"] = "down"
-            for term in terms:
-                _bump_concept(term, 0.0, 1.3)
-            _bump_type(signal_type, 0.0, 0.8)
-            effect = f"已对「{terms_preview}」降噪，未误伤「{matched['name']}」其他方向"
+            effect = "已移出本条推荐并记录反馈"
         elif verdict == "cited_in_output":
             new_aff = min(1.0, round(old_aff + 0.06, 2))
             new_floor = old_floor
@@ -470,7 +464,7 @@ class TasteModelService:
         }
         return self._commit_new_revision(payload, signal_count_30d=int(state.get("signal_count_30d", 0)))
 
-    def evolve_if_due(self, *, force: bool = False) -> dict[str, Any]:
+    def evolve_if_due(self, *, force: bool = False, use_model: bool = True) -> dict[str, Any]:
         """基于近 30 天时间衰减行为账本重算主题热度，并（可选）调用模型归纳未锁定条款。"""
         state = self.current()
         last_at = datetime.fromisoformat(state["created_at"])
@@ -517,7 +511,7 @@ class TasteModelService:
         unlocked_rules = [r for r in state.get("editorial_rules") or [] if not r.get("locked")]
 
         # 仅向模型发送脱敏的公开主题权重与反馈 verdict 计数（P01 守恒）
-        pool = self.models.get_model_pool()
+        pool = self.models.get_model_pool() if use_model else {"models": []}
         enabled = {m["uid"]: m for m in pool["models"] if m.get("enabled") and m.get("api_key_configured")}
         model_uid = pool.get("active_model_uid") if pool.get("active_model_uid") in enabled else next(iter(enabled), "")
         if model_uid and (behavior["feedbacks"] or behavior["misses"]):
@@ -532,6 +526,7 @@ class TasteModelService:
                     "locked_rules": [r["text"] for r in locked_rules],
                 }
                 reply = self.models.invoke_pool_model(
+                    app="screening",
                     model_uid=model_uid,
                     strict_model=False,
                     system=(

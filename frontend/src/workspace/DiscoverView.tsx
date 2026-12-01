@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Clock3, Plus, RefreshCw, Search, X } from "lucide-react";
+import { Plus, Search, Sparkles, X } from "lucide-react";
 import { api, message } from "./api";
 import { DiscoveryFeed } from "./DiscoveryFeed";
-import type { RawFeedStatus } from "./DiscoveryFeed";
 import { DiscoveryFocus } from "./DiscoveryFocus";
 import { adapterLabels, discoveryDate, formatRelativeDay, SourceStatus } from "./discoveryDisplay";
 import { RadarCollection } from "./RadarCollection";
@@ -12,6 +11,7 @@ import type {
   DiscoveryDateRange,
   DiscoveryFunnel,
   DiscoveryOverview,
+  DiscoveryProcessingResult,
   FeedSource,
   Item,
   Output,
@@ -22,7 +22,7 @@ import type {
 import { Card, Empty, Tabs, WorkspacePageHeader } from "./ui";
 import "./discovery.css";
 
-type DiscoverTab = "radar" | "candidates" | "sources" | "domains" | "probes";
+type DiscoverTab = "stream" | "sources" | "domains" | "probes";
 
 type RadarRead = {
   key: string;
@@ -54,10 +54,10 @@ export function DiscoverView({
   openSettings: (section: "automation" | "sources") => void;
   onChanged: () => void;
 }) {
-  const [tab, setTab] = useState<DiscoverTab>("radar");
+  const [tab, setTab] = useState<DiscoverTab>("stream");
+  const [stage, setStage] = useState<RadarPipelineStage>("signals");
   const [dateRange, setDateRange] = useState<DiscoveryDateRange>("7d");
   const [collectionDay, setCollectionDay] = useState("");
-  const [rawStatus, setRawStatus] = useState<RawFeedStatus>("all");
   const [sourceId, setSourceId] = useState("");
   const [sources, setSources] = useState<FeedSource[]>([]);
   const [health, setHealth] = useState<SourceHealthItem[]>([]);
@@ -69,12 +69,13 @@ export function DiscoverView({
   const [radarQuery, setRadarQuery] = useState("");
   const [overview, setOverview] = useState<DiscoveryOverview | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(true);
-  const [runStatusOpen, setRunStatusOpen] = useState(false);
+  const [analyzing, setAnalyzing] = useState(false);
   const [readError, setReadError] = useState("");
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
   const [undoItem, setUndoItem] = useState<SignalCluster | null>(null);
   const [collecting, setCollecting] = useState("");
+  const [collectAllBusy, setCollectAllBusy] = useState(false);
   const [reload, setReload] = useState(0);
   const undoTimer = useRef<number | null>(null);
   const version = refreshKey + reload;
@@ -95,32 +96,6 @@ export function DiscoverView({
   const selectDateRange = (range: DiscoveryDateRange) => {
     setDateRange(range);
     setCollectionDay("");
-  };
-
-  const selectDay = (day: string) => {
-    setCollectionDay(day);
-  };
-
-  const activePipelineStage: RadarPipelineStage | "none" =
-    tab === "radar"
-      ? "signals"
-      : tab === "candidates"
-        ? rawStatus === "unprocessed"
-          ? "unprocessed"
-          : rawStatus === "filtered"
-            ? "filtered"
-            : "raw_all"
-        : "none";
-
-  const handleSelectStage = (stage: RadarPipelineStage) => {
-    if (stage === "signals") {
-      setTab("radar");
-      return;
-    }
-    if (stage === "unprocessed") setRawStatus("unprocessed");
-    else if (stage === "filtered") setRawStatus("filtered");
-    else setRawStatus("all");
-    setTab("candidates");
   };
 
   useEffect(() => {
@@ -163,7 +138,15 @@ export function DiscoverView({
   }, [version, dateRange, collectionDay]);
 
   useEffect(() => {
-    if (tab !== "radar") return;
+    if (!overview?.jobs.screening?.running) return;
+    const timer = window.setInterval(() => {
+      refresh();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [overview?.jobs.screening?.running]);
+
+  useEffect(() => {
+    if (tab !== "stream" || stage !== "signals") return;
     const controller = new AbortController();
     const { signal } = controller;
     void api<RadarClustersResponse>(`/radar/clusters?${radarQueryString}`, { signal })
@@ -174,13 +157,75 @@ export function DiscoverView({
         if (!signal.aborted) setRadarRead({ key: radarKey, result: null, error: message(e) });
       });
     return () => controller.abort();
-  }, [tab, radarKey, radarQueryString]);
+  }, [tab, stage, radarKey, radarQueryString]);
 
   useEffect(() => {
     return () => {
       if (undoTimer.current) window.clearTimeout(undoTimer.current);
     };
   }, []);
+
+  const collectAllNow = async () => {
+    if (collectAllBusy) return;
+    setCollectAllBusy(true);
+    setActionError("");
+    setNotice("正在对全部启用信源重新采集最新信息…");
+    try {
+      const result = await api<{ sources: number; imported_count: number; failed_sources: number }>(
+        "/discovery/collect",
+        { method: "POST", body: "{}", timeoutMs: 300000 },
+      );
+      setNotice(
+        `采集完成：${result.sources} 个信源共新增 ${result.imported_count} 条动态` +
+          (result.failed_sources > 0 ? `（${result.failed_sources} 个信源失败，详见信源健康）` : "") +
+          "。可在「② 待 AI 筛选」执行 AI 立即筛选。",
+      );
+    } catch (e) {
+      setActionError(message(e));
+    } finally {
+      setCollectAllBusy(false);
+      refresh();
+      onChanged();
+    }
+  };
+
+  const runAnalyzeNow = async () => {
+    if (analyzing) return;
+    setAnalyzing(true);
+    setActionError("");
+    setNotice("");
+    try {
+      const result = await api<DiscoveryProcessingResult>("/discovery/process", {
+        method: "POST",
+        body: "{}",
+        timeoutMs: 180000,
+      });
+      await api("/briefing/refresh", { method: "POST", body: "{}" }).catch(() => null);
+      if (result.error) {
+        setActionError(result.error);
+      } else if (result.waiting_for_model) {
+        setNotice("尚未配置或启用可用的筛选模型，仅完成了本地规则整理；请在「设置 → 模型与预算」配置模型。");
+      } else if (!result.started && result.running) {
+        setNotice("后台 AI 筛选任务正在运行中，请稍候片刻查看最新结果。");
+      } else if (!result.started) {
+        setNotice(
+          result.reason === "retry_limit"
+            ? "今日后台筛选重试已达上限，请检查模型配置后重试。"
+            : "后台筛选处于退避等待中，请稍后再试。",
+        );
+      } else {
+        setNotice(
+          `AI 筛选完成：共处理 ${result.processed ?? 0} 条，通过 ${result.generated ?? 0} 条，过滤 ${result.filtered ?? 0} 条，已刷新信号流。`,
+        );
+      }
+      refresh();
+      onChanged();
+    } catch (e) {
+      setActionError(message(e));
+    } finally {
+      setAnalyzing(false);
+    }
+  };
 
   const collect = async (source: FeedSource) => {
     setCollecting(source.id);
@@ -250,7 +295,7 @@ export function DiscoverView({
 
   const groupedClusters = new Map<string, SignalCluster[]>();
   for (const sig of clusters) {
-    const key = sig.day || "未知日期";
+    const key = sig.latest_seen_day || sig.day || "未知日期";
     const group = groupedClusters.get(key);
     if (group) group.push(sig);
     else groupedClusters.set(key, [sig]);
@@ -258,8 +303,7 @@ export function DiscoverView({
   const sortedDayGroups = [...groupedClusters.entries()].sort(([dayA], [dayB]) => dayB.localeCompare(dayA));
 
   const tabs: { id: DiscoverTab; label: string; count?: number }[] = [
-    { id: "radar", label: "画像精选信号", count: funnel?.signal_clusters },
-    { id: "candidates", label: "原始采集流水", count: funnel?.raw_total },
+    { id: "stream", label: "信息流", count: funnel?.signal_clusters },
     { id: "sources", label: "信源与信噪比" },
     { id: "domains", label: "领域与关注" },
     { id: "probes", label: "问题探针" },
@@ -270,17 +314,10 @@ export function DiscoverView({
   return (
     <section className="discovery">
       <WorkspacePageHeader
-        title="雷达"
-        description="区分「知识源原始采集」与「按认知画像分析提纯」的完整雷达视图。"
-        navigation={<Tabs id="discovery" className="workspace-tabs-line" label="雷达" active={tab} onChange={setTab} items={tabs} />}
+        title="发现"
+        navigation={<Tabs id="discovery" className="workspace-tabs-line" label="发现视图" active={tab} onChange={setTab} items={tabs} />}
         actions={
           <>
-            <button type="button" className="workspace-btn" onClick={refresh} disabled={overviewLoading}>
-              <RefreshCw size={15} aria-hidden="true" /> 刷新
-            </button>
-            <button type="button" className="workspace-btn" aria-expanded={runStatusOpen} onClick={() => setRunStatusOpen((v) => !v)}>
-              <Clock3 size={15} aria-hidden="true" /> 调度
-            </button>
             <button type="button" className="workspace-primary" onClick={() => openSettings("sources")}>
               <Plus size={15} aria-hidden="true" /> 新增信源
             </button>
@@ -288,51 +325,30 @@ export function DiscoverView({
         }
       />
 
-      <RadarCollection
-        today={overview?.collection_today}
-        funnel={funnel}
-        loading={overviewLoading}
-        automatic={overview?.value.collection.enabled}
-        dateRange={dateRange}
-        day={collectionDay}
-        activeStage={activePipelineStage}
-        onSelectRange={selectDateRange}
-        onSelectDay={selectDay}
-        onSelectStage={handleSelectStage}
-        onOpenSchedule={() => setRunStatusOpen((v) => !v)}
-      />
-
-      {runStatusOpen && overview && (
-        <section className="settings-panel workspace-stack" style={{ marginBottom: 14 }} aria-label="调度状态">
-          <div className="discovery-run-status">
-            <dl>
-              <div>
-                <dt>主动采集（仅抓回原文线索）</dt>
-                <dd>{!overview.value.collection.enabled ? "已暂停" : overview.value.collection.time || "按源间隔"}</dd>
-                <dd className="workspace-note">
-                  {overview.last_collection
-                    ? `${discoveryDate(overview.last_collection.last_run_at, overview.value.timezone)} · ${overview.last_collection.title}`
-                    : "暂无采集记录"}
-                </dd>
-              </div>
-              <div>
-                <dt>画像分析与提纯</dt>
-                <dd>{overview.value.screening.enabled ? `每日 ${overview.value.screening.time}` : "已暂停"}</dd>
-                <dd className="workspace-note">
-                  {overview.jobs.screening?.running
-                    ? "正在处理中"
-                    : overview.jobs.screening?.error || `最近已处理 ${overview.jobs.screening?.result.processed ?? 0} 条`}
-                </dd>
-              </div>
-            </dl>
-          </div>
-        </section>
+      {tab === "stream" && (
+        <RadarCollection
+          today={overview?.collection_today}
+          funnel={funnel}
+          loading={overviewLoading}
+          automatic={overview?.value.collection.enabled}
+          analyzing={analyzing}
+          screeningRunning={overview?.jobs.screening?.running}
+          dateRange={dateRange}
+          day={collectionDay}
+          activeStage={stage}
+          onSelectRange={selectDateRange}
+          onSelectDay={setCollectionDay}
+          onSelectStage={setStage}
+          onAnalyzeNow={() => void runAnalyzeNow()}
+          onCollectNow={() => void collectAllNow()}
+          collecting={collectAllBusy}
+        />
       )}
 
       {(actionError || readError) && <p className="workspace-error" role="alert">{actionError || readError}</p>}
       {notice && <p className="workspace-banner" role="status">{notice}</p>}
 
-      {tab === "radar" && (
+      {tab === "stream" && stage === "signals" && (
         <div className="workspace-stack">
           <div className="radar-stream-toolbar">
             <div className="v5-channel-scroll">
@@ -360,7 +376,7 @@ export function DiscoverView({
                   maxLength={120}
                   onChange={(e) => setRadarQueryDraft(e.target.value)}
                   placeholder="搜索信号标题或理由"
-                  aria-label="搜索画像精选信号"
+                  aria-label="搜索 AI 精选信号"
                 />
                 {(radarQueryDraft || radarQuery) && (
                   <button
@@ -404,7 +420,7 @@ export function DiscoverView({
                   type="button"
                   aria-pressed={radarScope === "all"}
                   onClick={() => setRadarScope("all")}
-                  title="查看包含今日头条在内的全部信号"
+                  title="查看包含头条在内的全部信号"
                 >
                   全部信号
                 </button>
@@ -412,16 +428,16 @@ export function DiscoverView({
             </div>
           </div>
 
-          {!visibleRadar && <p className="workspace-note" role="status">正在读取画像精选信号…</p>}
+          {!visibleRadar && <p className="workspace-note" role="status">正在读取 AI 精选信号…</p>}
           {visibleRadar?.error && <p className="workspace-error" role="alert">{visibleRadar.error}</p>}
           {visibleRadar?.result && (clusters.length ? (
             <>
               <div className="v5-pulse-strip v5-tabular">
                 <span>
                   共 <strong>{clusters.length}</strong> 条
-                  {radarScope === "discover" ? "候补与探索信号（已排除今日简报头条）" : "画像精选信号（含头条）"}
+                  {radarScope === "discover" ? "候补与探索信号（已排除今日简报头条）" : "AI 精选信号（含头条）"}
                 </span>
-                <span className="v5-swipe-hint">右滑入智库 · 左滑剔除</span>
+                <span className="v5-swipe-hint">左滑剔除</span>
               </div>
               <div className="radar-timeline">
                 {sortedDayGroups.map(([dayKey, group]) => (
@@ -431,15 +447,14 @@ export function DiscoverView({
                       <span className="radar-day-divider-line" aria-hidden="true" />
                       <span className="radar-day-divider-count v5-tabular">{group.length} 条</span>
                     </header>
-                    <div className="v5-stack" style={{ maxWidth: 960 }}>
+                    <div className="radar-signal-grid">
                       {group.map((sig) => (
                         <SignalCard
                           key={sig.id}
                           signal={sig}
-                          onKept={() => {
-                            setNotice(`✓ 已将《${sig.title}》自动锚定并收入智库。`);
+                          onKept={(kind) => {
+                            setNotice(kind === "paper" ? `已收藏《${sig.title}》的 PDF 原件。` : `已将《${sig.title}》自动锚定并收入智库。`);
                             onChanged();
-                            refresh();
                           }}
                           onDismissed={handleDismissed}
                           onFeedback={(_v, effect) => setNotice(effect)}
@@ -452,15 +467,22 @@ export function DiscoverView({
               </div>
             </>
           ) : (
-            <Card title={radarScope === "discover" && !hasRadarFilter ? "当前范围的候补信号已全部进入今日简报或尚未生成" : "当前筛选条件暂无画像精选信号"}>
+            <Card title={radarScope === "discover" && !hasRadarFilter ? "当前范围的候补信号已全部进入今日简报或尚未生成" : "当前筛选条件暂无 AI 精选信号"}>
               <Empty>
-                {radarScope === "discover" && !hasRadarFilter
-                  ? "你可以切换为「全部信号」查看包含头条在内的已分析信号，或在「原始采集流水」查看刚采集的原文线索与过滤明细。"
-                  : "当前筛选条件下没有匹配的已分析信号，可放宽时间范围、清除筛选条件，或到「原始采集流水」核查未分析/被过滤条目。"}
+                {(funnel?.unprocessed ?? 0) > 0
+                  ? `当前时间范围还有 ${funnel?.unprocessed} 条新采集动态尚未完成 AI 筛选，你可以立即触发筛选，或点击上方「② 待 AI 筛选」查看原文。`
+                  : radarScope === "discover" && !hasRadarFilter
+                    ? "你可以切换为「全部信号」查看包含头条在内的已提炼信号，或点击上方漏斗进入「① 原始采集」查看全部记录。"
+                    : "当前筛选条件下没有匹配的已提炼信号，可放宽时间范围或清除筛选条件。"}
               </Empty>
               <div className="workspace-actions" style={{ marginTop: 10 }}>
+                {(funnel?.unprocessed ?? 0) > 0 && (
+                  <button type="button" className="workspace-primary" disabled={analyzing} onClick={() => void runAnalyzeNow()}>
+                    <Sparkles size={14} aria-hidden="true" /> {analyzing ? "AI 筛选中…" : `AI 立即筛选 (${funnel?.unprocessed})`}
+                  </button>
+                )}
                 {radarScope === "discover" && (
-                  <button type="button" className="workspace-primary" onClick={() => setRadarScope("all")}>
+                  <button type="button" className="workspace-btn" onClick={() => setRadarScope("all")}>
                     查看含头条的全部信号
                   </button>
                 )}
@@ -478,15 +500,8 @@ export function DiscoverView({
                     清除筛选条件
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="workspace-btn"
-                  onClick={() => {
-                    setRawStatus("all");
-                    setTab("candidates");
-                  }}
-                >
-                  查看原始采集流水
+                <button type="button" className="workspace-btn" onClick={() => setStage("raw_all")}>
+                  查看原始采集记录
                 </button>
               </div>
             </Card>
@@ -494,29 +509,49 @@ export function DiscoverView({
         </div>
       )}
 
-      {tab === "candidates" && (
-        <DiscoveryFeed
-          domains={allDomains}
-          sources={sources}
-          sourceId={sourceId}
-          changeSource={setSourceId}
-          dateRange={dateRange}
-          day={collectionDay}
-          today={todayIso}
-          status={rawStatus}
-          onChangeStatus={setRawStatus}
-          refreshKey={version}
-          manageSources={() => openSettings("sources")}
-          onKept={(_item, entry) => {
-            setNotice(`✓ 已将《${entry.brief?.title || entry.title}》自动锚定并收入智库 (L2)。`);
-            onChanged();
-          }}
-          onOpenKnowledge={openKnowledge}
-          onOpenSignals={() => {
-            setRadarScope("all");
-            setTab("radar");
-          }}
-        />
+      {tab === "stream" && stage !== "signals" && (
+        <div className="workspace-stack">
+          {stage === "unprocessed" && (funnel?.unprocessed ?? 0) > 0 && (
+            <div className="radar-unprocessed-banner">
+              <span>
+                以下 <strong>{funnel?.unprocessed}</strong> 条为从知识源同步回来的原始动态，尚未经 AI 筛选与提炼（系统会在采集后自动排队处理）。
+              </span>
+              <button
+                type="button"
+                className="workspace-primary"
+                disabled={analyzing || Boolean(overview?.jobs.screening?.running)}
+                onClick={() => void runAnalyzeNow()}
+              >
+                <Sparkles size={14} aria-hidden="true" />
+                {analyzing || overview?.jobs.screening?.running ? "AI 筛选中…" : "AI 立即筛选"}
+              </button>
+            </div>
+          )}
+
+          <DiscoveryFeed
+            domains={allDomains}
+            sources={sources}
+            sourceId={sourceId}
+            changeSource={setSourceId}
+            dateRange={dateRange}
+            day={collectionDay}
+            today={todayIso}
+            stage={stage}
+            onChangeStage={setStage}
+            refreshKey={version}
+            manageSources={() => openSettings("sources")}
+            onKept={(entry, kind) => {
+              const title = entry.brief?.title || entry.title;
+              setNotice(kind === "paper" ? `已收藏《${title}》的 PDF 原件。` : `已将《${title}》自动锚定并收入智库。`);
+              onChanged();
+            }}
+            onOpenKnowledge={openKnowledge}
+            onOpenSignals={() => {
+              setRadarScope("all");
+              setStage("signals");
+            }}
+          />
+        </div>
       )}
 
       {tab === "sources" && (
@@ -548,14 +583,14 @@ export function DiscoverView({
                     <tr key={src.id}>
                       <td>
                         <strong>{src.title}</strong>
-                        <div style={{ fontSize: 11.5, color: "var(--v5-muted)" }}>
+                        <div style={{ fontSize: 11, color: "var(--v5-muted)" }}>
                           {src.domain} · {adapterLabels[src.adapter]} · 每 {src.interval_hours}h
                         </div>
-                        {src.last_error && <div style={{ fontSize: 11.5, color: "var(--v5-danger)" }}>{src.last_error}</div>}
+                        {src.last_error && <div style={{ fontSize: 11, color: "var(--v5-danger)" }}>{src.last_error}</div>}
                       </td>
                       <td>
                         <SourceStatus source={src} />
-                        <div style={{ fontSize: 11.5, color: "var(--v5-muted)", marginTop: 3 }}>
+                        <div style={{ fontSize: 11, color: "var(--v5-muted)", marginTop: 3 }}>
                           {src.last_run_at ? discoveryDate(src.last_run_at) : "未采集"}
                         </div>
                       </td>
@@ -590,18 +625,18 @@ export function DiscoverView({
                             <button
                               type="button"
                               className="v5-btn soft"
-                              style={{ padding: "4px 9px", fontSize: 12 }}
+                              style={{ padding: "4px 9px", fontSize: 12.5 }}
                               disabled={Boolean(collecting)}
                               onClick={() => void collect(src)}
                             >
-                              {collecting === src.id ? "采集中…" : "采集"}
+                            {collecting === src.id ? "采集中…" : "采集一次"}
                             </button>
                           )}
                           {(src.status === "active" || src.status === "paused") && (
                             <button
                               type="button"
                               className="v5-btn"
-                              style={{ padding: "4px 9px", fontSize: 12 }}
+                              style={{ padding: "4px 9px", fontSize: 12.5 }}
                               onClick={() => void toggleSourceStatus(src)}
                             >
                               {src.status === "active" ? "暂停" : "启用"}
@@ -610,12 +645,12 @@ export function DiscoverView({
                           <button
                             type="button"
                             className="v5-btn"
-                            style={{ padding: "4px 9px", fontSize: 12 }}
+                            style={{ padding: "4px 9px", fontSize: 12.5 }}
                             onClick={() => {
                               setSourceId(src.id);
-                              setRawStatus("all");
+                              setStage("raw_all");
                               selectDateRange("all");
-                              setTab("candidates");
+                              setTab("stream");
                             }}
                           >
                             线索 ({src.entry_count})

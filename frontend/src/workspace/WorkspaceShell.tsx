@@ -17,13 +17,14 @@ import {
   X,
 } from "lucide-react";
 import type { WorkspaceRoute } from "./routes";
+import { MicaLogoMark } from "./ui";
 import "./shell.css";
 
 export type { WorkspaceRoute } from "./routes";
 
 const routes = [
-  { id: "today", label: "今日简报", icon: Home },
-  { id: "discover", label: "雷达", icon: Compass },
+  { id: "today", label: "今日", icon: Home },
+  { id: "discover", label: "发现", icon: Compass },
   { id: "library", label: "智库", icon: Layers },
   { id: "outputs", label: "工坊", icon: PenLine },
 ] as const;
@@ -148,8 +149,8 @@ export function WorkspaceShell({
       >
         <div className="workspace-sidebar-head">
           <a href="#today" className="workspace-sidebar-brand" aria-label="Mica 首页" onClick={() => setDrawerOpen(false)}>
-            <span className="workspace-sidebar-mark" aria-hidden="true">m.</span>
-            <span className="workspace-sidebar-brand-name">Mica</span>
+            <MicaLogoMark size={26} />
+            <span className="workspace-sidebar-brand-name">mica</span>
           </a>
           <button
             type="button" className="workspace-sidebar-toggle workspace-icon" aria-label={sidebarLabel} title={sidebarLabel}
@@ -166,9 +167,9 @@ export function WorkspaceShell({
         <div className="workspace-sidebar-scroll">
           <button type="button" className="workspace-side-item workspace-side-search" onClick={() => launch(openSearch)}
             aria-current={route === "search" ? "page" : undefined}
-            aria-label="AI 对话与检索" title={`AI 对话与检索 · ${searchKey}`} aria-keyshortcuts="Control+K Meta+K">
+            aria-label="全局搜索与 AI 对话" title={`搜索或提问 · ${searchKey}`} aria-keyshortcuts="Control+K Meta+K">
             <Search size={18} aria-hidden="true" />
-            <span className="workspace-side-label">对话与搜索</span>
+            <span className="workspace-side-label">搜索或提问…</span>
             <kbd className="workspace-side-shortcut">{searchKey}</kbd>
           </button>
           <nav id="workspace-main-nav" className="workspace-side-nav" aria-label="工作空间">
@@ -188,13 +189,10 @@ export function WorkspaceShell({
             className="workspace-side-item"
             onClick={() => launch(openTaste)}
             aria-label="AI 认知画像"
-            title={`AI 认知画像${tasteRevision ? ` v${tasteRevision}` : ""}`}
+            title={`认知画像${tasteRevision ? `（v${tasteRevision}）` : ""} · 查看与校准 AI 偏好`}
           >
             <Sparkles size={19} aria-hidden="true" />
             <span className="workspace-side-label">认知画像</span>
-            {tasteRevision ? (
-              <span className="workspace-side-count" aria-hidden="true">v{tasteRevision}</span>
-            ) : null}
           </button>
           <a href="#inbox" className="workspace-side-item" onClick={() => setDrawerOpen(false)}
             aria-current={route === "inbox" ? "page" : undefined}
@@ -221,68 +219,79 @@ export function WorkspaceShell({
           main.current?.focus();
         }}>跳到正文</a>
         <header className="v5-topbar">
-          <div className="v5-topbar-left">
-            <a href="#today" className="v5-topbar-brand-link" aria-label="Mica 首页">
-              <span className="workspace-sidebar-mark" aria-hidden="true">m.</span>
-              <span className="v5-topbar-brand">mica</span>
-            </a>
-            <span className="v5-topbar-sub">Personal AI Think Tank · 让知识主动到来，创造价值</span>
-          </div>
-          <nav className="v5-topbar-nav" aria-label="主工作台">
-            {routes.map(({ id, label }) => (
-              <a key={id} href={`#${id}`} aria-current={route === id ? "page" : undefined}>
-                {label}
+          <div className="v5-topbar-inner">
+            <div className="v5-topbar-left">
+              <a href="#today" className="v5-topbar-brand-link" aria-label="Mica 首页">
+                <MicaLogoMark size={28} />
+                <span className="v5-topbar-brand">mica</span>
               </a>
-            ))}
-          </nav>
-          <div className="v5-topbar-tools">
-            <button
-              type="button"
-              className="v5-search-pill"
-              aria-current={route === "search" ? "page" : undefined}
-              onClick={openSearch}
-            >
-              <Search size={14} aria-hidden="true" />
-              <span>AI 对话与检索</span>
-              <kbd>{searchKey}</kbd>
-            </button>
-            <button type="button" className="v5-taste-pill" onClick={openTaste}>
-              <Sparkles size={13} aria-hidden="true" />
-              <span>认知画像{tasteRevision ? ` v${tasteRevision}` : ""}</span>
-            </button>
-            <a
-              href="#inbox"
-              className="v5-topbar-icon"
-              aria-current={route === "inbox" ? "page" : undefined}
-              aria-label={`待办 ${inboxCount} 项`}
-              title={`待办 ${inboxCount} 项`}
-            >
-              <Inbox size={16} aria-hidden="true" />
-              {inboxCount > 0 && (
-                <span className="v5-topbar-badge" aria-hidden="true">
-                  {inboxCount > 99 ? "99+" : inboxCount}
-                </span>
-              )}
-            </a>
-            <button
-              type="button"
-              className="v5-topbar-icon"
-              onClick={openSettings}
-              aria-current={route === "settings" ? "page" : undefined}
-              aria-label="设置"
-              title="设置"
-            >
-              <Settings size={16} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className="v5-topbar-icon"
-              onClick={toggleTheme}
-              aria-label={themeLabel}
-              title={themeLabel}
-            >
-              {light ? <Moon size={16} aria-hidden="true" /> : <Sun size={16} aria-hidden="true" />}
-            </button>
+              <span className="v5-topbar-divider" aria-hidden="true" />
+              <nav className="v5-topbar-nav" aria-label="主工作台">
+                {routes.map(({ id, label }) => (
+                  <a key={id} href={`#${id}`} aria-current={route === id ? "page" : undefined}>
+                    {label}
+                  </a>
+                ))}
+              </nav>
+            </div>
+            <div className="v5-topbar-center">
+              <button
+                type="button"
+                className="v5-search-pill"
+                aria-current={route === "search" ? "page" : undefined}
+                aria-label="全局搜索与 AI 对话"
+                title={`搜索或提问 · ${searchKey}`}
+                onClick={openSearch}
+              >
+                <Search size={14} aria-hidden="true" />
+                <span className="v5-search-placeholder">搜索或提问…</span>
+                <kbd>{searchKey}</kbd>
+              </button>
+            </div>
+            <div className="v5-topbar-tools">
+              <button
+                type="button"
+                className="v5-topbar-icon"
+                onClick={openTaste}
+                aria-label="认知画像"
+                title={`认知画像${tasteRevision ? `（v${tasteRevision}）` : ""} · 查看与校准 AI 偏好`}
+              >
+                <Sparkles size={16} aria-hidden="true" />
+              </button>
+              <a
+                href="#inbox"
+                className="v5-topbar-icon"
+                aria-current={route === "inbox" ? "page" : undefined}
+                aria-label={`待办 ${inboxCount} 项`}
+                title={`待办 ${inboxCount} 项`}
+              >
+                <Inbox size={16} aria-hidden="true" />
+                {inboxCount > 0 && (
+                  <span className="v5-topbar-badge" aria-hidden="true">
+                    {inboxCount > 99 ? "99+" : inboxCount}
+                  </span>
+                )}
+              </a>
+              <button
+                type="button"
+                className="v5-topbar-icon"
+                onClick={openSettings}
+                aria-current={route === "settings" ? "page" : undefined}
+                aria-label="设置"
+                title="设置"
+              >
+                <Settings size={16} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="v5-topbar-icon"
+                onClick={toggleTheme}
+                aria-label={themeLabel}
+                title={themeLabel}
+              >
+                {light ? <Moon size={16} aria-hidden="true" /> : <Sun size={16} aria-hidden="true" />}
+              </button>
+            </div>
           </div>
         </header>
         <header className="workspace-phone-bar">
@@ -290,10 +299,19 @@ export function WorkspaceShell({
             aria-expanded={drawerOpen} aria-controls="workspace-sidebar" onClick={() => setDrawerOpen(true)}>
             <Menu size={22} aria-hidden="true" />
           </button>
-          <span className="workspace-phone-brand">mica · 智库</span>
+          <a href="#today" className="workspace-phone-brand" aria-label="Mica 首页">
+            <MicaLogoMark size={23} />
+            <span>mica</span>
+          </a>
           <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
-            <button type="button" className="v5-taste-pill" style={{ padding: "4px 9px", fontSize: 11.5 }} onClick={openTaste}>
-              <Sparkles size={12} aria-hidden="true" /> 画像
+            <button
+              type="button"
+              className="workspace-icon"
+              aria-label="认知画像"
+              title={`认知画像${tasteRevision ? `（v${tasteRevision}）` : ""}`}
+              onClick={openTaste}
+            >
+              <Sparkles size={19} aria-hidden="true" />
             </button>
             <button type="button" className="workspace-icon" aria-label="全局检索" onClick={openSearch}>
               <Search size={20} aria-hidden="true" />
@@ -307,7 +325,7 @@ export function WorkspaceShell({
           {routes.map(({ id, label, icon: Icon }) => (
             <a key={id} href={`#${id}`} aria-current={route === id ? "page" : undefined}>
               <Icon size={19} aria-hidden="true" />
-              <span>{label === "今日简报" ? "头条" : label}</span>
+              <span>{label}</span>
             </a>
           ))}
         </nav>

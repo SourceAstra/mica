@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from mica.knowledge.discovery_papers import arxiv_id, paper_state
 from mica.knowledge.intelligence import BRIEF_READY_SQL
 from mica.knowledge.intelligence_feed import collection_bounds
 from mica.knowledge.inbox import InboxService
@@ -70,7 +71,7 @@ def _clean_metrics(
         if not cleaned or len(cleaned) > 28:
             return
         m = _METRIC_VALID_RE.search(cleaned)
-        if not m:
+        if not m or not re.search(r"[a-zA-Z\u3400-\u9fff]", cleaned[:m.start()] + cleaned[m.end():]):
             return
         num_sig = re.sub(r"\s+", "", m.group(0)).casefold()
         key = cleaned.casefold()
@@ -84,18 +85,6 @@ def _clean_metrics(
     if not out:
         for kp in key_points or []:
             _try_add(kp)
-    if not out:
-        hay = _strip_latex(f"{title} {summary}")
-        for pat in (
-            r"(?:恢复量|提升|提速|缩短|降低|节省|减少|成本降|平均|高达|最高|约|每激活|较[^，。；,\s]{1,6}多|比[^，。；,\s]{1,6}多)[^\d%]{0,3}[+-]?\d+(?:\.\d+)?\s*(?:%|倍|bit|ms|us|ns|GB|TB|TBps|Gbps)",
-            r"[+-]?\d+(?:\.\d+)?\s*(?:%|倍|bit|ms|us|ns|GB|TB|TBps|Gbps)",
-        ):
-            for match in re.findall(pat, hay, flags=re.IGNORECASE):
-                _try_add(match)
-                if len(out) >= 3:
-                    break
-            if len(out) >= 3:
-                break
     return out[:3]
 
 
@@ -698,7 +687,7 @@ class BriefingService:
             source_pick_counts[src_id] = source_pick_counts.get(src_id, 0) + 1
 
         selected_ids = {c["id"] for c in selected_head}
-        # 精选之外的标记为 T2，供雷达「候补与探索」承接
+        # 精选之外的标记为 T2，供发现页「候补与探索」承接
         for c in built_clusters:
             if c["id"] not in selected_ids and c["tier"] in ("T0", "T1") and not c["dismissed"]:
                 c["tier"] = "T2"
@@ -813,7 +802,7 @@ class BriefingService:
     ) -> tuple[str, list[dict[str, Any]], str]:
         if not top_clusters:
             return (
-                f"当前统计窗口暂未识别到高价值认知增量（已扫描 {raw_candidates} 条原始动态，静默过滤 {filtered_count} 条常规噪音）。你可前往「雷达」探索 T2 候补线索或补充问题探针。",
+                f"当前统计窗口暂未识别到高价值认知增量（已扫描 {raw_candidates} 条原始动态，静默过滤 {filtered_count} 条常规噪音）。你可前往「发现」探索候补线索或补充问题探针。",
                 [],
                 "",
             )
@@ -839,6 +828,7 @@ class BriefingService:
                     else "以下信号均来自近 3 天历史收录窗口（今日尚无新入库的高价值信号），综述时请诚实称为「近期高价值精选回顾」，切勿称为「今日新增」。"
                 )
                 reply = self.models.invoke_pool_model(
+                    app="screening",
                     model_uid=model_uid,
                     strict_model=False,
                     system=(
@@ -897,22 +887,38 @@ class BriefingService:
         placeholders = ",".join("?" for _ in cluster_ids)
         member_rows = db.execute(
             f"""SELECT m.cluster_id, m.is_primary, c.id AS candidate_id, c.source_id, c.title,
-                       c.url, c.published_at, c.seen_at, c.excerpt, s.title AS source_title, s.adapter
+                       c.url, c.published_at, c.seen_at, c.excerpt, s.title AS source_title, s.adapter,
+                       p.source_hash AS paper_hash, p.item_id AS paper_item_id, f.brief_json AS primary_brief_json
                 FROM signal_cluster_members m
                 JOIN feed_candidates c ON c.id=m.candidate_id
                 JOIN feed_sources s ON s.id=c.source_id
+                LEFT JOIN paper_downloads p ON p.candidate_id=c.id
+                LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
                 WHERE m.cluster_id IN ({placeholders})
                 ORDER BY m.is_primary DESC, c.seen_at DESC""",
             cluster_ids,
         ).fetchall()
         members_by_cluster: dict[str, list[dict[str, Any]]] = {cid: [] for cid in cluster_ids}
+        paper_by_cluster: dict[str, dict[str, Any]] = {}
+        core_by_cluster: dict[str, dict[str, str]] = {}
         for m in member_rows:
-            members_by_cluster[m["cluster_id"]].append(dict(m))
+            member = dict(m)
+            brief = json.loads(member.pop("primary_brief_json") or "{}")
+            if m["is_primary"]:
+                core_by_cluster[m["cluster_id"]] = {
+                    key: brief[key] for key in ("core_claim", "core_result", "core_claim_evidence", "core_result_evidence")
+                    if isinstance(brief.get(key), str) and brief[key]
+                }
+            paper_hash = member.pop("paper_hash")
+            paper_item_id = member.pop("paper_item_id")
+            if m["is_primary"] and arxiv_id(m["url"]):
+                paper_by_cluster[m["cluster_id"]] = paper_state(m["candidate_id"], paper_hash, paper_item_id)
+            members_by_cluster[m["cluster_id"]].append(member)
 
         fb_rows = db.execute(
             f"""SELECT target_id, verdict FROM feedback_records
-                WHERE target_type='signal_cluster' AND target_id IN ({placeholders})
-                ORDER BY at DESC""",
+                WHERE target_type='signal_cluster' AND target_id IN ({placeholders}) AND revoked_at IS NULL
+                ORDER BY at DESC, id DESC""",
             cluster_ids,
         ).fetchall()
         verdict_by_cluster: dict[str, str] = {}
@@ -939,6 +945,7 @@ class BriefingService:
                     "domain": r["domain"],
                     "title": r["title"],
                     "summary": r["summary"],
+                    **core_by_cluster.get(r["id"], {}),
                     "signal_type": r["signal_type"],
                     "why_you": r["why_you"],
                     "metrics": json.loads(r["metrics_json"] or "[]"),
@@ -956,6 +963,7 @@ class BriefingService:
                     "conflict_page_id": r["conflict_page_id"],
                     "conflict_summary": r["conflict_summary"],
                     "kept_item_id": r["kept_item_id"],
+                    "paper": paper_by_cluster.get(r["id"]),
                     "user_verdict": verdict_by_cluster.get(r["id"]),
                     "members": members,
                     "created_at": r["created_at"],
@@ -1123,23 +1131,17 @@ class BriefingService:
     ) -> dict[str, Any]:
         if verdict not in ("useful", "known", "too_shallow", "irrelevant"):
             raise WorkspaceError("信号反馈类型须为 useful / known / too_shallow / irrelevant", 422)
-        with self.workspace.connection() as db:
+        with self.workspace.connection(write=True) as db:
             row = db.execute("SELECT * FROM signal_clusters WHERE id=?", (cluster_id,)).fetchone()
             if row is None:
                 raise WorkspaceError("信号簇不存在", 404)
-        if verdict == "irrelevant":
-            with self.workspace.connection(write=True) as db:
-                db.execute(
-                    "UPDATE signal_clusters SET dismissed=1, updated_at=? WHERE id=?",
-                    (_now(), cluster_id),
-                )
-        self.usage.record_feedback(
-            target_type="signal_cluster",
-            target_id=cluster_id,
-            verdict=verdict,
-            reason=reason,
-            release_id=row["day"],
-        )
+            evidence = self.usage.feedback_evidence(db, "signal_cluster", cluster_id, row)
+            if verdict == "irrelevant":
+                db.execute("UPDATE signal_clusters SET dismissed=1, updated_at=? WHERE id=?", (_now(), cluster_id))
+            self.usage.record_feedback(
+                target_type="signal_cluster", target_id=cluster_id, verdict=verdict,
+                reason=reason, release_id=row["day"], evidence=evidence, connection=db,
+            )
         taste_res = self.taste.apply_signal_feedback(
             domain=row["domain"],
             topic=row["domain"],
@@ -1158,7 +1160,7 @@ class BriefingService:
         }
 
     def restore_signal(self, cluster_id: str) -> dict[str, Any]:
-        """撤销误剔除，立即恢复信号簇在首页/雷达的展示。"""
+        """撤销误剔除，恢复信号簇在首页和发现页的展示。"""
         with self.workspace.connection(write=True) as db:
             row = db.execute("SELECT * FROM signal_clusters WHERE id=?", (cluster_id,)).fetchone()
             if row is None:
@@ -1167,6 +1169,7 @@ class BriefingService:
                 "UPDATE signal_clusters SET dismissed=0, updated_at=? WHERE id=?",
                 (_now(), cluster_id),
             )
+            self.usage.revoke_feedback(target_type="signal_cluster", target_id=cluster_id, verdict="irrelevant", connection=db)
         return {"cluster_id": cluster_id, "restored": True}
 
     def _anchor_and_publish_l2(
@@ -1327,6 +1330,8 @@ class BriefingService:
             "item": item,
             "knowledge_page": page,
             "already_kept": False,
+            "reading_candidate_id": primary["id"] if primary else None,
+            "reading_material_revision": primary["material_revision"] if primary else None,
         }
 
     def keep_candidate_l2(self, source_id: str, candidate_id: str, *, request_id: str = "") -> dict[str, Any]:

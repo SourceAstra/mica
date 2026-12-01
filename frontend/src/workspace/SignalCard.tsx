@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import type { TouchEvent as ReactTouchEvent } from "react";
 import {
   ArrowRight,
@@ -6,10 +6,14 @@ import {
   Bookmark,
   Check,
   ChevronDown,
-  ChevronUp,
+  Target,
   Trash2,
 } from "lucide-react";
 import { api, message } from "./api";
+import { TechnicalReadingAction } from "./TechnicalReading";
+import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
+import { formatShortDayChip } from "./discoveryDisplay";
+import { libraryLocation } from "./routes";
 import type { SignalCluster } from "./types";
 
 const SIGNAL_TYPE_LABELS: Record<string, string> = {
@@ -31,21 +35,23 @@ export function SignalCard({
   onOpenKnowledge,
 }: {
   signal: SignalCluster;
-  onKept: (pageId?: string) => void;
+  onKept: (kind: "snapshot" | "paper") => void;
   onDismissed?: (signal: SignalCluster, effect: string, tasteRevision?: number) => void;
   onFeedback: (verdict: string, effect: string, tasteRevision?: number) => void;
   onOpenKnowledge?: (pageId: string) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
-  const [bodyExpanded, setBodyExpanded] = useState(false);
   const [breakdownOpen, setBreakdownOpen] = useState(false);
   const [busy, setBusy] = useState<"" | "keep" | "fb">("");
   const [verdict, setVerdict] = useState(signal.user_verdict);
-  const [keptItemId, setKeptItemId] = useState(signal.kept_item_id);
-  const [keptPageId, setKeptPageId] = useState<string | undefined>(undefined);
+  const [kept, setKept] = useState<{ itemId: string; pageId?: string } | null>(null);
   const [localError, setLocalError] = useState("");
   const [dragX, setDragX] = useState(0);
   const [dragging, setDragging] = useState(false);
+  const breakdownId = useId();
+  const paper = signal.paper;
+  const primarySource = signal.members.find((member) => member.is_primary === 1);
+  const keptItemId = signal.kept_item_id || kept?.itemId;
+  const canSwipeKeep = !paper && !keptItemId;
 
   const touchRef = useRef<{
     startX: number;
@@ -54,7 +60,7 @@ export function SignalCard({
   } | null>(null);
 
   const handleKeep = async () => {
-    if (busy) return;
+    if (busy || !canSwipeKeep) return;
     setBusy("keep");
     setLocalError("");
     try {
@@ -62,9 +68,8 @@ export function SignalCard({
         `/signals/${encodeURIComponent(signal.id)}/keep`,
         { method: "POST", body: JSON.stringify({ request_id: crypto.randomUUID() }) },
       );
-      setKeptItemId(res.item.id);
-      if (res.knowledge_page?.id) setKeptPageId(res.knowledge_page.id);
-      onKept(res.knowledge_page?.id);
+      setKept({ itemId: res.item.id, pageId: res.knowledge_page?.id });
+      onKept("snapshot");
     } catch (e) {
       setLocalError(message(e));
     } finally {
@@ -73,7 +78,7 @@ export function SignalCard({
   };
 
   const handleFeedback = async (next: "useful" | "known" | "too_shallow" | "irrelevant") => {
-    if (busy) return;
+    if (busy || next === verdict) return;
     setBusy("fb");
     setLocalError("");
     try {
@@ -96,6 +101,7 @@ export function SignalCard({
 
   const onTouchStart = (e: ReactTouchEvent<HTMLDivElement>) => {
     if (busy || e.touches.length !== 1) return;
+    if (e.target instanceof Element && e.target.closest('a, button, [role="dialog"]')) return;
     touchRef.current = {
       startX: e.touches[0].clientX,
       startY: e.touches[0].clientY,
@@ -117,7 +123,7 @@ export function SignalCard({
       }
     }
     if (t.locked === "x") {
-      setDragX(Math.max(-140, Math.min(140, dx)));
+      setDragX(Math.max(-140, Math.min(canSwipeKeep ? 140 : 0, dx)));
     }
   };
 
@@ -125,23 +131,19 @@ export function SignalCard({
     const t = touchRef.current;
     touchRef.current = null;
     setDragging(false);
-    if (!t || t.locked !== "x") {
-      setDragX(0);
-      return;
-    }
+    setDragX(0);
+    if (t?.locked !== "x") return;
     if (dragX >= SWIPE_THRESHOLD) {
-      setDragX(0);
       void handleKeep();
     } else if (dragX <= -SWIPE_THRESHOLD) {
-      setDragX(0);
       void handleFeedback("irrelevant");
-    } else {
-      setDragX(0);
     }
   };
 
-  const isConflict = Boolean(signal.conflict_page_id);
-  const sourceCount = new Set(signal.members.map((m) => m.source_id)).size;
+  const conflictId = signal.conflict_page_id;
+  const breakdown = signal.score_breakdown;
+  const hasBreakdown = typeof breakdown?.quality === "number";
+  const collectedDay = signal.latest_seen_day && signal.is_today_new === false ? signal.latest_seen_day : null;
 
   return (
     <div
@@ -172,144 +174,96 @@ export function SignalCard({
       )}
 
       <article
-        className={`v5-signal v5-swipe-card${isConflict ? " conflict" : ""}${dragging ? " dragging" : ""}`}
+        className={`v5-signal v5-swipe-card${conflictId ? " conflict" : ""}${dragging ? " dragging" : ""}`}
         style={dragX ? { transform: `translateX(${dragX}px)` } : undefined}
       >
-        <div className="v5-signal-top">
-          <div className="v5-signal-reasons">
-            <span className={`v5-badge ${isConflict ? "warn" : "mica"}`}>
-              {isConflict ? "⚡ " : "🎯 "}
-              {signal.why_you}
-            </span>
-            {sourceCount > 1 && (
-              <span className="v5-badge info">🔗 {sourceCount} 源印证</span>
-            )}
-            {signal.is_exploration && (
-              <span className="v5-badge mica">🌱 探索槽</span>
-            )}
-            <span className="v5-badge neutral">
-              {SIGNAL_TYPE_LABELS[signal.signal_type] || signal.signal_type} · {signal.domain}
-            </span>
-            {signal.evidence_level === "primary" && (
-              <span className="v5-badge ok">一手证据</span>
-            )}
-            {signal.knowledge_delta === "counter_evidence" && (
-              <span className="v5-badge warn">反例/纠偏</span>
-            )}
-            {signal.knowledge_delta === "data_update" && (
-              <span className="v5-badge info">数据更新</span>
-            )}
-            {signal.topic_branch && (
-              <span className="v5-badge mica" title={signal.topic_branch}>
-                专题 · {signal.topic_branch.length > 18 ? `${signal.topic_branch.slice(0, 18)}…` : signal.topic_branch}
-              </span>
-            )}
+        <header className="v5-signal-head">
+          <h2>{signal.title}</h2>
+          {hasBreakdown ? (
+            <button
+              type="button"
+              className="v5-score-btn v5-tabular"
+              onClick={() => setBreakdownOpen((v) => !v)}
+              aria-expanded={breakdownOpen}
+              aria-controls={breakdownId}
+              title="查看价值评分明细"
+            >
+              价值分 <strong>{signal.score.toFixed(1)}</strong> <ChevronDown size={13} aria-hidden="true" />
+            </button>
+          ) : (
+            <span className="v5-score-pill v5-tabular">价值分 <strong>{signal.score.toFixed(1)}</strong></span>
+          )}
+          <div className="v5-signal-meta">
+            {paper && <span className="v5-signal-meta-accent">论文</span>}
+            <span>{signal.domain}</span>
+            <span>{SIGNAL_TYPE_LABELS[signal.signal_type] || signal.signal_type}</span>
+            {signal.evidence_level === "primary" && !paper && <span>一手来源</span>}
+            {signal.knowledge_delta === "counter_evidence" && <span>反例与纠偏</span>}
+            {signal.knowledge_delta === "data_update" && <span>数据更新</span>}
+            {signal.is_exploration && <span>跨界探索</span>}
+            {signal.topic_branch && <span>{signal.topic_branch}</span>}
+            {collectedDay && <time dateTime={collectedDay}>收录于 {formatShortDayChip(collectedDay)}</time>}
+            {signal.members.map((member) => (
+              <a key={member.candidate_id} href={member.url} target="_blank" rel="noreferrer" className="v5-signal-source" title="打开来源原文">
+                {member.source_title} <ArrowUpRight size={12} aria-hidden="true" />
+              </a>
+            ))}
           </div>
-          <button
-            type="button"
-            className="v5-score-btn v5-tabular"
-            onClick={() => setBreakdownOpen((v) => !v)}
-            title="点击查看 5 因子价值打分拆解"
-            aria-expanded={breakdownOpen}
-          >
-            价值分 {signal.score.toFixed(1)}
-          </button>
-        </div>
+        </header>
 
-        {breakdownOpen && signal.score_breakdown && typeof signal.score_breakdown.quality === "number" && (
-          <div className="v5-breakdown-strip v5-tabular">
-            <span>客观含金量 <strong>{signal.score_breakdown.quality.toFixed(1)}</strong></span>
-            <span>个人口味 <strong>{signal.score_breakdown.taste >= 0 ? "+" : ""}{signal.score_breakdown.taste.toFixed(1)}</strong></span>
-            <span>智库关联 <strong>{signal.score_breakdown.vault >= 0 ? "+" : ""}{signal.score_breakdown.vault.toFixed(1)}</strong></span>
-            <span>课题探针 <strong>+{signal.score_breakdown.anchor.toFixed(1)}</strong></span>
-            <span>时效信源 <strong>{signal.score_breakdown.freshness >= 0 ? "+" : ""}{signal.score_breakdown.freshness.toFixed(1)}</strong></span>
-            {Boolean(signal.score_breakdown.matched_concepts?.length) && (
-              <span>偏好命中：<strong>{signal.score_breakdown.matched_concepts?.join("、")}</strong></span>
+        {hasBreakdown && breakdown && (
+          <div id={breakdownId} className="v5-breakdown-strip v5-tabular" hidden={!breakdownOpen}>
+            <span>客观含金量 <strong>{breakdown.quality.toFixed(1)}</strong></span>
+            <span>个人偏好 <strong>{breakdown.taste >= 0 ? "+" : ""}{breakdown.taste.toFixed(1)}</strong></span>
+            <span>智库关联 <strong>{breakdown.vault >= 0 ? "+" : ""}{breakdown.vault.toFixed(1)}</strong></span>
+            <span>课题探针 <strong>+{breakdown.anchor.toFixed(1)}</strong></span>
+            <span>时效信源 <strong>{breakdown.freshness >= 0 ? "+" : ""}{breakdown.freshness.toFixed(1)}</strong></span>
+            {Boolean(breakdown.matched_concepts?.length) && (
+              <span>偏好命中 <strong>{breakdown.matched_concepts?.join("、")}</strong></span>
             )}
           </div>
         )}
 
-        <h2>{signal.title}</h2>
-        <p
-          className={`v5-signal-body${bodyExpanded ? "" : " clamp"}`}
-          onClick={() => setBodyExpanded((v) => !v)}
-          title={bodyExpanded ? "点击收起正文" : "点击展开完整摘要"}
-          style={{ cursor: "pointer" }}
-        >
-          {signal.summary}
-        </p>
+        <p className="v5-signal-body">{signal.core_claim || signal.summary}</p>
+        {signal.core_result && signal.core_result !== (signal.core_claim || signal.summary) && <p className="technical-reading-card-result"><strong>核心结果</strong>{signal.core_result}</p>}
 
-        {signal.metrics.length > 0 && (
-          <div className="v5-metrics-strip v5-tabular">
-            {signal.metrics.map((m) => (
-              <span key={m} className="v5-metric-chip">{m}</span>
-            ))}
+        {Boolean(signal.why_you) && (
+          <div className="v5-signal-insights">
+            {signal.why_you && (
+              <p className="v5-signal-fit"><Target size={14} aria-hidden="true" /> {signal.why_you}</p>
+            )}
           </div>
         )}
 
         {signal.conflict_summary && (
           <div className="v5-conflict-box">
-            <strong>⚡ 与智库已有认知存在条件冲突</strong>
+            <strong>与智库已有结论存在条件冲突</strong>
             <span>{signal.conflict_summary}</span>
-          </div>
-        )}
-
-        {signal.members.length > 0 && (
-          <div className="v5-sources-line">
-            <span>来源：</span>
-            {signal.members.map((m) => (
-              <a key={m.candidate_id} href={m.url} target="_blank" rel="noreferrer" className="v5-src-tag">
-                {m.source_title} <ArrowUpRight size={11} aria-hidden="true" />
-              </a>
-            ))}
-          </div>
-        )}
-
-        {expanded && (
-          <div className="v5-signal-evidence">
-            <strong>一手原文摘录与出处：</strong>
-            {signal.members.slice(0, 3).map((m) => (
-              <div key={m.candidate_id} style={{ marginTop: 6 }}>
-                <div>
-                  <b>{m.source_title}</b> ·{" "}
-                  <a href={m.url} target="_blank" rel="noreferrer" className="workspace-text">
-                    查看原文 <ArrowUpRight size={12} />
-                  </a>
-                </div>
-                <p style={{ margin: "2px 0 0", color: "var(--v5-muted)" }}>{m.excerpt}</p>
-              </div>
-            ))}
           </div>
         )}
 
         {localError && <p className="workspace-error" role="alert">{localError}</p>}
 
-        <div className="v5-signal-foot">
+        <footer className="v5-signal-foot">
           <div className="v5-actions-left">
-            {keptItemId ? (
-              <button
-                type="button"
-                className="v5-badge solid-mica"
-                style={{ cursor: keptPageId && onOpenKnowledge ? "pointer" : "default" }}
-                onClick={() => keptPageId && onOpenKnowledge?.(keptPageId)}
-              >
-                <Check size={13} aria-hidden="true" /> 已收入智库 (L2)
-              </button>
+            {primarySource && <TechnicalReadingAction targetType="candidate" targetId={primarySource.candidate_id} />}
+            {paper ? (
+              <DiscoveryPaperActions key={paper.candidate_id} paper={paper} disabled={Boolean(busy)} onSaved={() => onKept("paper")} />
+            ) : keptItemId ? (
+              <a className="v5-btn soft" href={kept?.pageId ? libraryLocation("knowledge", kept.pageId) : libraryLocation("materials", keptItemId)}>
+                <Check size={14} aria-hidden="true" /> 已收入智库
+              </a>
             ) : (
-              <button type="button" className="v5-btn primary" disabled={busy !== ""} onClick={handleKeep}>
+              <button type="button" className="v5-btn" disabled={busy !== ""} onClick={handleKeep}>
                 <Bookmark size={14} aria-hidden="true" />
                 {busy === "keep" ? "正在锚定入库…" : "收入智库"}
               </button>
             )}
-            {isConflict && signal.conflict_page_id && onOpenKnowledge && (
-              <button type="button" className="v5-btn" onClick={() => onOpenKnowledge(signal.conflict_page_id!)}>
-                对比冲突 <ArrowRight size={13} />
+            {conflictId && onOpenKnowledge && (
+              <button type="button" className="v5-btn" onClick={() => onOpenKnowledge(conflictId)}>
+                对比冲突 <ArrowRight size={13} aria-hidden="true" />
               </button>
             )}
-            <button type="button" className="v5-btn" onClick={() => setExpanded((v) => !v)}>
-              {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-              {expanded ? "收起依据" : "原文依据"}
-            </button>
           </div>
 
           <div className="v5-feedback-right">
@@ -317,6 +271,7 @@ export function SignalCard({
               type="button"
               className={`v5-fb-btn${verdict === "known" ? " picked" : ""}`}
               disabled={busy !== ""}
+              aria-pressed={verdict === "known"}
               title="方向对但已知，自动提高该领域深度底线"
               onClick={() => handleFeedback("known")}
             >
@@ -326,23 +281,23 @@ export function SignalCard({
               type="button"
               className={`v5-fb-btn${verdict === "too_shallow" ? " picked" : ""}`}
               disabled={busy !== ""}
-              title="信息太浅，拉低此类来源权重"
+              aria-pressed={verdict === "too_shallow"}
+              title="方向相关，需要更深入的材料"
               onClick={() => handleFeedback("too_shallow")}
             >
               ↓ 太浅
             </button>
             <button
               type="button"
-              className="v5-fb-btn"
-              style={{ color: "var(--v5-danger)" }}
+              className="v5-fb-btn danger"
               disabled={busy !== ""}
-              title="低价值内容，剔除并降低此类权重"
+              title="移出这条推荐并记录反馈"
               onClick={() => handleFeedback("irrelevant")}
             >
               <Trash2 size={13} aria-hidden="true" /> 剔除
             </button>
           </div>
-        </div>
+        </footer>
       </article>
     </div>
   );

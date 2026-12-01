@@ -79,9 +79,10 @@ def specific_excerpt(excerpt: str, title: str) -> str:
 class _ArticleText(HTMLParser):
     """补抓专用：正文与标题分开收集，不把站点 metadata 当逐篇正文。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, include_headings: bool = False) -> None:
         super().__init__(convert_charrefs=True)
         self.stack: list[str] = []
+        self.include_headings = include_headings
         self.article: list[str] = []
         self.main: list[str] = []
         self.headings: list[list[str]] = []
@@ -128,7 +129,10 @@ class _ArticleText(HTMLParser):
             self.content_roots = [(depth, parts) for depth, parts in self.content_roots if depth <= len(self.stack)]
 
     def _body(self, data):
-        if not any(tag in self.stack for tag in (*_SKIP, "aside", "form", "button", "select", "h1", "h2", "h3", "h4", "h5", "h6")):
+        ignored = (*_SKIP, "aside", "form", "button", "select")
+        if not self.include_headings:
+            ignored += ("h1", "h2", "h3", "h4", "h5", "h6")
+        if not any(tag in self.stack for tag in ignored):
             for _, parts in self.content_roots:
                 parts.append(data)
             if "article" in self.stack:
@@ -165,8 +169,7 @@ def _matching_title(candidate: str, heading: str) -> bool:
     return len(expected & actual) >= 2 and len(expected & actual) / max(len(expected), 1) >= 0.75
 
 
-def candidate_page_excerpt(value: str, title: str, requested_url: str, final_url: str) -> str:
-    """只为匹配到候选标题的具体文章取正文；证据不足交回补抓失败状态。"""
+def _candidate_paragraphs(value: str, title: str, requested_url: str, final_url: str, *, include_headings: bool) -> list[str]:
     from urllib.parse import urljoin, urlsplit
 
     generic_paths = {"", "/", "/blog", "/blogs", "/news", "/posts", "/articles"}
@@ -174,7 +177,7 @@ def candidate_page_excerpt(value: str, title: str, requested_url: str, final_url
     if not final.query and final.path.rstrip("/").lower() in generic_paths:
         reason = "候选链接跳转至主页或栏目页" if requested.path != final.path else "候选链接指向主页或栏目页"
         raise ValueError(reason + "，未取得对应文章正文")
-    parser = _ArticleText()
+    parser = _ArticleText(include_headings=include_headings)
     parser.feed(value)
     parser.close()
     titles = ["".join(parts) for parts in parser.headings] + parser.titles + ["".join(parser.page_title)]
@@ -187,10 +190,20 @@ def candidate_page_excerpt(value: str, title: str, requested_url: str, final_url
     # 通用 SSR 正文语义容器（含 Tailwind prose）优先；不依赖站点或文章标题硬编码。
     # 标题与导航不进入正文片段，保留段落边界，避免从模板中间或半句话起读。
     parts = max(parser.content, key=lambda value: len("".join(value)), default=[]) or parser.article or parser.main
-    paragraphs = [" ".join(line.split()) for line in "".join(parts).splitlines()]
-    paragraphs = [line for line in paragraphs if len(line) >= 40 and specific_excerpt(line, title)]
-    if sum(map(len, paragraphs)) < 120:
+    paragraphs = [line for part in "".join(parts).splitlines() if (line := " ".join(part.split()))]
+    substantial = [line for line in paragraphs if len(line) >= 40 and specific_excerpt(line, title)]
+    if sum(map(len, substantial)) < 120:
         raise ValueError("页面没有足够的对应文章正文，未使用站点介绍代替摘要")
+    return paragraphs if include_headings else substantial
+
+
+def candidate_article_text(value: str, title: str, requested_url: str, final_url: str) -> str:
+    return "\n\n".join(_candidate_paragraphs(value, title, requested_url, final_url, include_headings=True))
+
+
+def candidate_page_excerpt(value: str, title: str, requested_url: str, final_url: str) -> str:
+    """只为匹配到候选标题的具体文章取正文；证据不足交回补抓失败状态。"""
+    paragraphs = _candidate_paragraphs(value, title, requested_url, final_url, include_headings=False)
     selected: list[str] = []
     for paragraph in paragraphs:
         remaining = MAX_EXCERPT_CHARS - sum(map(len, selected)) - len(selected)

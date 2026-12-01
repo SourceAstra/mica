@@ -75,6 +75,80 @@ export async function api<T>(
   }
 }
 
+export async function streamSse(
+  path: string,
+  body: Record<string, unknown>,
+  opts: {
+    signal?: AbortSignal;
+    onEvent: (event: string, data: Record<string, unknown>) => void;
+  },
+): Promise<void> {
+  const res = await fetch("/api/v1" + path, {
+    method: "POST",
+    credentials: "same-origin",
+    signal: opts.signal,
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => null);
+    throw new Error(err?.error || `请求失败 (${res.status})`);
+  }
+  if (!res.body) {
+    throw new Error("浏览器不支持流式响应");
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const dispatchFrame = (raw: string) => {
+    const lines = raw.split(/\r?\n/);
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (!dataLines.length) return;
+    let parsed: Record<string, unknown> = {};
+    try {
+      const obj = JSON.parse(dataLines.join("\n"));
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        parsed = obj as Record<string, unknown>;
+      }
+    } catch {
+      parsed = { text: dataLines.join("\n") };
+    }
+    if (eventName === "error") {
+      throw new Error(String(parsed.error || "流式伴读失败"));
+    }
+    opts.onEvent(eventName, parsed);
+  };
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let boundary = buffer.search(/\r?\n\r?\n/);
+    while (boundary !== -1) {
+      const sepMatch = buffer.slice(boundary).match(/^\r?\n\r?\n/);
+      const sepLen = sepMatch ? sepMatch[0].length : 2;
+      const frame = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + sepLen);
+      if (frame.trim()) dispatchFrame(frame);
+      boundary = buffer.search(/\r?\n\r?\n/);
+    }
+  }
+  if (buffer.trim()) {
+    dispatchFrame(buffer);
+  }
+}
+
 export function searchLibrary({
   query = "",
   domain = "",

@@ -1,5 +1,6 @@
 .workspace-shell {
   --sidebar-width: 0px;
+  --workspace-max-width: 1620px;
   --page-gutter: clamp(16px, 2.4vw, 34px);
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -39,37 +40,23 @@
 .workspace-sidebar-brand {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 9px;
   min-width: 0;
 }
 
-.workspace-sidebar-mark {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 31px;
-  height: 31px;
-  border-radius: 8px;
-  background: var(--soft);
-  color: var(--green);
-  font-size: 23px;
-  font-weight: 820;
-  letter-spacing: -.08em;
-  padding-inline-end: 2px;
-  line-height: 1;
-}
-
 .workspace-sidebar-brand-name {
-  color: var(--green);
-  font-size: 19px;
-  font-weight: 740;
-  letter-spacing: -.04em;
+  color: var(--mica-wordmark, var(--green));
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.045em;
+  line-height: 1;
+  transform: translateY(-1px);
 }
 
 .workspace-sidebar-head .workspace-sidebar-toggle {
   width: 31px;
   height: 31px;
-  border-radius: 7px;
+  border-radius: 8px;
   color: var(--muted);
 }
 
@@ -119,7 +106,7 @@
   margin: 2px 0 13px;
   background: var(--field);
   border-color: var(--line);
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
 .workspace-side-shortcut {
@@ -136,7 +123,7 @@
 }
 
 .workspace-shell .workspace-side-item[aria-current="page"] {
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .workspace-side-item[aria-current="page"]::before {
@@ -158,11 +145,11 @@
 .workspace-side-count {
   margin-inline-start: auto;
   padding: 1px 5px;
-  border-radius: 5px;
+  border-radius: 6px;
   background: var(--soft);
   color: var(--green);
-  font-size: 10px;
-  font-weight: 700;
+  font-size: 11px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 
@@ -174,15 +161,11 @@
   position: relative;
   min-width: 0;
   width: 100%;
-  max-width: 1320px;
+  max-width: var(--workspace-max-width);
   margin-inline: auto;
   min-height: calc(100vh - 58px);
   min-height: calc(100dvh - 58px);
   padding: clamp(14px, 1.6vw, 22px) var(--page-gutter) 28px;
-}
-
-.workspace-main:has(.workspace-library) {
-  max-width: 1620px;
 }
 
 .workspace-main:has(.v5-chat-page) {
@@ -204,7 +187,7 @@
   inset-inline-start: calc(var(--sidebar-width) + 8px);
   transform: translateY(-180%);
   padding: 8px 12px;
-  border-radius: 7px;
+  border-radius: 8px;
   background: var(--surface);
 }
 
@@ -279,10 +262,15 @@
   }
 
   .workspace-phone-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
     flex: 1;
-    color: var(--green);
-    font-size: 17px;
-    font-weight: 720;
+    color: var(--mica-wordmark, var(--green));
+    font-size: 21px;
+    font-weight: 600;
+    letter-spacing: -0.04em;
+    line-height: 1;
   }
 
   .workspace-phone-bar .workspace-icon {
@@ -368,7 +356,7 @@
   margin: 0;
   color: var(--text);
   font-size: clamp(22px, 2.2vw, 29px);
-  font-weight: 720;
+  font-weight: 600;
   line-height: 1.25;
   letter-spacing: -.025em;
 }
@@ -376,7 +364,7 @@
 .workspace-page-context,
 .workspace-page-title p {
   color: var(--muted);
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
 .workspace-page-title p {
@@ -402,7 +390,7 @@
 
 .workspace-domain-filter button {
   min-height: 34px;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
 .workspace-page-actions,
@@ -431,6 +419,6 @@
   .workspace-app .workspace-tabs-line button {
     min-height: 40px;
     padding-inline: 6px;
-    font-size: 13px;
+    font-size: 12.5px;
   }
 }

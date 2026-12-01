@@ -6,9 +6,10 @@ import re
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from mica.api.reading_reports import _sse_stream
 from mica.api.workspace import (
     WORKSPACE_API,
     _field,
@@ -91,6 +92,7 @@ async def diagnose_visuals(request: Request) -> JSONResponse:
         dp_val = settings.get_domain_prompts().get("value") or {}
         vis_rubric = str((dp_val.get("prompts") or {}).get("visual_director") or "").strip()
         reply = settings.invoke_pool_model(
+            app="writing",
             model_uid=chosen_uid,
             strict_model=False,
             has_local_only=has_local_only,
@@ -152,6 +154,7 @@ async def finalize_output(request: Request) -> JSONResponse:
         outlet=_field(body, "outlet") or "internal",
         saved_time_band=_field(body, "saved_time_band"),
         key_claims=body.get("key_claims") if isinstance(body.get("key_claims"), list) else None,
+        skip_audit=body.get("skip_audit") is True,
     )
     return JSONResponse({"release": release})
 
@@ -567,6 +570,7 @@ def _run_studio_chat(
     prompt_msgs.append({"role": "user", "content": user_content})
 
     res = settings.invoke_pool_model(
+        app="writing",
         model_uid=model_uid,
         system="\n\n".join(sys_parts),
         messages=prompt_msgs,
@@ -605,13 +609,13 @@ async def diff_revisions(request: Request) -> JSONResponse:
     to_id = (request.query_params.get("to") or "").strip()
     if not from_id or not to_id:
         raise WorkspaceError("请指定两个对比版本 ID", 400)
-    rows = await run_in_threadpool(
-        _ws(request).diff_output_revisions,
+    res = await run_in_threadpool(
+        _ws(request).diff_output_revisions_structured,
         request.path_params["output_id"],
         from_revision_id=from_id,
         to_revision_id=to_id,
     )
-    return JSONResponse({"rows": rows})
+    return JSONResponse(res)
 
 
 async def delete_revisions(request: Request) -> JSONResponse:
@@ -704,6 +708,84 @@ async def output_figure_item(request: Request) -> Response:
     return FileResponse(path, headers=headers)
 
 
+# ===== 公共图库（分组管理的共享配图） =====
+def _serve_image(path: Path) -> Response:
+    headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"}
+    if path.suffix.lower() == ".svg":
+        headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'"
+        return FileResponse(path, media_type="image/svg+xml", headers=headers)
+    return FileResponse(path, headers=headers)
+
+
+async def list_figure_groups(request: Request) -> JSONResponse:
+    groups = await run_in_threadpool(_ws(request).list_figure_groups)
+    return JSONResponse({"groups": groups})
+
+
+async def create_figure_group(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    name = _field(body, "name").strip()
+    group = await run_in_threadpool(_ws(request).create_figure_group, name)
+    return JSONResponse({"group": group}, status_code=201)
+
+
+async def figure_group_item(request: Request) -> JSONResponse:
+    ws = _ws(request)
+    group_id = request.path_params["group_id"]
+    if request.method == "DELETE":
+        res = await run_in_threadpool(ws.delete_figure_group, group_id, delete_files=True)
+        return JSONResponse(res)
+    body = await _object_body(request)
+    name = _field(body, "name").strip()
+    return JSONResponse({"group": await run_in_threadpool(ws.rename_figure_group, group_id, name)})
+
+
+async def list_shared_figures(request: Request) -> JSONResponse:
+    group_id = request.path_params.get("group_id") or request.query_params.get("group_id") or None
+    figs = await run_in_threadpool(_ws(request).list_shared_figures, group_id)
+    return JSONResponse({"figures": figs})
+
+
+async def upload_shared_figure(request: Request) -> JSONResponse:
+    group_id = request.path_params["group_id"]
+    async with request.app.state.upload_slot:
+        form = await _upload_form(request)
+        try:
+            upload = form.get("file")
+            if not isinstance(upload, UploadFile):
+                raise WorkspaceError("请选择要上传的配图", 400)
+            filename = upload.filename or "paste.png"
+            data = await upload.read(MAX_SOURCE_BYTES + 1)
+        finally:
+            await form.close()
+    fig = await run_in_threadpool(
+        _ws(request).save_shared_figure, group_id, filename=filename, data=data
+    )
+    return JSONResponse({"figure": fig}, status_code=201)
+
+
+async def shared_figure_item(request: Request) -> Response | JSONResponse:
+    ws = _ws(request)
+    group_id = request.path_params["group_id"]
+    name = request.path_params["name"]
+    if request.method == "DELETE":
+        res = await run_in_threadpool(ws.delete_shared_figures, group_id, [name])
+        return JSONResponse(res)
+    path = await run_in_threadpool(ws.get_shared_figure_path, group_id, name)
+    return _serve_image(path)
+
+
+async def delete_shared_figures_batch(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    group_id = _field(body, "group_id").strip()
+    raw = body.get("names")
+    names = [str(x).strip() for x in raw if str(x).strip()] if isinstance(raw, list) else []
+    if not names:
+        raise WorkspaceError("请选择要删除的配图", 422)
+    res = await run_in_threadpool(_ws(request).delete_shared_figures, group_id, names)
+    return JSONResponse(res)
+
+
 async def output_chat(request: Request) -> JSONResponse:
     output_id = request.path_params["output_id"]
     if request.method == "GET":
@@ -735,6 +817,15 @@ async def output_chat(request: Request) -> JSONResponse:
     )
     return JSONResponse(res)
 
+
+_TARGET_LENGTH_RANGES: dict[str, tuple[int, int]] = {
+    "short": (800, 1500),      # 短评 / 快讯
+    "medium": (2500, 4000),    # 公众号长文
+    "long": (5000, 8000),      # 技术分享 / 深度综述
+    "xlong": (10000, 16000),   # 系列专题 / 白皮书
+}
+# 篇幅封顶不应超过 writing 池的输出上限，否则只是徒增等待
+_MAX_WRITING_TOKENS = 20000
 
 _DOC_TYPE_SPECS = {
     "tech_doc": (
@@ -769,6 +860,313 @@ _DOC_TYPE_SPECS = {
 }
 
 
+def _prepare_synthesis_context(
+    request: Request,
+    *,
+    page_ids: list[str],
+    item_ids: list[str],
+    note_ids: list[str],
+    doc_type: str,
+    custom_title: str,
+    audience: str,
+    instructions: str,
+    source_id: str | None = None,
+    use_primary_as_draft: bool = False,
+    primary_ref_id: str = "",
+    target_length: str = "",
+) -> dict:
+    ws = _ws(request)
+    knowledge = request.app.state.knowledge
+    settings = request.app.state.settings
+
+    dp_val = settings.get_domain_prompts().get("value") or {}
+    policy_docs = {
+        d["id"]: d
+        for d in ((dp_val.get("policy") or {}).get("doc_types") or [])
+        if isinstance(d, dict) and d.get("id")
+    }
+    kind, type_label, type_prompt = _DOC_TYPE_SPECS.get(
+        doc_type,
+        ("research_memo", doc_type, "请基于所选资料严谨融合撰写完整专业文档，所有关键数据须可溯源。"),
+    )
+    if doc_type in policy_docs:
+        type_label = str(policy_docs[doc_type].get("label") or type_label)
+        if policy_docs[doc_type].get("rubric"):
+            type_prompt = f"{type_prompt}\n附加评审侧重点：{policy_docs[doc_type]['rubric']}"
+
+    primary_blocks: list[str] = []
+    other_blocks: list[str] = []
+    titles: list[str] = []
+    primary_title: str = ""
+    primary_source_id: str | None = source_id
+    has_local_only = False
+    cited_pages: list[dict] = []
+
+    def _is_primary(rid: str) -> bool:
+        if primary_ref_id:
+            return rid == primary_ref_id
+        return not primary_blocks and not other_blocks
+
+    for pid in page_ids:
+        try:
+            detail = knowledge.get(pid)
+        except WorkspaceError:
+            continue
+        entry = detail["entry"]
+        is_prim = use_primary_as_draft and _is_primary(pid)
+        if is_prim:
+            primary_title = entry["title"]
+            titles.insert(0, entry["title"])
+        else:
+            titles.append(entry["title"])
+        cited_pages.append(entry)
+        if entry.get("visibility") != "public_source":
+            has_local_only = True
+        if primary_source_id is None and entry.get("source_item_id"):
+            primary_source_id = entry["source_item_id"]
+        md_limit = 10000 if is_prim else 4500
+        raw_limit = 6000 if is_prim else 4000
+        tag = "[主文底稿 · 智库资产]" if is_prim else "[智库资产]"
+        block = [
+            f"### {tag} {entry['title']}（领域：{entry['domain']}）",
+            f"- 适用边界：{entry.get('conditions') or '未标注'}",
+            detail.get("markdown", "")[:md_limit],
+        ]
+        if entry.get("source_item_id"):
+            try:
+                raw_src = ws.get_item(entry["source_item_id"])
+                raw_txt = (raw_src.get("text") or "").strip()
+                if raw_txt:
+                    block.append(f"#### 原始文本技术细节节选\n{raw_txt[:raw_limit]}")
+            except WorkspaceError:
+                pass
+        (primary_blocks if is_prim else other_blocks).append("\n".join(block))
+
+    seen_items = set(item_ids)
+    all_item_ids = list(item_ids)
+    if source_id and source_id not in seen_items:
+        all_item_ids.append(source_id)
+
+    for iid in all_item_ids:
+        try:
+            doc = ws.get_item(iid)
+        except WorkspaceError:
+            continue
+        item = doc["item"]
+        is_prim = use_primary_as_draft and _is_primary(iid)
+        if is_prim:
+            primary_title = item["title"]
+            titles.insert(0, item["title"])
+        else:
+            titles.append(item["title"])
+        if item.get("visibility") != "public_source":
+            has_local_only = True
+        if primary_source_id is None:
+            primary_source_id = item["id"]
+        text_part = (doc.get("text") or item.get("summary") or item.get("excerpt") or "").strip()
+        char_limit = 12000 if is_prim else 5500
+        tag = "[主文底稿 · 原始资料]" if is_prim else "[原始资料]"
+        (primary_blocks if is_prim else other_blocks).append(
+            f"### {tag} {item['title']}（领域：{item.get('domain', '')}）\n{text_part[:char_limit]}"
+        )
+
+    if note_ids:
+        with ws.connection() as db:
+            for nid in note_ids:
+                row = db.execute("SELECT * FROM user_notes WHERE id=?", (nid,)).fetchone()
+                if row:
+                    is_prim = use_primary_as_draft and _is_primary(nid)
+                    if is_prim:
+                        primary_title = row["title"]
+                        titles.insert(0, row["title"])
+                    else:
+                        titles.append(row["title"])
+                    note_limit = 10000 if is_prim else 3000
+                    tag = "[主文底稿 · 精读笔记]" if is_prim else "[精读笔记]"
+                    (primary_blocks if is_prim else other_blocks).append(
+                        f"### {tag} {row['title']}\n{str(row['body'])[:note_limit]}"
+                    )
+
+    corpus_blocks = [*primary_blocks, *other_blocks]
+    joined_corpus = "\n\n---\n\n".join(corpus_blocks)[:28000]
+    if custom_title:
+        draft_title = custom_title
+    elif len(titles) == 1:
+        draft_title = f"{titles[0][:40]} · {type_label}"
+    elif len(titles) > 1:
+        draft_title = f"{titles[0][:24]} 等 {len(titles)} 篇融合{type_label}"
+    else:
+        draft_title = type_label
+
+    coauthor_rubric = str((dp_val.get("prompts") or {}).get("studio_coauthor") or "").strip()
+    base_draft_instr = (
+        f"【写作策略：以主文《{primary_title or (titles[0] if titles else draft_title)}》为底稿】"
+        "请以标有「主文底稿」的文章结构、核心主线与关键内容为底稿基础进行改写、打磨与扩写，保留其有价值的实证与细节，"
+        "并将其余「参考材料」中的补充论据、参数对比与边界条件自然融入正文。\n"
+        if use_primary_as_draft and primary_blocks
+        else ""
+    )
+    # 目标篇幅：写进系统提示让模型在构思阶段就把字数纳入考量，同时返回 token 上限用于硬封顶。
+    length_range = _TARGET_LENGTH_RANGES.get(target_length)
+    length_instr = (
+        f"【篇幅要求】正文（含标题与小标题，不含代码块）请控制在约 {length_range[0]}–{length_range[1]} 字，"
+        "按此预算规划章节深度与论据数量，不要为凑字数注水，也不要明显超出上限。\n"
+        if length_range
+        else ""
+    )
+    sys_prompt = (
+        f"你是跨学科资深专业主编与领域专家。\n"
+        f"任务类型：{type_label}\n"
+        f"目标受众：{audience}\n"
+        f"{type_prompt}\n"
+        + base_draft_instr
+        + length_instr
+        + (f"工作区写作风格口径：{coauthor_rubric}\n" if coauthor_rubric else "")
+        + (f"用户补充写作要求：{instructions}\n" if instructions else "")
+        + "约束：\n"
+        "1. 严格以所给资料为事实依据（若未附参考资料则聚焦主题框架与工程原理推演），严禁编造文献、样本/实验指标或不存在的结论；\n"
+        "2. 直接输出完整的 Markdown 正文（首行为 `# 标题`），无需额外客套前后缀；\n"
+        "3. 关键专业术语保留原词并用准确中文讲清机制与边界。"
+    )
+    user_content = (
+        f"拟定主题：{draft_title}\n\n以下是精选的参考资料与笔记：\n\n{joined_corpus}"
+        if joined_corpus
+        else f"拟定主题：{draft_title}\n\n当前为空白选题开写，请围绕主题与写作说明输出逻辑严谨、结构完整的专业初稿。"
+    )
+    return {
+        "kind": kind,
+        "type_label": type_label,
+        "draft_title": draft_title,
+        "joined_corpus": joined_corpus,
+        "sys_prompt": sys_prompt,
+        "user_content": user_content,
+        "primary_source_id": primary_source_id,
+        "has_local_only": has_local_only,
+        "cited_pages": cited_pages,
+        "max_output_tokens": (
+            # 中英文混排约 1 字 ≈ 0.75 token，上限再留 25% 余量给 Markdown 标记
+            min(_MAX_WRITING_TOKENS, int(length_range[1] * 0.75 * 1.25) + 256)
+            if length_range
+            else 0
+        ),
+    }
+
+
+def _record_cited_pages_usage(request: Request, cited_pages: list[dict], output_id: str) -> None:
+    usage = request.app.state.usage
+    taste = request.app.state.taste
+    for entry in cited_pages:
+        usage.record_event(
+            target_type="knowledge_page",
+            target_id=entry["id"],
+            release_id=entry["revision_id"],
+            action="cited_in_output",
+            context_ref=output_id,
+        )
+        taste.apply_signal_feedback(
+            domain=entry.get("domain", ""),
+            topic=entry.get("domain", ""),
+            title=entry["title"],
+            summary=str(entry.get("conditions") or "")[:160],
+            verdict="cited_in_output",
+            weight=1.0,
+        )
+
+
+async def stream_output_draft(request: Request) -> StreamingResponse:
+    output_id = request.path_params["output_id"]
+    body = await _object_body(request)
+    model_uid_req = _field(body, "model_uid").strip()
+    instructions_req = _field(body, "instructions").strip()
+
+    def _prepare() -> dict:
+        ws = _ws(request)
+        studio = _store(request)
+        doc = ws.get_output(output_id)
+        out = doc["output"]
+        brief = studio.get_brief(output_id)
+        refs = doc.get("bound_references") or out.get("references") or []
+        page_ids = [r["id"] for r in refs if r.get("type") == "knowledge_page" and r.get("id")]
+        item_ids = [r["id"] for r in refs if r.get("type") == "item" and r.get("id")]
+        note_ids = [r["id"] for r in refs if r.get("type") == "note" and r.get("id")]
+        instructions = instructions_req or brief.get("instructions") or brief.get("question") or ""
+        audience = brief.get("audience") or "研发工程师 / 技术专家"
+        doc_type = brief.get("doc_type") or "tech_doc"
+        custom_title = str(out.get("title") or "").strip()
+        if custom_title in KINDS.values():
+            custom_title = ""
+        # 篇幅：优先取本次请求显式传入，否则用 brief 里保存的目标篇幅
+        target_length = (_field(body, "target_length") or str(brief.get("target_length") or "")).strip()
+        ctx = _prepare_synthesis_context(
+            request,
+            page_ids=page_ids,
+            item_ids=item_ids,
+            note_ids=note_ids,
+            doc_type=doc_type,
+            custom_title=custom_title,
+            audience=audience,
+            instructions=instructions,
+            source_id=out.get("source_id"),
+            use_primary_as_draft=bool(brief.get("use_primary_as_draft")),
+            primary_ref_id=str(brief.get("primary_ref_id") or ""),
+            target_length=target_length,
+        )
+        chosen_model = model_uid_req or brief.get("model_uid") or ""
+        return {
+            "out": out,
+            "ctx": ctx,
+            "model_uid": chosen_model,
+            "custom_title": custom_title,
+            "target_length": target_length,
+        }
+
+    target_length = (_field(body, "target_length") or "").strip()
+    if target_length and target_length not in _TARGET_LENGTH_RANGES:
+        raise WorkspaceError("目标篇幅参数无效", 422)
+    prep = await run_in_threadpool(_prepare)
+
+    def _stream():
+        ws = _ws(request)
+        settings = request.app.state.settings
+        ctx = prep["ctx"]
+        out = prep["out"]
+        for ev in settings.stream_pool_model(
+            app="writing",
+            model_uid=prep["model_uid"],
+            system=ctx["sys_prompt"],
+            messages=[{"role": "user", "content": ctx["user_content"]}],
+            has_local_only=ctx["has_local_only"],
+            max_tokens_cap=int(ctx.get("max_output_tokens") or 0),
+        ):
+            if ev.get("type") == "done":
+                final_body = _strip_code_fence(ev.get("reply") or "")
+                if not final_body:
+                    raise WorkspaceError("模型返回正文为空，请重试", 502)
+                final_title = out["title"]
+                first_line = final_body.splitlines()[0].strip() if final_body else ""
+                if not prep["custom_title"] and first_line.startswith("# "):
+                    final_title = first_line[2:].strip()[:300] or final_title
+                updated = ws.update_output(
+                    output_id,
+                    revision_id=out["revision_id"],
+                    title=final_title,
+                    body=final_body,
+                    ai_draft_state="done",
+                )
+                _record_cited_pages_usage(request, ctx["cited_pages"], output_id)
+                yield {
+                    "type": "done",
+                    "output": updated["output"],
+                    "body": updated["body"],
+                    "model_uid": ev.get("model_uid") or "",
+                    "duration_ms": ev.get("duration_ms") or 0,
+                }
+            else:
+                yield ev
+
+    return _sse_stream(_stream)
+
+
 async def synthesize_output(request: Request) -> JSONResponse:
     body = await _object_body(request)
     raw_pages = body.get("page_ids") or []
@@ -791,106 +1189,30 @@ async def synthesize_output(request: Request) -> JSONResponse:
 
     def _run() -> dict:
         ws = _ws(request)
-        knowledge = request.app.state.knowledge
         settings = request.app.state.settings
-        usage = request.app.state.usage
-        taste = request.app.state.taste
         active = request.state.active_profile
-
-        dp_val = settings.get_domain_prompts().get("value") or {}
-        policy_docs = {d["id"]: d for d in ((dp_val.get("policy") or {}).get("doc_types") or []) if isinstance(d, dict) and d.get("id")}
-        kind, type_label, type_prompt = _DOC_TYPE_SPECS.get(
-            doc_type,
-            ("research_memo", doc_type, "请基于所选资料严谨融合撰写完整专业文档，所有关键数据须可溯源。"),
+        ctx = _prepare_synthesis_context(
+            request,
+            page_ids=page_ids,
+            item_ids=item_ids,
+            note_ids=note_ids,
+            doc_type=doc_type,
+            custom_title=custom_title,
+            audience=audience,
+            instructions=instructions,
         )
-        if doc_type in policy_docs:
-            type_label = str(policy_docs[doc_type].get("label") or type_label)
-            if policy_docs[doc_type].get("rubric"):
-                type_prompt = f"{type_prompt}\n附加评审侧重点：{policy_docs[doc_type]['rubric']}"
-
-        corpus_blocks: list[str] = []
-        titles: list[str] = []
-        primary_source_id: str | None = None
-        has_local_only = False
-        cited_pages: list[dict] = []
-
-        for pid in page_ids:
-            detail = knowledge.get(pid)
-            entry = detail["entry"]
-            titles.append(entry["title"])
-            cited_pages.append(entry)
-            if entry.get("visibility") != "public_source":
-                has_local_only = True
-            if primary_source_id is None and entry.get("source_item_id"):
-                primary_source_id = entry["source_item_id"]
-            block = [
-                f"### [智库资产] {entry['title']}（领域：{entry['domain']}）",
-                f"- 适用边界：{entry.get('conditions') or '未标注'}",
-                detail.get("markdown", "")[:4500],
-            ]
-            if entry.get("source_item_id"):
-                try:
-                    raw_src = ws.get_item(entry["source_item_id"])
-                    raw_txt = (raw_src.get("text") or "").strip()
-                    if raw_txt:
-                        block.append(f"#### 原始文本技术细节节选\n{raw_txt[:4000]}")
-                except WorkspaceError:
-                    pass
-            corpus_blocks.append("\n".join(block))
-
-        for iid in item_ids:
-            doc = ws.get_item(iid)
-            item = doc["item"]
-            titles.append(item["title"])
-            if item.get("visibility") != "public_source":
-                has_local_only = True
-            if primary_source_id is None:
-                primary_source_id = item["id"]
-            text_part = (doc.get("text") or item.get("summary") or item.get("excerpt") or "").strip()
-            corpus_blocks.append(
-                f"### [原始资料] {item['title']}（领域：{item.get('domain', '')}）\n{text_part[:5500]}"
-            )
-
-        if note_ids:
-            with ws.connection() as db:
-                for nid in note_ids:
-                    row = db.execute("SELECT * FROM user_notes WHERE id=?", (nid,)).fetchone()
-                    if row:
-                        titles.append(row["title"])
-                        corpus_blocks.append(
-                            f"### [精读笔记] {row['title']}\n{str(row['body'])[:3000]}"
-                        )
-
-        joined_corpus = "\n\n---\n\n".join(corpus_blocks)[:26000]
-        draft_title = custom_title or (
-            f"{titles[0][:40]} · {type_label}"
-            if len(titles) == 1
-            else f"{titles[0][:24]} 等 {len(titles)} 篇融合{type_label}"
-        )
-
+        draft_title = ctx["draft_title"]
         pool = settings.get_model_pool()
         enabled_models = [m for m in pool.get("models", []) if m.get("enabled") and m.get("api_key_configured")]
         used_model = ""
         generated_body = ""
         if enabled_models:
-            coauthor_rubric = str((dp_val.get("prompts") or {}).get("studio_coauthor") or "").strip()
-            sys_prompt = (
-                f"你是跨学科资深专业主编与领域专家。\n"
-                f"任务类型：{type_label}\n"
-                f"目标受众：{audience}\n"
-                f"{type_prompt}\n"
-                + (f"工作区写作风格口径：{coauthor_rubric}\n" if coauthor_rubric else "")
-                + (f"用户补充写作要求：{instructions}\n" if instructions else "")
-                + "约束：\n"
-                "1. 严格以所给多篇资料为唯一事实依据，严禁编造文献、样本/实验指标或不存在的结论；\n"
-                "2. 直接输出完整的 Markdown 正文（首行为 `# 标题`），无需额外客套前后缀；\n"
-                "3. 关键专业术语保留原词并用准确中文讲清机制与边界。"
-            )
             res = settings.invoke_pool_model(
+                app="writing",
                 model_uid=model_uid,
-                system=sys_prompt,
-                messages=[{"role": "user", "content": f"拟定主题：{draft_title}\n\n以下是精选的多篇资料全文与笔记：\n\n{joined_corpus}"}],
-                has_local_only=has_local_only,
+                system=ctx["sys_prompt"],
+                messages=[{"role": "user", "content": ctx["user_content"]}],
+                has_local_only=ctx["has_local_only"],
             )
             generated_body = (res.get("reply") or "").strip()
             used_model = res.get("model_uid") or ""
@@ -899,21 +1221,25 @@ async def synthesize_output(request: Request) -> JSONResponse:
             generated_body = (
                 f"# {draft_title}\n\n"
                 f"> 注：当前工作区未启用可用的生成模型（或仅在本地合成框架），以下已为你汇总全部所选智库文档骨架，可打开右上角 AI 共创或检查模型设置后继续精修。\n\n"
-                + joined_corpus
+                + ctx["joined_corpus"]
             )
 
         first_line = generated_body.splitlines()[0].strip() if generated_body else ""
         if not custom_title and first_line.startswith("# "):
             draft_title = first_line[2:].strip()[:300] or draft_title
 
+        refs = [{"type": "knowledge_page", "id": pid} for pid in page_ids] + [
+            {"type": "item", "id": iid} for iid in item_ids
+        ] + [{"type": "note", "id": nid} for nid in note_ids]
         out = ws.create_output(
-            kind=kind,
+            kind=ctx["kind"],
             title=draft_title,
-            source_id=primary_source_id,
+            source_id=ctx["primary_source_id"],
             request_id=request_id or f"synth:{'-'.join(page_ids + item_ids)[:24]}:{_now()}",
             task_profile=active,
             generated_body=generated_body,
             generated_title=draft_title,
+            references=refs or None,
         )
         out_id = out["output"]["id"]
         _store(request).update_brief(
@@ -922,25 +1248,11 @@ async def synthesize_output(request: Request) -> JSONResponse:
                 "doc_type": doc_type,
                 "question": instructions[:300] if instructions else draft_title,
                 "audience": audience,
+                "instructions": instructions,
                 "falsifier_and_gaps": "",
             },
         )
-        for entry in cited_pages:
-            usage.record_event(
-                target_type="knowledge_page",
-                target_id=entry["id"],
-                release_id=entry["revision_id"],
-                action="cited_in_output",
-                context_ref=out_id,
-            )
-            taste.apply_signal_feedback(
-                domain=entry.get("domain", ""),
-                topic=entry.get("domain", ""),
-                title=entry["title"],
-                summary=str(entry.get("conditions") or "")[:160],
-                verdict="cited_in_output",
-                weight=1.0,
-            )
+        _record_cited_pages_usage(request, ctx["cited_pages"], out_id)
         return {**out, "model_uid": used_model}
 
     return JSONResponse(await run_in_threadpool(_run))
@@ -992,8 +1304,11 @@ async def push_output_wechat_draft(request: Request) -> JSONResponse:
 
     def _run() -> dict:
         ws = _ws(request)
+        studio = _store(request)
         doc = ws.get_output(output_id)
         out = doc["output"]
+        if (out.get("author_mode") or "manual") == "ai" and not studio.list_releases(output_id):
+            raise WorkspaceError("AI 撰稿必须先完成「撰稿 → 审计 → 定稿」后才可推送发布", 409)
         if out.get("source_id"):
             try:
                 src = ws.get_item(out["source_id"])["item"]
@@ -1023,10 +1338,11 @@ async def push_output_wechat_draft(request: Request) -> JSONResponse:
                     cover_path = cand
                     break
 
-        return WeChatMPClient.push_draft(
+        final_title = title_override or out.get("title") or "技术深度解析"
+        pushed = WeChatMPClient.push_draft(
             app_id=app_id,
             app_secret=app_secret,
-            title=title_override or out.get("title") or "技术深度解析",
+            title=final_title,
             content_md=content_md,
             author=author or str(cfg.get("author") or ""),
             digest=digest,
@@ -1035,6 +1351,13 @@ async def push_output_wechat_draft(request: Request) -> JSONResponse:
             need_open_comment=int(cfg.get("need_open_comment", 1)),
             only_fans_can_comment=int(cfg.get("only_fans_can_comment", 0)),
         )
+        wechat_draft = studio.record_wechat_push(
+            output_id,
+            media_id=pushed["media_id"],
+            pushed_at=pushed["pushed_at"],
+            title=final_title,
+        )
+        return {**pushed, "wechat_draft": wechat_draft}
 
     return JSONResponse(await run_in_threadpool(_run))
 
@@ -1090,13 +1413,105 @@ async def push_variant_wechat_draft(request: Request) -> JSONResponse:
     return JSONResponse(await run_in_threadpool(_run))
 
 
+async def generate_output_ppt(request: Request) -> JSONResponse:
+    """按需经 NotebookLM（notebooklm-py CLI）把定稿正文生成演讲 PPT；不改写正文。
+
+    流程：建笔记本 → 以正文 Markdown 为源 → 生成 slide-deck → 下载 PPTX/PDF 到本篇配图目录。
+    """
+    await _object_body(request)
+    output_id = request.path_params["output_id"]
+    state = request.app.state
+
+    def _run() -> dict:
+        import shutil
+        import subprocess
+        import tempfile
+
+        cfg = state.settings.get_studio_channels()
+        if not cfg["ppt"]["enabled"]:
+            raise WorkspaceError("演讲 PPT 未启用：请在设置 → 创作台开启", 409)
+        cli = cfg.get("ppt_cli_path") or shutil.which("notebooklm")
+        if not cli:
+            raise WorkspaceError(
+                "NotebookLM 尚未接入。请到「设置 → 创作台 → 演讲 PPT」按三步向导完成安装与 Google 登录。", 422
+            )
+        doc = state.workspace.get_output(output_id)
+        title = (doc.get("output") or doc.get("record") or {}).get("title") or "未命名文稿"
+        body = (doc.get("body") or "").strip()
+        if not body:
+            raise WorkspaceError("文稿正文为空，无法生成演讲 PPT", 409)
+
+        ppt_cfg = cfg["ppt"]
+        fmt = ppt_cfg.get("format", "pptx")
+        style = ppt_cfg.get("style", "detailed")
+
+        def run_cli(args: list[str], timeout: int) -> str:
+            proc = subprocess.run(
+                [cli, *args], capture_output=True, text=True, timeout=timeout
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip()[:300]
+                raise WorkspaceError(f"NotebookLM 命令失败：{detail or proc.returncode}", 502)
+            return proc.stdout
+
+        with tempfile.TemporaryDirectory(prefix="mica-ppt-") as tmp:
+            src = Path(tmp) / "draft.md"
+            src.write_text(f"# {title}\n\n{body}", encoding="utf-8")
+            nb_out = run_cli(["notebook", "create", title[:80], "--json"], 120)
+            import json as _json
+            try:
+                notebook_id = (_json.loads(nb_out).get("id")
+                               or _json.loads(nb_out).get("notebook_id") or "")
+            except ValueError:
+                notebook_id = ""
+            if not notebook_id:
+                for token in re.findall(r"[a-f0-9-]{16,}", nb_out or ""):
+                    notebook_id = token
+                    break
+            if not notebook_id:
+                raise WorkspaceError("无法解析 NotebookLM 返回的笔记本 ID", 502)
+            run_cli(["source", "add", str(src), "-n", notebook_id], 180)
+            ppt_prompt = str(ppt_cfg.get("prompt") or "").strip()
+            gen_args = ["generate", "slide-deck"]
+            if ppt_prompt:
+                gen_args.append(ppt_prompt)
+            gen_args += ["--format", style, "--wait", "-n", notebook_id]
+            run_cli(gen_args, 900)
+            out_dir = state.workspace.root / "figures" / output_id
+            out_dir.mkdir(parents=True, exist_ok=True)
+            safe_title = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", title)[:40] or "slides"
+            out_path = out_dir / f"{safe_title}.{fmt}"
+            run_cli(
+                ["download", "slide-deck", str(out_path), "--format", fmt, "-n", notebook_id],
+                300,
+            )
+            if ppt_cfg.get("auto_delete_notebook"):
+                try:
+                    run_cli(["notebook", "delete", notebook_id, "--yes"], 60)
+                except WorkspaceError:
+                    pass
+            from . import runlog
+            runlog.log("STUDIO", "PPT", "ok", title=title[:40], fmt=fmt, notebook=notebook_id[:12])
+            return {
+                "ok": True,
+                "path": str(out_path),
+                "format": fmt,
+                "download_url": f"/api/v1/outputs/{output_id}/figures/{out_path.name}",
+                "message": f"演讲 PPT 已生成：{out_path.name}",
+            }
+
+    return JSONResponse(await run_in_threadpool(_run))
+
+
 def studio_routes() -> list[Route]:
     prefix = f"{WORKSPACE_API}/outputs/{{output_id}}"
     return [
         Route(f"{prefix}/audit", audit_output, methods=["GET", "POST"]),
         Route(f"{prefix}/brief", output_brief, methods=["GET", "PATCH"]),
+        Route(f"{prefix}/draft/stream", stream_output_draft, methods=["POST"]),
         Route(f"{prefix}/diagnose-visuals", diagnose_visuals, methods=["POST"]),
         Route(f"{prefix}/finalize", finalize_output, methods=["POST"]),
+        Route(f"{prefix}/ppt", generate_output_ppt, methods=["POST"]),
         Route(f"{prefix}/releases", releases, methods=["GET"]),
         Route(f"{prefix}/revisions", revisions, methods=["GET"]),
         Route(f"{prefix}/revisions/delete", delete_revisions, methods=["POST"]),
@@ -1106,6 +1521,30 @@ def studio_routes() -> list[Route]:
         Route(f"{prefix}/figures", list_output_figures, methods=["GET"]),
         Route(f"{prefix}/figures/upload", upload_output_figure, methods=["POST"]),
         Route(f"{prefix}/figures/{{name}}", output_figure_item, methods=["GET", "DELETE"]),
+        # 公共图库：分组管理的共享配图（与文章专属配图物理隔离）
+        Route(f"{WORKSPACE_API}/figures/groups", list_figure_groups, methods=["GET"]),
+        Route(f"{WORKSPACE_API}/figures/groups", create_figure_group, methods=["POST"]),
+        Route(
+            f"{WORKSPACE_API}/figures/groups/{{group_id}}",
+            figure_group_item,
+            methods=["PATCH", "DELETE"],
+        ),
+        Route(f"{WORKSPACE_API}/figures/shared", list_shared_figures, methods=["GET"]),
+        Route(
+            f"{WORKSPACE_API}/figures/shared/delete",
+            delete_shared_figures_batch,
+            methods=["POST"],
+        ),
+        Route(
+            f"{WORKSPACE_API}/figures/shared/{{group_id}}/upload",
+            upload_shared_figure,
+            methods=["POST"],
+        ),
+        Route(
+            f"{WORKSPACE_API}/figures/shared/{{group_id}}/{{name}}",
+            shared_figure_item,
+            methods=["GET", "DELETE"],
+        ),
         Route(f"{prefix}/chat", output_chat, methods=["GET", "POST", "DELETE"]),
         Route(f"{prefix}/share-html", share_output_html, methods=["GET"]),
         Route(f"{prefix}/wechat-draft", push_output_wechat_draft, methods=["POST"]),

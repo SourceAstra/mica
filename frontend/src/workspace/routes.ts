@@ -9,6 +9,7 @@ export const libraryTabs = [
 
 export const settingsTabs = [
   { id: "models", label: "模型与预算" },
+  { id: "studio", label: "创作台" },
   { id: "language", label: "输出语言" },
   { id: "discovery", label: "发现" },
   { id: "prompts", label: "领域策略" },

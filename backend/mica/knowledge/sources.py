@@ -24,6 +24,7 @@ import httpx
 
 from .budgets import BudgetExhausted, FEED_BUDGET_TABLE, reserve_feed, usage as budget_usage
 from .discovery_limits import read_stage_limits
+from . import runlog
 from .search_providers import source_search_enabled
 from .source_excerpt import MAX_EXCERPT_CHARS, page_text, source_text, specific_excerpt
 from .workspace import WorkspaceError, WorkspaceStore, _json
@@ -153,7 +154,13 @@ def _verify_direct_dns(host: str) -> None:
 
 
 def _https_get(
-    url: str, accept: str, *, deadline_seconds: float | None = None, check_dns: bool = False
+    url: str,
+    accept: str,
+    *,
+    deadline_seconds: float | None = None,
+    check_dns: bool = False,
+    max_bytes: int = MAX_FEED_BYTES,
+    allow_url: Callable[[str], bool] | None = None,
 ) -> tuple[bytes, str]:
     options = _COLLECTION_OPTIONS.get() or {}
     timeout_seconds = options.get("http_timeout_seconds", FETCH_SECONDS)
@@ -183,6 +190,8 @@ def _https_get(
         for _ in range(MAX_REDIRECTS + 1):
             check_deadline()
             current = public_url(current)
+            if allow_url is not None and not allow_url(current):
+                raise WorkspaceError("下载地址超出原文件来源范围", 422)
             target = urlsplit(current)
             host = target.hostname or ""
             if proxy is None or check_dns:
@@ -229,14 +238,14 @@ def _https_get(
                         raise WorkspaceError(f"来源返回 HTTP {status}", 422)
                     length = resp.headers.get("content-length")
                     if length is not None and (
-                        not length.isdecimal() or int(length) > MAX_FEED_BYTES
+                        not length.isdecimal() or int(length) > max_bytes
                     ):
                         raise WorkspaceError("响应体大小超过安全上限", 422)
                     buf = bytearray()
                     for chunk in resp.iter_bytes(65536):
                         check_deadline()
                         buf.extend(chunk)
-                        if len(buf) > MAX_FEED_BYTES:
+                        if len(buf) > max_bytes:
                             raise WorkspaceError("响应体大小超过安全上限", 422)
                     media_type = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                     if media_type in ("text/html", "application/xhtml+xml"):
@@ -445,6 +454,29 @@ def _extract_web_articles(html_text: str, base_url: str) -> list[dict[str, str |
     return out
 
 
+def _academic_excerpt(value: str | None) -> str:
+    """在原有短摘预算内保留摘要完整句，优先实验结论、限制与机制。"""
+    text = source_text(value, MAX_FEED_BYTES)
+    if len(text) <= MAX_EXCERPT_CHARS:
+        return text
+    sentences = re.split(r"(?<=[.!?。！？])\s+(?=[A-Z\u3400-\u9fff])", text)
+    def priority(sentence: str) -> int:
+        if re.search(r"\b(?:results?|outperforms?|achieves?|reduces?|improves?|accuracy|latency|cost|overhead|limitations?|trade.off|however)\b", sentence, re.I):
+            return 0
+        if re.search(r"\b(?:propose|introduce|mechanism|framework|method|approach|design)\b", sentence, re.I):
+            return 1
+        return 2
+    selected: list[int] = []
+    used = 0
+    for index in sorted(range(len(sentences)), key=lambda n: (priority(sentences[n]), n)):
+        size = len(sentences[index]) + bool(selected)
+        if used + size <= MAX_EXCERPT_CHARS:
+            selected.append(index)
+            used += size
+    # 不制造半句；若原文没有可容纳的完整句，保留既有短摘行为。
+    return " ".join(sentences[n] for n in sorted(selected)) or source_text(value)
+
+
 class PublicFeedAdapter:
     """RSS/Atom 公开源适配器（若误填网站首页则尝试自动发现 RSS）。"""
 
@@ -499,7 +531,8 @@ class PublicFeedAdapter:
                     fields[name] = "".join(child.itertext()).strip()[:1000]
                 if name in ("summary", "description", "encoded", "content"):
                     text = ET.tostring(child, encoding="unicode") if len(child) else child.text
-                    excerpt = source_text(text)
+                    is_arxiv_atom = local(root.tag) == "feed" and urlsplit(url).hostname in {"arxiv.org", "export.arxiv.org"}
+                    excerpt = _academic_excerpt(text) if is_arxiv_atom and name == "summary" else source_text(text)
                     if excerpt:
                         fields.setdefault(name, excerpt)
                 if name == "link" and child.get("rel", "alternate") == "alternate":
@@ -721,7 +754,24 @@ class SourceStore:
                 if name not in candidate_cols:
                     db.execute(f"ALTER TABLE feed_candidates ADD COLUMN {name} {definition}")
             db.execute("CREATE INDEX IF NOT EXISTS feed_due ON feed_sources(status,next_run_at)")
+            db.execute("CREATE INDEX IF NOT EXISTS feed_candidate_url ON feed_candidates(url)")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS paper_downloads (
+                    candidate_id TEXT PRIMARY KEY REFERENCES feed_candidates(id) ON DELETE CASCADE,
+                    source_hash TEXT NOT NULL,
+                    item_id TEXT REFERENCES items(id) ON DELETE SET NULL
+                )"""
+            )
+            db.execute("CREATE INDEX IF NOT EXISTS paper_downloads_item ON paper_downloads(item_id)")
             db.execute(FEED_BUDGET_TABLE)
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS supplemental_searches (
+                    query_id TEXT PRIMARY KEY, query TEXT NOT NULL, domain TEXT NOT NULL,
+                    source_id TEXT, lease_token TEXT, status TEXT NOT NULL,
+                    candidate_ids_json TEXT NOT NULL DEFAULT '[]', error TEXT,
+                    updated_at TEXT NOT NULL
+                )"""
+            )
 
     @staticmethod
     def _row(db: Any, source_id: str, revision_id: str | None = None) -> Any:
@@ -935,6 +985,140 @@ class SourceStore:
             stopped.set()
             renewal.join()
 
+    @staticmethod
+    def _save_candidates(db: Any, source_id: str, entries: list, ts: str, limit: int) -> tuple[list, int, list[str]]:
+        saved_entries, supplemented, candidate_ids = [], 0, []
+        for entry in entries[:limit]:
+            candidate_id = hashlib.sha256(
+                (source_id + "\n" + str(entry["url"])).encode()
+            ).hexdigest()
+            excerpt = (entry.get("excerpt") or "")[:MAX_EXCERPT_CHARS]
+            excerpt_kind = (entry.get("excerpt_kind") or "") if excerpt else ""
+            cursor = db.execute(
+                """INSERT OR IGNORE INTO feed_candidates
+                   (id,source_id,title,url,published_at,seen_at,excerpt,excerpt_kind)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (candidate_id, source_id, entry["title"], entry["url"], entry["published_at"],
+                 ts, excerpt, excerpt_kind),
+            )
+            if cursor.rowcount:
+                saved_entries.append(entry)
+                candidate_ids.append(candidate_id)
+            elif excerpt:
+                supplemented += db.execute(
+                    """UPDATE feed_candidates SET title=?,excerpt=?,excerpt_kind=?,
+                           published_at=COALESCE(?,published_at),material_revision=material_revision+1
+                       WHERE id=? AND excerpt=''""",
+                    (entry["title"], excerpt, excerpt_kind, entry["published_at"], candidate_id),
+                ).rowcount
+        return saved_entries, supplemented, candidate_ids
+
+    def collect_supplemental_search(self, *, query: str, domain: str, query_id: str) -> dict[str, Any]:
+        """以调用方任务 ID 幂等补充采集；不改变来源的采集周期或启停状态。"""
+        query, domain, query_id = query.strip(), domain.strip(), query_id.strip()
+        if not query or not domain or not query_id or max(len(query), len(domain), len(query_id)) > 500:
+            raise WorkspaceError("补充检索需要有效的关键词、领域和任务 ID", 422)
+        ts, token = _now(), _id()
+        base = {"query_id": query_id, "candidate_ids": [], "imported_count": 0}
+        with self.workspace.connection(write=True) as db:
+            previous = db.execute("SELECT * FROM supplemental_searches WHERE query_id=?", (query_id,)).fetchone()
+            if previous:
+                if previous["query"] != query or previous["domain"] != domain:
+                    raise WorkspaceError("补充检索任务 ID 已绑定其他查询", 409)
+                if previous["status"] == "collected":
+                    return {**base, "status": "already_collected", "source_id": previous["source_id"],
+                            "candidate_ids": json.loads(previous["candidate_ids_json"])}
+                running = db.execute(
+                    "SELECT 1 FROM feed_sources WHERE id=? AND lease_token=? AND lease_until>?",
+                    (previous["source_id"], previous["lease_token"], ts),
+                ).fetchone()
+                if running:
+                    return {**base, "status": "busy", "error": "同一补充检索正在执行"}
+            limits = read_stage_limits(db, "collection")
+            if db.execute("SELECT COUNT(*) FROM feed_sources WHERE lease_until>?", (ts,)).fetchone()[0] >= limits["concurrency"]:
+                return {**base, "status": "busy", "error": "采集并发已满"}
+            setting = db.execute("SELECT value FROM workspace_settings WHERE key='search'").fetchone()
+            search_enabled = self.settings is not None and source_search_enabled(json.loads(setting[0]) if setting else {})
+            row = db.execute(
+                """SELECT * FROM feed_sources WHERE status='active' AND domain=?
+                   AND (adapter='academic_arxiv' OR (adapter='tavily_search' AND ?))
+                   AND (lease_until IS NULL OR lease_until<=?)
+                   ORDER BY CASE adapter WHEN 'tavily_search' THEN 0 ELSE 1 END,id LIMIT 1""",
+                (domain, search_enabled, ts),
+            ).fetchone()
+            if row is None:
+                return {**base, "status": "unavailable", "error": "该领域没有可用的已启用搜索或 arXiv 来源"}
+            source_id, adapter_name = row["id"], row["adapter"]
+            try:
+                if adapter_name == "tavily_search":
+                    search_budget = budget_usage(db, ts[:10], "search")
+                    if search_budget["used"] >= search_budget["cap"]:
+                        raise BudgetExhausted("search", search_budget["cap"])
+                reserve_feed(db, ts[:10])
+            except BudgetExhausted as exc:
+                return {**base, "status": "failed", "error": str(exc)}
+            db.execute("UPDATE feed_sources SET lease_token=?,lease_until=? WHERE id=?",
+                       (token, _later(COLLECTION_LEASE_SECONDS / 3600), source_id))
+            db.execute(
+                """INSERT INTO supplemental_searches(query_id,query,domain,source_id,lease_token,status,updated_at)
+                   VALUES(?,?,?,?,?,'running',?) ON CONFLICT(query_id) DO UPDATE SET
+                   source_id=excluded.source_id,lease_token=excluded.lease_token,status='running',error=NULL,
+                   updated_at=excluded.updated_at""", (query_id, query, domain, source_id, token, ts),
+            )
+            if adapter_name == "tavily_search":
+                parts = urlsplit(row["url"])
+                params = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in {"q", "query"}]
+                url = urlunsplit(parts._replace(query=urlencode([*params, ("q", query)])))
+            else:
+                url = "https://export.arxiv.org/api/query?" + urlencode({
+                    "search_query": "all:" + query, "start": 0, "max_results": limits["arxiv_results"],
+                })
+        failure, entries = None, []
+        options_token = _COLLECTION_OPTIONS.set({**limits, "deadline": time.monotonic() + limits["http_total_timeout_seconds"]})
+        try:
+            with self._keep_collection_lease(source_id, token):
+                entries = self._adapters[adapter_name].fetch(url)
+        except (WorkspaceError, BudgetExhausted) as exc:
+            failure = str(exc)
+        except Exception:
+            LOGGER.exception("补充检索失败 query_id=%s", query_id)
+            failure = "补充检索发生异常，请稍后重试"
+        finally:
+            _COLLECTION_OPTIONS.reset(options_token)
+        with self.workspace.connection(write=True) as db:
+            current = db.execute("SELECT * FROM feed_sources WHERE id=?", (source_id,)).fetchone()
+            if current is None or current["lease_token"] != token:
+                return {**base, "status": "failed", "error": "补充检索租约已失效"}
+            if current["status"] != "active" or current["revision_id"] != row["revision_id"]:
+                failure = "补充检索期间来源已变更"
+            saved_entries, supplemented, candidate_ids = [], 0, []
+            if failure is None:
+                new_entries = [entry for entry in entries if not db.execute(
+                    "SELECT 1 FROM feed_candidates WHERE url=? LIMIT 1", (entry["url"],),
+                ).fetchone()]
+                saved_entries, supplemented, candidate_ids = self._save_candidates(
+                    db, source_id, new_entries, ts, limits["entries_per_source_run"]
+                )
+                db.execute(
+                    "DELETE FROM feed_candidates WHERE source_id=? AND id NOT IN (SELECT id FROM feed_candidates WHERE source_id=? ORDER BY seen_at DESC,id LIMIT ?)",
+                    (source_id, source_id, limits["candidate_retention_limit"]),
+                )
+            status = "failed" if failure else "collected"
+            db.execute(
+                "UPDATE supplemental_searches SET status=?,candidate_ids_json=?,error=?,lease_token=NULL,updated_at=? WHERE query_id=? AND lease_token=?",
+                (status, _json(candidate_ids), failure, _now(), query_id, token),
+            )
+            db.execute("UPDATE feed_sources SET lease_token=NULL,lease_until=NULL WHERE id=? AND lease_token=?", (source_id, token))
+            result = {**base, "status": status, "source_id": source_id, "candidate_ids": candidate_ids,
+                      "imported_count": len(saved_entries), "supplemented_count": supplemented, "error": failure,
+                      "source": self._view(db, self._row(db, source_id))}
+            runlog.log("COLLECT", adapter_name, "✗" if failure else "ok", query_id=query_id,
+                       source=row["title"][:40], fetched=len(entries), new=len(saved_entries), error=failure)
+        if saved_entries:
+            for hook in self._collect_hooks:
+                hook({**result, "entries": saved_entries})
+        return result
+
     def collect(
         self,
         source_id: str,
@@ -983,6 +1167,7 @@ class SourceStore:
 
         adapter = self._adapters.get(adapter_name, self._adapters["rss"])
         failure, entries = None, []
+        collect_t0 = time.monotonic()
         options_token = _COLLECTION_OPTIONS.set({**limits, "deadline": time.monotonic() + limits["http_total_timeout_seconds"]})
         try:
             with self._keep_collection_lease(source_id, token):
@@ -1023,28 +1208,9 @@ class SourceStore:
                     save_entries = kw_hits if (kw_hits or not sample) else entries[:5]
                 else:
                     save_entries = entries
-                for entry in save_entries[:limits["entries_per_source_run"]]:
-                    candidate_id = hashlib.sha256(
-                        (source_id + "\n" + str(entry["url"])).encode()
-                    ).hexdigest()
-                    excerpt = (entry.get("excerpt") or "")[:MAX_EXCERPT_CHARS]
-                    excerpt_kind = (entry.get("excerpt_kind") or "") if excerpt else ""
-                    cursor = db.execute(
-                        """INSERT OR IGNORE INTO feed_candidates
-                           (id,source_id,title,url,published_at,seen_at,excerpt,excerpt_kind)
-                           VALUES(?,?,?,?,?,?,?,?)""",
-                        (candidate_id, source_id, entry["title"], entry["url"], entry["published_at"],
-                         ts, excerpt, excerpt_kind),
-                    )
-                    if cursor.rowcount:
-                        saved_entries.append(entry)
-                    elif excerpt:
-                        supplemented += db.execute(
-                            """UPDATE feed_candidates SET title=?,excerpt=?,excerpt_kind=?,
-                                   published_at=COALESCE(?,published_at),material_revision=material_revision+1
-                               WHERE id=? AND excerpt=''""",
-                            (entry["title"], excerpt, excerpt_kind, entry["published_at"], candidate_id),
-                        ).rowcount
+                saved_entries, supplemented, _ = self._save_candidates(
+                    db, source_id, save_entries, ts, limits["entries_per_source_run"]
+                )
                 db.execute(
                     "DELETE FROM feed_candidates WHERE source_id=? AND id NOT IN (SELECT id FROM feed_candidates WHERE source_id=? ORDER BY seen_at DESC,id LIMIT ?)",
                     (source_id, source_id, limits["candidate_retention_limit"]),
@@ -1078,6 +1244,11 @@ class SourceStore:
                 "imported_count": len(saved_entries),
                 "supplemented_count": supplemented,
             }
+            runlog.log("COLLECT", adapter_name, "ok" if failure is None else "✗",
+                       source=row["title"][:40], adapter=adapter_name,
+                       fetched=len(entries), new=len(saved_entries), enriched=supplemented,
+                       error=failure[:120] if failure else None,
+                       dur=f"{time.monotonic() - collect_t0:.1f}s")
 
         if saved_entries:
             for hook in self._collect_hooks:

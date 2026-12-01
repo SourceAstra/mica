@@ -6,10 +6,15 @@
 from __future__ import annotations
 
 import json
+import logging
+import sqlite3
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _now
+
+LOGGER = logging.getLogger(__name__)
 
 ACTION_WEIGHTS: dict[str, float] = {
     "cited_in_output": 1.0,
@@ -78,6 +83,13 @@ class UsageStore:
                     at TEXT NOT NULL
                 )"""
             )
+            columns = {r[1] for r in db.execute("PRAGMA table_info(feedback_records)")}
+            for name, declaration in (("evidence_json", "TEXT"), ("updated_at", "TEXT"), ("revoked_at", "TEXT"), ("article_key", "TEXT")):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE feedback_records ADD COLUMN {name} {declaration}")
+            db.execute("UPDATE feedback_records SET updated_at=at WHERE updated_at IS NULL")
+            db.execute("CREATE INDEX IF NOT EXISTS feedback_changed_idx ON feedback_records(updated_at,id)")
+            db.execute("CREATE INDEX IF NOT EXISTS feedback_article_idx ON feedback_records(article_key,at,id)")
             db.execute(
                 """CREATE TABLE IF NOT EXISTS miss_events (
                     id TEXT PRIMARY KEY,
@@ -165,6 +177,8 @@ class UsageStore:
         actor: str = "user",
         release_id: str = "",
         rule_id: str | None = None,
+        evidence: dict[str, Any] | None = None,
+        connection: Any = None,
     ) -> dict[str, Any]:
         if verdict not in FEEDBACK_VERDICTS:
             raise WorkspaceError("反馈类型无效", 422)
@@ -179,9 +193,13 @@ class UsageStore:
             "rule_id": rule_id,
             "at": ts,
         }
-        with self.workspace.connection(write=True) as db:
+        with (nullcontext(connection) if connection is not None else self.workspace.connection(write=True)) as db:
+            evidence = evidence or self.feedback_evidence(db, target_type, target_id)
+            article_key = str((evidence or {}).get("url") or (evidence or {}).get("candidate_id") or f"{target_type}:{target_id}")
             db.execute(
-                "INSERT INTO feedback_records VALUES (?,?,?,?,?,?,?,?)",
+                """INSERT INTO feedback_records
+                   (id,target_type,target_id,verdict,reason,actor,rule_id,at,evidence_json,updated_at,article_key)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     record["id"],
                     target_type,
@@ -191,24 +209,192 @@ class UsageStore:
                     actor,
                     rule_id,
                     ts,
+                    json.dumps(evidence, ensure_ascii=False) if evidence else None,
+                    ts,
+                    article_key,
                 ),
             )
-        action_map = {
-            "useful": "feedback_useful",
-            "known": "feedback_known",
-            "too_shallow": "feedback_too_shallow",
-            "irrelevant": "feedback_irrelevant",
-        }
-        if verdict in action_map and target_type in VALID_TARGET_TYPES:
-            self.record_event(
-                target_type=target_type,
-                target_id=target_id,
-                release_id=release_id or target_id,
-                action=action_map[verdict],
-                actor=actor,
-                context_ref=record["id"],
-            )
+            action_map = {
+                "useful": "feedback_useful", "known": "feedback_known",
+                "too_shallow": "feedback_too_shallow", "irrelevant": "feedback_irrelevant",
+            }
+            action = action_map.get(verdict)
+            if action and target_type in VALID_TARGET_TYPES:
+                since = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat(timespec="microseconds")
+                existing = db.execute(
+                    "SELECT id FROM usage_events WHERE target_id=? AND action=? AND at>=? LIMIT 1",
+                    (target_id, action, since),
+                ).fetchone()
+                if existing is None:
+                    db.execute(
+                        "INSERT INTO usage_events VALUES (?,?,?,?,?,?,?,?,?)",
+                        (_id(), target_type, target_id, release_id or target_id, action,
+                         ACTION_WEIGHTS[action], actor, record["id"], ts),
+                    )
         return record
+
+    def record_candidate_reading(self, candidate_id: str, *, material_revision: int | None = None) -> dict[str, Any] | None:
+        """Call after genuine reading activity, never merely opening the workbench."""
+        return self._record_candidate_value(candidate_id, "behavior:reading", material_revision)
+
+    def record_candidate_kept(self, candidate_id: str, *, material_revision: int | None = None) -> dict[str, Any] | None:
+        """Call after vault persistence succeeds; storing the original alone is not adoption."""
+        return self._record_candidate_value(candidate_id, "behavior:reading_kept", material_revision)
+
+    def _record_candidate_value(self, candidate_id: str, actor: str, material_revision: int | None) -> dict[str, Any] | None:
+        try:
+            return self._save_candidate_value(candidate_id, actor, material_revision)
+        except sqlite3.Error:
+            LOGGER.exception("伴读使用记录写入失败 candidate_id=%s", candidate_id)
+            return None
+
+    def _save_candidate_value(self, candidate_id: str, actor: str, material_revision: int | None) -> dict[str, Any] | None:
+        with self.workspace.connection(write=True) as db:
+            evidence = self.feedback_evidence(db, "candidate", candidate_id)
+            if evidence is None or (material_revision is not None and evidence["material_revision"] != material_revision):
+                return None
+            key = str(evidence.get("url") or candidate_id)
+            revision = evidence["material_revision"]
+            if actor == "behavior:reading_kept" and db.execute(
+                """SELECT 1 FROM feedback_records WHERE article_key=? AND actor='behavior:reading'
+                   AND revoked_at IS NULL AND json_extract(evidence_json,'$.material_revision')=?
+                   AND json_extract(evidence_json,'$.candidate_id')=? LIMIT 1""",
+                (key, revision, candidate_id),
+            ).fetchone() is None:
+                return None
+            existing = db.execute(
+                """SELECT * FROM feedback_records WHERE article_key=? AND actor=? AND revoked_at IS NULL
+                   AND json_extract(evidence_json,'$.material_revision')=?
+                   AND json_extract(evidence_json,'$.candidate_id')=? ORDER BY at DESC,id DESC LIMIT 1""",
+                (key, actor, revision, candidate_id),
+            ).fetchone()
+            if existing is not None:
+                return dict(existing) | {"deduplicated": True}
+            record = self.record_feedback(
+                target_type="candidate", target_id=candidate_id, verdict="useful", actor=actor,
+                evidence=evidence, connection=db,
+            )
+            return record | {"deduplicated": False}
+
+    @staticmethod
+    def feedback_evidence(db: Any, target_type: str, target_id: str, card: Any = None) -> dict[str, Any] | None:
+        """Capture only server-bound public candidate material; missing bindings stay unresolved."""
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"feed_candidates", "feed_sources"} <= tables:
+            return None
+        if target_type == "signal_cluster" and "signal_cluster_members" in tables:
+            candidate = db.execute(
+                """SELECT c.*, s.title AS source_title, s.domain AS source_domain
+                   FROM signal_cluster_members m JOIN feed_candidates c ON c.id=m.candidate_id
+                   JOIN feed_sources s ON s.id=c.source_id
+                   WHERE m.cluster_id=? AND m.is_primary=1 ORDER BY c.id LIMIT 1""", (target_id,),
+            ).fetchone()
+        elif target_type == "candidate":
+            candidate = db.execute(
+                """SELECT c.*, s.title AS source_title, s.domain AS source_domain
+                   FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id WHERE c.id=?""", (target_id,),
+            ).fetchone()
+        else:
+            return None
+        if candidate is None:
+            return None
+        context = dict(card) if card is not None else {}
+        brief = {}
+        if "discovery_screenings" in tables:
+            screening = db.execute(
+                "SELECT brief_json FROM discovery_screenings WHERE candidate_id=? AND material_revision=?",
+                (candidate["id"], candidate["material_revision"]),
+            ).fetchone()
+            if screening and screening["brief_json"]:
+                try:
+                    stored = json.loads(screening["brief_json"])
+                    brief = stored if isinstance(stored, dict) else {}
+                except ValueError:
+                    pass
+        return {
+            "version": 1, "candidate_id": candidate["id"], "source_id": candidate["source_id"],
+            "material_revision": candidate["material_revision"], "url": candidate["url"],
+            "title": candidate["title"][:500], "excerpt": (candidate["excerpt"] or "")[:4000],
+            "source_title": candidate["source_title"][:300], "domain": candidate["source_domain"],
+            "topic": str(brief.get("topic") or candidate["source_domain"])[:300],
+            "screening": {key: str(brief.get(key) or "")[:1500]
+                          for key in ("title", "summary", "signal_type", "core_claim", "core_result", "core_result_evidence")},
+            "card": {key: str(context.get(key) or "")[:1500]
+                     for key in ("title", "summary", "domain", "signal_type")},
+        }
+
+    def revoke_feedback(self, *, target_type: str, target_id: str, verdict: str, connection: Any = None) -> None:
+        """Retain changed tombstones so an incremental learner can undo its prior contribution."""
+        ts = _now()
+        with (nullcontext(connection) if connection is not None else self.workspace.connection(write=True)) as db:
+            db.execute(
+                """UPDATE feedback_records SET revoked_at=?,updated_at=?
+                   WHERE target_type=? AND target_id=? AND verdict=? AND revoked_at IS NULL""",
+                (ts, ts, target_type, target_id, verdict),
+            )
+
+    def read_dream_feedback(self, *, after_at: str = "", after_id: str = "", until_at: str = "", limit: int = 200) -> dict[str, Any]:
+        """Read changed article states by (updated_at,id). Persist cursor after successful learning.
+
+        Revoked rows are tombstones, never a request to revive an older verdict. Unresolved
+        legacy rows must not enter model input. All snapshots/reasons remain local until
+        the caller explicitly enforces its outbound public-data policy.
+        """
+        limit = max(1, min(int(limit), 1000))
+        cutoff = until_at or _now()
+        with self.workspace.connection() as db:
+            changed = db.execute(
+                """SELECT * FROM feedback_records WHERE
+                   (updated_at>? OR (updated_at=? AND id>?)) AND updated_at<=?
+                   ORDER BY updated_at,id LIMIT ?""",
+                (after_at, after_at, after_id, cutoff, limit + 1),
+            ).fetchall()
+            page = changed[:limit]
+            states: dict[str, dict[str, Any]] = {}
+            for row in page:
+                item = dict(row)
+                evidence = json.loads(item["evidence_json"]) if item["evidence_json"] else self.feedback_evidence(db, item["target_type"], item["target_id"])
+                key = str(item["article_key"] or (evidence or {}).get("url") or (evidence or {}).get("candidate_id") or f"{item['target_type']}:{item['target_id']}")
+                latest = db.execute(
+                    """SELECT * FROM feedback_records WHERE
+                       (article_key=? OR (article_key IS NULL AND target_type=? AND target_id=?))
+                       AND at<=? ORDER BY at DESC,id DESC LIMIT 1""",
+                    (key, item["target_type"], item["target_id"], cutoff),
+                ).fetchone()
+                if latest is not None:
+                    item = dict(latest)
+                    evidence = json.loads(item["evidence_json"]) if item["evidence_json"] else self.feedback_evidence(db, item["target_type"], item["target_id"])
+                revision = (evidence or {}).get("material_revision")
+                candidate_id = (evidence or {}).get("candidate_id")
+                explicit = db.execute(
+                    """SELECT * FROM feedback_records WHERE article_key=? AND actor='user' AND at<=?
+                       AND json_extract(evidence_json,'$.material_revision') IS ?
+                       AND json_extract(evidence_json,'$.candidate_id') IS ?
+                       ORDER BY at DESC,id DESC LIMIT 1""", (key, cutoff, revision, candidate_id),
+                ).fetchone()
+                observations = db.execute(
+                    """SELECT * FROM feedback_records WHERE article_key=? AND at<=?
+                       AND actor IN ('behavior:reading','behavior:reading_kept') AND revoked_at IS NULL
+                       AND json_extract(evidence_json,'$.material_revision') IS ?
+                       AND json_extract(evidence_json,'$.candidate_id') IS ?
+                       ORDER BY at DESC,id DESC""", (key, cutoff, revision, candidate_id),
+                ).fetchall()
+                reading = [r["id"] for r in observations if r["actor"] == "behavior:reading"]
+                kept = [r["id"] for r in observations if r["actor"] == "behavior:reading_kept"]
+                if explicit is not None:
+                    item = dict(observations[0] if explicit["revoked_at"] and reading else explicit)
+                    evidence = json.loads(item["evidence_json"]) if item["evidence_json"] else evidence
+                item["value_from_reading"] = bool(reading)
+                item["high_value_from_reading"] = bool(reading and kept)
+                item["reading_feedback_ids"] = reading + kept
+                item["evidence"] = evidence
+                item["evidence_recovered"] = bool(evidence and not item["evidence_json"])
+                item["evidence_status"] = "bound" if evidence else "unresolved"
+                item["revoked"] = bool(item["revoked_at"])
+                item["article_key"] = key
+                states[key] = item
+            cursor = {"at": page[-1]["updated_at"], "id": page[-1]["id"]} if page else {"at": after_at, "id": after_id}
+        return {"feedbacks": list(states.values()), "cursor": cursor, "has_more": len(changed) > limit}
 
     def record_miss(self, *, origin: str, query: str, domain: str = "") -> None:
         if origin not in ("qa_miss", "mcp_miss") or not query.strip():
@@ -461,7 +647,7 @@ class UsageStore:
                         ).fetchone()[0]
                         shallow_30d = db.execute(
                             f"""SELECT COUNT(*) FROM feedback_records
-                                WHERE target_id IN ({p}) AND verdict IN ('too_shallow','irrelevant') AND at>=?""",
+                                WHERE target_id IN ({p}) AND verdict='irrelevant' AND revoked_at IS NULL AND at>=?""",
                             (*cluster_ids, since_30d),
                         ).fetchone()[0]
                 adopted_total = adopted_30d + (1 if item["usage_score"] > 0 and adopted_30d == 0 else 0)

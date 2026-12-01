@@ -2,8 +2,41 @@ import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { ArrowLeft } from "lucide-react";
 import { api, date, message, parseApiKey } from "./api";
+
+type NotebookLMStep = {
+  id: "install_cli" | "install_browser" | "login";
+  title: string;
+  cmd: string;
+  done: boolean;
+  note: string;
+};
+
+type NotebookLMConnection = {
+  status: "ok" | "cli_missing" | "not_logged_in" | "timeout" | "error";
+  cli_found: boolean;
+  cli_path: string;
+  cli_version: string;
+  browser_ready: boolean;
+  browser_hint: string;
+  logged_in: boolean;
+  account: string;
+  cookie_expires_at: string;
+  auth_source: string;
+  profile: string;
+  hint: string;
+  steps: NotebookLMStep[];
+};
+import { CleanupPanel } from "./CleanupPanel";
 import { DiscoverySettings } from "./DiscoverySettings";
-import { findPoolModel, importPoolModels, modelConnection, modelCredentialLabel } from "./modelPool";
+import {
+  findDuplicateModelAlias,
+  findPoolModel,
+  importPoolModels,
+  modelChoiceLabel,
+  modelConnection,
+  modelKeyStatusLabel,
+} from "./modelPool";
+import { ModelTokenUsage } from "./ModelTokenUsage";
 import { OutputLanguageSettings } from "./OutputLanguageSettings";
 import { settingsTabs } from "./routes";
 import { SearchProviderSettings } from "./SearchProviderSettings";
@@ -11,10 +44,10 @@ import { BudgetSettings } from "./BudgetSettings";
 import { WorkerSettings } from "./WorkerSettings";
 import type { DiscoverySettingsTab, SettingsTab } from "./routes";
 import type {
+  AppRouteConfig,
   DeliveryChannel,
   DomainPolicyConfig,
   DomainPromptsConfig,
-  EnvKeyInfo,
   ModelPoolEntry,
   ModelPoolResponse,
   ModelTestResult,
@@ -24,10 +57,29 @@ import { Empty, StatusPill, Tabs, WorkspacePageHeader } from "./ui";
 import "./pages.css";
 
 const modelTabs = [
-  { id: "pool", label: "模型池" },
   { id: "add", label: "接入模型" },
-  { id: "search", label: "搜索服务" },
+  { id: "pool", label: "模型池与路由" },
+  { id: "usage", label: "消费统计" },
   { id: "budget", label: "每日预算" },
+  { id: "search", label: "搜索服务" },
+] as const;
+
+const studioTabs = [
+  { id: "ppt", label: "演讲 PPT" },
+  { id: "wechat", label: "微信公众号" },
+  { id: "profile", label: "创作画像" },
+] as const;
+
+const storageTabs = [
+  { id: "cleanup", label: "清理" },
+  { id: "backups", label: "备份" },
+] as const;
+
+const promptsTabs = [
+  { id: "keywords", label: "关键词" },
+  { id: "prompts", label: "提示词" },
+  { id: "collect", label: "采集与降噪" },
+  { id: "audit", label: "审计与文体" },
 ] as const;
 
 const modelParameterFields = [
@@ -35,6 +87,68 @@ const modelParameterFields = [
   { key: "timeout_seconds", label: "请求超时（秒）", min: 5, max: 600 },
 ] as const;
 type ModelParameter = (typeof modelParameterFields)[number]["key"];
+
+const APP_ORDER = ["collection", "screening", "reading", "writing"] as const;
+type AppRouteKey = (typeof APP_ORDER)[number];
+
+const APP_ROUTE_META: Record<AppRouteKey, { label: string; hint: string }> = {
+  collection: { label: "信息采集", hint: "AI 寻源推荐与知识源拓展（定时或手动推荐新来源）" },
+  screening: { label: "信息处理", hint: "情报预处理、摘要提纯与信号聚簇（前置 0-Token 降噪后送模）" },
+  reading: { label: "精读伴读", hint: "全屏双栏伴读、追问、资料简报与有据问答" },
+  writing: { label: "工坊写作", hint: "多文档融合创作、专题深挖与认知画像提炼" },
+};
+
+const DEFAULT_APP_CONFIGS: Record<AppRouteKey, AppRouteConfig> = {
+  collection: {
+    thinking: "default",
+    reasoning_effort: "default",
+    retries: 1,
+    max_output_tokens: 4096,
+    timeout_seconds: 120,
+    max_input_tokens: 32000,
+    max_item_chars: 8000,
+    workers: 1,
+  },
+  screening: {
+    thinking: "off",
+    reasoning_effort: "default",
+    retries: 1,
+    max_output_tokens: 8192,
+    timeout_seconds: 120,
+    max_input_tokens: 64000,
+    max_item_chars: 4000,
+    workers: 1,
+  },
+  reading: {
+    thinking: "default",
+    reasoning_effort: "default",
+    retries: 1,
+    max_output_tokens: 16000,
+    timeout_seconds: 180,
+    max_input_tokens: 64000,
+    max_item_chars: 40000,
+    workers: 1,
+  },
+  writing: {
+    thinking: "default",
+    reasoning_effort: "default",
+    retries: 1,
+    max_output_tokens: 16000,
+    timeout_seconds: 180,
+    max_input_tokens: 64000,
+    max_item_chars: 24000,
+    workers: 1,
+  },
+};
+
+function mergeAppConfigs(raw?: Record<string, AppRouteConfig>): Record<AppRouteKey, AppRouteConfig> {
+  return {
+    collection: { ...DEFAULT_APP_CONFIGS.collection, ...(raw?.collection || {}) },
+    screening: { ...DEFAULT_APP_CONFIGS.screening, ...(raw?.screening || {}) },
+    reading: { ...DEFAULT_APP_CONFIGS.reading, ...(raw?.reading || {}) },
+    writing: { ...DEFAULT_APP_CONFIGS.writing, ...(raw?.writing || {}) },
+  };
+}
 
 const promptFields = [
   { key: "source_discovery", label: "来源推荐与搜索", hint: "决定要查找的权威来源类型和公开检索词风格。" },
@@ -94,7 +208,10 @@ export function SettingsView({
   domains: string[];
   onChanged: () => void;
 }) {
-  const [modelTab, setModelTab] = useState<(typeof modelTabs)[number]["id"]>("pool");
+  const [modelTab, setModelTab] = useState<(typeof modelTabs)[number]["id"]>("add");
+  const [studioTab, setStudioTab] = useState<(typeof studioTabs)[number]["id"]>("ppt");
+  const [promptsTab, setPromptsTab] = useState<(typeof promptsTabs)[number]["id"]>("keywords");
+  const [storageTab, setStorageTab] = useState<(typeof storageTabs)[number]["id"]>("cleanup");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -104,14 +221,17 @@ export function SettingsView({
   const [poolModels, setPoolModels] = useState<ModelPoolEntry[]>([]);
   const [poolParameters, setPoolParameters] = useState<Record<string, Partial<Record<ModelParameter, string>>>>({});
   const [activeModelUid, setActiveModelUid] = useState("");
+  const [appRoutes, setAppRoutes] = useState<Record<string, string[]>>({});
+  const [appConfigs, setAppConfigs] = useState<Record<AppRouteKey, AppRouteConfig>>(() =>
+    mergeAppConfigs(),
+  );
+  const [routePickUid, setRoutePickUid] = useState<Record<string, string>>({});
   const [poolRevision, setPoolRevision] = useState("");
   const [presets, setPresets] = useState<ProviderPreset[]>([]);
-  const [availableEnvs, setAvailableEnvs] = useState<EnvKeyInfo[]>([]);
-  const [envBaseUrl, setEnvBaseUrl] = useState("");
   const [discProvider, setDiscProvider] = useState("bigmodel");
   const [discProtocol, setDiscProtocol] = useState<"" | "openai" | "anthropic" | "ollama">("");
   const [discBaseUrl, setDiscBaseUrl] = useState("https://open.bigmodel.cn/api/anthropic");
-  const [discKeyInput, setDiscKeyInput] = useState("$BIGMODEL_API_KEY");
+  const [discKeyInput, setDiscKeyInput] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [discovered, setDiscovered] = useState<string[]>([]);
   const [discFilter, setDiscFilter] = useState("");
@@ -119,6 +239,7 @@ export function SettingsView({
   const [manualModelId, setManualModelId] = useState("");
   const [testResults, setTestResults] = useState<Record<string, ModelTestResult>>({});
   const [testingUid, setTestingUid] = useState("");
+  const [tokenUsageRefresh, setTokenUsageRefresh] = useState(0);
 
   // 领域提示词与搜索/降噪/审计全策略
   const [highKwText, setHighKwText] = useState("");
@@ -188,6 +309,24 @@ export function SettingsView({
     note: string;
   } | null>(null);
   const [backups, setBackups] = useState<{ name: string; size_bytes: number }[]>([]);
+  // 创作台专属设置：演讲 PPT（NotebookLM）与微信公众号
+  const [pptCfg, setPptCfg] = useState<{ enabled: boolean; format: string; style: string; prompt: string; auto_delete_notebook: boolean }>({ enabled: false, format: "pptx", style: "detailed", prompt: "", auto_delete_notebook: true });
+  const [creatorProfile, setCreatorProfile] = useState<{ enabled: boolean; identity: string; voice: string; daily_ideas: { max_items: number } } | null>(null);
+  const [pptCliOk, setPptCliOk] = useState(false);
+  // NotebookLM 连接状态（独立于 loadAll，避免 CLI 检测拖慢整页）
+  const [nbConn, setNbConn] = useState<NotebookLMConnection | null>(null);
+  const [nbChecking, setNbChecking] = useState(false);
+  const checkNotebookLM = () => {
+    setNbChecking(true);
+    api<NotebookLMConnection>("/settings/notebooklm/connection", { timeoutMs: 90000 })
+      .then(setNbConn)
+      .catch((e) => setNbConn({ status: "error", cli_found: false, cli_path: "", cli_version: "", browser_ready: false, browser_hint: "", logged_in: false, account: "", cookie_expires_at: "", auth_source: "", profile: "", hint: message(e), steps: [] }))
+      .finally(() => setNbChecking(false));
+  };
+  const [studioBusy, setStudioBusy] = useState(false);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [wxCfg, setWxCfg] = useState<{ app_id: string; author: string; default_thumb_media_id: string; secret_configured?: boolean } | null>(null);
+  const [wxSecretInput, setWxSecretInput] = useState("");
 
   const loadAll = () => {
     setError("");
@@ -200,16 +339,19 @@ export function SettingsView({
       api<{ value: { mode: "auto_default" | "manual_strict" } }>("/autonomy"),
       api<{ logs: typeof autoLogs }>("/autonomy/logs"),
       api<NonNullable<typeof storage>>("/storage/usage"),
+      api<{ ppt: typeof pptCfg; ppt_cli_available: boolean }>("/settings/studio-channels").catch(() => null),
+      api<NonNullable<typeof wxCfg>>("/settings/wechat").catch(() => null),
+      api<{ profile: NonNullable<typeof creatorProfile> }>("/creator/profile").catch(() => null),
       api<{ backups: typeof backups }>("/storage/backups"),
     ])
-      .then(([mp, dp, u, ch, dr, au, al, st, bk]) => {
+      .then(([mp, dp, u, ch, dr, au, al, st, sc, wx, cpr, bk]) => {
         setPoolModels(mp.models || []);
         setPoolParameters({});
         setActiveModelUid(mp.active_model_uid || mp.models?.[0]?.uid || "");
+        setAppRoutes(mp.apps || {});
+        setAppConfigs(mergeAppConfigs(mp.app_configs));
         setPoolRevision(mp.revision_id);
         setPresets(mp.presets || []);
-        setAvailableEnvs(mp.available_envs || []);
-        setEnvBaseUrl(mp.env_base_url || "");
         setHighKwText((dp.value.high_keywords || []).join("、"));
         setExcludeKwText((dp.value.exclude_keywords || []).join("、"));
         setGenDomains(dp.value.generated_for_domains || []);
@@ -231,6 +373,9 @@ export function SettingsView({
         setAutoLogs(al.logs);
         setStorage(st);
         setBackups(bk.backups);
+        if (sc) { setPptCfg({ ...sc.ppt }); setPptCliOk(Boolean(sc.ppt_cli_available)); }
+        if (wx) setWxCfg(wx);
+        if (cpr) setCreatorProfile(cpr.profile);
       })
       .catch((e) => setError(message(e)));
   };
@@ -242,15 +387,19 @@ export function SettingsView({
     }
   }, [tab, loadedOtherTabs]);
 
+  // 进入「创作台 → 演讲 PPT」时检测 NotebookLM 连接（独立请求，不阻塞其他设置加载）
+  useEffect(() => {
+    if (tab === "studio" && studioTab === "ppt" && nbConn === null && !nbChecking) checkNotebookLM();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, studioTab]);
+
   const connection = modelConnection(discProvider, discProtocol, discBaseUrl, discKeyInput);
 
   const pickPreset = (p: ProviderPreset) => {
     setDiscProvider(p.provider);
     setDiscProtocol(p.protocol);
     setDiscBaseUrl(p.base_url);
-    if (p.default_env) {
-      setDiscKeyInput(`$${p.default_env}`);
-    } else if (p.protocol === "ollama") {
+    if (p.protocol === "ollama") {
       setDiscKeyInput("");
     }
   };
@@ -299,9 +448,13 @@ export function SettingsView({
       setError("模型池尚未加载，请稍后再接入。");
       return 0;
     }
+    setError("");
     const result = importPoolModels(poolModels, connection, ids);
     setPoolModels(result.models);
     if (!activeModelUid && result.firstUid) setActiveModelUid(result.firstUid);
+    if (result.added > 0) {
+      setNotice(`已加入 ${result.added} 个模型，请前往「模型池与路由」自定义别名并保存生效。`);
+    }
     return result.added;
   };
 
@@ -337,6 +490,7 @@ export function SettingsView({
       }));
     } finally {
       setTestingUid("");
+      setTokenUsageRefresh((value) => value + 1);
     }
   };
 
@@ -358,17 +512,26 @@ export function SettingsView({
         }
         return next;
       });
+      const dupAlias = findDuplicateModelAlias(models);
+      if (dupAlias) {
+        throw new Error(`模型别名「${dupAlias}」重复，请为不同密钥的模型设置唯一别名。`);
+      }
       const saved = await api<ModelPoolResponse>("/models/pool", {
         method: "PUT",
         body: JSON.stringify({
           models,
           active_model_uid: activeModelUid,
+          apps: appRoutes,
+          app_configs: appConfigs,
+          app_workers: { screening: appConfigs.screening.workers },
           revision_id: poolRevision,
         }),
       });
       setPoolModels(saved.models);
       setPoolParameters({});
       setActiveModelUid(saved.active_model_uid);
+      setAppRoutes(saved.apps || {});
+      setAppConfigs(mergeAppConfigs(saved.app_configs));
       setPoolRevision(saved.revision_id);
       setNotice("模型池已保存并生效。");
       onChanged();
@@ -541,24 +704,387 @@ export function SettingsView({
           onTabChange={(value) => selectTab("discovery", value)}
           domains={domains}
           onChanged={onChanged}
-          openModels={() => selectTab("models")}
+          openModels={() => {
+            setModelTab("pool");
+            selectTab("models");
+          }}
           openPrompts={() => selectTab("prompts")}
         />
       )}
-      {tab === "language" && <OutputLanguageSettings onChanged={onChanged} openModels={() => selectTab("models")} />}
+      {tab === "studio" && (
+        <div className="workspace-stack">
+          <Tabs
+            active={studioTab}
+            items={studioTabs}
+            onChange={setStudioTab}
+            label="创作台设置分区"
+          />
+          {studioTab === "ppt" && (
+          <section className="settings-panel workspace-form" aria-label="演讲 PPT（NotebookLM）">
+            <div className="workspace-toolbar">
+              <div className="workspace-fill">
+                <h2 style={{ margin: 0 }}>演讲 PPT（NotebookLM）</h2>
+                <p className="workspace-note" style={{ margin: "4px 0 0" }}>
+                  可选 · 按需手动触发：在创作台「审计与定稿」一键把当前正文交给 NotebookLM 生成演讲 PPT（不改写正文）。
+                </p>
+              </div>
+              <StatusPill tone={nbConn ? (nbConn.status === "ok" ? "ok" : "warn") : (pptCliOk ? "ok" : "warn")}>
+                {nbConn
+                  ? ({ ok: "已连接", cli_missing: "未安装 CLI", not_logged_in: "未登录", timeout: "检测超时", error: "检测失败" } as Record<string, string>)[nbConn.status]
+                  : pptCliOk ? "CLI 就绪" : "未安装 notebooklm"}
+              </StatusPill>
+            </div>
+
+            {/* 连接状态卡：CLI 安装 / Google 登录 / 账号 / Cookie 有效期 */}
+            <div className="workspace-card v5-nbconn" style={{ padding: "10px 12px" }}>
+              <div className="workspace-toolbar" style={{ marginBottom: 6 }}>
+                <strong style={{ fontSize: 12.5 }}>
+                  {nbConn?.status === "ok" ? "连接状态" : "首次使用：三步接入"}
+                </strong>
+                <button
+                  type="button"
+                  className="workspace-btn"
+                  disabled={nbChecking}
+                  onClick={checkNotebookLM}
+                  style={{ marginLeft: "auto", padding: "3px 10px", fontSize: 12.5 }}
+                >
+                  {nbChecking ? "检测中…" : nbConn?.status === "ok" ? "重新检测" : "我已完成，重新检测"}
+                </button>
+              </div>
+
+              {nbChecking && !nbConn ? (
+                <p className="workspace-note" style={{ margin: 0 }}>正在检测 NotebookLM CLI 与登录状态…</p>
+              ) : nbConn?.status === "ok" ? (
+                /* 已就绪：紧凑状态 */
+                <dl className="v5-nbconn-grid">
+                  <dt>CLI</dt>
+                  <dd>已安装 <code>{nbConn.cli_path}</code>{nbConn.cli_version ? ` · ${nbConn.cli_version}` : ""}</dd>
+                  <dt>Google 登录</dt>
+                  <dd>✓ 已登录{nbConn.account ? <> · <strong>{nbConn.account}</strong></> : null}</dd>
+                  {nbConn.cookie_expires_at && (
+                    <>
+                      <dt>凭据有效期</dt>
+                      <dd>{nbConn.cookie_expires_at.slice(0, 10)}（自动刷新）</dd>
+                    </>
+                  )}
+                  {nbConn.auth_source && (
+                    <>
+                      <dt>凭据来源</dt>
+                      <dd><code>{nbConn.auth_source}</code></dd>
+                    </>
+                  )}
+                </dl>
+              ) : nbConn ? (
+                /* 未就绪：三步向导 */
+                <>
+                  <p className="workspace-note v5-nbconn-lead">
+                    Mica 通过本机的 NotebookLM 命令行生成 PPT，不走 API Key。首次使用需在<b>终端</b>完成以下三步（约 3 分钟），之后永久免登录。
+                  </p>
+                  <ol className="v5-nbconn-steps">
+                    {nbConn.steps.map((st, i) => {
+                      const num = i + 1;
+                      const isCurrent = !st.done && nbConn.steps.slice(0, i).every((x) => x.done);
+                      return (
+                        <li key={st.id} className={`v5-nbconn-step${st.done ? " done" : ""}${isCurrent ? " current" : ""}`}>
+                          <span className="v5-nbconn-stepmark" aria-hidden="true">{st.done ? "✓" : num}</span>
+                          <div className="v5-nbconn-stepbody">
+                            <strong>{st.title}</strong>
+                            {!st.done && (
+                              <div className="v5-nbconn-cmd">
+                                <code>{st.cmd}</code>
+                                <button
+                                  type="button"
+                                  className="workspace-btn"
+                                  title="复制命令"
+                                  onClick={() => void navigator.clipboard?.writeText(st.cmd).then(() => setNotice(`已复制：${st.cmd}`)).catch(() => setNotice("复制失败，请手动选中复制"))}
+                                >
+                                  复制
+                                </button>
+                              </div>
+                            )}
+                            <span className="workspace-note">{st.note}</span>
+                            {!st.done && st.id === "install_browser" && nbConn.browser_hint && (
+                              <span className="v5-nbconn-warn">{nbConn.browser_hint}</span>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                  {nbConn.hint && <p className="v5-nbconn-hint">{nbConn.hint}</p>}
+                  <details className="v5-nbconn-help">
+                    <summary>前置条件 & 常见问题</summary>
+                    <ul>
+                      <li><b>需要</b>：Python 3.10+、一个 Google 账号、能访问 Google 的网络环境。</li>
+                      <li>第 ③ 步会弹出浏览器窗口，默认等待 5 分钟；登录成功后窗口会自动关闭并保存凭据到 <code>~/.notebooklm/</code>，之后自动刷新。</li>
+                      <li>已有 Chrome / Edge 的机器可跳过第 ② 步，登录时用 <code>notebooklm login --browser chrome</code>。</li>
+                      <li>公司 SSO 要求 Edge 的用 <code>--browser msedge</code>；想换账号用 <code>notebooklm login --fresh</code>。</li>
+                      <li>NotebookLM 没有官方开放 API，本功能依赖 <code>notebooklm-py</code> 逆向的网页接口；若某天失效，<code>pip install -U notebooklm-py</code> 升级通常即可。</li>
+                      <li>不想用可关闭下方「启用生成演讲 PPT」，不影响其他功能。</li>
+                    </ul>
+                  </details>
+                </>
+              ) : null}
+              {nbConn?.status === "ok" && (
+                <details className="v5-nbconn-help">
+                  <summary>它是怎么连接的？</summary>
+                  <ul>
+                    <li>Mica 通过本机的 <code>notebooklm</code> 命令行调用 NotebookLM，凭据是 Google 浏览器登录态（<code>~/.notebooklm/</code>），自动刷新。</li>
+                    <li>生成流程：临时创建笔记本 → 把定稿正文作为源 → 生成幻灯片 → 下载 PPTX/PDF 到本篇配图目录 → 删除临时笔记本（可选）。</li>
+                    <li>换账号：<code>notebooklm login --fresh</code>；退出：<code>notebooklm auth logout</code>。</li>
+                  </ul>
+                </details>
+              )}
+            </div>
+
+            <label className="workspace-inlinecheck">
+              <input
+                type="checkbox"
+                checked={pptCfg.enabled}
+                onChange={(e) => setPptCfg((c) => ({ ...c, enabled: e.target.checked }))}
+              />
+              启用「生成演讲 PPT」入口
+            </label>
+            <div className="workspace-two">
+              <label>
+                输出格式
+                <select value={pptCfg.format} onChange={(e) => setPptCfg((c) => ({ ...c, format: e.target.value }))}>
+                  <option value="pptx">PPTX（可编辑）</option>
+                  <option value="pdf">PDF</option>
+                </select>
+              </label>
+              <label>
+                讲稿风格
+                <select value={pptCfg.style} onChange={(e) => setPptCfg((c) => ({ ...c, style: e.target.value }))}>
+                  <option value="detailed">详版讲义</option>
+                  <option value="presenter">演讲者版</option>
+                </select>
+              </label>
+            </div>
+            <label>
+              生成提示词（留空使用 NotebookLM 默认）
+              <textarea
+                rows={3}
+                value={pptCfg.prompt}
+                onChange={(e) => setPptCfg((c) => ({ ...c, prompt: e.target.value }))}
+                placeholder="例如：面向芯片工程师的分享版式；每页一个核心论断+数据支撑；中文输出；控制在 12 页以内"
+              />
+            </label>
+            <label className="workspace-inlinecheck">
+              <input
+                type="checkbox"
+                checked={pptCfg.auto_delete_notebook}
+                onChange={(e) => setPptCfg((c) => ({ ...c, auto_delete_notebook: e.target.checked }))}
+              />
+              生成完成后自动清理 NotebookLM 临时笔记本
+            </label>
+            <div className="workspace-actions">
+              <button
+                type="button"
+                className="workspace-primary"
+                disabled={studioBusy}
+                onClick={async () => {
+                  setStudioBusy(true);
+                  setError("");
+                  try {
+                    const saved = await api<{ ppt: typeof pptCfg }>("/settings/studio-channels", {
+                      method: "PUT",
+                      body: JSON.stringify(pptCfg),
+                    });
+                    setPptCfg({ ...saved.ppt });
+                    setNotice("创作台演讲 PPT 配置已保存。");
+                  } catch (e) {
+                    setError(message(e));
+                  } finally {
+                    setStudioBusy(false);
+                  }
+                }}
+              >
+                保存演讲 PPT 配置
+              </button>
+            </div>
+          </section>
+          )}
+
+          {studioTab === "wechat" && (
+          <section className="settings-panel workspace-form" aria-label="微信公众号">
+            <div className="workspace-toolbar">
+              <div className="workspace-fill">
+                <h2 style={{ margin: 0 }}>微信公众号</h2>
+                <p className="workspace-note" style={{ margin: "4px 0 0" }}>
+                  创作台「推公众号草稿箱」使用的凭证（仅加密存本机）。
+                </p>
+              </div>
+              {wxCfg?.secret_configured && <StatusPill tone="ok">密钥已配置</StatusPill>}
+            </div>
+            <div className="workspace-two">
+              <label>
+                公众号 AppID
+                <input value={wxCfg?.app_id ?? ""} onChange={(e) => setWxCfg((c) => (c ? { ...c, app_id: e.target.value } : c))} placeholder="wx..." />
+              </label>
+              <label>
+                AppSecret {wxCfg?.secret_configured ? "（已配置，留空不改）" : ""}
+                <input value={wxSecretInput} onChange={(e) => setWxSecretInput(e.target.value)} placeholder={wxCfg?.secret_configured ? "••••••" : "粘贴 AppSecret"} />
+              </label>
+            </div>
+            <div className="workspace-two">
+              <label>
+                作者署名
+                <input value={wxCfg?.author ?? ""} onChange={(e) => setWxCfg((c) => (c ? { ...c, author: e.target.value } : c))} />
+              </label>
+              <label>
+                默认封面 thumb_media_id（可选）
+                <input value={wxCfg?.default_thumb_media_id ?? ""} onChange={(e) => setWxCfg((c) => (c ? { ...c, default_thumb_media_id: e.target.value } : c))} />
+              </label>
+            </div>
+            <div className="workspace-actions">
+              <button
+                type="button"
+                className="workspace-primary"
+                disabled={studioBusy}
+                onClick={async () => {
+                  setStudioBusy(true);
+                  setError("");
+                  try {
+                    const saved = await api<NonNullable<typeof wxCfg>>("/settings/wechat", {
+                      method: "PUT",
+                      body: JSON.stringify({
+                        ...(wxCfg ?? {}),
+                        app_secret: wxSecretInput.trim() || undefined,
+                      }),
+                    });
+                    setWxCfg(saved);
+                    setWxSecretInput("");
+                    setNotice("微信公众号配置已保存。");
+                  } catch (e) {
+                    setError(message(e));
+                  } finally {
+                    setStudioBusy(false);
+                  }
+                }}
+              >
+                保存公众号配置
+              </button>
+              <button
+                type="button"
+                className="workspace-btn"
+                disabled={studioBusy}
+                onClick={async () => {
+                  setStudioBusy(true);
+                  setError("");
+                  try {
+                    const res = await api<{ ok: boolean; message: string }>("/settings/wechat/test", { method: "POST", body: "{}" });
+                    setNotice(res.message);
+                  } catch (e) {
+                    setError(message(e));
+                  } finally {
+                    setStudioBusy(false);
+                  }
+                }}
+              >
+                测试连通
+              </button>
+            </div>
+          </section>
+          )}
+
+          {studioTab === "profile" && (
+          <section className="settings-panel workspace-form" aria-label="创作画像">
+            <div className="workspace-toolbar">
+              <div className="workspace-fill">
+                <h2 style={{ margin: 0 }}>创作画像</h2>
+                <p className="workspace-note" style={{ margin: "4px 0 0" }}>
+                  创作者定位与表达风格，驱动主动创作选题推荐（原工坊「创作配置」已合并至此）。
+                </p>
+              </div>
+            </div>
+            {creatorProfile && (
+              <>
+                <label className="workspace-inlinecheck">
+                  <input
+                    type="checkbox"
+                    checked={creatorProfile.enabled}
+                    onChange={(e) => setCreatorProfile({ ...creatorProfile, enabled: e.target.checked })}
+                  />
+                  启用主动创作选题推荐
+                </label>
+                <div className="workspace-two">
+                  <label>
+                    创作者定位
+                    <input
+                      value={creatorProfile.identity}
+                      onChange={(e) => setCreatorProfile({ ...creatorProfile, identity: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    每日灵感上限（0–10，0 暂停）
+                    <input
+                      type="number"
+                      min={0}
+                      max={10}
+                      value={creatorProfile.daily_ideas.max_items}
+                      onChange={(e) =>
+                        setCreatorProfile({
+                          ...creatorProfile,
+                          daily_ideas: { ...creatorProfile.daily_ideas, max_items: Number(e.target.value) },
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+                <label>
+                  表达风格与约束
+                  <textarea
+                    rows={3}
+                    value={creatorProfile.voice}
+                    onChange={(e) => setCreatorProfile({ ...creatorProfile, voice: e.target.value })}
+                  />
+                </label>
+                <div className="workspace-actions">
+                  <button
+                    type="button"
+                    className="workspace-primary"
+                    disabled={studioBusy}
+                    onClick={async () => {
+                      setStudioBusy(true);
+                      setError("");
+                      try {
+                        const saved = await api<{ profile: NonNullable<typeof creatorProfile> }>("/creator/profile", {
+                          method: "PUT",
+                          body: JSON.stringify(creatorProfile),
+                        });
+                        setCreatorProfile(saved.profile);
+                        setNotice("创作画像已保存。");
+                      } catch (e) {
+                        setError(message(e));
+                      } finally {
+                        setStudioBusy(false);
+                      }
+                    }}
+                  >
+                    保存创作画像
+                  </button>
+                </div>
+              </>
+            )}
+          </section>
+          )}
+        </div>
+      )}
+
+      {tab === "language" && (
+        <OutputLanguageSettings
+          onChanged={onChanged}
+          openModels={() => {
+            setModelTab("pool");
+            selectTab("models");
+          }}
+        />
+      )}
       {tab === "workers" && <WorkerSettings onChanged={onChanged} />}
 
       {tab === "models" && (
         <div className="workspace-stack">
-          {budget && modelTab !== "budget" && <dl className="settings-budget" aria-label="今日使用量">
-            {([["model", "模型调用"], ["search", "搜索"], ["feed", "公开来源抓取"]] as const).map(([key, label]) => (
-              <div key={key}>
-                <dt>{label}</dt>
-                <dd>{budget[key].used} <small> / {budget[key].cap}</small></dd>
-                <progress aria-label={label} value={budget[key].used} max={Math.max(1, budget[key].cap)} />
-              </div>
-            ))}
-          </dl>}
           <Tabs id="settings-models" className="workspace-tabs-line" label="模型与预算子页"
             active={modelTab} items={modelTabs} onChange={setModelTab} />
           <div id="settings-models-panel" role="tabpanel" aria-labelledby={`settings-models-${modelTab}`}>
@@ -577,47 +1103,7 @@ export function SettingsView({
                   {p.name}
                 </button>
               ))}
-              {envBaseUrl && (
-                <button
-                  type="button"
-                  className="model-chip"
-                  onClick={() => {
-                    setDiscProvider("openai_compat");
-                    setDiscProtocol("openai");
-                    setDiscBaseUrl(envBaseUrl);
-                    if (
-                      availableEnvs.some(
-                        (e) => e.name === "OPENAI_COMPAT_API_KEY",
-                      )
-                    ) {
-                      setDiscKeyInput("$OPENAI_COMPAT_API_KEY");
-                    }
-                  }}
-                >
-                  环境变量 OPENAI_COMPAT_BASE_URL
-                </button>
-              )}
             </div>
-
-            {availableEnvs.length > 0 && (
-              <div className="model-chiprow">
-                <span className="workspace-note">已检测到可用 Key 环境变量（点击引用）：</span>
-                {availableEnvs.map((env) => (
-                  <button
-                    key={env.name}
-                    type="button"
-                    className={
-                      discKeyInput.trim() === `$${env.name}`
-                        ? "model-chip active"
-                        : "model-chip"
-                    }
-                    onClick={() => setDiscKeyInput(`$${env.name}`)}
-                  >
-                    ${env.name} ({env.masked})
-                  </button>
-                ))}
-              </div>
-            )}
 
             <div className="workspace-two">
               <label>
@@ -648,13 +1134,13 @@ export function SettingsView({
 
             <div className="workspace-two">
               <label>
-                API Key 或 $环境变量名（如 $BIGMODEL_API_KEY）
+                API Key
                 <div className="model-keybox">
                   <input
                     type={showKey ? "text" : "password"}
                     value={discKeyInput}
                     onChange={(e) => setDiscKeyInput(e.target.value)}
-                    placeholder="$BIGMODEL_API_KEY 或 sk-..."
+                    placeholder="输入 API Key 或 $环境变量名"
                   />
                   <button
                     type="button"
@@ -751,7 +1237,7 @@ export function SettingsView({
               </div>
             )}
             <div className="workspace-actions">
-              <button type="button" className="workspace-btn" onClick={() => setModelTab("pool")}>查看模型池</button>
+              <button type="button" className="workspace-btn" onClick={() => setModelTab("pool")}>查看模型池与路由</button>
             </div>
           </section>}
 
@@ -787,18 +1273,38 @@ export function SettingsView({
                             checked={activeModelUid === m.uid}
                             onChange={() => setActiveModelUid(m.uid)}
                           />
-                          <strong>{m.model_id}</strong>
+                          <strong title={m.model_id}>{(m.label || "").trim() || m.model_id}</strong>
                         </label>
                         <StatusPill tone={m.enabled ? "ok" : "neutral"}>
                           {m.protocol}
                         </StatusPill>
                         </div>
                         <span className="workspace-note">
-                          {modelCredentialLabel(m, poolModels)}
+                          {modelKeyStatusLabel(m)} · {m.model_id}
                         </span>
                         <span className="workspace-note settings-model-url">{m.base_url}</span>
                       </div>
                       <div className="settings-model-controls">
+                        <label className="workspace-inlinecheck" title="别名用于在同名模型间区分，会显示在应用模型路由等位置">
+                          别名
+                          <input
+                            type="text"
+                            className="settings-model-alias"
+                            maxLength={120}
+                            placeholder={m.model_id}
+                            disabled={busy}
+                            value={m.label && m.label !== m.model_id ? m.label : ""}
+                            onChange={(e) =>
+                              setPoolModels((prev) =>
+                                prev.map((x, i) =>
+                                  i === idx
+                                    ? { ...x, label: e.target.value.trim() || m.model_id }
+                                    : x,
+                                ),
+                              )
+                            }
+                          />
+                        </label>
                         <label className="workspace-inlinecheck">
                           <input
                             type="checkbox"
@@ -875,7 +1381,328 @@ export function SettingsView({
                 })}
               </div>
             )}
+
+            <div className="settings-app-routes">
+              <div className="workspace-toolbar">
+                <div className="workspace-fill">
+                  <h3>应用模型路由与推理参数</h3>
+                  <p className="workspace-note">
+                    为 4 类 AI 阶段分别配置模型池、思考开关与装箱边界：池内并发平等轮询，单节点异常自动切换其他模型；空池时跟随上方全局默认模型。
+                  </p>
+                </div>
+              </div>
+              {APP_ORDER.map((app) => {
+                const meta = APP_ROUTE_META[app];
+                const route = appRoutes[app] || [];
+                const cfg = appConfigs[app];
+                const available = poolModels.filter((m) => m.enabled && !route.includes(m.uid));
+                const pickedUid =
+                  routePickUid[app] && available.some((m) => m.uid === routePickUid[app])
+                    ? routePickUid[app]
+                    : available[0]?.uid || "";
+                const patchCfg = (fields: Partial<AppRouteConfig>) =>
+                  setAppConfigs((prev) => ({
+                    ...prev,
+                    [app]: { ...prev[app], ...fields },
+                  }));
+                const thinkingText =
+                  cfg.thinking === "off" ? "关闭思考" : cfg.thinking === "on" ? "开启思考" : "模型默认";
+
+                return (
+                  <div key={app} className="settings-app-route">
+                    <div className="settings-app-route-head">
+                      <div>
+                        <strong>{meta.label}</strong>
+                        <span className="workspace-note" style={{ marginLeft: 8 }}>{meta.hint}</span>
+                      </div>
+                      <span className="workspace-note v5-tabular">
+                        模型池 {route.length} / 16 · 并发平等轮询
+                      </span>
+                    </div>
+
+                    {route.length === 0 ? (
+                      <p className="workspace-note" style={{ margin: 0 }}>
+                        当前未单独指定模型，将跟随全局默认模型。
+                      </p>
+                    ) : (
+                      <div className="settings-route-pool-list">
+                        {route.map((uid, idx) => {
+                          const m = poolModels.find((x) => x.uid === uid);
+                          return (
+                            <div key={uid} className="settings-route-pool-item">
+                              <span className="settings-route-idx">{idx + 1}</span>
+                              <span className="settings-route-name">
+                                {m ? modelChoiceLabel(m, poolModels) : uid}
+                              </span>
+                              <button
+                                type="button"
+                                className="workspace-btn"
+                                onClick={() =>
+                                  setAppRoutes((prev) => ({
+                                    ...prev,
+                                    [app]: (prev[app] || []).filter((u) => u !== uid),
+                                  }))
+                                }
+                              >
+                                移除
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="settings-route-addbar">
+                      <select
+                        aria-label={`选择加入${meta.label}的模型`}
+                        value={pickedUid}
+                        disabled={available.length === 0}
+                        onChange={(e) =>
+                          setRoutePickUid((prev) => ({ ...prev, [app]: e.target.value }))
+                        }
+                      >
+                        {available.length === 0 ? (
+                          <option value="">
+                            {poolModels.some((m) => m.enabled) ? "已包含全部启用模型" : "请先在上方启用模型"}
+                          </option>
+                        ) : (
+                          available.map((m) => (
+                            <option key={m.uid} value={m.uid}>
+                              {modelChoiceLabel(m, poolModels)}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                      <button
+                        type="button"
+                        className="workspace-btn"
+                        disabled={!pickedUid}
+                        onClick={() => {
+                          if (!pickedUid) return;
+                          setAppRoutes((prev) => ({
+                            ...prev,
+                            [app]: [...(prev[app] || []), pickedUid],
+                          }));
+                        }}
+                      >
+                        加入模型池
+                      </button>
+                    </div>
+                    <p className="workspace-note" style={{ margin: 0 }}>
+                      不再区分主备：并发处理均衡分发到池内所有模型，单节点异常时自动切换池内其他模型。
+                    </p>
+
+                    <details className="settings-search-details settings-route-params">
+                      <summary>
+                        <span>推理与装箱边界</span>
+                        <span className="workspace-note v5-tabular">
+                          思考：{thinkingText} · 重试 {cfg.retries} 次 · 输出上限 {cfg.max_output_tokens}
+                          {app === "screening" ? ` · 并发 ${cfg.workers}` : ""}
+                        </span>
+                      </summary>
+                      <div className="workspace-form">
+                        <div className="workspace-two">
+                          <label>
+                            深度思考开关（Thinking）
+                            <select
+                              disabled={busy}
+                              value={cfg.thinking}
+                              onChange={(e) =>
+                                patchCfg({ thinking: e.target.value as AppRouteConfig["thinking"] })
+                              }
+                            >
+                              <option value="default">模型默认</option>
+                              <option value="off">关闭思考（提速 5–8 倍，省 Token）</option>
+                              <option value="on">开启深度思考</option>
+                            </select>
+                            <small>
+                              {app === "screening"
+                                ? "信息处理分片建议关闭思考以大幅提速。"
+                                : "复杂推演与创作建议保持默认或开启。"}
+                            </small>
+                          </label>
+                          <label>
+                            失败自动重试次数
+                            <input
+                              type="number"
+                              min={0}
+                              max={3}
+                              step={1}
+                              disabled={busy}
+                              value={cfg.retries}
+                              onChange={(e) => {
+                                const v = Number(e.currentTarget.value);
+                                if (Number.isSafeInteger(v) && v >= 0 && v <= 3) patchCfg({ retries: v });
+                              }}
+                            />
+                            <small>默认 1 次（0 为不重试）；分批处理失败自动拆条隔离重试</small>
+                          </label>
+                        </div>
+
+                        <div className="workspace-two">
+                          <label>
+                            单批/单次输出上限（token）
+                            <input
+                              type="number"
+                              min={256}
+                              max={65536}
+                              step={256}
+                              disabled={busy}
+                              value={cfg.max_output_tokens}
+                              onChange={(e) => {
+                                const v = Number(e.currentTarget.value);
+                                if (Number.isSafeInteger(v) && v >= 256 && v <= 65536) {
+                                  patchCfg({ max_output_tokens: v });
+                                }
+                              }}
+                            />
+                            <small>开启深度思考时建议 ≥ 16000，防止思考过程耗尽上限导致截断</small>
+                          </label>
+                          <label>
+                            单批/单次超时（秒）
+                            <input
+                              type="number"
+                              min={10}
+                              max={600}
+                              step={5}
+                              disabled={busy}
+                              value={cfg.timeout_seconds}
+                              onChange={(e) => {
+                                const v = Number(e.currentTarget.value);
+                                if (Number.isSafeInteger(v) && v >= 10 && v <= 600) {
+                                  patchCfg({ timeout_seconds: v });
+                                }
+                              }}
+                            />
+                            <small>建议 120–180 秒</small>
+                          </label>
+                        </div>
+
+                        <div className="workspace-two">
+                          <label>
+                            OpenAI 推理强度
+                            <select
+                              disabled={busy || cfg.thinking === "off"}
+                              value={cfg.reasoning_effort}
+                              onChange={(e) =>
+                                patchCfg({
+                                  reasoning_effort: e.target.value as AppRouteConfig["reasoning_effort"],
+                                })
+                              }
+                            >
+                              <option value="default">default</option>
+                              <option value="low">low</option>
+                              <option value="medium">medium</option>
+                              <option value="high">high</option>
+                            </select>
+                            <small>仅当 Thinking 非关闭且模型声明支持时传递</small>
+                          </label>
+
+                          {app === "screening" ? (
+                            <label>
+                              并发 Worker
+                              <input
+                                type="number"
+                                min={1}
+                                max={8}
+                                step={1}
+                                disabled={busy}
+                                value={cfg.workers}
+                                onChange={(e) => {
+                                  const v = Number(e.currentTarget.value);
+                                  if (Number.isSafeInteger(v) && v >= 1 && v <= 8) patchCfg({ workers: v });
+                                }}
+                              />
+                              <small>批次按分片并发并轮询池内模型（1–8）</small>
+                            </label>
+                          ) : app !== "collection" ? (
+                            <label>
+                              单篇/单条正文字符上限
+                              <input
+                                type="number"
+                                min={500}
+                                max={120000}
+                                step={500}
+                                disabled={busy}
+                                value={cfg.max_item_chars}
+                                onChange={(e) => {
+                                  const v = Number(e.currentTarget.value);
+                                  if (Number.isSafeInteger(v) && v >= 500 && v <= 120000) {
+                                    patchCfg({ max_item_chars: v });
+                                  }
+                                }}
+                              />
+                              <small>超长正文按此上限抽样或截断</small>
+                            </label>
+                          ) : (
+                            <div />
+                          )}
+                        </div>
+
+                        {app === "screening" && (
+                          <div className="workspace-two">
+                            <label>
+                              单批输入上限（token）
+                              <input
+                                type="number"
+                                min={4000}
+                                max={256000}
+                                step={1000}
+                                disabled={busy}
+                                value={cfg.max_input_tokens}
+                                onChange={(e) => {
+                                  const v = Number(e.currentTarget.value);
+                                  if (Number.isSafeInteger(v) && v >= 4000 && v <= 256000) {
+                                    patchCfg({ max_input_tokens: v });
+                                  }
+                                }}
+                              />
+                              <small>按此预算动态装箱分片，默认 64000</small>
+                            </label>
+                            <label>
+                              单条正文字符上限
+                              <input
+                                type="number"
+                                min={500}
+                                max={120000}
+                                step={500}
+                                disabled={busy}
+                                value={cfg.max_item_chars}
+                                onChange={(e) => {
+                                  const v = Number(e.currentTarget.value);
+                                  if (Number.isSafeInteger(v) && v >= 500 && v <= 120000) {
+                                    patchCfg({ max_item_chars: v });
+                                  }
+                                }}
+                              />
+                              <small>单条超长摘要的截断上限（默认 4000）</small>
+                            </label>
+                          </div>
+                        )}
+                      </div>
+                    </details>
+                  </div>
+                );
+              })}
+            </div>
           </section>}
+
+          {modelTab === "usage" && (
+            <div className="workspace-stack">
+              {budget && (
+                <dl className="settings-budget" aria-label="今日使用量">
+                  {([["model", "模型调用"], ["search", "搜索"], ["feed", "公开来源抓取"]] as const).map(([key, label]) => (
+                    <div key={key}>
+                      <dt>{label}</dt>
+                      <dd>{budget[key].used} <small> / {budget[key].cap}</small></dd>
+                      <progress aria-label={label} value={budget[key].used} max={Math.max(1, budget[key].cap)} />
+                    </div>
+                  ))}
+                </dl>
+              )}
+              <ModelTokenUsage refreshKey={tokenUsageRefresh} />
+            </div>
+          )}
 
           {modelTab === "search" && <SearchProviderSettings onSaved={() => {
             void api<{ budget: NonNullable<typeof budget> }>("/usage").then((usage) => setBudget(usage.budget)).catch(() => {});
@@ -888,32 +1715,47 @@ export function SettingsView({
       )}
 
       {tab === "prompts" && (
-        <form className="settings-panel workspace-form" onSubmit={saveDomainPrompts}>
-          <div className="workspace-toolbar">
+        <form className="workspace-stack" onSubmit={saveDomainPrompts}>
+          <div className="settings-panel v5-settings-head">
             <div className="workspace-fill">
-              <h2>关键词与处理规则</h2>
+              <h2>领域策略</h2>
               <p className="workspace-note">
                 {genDomains.length > 0 ? `适用领域 · ${genDomains.join("、")}` : "此处配置跨领域的默认规则。"}
               </p>
             </div>
-            <button
-              type="button"
-              className="workspace-primary"
-              disabled={promptsGenBusy || busy}
-              onClick={() => void generateDomainPrompts()}
-            >
-              {promptsGenBusy ? "大模型生成中..." : "按当前人物画像生成"}
-            </button>
-            <button
-              type="button"
-              className="workspace-btn"
-              disabled={busy || promptsGenBusy}
-              onClick={() => void resetDomainPrompts()}
-            >
-              恢复通用默认
-            </button>
+            <div className="workspace-actions" style={{ margin: 0 }}>
+              <button
+                type="button"
+                className="workspace-primary"
+                disabled={promptsGenBusy || busy}
+                onClick={() => void generateDomainPrompts()}
+              >
+                {promptsGenBusy ? "大模型生成中..." : "按当前人物画像生成"}
+              </button>
+              <button
+                type="button"
+                className="workspace-btn"
+                disabled={busy || promptsGenBusy}
+                onClick={() => void resetDomainPrompts()}
+              >
+                恢复通用默认
+              </button>
+            </div>
           </div>
 
+          <Tabs
+            active={promptsTab}
+            items={promptsTabs}
+            onChange={setPromptsTab}
+            label="领域策略分区"
+          />
+
+          {promptsTab === "keywords" && (
+          <section className="settings-panel workspace-form v5-policy-section" aria-label="关键词">
+            <div className="v5-policy-intro">
+              <strong>关注与排除</strong>
+              <span>决定哪些主题进入信息采集视野；用顿号或逗号分隔，大小写不敏感。</span>
+            </div>
           <div className="workspace-two">
             <label>
               关注关键词
@@ -935,6 +1777,15 @@ export function SettingsView({
             </label>
           </div>
 
+          </section>
+          )}
+
+          {promptsTab === "prompts" && (
+          <section className="settings-panel workspace-form v5-policy-section" aria-label="提示词">
+            <div className="v5-policy-intro">
+              <strong>六类处理提示词</strong>
+              <span>各环节的行为口径；可点「按当前人物画像生成」一键填写，留空使用内置默认。</span>
+            </div>
           <div className="workspace-two settings-prompt-fields">
             {promptFields.map(({ key, label, hint }) => (
               <label key={key}>{label}
@@ -945,11 +1796,16 @@ export function SettingsView({
             ))}
           </div>
 
-          <div className="workspace-card" style={{ padding: "14px 16px" }}>
-            <h3 style={{ margin: "0 0 6px", fontSize: 15 }}>高级降噪、学术深挖与工坊策略微调</h3>
-            <p className="workspace-note" style={{ marginTop: 0 }}>
-              无硬编码行业限定：医学、科研、工程、金融或法务用户均可直接在此调整降噪阈值、学术检索源、审计及格线和文体模板。
-            </p>
+          </section>
+          )}
+
+          {promptsTab === "collect" && (
+          <section className="settings-panel workspace-form v5-policy-section" aria-label="采集与降噪">
+            <div className="v5-policy-intro">
+              <strong>采集与降噪</strong>
+              <span>0-Token 正向门禁、学术检索源与筛选阈值；无硬编码行业限定，医学、科研、工程、金融均可直接调参。</span>
+            </div>
+            <div className="v5-policy-grid">
             <div className="workspace-two">
               <label>
                 0-Token 正向专题相关性门禁
@@ -1064,6 +1920,17 @@ export function SettingsView({
               </label>
             </div>
 
+            </div>
+          </section>
+          )}
+
+          {promptsTab === "audit" && (
+          <section className="settings-panel workspace-form v5-policy-section" aria-label="审计与文体">
+            <div className="v5-policy-intro">
+              <strong>审计口径与文体契约</strong>
+              <span>独立审计的及格线与四维权重；工坊各类文档的用途名称与对应审计口径。</span>
+            </div>
+            <div className="v5-policy-grid">
             <div className="workspace-two" style={{ marginTop: 8 }}>
               <label>
                 独立审计及格总分（5.0–9.8，默认 8.0）
@@ -1091,7 +1958,7 @@ export function SettingsView({
                       ["clarity", "表达"],
                     ] as const
                   ).map(([k, lbl]) => (
-                    <label key={k} style={{ fontSize: 12 }}>
+                    <label key={k} style={{ fontSize: 12.5 }}>
                       {lbl}
                       <input
                         type="number"
@@ -1114,6 +1981,8 @@ export function SettingsView({
               </div>
             </div>
 
+            </div>
+            <div className="v5-policy-doctypes">
             <div style={{ marginTop: 12 }}>
               <small style={{ display: "block", marginBottom: 6, fontWeight: 600 }}>
                 工坊文档用途类型与对应审计口径（支持医学 / 科研 / 工程 / 综合自定义）
@@ -1145,10 +2014,13 @@ export function SettingsView({
                 ))}
               </div>
             </div>
-          </div>
+            </div>
+          </section>
+          )}
 
-          <div className="workspace-actions">
-            <button className="workspace-primary" disabled={busy || promptsGenBusy}>
+          <div className="v5-policy-savebar">
+            <span className="workspace-note">四个分区共用一次保存</span>
+            <button className="workspace-primary" disabled={busy || promptsGenBusy} type="submit">
               保存提示词配置
             </button>
           </div>
@@ -1455,6 +2327,18 @@ export function SettingsView({
 
       {tab === "storage" && (
         <div className="workspace-stack">
+          <Tabs
+            active={storageTab}
+            items={storageTabs}
+            onChange={setStorageTab}
+            label="存储与备份分区"
+          />
+          {storageTab === "cleanup" && (
+            <section className="settings-panel workspace-form" aria-label="清理">
+              <CleanupPanel onDone={() => loadAll()} onNotice={(t) => setNotice(t)} onError={(t) => setError(t)} />
+            </section>
+          )}
+          {storageTab === "backups" && (<>
           {storage && (
             <div className="workspace-probecard">
               <strong>
@@ -1480,18 +2364,27 @@ export function SettingsView({
                 </button>
                 <button
                   className="workspace-primary"
+                  disabled={backupBusy}
                   onClick={async () => {
-                    const res = await api<{ backup: { archive: string; files: number } }>(
-                      "/storage/backups",
-                      { method: "POST", body: JSON.stringify({}) },
-                    );
-                    setNotice(
-                      `已创建一致性协调备份（${res.backup.files} 个文件）：${res.backup.archive}`,
-                    );
-                    loadAll();
+                    setBackupBusy(true);
+                    setNotice("");
+                    try {
+                      const res = await api<{ backup: { archive: string; files: number } }>(
+                        "/storage/backups",
+                        { method: "POST", body: JSON.stringify({}), timeoutMs: 600000 },
+                      );
+                      setNotice(
+                        `已创建一致性协调备份（${res.backup.files} 个文件）：${res.backup.archive}`,
+                      );
+                      loadAll();
+                    } catch (err) {
+                      setError(`创建备份失败：${message(err)}`);
+                    } finally {
+                      setBackupBusy(false);
+                    }
                   }}
                 >
-                  立即创建协调备份
+                  {backupBusy ? "正在压缩工作区…" : "立即创建协调备份"}
                 </button>
               </div>
             </div>
@@ -1546,6 +2439,7 @@ export function SettingsView({
                       {
                         method: "POST",
                         body: JSON.stringify({ filename: b.name }),
+                        timeoutMs: 600000,
                       },
                     );
                     setNotice(`备份校验通过：共 ${r.verified.files} 个文件完整无损。`);
@@ -1558,6 +2452,7 @@ export function SettingsView({
           ) : (
             <Empty>backups/ 目录尚无工作区备份。</Empty>
           )}
+          </>)}
         </div>
       )}
       </div>

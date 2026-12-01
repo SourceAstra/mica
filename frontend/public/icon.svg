@@ -1,5 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#163327"/>
-  <path d="M13 45V26h5v3c1.3-2.2 3.4-3.3 6.1-3.3 2.7 0 4.6 1.2 5.8 3.5 1.7-2.3 3.9-3.5 6.7-3.5 4.3 0 6.6 2.8 6.6 7.9V 45h-5.5V34.4c0-2.8-.9-4.2-2.8-4.2-2.3 0-3.7 1.8-3.7 5V 45h-5.5V34.4c0-2.8-.9-4.2-2.8-4.2-2.4 0-4.4 1.8-4.4 5V 45z" fill="#dbeee0"/>
-  <circle cx="50" cy="42" r="3" fill="#dbeee0"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#1B5E43" />
+  <g transform="translate(8, 8) scale(0.75)">
+    <path d="M32 6 L57 20.5 L32 35 L7 20.5 Z" fill="#FFFFFF" />
+    <path d="M13.98 27.95 L32 38.4 L50.02 27.95 L57 32 L32 46.5 L7 32 Z" fill="#FFFFFF" fill-opacity="0.86" />
+    <path d="M13.98 39.45 L32 49.9 L50.02 39.45 L57 43.5 L32 58 L7 43.5 Z" fill="#FFFFFF" fill-opacity="0.68" />
+  </g>
 </svg>

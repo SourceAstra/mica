@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import tempfile
 from collections.abc import AsyncIterator
@@ -215,6 +216,7 @@ def _interpret_with_optional_llm(
         )
         try:
             res = settings.invoke_pool_model(
+                app="writing",
                 model_uid="",
                 system=system,
                 messages=[{"role": "user", "content": description}],
@@ -579,6 +581,38 @@ async def notes_collection(request: Request) -> JSONResponse:
         citations=body.get("citations") if isinstance(body.get("citations"), list) else [],
         bookmarked=body.get("bookmarked") is True,
     )
+    candidate_id = body.get("reading_candidate_id")
+    source_id = body.get("reading_source_id")
+    material_revision = body.get("reading_material_revision")
+    external_revision = body.get("reading_external_revision")
+    if isinstance(candidate_id, str) and candidate_id and (
+        isinstance(source_id, str) and source_id
+        or isinstance(external_revision, str) and external_revision
+    ):
+        def record_reading_note():
+            state = request.app.state
+            if isinstance(external_revision, str) and external_revision:
+                # 外部（Gemini）伴读没有内置报告与捕获原文，以当前原文版本上的导入结果为绑定依据。
+                external = state.reading_sources.external_report("candidate", candidate_id)
+                if not external["external_report"] or external["external_revision"] != external_revision:
+                    return
+            else:
+                captured = state.reading_sources.captured_candidate(candidate_id)
+                if captured is None or captured.id != source_id:
+                    return
+                if not any(isinstance(citation, dict) and citation.get("url") == captured.url
+                           for citation in note["citations"]):
+                    return
+            with state.workspace.connection() as db:
+                candidate = db.execute(
+                    "SELECT material_revision FROM feed_candidates WHERE id=?", (candidate_id,),
+                ).fetchone()
+            if candidate is not None and (type(material_revision) is not int or candidate["material_revision"] == material_revision):
+                state.usage.record_candidate_kept(candidate_id, material_revision=candidate["material_revision"])
+        try:
+            await run_in_threadpool(record_reading_note)
+        except Exception:
+            logging.getLogger(__name__).exception("伴读笔记已保存，记录候选采纳行为失败")
     return JSONResponse({"note": note})
 
 
@@ -642,6 +676,93 @@ async def create_output(request: Request) -> JSONResponse:
     body = await _object_body(request)
     active = request.state.active_profile
     source_id = _field(body, "source_id") if body.get("source_id") is not None else None
+    author_mode = (_field(body, "author_mode") or "manual").strip()
+    if author_mode not in ("manual", "ai"):
+        raise WorkspaceError("撰稿模式只能为 manual 或 ai", 422)
+    # 入参校验必须在 create_output 之前：否则 422 返回时草稿已落库，留下孤儿 ai 草稿
+    target_length = _field(body, "target_length").strip()
+    if target_length and target_length not in ("short", "medium", "long", "xlong"):
+        raise WorkspaceError("目标篇幅参数无效", 422)
+    references: list[dict] = []
+    for field, ref_type in (
+        ("reference_pages", "knowledge_page"),
+        ("reference_items", "item"),
+        ("reference_notes", "note"),
+    ):
+        raw = body.get(field)
+        if isinstance(raw, list):
+            references.extend(
+                {"type": ref_type, "id": str(x)}
+                for x in raw[:24] if str(x).strip()
+            )
+    generated_body: str | None = None
+    generated_title: str | None = None
+    if author_mode == "ai":
+        generated_body = ""
+        if _field(body, "title").strip():
+            generated_title = _field(body, "title").strip()
+    elif body.get("prefill_source") is True:
+        prefill_id = _field(body, "prefill_id").strip()
+        # 以主文为底稿：把源资料/首篇引用的正文直接铺进草稿，进编辑器即可修改。
+        def _prefill() -> tuple[str | None, str | None]:
+            store = _store(request)
+            def _read_note(nid: str) -> tuple[str | None, str | None]:
+                with store.connection() as db:
+                    row = db.execute("SELECT title, body FROM user_notes WHERE id=?", (nid,)).fetchone()
+                if row is None:
+                    return None, None
+                return (str(row["body"] or "").strip() or None), (str(row["title"] or "") or None)
+
+            if prefill_id:
+                try:
+                    detail = request.app.state.knowledge.get(prefill_id)
+                    return (detail.get("markdown") or "").strip() or None, detail["entry"].get("title")
+                except WorkspaceError:
+                    pass
+                try:
+                    doc = store.get_item(prefill_id)
+                    return (doc.get("text") or "").strip() or None, doc["item"].get("title")
+                except WorkspaceError:
+                    return _read_note(prefill_id)
+            if source_id:
+                doc = store.get_item(source_id)
+                text = (doc.get("text") or "").strip()
+                return (text or None), (doc["item"].get("title") or None)
+            first = references[0] if references else None
+            if first and first["type"] == "knowledge_page":
+                detail = request.app.state.knowledge.get(first["id"])
+                return (detail.get("markdown") or "").strip() or None, detail["entry"].get("title")
+            if first and first["type"] == "note":
+                return _read_note(first["id"])
+            if first:
+                doc = store.get_item(first["id"])
+                return (doc.get("text") or "").strip() or None, doc["item"].get("title")
+            return None, None
+        generated_body, generated_title = await run_in_threadpool(_prefill)
+        if generated_body and len(references) > 1:
+            used_primary_id = prefill_id or (references[0]["id"] if references else "")
+            extra = [ref for ref in references if ref["id"] != used_primary_id]
+            resolved_titles: list[str] = []
+            def _titles() -> list[str]:
+                out: list[str] = []
+                store = _store(request)
+                for ref in extra:
+                    try:
+                        if ref["type"] == "knowledge_page":
+                            out.append(request.app.state.knowledge.get(ref["id"])["entry"].get("title") or "知识页")
+                        elif ref["type"] == "note":
+                            with store.connection() as db:
+                                row = db.execute("SELECT title FROM user_notes WHERE id=?", (ref["id"],)).fetchone()
+                            if row:
+                                out.append(str(row["title"] or "笔记"))
+                        else:
+                            out.append(store.get_item(ref["id"])["item"].get("title") or "资料")
+                    except WorkspaceError:
+                        continue
+                return out
+            resolved_titles = await run_in_threadpool(_titles)
+            if resolved_titles:
+                generated_body += "\n\n---\n\n## 附：其它参考材料\n\n" + "\n".join(f"- {t}" for t in resolved_titles)
     result = await run_in_threadpool(
         _store(request).create_output,
         kind=_field(body, "kind").strip() or active["profile"]["output_kind"],
@@ -649,7 +770,36 @@ async def create_output(request: Request) -> JSONResponse:
         source_id=source_id,
         request_id=_field(body, "request_id"),
         task_profile=active,
+        references=references or None,
+        generated_body=generated_body,
+        generated_title=generated_title,
+        author_mode=author_mode,
+        ai_draft_state="pending" if author_mode == "ai" else None,
     )
+    studio = getattr(request.app.state, "studio", None)
+    if studio is not None and (
+        author_mode == "ai"
+        or body.get("prefill_source") is True
+        or body.get("prefill_id")
+        or any(body.get(k) is not None for k in ("doc_type", "audience", "instructions", "model_uid"))
+    ):
+        primary_ref_id = _field(body, "prefill_id").strip()
+        if not primary_ref_id and references:
+            primary_ref_id = references[0]["id"]
+        elif not primary_ref_id and source_id:
+            primary_ref_id = source_id
+        brief_payload: dict[str, Any] = {
+            "doc_type": _field(body, "doc_type") or "tech_doc",
+            "question": (_field(body, "instructions") or result["output"].get("title") or "")[:500],
+            "audience": _field(body, "audience") or "",
+            "instructions": _field(body, "instructions") or "",
+            "model_uid": _field(body, "model_uid") or "",
+            "use_primary_as_draft": body.get("prefill_source") is True,
+            "primary_ref_id": primary_ref_id,
+            "target_length": target_length,
+            "falsifier_and_gaps": "",
+        }
+        await run_in_threadpool(studio.update_brief, result["output"]["id"], brief_payload)
     return JSONResponse(result)
 
 

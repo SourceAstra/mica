@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import fcntl
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ from typing import Any, Callable, Iterator
 from .output_language import read_value as read_output_language, workspace_words, template_words, PROFILE_LABELS
 from .material_briefs import BRIEF_COLUMNS, ITEMS as MATERIAL_ITEMS, MATERIAL_TABLE, item_view
 from . import material_catalog as catalog
+from . import versiondiff
 
 
 class WorkspaceError(Exception):
@@ -68,6 +70,10 @@ def _id() -> str:
     return uuid.uuid4().hex
 
 
+def _ts(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat(timespec="seconds")
+
+
 class WorkspaceStore:
     """每次操作独立连接；CAS 先持久化，SQLite 短事务只提交引用。"""
 
@@ -85,6 +91,22 @@ class WorkspaceStore:
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @contextmanager
+    def object_maintenance(self, *, exclusive: bool) -> Iterator[None]:
+        fd = os.open(self.root / ".gc-maintenance.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise WorkspaceError("对象存储正在读写或维护，请稍后重试", 409) from exc
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
 
@@ -128,6 +150,9 @@ class WorkspaceStore:
                     FOREIGN KEY (id, revision_id) REFERENCES item_revisions(item_id, revision_id)
                         DEFERRABLE INITIALLY DEFERRED
                 )""",
+                """CREATE TABLE IF NOT EXISTS item_groups (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL
+                )""",
                 """CREATE TABLE IF NOT EXISTS item_revisions (
                     revision_id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES items(id),
                     metadata TEXT NOT NULL, text_hash TEXT NOT NULL, UNIQUE(item_id, revision_id)
@@ -135,6 +160,7 @@ class WorkspaceStore:
                 MATERIAL_TABLE,
                 """CREATE TABLE IF NOT EXISTS outputs (
                     id TEXT PRIMARY KEY, revision_id TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    brief_json TEXT NOT NULL DEFAULT '{}',
                     FOREIGN KEY (id, revision_id) REFERENCES output_revisions(output_id, revision_id)
                         DEFERRABLE INITIALLY DEFERRED
                 )""",
@@ -159,12 +185,19 @@ class WorkspaceStore:
                     role TEXT NOT NULL, content TEXT NOT NULL,
                     model TEXT, duration_ms INTEGER, created_at TEXT NOT NULL
                 )""",
+                """CREATE TABLE IF NOT EXISTS figure_groups (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL
+                )""",
                 "CREATE INDEX IF NOT EXISTS items_recent ON items(updated_at DESC,id)",
                 "CREATE INDEX IF NOT EXISTS outputs_recent ON outputs(updated_at DESC,id)",
                 "CREATE INDEX IF NOT EXISTS user_notes_recent ON user_notes(updated_at DESC,id)",
                 "CREATE INDEX IF NOT EXISTS output_chat_idx ON output_chat_messages(output_id, created_at ASC)",
             ):
                 db.execute(statement)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'").fetchone():
+                item_cols = {r[1] for r in db.execute("PRAGMA table_info(items)")}
+                if "group_id" not in item_cols:
+                    db.execute("ALTER TABLE items ADD COLUMN group_id TEXT NOT NULL DEFAULT ''")
             try:
                 db.execute(
                     "CREATE VIRTUAL TABLE IF NOT EXISTS item_search USING fts5(item_id UNINDEXED, content, tokenize='trigram')"
@@ -378,6 +411,7 @@ class WorkspaceStore:
         visibility: str = "local_only",
         license_status: str = "unknown",
         legacy: dict[str, Any] | None = None,
+        on_imported: Callable[[sqlite3.Connection, dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         filename = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
         title, domain = title.strip(), domain.strip()
@@ -446,27 +480,22 @@ class WorkspaceStore:
                 (source_hash, domain),
             ).fetchone()
             if existing:
-                return json.loads(self._item(db, existing[0])["metadata"])
-            db.execute(
-                "INSERT INTO items(id,revision_id,source_hash,domain,updated_at,trust_tier,anchor_confidence) VALUES (?,?,?,?,?,?,?)",
-                (
-                    item["id"],
-                    item["revision_id"],
-                    source_hash,
-                    domain,
-                    ts,
-                    "human_verified",
-                    "exact",
-                ),
-            )
-            db.execute(
-                "INSERT INTO item_revisions VALUES (?,?,?,?)",
-                (item["revision_id"], item["id"], _json(item), text_hash),
-            )
-            db.execute(
-                "INSERT INTO item_search(item_id,content) VALUES (?,?)",
-                (item["id"], "\n".join((title, filename, domain, text))),
-            )
+                item = json.loads(self._item(db, existing[0])["metadata"])
+            else:
+                db.execute(
+                    "INSERT INTO items(id,revision_id,source_hash,domain,updated_at,trust_tier,anchor_confidence) VALUES (?,?,?,?,?,?,?)",
+                    (item["id"], item["revision_id"], source_hash, domain, ts, "human_verified", "exact"),
+                )
+                db.execute(
+                    "INSERT INTO item_revisions VALUES (?,?,?,?)",
+                    (item["revision_id"], item["id"], _json(item), text_hash),
+                )
+                db.execute(
+                    "INSERT INTO item_search(item_id,content) VALUES (?,?)",
+                    (item["id"], "\n".join((title, filename, domain, text))),
+                )
+            if on_imported is not None:
+                on_imported(db, item)
         return item
 
     def review_item(
@@ -737,6 +766,73 @@ class WorkspaceStore:
                     )
         return meta
 
+    # ---- 智库资料分组与改名（专栏资料目录管理）----
+    def list_item_groups(self) -> list[dict[str, Any]]:
+        with self.connection() as db:
+            rows = db.execute("SELECT * FROM item_groups ORDER BY created_at,name").fetchall()
+            counts = {
+                r[0]: r[1]
+                for r in db.execute(
+                    "SELECT group_id, COUNT(*) FROM items WHERE group_id<>'' GROUP BY group_id"
+                ).fetchall()
+            }
+        return [{"id": r["id"], "name": r["name"], "count": counts.get(r["id"], 0)} for r in rows]
+
+    def create_item_group(self, name: str) -> dict[str, Any]:
+        name = name.strip()
+        if not name or len(name) > 60:
+            raise WorkspaceError("分组名须为1至60字符", 422)
+        gid = _id()
+        with self.connection(write=True) as db:
+            if db.execute("SELECT 1 FROM item_groups WHERE name=?", (name,)).fetchone():
+                raise WorkspaceError("同名分组已存在", 409)
+            db.execute("INSERT INTO item_groups VALUES (?,?,?)", (gid, name, _now()))
+        return {"id": gid, "name": name, "count": 0}
+
+    def rename_item_group(self, group_id: str, name: str) -> dict[str, Any]:
+        name = name.strip()
+        if not name or len(name) > 60:
+            raise WorkspaceError("分组名须为1至60字符", 422)
+        with self.connection(write=True) as db:
+            if not db.execute("SELECT 1 FROM item_groups WHERE id=?", (group_id,)).fetchone():
+                raise WorkspaceError("分组不存在", 404)
+            db.execute("UPDATE item_groups SET name=? WHERE id=?", (name, group_id))
+        return {"id": group_id, "name": name}
+
+    def delete_item_group(self, group_id: str) -> dict[str, Any]:
+        with self.connection(write=True) as db:
+            if not db.execute("SELECT 1 FROM item_groups WHERE id=?", (group_id,)).fetchone():
+                raise WorkspaceError("分组不存在", 404)
+            db.execute("DELETE FROM item_groups WHERE id=?", (group_id,))
+            db.execute("UPDATE items SET group_id='' WHERE group_id=?", (group_id,))
+        return {"deleted": group_id}
+
+    def set_item_group(self, item_id: str, group_id: str) -> dict[str, Any]:
+        with self.connection(write=True) as db:
+            self._item(db, item_id)
+            if group_id and not db.execute(
+                "SELECT 1 FROM item_groups WHERE id=?", (group_id,)
+            ).fetchone():
+                raise WorkspaceError("分组不存在", 404)
+            db.execute("UPDATE items SET group_id=? WHERE id=?", (group_id or "", item_id))
+        return {"item_id": item_id, "group_id": group_id or ""}
+
+    def rename_item_title(self, item_id: str, title: str) -> dict[str, Any]:
+        title = title.strip()
+        if not title or len(title) > 500:
+            raise WorkspaceError("标题须为1至500字符", 422)
+        with self.connection(write=True) as db:
+            row = self._item(db, item_id)
+            meta = json.loads(row["metadata"])
+            meta["title"] = title
+            meta["updated_at"] = _now()
+            db.execute(
+                "UPDATE item_revisions SET metadata=? WHERE revision_id=?",
+                (_json(meta), row["revision_id"]),
+            )
+            db.execute("UPDATE items SET updated_at=? WHERE id=?", (_now(), item_id))
+        return {"item": meta}
+
     def delete_item(self, item_id: str) -> dict[str, Any]:
         with self.connection(write=True) as db:
             self._item(db, item_id)
@@ -791,6 +887,11 @@ class WorkspaceStore:
                     "UPDATE signal_clusters SET kept_item_id=NULL WHERE kept_item_id=?",
                     (item_id,),
                 )
+            if "paper_downloads" in tables:
+                db.execute(
+                    "UPDATE paper_downloads SET item_id=NULL WHERE item_id=?",
+                    (item_id,),
+                )
             if "delivery_receipts" in tables:
                 db.execute("DELETE FROM delivery_receipts WHERE item_id=?", (item_id,))
             db.execute("DELETE FROM item_search WHERE item_id=?", (item_id,))
@@ -821,8 +922,14 @@ class WorkspaceStore:
         with self.connection() as db:
             db.execute("BEGIN")
             total = db.execute("SELECT COUNT(*) FROM outputs").fetchone()[0]
+            out_cols = {r[1] for r in db.execute("PRAGMA table_info(outputs)")}
+            has_brief_col = "brief_json" in out_cols
             raw_rows = db.execute(
-                "SELECT o.id, r.metadata, r.body_hash FROM outputs o JOIN output_revisions r ON r.revision_id=o.revision_id ORDER BY o.updated_at DESC,o.id LIMIT ? OFFSET ?",
+                (
+                    "SELECT o.id, o.brief_json, r.metadata, r.body_hash FROM outputs o JOIN output_revisions r ON r.revision_id=o.revision_id ORDER BY o.updated_at DESC,o.id LIMIT ? OFFSET ?"
+                    if has_brief_col
+                    else "SELECT o.id, r.metadata, r.body_hash FROM outputs o JOIN output_revisions r ON r.revision_id=o.revision_id ORDER BY o.updated_at DESC,o.id LIMIT ? OFFSET ?"
+                ),
                 (PAGE_SIZE, offset),
             ).fetchall()
             outputs: list[dict[str, Any]] = []
@@ -891,12 +998,20 @@ class WorkspaceStore:
                     except WorkspaceError:
                         char_count, excerpt = 0, ""
                     v_total, v_pub = var_counts.get(oid, (0, 0))
+                    wechat_pushed = False
+                    if has_brief_col:
+                        try:
+                            brief_obj = json.loads(r["brief_json"] or "{}")
+                            wechat_pushed = bool((brief_obj.get("wechat_draft") or {}).get("pushed_at"))
+                        except ValueError:
+                            wechat_pushed = False
+                    meta.setdefault("author_mode", "manual")
                     meta["revision_count"] = rev_counts.get(oid, 1)
                     meta["char_count"] = char_count
                     meta["excerpt"] = excerpt
                     meta["release_count"] = rel_counts.get(oid, 0)
                     meta["variant_count"] = v_total
-                    meta["published_count"] = v_pub
+                    meta["published_count"] = max(v_pub, 1 if wechat_pushed else 0)
                     meta["open_impact_count"] = impact_counts.get(oid, 0)
                     meta["claim_ref_count"] = claim_counts.get(oid, 0)
                     outputs.append(meta)
@@ -908,14 +1023,119 @@ class WorkspaceStore:
             else None,
         }
 
+    def _resolve_bound_references(
+        self, db: sqlite3.Connection, output: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """汇总带入创作平台的参考材料（知识页与原始资料），并补齐领域、可见性与摘要。"""
+        out: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        raw_refs = list(output.get("references") or [])
+        source_id = str(output.get("source_id") or "").strip()
+        covered_items = {
+            str(r.get("id") or "")
+            for r in raw_refs
+            if r.get("type") == "item"
+        } | {
+            str(r.get("source_item_id") or "")
+            for r in raw_refs
+            if r.get("source_item_id")
+        }
+        if source_id and source_id not in covered_items:
+            raw_refs.append({"type": "item", "id": source_id})
+
+        for ref in raw_refs:
+            ref_type = str(ref.get("type") or "").strip()
+            ref_id = str(ref.get("id") or "").strip()
+            if ref_type not in ("knowledge_page", "item", "note") or not ref_id:
+                continue
+            key = (ref_type, ref_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            if ref_type == "note":
+                row = db.execute("SELECT * FROM user_notes WHERE id=?", (ref_id,)).fetchone()
+                if row is not None:
+                    out.append(
+                        {
+                            "type": "note",
+                            "id": ref_id,
+                            "title": row["title"] or ref.get("title") or "精读笔记",
+                            "domain": row["domain"] or "未分类",
+                            "source_item_id": None,
+                            "excerpt": str(row["body"] or "")[:300],
+                            "trust_tier": "ai_anchored",
+                            "visibility": "local_only",
+                        }
+                    )
+                    continue
+            elif ref_type == "knowledge_page":
+                row = db.execute(
+                    """SELECT kr.metadata FROM knowledge_pages kp
+                       JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id WHERE kp.id=?""",
+                    (ref_id,),
+                ).fetchone()
+                if row is not None:
+                    meta = json.loads(row["metadata"])
+                    out.append(
+                        {
+                            "type": "knowledge_page",
+                            "id": ref_id,
+                            "title": meta.get("title") or ref.get("title") or "未命名知识页",
+                            "domain": meta.get("domain") or "未分类",
+                            "source_item_id": meta.get("source_item_id") or ref.get("source_item_id"),
+                            "excerpt": (meta.get("conditions") or meta.get("excerpt") or ref.get("excerpt") or "")[:300],
+                            "trust_tier": meta.get("trust_tier") or "ai_anchored",
+                            "visibility": meta.get("visibility") or "local_only",
+                        }
+                    )
+                    continue
+            else:
+                row = db.execute(
+                    """SELECT ir.metadata FROM items it
+                       JOIN item_revisions ir ON ir.revision_id=it.revision_id WHERE it.id=?""",
+                    (ref_id,),
+                ).fetchone()
+                if row is not None:
+                    meta = json.loads(row["metadata"])
+                    out.append(
+                        {
+                            "type": "item",
+                            "id": ref_id,
+                            "title": meta.get("title") or ref.get("title") or "未命名资料",
+                            "domain": meta.get("domain") or "未分类",
+                            "source_item_id": ref_id,
+                            "excerpt": (meta.get("summary") or meta.get("excerpt") or ref.get("excerpt") or "")[:300],
+                            "trust_tier": meta.get("trust_tier") or "ai_anchored",
+                            "visibility": meta.get("visibility") or "local_only",
+                        }
+                    )
+                    continue
+            out.append(
+                {
+                    "type": ref_type,
+                    "id": ref_id,
+                    "title": ref.get("title") or ("知识页" if ref_type == "knowledge_page" else "资料"),
+                    "domain": "未分类",
+                    "source_item_id": ref.get("source_item_id"),
+                    "excerpt": (ref.get("excerpt") or "")[:300],
+                    "trust_tier": "ai_anchored",
+                    "visibility": "local_only",
+                }
+            )
+        return out
+
     def get_output(self, output_id: str) -> dict[str, Any]:
         with self.connection() as db:
             row = self._output(db, output_id)
-        return self._output_response(row)
+            res = self._output_response(row)
+            res["bound_references"] = self._resolve_bound_references(db, res["output"])
+        return res
 
     def _output_response(self, row: sqlite3.Row) -> dict[str, Any]:
+        meta = json.loads(row["metadata"])
+        meta.setdefault("author_mode", "manual")
         return {
-            "output": json.loads(row["metadata"]),
+            "output": meta,
             "body": self.read_object(row["body_hash"]).decode("utf-8"),
         }
 
@@ -943,10 +1163,16 @@ class WorkspaceStore:
         task_profile: dict[str, Any],
         generated_body: str | None = None,
         generated_title: str | None = None,
+        references: list[dict[str, Any]] | None = None,
+        author_mode: str = "manual",
+        ai_draft_state: str | None = None,
     ) -> dict[str, Any]:
         words = workspace_words(self)
         title = title.strip()
         source_id = source_id or None
+        author_mode = (author_mode or "manual").strip()
+        if author_mode not in ("manual", "ai"):
+            raise WorkspaceError("撰稿模式只能为 manual 或 ai", 422)
         if (
             kind not in KINDS
             or len(title) > 500
@@ -954,8 +1180,26 @@ class WorkspaceStore:
             or len(request_id) > 200
         ):
             raise WorkspaceError("产物类型、标题或请求标识无效")
+        # 多材料引用：入口「带入创作平台」时把知识页/资料/笔记挂进草稿。
+        clean_refs: list[dict[str, Any]] = []
+        for ref in (references or [])[:24]:
+            ref_type = str(ref.get("type") or "").strip()
+            ref_id = str(ref.get("id") or "").strip()
+            if ref_type not in ("knowledge_page", "item", "note") or not ref_id or ref_id == source_id:
+                continue
+            if any(r["id"] == ref_id and r["type"] == ref_type for r in clean_refs):
+                continue
+            clean_refs.append({"type": ref_type, "id": ref_id})
         payload_hash = hashlib.sha256(
-            _json(dict(kind=kind, title=title, source_id=source_id)).encode()
+            _json(
+                dict(
+                    kind=kind,
+                    title=title,
+                    source_id=source_id,
+                    references=clean_refs,
+                    author_mode=author_mode,
+                )
+            ).encode()
         ).hexdigest()
         with self.connection() as db:
             language = read_output_language(db)["language"]
@@ -966,6 +1210,52 @@ class WorkspaceStore:
                 if source_id and receipt is None
                 else None
             )
+            if receipt is None and clean_refs:
+                resolved: list[dict[str, Any]] = []
+                for ref in clean_refs:
+                    if ref["type"] == "note":
+                        row = db.execute(
+                            "SELECT * FROM user_notes WHERE id=?", (ref["id"],)
+                        ).fetchone()
+                        if row is None:
+                            continue
+                        resolved.append({
+                            "type": "note",
+                            "id": ref["id"],
+                            "title": row["title"] or "精读笔记",
+                            "source_item_id": None,
+                            "excerpt": str(row["body"] or "")[:300],
+                        })
+                    elif ref["type"] == "knowledge_page":
+                        row = db.execute(
+                            """SELECT kr.metadata FROM knowledge_pages kp
+                               JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id WHERE kp.id=?""",
+                            (ref["id"],),
+                        ).fetchone()
+                        if row is None:
+                            # 知识页可能已被清理/撤回：跳过失效引用，不让创作入口卡死。
+                            continue
+                        meta = json.loads(row["metadata"])
+                        item_ref = meta.get("source_item_id")
+                        resolved.append({
+                            "type": "knowledge_page", "id": ref["id"], "title": meta.get("title") or "未命名知识页",
+                            "source_item_id": item_ref,
+                            "excerpt": (meta.get("conditions") or "")[:300],
+                        })
+                    else:
+                        row = db.execute(
+                            "SELECT metadata FROM item_revisions WHERE revision_id=(SELECT revision_id FROM items WHERE id=?)",
+                            (ref["id"],),
+                        ).fetchone()
+                        if row is None:
+                            continue
+                        meta = json.loads(row["metadata"])
+                        resolved.append({
+                            "type": "item", "id": ref["id"], "title": meta.get("title") or "未命名资料",
+                            "source_item_id": meta.get("id"),
+                            "excerpt": (meta.get("summary") or "")[:300],
+                        })
+                clean_refs = resolved
         if receipt:
             return self._output_response(receipt)
 
@@ -1002,7 +1292,15 @@ class WorkspaceStore:
             "decision_record": ("question", "evidence", "solutions", "conditions", "next"),
             "briefing": ("context", "evidence", "mechanism", "open_questions", "source"),
         }
-        sections = [f"## {words['context']} (`local_only`)\n\n{task_context}"] + [
+        sections = [f"## {words['context']} (`local_only`)\n\n{task_context}"]
+        if clean_refs:
+            ref_lines = "\n".join(
+                f"- {'[L2 知识页]' if r['type'] == 'knowledge_page' else '[原始资料]'} {r['title']}"
+                + (f"（{r['excerpt']}）" if r.get("excerpt") else "")
+                for r in clean_refs
+            )
+            sections.append(f"## 参考材料（带入创作平台）\n\n{ref_lines}")
+        sections += [
             f"## {KINDS[kind][1][index] if words['creation_studio'] == '创作草稿' else words[key]}\n\n{source_note if key == 'evidence' else words['pending']}"
             for index, key in enumerate(section_keys[kind])
         ]
@@ -1024,6 +1322,9 @@ class WorkspaceStore:
             visibility="local_only",
             created_at=ts,
             updated_at=ts,
+            references=clean_refs,
+            author_mode=author_mode,
+            ai_draft_state=ai_draft_state if author_mode == "ai" else None,
         )
         with self.connection(write=True) as db:
             receipt = self._created_revision(db, request_id, payload_hash)
@@ -1034,7 +1335,7 @@ class WorkspaceStore:
                 ):
                     raise WorkspaceError("来源版本已变更，请重试", 409)
                 db.execute(
-                    "INSERT INTO outputs VALUES (?,?,?)",
+                    "INSERT INTO outputs (id,revision_id,updated_at) VALUES (?,?,?)",
                     (output["id"], output["revision_id"], ts),
                 )
                 db.execute(
@@ -1058,7 +1359,13 @@ class WorkspaceStore:
         )
 
     def update_output(
-        self, output_id: str, *, revision_id: str, title: str, body: str
+        self,
+        output_id: str,
+        *,
+        revision_id: str,
+        title: str,
+        body: str,
+        ai_draft_state: str | None = None,
     ) -> dict[str, Any]:
         title = title.strip()
         body_bytes = body.encode("utf-8")
@@ -1070,6 +1377,10 @@ class WorkspaceStore:
             if output["revision_id"] != revision_id:
                 raise WorkspaceError("工作产物版本已变更，请刷新后保存", 409)
             output.update(revision_id=_id(), title=title, updated_at=_now())
+            if ai_draft_state is not None:
+                output["ai_draft_state"] = ai_draft_state
+            elif output.get("author_mode") == "ai" and output.get("ai_draft_state") == "pending" and body.strip():
+                output["ai_draft_state"] = "done"
             db.execute(
                 "INSERT INTO output_revisions VALUES (?,?,?,?,?)",
                 (
@@ -1311,27 +1622,25 @@ class WorkspaceStore:
             + "|---|---|---|---|---|\n" + "\n".join(rows_md)
             + f"\n\n## {words['missing']}\n\n{words['unverified']}\n"
         )
-        return self.create_output(kind="comparison", title=supplied_title,
-            source_id=knowledge_entries[0].get("source_item_id"), request_id=request_id,
-            task_profile=task_profile, generated_body=matrix, generated_title=title)
+        return self.create_output(
+            kind="comparison",
+            title=supplied_title,
+            source_id=knowledge_entries[0].get("source_item_id"),
+            request_id=request_id,
+            task_profile=task_profile,
+            generated_body=matrix,
+            generated_title=title,
+            references=[
+                {"type": "knowledge_page", "id": e["id"]}
+                for e in knowledge_entries
+                if e.get("id")
+            ],
+        )
 
-    def diff_output_revisions(
-        self, output_id: str, *, from_revision_id: str, to_revision_id: str
-    ) -> list[dict[str, Any]]:
-        with self.connection() as db:
-            self._output(db, output_id)
-            r1 = db.execute(
-                "SELECT body_hash FROM output_revisions WHERE output_id=? AND revision_id=?",
-                (output_id, from_revision_id),
-            ).fetchone()
-            r2 = db.execute(
-                "SELECT body_hash FROM output_revisions WHERE output_id=? AND revision_id=?",
-                (output_id, to_revision_id),
-            ).fetchone()
-            if r1 is None or r2 is None:
-                raise WorkspaceError("对比版本不存在", 404)
-        a_lines = self.read_object(r1["body_hash"]).decode("utf-8").splitlines()
-        b_lines = self.read_object(r2["body_hash"]).decode("utf-8").splitlines()
+    @staticmethod
+    def _line_diff_rows(a_text: str, b_text: str) -> list[dict[str, Any]]:
+        a_lines = a_text.splitlines()
+        b_lines = b_text.splitlines()
         sm = difflib.SequenceMatcher(None, a_lines, b_lines)
         rows: list[dict[str, Any]] = []
         for tag, i1, i2, j1, j2 in sm.get_opcodes():
@@ -1359,6 +1668,61 @@ class WorkspaceStore:
                         }
                     )
         return rows
+
+    def diff_output_revisions(
+        self, output_id: str, *, from_revision_id: str, to_revision_id: str
+    ) -> list[dict[str, Any]]:
+        with self.connection() as db:
+            self._output(db, output_id)
+            r1 = db.execute(
+                "SELECT body_hash FROM output_revisions WHERE output_id=? AND revision_id=?",
+                (output_id, from_revision_id),
+            ).fetchone()
+            r2 = db.execute(
+                "SELECT body_hash FROM output_revisions WHERE output_id=? AND revision_id=?",
+                (output_id, to_revision_id),
+            ).fetchone()
+            if r1 is None or r2 is None:
+                raise WorkspaceError("对比版本不存在", 404)
+        a_text = self.read_object(r1["body_hash"]).decode("utf-8")
+        b_text = self.read_object(r2["body_hash"]).decode("utf-8")
+        return self._line_diff_rows(a_text, b_text)
+
+    def diff_output_revisions_structured(
+        self, output_id: str, *, from_revision_id: str, to_revision_id: str
+    ) -> dict[str, Any]:
+        with self.connection() as db:
+            self._output(db, output_id)
+            rev_rows = db.execute(
+                "SELECT revision_id, metadata, body_hash FROM output_revisions WHERE output_id=? ORDER BY rowid ASC",
+                (output_id,),
+            ).fetchall()
+        ver_map: dict[str, tuple[int, dict[str, Any], str]] = {}
+        for idx, row in enumerate(rev_rows):
+            ver_map[row["revision_id"]] = (idx + 1, json.loads(row["metadata"]), row["body_hash"])
+        if from_revision_id not in ver_map or to_revision_id not in ver_map:
+            raise WorkspaceError("对比版本不存在", 404)
+        ver_a, meta_a, hash_a = ver_map[from_revision_id]
+        ver_b, meta_b, hash_b = ver_map[to_revision_id]
+        text_a = self.read_object(hash_a).decode("utf-8")
+        text_b = self.read_object(hash_b).decode("utf-8")
+        structured = versiondiff.diff_texts(text_a, text_b)
+        structured["a"] = {
+            "revision_id": from_revision_id,
+            "version": f"v{ver_a}",
+            "title": meta_a.get("title") or "",
+            "updated_at": meta_a.get("updated_at") or "",
+        }
+        structured["b"] = {
+            "revision_id": to_revision_id,
+            "version": f"v{ver_b}",
+            "title": meta_b.get("title") or "",
+            "updated_at": meta_b.get("updated_at") or "",
+        }
+        return {
+            "rows": self._line_diff_rows(text_a, text_b),
+            "diff": structured,
+        }
 
     def delete_output_revisions(
         self, output_id: str, *, revision_ids: list[str]
@@ -1512,6 +1876,161 @@ class WorkspaceStore:
         target = self.get_figure_path(output_id, name)
         target.unlink()
         return {"deleted": target.name}
+
+    # ===== 公共图库：按分组管理的共享配图，可被任意文章引用插入 =====
+    # 物理目录 figures/_shared/<group_id>/；与文章专属目录（32 位 hex）天然隔离，
+    # _figure_dir 的 hex 校验保证文章级 API 无法越界访问公共图。
+    _SHARED_FIG_ROOT = "_shared"
+
+    def _shared_root(self) -> Path:
+        return self.root / "figures" / self._SHARED_FIG_ROOT
+
+    def _shared_group_dir(self, group_id: str) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{32}", group_id or ""):
+            raise WorkspaceError("配图分组标识无效", 422)
+        d = self._shared_root() / group_id
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    @staticmethod
+    def _shared_url(group_id: str, name: str) -> str:
+        from urllib.parse import quote
+
+        return f"/api/v1/figures/shared/{group_id}/{quote(name)}"
+
+    def list_figure_groups(self) -> list[dict[str, Any]]:
+        with self.connection() as db:
+            rows = db.execute("SELECT * FROM figure_groups ORDER BY created_at,name").fetchall()
+        out = []
+        for r in rows:
+            d = self._shared_root() / r["id"]
+            count = sum(1 for p in d.iterdir() if p.is_file() and not p.is_symlink()) if d.is_dir() else 0
+            out.append({"id": r["id"], "name": r["name"], "count": count})
+        return out
+
+    def create_figure_group(self, name: str) -> dict[str, Any]:
+        name = name.strip()
+        if not name or len(name) > 60:
+            raise WorkspaceError("分组名须为1至60字符", 422)
+        gid = _id()
+        with self.connection(write=True) as db:
+            if db.execute("SELECT 1 FROM figure_groups WHERE name=?", (name,)).fetchone():
+                raise WorkspaceError("同名配图分组已存在", 409)
+            db.execute("INSERT INTO figure_groups VALUES (?,?,?)", (gid, name, _now()))
+        self._shared_group_dir(gid)
+        return {"id": gid, "name": name, "count": 0}
+
+    def rename_figure_group(self, group_id: str, name: str) -> dict[str, Any]:
+        name = name.strip()
+        if not name or len(name) > 60:
+            raise WorkspaceError("分组名须为1至60字符", 422)
+        with self.connection(write=True) as db:
+            if db.execute("SELECT 1 FROM figure_groups WHERE id=?", (group_id,)).fetchone() is None:
+                raise WorkspaceError("配图分组不存在", 404)
+            db.execute("UPDATE figure_groups SET name=? WHERE id=?", (name, group_id))
+        return {"id": group_id, "name": name, "count": self._shared_count(group_id)}
+
+    def _shared_count(self, group_id: str) -> int:
+        d = self._shared_root() / group_id
+        return sum(1 for p in d.iterdir() if p.is_file() and not p.is_symlink()) if d.is_dir() else 0
+
+    def delete_figure_group(self, group_id: str, *, delete_files: bool = True) -> dict[str, Any]:
+        if not re.fullmatch(r"[0-9a-f]{32}", group_id or ""):
+            raise WorkspaceError("配图分组标识无效", 422)
+        with self.connection(write=True) as db:
+            if db.execute("SELECT 1 FROM figure_groups WHERE id=?", (group_id,)).fetchone() is None:
+                raise WorkspaceError("配图分组不存在", 404)
+            db.execute("DELETE FROM figure_groups WHERE id=?", (group_id,))
+        removed = 0
+        d = self._shared_root() / group_id
+        if delete_files and d.is_dir() and not d.is_symlink():
+            removed = self._shared_count(group_id)
+            shutil.rmtree(d, ignore_errors=True)
+        return {"deleted": group_id, "removed_files": removed}
+
+    def list_shared_figures(self, group_id: str | None = None) -> list[dict[str, Any]]:
+        """列出公共图；group_id 为空时返回全部分组的图（带 group_id/group_name）。"""
+        with self.connection() as db:
+            groups = {
+                r["id"]: r["name"]
+                for r in db.execute("SELECT id, name FROM figure_groups").fetchall()
+            }
+        out: list[dict[str, Any]] = []
+        targets = [group_id] if group_id else list(groups)
+        for gid in targets:
+            if gid not in groups:
+                raise WorkspaceError("配图分组不存在", 404)
+            d = self._shared_root() / gid
+            if not d.is_dir():
+                continue
+            for p in sorted(d.iterdir(), key=lambda x: x.stat().st_mtime if x.exists() else 0, reverse=True):
+                if p.is_file() and not p.is_symlink():
+                    out.append(
+                        {
+                            "name": p.name,
+                            "group_id": gid,
+                            "group_name": groups[gid],
+                            "path": self._shared_url(gid, p.name),
+                            "size": p.stat().st_size,
+                            "updated_at": _ts(p.stat().st_mtime),
+                        }
+                    )
+        return out
+
+    def save_shared_figure(self, group_id: str, *, filename: str, data: bytes) -> dict[str, Any]:
+        with self.connection() as db:
+            if db.execute("SELECT 1 FROM figure_groups WHERE id=?", (group_id,)).fetchone() is None:
+                raise WorkspaceError("配图分组不存在", 404)
+        if not data or len(data) > MAX_SOURCE_BYTES:
+            raise WorkspaceError("配图文件为空或超过 20 MiB 限制", 413)
+        raw_name = Path(filename.replace("\\", "/")).name
+        ext = Path(raw_name).suffix.lower()
+        if ext not in (".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif"):
+            raise WorkspaceError("仅支持 png/jpg/webp/svg/gif 图片格式", 422)
+        stem = Path(raw_name).stem
+        if not stem or stem.lower() in ("image", "blob", "pasted", "screenshot", "clipboard"):
+            fname = f"paste_{_now()[:19].replace(':', '').replace('-', '').replace('T', '_')}_{_id()[:4]}{ext}"
+        else:
+            clean = re.sub(r'[\\/:*?"<>|\s]+', "_", stem).strip("._")[:60] or "fig"
+            fname = f"{clean}{ext}"
+        d = self._shared_group_dir(group_id)
+        target = d / fname
+        if target.exists():
+            fname = f"{target.stem}_{_id()[:4]}{ext}"
+            target = d / fname
+        target.write_bytes(data)
+        return {
+            "name": fname,
+            "group_id": group_id,
+            "path": self._shared_url(group_id, fname),
+            "size": len(data),
+        }
+
+    def get_shared_figure_path(self, group_id: str, name: str) -> Path:
+        clean = Path(name.replace("\\", "/")).name
+        if not clean or clean in (".", ".."):
+            raise WorkspaceError("配图名称无效", 400)
+        d = self._shared_root() / group_id
+        target = d / clean
+        if not target.is_file() or target.is_symlink():
+            raise WorkspaceError("配图不存在", 404)
+        return target
+
+    def delete_shared_figures(self, group_id: str, names: list[str]) -> dict[str, Any]:
+        if not re.fullmatch(r"[0-9a-f]{32}", group_id or ""):
+            raise WorkspaceError("配图分组标识无效", 422)
+        deleted: list[str] = []
+        missing: list[str] = []
+        for n in names[:200]:
+            clean = Path(str(n).replace("\\", "/")).name
+            try:
+                target = self.get_shared_figure_path(group_id, clean)
+            except WorkspaceError:
+                missing.append(clean)
+                continue
+            target.unlink()
+            deleted.append(clean)
+        return {"deleted": deleted, "missing": missing}
 
     def list_output_chat(self, output_id: str) -> list[dict[str, Any]]:
         with self.connection() as db:

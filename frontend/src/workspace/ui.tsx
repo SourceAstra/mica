@@ -2,6 +2,24 @@ import { useEffect, useRef } from "react";
 import type { ReactNode } from "react";
 import { ArrowLeft, Home, Layers, X } from "lucide-react";
 
+export function MicaLogoMark({ size = 28, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 64 64"
+      width={size}
+      height={size}
+      fill="none"
+      aria-hidden="true"
+      className={className ? `mica-logo-mark ${className}` : "mica-logo-mark"}
+    >
+      <path d="M32 6 L57 20.5 L32 35 L7 20.5 Z" fill="var(--mica-logo-top, #2d8a65)" />
+      <path d="M13.98 27.95 L32 38.4 L50.02 27.95 L57 32 L32 46.5 L7 32 Z" fill="var(--mica-logo-mid, #1b5e43)" />
+      <path d="M13.98 39.45 L32 49.9 L50.02 39.45 L57 43.5 L32 58 L7 43.5 Z" fill="var(--mica-logo-bot, #0e2e22)" />
+    </svg>
+  );
+}
+
 export function Empty({ children }: { children: ReactNode }) {
   return <p className="workspace-empty">{children}</p>;
 }

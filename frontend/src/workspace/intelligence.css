@@ -44,7 +44,7 @@
   gap: 2px;
   min-width: 0;
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--field);
   padding-inline-end: 4px;
 }
@@ -55,7 +55,7 @@
   background: transparent;
   border: 0;
   padding-block: 7px;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
 .intelligence-search button {
@@ -78,14 +78,14 @@
   gap: 4px;
   min-width: 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 12.5px;
 }
 
 .intelligence-field :is(input, select) {
   width: 100%;
   min-width: 0;
   min-height: 42px;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
 .intelligence-views {
@@ -95,6 +95,20 @@
   gap: 3px;
 }
 
+.intelligence-stage-heading {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 2px;
+  font-size: 14px;
+  color: var(--v5-text);
+}
+
+.intelligence-stage-heading span {
+  font-size: 12.5px;
+  color: var(--v5-muted);
+}
+
 .intelligence-views button {
   display: inline-flex;
   align-items: baseline;
@@ -102,10 +116,10 @@
   min-height: 34px;
   padding: 6px 8px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: 8px;
   background: transparent;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 12.5px;
   white-space: nowrap;
 }
 
@@ -115,14 +129,14 @@
   min-height: 34px;
   padding: 6px 9px;
   border-radius: 8px;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
 .intelligence-views button[aria-pressed="true"] {
   border-color: var(--line);
   background: var(--soft);
   color: var(--green);
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .intelligence-views button:hover {
@@ -169,14 +183,14 @@
 .intelligence-group-title {
   margin: 0;
   font-size: 14px;
-  font-weight: 660;
+  font-weight: 600;
   color: var(--green);
 }
 
 .intelligence-group-count {
   margin-inline-start: auto;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 12.5px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -197,14 +211,16 @@
 }
 
 .intelligence-group-items {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  max-width: 960px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: stretch;
   padding-bottom: 14px;
 }
 
 .intelligence-article {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
   border: 1px solid var(--v5-line);
   border-inline-start: 3px solid var(--v5-line);
@@ -248,10 +264,10 @@
   align-items: center;
   gap: 4px;
   padding: 2px 8px;
-  border-radius: 999px;
+  border-radius: 6px;
   border: 1px solid transparent;
-  font-size: 11.5px;
-  font-weight: 650;
+  font-size: 11px;
+  font-weight: 600;
   white-space: nowrap;
 }
 
@@ -265,7 +281,7 @@
   background: var(--v5-subtle);
   color: var(--v5-muted);
   border-color: var(--v5-line);
-  font-weight: 550;
+  font-weight: 500;
 }
 
 .stage-badge.passed {
@@ -309,7 +325,7 @@
   align-items: center;
   gap: 6px 12px;
   color: var(--v5-muted);
-  font-size: 12px;
+  font-size: 12.5px;
 }
 
 .intelligence-article-meta time {
@@ -322,7 +338,7 @@
   margin: 2px 0 8px;
   color: var(--v5-text);
   font-size: clamp(16px, 1.8vw, 18.5px);
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1.42;
 }
 
@@ -332,23 +348,23 @@
 
 .intelligence-raw-excerpt {
   padding: 9px 12px;
-  border-radius: 9px;
+  border-radius: 10px;
   border: 1px dashed var(--v5-info-border);
   background: var(--v5-field);
-  margin: 4px 0 6px;
+  margin: 4px 0 10px;
 }
 
 .intelligence-raw-tag {
   display: block;
   font-size: 11px;
-  font-weight: 650;
+  font-weight: 600;
   color: var(--v5-info);
   margin-bottom: 4px;
 }
 
 .intelligence-raw-excerpt p {
   margin: 0;
-  font-size: 13.5px;
+  font-size: 14px;
   line-height: 1.6;
   color: var(--v5-text);
   display: -webkit-box;
@@ -365,7 +381,7 @@
   gap: 6px 10px;
   padding: 7px 11px;
   margin: 4px 0 9px;
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--v5-mica-soft);
   border: 1px solid var(--v5-mica-border);
 }
@@ -390,7 +406,7 @@
   gap: 6px 8px;
   padding: 7px 11px;
   margin: 2px 0 6px;
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--v5-danger-bg);
   border: 1px solid var(--v5-danger-border);
   font-size: 12.5px;
@@ -398,13 +414,13 @@
 }
 
 .intelligence-filter-box strong {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--v5-danger);
 }
 
 .intelligence-filtered-excerpt {
-  margin: 4px 0 6px;
-  font-size: 13px;
+  margin: 4px 0 10px;
+  font-size: 12.5px;
   line-height: 1.55;
   color: var(--v5-muted);
   display: -webkit-box;
@@ -416,7 +432,7 @@
 .intelligence-method {
   padding: 1px 6px;
   border: 1px solid var(--line);
-  border-radius: 5px;
+  border-radius: 6px;
 }
 
 .intelligence-method-model {
@@ -426,25 +442,25 @@
 
 .intelligence-article .intelligence-summary {
   max-width: 76ch;
-  margin: 9px 0 4px;
-  font-size: 15px;
+  margin: 9px 0 10px;
+  font-size: 14px;
   line-height: 1.75;
 }
 
 .intelligence-highlights {
   width: fit-content;
   max-width: min(100%, 75ch);
-  margin: 11px 0 2px;
+  margin: 11px 0 10px;
   padding: 8px 12px;
   background: var(--field);
   border-inline-start: 2px solid var(--green);
   color: var(--text);
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
 .intelligence-highlights strong {
   color: var(--green);
-  font-size: 12px;
+  font-size: 12.5px;
 }
 
 .intelligence-highlights ul {
@@ -454,7 +470,7 @@
 
 .intelligence-article-actions {
   row-gap: 6px;
-  margin-top: 10px;
+  margin-top: auto;
   padding-top: 9px;
   border-top: 1px solid var(--v5-line);
 }
@@ -466,7 +482,7 @@
   gap: 5px;
   min-height: 32px;
   color: var(--v5-mica-strong);
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
 .workspace-app .intelligence-link:hover {
@@ -477,7 +493,7 @@
 .intelligence-basis {
   margin-top: 3px;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
 .intelligence-basis summary {
@@ -503,12 +519,11 @@
   transform: rotate(180deg);
 }
 
-.intelligence-basis dl,
-.intelligence-basis blockquote {
+.intelligence-basis dl {
   max-width: 78ch;
   margin: 5px 0 0;
   padding: 8px 12px;
-  border-radius: 7px;
+  border-radius: 8px;
   background: var(--field);
 }
 
@@ -520,11 +535,10 @@
 }
 
 .intelligence-basis dt {
-  font-weight: 580;
+  font-weight: 500;
 }
 
-.intelligence-basis dd,
-.intelligence-basis p {
+.intelligence-basis dd {
   margin: 0;
   color: var(--text);
 }
@@ -545,6 +559,12 @@
 .intelligence-more,
 .intelligence-reader > .workspace-error {
   margin: 14px clamp(14px, 3vw, 26px);
+}
+
+@media (max-width: 1160px) {
+  .intelligence-group-items {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 @media (max-width: 600px) {

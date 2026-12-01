@@ -1,14 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowUpRight, CheckSquare, Layers, Search, Sparkles, X } from "lucide-react";
 import { api, message } from "./api";
-import type { Output, RelatedDoc } from "./types";
+import type { CreationRefItem } from "./CreateOutputModal";
+import type { RelatedDoc } from "./types";
 
 export type ThemeSynthesisPayload = {
   pageIds: string[];
   itemIds: string[];
+  refs?: CreationRefItem[];
   defaultTitle: string;
   defaultInstructions: string;
   docType: "tech_doc" | "wechat_article" | "comparison";
+  prefill?: boolean;
+  prefillId?: string;
 };
 
 const TIER_LABELS: Record<RelatedDoc["trust_tier"], { label: string; tone: string }> = {
@@ -52,7 +56,6 @@ export function RelatedDocsPanel({
   docTitle,
   openItemId,
   openKnowledge,
-  openOutput,
   onChanged,
   onSynthesizeWithTheme,
   limit = 36,
@@ -63,9 +66,8 @@ export function RelatedDocsPanel({
   docTitle: string;
   openItemId: (itemId: string) => void;
   openKnowledge: (pageId: string) => void;
-  openOutput: (output: Output) => void;
   onChanged?: () => void;
-  onSynthesizeWithTheme?: (payload: ThemeSynthesisPayload) => void;
+  onSynthesizeWithTheme: (payload: ThemeSynthesisPayload) => void;
   limit?: number;
   compact?: boolean;
 }) {
@@ -74,8 +76,8 @@ export function RelatedDocsPanel({
   const [filterText, setFilterText] = useState("");
   const [activeConcept, setActiveConcept] = useState("");
   const [docType, setDocType] = useState<"tech_doc" | "wechat_article" | "comparison">("tech_doc");
+  const [useAsDraft, setUseAsDraft] = useState(true);
   const [loading, setLoading] = useState(true);
-  const [synthBusy, setSynthBusy] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -163,56 +165,60 @@ export function RelatedDocsPanel({
     }
   };
 
-  const launchSynthesis = async () => {
-    if (synthBusy) return;
+  const launchSynthesis = () => {
     const pageIds: string[] = [];
     const itemIds: string[] = [];
+    const refs: CreationRefItem[] = [
+      {
+        type: targetType,
+        id: targetId,
+        title: docTitle,
+      },
+    ];
     if (targetType === "knowledge_page") pageIds.push(targetId);
     else itemIds.push(targetId);
 
     for (const k of selected) {
       const [dt, did] = k.split(":");
-      if (dt === "knowledge_page" && !pageIds.includes(did)) pageIds.push(did);
-      if (dt === "item" && !itemIds.includes(did)) itemIds.push(did);
+      if (dt === "knowledge_page" && !pageIds.includes(did)) {
+        pageIds.push(did);
+        const found = docs.find((d) => d.target_type === "knowledge_page" && d.id === did);
+        refs.push({
+          type: "knowledge_page",
+          id: did,
+          title: found?.title || did,
+          domain: found?.domain,
+          trust_tier: found?.trust_tier,
+        });
+      }
+      if (dt === "item" && !itemIds.includes(did)) {
+        itemIds.push(did);
+        const found = docs.find((d) => d.target_type === "item" && d.id === did);
+        refs.push({
+          type: "item",
+          id: did,
+          title: found?.title || did,
+          domain: found?.domain,
+          trust_tier: found?.trust_tier,
+        });
+      }
     }
 
     const defaultInstructions = selected.length
       ? `以《${docTitle}》为核心主题与论述主线，充分融合并吸收所选 ${selected.length} 篇关联文章中的关键论据、技术参数与对比视角进行系统化深度创作。`
       : `以《${docTitle}》为核心主题进行深度扩展与结构化技术创作。`;
 
-    if (onSynthesizeWithTheme) {
-      onSynthesizeWithTheme({
-        pageIds,
-        itemIds,
-        defaultTitle: docTitle,
-        defaultInstructions,
-        docType,
-      });
-      return;
-    }
-
-    setSynthBusy(true);
-    setError("");
-    try {
-      const res = await api<{ output: Output }>("/studio/synthesize", {
-        method: "POST",
-        timeoutMs: 180000,
-        body: JSON.stringify({
-          page_ids: pageIds,
-          item_ids: itemIds,
-          doc_type: docType,
-          title: docTitle,
-          instructions: defaultInstructions,
-          request_id: crypto.randomUUID(),
-        }),
-      });
-      onChanged?.();
-      openOutput(res.output);
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setSynthBusy(false);
-    }
+    onChanged?.();
+    onSynthesizeWithTheme({
+      pageIds,
+      itemIds,
+      refs,
+      defaultTitle: docTitle,
+      defaultInstructions,
+      docType,
+      prefill: useAsDraft,
+      prefillId: targetId,
+    });
   };
 
   const controlsBlock = (
@@ -224,7 +230,7 @@ export function RelatedDocsPanel({
           </strong>
         </div>
       )}
-      <p className="workspace-note" style={{ margin: 0, fontSize: 12 }}>
+      <p className="workspace-note" style={{ margin: 0, fontSize: 12.5 }}>
         跨专栏聚合关联资料（共命中 {docs.length} 篇）。勾选后可直接以当前主文为主题带入工坊创作。
       </p>
 
@@ -273,7 +279,7 @@ export function RelatedDocsPanel({
       )}
 
       <div className="v5-related-toolbar">
-        <span className="workspace-note" style={{ margin: 0, fontSize: 11.5 }}>
+        <span className="workspace-note" style={{ margin: 0, fontSize: 11 }}>
           显示 {visibleDocs.length} 篇 · 已选 <strong>{selected.length}</strong> 篇
         </span>
         <div className="v5-related-toolbtns">
@@ -337,7 +343,7 @@ export function RelatedDocsPanel({
                     textAlign: "left",
                     padding: 0,
                     whiteSpace: "normal",
-                    fontWeight: 670,
+                    fontWeight: 600,
                     fontSize: 12.5,
                     lineHeight: 1.4,
                   }}
@@ -352,7 +358,7 @@ export function RelatedDocsPanel({
                   {d.trust_tier !== "archived_vault" && (
                     <span className={`v5-badge ${tierMeta.tone}`}>{tierMeta.label}</span>
                   )}
-                  <span className="v5-badge mica">{d.reason}</span>
+                  <span className="v5-badge neutral">{d.reason}</span>
                   <span className="v5-badge neutral">{d.domain}</span>
                 </div>
                 {d.summary && (
@@ -374,7 +380,7 @@ export function RelatedDocsPanel({
         <strong>主文主题：</strong>
         <span>{docTitle}</span>
       </div>
-      <div className="workspace-note" style={{ margin: "2px 0 6px", fontSize: 11.5 }}>
+      <div className="workspace-note" style={{ margin: "2px 0 6px", fontSize: 11 }}>
         {selected.length
           ? `主文 + 已选 ${selected.length} 篇关联文章协同创作`
           : "可直接以主文创作，或先勾选上方关联文章作为论据补充"}
@@ -392,7 +398,7 @@ export function RelatedDocsPanel({
             background: "var(--v5-field)",
             color: "var(--v5-text)",
             padding: "5px 8px",
-            fontSize: 12,
+            fontSize: 12.5,
           }}
         >
           <option value="tech_doc">团队技术分享文档</option>
@@ -402,15 +408,26 @@ export function RelatedDocsPanel({
         <button
           type="button"
           className="v5-btn primary"
-          disabled={synthBusy}
-          onClick={() => void launchSynthesis()}
+          onClick={() => launchSynthesis()}
         >
           <Sparkles size={13} aria-hidden="true" />{" "}
-          {synthBusy
-            ? "正在融合…"
-            : `以本文为主题创作 (${1 + selected.length} 篇)`}
+          进入创作平台 ({1 + selected.length} 篇)
         </button>
       </div>
+      <label
+        style={{
+          display: "inline-flex", alignItems: "center", gap: 5,
+          fontSize: 12.5, color: "var(--v5-text)", margin: "4px 0 0",
+        }}
+        title="开启后草稿正文直接预填主文内容，进编辑器即可在其上修改"
+      >
+        <input
+          type="checkbox"
+          checked={useAsDraft}
+          onChange={(e) => setUseAsDraft(e.target.checked)}
+        />
+        以主文为底稿（进入后直接在原文上修改）
+      </label>
     </div>
   );
 

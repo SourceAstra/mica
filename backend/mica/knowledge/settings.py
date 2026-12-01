@@ -9,12 +9,15 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
+import sqlite3
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -22,8 +25,11 @@ import httpx
 
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
-from . import budgets
+from . import budgets, model_usage
+from . import runlog
 from .output_language import DEFAULT as DEFAULT_OUTPUT_LANGUAGE, OPTIONS as OUTPUT_LANGUAGES, instruction as language_instruction, read_value as read_language_value, template_words
+
+LOGGER = logging.getLogger(__name__)
 
 PROVIDER_PRESETS: list[dict[str, str]] = [
     {
@@ -198,6 +204,16 @@ def _tavily_failover_reason(status_code: int, body_text: str) -> tuple[bool, boo
     return False, False, f"Tavily HTTP {status_code}: {(body_text or '')[:180]}"
 DEFAULT_AUTONOMY = {
     "mode": "auto_default",
+}
+# 创作台专属渠道配置：演讲 PPT 经 NotebookLM（notebooklm-py CLI）按需生成，不改写正文。
+DEFAULT_STUDIO_CHANNELS = {
+    "ppt": {
+        "enabled": False,
+        "format": "pptx",  # pptx | pdf
+        "style": "detailed",  # detailed | presenter
+        "prompt": "",  # 自定义生成提示词；留空用 NotebookLM 默认
+        "auto_delete_notebook": True,
+    },
 }
 DEFAULT_WECHAT_MP = {
     "enabled": False,
@@ -423,10 +439,126 @@ def _extract_model_ids(payload: Any) -> list[str]:
 
 
 class SettingsStore:
+    # 应用模型路由：每个应用可绑定一组有序模型池与独立推理/装箱参数；未配置的应用沿用全局默认模型。
+    MODEL_APPS = {
+        "collection": "信息采集（AI 寻源推荐与知识源拓展）",
+        "screening": "信息处理（情报预处理、摘要提纯与信号聚簇）",
+        "reading": "精读伴读（技术伴读、追问、资料简报与问答）",
+        "writing": "工坊写作（多文档融合创作、专题深挖与画像提炼）",
+    }
+
+    DEFAULT_APP_CONFIGS: dict[str, dict[str, Any]] = {
+        "collection": {
+            "thinking": "default",
+            "reasoning_effort": "default",
+            "retries": 1,
+            "max_output_tokens": 4096,
+            "timeout_seconds": 120,
+            "max_input_tokens": 32000,
+            "max_item_chars": 8000,
+            "workers": 1,
+        },
+        "screening": {
+            "thinking": "off",
+            "reasoning_effort": "default",
+            "retries": 1,
+            "max_output_tokens": 8192,
+            "timeout_seconds": 120,
+            "max_input_tokens": 64000,
+            "max_item_chars": 4000,
+            "workers": 1,
+        },
+        "reading": {
+            "thinking": "default",
+            "reasoning_effort": "default",
+            "retries": 1,
+            "max_output_tokens": 16000,
+            "timeout_seconds": 180,
+            "max_input_tokens": 64000,
+            "max_item_chars": 40000,
+            "workers": 1,
+        },
+        "writing": {
+            "thinking": "default",
+            "reasoning_effort": "default",
+            "retries": 1,
+            "max_output_tokens": 16000,
+            "timeout_seconds": 180,
+            "max_input_tokens": 64000,
+            "max_item_chars": 24000,
+            "workers": 1,
+        },
+    }
+
+    @classmethod
+    def _normalize_app_configs(
+        cls,
+        raw_configs: Any,
+        legacy_workers: Any = None,
+    ) -> dict[str, dict[str, Any]]:
+        configs: dict[str, dict[str, Any]] = {}
+        raw_map = raw_configs if isinstance(raw_configs, dict) else {}
+        legacy_map = legacy_workers if isinstance(legacy_workers, dict) else {}
+        for app, defaults in cls.DEFAULT_APP_CONFIGS.items():
+            src = raw_map.get(app) if isinstance(raw_map.get(app), dict) else {}
+            thinking = str(src.get("thinking") or defaults["thinking"]).strip().lower()
+            if thinking not in ("default", "off", "on"):
+                thinking = defaults["thinking"]
+            effort = str(src.get("reasoning_effort") or defaults["reasoning_effort"]).strip().lower()
+            if effort not in ("default", "low", "medium", "high"):
+                effort = defaults["reasoning_effort"]
+
+            def _clamp_int(val: Any, fallback: int, lo: int, hi: int, *, allow_zero: bool = False) -> int:
+                try:
+                    n = int(val)
+                except (TypeError, ValueError):
+                    return fallback
+                if allow_zero and n == 0:
+                    return 0
+                return max(lo, min(n, hi))
+
+            workers_src = src.get("workers") if "workers" in src else legacy_map.get(app, defaults["workers"])
+            configs[app] = {
+                "thinking": thinking,
+                "reasoning_effort": effort,
+                "retries": _clamp_int(src.get("retries", defaults["retries"]), defaults["retries"], 0, 3),
+                "max_output_tokens": _clamp_int(
+                    src.get("max_output_tokens", defaults["max_output_tokens"]),
+                    defaults["max_output_tokens"],
+                    256,
+                    65536,
+                    allow_zero=True,
+                ),
+                "timeout_seconds": _clamp_int(
+                    src.get("timeout_seconds", defaults["timeout_seconds"]),
+                    defaults["timeout_seconds"],
+                    10,
+                    600,
+                    allow_zero=True,
+                ),
+                "max_input_tokens": _clamp_int(
+                    src.get("max_input_tokens", defaults["max_input_tokens"]),
+                    defaults["max_input_tokens"],
+                    4000,
+                    256000,
+                ),
+                "max_item_chars": _clamp_int(
+                    src.get("max_item_chars", defaults["max_item_chars"]),
+                    defaults["max_item_chars"],
+                    500,
+                    120000,
+                ),
+                "workers": _clamp_int(workers_src, defaults["workers"], 1, 8),
+            }
+        return configs
+
     def __init__(self, workspace: WorkspaceStore):
         self.workspace = workspace
         self.secrets_path = workspace.root / ".secrets.json"
         self.env_file = workspace.root.parent / "config" / "secrets.env"
+        self._pool_lock = threading.Lock()
+        self._pool_rr: dict[str, int] = {}
+        self._pool_inflight: dict[str, int] = {}
 
     def open(self) -> None:
         self._load_env_file()
@@ -461,6 +593,7 @@ class SettingsStore:
                 )"""
             )
             db.execute(budgets.FEED_BUDGET_TABLE)
+            db.execute(model_usage.SCHEMA)
             db.execute(
                 """CREATE TABLE IF NOT EXISTS tavily_key_pool_state (
                     fingerprint TEXT PRIMARY KEY,
@@ -480,6 +613,7 @@ class SettingsStore:
                 ("domain_prompts", DEFAULT_DOMAIN_PROMPTS),
                 ("output_language", DEFAULT_OUTPUT_LANGUAGE),
                 ("wechat_mp", DEFAULT_WECHAT_MP),
+                ("studio_channels", DEFAULT_STUDIO_CHANNELS),
             ):
                 db.execute(
                     "INSERT OR IGNORE INTO workspace_settings VALUES (?,?,?,?)",
@@ -669,9 +803,22 @@ class SettingsStore:
                     "api_key_masked": mask_secret_value(raw_val),
                 }
             )
+        known = {m["uid"] for m in models}
+        apps = {
+            app: [u for u in (pool.get("apps") or {}).get(app, []) if u in known]
+            for app in self.MODEL_APPS
+            if app in (pool.get("apps") or {})
+        }
+        app_configs = self._normalize_app_configs(
+            pool.get("app_configs"), pool.get("app_workers")
+        )
         return {
             "models": models,
             "active_model_uid": pool.get("active_model_uid", ""),
+            "apps": apps,
+            "app_labels": self.MODEL_APPS,
+            "app_configs": app_configs,
+            "app_workers": {"screening": app_configs["screening"]["workers"]},
             "revision_id": record["revision_id"],
             "presets": PROVIDER_PRESETS,
             "available_envs": self.available_env_keys(),
@@ -769,12 +916,44 @@ class SettingsStore:
                 if key or (model["api_key_env"] and slot in secrets):
                     changes[slot] = key
 
+            seen_aliases: set[str] = set()
+            for model in cleaned:
+                if not model["enabled"]:
+                    continue
+                display = (model.get("label") or model["model_id"]).strip()
+                norm = display.lower()
+                if norm in seen_aliases:
+                    raise WorkspaceError(
+                        f"模型别名「{display}」重复，请为不同密钥的模型设置唯一别名", 422
+                    )
+                seen_aliases.add(norm)
+
             chosen = next((m for m in cleaned if m["enabled"] and m["uid"] == active_uid), None)
             chosen = chosen or next((m for m in cleaned if m["enabled"]), None)
             active_uid = chosen["uid"] if chosen else ""
+            # 应用模型路由：只保留指向现存模型的有序池，丢弃停用/删除造成的悬空引用。
+            raw_apps = body.get("apps")
+            apps: dict[str, list[str]] = {}
+            if isinstance(raw_apps, dict):
+                saved_ids = {m["uid"] for m in cleaned}
+                for app, uids in raw_apps.items():
+                    if app not in self.MODEL_APPS or not isinstance(uids, list):
+                        continue
+                    ordered: list[str] = []
+                    for uid in uids:
+                        uid = str(uid).strip()
+                        if uid in saved_ids and uid not in ordered:
+                            ordered.append(uid)
+                    if ordered:
+                        apps[app] = ordered[:16]
+            app_configs = self._normalize_app_configs(
+                body.get("app_configs"), body.get("app_workers")
+            )
+            app_workers = {"screening": app_configs["screening"]["workers"]}
             db.execute(
                 "INSERT OR REPLACE INTO workspace_settings VALUES ('model_pool',?,?,?)",
-                (_json({"models": cleaned, "active_model_uid": active_uid}), _id(), _now()),
+                (_json({"models": cleaned, "active_model_uid": active_uid, "apps": apps,
+                        "app_configs": app_configs, "app_workers": app_workers}), _id(), _now()),
             )
             # 同步更新基础 model 视图配置，保持单一真实源联动
             if chosen:
@@ -932,8 +1111,8 @@ class SettingsStore:
                 "error": str(exc),
             }
 
-    @staticmethod
-    def _invoke_chat(
+    def _prepare_chat_request(
+        self,
         *,
         base_url: str,
         protocol: str,
@@ -942,43 +1121,22 @@ class SettingsStore:
         system: str,
         messages: list[dict[str, str]],
         max_tokens: int = 4096,
-        timeout: int = 120,
-    ) -> str:
+        thinking: str = "default",
+        reasoning_effort: str = "default",
+    ) -> tuple[str, str, dict[str, str], dict[str, Any]]:
         url = base_url.rstrip("/")
-        with _build_http_client(float(timeout), target_url=url) as client:
-            if protocol == "anthropic":
-                endpoint = (
-                    url
-                    if url.endswith("/messages")
-                    else (f"{url}/messages" if url.endswith("/v1") else f"{url}/v1/messages")
-                )
-                resp = client.post(
-                    endpoint,
-                    headers={
-                        "x-api-key": api_key,
-                        "anthropic-version": "2023-06-01",
-                        "content-type": "application/json",
-                    },
-                    json={
-                        "model": model_id,
-                        "max_tokens": max_tokens,
-                        "system": system,
-                        "messages": messages,
-                    },
-                )
-                if resp.status_code >= 400:
-                    raise WorkspaceError(
-                        f"模型请求失败 (HTTP {resp.status_code})：{resp.text[:240]}",
-                        502,
-                    )
-                data = resp.json()
-                parts = [
-                    blk.get("text", "")
-                    for blk in data.get("content", [])
-                    if isinstance(blk, dict) and blk.get("type") == "text"
-                ]
-                return "".join(parts).strip()
-
+        headers = {"Content-Type": "application/json"}
+        payload: dict[str, Any] = {"model": model_id, "max_tokens": max_tokens}
+        if protocol == "anthropic":
+            endpoint = url if url.endswith("/messages") else (f"{url}/messages" if url.endswith("/v1") else f"{url}/v1/messages")
+            headers.update({"x-api-key": api_key, "anthropic-version": "2023-06-01"})
+            payload.update(system=system, messages=messages)
+            if thinking == "off":
+                payload["thinking"] = {"type": "disabled"}
+            elif thinking == "on" and max_tokens >= 2048:
+                budget = min(max(1024, max_tokens // 2), max_tokens - 512)
+                payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+        else:
             endpoint = (
                 url
                 if url.endswith("/chat/completions")
@@ -988,84 +1146,512 @@ class SettingsStore:
                     else f"{url}/chat/completions"
                 )
             )
-            headers = {"Content-Type": "application/json"}
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
-            resp = client.post(
-                endpoint,
-                headers=headers,
-                json={
-                    "model": model_id,
-                    "messages": [{"role": "system", "content": system}, *messages],
-                    "max_tokens": max_tokens,
-                },
+            payload["messages"] = [{"role": "system", "content": system}, *messages]
+            if protocol == "ollama":
+                if thinking == "off":
+                    payload["think"] = False
+                elif thinking == "on":
+                    payload["think"] = True
+            else:
+                if "bigmodel.cn" in url.lower():
+                    if thinking == "off":
+                        payload["thinking"] = {"type": "disabled"}
+                    elif thinking == "on":
+                        payload["thinking"] = {"type": "enabled"}
+                if thinking != "off" and reasoning_effort in ("low", "medium", "high"):
+                    payload["reasoning_effort"] = reasoning_effort
+        return url, endpoint, headers, payload
+
+    @staticmethod
+    def _extract_nonstream_reply(protocol: str, data: Any) -> str:
+        if not isinstance(data, dict):
+            return ""
+        if protocol == "anthropic":
+            return "".join(
+                block.get("text", "")
+                for block in data.get("content", [])
+                if isinstance(block, dict) and block.get("type") == "text"
+            ).strip()
+        choice = (data.get("choices") or [{}])[0]
+        msg = choice.get("message") or {}
+        return str(msg.get("content") or "").strip()
+
+    def _record_usage_safe(self, *, day: str, model_id: str, protocol: str, usage: Any) -> None:
+        if isinstance(usage, dict):
+            try:
+                used_in, used_out = model_usage._tokens(protocol, usage)
+            except Exception:
+                used_in = used_out = None
+            runlog.log("LLM", "TOKENS", "", model=model_id,
+                       tokens=f"{used_in if used_in is not None else '?'}/{used_out if used_out is not None else '?'}")
+        try:
+            model_usage.record(
+                self.workspace,
+                day=day,
+                model_id=model_id,
+                protocol=protocol,
+                usage=usage if isinstance(usage, dict) else None,
             )
-            if resp.status_code >= 400:
+        except sqlite3.Error as exc:
+            LOGGER.warning("模型 Token 用量写入失败（%s）", type(exc).__name__)
+
+    def _invoke_chat(
+        self,
+        *,
+        base_url: str,
+        protocol: str,
+        model_id: str,
+        api_key: str,
+        system: str,
+        messages: list[dict[str, str]],
+        max_tokens: int = 4096,
+        timeout: int = 120,
+        thinking: str = "default",
+        reasoning_effort: str = "default",
+        usage_result: dict[str, Any] | None = None,
+        max_payload_bytes: int = 0,
+    ) -> str:
+        url, endpoint, headers, payload = self._prepare_chat_request(
+            base_url=base_url,
+            protocol=protocol,
+            model_id=model_id,
+            api_key=api_key,
+            system=system,
+            messages=messages,
+            max_tokens=max_tokens,
+            thinking=thinking,
+            reasoning_effort=reasoning_effort,
+        )
+        if max_payload_bytes:
+            # ASCII 转义及默认分隔符比传输 JSON 更保守；这不是供应商 tokenizer 的物理上界。
+            estimated = len(json.dumps(payload, ensure_ascii=True).encode("utf-8"))
+            if estimated > max_payload_bytes:
+                raise WorkspaceError("睡梦复盘输入超过封装字节预算", 422)
+            if usage_result is not None:
+                usage_result["estimated_input_tokens"] = estimated
+        data = None
+        day = _now()[:10]
+        try:
+            with _build_http_client(float(timeout), target_url=url) as client:
+                resp = client.post(endpoint, headers=headers, json=payload)
+                if resp.status_code >= 400:
+                    raise WorkspaceError(
+                        f"模型请求失败 (HTTP {resp.status_code})：{resp.text[:240]}", 502
+                    )
+                data = resp.json()
+                if usage_result is not None:
+                    used_in, used_out = model_usage._tokens(
+                        protocol, data.get("usage") if isinstance(data, dict) else None
+                    )
+                    usage_result.update(input_tokens=used_in, output_tokens=used_out)
+        finally:
+            self._record_usage_safe(
+                day=day,
+                model_id=model_id,
+                protocol=protocol,
+                usage=data.get("usage") if isinstance(data, dict) else None,
+            )
+        return self._extract_nonstream_reply(protocol, data)
+
+    def _invoke_chat_stream(
+        self,
+        *,
+        base_url: str,
+        protocol: str,
+        model_id: str,
+        api_key: str,
+        system: str,
+        messages: list[dict[str, str]],
+        max_tokens: int = 4096,
+        timeout: int = 120,
+        thinking: str = "default",
+        reasoning_effort: str = "default",
+    ) -> Iterator[str]:
+        url, endpoint, headers, payload = self._prepare_chat_request(
+            base_url=base_url,
+            protocol=protocol,
+            model_id=model_id,
+            api_key=api_key,
+            system=system,
+            messages=messages,
+            max_tokens=max_tokens,
+            thinking=thinking,
+            reasoning_effort=reasoning_effort,
+        )
+        stream_payload = {**payload, "stream": True}
+        day = _now()[:10]
+        usage_acc: dict[str, Any] = {}
+        try:
+            with _build_http_client(float(timeout), target_url=url) as client:
+                with client.stream("POST", endpoint, headers=headers, json=stream_payload) as resp:
+                    if resp.status_code >= 400:
+                        err_text = resp.read().decode("utf-8", errors="replace")
+                        raise WorkspaceError(
+                            f"模型请求失败 (HTTP {resp.status_code})：{err_text[:240]}", 502
+                        )
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if "application/json" in ctype:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        if isinstance(data, dict) and isinstance(data.get("usage"), dict):
+                            usage_acc.update(data["usage"])
+                        full = self._extract_nonstream_reply(protocol, data)
+                        if full:
+                            yield full
+                        return
+                    for raw_line in resp.iter_lines():
+                        line = raw_line.strip()
+                        if not line or line.startswith(":"):
+                            continue
+                        if line.startswith("event:"):
+                            continue
+                        if line.startswith("data:"):
+                            line = line[5:].strip()
+                        if not line or line == "[DONE]":
+                            continue
+                        try:
+                            event = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(event, dict):
+                            continue
+                        if protocol == "anthropic":
+                            ev_type = event.get("type")
+                            if ev_type == "message_start":
+                                msg_usage = (event.get("message") or {}).get("usage")
+                                if isinstance(msg_usage, dict):
+                                    usage_acc.update(msg_usage)
+                            elif ev_type == "message_delta":
+                                delta_usage = event.get("usage")
+                                if isinstance(delta_usage, dict):
+                                    usage_acc.update(delta_usage)
+                            elif ev_type == "content_block_delta":
+                                delta = event.get("delta") or {}
+                                if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                                    if delta["text"]:
+                                        yield delta["text"]
+                            elif ev_type == "error":
+                                err = event.get("error") or {}
+                                raise WorkspaceError(f"模型流式返回错误：{err.get('message') or '未知错误'}", 502)
+                        else:
+                            if isinstance(event.get("usage"), dict):
+                                usage_acc.update(event["usage"])
+                            choices = event.get("choices")
+                            if isinstance(choices, list) and choices:
+                                delta = (choices[0] or {}).get("delta") or {}
+                                piece = delta.get("content")
+                                if isinstance(piece, str) and piece:
+                                    yield piece
+                                else:
+                                    msg = (choices[0] or {}).get("message") or {}
+                                    if isinstance(msg.get("content"), str) and msg["content"]:
+                                        yield msg["content"]
+                            elif isinstance((event.get("message") or {}).get("content"), str):
+                                piece = event["message"]["content"]
+                                if piece:
+                                    yield piece
+        finally:
+            self._record_usage_safe(
+                day=day,
+                model_id=model_id,
+                protocol=protocol,
+                usage=usage_acc or None,
+            )
+
+    def _app_pool(self, pool: dict[str, Any], app: str, enabled: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """解析应用绑定的模型池；轮询起点递进并按在途请求数均衡（参考 lode 的阶段模型池）。"""
+        uids = (pool.get("apps") or {}).get(app) or []
+        by_uid = {m["uid"]: m for m in enabled}
+        models = [by_uid[u] for u in uids if u in by_uid]
+        if len(models) <= 1:
+            return models
+        with self._pool_lock:
+            offset = self._pool_rr.get(app, 0) % len(models)
+            self._pool_rr[app] = self._pool_rr.get(app, 0) + 1
+        rotated = models[offset:] + models[:offset]
+        return sorted(rotated, key=lambda m: self._pool_inflight.get(m["uid"], 0))
+
+    def _resolve_pool_candidates(
+        self,
+        *,
+        model_uid: str = "",
+        app: str = "",
+        has_local_only: bool = False,
+        strict_model: bool = False,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
+        pool = self.get_model_pool()
+        enabled = [m for m in pool["models"] if m.get("enabled")]
+        specified = next((m for m in enabled if m["uid"] == model_uid), None) if model_uid else None
+        if model_uid and strict_model and specified is None:
+            raise WorkspaceError("指定模型已停用或删除，请重新选择阶段模型", 409)
+        # 显式指定的模型优先；非严格模式下失败可继续切换到该应用绑定的模型池。
+        candidates: list[dict[str, Any]] = []
+        if specified is not None:
+            candidates.append(specified)
+        if not strict_model and app in self.MODEL_APPS:
+            candidates.extend(
+                m for m in self._app_pool(pool, app, enabled) if m not in candidates
+            )
+        if not candidates and pool.get("active_model_uid"):
+            chosen = next(
+                (m for m in enabled if m["uid"] == pool["active_model_uid"]), None
+            )
+            if chosen is not None:
+                candidates.append(chosen)
+        if not candidates and enabled:
+            candidates.append(enabled[0])
+        if not candidates:
+            raise WorkspaceError(
+                "尚未配置可用的启用模型，请前往设置 → 模型与预算中导入并启用模型。",
+                409,
+            )
+        if has_local_only:
+            candidates = [m for m in candidates if m.get("is_private_boundary")]
+            if not candidates:
                 raise WorkspaceError(
-                    f"模型请求失败 (HTTP {resp.status_code})：{resp.text[:240]}", 502
+                    "P01 隐私拦截：当前文稿关联了 local_only 本地私有资料或约束，"
+                    "候选模型均未标记为私有执行边界（可在模型池勾选「私有边界」或使用本地模型）。",
+                    403,
                 )
-            data = resp.json()
-            choice = (data.get("choices") or [{}])[0]
-            msg = choice.get("message") or {}
-            return str(msg.get("content") or "").strip()
+        policy = self.get_output_language()["value"]
+        app_cfg = (pool.get("app_configs") or {}).get(app, {}) if app in self.MODEL_APPS else {}
+        return candidates, policy, app_cfg
+
+    def invoke_bounded_review(
+        self,
+        *,
+        system: str,
+        messages: list[dict[str, str]],
+        max_input_tokens: int,
+        max_output_tokens: int,
+    ) -> dict[str, Any]:
+        """一次筛选模型调用；输入预算用完整请求 JSON 字节保守估算，非实际 Token 保证。"""
+        if not 0 < max_input_tokens <= 3000 or not 0 < max_output_tokens <= 500:
+            raise WorkspaceError("睡梦复盘预算必须为输入 1–3000、输出 1–500", 422)
+        candidates, policy, app_cfg = self._resolve_pool_candidates(app="screening")
+        chosen = candidates[0]
+        key = self._resolve_key(api_key_env=chosen.get("api_key_env", ""), existing_uid=chosen["uid"])
+        if chosen["protocol"] != "ollama" and not key:
+            raise WorkspaceError(f"模型 {chosen['uid']} 缺少可用 API Key", 409)
+        language = "the article's language" if policy["language"] == "source" else policy["language"]
+        system += f"\nWrite reasons in {language}. Keep original technical terms in searches."
+        # 在消费日预算之前核验封装；_invoke_chat 在 POST 前用同一 payload 再次守门。
+        _, _, _, payload = self._prepare_chat_request(
+            base_url=chosen["base_url"], protocol=chosen["protocol"],
+            model_id=chosen["model_id"], api_key=key, system=system, messages=messages,
+            max_tokens=max_output_tokens, thinking="off",
+        )
+        if len(json.dumps(payload, ensure_ascii=True).encode("utf-8")) > max_input_tokens:
+            raise WorkspaceError("睡梦复盘输入超过封装字节预算", 422)
+        self.consume_budget("model", 1)
+        result: dict[str, Any] = {"model_uid": chosen["uid"], "input_tokens": None, "output_tokens": None}
+        with self._pool_lock:
+            self._pool_inflight[chosen["uid"]] = self._pool_inflight.get(chosen["uid"], 0) + 1
+        try:
+            result["reply"] = self._invoke_chat(
+                base_url=chosen["base_url"], protocol=chosen["protocol"],
+                model_id=chosen["model_id"], api_key=key, system=system, messages=messages,
+                max_tokens=max_output_tokens,
+                timeout=int(app_cfg.get("timeout_seconds") or 0) or chosen["timeout_seconds"],
+                thinking="off", usage_result=result, max_payload_bytes=max_input_tokens,
+            )
+        finally:
+            with self._pool_lock:
+                self._pool_inflight[chosen["uid"]] = max(0, self._pool_inflight.get(chosen["uid"], 1) - 1)
+        return result
 
     def invoke_pool_model(
         self,
         *,
         model_uid: str = "",
+        app: str = "",
         system: str,
         messages: list[dict[str, str]],
         has_local_only: bool = False,
         strict_model: bool = False,
     ) -> dict[str, Any]:
-        pool = self.get_model_pool()
-        enabled = [m for m in pool["models"] if m.get("enabled")]
-        chosen = None
-        if model_uid:
-            chosen = next((m for m in enabled if m["uid"] == model_uid), None)
-            if strict_model and chosen is None:
-                raise WorkspaceError("指定模型已停用或删除，请重新选择阶段模型", 409)
-        if chosen is None and pool.get("active_model_uid"):
-            chosen = next(
-                (m for m in enabled if m["uid"] == pool["active_model_uid"]), None
-            )
-        if chosen is None and enabled:
-            chosen = enabled[0]
-        if chosen is None:
-            raise WorkspaceError(
-                "尚未配置可用的启用模型，请前往设置 → 模型发现与选择中导入并启用模型。",
-                409,
-            )
-        if has_local_only and not chosen.get("is_private_boundary"):
-            raise WorkspaceError(
-                f"P01 隐私拦截：当前文稿关联了 local_only 本地私有资料或约束，所选模型「{chosen['uid']}」未标记为私有执行边界（可在模型池勾选「私有边界」或使用本地模型）。",
-                403,
-            )
-        key = self._resolve_key(
-            api_key_env=chosen.get("api_key_env", ""), existing_uid=chosen["uid"]
+        candidates, policy, app_cfg = self._resolve_pool_candidates(
+            model_uid=model_uid,
+            app=app,
+            has_local_only=has_local_only,
+            strict_model=strict_model,
         )
-        if chosen["protocol"] != "ollama" and not key:
-            raise WorkspaceError(f"模型 {chosen['uid']} 缺少可用 API Key", 409)
-        self.consume_budget("model", 1)
-        policy = self.get_output_language()["value"]
         system = system + "\n\n" + language_instruction(policy["language"])
-        t0 = time.monotonic()
-        reply = self._invoke_chat(
-            base_url=chosen["base_url"],
-            protocol=chosen["protocol"],
-            model_id=chosen["model_id"],
-            api_key=key,
-            system=system,
-            messages=messages,
-            max_tokens=chosen["max_output_tokens"],
-            timeout=chosen["timeout_seconds"],
+        thinking = str(app_cfg.get("thinking") or "default")
+        reasoning_effort = str(app_cfg.get("reasoning_effort") or "default")
+        retries = max(0, min(int(app_cfg.get("retries", 0) or 0), 3))
+        last_error = "无可用模型"
+        for attempt in range(1 + retries):
+            for index, chosen in enumerate(candidates):
+                key = self._resolve_key(
+                    api_key_env=chosen.get("api_key_env", ""), existing_uid=chosen["uid"]
+                )
+                if chosen["protocol"] != "ollama" and not key:
+                    last_error = f"模型 {chosen['uid']} 缺少可用 API Key"
+                    if index == len(candidates) - 1 and attempt == retries:
+                        raise WorkspaceError(last_error, 409)
+                    continue
+                self.consume_budget("model", 1)
+                t0 = time.monotonic()
+                max_tokens = int(app_cfg.get("max_output_tokens") or 0) or chosen["max_output_tokens"]
+                timeout = int(app_cfg.get("timeout_seconds") or 0) or chosen["timeout_seconds"]
+                est_chars = len(system) + sum(len(m.get("content", "")) for m in messages)
+                runlog.log("LLM", app or "default", "→", model=chosen["uid"],
+                           chars=est_chars, max_out=max_tokens, timeout=f"{timeout}s",
+                           attempt=f"{attempt + 1}/{retries + 1}")
+                with self._pool_lock:
+                    self._pool_inflight[chosen["uid"]] = self._pool_inflight.get(chosen["uid"], 0) + 1
+                try:
+                    reply = self._invoke_chat(
+                        base_url=chosen["base_url"],
+                        protocol=chosen["protocol"],
+                        model_id=chosen["model_id"],
+                        api_key=key,
+                        system=system,
+                        messages=messages,
+                        max_tokens=max_tokens,
+                        timeout=timeout,
+                        thinking=thinking,
+                        reasoning_effort=reasoning_effort,
+                    )
+                except (httpx.HTTPError, WorkspaceError) as exc:
+                    if getattr(exc, "status", 0) in (403, 409, 429):
+                        runlog.log("LLM", app or "default", "✗", model=chosen["uid"],
+                                   dur=f"{time.monotonic() - t0:.1f}s", error=f"HTTP {exc.status} 不重试"[:120])
+                        raise
+                    last_error = str(exc)
+                    next_model = (candidates[index + 1]["uid"] if index + 1 < len(candidates)
+                                  else candidates[0]["uid"] if attempt < retries else None)
+                    runlog.log("LLM", app or "default", "✗", model=chosen["uid"],
+                               dur=f"{time.monotonic() - t0:.1f}s",
+                               error=last_error[:120], fallback=next_model)
+                    if index == len(candidates) - 1 and attempt == retries:
+                        attempted = "、".join(m["uid"] for m in candidates[: index + 1])
+                        raise WorkspaceError(
+                            f"已尝试模型 {attempted} 均失败；最后错误：{last_error}", 502
+                        ) from exc
+                    continue
+                finally:
+                    with self._pool_lock:
+                        self._pool_inflight[chosen["uid"]] = max(0, self._pool_inflight.get(chosen["uid"], 1) - 1)
+                runlog.log("LLM", app or "default", "✓", model=chosen["uid"],
+                           dur=f"{time.monotonic() - t0:.1f}s", reply_chars=len(reply))
+                return {
+                    "reply": reply,
+                    "model_uid": chosen["uid"],
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                    "output_language": policy["language"],
+                }
+        raise WorkspaceError(last_error, 502)
+
+    def stream_pool_model(
+        self,
+        *,
+        model_uid: str = "",
+        app: str = "",
+        system: str,
+        messages: list[dict[str, str]],
+        has_local_only: bool = False,
+        strict_model: bool = False,
+        max_tokens_cap: int = 0,
+    ) -> Iterator[dict[str, Any]]:
+        candidates, policy, app_cfg = self._resolve_pool_candidates(
+            model_uid=model_uid,
+            app=app,
+            has_local_only=has_local_only,
+            strict_model=strict_model,
         )
-        return {
-            "reply": reply,
-            "model_uid": chosen["uid"],
-            "duration_ms": int((time.monotonic() - t0) * 1000),
-            "output_language": policy["language"],
-        }
+        system = system + "\n\n" + language_instruction(policy["language"])
+        thinking = str(app_cfg.get("thinking") or "default")
+        reasoning_effort = str(app_cfg.get("reasoning_effort") or "default")
+        retries = max(0, min(int(app_cfg.get("retries", 0) or 0), 3))
+        last_error = "无可用模型"
+        for attempt in range(1 + retries):
+            for index, chosen in enumerate(candidates):
+                key = self._resolve_key(
+                    api_key_env=chosen.get("api_key_env", ""), existing_uid=chosen["uid"]
+                )
+                if chosen["protocol"] != "ollama" and not key:
+                    last_error = f"模型 {chosen['uid']} 缺少可用 API Key"
+                    if index == len(candidates) - 1 and attempt == retries:
+                        raise WorkspaceError(last_error, 409)
+                    continue
+                self.consume_budget("model", 1)
+                t0 = time.monotonic()
+                max_tokens = int(app_cfg.get("max_output_tokens") or 0) or chosen["max_output_tokens"]
+                # 调用方给了更紧的上限（如按目标篇幅封顶）时取较小值
+                if max_tokens_cap > 0:
+                    max_tokens = min(max_tokens, max_tokens_cap)
+                timeout = int(app_cfg.get("timeout_seconds") or 0) or chosen["timeout_seconds"]
+                est_chars = len(system) + sum(len(m.get("content", "")) for m in messages)
+                runlog.log("LLM", f"{app or 'default'}~stream", "→", model=chosen["uid"],
+                           chars=est_chars, max_out=max_tokens, timeout=f"{timeout}s",
+                           attempt=f"{attempt + 1}/{retries + 1}")
+                emitted_any = False
+                parts: list[str] = []
+                with self._pool_lock:
+                    self._pool_inflight[chosen["uid"]] = self._pool_inflight.get(chosen["uid"], 0) + 1
+                try:
+                    for chunk in self._invoke_chat_stream(
+                        base_url=chosen["base_url"],
+                        protocol=chosen["protocol"],
+                        model_id=chosen["model_id"],
+                        api_key=key,
+                        system=system,
+                        messages=messages,
+                        max_tokens=max_tokens,
+                        timeout=timeout,
+                        thinking=thinking,
+                        reasoning_effort=reasoning_effort,
+                    ):
+                        if not emitted_any:
+                            emitted_any = True
+                            yield {
+                                "type": "start",
+                                "model_uid": chosen["uid"],
+                                "output_language": policy["language"],
+                            }
+                        parts.append(chunk)
+                        yield {"type": "delta", "text": chunk}
+                except (httpx.HTTPError, WorkspaceError) as exc:
+                    if emitted_any or getattr(exc, "status", 0) in (403, 409, 429):
+                        runlog.log("LLM", f"{app or 'default'}~stream", "✗", model=chosen["uid"],
+                                   dur=f"{time.monotonic() - t0:.1f}s",
+                                   error=("已流式输出，不可切换" if emitted_any else f"HTTP {getattr(exc, 'status', 0)} 不重试")[:120])
+                        raise
+                    last_error = str(exc)
+                    next_model = (candidates[index + 1]["uid"] if index + 1 < len(candidates)
+                                  else candidates[0]["uid"] if attempt < retries else None)
+                    runlog.log("LLM", f"{app or 'default'}~stream", "✗", model=chosen["uid"],
+                               dur=f"{time.monotonic() - t0:.1f}s",
+                               error=last_error[:120], fallback=next_model)
+                    if index == len(candidates) - 1 and attempt == retries:
+                        attempted = "、".join(m["uid"] for m in candidates[: index + 1])
+                        raise WorkspaceError(
+                            f"已尝试模型 {attempted} 均失败；最后错误：{last_error}", 502
+                        ) from exc
+                    continue
+                finally:
+                    with self._pool_lock:
+                        self._pool_inflight[chosen["uid"]] = max(0, self._pool_inflight.get(chosen["uid"], 1) - 1)
+                if not emitted_any:
+                    yield {
+                        "type": "start",
+                        "model_uid": chosen["uid"],
+                        "output_language": policy["language"],
+                    }
+                runlog.log("LLM", f"{app or 'default'}~stream", "✓", model=chosen["uid"],
+                           dur=f"{time.monotonic() - t0:.1f}s", reply_chars=len("".join(parts)))
+                yield {
+                    "type": "done",
+                    "reply": "".join(parts).strip(),
+                    "model_uid": chosen["uid"],
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                    "output_language": policy["language"],
+                }
+                return
+        raise WorkspaceError(last_error, 502)
 
     def update_model(self, body: dict[str, Any]) -> dict[str, Any]:
         provider = str(body.get("provider", "openai_compatible")).strip()
@@ -1587,6 +2173,7 @@ class SettingsStore:
             "}"
         )
         res = self.invoke_pool_model(
+            app="writing",
             model_uid="",
             system=system,
             messages=[
@@ -1756,6 +2343,10 @@ class SettingsStore:
             db.execute("BEGIN")
             return budgets.record(db)
 
+    def model_usage_summary(self, days: int) -> dict[str, Any]:
+        with self.workspace.connection() as db:
+            return model_usage.summary(db, days)
+
     def update_budgets(self, body: dict[str, Any]) -> dict[str, Any]:
         return budgets.configure(self.workspace, body)
 
@@ -1848,6 +2439,38 @@ class SettingsStore:
                 (_json(value), _id(), _now()),
             )
         return self.get_wechat_mp()
+
+    def get_studio_channels(self) -> dict[str, Any]:
+        import shutil
+        raw = self.get_setting("studio_channels")
+        cfg = {**DEFAULT_STUDIO_CHANNELS, **{k: v for k, v in (raw.get("value") or {}).items() if k == "ppt"}}
+        ppt = {**DEFAULT_STUDIO_CHANNELS["ppt"], **(cfg.get("ppt") or {})}
+        cli = shutil.which("notebooklm") or ""
+        return {
+            "ppt": ppt,
+            "ppt_cli_available": bool(cli),
+            "ppt_cli_path": cli,
+            "revision_id": raw.get("revision_id", ""),
+            "updated_at": raw.get("updated_at"),
+        }
+
+    def update_studio_channels(self, body: dict[str, Any]) -> dict[str, Any]:
+        cur = self.get_studio_channels()["ppt"]
+        raw_prompt = body.get("prompt") if body.get("prompt") is not None else cur.get("prompt", "")
+        ppt = {
+            "enabled": bool(body.get("enabled")) if "enabled" in body else bool(cur["enabled"]),
+            "format": body.get("format") if body.get("format") in ("pptx", "pdf") else cur["format"],
+            "style": body.get("style") if body.get("style") in ("detailed", "presenter") else cur["style"],
+            "prompt": str(raw_prompt).strip()[:4000],
+            "auto_delete_notebook": bool(body.get("auto_delete_notebook"))
+            if "auto_delete_notebook" in body else bool(cur["auto_delete_notebook"]),
+        }
+        with self.workspace.connection(write=True) as db:
+            db.execute(
+                "INSERT OR REPLACE INTO workspace_settings VALUES ('studio_channels',?,?,?)",
+                (_json({"ppt": ppt}), _id(), _now()),
+            )
+        return self.get_studio_channels()
 
     def resolve_wechat_credentials(self) -> tuple[str, str, dict[str, Any]]:
         self._load_env_file()

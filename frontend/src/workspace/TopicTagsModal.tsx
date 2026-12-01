@@ -207,7 +207,7 @@ export function TopicTagsModal({
               );
             })}
             {!coreDomains.length && (
-              <span className="workspace-note" style={{ fontSize: 12 }}>
+              <span className="workspace-note" style={{ fontSize: 12.5 }}>
                 暂无匹配的核心专题
               </span>
             )}

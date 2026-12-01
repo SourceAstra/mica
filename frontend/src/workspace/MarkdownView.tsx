@@ -170,10 +170,14 @@ export function splitMarkdownBlocks(content: string): MarkdownBlock[] {
   return out;
 }
 
-function renderInline(text: string, depth = 0): ReactNode[] {
+function renderInline(
+  text: string,
+  depth = 0,
+  onPassageClick?: (passageId: string) => void,
+): ReactNode[] {
   const nodes: ReactNode[] = [];
   const pattern =
-    /(`[^`]+`|\*\*(.+?)\*\*|~~(.+?)~~|\*([^*\n]+)\*|\[([^\]]+)\]\(([^)]+)\))/g;
+    /(`[^`]+`|\*\*(.+?)\*\*|~~(.+?)~~|\*([^*\n]+)\*|\[([^\]]+)\]\(([^)]+)\)|\[(p\d+(?:\s*[,，、]\s*p\d+)*)\])/g;
   let last = 0;
   let idx = 0;
   let m: RegExpExecArray | null;
@@ -191,19 +195,19 @@ function renderInline(text: string, depth = 0): ReactNode[] {
     } else if (m[2] !== undefined) {
       nodes.push(
         <strong key={key}>
-          {depth < 4 ? renderInline(m[2], depth + 1) : m[2]}
+          {depth < 4 ? renderInline(m[2], depth + 1, onPassageClick) : m[2]}
         </strong>,
       );
     } else if (m[3] !== undefined) {
       nodes.push(
         <del key={key}>
-          {depth < 4 ? renderInline(m[3], depth + 1) : m[3]}
+          {depth < 4 ? renderInline(m[3], depth + 1, onPassageClick) : m[3]}
         </del>,
       );
     } else if (m[4] !== undefined) {
       nodes.push(
         <em key={key}>
-          {depth < 4 ? renderInline(m[4], depth + 1) : m[4]}
+          {depth < 4 ? renderInline(m[4], depth + 1, onPassageClick) : m[4]}
         </em>,
       );
     } else if (m[5] !== undefined && m[6] !== undefined) {
@@ -225,6 +229,23 @@ function renderInline(text: string, depth = 0): ReactNode[] {
           </span>
         ),
       );
+    } else if (m[7] !== undefined && onPassageClick) {
+      const ids = m[7].split(/\s*[,，、]\s*/).filter(Boolean);
+      nodes.push(
+        <span key={key} className="md-passage-refs">
+          {ids.map((pid, pi) => (
+            <button
+              key={`${pid}-${pi}`}
+              type="button"
+              className="md-passage-ref"
+              title={`定位原文 ${pid} 段`}
+              onClick={() => onPassageClick(pid)}
+            >
+              {pid}
+            </button>
+          ))}
+        </span>,
+      );
     } else {
       nodes.push(tok);
     }
@@ -238,11 +259,14 @@ export function MarkdownView({
   content,
   compact = false,
   allowRemoteImages = true,
+  onPassageClick,
 }: {
   content: string;
   compact?: boolean;
   allowRemoteImages?: boolean;
+  onPassageClick?: (passageId: string) => void;
 }) {
+  const inline = (txt: string) => renderInline(txt, 0, onPassageClick);
   const lines = (content || "").replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   let i = 0;
@@ -309,7 +333,7 @@ export function MarkdownView({
       const Tag = (`h${lvl}` as "h1" | "h2" | "h3" | "h4");
       blocks.push(
         <Tag key={`b-${bKey++}`} className={`md-h${lvl}`}>
-          {renderInline(txt)}
+          {inline(txt)}
         </Tag>,
       );
       i++;
@@ -325,7 +349,7 @@ export function MarkdownView({
       blocks.push(
         <blockquote key={`b-${bKey++}`} className="md-quote">
           {qLines.map((ql, qi) => (
-            <p key={qi}>{renderInline(ql)}</p>
+            <p key={qi}>{inline(ql)}</p>
           ))}
         </blockquote>,
       );
@@ -361,7 +385,7 @@ export function MarkdownView({
             <thead>
               <tr>
                 {headers.map((h, hi) => (
-                  <th key={hi}>{renderInline(h)}</th>
+                  <th key={hi}>{inline(h)}</th>
                 ))}
               </tr>
             </thead>
@@ -369,7 +393,7 @@ export function MarkdownView({
               {rows.map((r, ri) => (
                 <tr key={ri}>
                   {headers.map((_, ci) => (
-                    <td key={ci}>{renderInline(r[ci] || "")}</td>
+                    <td key={ci}>{inline(r[ci] || "")}</td>
                   ))}
                 </tr>
               ))}
@@ -391,7 +415,7 @@ export function MarkdownView({
       blocks.push(
         <ListTag key={`b-${bKey++}`} className="md-list">
           {items.map((it, ii) => (
-            <li key={ii}>{renderInline(it)}</li>
+            <li key={ii}>{inline(it)}</li>
           ))}
         </ListTag>,
       );
@@ -414,7 +438,7 @@ export function MarkdownView({
     }
     blocks.push(
       <p key={`b-${bKey++}`} className="md-p">
-        {renderInline(pLines.join(" "))}
+        {inline(pLines.join(" "))}
       </p>,
     );
   }

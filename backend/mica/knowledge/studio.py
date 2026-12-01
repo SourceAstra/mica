@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from mica.knowledge import material_catalog as catalog
+from mica.knowledge import runlog
 from mica.knowledge.gate import VerificationGate
 from mica.knowledge.settings import DEFAULT_DOMAIN_POLICY, DEFAULT_DOMAIN_PROMPTS
 from mica.knowledge.source_recommendations import parse_json_block
@@ -247,20 +248,40 @@ class StudioStore:
                 "question": str(parsed.get("question") or ""),
                 "audience": str(parsed.get("audience") or ""),
                 "falsifier_and_gaps": str(parsed.get("falsifier_and_gaps") or ""),
+                "instructions": str(parsed.get("instructions") or ""),
+                "model_uid": str(parsed.get("model_uid") or ""),
+                "use_primary_as_draft": bool(parsed.get("use_primary_as_draft", False)),
+                "primary_ref_id": str(parsed.get("primary_ref_id") or ""),
+                "target_length": str(parsed.get("target_length") or ""),
+                "wechat_draft": parsed.get("wechat_draft") if isinstance(parsed.get("wechat_draft"), dict) else None,
                 "updated_at": str(parsed.get("updated_at") or row["updated_at"]),
             }
 
     def update_brief(self, output_id: str, body: dict[str, Any]) -> dict[str, Any]:
         _, policy = self._studio_policy()
         valid_ids = {d["id"] for d in (policy.get("doc_types") or DEFAULT_DOMAIN_POLICY["doc_types"])}
-        doc_type = str(body.get("doc_type") or "tech_doc").strip()
+        with self.workspace.connection() as db:
+            row = db.execute("SELECT brief_json FROM outputs WHERE id=?", (output_id,)).fetchone()
+            if row is None:
+                raise WorkspaceError("工作区文稿不存在", 404)
+            try:
+                existing = json.loads((row["brief_json"] if "brief_json" in row.keys() else "{}") or "{}")
+            except ValueError:
+                existing = {}
+        doc_type = str(body.get("doc_type") or existing.get("doc_type") or "tech_doc").strip()
         if doc_type not in valid_ids and not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", doc_type):
             raise WorkspaceError("文档类型无效", 422)
         payload = {
             "doc_type": doc_type,
-            "question": str(body.get("question") or "").strip()[:500],
-            "audience": str(body.get("audience") or "").strip()[:300],
-            "falsifier_and_gaps": str(body.get("falsifier_and_gaps") or "").strip()[:800],
+            "question": str(body.get("question") if "question" in body else existing.get("question", "")).strip()[:500],
+            "audience": str(body.get("audience") if "audience" in body else existing.get("audience", "")).strip()[:300],
+            "falsifier_and_gaps": str(body.get("falsifier_and_gaps") if "falsifier_and_gaps" in body else existing.get("falsifier_and_gaps", "")).strip()[:800],
+            "instructions": str(body.get("instructions") if "instructions" in body else existing.get("instructions", "")).strip()[:2000],
+            "model_uid": str(body.get("model_uid") if "model_uid" in body else existing.get("model_uid", "")).strip()[:120],
+            "use_primary_as_draft": bool(body["use_primary_as_draft"]) if "use_primary_as_draft" in body else bool(existing.get("use_primary_as_draft", False)),
+            "primary_ref_id": str(body.get("primary_ref_id") if "primary_ref_id" in body else existing.get("primary_ref_id", "")).strip()[:120],
+            "target_length": str(body.get("target_length") if "target_length" in body else existing.get("target_length", "")).strip()[:16],
+            "wechat_draft": existing.get("wechat_draft") if isinstance(existing.get("wechat_draft"), dict) else None,
             "updated_at": _now(),
         }
         with self.workspace.connection(write=True) as db:
@@ -271,6 +292,30 @@ class StudioStore:
             if not changed:
                 raise WorkspaceError("工作区文稿不存在", 404)
         return {"output_id": output_id, **payload}
+
+    def record_wechat_push(
+        self, output_id: str, *, media_id: str, pushed_at: str, title: str = ""
+    ) -> dict[str, Any]:
+        with self.workspace.connection(write=True) as db:
+            row = db.execute("SELECT brief_json FROM outputs WHERE id=?", (output_id,)).fetchone()
+            if row is None:
+                raise WorkspaceError("工作区文稿不存在", 404)
+            try:
+                existing = json.loads((row["brief_json"] if "brief_json" in row.keys() else "{}") or "{}")
+            except ValueError:
+                existing = {}
+            wechat_draft = {
+                "media_id": media_id,
+                "pushed_at": pushed_at,
+                "title": title[:120],
+            }
+            existing["wechat_draft"] = wechat_draft
+            existing["updated_at"] = _now()
+            db.execute(
+                "UPDATE outputs SET brief_json=? WHERE id=?",
+                (_json(existing), output_id),
+            )
+        return wechat_draft
 
     def _inspect(
         self, snapshot: dict[str, Any], *, output_id: str = ""
@@ -442,6 +487,7 @@ class StudioStore:
                 has_local = bool(evidence and evidence.get("visibility") == "local_only") or ("local_only" in body.lower())
                 try:
                     reply = self.settings.invoke_pool_model(
+                        app="writing",
                         model_uid=chosen_uid,
                         strict_model=False,
                         has_local_only=has_local,
@@ -604,11 +650,80 @@ class StudioStore:
         outlet: str = "internal",
         saved_time_band: str = "",
         key_claims: list[dict[str, Any]] | None = None,
+        skip_audit: bool = False,
     ) -> dict[str, Any]:
         if confirm is not True:
             raise WorkspaceError("内部定稿需要明确确认", 422)
         if outlet not in ("internal", "external"):
             raise WorkspaceError("定稿出口只能为 internal 或 external", 422)
+        with self.workspace.connection() as db:
+            db.execute("BEGIN")
+            snapshot_check = self._snapshot(db, output_id, revision_id)
+            has_existing_release = bool(
+                db.execute(
+                    "SELECT 1 FROM studio_releases WHERE output_id=? LIMIT 1",
+                    (output_id,),
+                ).fetchone()
+            )
+        meta_check = json.loads(snapshot_check["revision"]["metadata"])
+        author_mode = meta_check.get("author_mode") or "manual"
+        if author_mode == "ai" and not has_existing_release and skip_audit is True:
+            raise WorkspaceError("AI 撰稿必须先经过独立审计通过后才可定稿", 422)
+        # 人工撰稿或已完成首次定稿流程的文稿：可直接定稿生成不可变 Release。
+        if skip_audit is True:
+            snapshot = snapshot_check
+            metadata = meta_check
+            baseline = self._baseline(snapshot)
+            body_hash = snapshot["revision"]["body_hash"]
+            manual_audit = {
+                "id": _id(),
+                "status": "pass",
+                "mode": "manual_skip",
+                "note": "人工撰稿/定稿流程直接定稿（无需强制 AI 审计）",
+                "revision_sha256": body_hash,
+                "evidence_baseline": "",
+                "created_at": _now(),
+            }
+            audit_hash = self.workspace.write_object(_json(manual_audit).encode())
+            release = dict(
+                id=_id(),
+                output_id=output_id,
+                revision_id=revision_id,
+                audit_id=manual_audit["id"],
+                created_at=_now(),
+                scope=outlet,
+                outlet=outlet,
+                saved_time_band=saved_time_band.strip()[:64],
+                title=metadata["title"],
+                kind=metadata.get("kind", "research_memo"),
+                body_sha256=body_hash,
+                revision_sha256=body_hash,
+                evidence_baseline="",
+                baseline_sha256=baseline,
+                derived_from="manual_skip_audit",
+                audit_skipped=True,
+            )
+            digest = self.workspace.write_object(_json(release).encode())
+            with self.workspace.connection(write=True) as db:
+                latest = self._snapshot(db, output_id)
+                if latest["current_revision_id"] != revision_id or self._baseline(latest) != baseline:
+                    raise WorkspaceError("稿件版本已变更，请刷新后重试", 409)
+                existing = db.execute(
+                    "SELECT object_hash FROM studio_releases WHERE output_id=? AND revision_id=?",
+                    (output_id, revision_id),
+                ).fetchone()
+                if not existing:
+                    db.execute(
+                        "INSERT OR IGNORE INTO studio_audits VALUES (?,?,?,?,?)",
+                        (manual_audit["id"], output_id, revision_id, baseline, audit_hash),
+                    )
+                    db.execute(
+                        "INSERT INTO studio_releases VALUES (?,?,?,?,?)",
+                        (release["id"], output_id, revision_id, manual_audit["id"], digest),
+                    )
+            runlog.log("STUDIO", "FINALIZE", "skip-audit", title=(metadata.get("title") or "")[:40])
+            final = release if not existing else json.loads(self.workspace.read_object(existing[0]))
+            return final
         with self.workspace.connection() as db:
             db.execute("BEGIN")
             snapshot = self._snapshot(db, output_id, revision_id)
@@ -1263,6 +1378,7 @@ class StudioStore:
                 has_local = any(d["visibility"] == "local_only" for d in col_docs)
                 try:
                     res = self.settings.invoke_pool_model(
+                        app="writing",
                         model_uid=chosen_uid,
                         strict_model=False,
                         has_local_only=has_local,

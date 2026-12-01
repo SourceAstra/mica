@@ -7,7 +7,8 @@ import type { DiscoveryCandidate, DiscoveryDateRange, FeedSource, IntelligenceVi
 import { Empty } from "./ui";
 import "./intelligence.css";
 
-export type RawFeedStatus = "all" | "unprocessed" | "intelligence" | "filtered";
+export type RawFeedStage = "raw_all" | "unprocessed" | "filtered";
+type RawAllSubFilter = "all" | "intelligence";
 type GroupBy = "domain" | "day" | "topic";
 type Counts = Record<IntelligenceView, number>;
 type CandidatePage = {
@@ -17,13 +18,6 @@ type CandidatePage = {
   next_offset: number | null;
 };
 
-const views: { id: RawFeedStatus; label: string }[] = [
-  { id: "all", label: "全部采集" },
-  { id: "unprocessed", label: "仅采集·待分析" },
-  { id: "intelligence", label: "已通过画像分析" },
-  { id: "filtered", label: "已被画像过滤" },
-];
-
 export function DiscoveryFeed({
   domains,
   sources,
@@ -32,8 +26,8 @@ export function DiscoveryFeed({
   dateRange,
   day,
   today,
-  status,
-  onChangeStatus,
+  stage,
+  onChangeStage,
   refreshKey,
   manageSources,
   onKept,
@@ -47,14 +41,15 @@ export function DiscoveryFeed({
   dateRange: DiscoveryDateRange;
   day: string;
   today?: string;
-  status: RawFeedStatus;
-  onChangeStatus: (status: RawFeedStatus) => void;
+  stage: RawFeedStage;
+  onChangeStage: (stage: RawFeedStage) => void;
   refreshKey: number;
   manageSources: () => void;
-  onKept: (item: Item, entry: DiscoveryCandidate) => void;
+  onKept: (entry: DiscoveryCandidate, kind: "snapshot" | "paper") => void;
   onOpenKnowledge: (id: string) => void;
   onOpenSignals: () => void;
 }) {
+  const [rawFilter, setRawFilter] = useState<RawAllSubFilter>("all");
   const [domain, setDomain] = useState("");
   const [queryDraft, setQueryDraft] = useState("");
   const [query, setQuery] = useState("");
@@ -70,12 +65,19 @@ export function DiscoveryFeed({
   const [error, setError] = useState("");
   const request = useRef<AbortController | null>(null);
 
+  const effectiveStatus =
+    stage === "unprocessed"
+      ? "unprocessed"
+      : stage === "filtered"
+        ? "filtered"
+        : rawFilter;
+
   const load = (offset: number) => {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
     const filters = new URLSearchParams({
-      status, domain, day, range: dateRange, q: query, source_id: sourceId, offset: String(offset),
+      status: effectiveStatus, domain, day, range: dateRange, q: query, source_id: sourceId, offset: String(offset),
     });
     if (offset === 0) {
       setEntries([]);
@@ -107,7 +109,7 @@ export function DiscoveryFeed({
   useEffect(() => {
     load(0);
     return () => request.current?.abort();
-  }, [domain, day, dateRange, query, sourceId, status, refreshKey]);
+  }, [domain, day, dateRange, query, sourceId, effectiveStatus, refreshKey]);
 
   const keep = async (entry: DiscoveryCandidate) => {
     setError("");
@@ -121,7 +123,7 @@ export function DiscoveryFeed({
         ...prev,
         [entry.id]: { itemId: res.item.id, pageId: res.knowledge_page?.id },
       }));
-      onKept(res.item, entry);
+      onKept(entry, "snapshot");
     } catch (e) {
       setError(message(e));
     } finally {
@@ -144,27 +146,34 @@ export function DiscoveryFeed({
 
   const total = counts ? Object.values(counts).reduce((sum, count) => sum + count, 0) : null;
   const unprocessedCount = counts ? counts.pending + counts.needs_excerpt : null;
-  const bucketCount = (id: RawFeedStatus): number | null => {
-    if (!counts) return null;
-    if (id === "all") return total;
-    if (id === "unprocessed") return unprocessedCount;
-    return counts[id];
-  };
+  const filteredCount = counts ? counts.filtered : null;
   const activeFilters = [domain, sourceId].filter(Boolean).length;
 
   return (
     <section className="workspace-card intelligence-reader" aria-label="原始采集流水">
       <div className="intelligence-toolbar">
-        <div className="intelligence-views" role="group" aria-label="加工阶段筛选">
-          {views.map(({ id, label }) => {
-            const count = bucketCount(id);
-            return (
-              <button key={id} type="button" aria-pressed={status === id} onClick={() => onChangeStatus(id)}>
-                {label}{count !== null && <span>{count}</span>}
-              </button>
-            );
-          })}
-        </div>
+        {stage === "raw_all" ? (
+          <div className="intelligence-views" role="group" aria-label="全量采集过滤">
+            <button type="button" aria-pressed={rawFilter === "all"} onClick={() => setRawFilter("all")}>
+              全部采集{total !== null && <span>{total}</span>}
+            </button>
+            <button type="button" aria-pressed={rawFilter === "intelligence"} onClick={() => setRawFilter("intelligence")}>
+              仅看 AI 已提炼{counts && <span>{counts.intelligence}</span>}
+            </button>
+          </div>
+        ) : (
+          <div className="intelligence-stage-heading v5-tabular">
+            <strong>
+              {stage === "unprocessed" ? "② 待 AI 筛选" : "③ 已过滤降噪"}
+            </strong>
+            <span>
+              {stage === "unprocessed"
+                ? unprocessedCount !== null ? `${unprocessedCount} 条` : ""
+                : filteredCount !== null ? `${filteredCount} 条` : ""}
+            </span>
+          </div>
+        )}
+
         <div className="intelligence-tools">
           <form className="intelligence-search" role="search" onSubmit={(e) => { e.preventDefault(); setQuery(queryDraft.trim()); }}>
             <input
@@ -247,6 +256,7 @@ export function DiscoveryFeed({
                   isKept={Boolean(kept)}
                   keptPageId={kept?.pageId}
                   onKeep={() => void keep(entry)}
+                  onPaperKept={() => onKept(entry, "paper")}
                   onOpenKnowledge={onOpenKnowledge}
                   onOpenSignals={onOpenSignals}
                 />
@@ -256,22 +266,24 @@ export function DiscoveryFeed({
         </details>
       ))}
 
-      {loading && <p className="intelligence-loading workspace-note" role="status">正在读取原始采集流水…</p>}
+      {loading && <p className="intelligence-loading workspace-note" role="status">正在读取原始采集动态…</p>}
       {!loading && !error && entries.length === 0 && (
         <div className="intelligence-empty">
           <Empty>
-            {status === "all"
-              ? "当前时间范围暂无采集记录，可放宽上方时间跨度或查看知识源。"
-              : "当前时间范围暂无此加工阶段的记录。"}
+            {stage === "unprocessed"
+              ? "当前时间范围的采集动态均已完成 AI 筛选。"
+              : stage === "filtered"
+                ? "当前时间范围暂无被过滤降噪的记录。"
+                : "当前时间范围暂无采集记录，可放宽上方时间跨度或查看知识源。"}
           </Empty>
           <div className="workspace-actions">
-            {status === "intelligence" && unprocessedCount ? (
-              <button type="button" className="workspace-btn" onClick={() => onChangeStatus("unprocessed")}>
-                查看待分析线索 ({unprocessedCount})
+            {stage !== "raw_all" && total ? (
+              <button type="button" className="workspace-btn" onClick={() => onChangeStage("raw_all")}>
+                查看全部采集 ({total})
               </button>
             ) : null}
-            {status !== "all" && total ? (
-              <button type="button" className="workspace-btn" onClick={() => onChangeStatus("all")}>
+            {stage === "raw_all" && rawFilter !== "all" && total ? (
+              <button type="button" className="workspace-btn" onClick={() => setRawFilter("all")}>
                 查看全部采集 ({total})
               </button>
             ) : null}

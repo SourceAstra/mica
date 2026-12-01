@@ -1,0 +1,170 @@
+"""发现条目的 arXiv 原件下载与智库收藏。"""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import time
+from dataclasses import dataclass
+from typing import Any, Callable
+from urllib.parse import urlsplit
+
+from . import runlog
+from .sources import _https_get
+from .workspace import MAX_SOURCE_BYTES, WorkspaceError, WorkspaceStore
+
+_ARXIV_HOSTS = ("arxiv.org", "www.arxiv.org", "export.arxiv.org")
+_ARXIV_PATH = re.compile(
+    r"/(?:abs|html|pdf)/((?:[0-9]{4}\.[0-9]{4,5}|[a-z-]+(?:\.[A-Z]{2})?/[0-9]{7})"
+    r"(?:v[1-9][0-9]*)?)(?:\.pdf)?"
+)
+_ARXIV_VERSION = re.compile(r"v[1-9][0-9]*$")
+
+
+def arxiv_id(url: str) -> str | None:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme != "https" or parts.netloc.lower() not in _ARXIV_HOSTS:
+        return None
+    match = _ARXIV_PATH.fullmatch(parts.path)
+    if match is None:
+        return None
+    identifier = match[1]
+    archive, separator, number = identifier.partition("/")
+    return f"{archive.split('.')[0]}/{number}" if separator else identifier
+
+
+def paper_state(
+    candidate_id: str, source_hash: str | None, item_id: str | None
+) -> dict[str, Any]:
+    return {"candidate_id": candidate_id, "downloaded": bool(source_hash), "item_id": item_id}
+
+
+@dataclass(frozen=True)
+class DownloadedPaper:
+    candidate_id: str
+    source_hash: str
+    item_id: str | None
+    filename: str
+    title: str
+    domain: str
+    origin_url: str
+    data: bytes
+
+
+class DiscoveryPapers:
+    def __init__(self, workspace: WorkspaceStore):
+        self.workspace = workspace
+
+    @staticmethod
+    def _candidate(db: sqlite3.Connection, candidate_id: str) -> tuple[sqlite3.Row, str]:
+        row = db.execute(
+            """SELECT c.title, c.url, s.domain, p.source_hash, p.item_id
+               FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id
+               LEFT JOIN paper_downloads p ON p.candidate_id=c.id WHERE c.id=?""",
+            (candidate_id,),
+        ).fetchone()
+        if row is None:
+            raise WorkspaceError("这条发现记录已不存在", 404)
+        identifier = arxiv_id(row["url"])
+        if identifier is None:
+            raise WorkspaceError("这条发现记录没有可下载的 arXiv 原件", 422)
+        return row, identifier
+
+    def download(self, candidate_id: str) -> dict[str, Any]:
+        with self.workspace.connection() as db:
+            row, identifier = self._candidate(db, candidate_id)
+        if row["source_hash"]:
+            self.workspace.read_object(row["source_hash"])
+            return paper_state(candidate_id, row["source_hash"], row["item_id"])
+
+        runlog.log("PAPER", "DOWNLOAD", "started", arxiv=identifier, title=row["title"][:60])
+        t0 = time.monotonic()
+
+        def same_paper_pdf(url: str) -> bool:
+            if not urlsplit(url).path.startswith("/pdf/"):
+                return False
+            target_id = arxiv_id(url)
+            return target_id == identifier or (
+                target_id is not None and _ARXIV_VERSION.sub("", target_id) == identifier
+            )
+
+        try:
+            data, _ = _https_get(
+                f"https://arxiv.org/pdf/{identifier}",
+                "application/pdf",
+                deadline_seconds=30,
+                check_dns=True,
+                max_bytes=MAX_SOURCE_BYTES,
+                allow_url=same_paper_pdf,
+            )
+            if not data.startswith(b"%PDF-") or not data[-1024:].rstrip().endswith(b"%%EOF"):
+                raise WorkspaceError("arXiv 未返回完整的 PDF，请从来源页确认原件", 422)
+        except WorkspaceError as exc:
+            runlog.log("PAPER", "DOWNLOAD", "✗", arxiv=identifier,
+                       error=str(exc)[:120], dur=f"{time.monotonic() - t0:.1f}s")
+            raise
+        runlog.log("PAPER", "DOWNLOAD", "ok", arxiv=identifier,
+                   size=f"{len(data) / 1048576:.2f}MiB", dur=f"{time.monotonic() - t0:.1f}s")
+
+        with self.workspace.object_maintenance(exclusive=False), self.workspace.connection(write=True) as db:
+            row, current_id = self._candidate(db, candidate_id)
+            if current_id != identifier:
+                raise WorkspaceError("论文来源已更新，请刷新后重试", 409)
+            digest = row["source_hash"]
+            if not digest:
+                digest = self.workspace.write_object(data)
+                db.execute(
+                    "INSERT INTO paper_downloads(candidate_id,source_hash) VALUES (?,?)",
+                    (candidate_id, digest),
+                )
+        return paper_state(candidate_id, digest, row["item_id"])
+
+    def read_download(self, candidate_id: str) -> DownloadedPaper:
+        with self.workspace.connection() as db:
+            row, identifier = self._candidate(db, candidate_id)
+        if not row["source_hash"]:
+            raise WorkspaceError("请先下载论文 PDF", 409)
+        return DownloadedPaper(
+            candidate_id=candidate_id,
+            source_hash=row["source_hash"],
+            item_id=row["item_id"],
+            filename=f"arxiv-{identifier.replace('/', '-')}.pdf",
+            title=row["title"],
+            domain=row["domain"],
+            origin_url=row["url"],
+            data=self.workspace.read_object(row["source_hash"]),
+        )
+
+    def keep(self, paper: DownloadedPaper, text: str, *,
+             on_imported: Callable[[sqlite3.Connection, dict[str, Any]], None] | None = None) -> dict[str, Any]:
+        def link_item(db: sqlite3.Connection, item: dict[str, Any]) -> None:
+            if item["media_type"] != "application/pdf":
+                raise WorkspaceError("同一原件已有不同的资料格式，请在智库核对", 409)
+            updated = db.execute(
+                """UPDATE paper_downloads SET item_id=?
+                   WHERE candidate_id=? AND source_hash=? AND (item_id IS NULL OR item_id=?)""",
+                (item["id"], paper.candidate_id, paper.source_hash, item["id"]),
+            )
+            if not updated.rowcount:
+                raise WorkspaceError("论文收藏状态已更新，请刷新后重试", 409)
+            if on_imported is not None:
+                on_imported(db, item)
+
+        with self.workspace.object_maintenance(exclusive=False):
+            item = self.workspace.import_item(
+                filename=paper.filename,
+                title=paper.title,
+                domain=paper.domain,
+                media_type="application/pdf",
+                data=paper.data,
+                text=text,
+                origin="external_readonly",
+                origin_url=paper.origin_url,
+                on_imported=link_item,
+            )
+        runlog.log("PAPER", "KEEP", "ok", arxiv=arxiv_id(paper.origin_url) or paper.origin_url[:40],
+                   item=item["id"][:12], text_chars=len(text))
+        return paper_state(paper.candidate_id, paper.source_hash, item["id"])

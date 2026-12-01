@@ -8,13 +8,15 @@ import {
   HelpCircle,
   Layers,
   PenLine,
-  RefreshCw,
+  Sparkles,
 } from "lucide-react";
 import { api, date, kinds, message } from "./api";
+import { formatRelativeDay } from "./discoveryDisplay";
 import { SignalCard } from "./SignalCard";
 import type {
   ColumnSubtopic,
   DailyBriefingResponse,
+  DiscoveryProcessingResult,
   Output,
   SignalCluster,
   VaultTopicCluster,
@@ -59,9 +61,6 @@ export function TodayView({
   const [recentOutputs, setRecentOutputs] = useState<Output[]>([]);
   const [loading, setLoading] = useState(true);
   const [rebuilding, setRebuilding] = useState(false);
-  const [synthesisOpen, setSynthesisOpen] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth > 760 : true,
-  );
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
   const [undoItem, setUndoItem] = useState<{ cluster: SignalCluster; effect: string } | null>(null);
@@ -115,10 +114,24 @@ export function TodayView({
     setError("");
     setToast("");
     try {
-      await api("/discovery/process", { method: "POST", body: "{}" }).catch(() => null);
+      const proc = await api<DiscoveryProcessingResult>("/discovery/process", {
+        method: "POST",
+        body: "{}",
+        timeoutMs: 180000,
+      }).catch(() => null);
       await api("/briefing/refresh", { method: "POST", body: "{}" });
       loadBriefing();
-      setToast("已完成深度提纯与噪音过滤。");
+      if (proc?.error) {
+        setError(proc.error);
+      } else if (proc?.waiting_for_model) {
+        setToast("尚未配置可用的筛选模型，仅刷新了规则简报。");
+      } else if (proc && (proc.processed ?? 0) > 0) {
+        setToast(
+          `已完成 AI 筛选（处理 ${proc.processed} 条，通过 ${proc.generated ?? 0} 条，过滤 ${proc.filtered ?? 0} 条）并刷新简报。`,
+        );
+      } else {
+        setToast("已完成深度提纯与噪音过滤。");
+      }
     } catch (e) {
       setError(message(e));
     } finally {
@@ -205,12 +218,41 @@ export function TodayView({
   };
 
   const funnel = briefing?.funnel;
+  const todayStats = briefing?.today_stats;
+  const todaySignals = signals.filter((s) => s.is_today_new !== false);
+  const recentSignals = signals.filter((s) => s.is_today_new === false);
+  const recentGroups = new Map<string, SignalCluster[]>();
+  for (const sig of recentSignals) {
+    const dayKey = sig.latest_seen_day || sig.day;
+    const grp = recentGroups.get(dayKey);
+    if (grp) grp.push(sig);
+    else recentGroups.set(dayKey, [sig]);
+  }
+  const sortedRecentGroups = [...recentGroups.entries()].sort(([a], [b]) => b.localeCompare(a));
+
+  const renderSignalCard = (signal: SignalCluster) => (
+    <SignalCard
+      key={signal.id}
+      signal={signal}
+      onKept={(kind) => {
+        setToast(kind === "paper" ? `已收藏《${signal.title}》的 PDF 原件。` : `已收入智库（L2 自动锚定）：《${signal.title}》`);
+        refresh();
+      }}
+      onDismissed={handleDismissed}
+      onFeedback={(verdict, effect, rev) => {
+        if (rev) onTasteRevision(rev);
+        setToast(`已记录「${verdict}」：${effect}`);
+      }}
+      onOpenKnowledge={openKnowledge}
+    />
+  );
+
   const allDomainTotal = Object.values(briefing?.domain_counts || {}).reduce((a, b) => a + b, 0);
   const domainChoices = [...new Set([...domains, ...Object.keys(briefing?.domain_counts || {})])].filter(
     (d) => (briefing?.domain_counts[d] ?? 0) > 0 || domain === d,
   );
   const highPriorityItems = briefing?.high_priority_inbox.items || [];
-  const keptTodayCount = signals.filter((s) => Boolean(s.kept_item_id)).length;
+  const keptTodayCount = signals.filter((s) => Boolean(s.paper?.item_id || s.kept_item_id)).length;
   const pendingTriageCount = Math.max(0, signals.length - keptTodayCount);
 
   const allColumnTopics: ColumnSubtopic[] = columnClusters.flatMap((cl) => cl.subtopics || []);
@@ -259,17 +301,6 @@ export function TodayView({
           ))}
         </div>
         <div style={{ display: "flex", gap: 6, flex: "none" }}>
-          <button
-            type="button"
-            className="v5-btn soft"
-            disabled={rebuilding}
-            onClick={rebuildBriefing}
-            title="立即深度处理新线索"
-            aria-label="刷新提纯"
-          >
-            <RefreshCw size={14} aria-hidden="true" />
-            <span className="v5-btn-label-hide-mobile">{rebuilding ? "提纯中…" : "刷新提纯"}</span>
-          </button>
           {briefing && (
             <button
               type="button"
@@ -285,24 +316,30 @@ export function TodayView({
         </div>
       </div>
 
-      {/* 第 2 行：极简一行消化脉搏（零堆叠、直奔主题） */}
+      {/* 第 2 行：极简一行消化脉搏（严守今日实况 vs 近期窗口区分） */}
       <div className="v5-pulse-strip v5-tabular">
         <span>
-          扫描 <strong>{funnel?.scanned_sources ?? 0}</strong> 源 ·{" "}
-          <strong>{funnel?.raw_candidates ?? 0}</strong> 动态 → 过滤{" "}
-          <strong>{funnel?.noise_filtered_pct ?? 0}%</strong> 噪音 → 提纯{" "}
-          <strong>{signals.length}</strong> 条一手高价值信息
+          {todayStats ? (
+            <>
+              今日采集 <strong>{todayStats.raw_count}</strong> 条
+              {todayStats.pending_count > 0 && (
+                <> · <strong>{todayStats.pending_count}</strong> 条待 AI 筛选</>
+              )}
+              {" · "}提纯 <strong>{todaySignals.length}</strong> 条今日高价值新信号
+              {recentSignals.length > 0 && (
+                <>{" · "}另含 <strong>{recentSignals.length}</strong> 条近 3 天精选</>
+              )}
+            </>
+          ) : (
+            <>
+              扫描 <strong>{funnel?.scanned_sources ?? 0}</strong> 源 ·{" "}
+              <strong>{funnel?.raw_candidates ?? 0}</strong> 动态 → 过滤{" "}
+              <strong>{funnel?.noise_filtered_pct ?? 0}%</strong> 噪音 → 提纯{" "}
+              <strong>{signals.length}</strong> 条一手高价值信息
+            </>
+          )}
         </span>
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <span className="v5-swipe-hint">👉 右滑入智库 · 👈 左滑剔除</span>
-          <button
-            type="button"
-            className="workspace-text"
-            onClick={() => setSynthesisOpen((v) => !v)}
-          >
-            {synthesisOpen ? "收起综述" : "展开今日综述"}
-          </button>
-        </div>
+        <span className="v5-swipe-hint">左滑剔除</span>
       </div>
 
       {error && (
@@ -315,52 +352,82 @@ export function TodayView({
       {loading && !briefing && <p className="workspace-note" role="status">正在加载今日高价值信息流…</p>}
 
       <div className="v5-grid-briefing">
-        {/* 主栏：纯净一手高价值信息流 */}
+        {/* 主栏：今日新增高价值信号 vs 近期精选回顾严格分区 */}
         <div className="v5-stack">
-          {synthesisOpen && briefing?.synthesis && (
-            <section className="v5-synthesis">
-              <div className="v5-synthesis-head">
-                <span className="v5-synthesis-label">✦ 今日跨源态势综述</span>
-                <span className="v5-synthesis-meta v5-tabular">
-                  {briefing.model_uid ? briefing.model_uid : "本地规则合成"} · {briefing.day}
-                </span>
-              </div>
-              <p>{briefing.synthesis}</p>
-            </section>
-          )}
+          {todaySignals.length > 0 ? (
+            <>
+              {briefing?.synthesis && (
+                <section className="v5-synthesis">
+                  <div className="v5-synthesis-head">
+                    <span className="v5-synthesis-label">今日跨源态势综述</span>
+                    <span className="v5-synthesis-meta v5-tabular">
+                      {briefing.model_uid ? briefing.model_uid : "本地规则合成"} · {briefing.day}
+                    </span>
+                  </div>
+                  <p>{briefing.synthesis}</p>
+                </section>
+              )}
 
-          {signals.length ? (
-            signals.map((signal) => (
-              <SignalCard
-                key={signal.id}
-                signal={signal}
-                onKept={() => {
-                  setToast(`✓ 已收入智库（L2 自动锚定原文行号）：《${signal.title}》`);
-                  refresh();
-                }}
-                onDismissed={handleDismissed}
-                onFeedback={(verdict, effect, rev) => {
-                  if (rev) onTasteRevision(rev);
-                  setToast(`已记录「${verdict}」：${effect}`);
-                }}
-                onOpenKnowledge={openKnowledge}
-              />
-            ))
+              <div className="v5-today-section-head">
+                <span className="v5-today-section-title">今日新增高价值信号</span>
+                <span className="v5-badge mica v5-tabular">{todaySignals.length} 条</span>
+              </div>
+
+              {todaySignals.map(renderSignalCard)}
+
+              {sortedRecentGroups.map(([dayKey, group]) => (
+                <div key={dayKey} className="v5-stack">
+                  <div className="radar-day-divider">
+                    <span className="radar-day-divider-label">{formatRelativeDay(dayKey, briefing?.day)}</span>
+                    <span className="radar-day-divider-line" aria-hidden="true" />
+                    <span className="radar-day-divider-count v5-tabular">{group.length} 条</span>
+                  </div>
+                  {group.map(renderSignalCard)}
+                </div>
+              ))}
+            </>
           ) : (
             !loading && (
-              <section className="workspace-card">
-                <Empty>
-                  当前频道暂无未处理的高价值信息。你可以前往「雷达」探索更多候选信号，或立即刷新采集提纯。
-                </Empty>
-                <div className="workspace-actions" style={{ marginTop: 10 }}>
-                  <button type="button" className="v5-btn primary" onClick={() => go("discover")}>
-                    <Compass size={15} /> 前往雷达探索
-                  </button>
-                  <button type="button" className="v5-btn" disabled={rebuilding} onClick={rebuildBriefing}>
-                    <RefreshCw size={15} /> 立即提纯
-                  </button>
-                </div>
-              </section>
+              <>
+                <section className="v5-today-status-card" aria-label="今日新增状态">
+                  <div className="v5-today-status-head">
+                    <span className="v5-badge neutral">今日 · {briefing?.day || "当前"}</span>
+                    <h3>今日暂无新增高价值信号</h3>
+                  </div>
+                  <p className="v5-today-status-desc">
+                    {(todayStats?.pending_count ?? 0) > 0
+                      ? `今日已从知识源采集 ${todayStats!.raw_count} 条新动态，其中 ${todayStats!.pending_count} 条正在等待 AI 依据你的关注标准筛选与提炼（后台会自动处理，也可立即手动触发）。`
+                      : (todayStats?.raw_count ?? 0) > 0
+                        ? `今日采集的 ${todayStats!.raw_count} 条动态已完成筛选（降噪过滤 ${todayStats!.filtered_count} 条），均未达到头条门槛，今日无须打扰。`
+                        : "今日暂未采集到新的知识源动态。你可以前往「发现」查看近期候补信号，或在发现页的「待 AI 筛选」节点执行 AI 萃取。"}
+                  </p>
+                  <div className="workspace-actions">
+                    {(todayStats?.pending_count ?? 0) > 0 ? (
+                      <button type="button" className="v5-btn primary" disabled={rebuilding} onClick={rebuildBriefing}>
+                        <Sparkles size={14} /> {rebuilding ? "AI 萃取中…" : `AI 萃取 (${todayStats!.pending_count} 条)`}
+                      </button>
+                    ) : (
+                      <button type="button" className="v5-btn primary" onClick={() => go("discover")}>
+                        <Compass size={15} /> 前往发现
+                      </button>
+                    )}
+                    <button type="button" className="v5-btn" onClick={() => go("discover")}>
+                      <Compass size={15} /> 前往发现
+                    </button>
+                  </div>
+                </section>
+
+                {sortedRecentGroups.map(([dayKey, group]) => (
+                  <div key={dayKey} className="v5-stack">
+                    <div className="radar-day-divider">
+                      <span className="radar-day-divider-label">{formatRelativeDay(dayKey, briefing?.day)}</span>
+                      <span className="radar-day-divider-line" aria-hidden="true" />
+                      <span className="radar-day-divider-count v5-tabular">{group.length} 条</span>
+                    </div>
+                    {group.map(renderSignalCard)}
+                  </div>
+                ))}
+              </>
             )
           )}
         </div>
@@ -406,13 +473,13 @@ export function TodayView({
                       <button
                         type="button"
                         className="workspace-text"
-                        style={{ textAlign: "left", whiteSpace: "normal", padding: 0, fontWeight: 650 }}
+                        style={{ textAlign: "left", whiteSpace: "normal", padding: 0, fontWeight: 600 }}
                         onClick={() => openKnowledge(targetKnowledgeId)}
                       >
                         {q.text} →
                       </button>
                     ) : (
-                      <b style={{ fontSize: 13 }}>{q.text}</b>
+                      <b style={{ fontSize: 12.5 }}>{q.text}</b>
                     )}
                     <small style={{ color: "var(--v5-muted)", display: "block" }}>
                       检索词：{q.public_query || q.keyword}
@@ -429,7 +496,7 @@ export function TodayView({
               <input
                 value={probeDraft}
                 onChange={(e) => setProbeDraft(e.target.value)}
-                placeholder="输入待解问题，交给后台持续盯防…"
+                placeholder="输入待解问题"
                 maxLength={300}
                 aria-label="新增问题探针"
               />

@@ -28,7 +28,7 @@ done
 FRONTEND_DIR="$MICA_ROOT/frontend"
 FRONTEND_DIST="$FRONTEND_DIR/build"
 LOG_DIR="$MICA_ROOT/logs"
-MICA_LOG="$LOG_DIR/mica-${PORT}.log"
+MICA_LOG="$LOG_DIR/mica.log"
 URL="http://127.0.0.1:${PORT}"
 
 find_workspace_pids() {

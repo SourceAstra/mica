@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Protocol
@@ -16,6 +17,8 @@ from .discovery_excerpt import CandidateExcerpts
 from .intelligence import BRIEF_READY_SQL, BRIEF_VERSION, SCREENING_PENDING_SQL, preprocess_batch, release_noise_reason
 from .intelligence_feed import collection_bounds, read_intelligence_feed, read_pipeline_funnel
 from .output_language import read_value as read_output_language
+from . import runlog
+from .sleep_review import SleepReview
 from .source_recommendations import DiscoveryModels, recommend_sources_for_profile
 from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
@@ -37,11 +40,14 @@ def _title_jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(a | b)
 
 
+DEFAULT_SLEEP = {"enabled": True, "time": "00:30"}
+
 DEFAULT_POLICY = {
     "version": 1,
     "timezone": "Asia/Shanghai",
-    "collection": {"enabled": True, "time": "", "model_uid": ""},
+    "collection": {"enabled": True, "time": "", "model_uid": "", "auto_recommend": False},
     "screening": {"enabled": True, "time": "03:00", "model_uid": "", "use_default_model": True},
+    "sleep": DEFAULT_SLEEP,
 }
 
 
@@ -68,11 +74,13 @@ class DiscoveryService:
         models: DiscoveryModels,
         *,
         taste_provider: Callable[[], dict[str, Any]] | None = None,
+        sleep_review: SleepReview | None = None,
     ):
         self.workspace = workspace
         self.sources = sources
         self.models = models
         self.taste_provider = taste_provider
+        self.sleep_review = sleep_review
         self.excerpts = CandidateExcerpts(workspace)
         self._after_screen_hooks: list[Callable[[], None]] = []
 
@@ -114,6 +122,8 @@ class DiscoveryService:
                 if name not in job_cols:
                     db.execute(f"ALTER TABLE discovery_jobs ADD COLUMN {name} {declaration}")
         self.excerpts.open()
+        if self.sleep_review is not None:
+            self.sleep_review.open()
 
     @staticmethod
     def _read(db: Any) -> dict[str, Any]:
@@ -125,6 +135,7 @@ class DiscoveryService:
             raise WorkspaceError("发现配置版本超出当前支持范围", 409)
         for name in ("collection", "screening"):
             value[name] = stage_limits(name, value[name])
+        value["sleep"] = {**DEFAULT_SLEEP, **value.get("sleep", {})}
         return {"value": value, "revision_id": row["revision_id"], "updated_at": row["updated_at"]}
 
     def _policy(self) -> dict[str, Any]:
@@ -176,7 +187,9 @@ class DiscoveryService:
                 """SELECT title,last_run_at,last_error FROM feed_sources
                    WHERE last_run_at IS NOT NULL ORDER BY last_run_at DESC,id LIMIT 1"""
             ).fetchone()
-        return {**config, "jobs": jobs, "limit_fields": limit_fields(), "last_collection": dict(last) if last else None, "collection_today": collection_today}
+            sleep = self.sleep_review.overview(db) if self.sleep_review is not None else None
+        return {**config, "jobs": jobs, "limit_fields": limit_fields(), "last_collection": dict(last) if last else None,
+                "collection_today": collection_today, "sleep_run": sleep}
 
     def configure(self, body: dict[str, Any]) -> dict[str, Any]:
         zone = body.get("timezone")
@@ -209,11 +222,26 @@ class DiscoveryService:
                     raise WorkspaceError(f"请选择已启用的{label}模型", 422)
                 value[name] = stage_limits(name, old["value"][name], stage)
                 value[name].update(enabled=stage["enabled"], time=clock, model_uid=model_uid)
+                if name == "collection":
+                    auto_rec = stage.get(
+                        "auto_recommend",
+                        old["value"][name].get("auto_recommend", bool(old["value"][name].get("model_uid"))),
+                    )
+                    if type(auto_rec) is not bool:
+                        raise WorkspaceError("自动推荐新来源开关无效", 422)
+                    value[name]["auto_recommend"] = auto_rec
                 if name == "screening":
                     use_default = stage.get("use_default_model", old["value"][name].get("use_default_model", True))
                     if type(use_default) is not bool:
                         raise WorkspaceError("预处理默认模型设置无效", 422)
                     value[name]["use_default_model"] = use_default
+            sleep = body.get("sleep", old["value"]["sleep"])
+            if not isinstance(sleep, dict) or type(sleep.get("enabled")) is not bool:
+                raise WorkspaceError("睡梦开关无效", 422)
+            clock = sleep.get("time")
+            if not isinstance(clock, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", clock):
+                raise WorkspaceError("睡梦时间须采用 HH:MM 格式", 422)
+            value["sleep"] = {"enabled": sleep["enabled"], "time": clock}
             if value != old["value"]:
                 db.execute(
                     """UPDATE workspace_settings SET value=?,revision_id=?,updated_at=?
@@ -230,18 +258,76 @@ class DiscoveryService:
         slot = _daily_slot(stage["time"], policy["timezone"]) if stage["time"] else None
         if slot or not stage["time"]:
             self.sources.run_due(limit=stage["round_limit"], daily_slot=slot)
+            if self.sleep_review is not None and policy["sleep"]["enabled"]:
+                day = datetime.now(ZoneInfo(policy["timezone"])).date().isoformat()
+                self.sleep_review.collect_due(day)
+
+    def sleep_due(self) -> None:
+        policy = self._policy()["value"]
+        stage, zone = policy["sleep"], policy["timezone"]
+        if self.sleep_review is None or not stage["enabled"]:
+            return
+        slot = _daily_slot(stage["time"], zone)
+        if slot:
+            day = datetime.fromisoformat(slot).astimezone(ZoneInfo(zone)).date()
+            start, end = collection_bounds(zone, day=(day - timedelta(days=1)).isoformat())
+            self.sleep_review.run(day=day.isoformat(), start=start, cutoff=end)
+
+    def collect_now(self) -> dict[str, Any]:
+        """手动立即采集：对全部启用信源各跑一轮（忽略到期时间），逐源汇总结果。"""
+        policy = self._policy()["value"]
+        limit = int(policy["collection"].get("round_limit") or 4) * 4
+        with self.workspace.connection() as db:
+            ids = [
+                r[0] for r in db.execute(
+                    """SELECT id FROM feed_sources WHERE status='active'
+                       ORDER BY next_run_at,id LIMIT ?""", (min(max(limit, 1), 100),)
+                ).fetchall()
+            ]
+        runlog.log("COLLECT", "manual", "started", sources=len(ids))
+        t0 = time.monotonic()
+        results = []
+        for source_id in ids:
+            try:
+                outcome = self.sources.collect(source_id)
+                view = outcome.get("source") or {}
+                results.append({"id": source_id, "title": view.get("title", ""),
+                                "imported_count": outcome.get("imported_count", 0),
+                                "supplemented_count": outcome.get("supplemented_count", 0),
+                                "error": view.get("last_error") or ""})
+            except WorkspaceError as exc:
+                results.append({"id": source_id, "title": "", "imported_count": 0,
+                                "supplemented_count": 0, "error": str(exc)[:200]})
+        new_total = sum(r["imported_count"] for r in results)
+        failed = sum(1 for r in results if r["error"])
+        runlog.log("COLLECT", "manual", "ok", sources=len(results), new=new_total,
+                   failed=failed, dur=f"{time.monotonic() - t0:.1f}s")
+        return {"sources": len(results), "imported_count": new_total,
+                "failed_sources": failed, "results": results}
 
     def recommend(self, profile: dict[str, Any]) -> dict[str, Any]:
+        policy = self._policy()["value"]
         existing = {s["url"] for s in self.sources.list()}
         return recommend_sources_for_profile(
             self.models, profile, existing_urls=existing,
-            model_uid=self._policy()["value"]["collection"]["model_uid"],
+            model_uid=policy["collection"]["model_uid"], review_focus=self._review_focus(policy),
         )
+
+    def _review_focus(self, policy: dict[str, Any]) -> list[dict[str, Any]]:
+        if self.sleep_review is None or not policy["sleep"]["enabled"]:
+            return []
+        today = datetime.now(ZoneInfo(policy["timezone"])).date().isoformat()
+        return self.sleep_review.source_focus(today)
 
     def recommend_due(self, profile: dict[str, Any]) -> None:
         config = self._policy()
         stage = config["value"]["collection"]
-        if not stage["enabled"] or not (stage["time"] and stage["model_uid"]):
+        auto_recommend = (
+            stage["auto_recommend"]
+            if isinstance(stage.get("auto_recommend"), bool)
+            else bool(stage.get("model_uid"))
+        )
+        if not stage["enabled"] or not (stage["time"] and auto_recommend):
             return
         slot = _daily_slot(stage["time"], config["value"]["timezone"])
         if slot:
@@ -250,7 +336,8 @@ class DiscoveryService:
                     self.models,
                     {"domains": profile.get("domains"), "languages": profile.get("languages")},
                     existing_urls={s["url"] for s in self.sources.list()},
-                    model_uid=stage["model_uid"],
+                    model_uid=stage.get("model_uid", ""),
+                    review_focus=self._review_focus(config["value"]),
                 )
                 return {**result, "generated_at": started_at}
 
@@ -379,6 +466,9 @@ class DiscoveryService:
         if stage["model_uid"] or not stage.get("use_default_model", True):
             return stage["model_uid"]
         pool = self.models.get_model_pool()
+        # 已配置「发现筛选」应用模型池时交给池路由：分片并发按池轮询分发并自动切换故障模型。
+        if (pool.get("apps") or {}).get("screening"):
+            return ""
         enabled = {m["uid"]: m for m in pool["models"] if m.get("enabled")}
         chosen = enabled.get(pool.get("active_model_uid")) or next(iter(enabled.values()), None)
         return chosen["uid"] if chosen and chosen.get("api_key_configured") else ""
@@ -454,6 +544,7 @@ class DiscoveryService:
     def _screen_pending(self, stage: dict[str, Any], model_uid: str, language: str, token: str, cutoff: str, *, limit: int | None = None) -> dict[str, Any]:
         limit = stage["round_limit"] if limit is None else limit
         prompt = self.models.get_domain_prompts()["value"]
+        search_focus = [focus for focus in self._review_focus(self._policy()["value"]) if focus.get("query")]
         batch_size = stage["model_batch_size"] if model_uid else limit
         processed = generated = filtered = evaluated = 0
         invalid_briefs = False
@@ -543,8 +634,20 @@ class DiscoveryService:
                 continue
             try:
                 taste_context = self.taste_provider() if self.taste_provider else None
+                batch_domains = {row["domain"] for row in batch_rows}
+                learned = [focus["query"] for focus in search_focus if focus["domain"] in batch_domains]
+                if learned:
+                    taste_context = {**(taste_context or {}), "active_anchors": [
+                        *((taste_context or {}).get("active_anchors") or []), *learned,
+                    ]}
                 decisions = preprocess_batch(
-                    self.models, batch_rows, prompt, model_uid, language, taste_context=taste_context
+                    self.models,
+                    batch_rows,
+                    prompt,
+                    model_uid,
+                    language,
+                    taste_context=taste_context,
+                    use_model=bool(stage.get("use_default_model", True) or stage.get("model_uid")),
                 )
             except WorkspaceError as exc:
                 if isinstance(exc, BudgetExhausted) and exc.kind == "model":

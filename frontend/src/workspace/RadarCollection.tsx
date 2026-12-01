@@ -1,5 +1,5 @@
 import { useRef } from "react";
-import { ArrowRight, CalendarDays, Radio, X } from "lucide-react";
+import { ArrowRight, CalendarDays, Radio, RefreshCw, Sparkles, X } from "lucide-react";
 import { discoveryDate, formatShortDayChip } from "./discoveryDisplay";
 import type { DiscoveryCollectionToday, DiscoveryDateRange, DiscoveryFunnel } from "./types";
 
@@ -18,25 +18,33 @@ export function RadarCollection({
   funnel,
   loading,
   automatic,
+  analyzing,
+  screeningRunning,
   dateRange,
   day,
   activeStage,
   onSelectRange,
   onSelectDay,
   onSelectStage,
-  onOpenSchedule,
+  onAnalyzeNow,
+  onCollectNow,
+  collecting,
 }: {
   today?: DiscoveryCollectionToday;
   funnel?: DiscoveryFunnel | null;
   loading: boolean;
   automatic?: boolean;
+  analyzing: boolean;
+  screeningRunning?: boolean;
   dateRange: DiscoveryDateRange;
   day: string;
   activeStage: RadarPipelineStage | "none";
   onSelectRange: (range: DiscoveryDateRange) => void;
   onSelectDay: (day: string) => void;
   onSelectStage: (stage: RadarPipelineStage) => void;
-  onOpenSchedule?: () => void;
+  onAnalyzeNow: () => void;
+  onCollectNow: () => void;
+  collecting: boolean;
 }) {
   const dateInputRef = useRef<HTMLInputElement>(null);
 
@@ -67,6 +75,8 @@ export function RadarCollection({
   const hasError = Boolean(today && today.failed_sources > 0);
   const isPaused = automatic === false;
   const heartbeatTone = hasError ? "warn" : isPaused ? "muted" : "live";
+  const isAnalyzing = analyzing || Boolean(screeningRunning);
+  const showAnalyzeButton = unprocessed > 0 || isAnalyzing;
 
   const steps: {
     id: RadarPipelineStage;
@@ -80,43 +90,43 @@ export function RadarCollection({
     {
       id: "raw_all",
       step: "①",
-      label: "知识源原始采集",
+      label: "原始采集",
       count: rawTotal,
       unit: "条",
-      hint: "抓回的全部原文线索",
+      hint: "从知识源同步的原始动态",
       tone: "raw",
     },
     {
       id: "unprocessed",
       step: "②",
-      label: "仅采集 · 待分析",
+      label: "待 AI 筛选",
       count: unprocessed,
       unit: "条",
-      hint: needsExcerpt > 0 ? `未经画像分析（含 ${needsExcerpt} 条待补摘）` : "尚未经认知画像分析",
+      hint: needsExcerpt > 0 ? `含 ${needsExcerpt} 条待补摘，尚未经 AI 筛选` : "尚未经 AI 筛选与提炼",
       tone: "pending",
     },
     {
       id: "filtered",
       step: "③",
-      label: "已被画像过滤",
+      label: "已过滤降噪",
       count: filtered,
       unit: "条",
-      hint: "规则或画像降噪拦截",
+      hint: "规则拦截或不符合关注标准",
       tone: "filtered",
     },
     {
       id: "signals",
       step: "④",
-      label: "画像精选信号",
+      label: "AI 精选信号",
       count: signalClusters,
       unit: "簇",
-      hint: `今日头条 ${headlineClusters} · 候补探索 ${exploreClusters}`,
+      hint: `今日简报 ${headlineClusters} · 候补探索 ${exploreClusters}`,
       tone: "signal",
     },
   ];
 
   return (
-    <section className="radar-pipeline-card" aria-label="雷达时间范围与加工流水线" aria-live="polite" aria-busy={loading}>
+    <section className="radar-pipeline-card" aria-label="发现时间范围与筛选流水线" aria-live="polite" aria-busy={loading}>
       <div className="radar-pipeline-top">
         <div className="radar-time-controls">
           <div className="radar-date-segmented" role="group" aria-label="时间范围">
@@ -177,26 +187,27 @@ export function RadarCollection({
           </div>
         </div>
 
-        <button
-          type="button"
-          className={`radar-heartbeat ${heartbeatTone}`}
-          onClick={onOpenSchedule}
-          title="查看采集与画像分析调度详情"
-        >
-          <span className="radar-heartbeat-dot" aria-hidden="true" />
-          <Radio size={14} aria-hidden="true" />
-          {today ? (
-            <span className="radar-heartbeat-text v5-tabular">
-              <strong>{today.successful_sources}/{today.enabled_sources}</strong> 源健康
-              {today.running_sources > 0 && ` · ${today.running_sources} 采集中`}
-              {today.failed_sources > 0 && ` · ${today.failed_sources} 异常`}
-              {isPaused && " · 自动暂停"}
-              {today.latest_run_at && ` · ${discoveryDate(today.latest_run_at, today.timezone)}`}
-            </span>
-          ) : (
-            <span className="radar-heartbeat-text">{loading ? "读取引擎状态…" : "状态暂不可用"}</span>
-          )}
-        </button>
+        <div className="radar-top-right">
+          <span
+            className={`radar-heartbeat ${heartbeatTone}`}
+            title="源健康状态：成功/启用源数"
+            aria-label="源健康状态"
+          >
+            <span className="radar-heartbeat-dot" aria-hidden="true" />
+            <Radio size={14} aria-hidden="true" />
+            {today ? (
+              <span className="radar-heartbeat-text v5-tabular">
+                <strong>{today.successful_sources}/{today.enabled_sources}</strong> 源健康
+                {today.running_sources > 0 && ` · ${today.running_sources} 采集中`}
+                {today.failed_sources > 0 && ` · ${today.failed_sources} 异常`}
+                {isPaused && " · 自动暂停"}
+                {today.latest_run_at && ` · ${discoveryDate(today.latest_run_at, today.timezone)}`}
+              </span>
+            ) : (
+              <span className="radar-heartbeat-text">{loading ? "读取引擎状态…" : "状态暂不可用"}</span>
+            )}
+          </span>
+        </div>
       </div>
 
       <div className="radar-funnel-steps" role="group" aria-label="信息加工流水线">
@@ -217,6 +228,52 @@ export function RadarCollection({
                 <span>{item.unit}</span>
               </div>
               <div className="radar-funnel-hint">{item.hint}</div>
+              {item.id === "raw_all" && (
+                <span
+                  role="button"
+                  tabIndex={0}
+                  className={`radar-funnel-collect${collecting ? " busy" : ""}`}
+                  aria-label={collecting ? "正在重新采集全部启用信源" : "立即重新采集全部启用信源"}
+                  title={collecting ? "正在采集全部启用信源…" : "立即对全部启用信源重新采集一轮最新信息"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!collecting) onCollectNow();
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.stopPropagation();
+                      e.preventDefault();
+                      if (!collecting) onCollectNow();
+                    }
+                  }}
+                >
+                  <RefreshCw size={12} className={collecting ? "radar-spin" : undefined} aria-hidden="true" />
+                  {collecting ? "采集中…" : "重新采集"}
+                </span>
+              )}
+              {item.id === "unprocessed" && showAnalyzeButton && (
+                <span
+                  role="button"
+                  tabIndex={0}
+                  className={`radar-funnel-collect${isAnalyzing ? " busy" : ""}`}
+                  aria-label={isAnalyzing ? "AI 正在萃取待筛选动态" : "立即让 AI 依据关注标准萃取待筛选动态"}
+                  title={isAnalyzing ? "AI 萃取进行中…" : "立即让 AI 依据你的关注标准筛选提炼待处理动态并刷新信号流"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!isAnalyzing) onAnalyzeNow();
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.stopPropagation();
+                      e.preventDefault();
+                      if (!isAnalyzing) onAnalyzeNow();
+                    }
+                  }}
+                >
+                  <Sparkles size={12} className={isAnalyzing ? "radar-spin" : undefined} aria-hidden="true" />
+                  {isAnalyzing ? "萃取中…" : `AI 萃取 (${unprocessed})`}
+                </span>
+              )}
             </button>
             {idx < steps.length - 1 && (
               <span className="radar-funnel-arrow" aria-hidden="true">

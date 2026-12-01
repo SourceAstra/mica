@@ -71,6 +71,17 @@ export type OutputKind =
   | "decision_record"
   | "briefing";
 
+export type OutputReference = {
+  type: "knowledge_page" | "item" | "note";
+  id: string;
+  title: string;
+  domain?: string;
+  source_item_id?: string | null;
+  excerpt?: string;
+  trust_tier?: "human_verified" | "ai_anchored" | "archived_vault";
+  visibility?: "public_source" | "local_only";
+};
+
 export type Output = {
   id: string;
   revision_id: string;
@@ -79,6 +90,9 @@ export type Output = {
   source_id: string | null;
   created_at: string;
   updated_at: string;
+  author_mode?: "manual" | "ai";
+  ai_draft_state?: "pending" | "done" | "failed" | null;
+  references?: OutputReference[];
   revision_count?: number;
   char_count?: number;
   excerpt?: string;
@@ -246,6 +260,8 @@ export type IntelligenceView = "intelligence" | "pending" | "needs_excerpt" | "f
 export type DiscoveryDateRange = "today" | "3d" | "7d" | "30d" | "all";
 
 export type IntelligenceBrief = {
+  core_claim?: string;
+  core_result?: string;
   version: 1 | 2 | 3 | 4;
   title: string;
   summary: string;
@@ -290,6 +306,12 @@ export type CandidateSignalLink = {
   dismissed: boolean;
 };
 
+export type DiscoveryPaper = {
+  candidate_id: string;
+  downloaded: boolean;
+  item_id: string | null;
+};
+
 export type DiscoveryFunnel = {
   range: DiscoveryDateRange;
   day: string;
@@ -322,6 +344,7 @@ export type DiscoveryCandidate = SourceCandidate & {
   brief: IntelligenceBrief | null;
   analysis?: CandidateAnalysis;
   signal?: CandidateSignalLink | null;
+  paper?: DiscoveryPaper | null;
   excerpt_processing?: {
     attempts: number; next_attempt_at: string | null; last_attempt_at: string | null;
     error: string | null; exhausted: number | boolean;
@@ -333,7 +356,7 @@ export type SourceSuggestion = Pick<
 > & { reason: string; selected: boolean };
 
 export type DiscoveryStage = {
-  enabled: boolean; time: string; model_uid: string; use_default_model?: boolean;
+  enabled: boolean; time: string; model_uid: string; use_default_model?: boolean; auto_recommend?: boolean;
   max_sources?: number; entries_per_source_run?: number; candidate_retention_limit?: number;
   http_timeout_seconds?: number; http_total_timeout_seconds?: number; arxiv_results?: number;
   source_backoff_hours?: number; source_backoff_max_hours?: number;
@@ -349,10 +372,11 @@ export type DiscoveryPolicy = {
   timezone: string;
   collection: DiscoveryStage;
   screening: DiscoveryStage;
+  sleep?: Pick<DiscoveryStage, "enabled" | "time">;
 };
 
 export type DiscoveryLimitField = {
-  key: Exclude<keyof DiscoveryStage, "enabled" | "time" | "model_uid" | "use_default_model">;
+  key: Exclude<keyof DiscoveryStage, "enabled" | "time" | "model_uid" | "use_default_model" | "auto_recommend">;
   label: string;
   default: number;
   min: number;
@@ -398,6 +422,20 @@ export type DiscoveryOverview = {
   };
   last_collection: { title: string; last_run_at: string; last_error: string | null } | null;
   collection_today: DiscoveryCollectionToday;
+  sleep_run?: {
+    day: string;
+    running: boolean;
+    status?: "no_evidence" | "reviewed" | "failed";
+    error?: string;
+    articles?: number;
+    input_tokens?: number | null;
+    output_tokens?: number | null;
+    valuable: number;
+    high: number;
+    low: number;
+    deeper: number;
+    searches: Array<{ id: string; query: string; status: string; imported: number; useful: number; high_value: number }>;
+  } | null;
 };
 
 export type DomainBranch = {
@@ -585,9 +623,24 @@ export type ModelPoolEntry = {
   enabled: boolean;
 };
 
+export type AppRouteConfig = {
+  thinking: "default" | "off" | "on";
+  reasoning_effort: "default" | "low" | "medium" | "high";
+  retries: number;
+  max_output_tokens: number;
+  timeout_seconds: number;
+  max_input_tokens: number;
+  max_item_chars: number;
+  workers: number;
+};
+
 export type ModelPoolResponse = {
   models: ModelPoolEntry[];
   active_model_uid: string;
+  apps?: Record<string, string[]>;
+  app_labels?: Record<string, string>;
+  app_configs?: Record<string, AppRouteConfig>;
+  app_workers?: Record<string, number>;
   revision_id: string;
   presets: ProviderPreset[];
   available_envs: EnvKeyInfo[];
@@ -606,6 +659,23 @@ export type FigureItem = {
   name: string;
   path: string;
   size: number;
+};
+
+/** 公共图库分组 */
+export type FigureGroup = {
+  id: string;
+  name: string;
+  count: number;
+};
+
+/** 公共图库中的配图（可被任意文章引用插入） */
+export type SharedFigure = {
+  name: string;
+  group_id: string;
+  group_name: string;
+  path: string;
+  size: number;
+  updated_at?: string;
 };
 
 export type StudioChatMessage = {
@@ -727,9 +797,14 @@ export type ScoreBreakdown = {
 };
 
 export type SignalCluster = {
+  core_claim?: string;
+  core_result?: string;
   id: string;
   cluster_key: string;
   day: string;
+  latest_seen_at?: string;
+  latest_seen_day?: string;
+  is_today_new?: boolean;
   domain: string;
   title: string;
   summary: string;
@@ -750,6 +825,7 @@ export type SignalCluster = {
   conflict_page_id: string | null;
   conflict_summary: string;
   kept_item_id: string | null;
+  paper?: DiscoveryPaper | null;
   user_verdict: "useful" | "known" | "too_shallow" | "irrelevant" | null;
   members: SignalClusterMember[];
   created_at: string;
@@ -772,6 +848,15 @@ export type BriefingIdea = {
   domain: string;
 };
 
+export type TodayBriefingStats = {
+  day: string;
+  raw_count: number;
+  pending_count: number;
+  filtered_count: number;
+  passed_count: number;
+  signal_count: number;
+};
+
 export type DailyBriefingResponse = {
   day: string;
   funnel: BriefingFunnel;
@@ -779,6 +864,9 @@ export type DailyBriefingResponse = {
   generated_at: string;
   model_uid: string;
   signals: SignalCluster[];
+  today_signals?: SignalCluster[];
+  recent_signals?: SignalCluster[];
+  today_stats?: TodayBriefingStats;
   ideas: BriefingIdea[];
   domain_counts: Record<string, number>;
   probes: QuestionProbe[];
@@ -912,6 +1000,7 @@ export type WeChatMPConfig = {
 export type UnifiedVaultDoc = {
   id: string;
   target_type: "knowledge_page" | "item";
+  group_id?: string;
   source_item_id?: string | null;
   revision_id?: string | null;
   title: string;
@@ -994,6 +1083,18 @@ export type OutputBrief = {
   question: string;
   audience: string;
   falsifier_and_gaps: string;
+  instructions?: string;
+  model_uid?: string;
+  /** 以主文为底稿：AI 撰稿时主文给更大上下文预算并按底稿策略生成。 */
+  use_primary_as_draft?: boolean;
+  primary_ref_id?: string;
+  /** 目标篇幅：short | medium | long | xlong；空为不限。AI 撰稿时写入系统提示并封顶输出 token。 */
+  target_length?: string;
+  wechat_draft?: {
+    media_id: string;
+    pushed_at: string;
+    title?: string;
+  } | null;
   updated_at: string;
 };
 
@@ -1036,4 +1137,53 @@ export type VisualSuggestion = {
   rationale: string;
   diagram_type: string;
   mermaid_code: string;
+};
+
+export type StructuredDiffUnit = {
+  n: number;
+  k: "h" | "para" | "quote" | "table" | "list" | "formula" | "code";
+  lvl: number;
+  s: string;
+};
+
+export type StructuredDiffSide = {
+  kind: "title" | "lead" | "sec";
+  title: string;
+  line: number;
+  chars: number;
+  tables: number;
+  images: number;
+};
+
+export type StructuredDiffOp = {
+  t: "eq" | "del" | "ins" | "mod";
+  a: number[];
+  b: number[];
+  sim?: number;
+  segs?: [string, string][];
+};
+
+export type StructuredDiffItem = {
+  status: "same" | "edited" | "rewritten" | "heavy" | "added" | "removed";
+  sim: number | null;
+  a: StructuredDiffSide | null;
+  b: StructuredDiffSide | null;
+  retitled?: boolean;
+  merged_into?: string | null;
+  ops: StructuredDiffOp[];
+  removed: number;
+  added: number;
+};
+
+export type StructuredDiff = {
+  a: { revision_id: string; version: string; title: string; updated_at: string };
+  b: { revision_id: string; version: string; title: string; updated_at: string };
+  a_units: StructuredDiffUnit[];
+  b_units: StructuredDiffUnit[];
+  items: StructuredDiffItem[];
+  totals: {
+    added: number;
+    removed: number;
+    counts: Record<string, number>;
+  };
 };

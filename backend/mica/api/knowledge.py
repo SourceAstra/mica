@@ -5,6 +5,14 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from mica.api.reading_reports import (
+    reader_chat_stream,
+    reading_external_report,
+    reading_prepare,
+    reading_report,
+    reading_stream,
+    reading_workspace,
+)
 from mica.api.workspace import _field, _object_body, _offset
 from mica.knowledge.relations import related_documents, topic_clusters, unified_library
 from mica.knowledge.workspace import WorkspaceError
@@ -265,6 +273,50 @@ async def chat_session_messages(request: Request) -> JSONResponse:
     return JSONResponse(res)
 
 
+async def item_groups_endpoint(request: Request) -> JSONResponse:
+    store = request.app.state.workspace
+    if request.method == "GET":
+        return JSONResponse({"groups": await run_in_threadpool(store.list_item_groups)})
+    body = await _object_body(request)
+    return JSONResponse(
+        await run_in_threadpool(store.create_item_group, _field(body, "name"))
+    )
+
+
+async def item_group_item_endpoint(request: Request) -> JSONResponse:
+    store = request.app.state.workspace
+    gid = request.path_params["group_id"]
+    if request.method == "PATCH":
+        body = await _object_body(request)
+        return JSONResponse(
+            await run_in_threadpool(store.rename_item_group, gid, _field(body, "name"))
+        )
+    await _object_body(request)
+    return JSONResponse(await run_in_threadpool(store.delete_item_group, gid))
+
+
+async def set_item_group_endpoint(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    return JSONResponse(
+        await run_in_threadpool(
+            request.app.state.workspace.set_item_group,
+            request.path_params["item_id"],
+            _field(body, "group_id"),
+        )
+    )
+
+
+async def rename_item_title_endpoint(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    return JSONResponse(
+        await run_in_threadpool(
+            request.app.state.workspace.rename_item_title,
+            request.path_params["item_id"],
+            _field(body, "title"),
+        )
+    )
+
+
 async def unified_library_endpoint(request: Request) -> JSONResponse:
     q = request.query_params
     data = await run_in_threadpool(
@@ -326,9 +378,31 @@ def knowledge_routes() -> list[Route]:
         Route(prefix + "/{page_id}/topics", update_page_topics, methods=["PUT"]),
         Route(prefix + "/{page_id}", detail, methods=["GET", "DELETE"]),
         Route("/api/v1/library/unified", unified_library_endpoint, methods=["GET"]),
+        Route("/api/v1/library/item-groups", item_groups_endpoint, methods=["GET", "POST"]),
+        Route(
+            "/api/v1/library/item-groups/{group_id}",
+            item_group_item_endpoint,
+            methods=["PATCH", "DELETE"],
+        ),
+        Route(
+            "/api/v1/library/items/{item_id}/group",
+            set_item_group_endpoint,
+            methods=["PUT"],
+        ),
+        Route(
+            "/api/v1/library/items/{item_id}/title",
+            rename_item_title_endpoint,
+            methods=["PUT"],
+        ),
         Route("/api/v1/library/related", related_documents_endpoint, methods=["GET"]),
         Route("/api/v1/library/clusters", library_clusters_endpoint, methods=["GET"]),
+        Route("/api/v1/reader/{target_type}/{target_id}/workspace", reading_workspace, methods=["GET"]),
+        Route("/api/v1/reader/{target_type}/{target_id}/prepare", reading_prepare, methods=["POST"]),
+        Route("/api/v1/reader/{target_type}/{target_id}/stream", reading_stream, methods=["POST"]),
         Route("/api/v1/reader/{target_type}/{target_id}/chat", reader_chat, methods=["GET", "POST", "DELETE"]),
+        Route("/api/v1/reader/{target_type}/{target_id}/chat/stream", reader_chat_stream, methods=["POST"]),
+        Route("/api/v1/reader/{target_type}/{target_id}/report", reading_report, methods=["GET", "POST"]),
+        Route("/api/v1/reader/{target_type}/{target_id}/external-report", reading_external_report, methods=["PUT", "DELETE"]),
         Route("/api/v1/chat/sessions", chat_sessions, methods=["GET", "POST"]),
         Route("/api/v1/chat/sessions/{session_id}", chat_session_detail, methods=["DELETE"]),
         Route("/api/v1/chat/sessions/{session_id}/messages", chat_session_messages, methods=["GET", "POST"]),

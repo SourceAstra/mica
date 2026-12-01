@@ -45,8 +45,12 @@ from mica.knowledge.packs import PackStore
 from mica.knowledge.profile import ProfileStore
 from mica.knowledge.questions import QuestionStore
 from mica.knowledge.reader import DocumentReaderService
+from mica.knowledge.reading_reports import ReadingReports
+from mica.knowledge.reading_sources import ReadingSources
+from mica.knowledge import runlog
 from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.settings import SettingsStore
+from mica.knowledge.sleep_review import SleepReview
 from mica.knowledge.sources import DomainBranchStore, SourceStore, WatchTargetStore
 from mica.knowledge.storage import StorageService
 from mica.knowledge.studio import StudioStore
@@ -131,11 +135,21 @@ class LocalWorkspaceAccess(BaseHTTPMiddleware):
 
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
+        # SAMEORIGIN：允许本应用页面内嵌 iframe（智库 PDF 内联预览、伴读附件预览）；
+        # 跨站 framing 依然被浏览器拒绝。
+        response.headers["X-Frame-Options"] = "SAMEORIGIN"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         if is_api:
             response.headers["Cache-Control"] = "no-store"
+        # 前端入口 HTML 不许强缓存：index.html 引用的是带内容 hash 的 JS/CSS，
+        # 浏览器若启发式缓存了旧 HTML，部署后刷新仍会加载旧 bundle。资源本身带 hash 可长缓存。
+        if response.headers.get("content-type", "").startswith("text/html"):
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        # 带内容 hash 的前端资源（/assets/index-xxxx.js|css）内容变更即改名，可放心长缓存
+        path = request.url.path
+        if path.startswith("/assets/") and response.status_code == 200:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return response
 
 
@@ -143,6 +157,26 @@ async def health(_request: Request) -> JSONResponse:
     return JSONResponse(
         {"ok": True, "app": "mica", "version": __version__, "access": "local_only"}
     )
+
+
+def _boot_banner(app: Starlette, data_root: Path) -> None:
+    """启动横幅：把版本、数据库、模型池与应用路由状态写进运行日志。"""
+    try:
+        pool = app.state.settings.get_model_pool()
+        models = [m for m in pool.get("models", []) if m.get("enabled")]
+        apps = pool.get("apps") or {}
+        cfgs = pool.get("app_configs") or {}
+        routes = ", ".join(
+            f"{name}={len(uids)}模型" + (f"/w{cfgs.get(name, {}).get('workers')}并发" if cfgs.get(name, {}).get("workers", 1) > 1 else "")
+            for name, uids in apps.items() if uids
+        ) or "全部跟随全局默认模型"
+        runlog.log("BOOT", "mica", "up", version=__version__,
+                   db=str(data_root / "runtime.sqlite"),
+                   models=len(models),
+                   active=next((m["uid"] for m in models if m["uid"] == pool.get("active_model_uid")), models[0]["uid"] if models else "-"),
+                   routes=routes)
+    except Exception as exc:  # 启动横幅失败不影响服务
+        runlog.log("BOOT", "mica", "up", version=__version__, banner_error=f"{type(exc).__name__}: {exc}"[:120])
 
 
 async def workspace_error(_request: Request, error: WorkspaceError) -> JSONResponse:
@@ -213,12 +247,17 @@ def create_app() -> Starlette:
         await run_in_threadpool(knowledge.open)
         sources = SourceStore(store, settings=settings)
         await run_in_threadpool(sources.open)
+        reading_sources = ReadingSources(store)
+        await run_in_threadpool(reading_sources.open)
+        reading_reports = ReadingReports(store, settings)
+        await run_in_threadpool(reading_reports.open)
         questions = QuestionStore(store, knowledge)
         await run_in_threadpool(questions.open)
         taste = TasteModelService(store, profiles, usage, questions, settings)
         await run_in_threadpool(taste.open)
+        sleep_review = SleepReview(store, usage, settings, sources, reading_sources)
         discovery = DiscoveryService(
-            store, sources, settings, taste_provider=taste.public_prompt_context
+            store, sources, settings, taste_provider=taste.public_prompt_context, sleep_review=sleep_review,
         )
         await run_in_threadpool(discovery.open)
         branches = DomainBranchStore(store)
@@ -276,6 +315,8 @@ def create_app() -> Starlette:
         app.state.briefing = briefing
         app.state.deep_intel = deep_intel
         app.state.reader = reader
+        app.state.reading_sources = reading_sources
+        app.state.reading_reports = reading_reports
         app.state.chat = chat
         app.state.connectors = connectors
         app.state.packs = packs
@@ -290,7 +331,8 @@ def create_app() -> Starlette:
                 ("采集公开来源", lambda _: discovery.collect_due()),
                 ("推荐公开来源", discovery.recommend_due),
                 ("预处理公开情报", lambda _: discovery.screen_due()),
-                ("提炼个人认知画像", lambda _: taste.evolve_if_due()),
+                ("维护个人认知画像权重", lambda _: taste.evolve_if_due(use_model=False)),
+                ("每日睡梦", lambda _: discovery.sleep_due()),
                 ("跨源聚簇与合成每日简报", lambda _: briefing.build_due()),
                 ("整理本机资料", lambda _: materials.process_pending()),
                 ("刷新问题探针", lambda _: questions.refresh_due()),
@@ -298,8 +340,10 @@ def create_app() -> Starlette:
             )
         ]
         try:
+            _boot_banner(app, data_root)
             yield
         finally:
+            runlog.log("BOOT", "mica", "down", note="服务已停止")
             for scheduler in schedulers:
                 scheduler.cancel()
             with suppress(asyncio.CancelledError):

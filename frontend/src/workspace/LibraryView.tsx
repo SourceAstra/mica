@@ -1,14 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import {
   Bookmark,
+  ChevronDown,
   Download,
   GitCompare,
   MessageSquare,
+  PanelRightClose,
+  PanelRightOpen,
   Plus,
   Search,
   ShieldCheck,
-  Sparkles,
   Tag,
   Trash2,
   X,
@@ -27,6 +29,7 @@ import type {
   VerificationResult,
 } from "./types";
 import { ColumnWorkbench } from "./ColumnWorkbench";
+import { CreateOutputModal, type CreateOutputPreset, type CreationRefItem } from "./CreateOutputModal";
 import { MaterialProcessing } from "./MaterialProcessing";
 import { MarkdownView } from "./MarkdownView";
 import { DocumentReaderDock } from "./DocumentReaderDock";
@@ -77,17 +80,7 @@ export function LibraryView({
   // selectedIds stores typed keys: "knowledge_page:<id>" or "item:<id>"
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [compareBusy, setCompareBusy] = useState(false);
-  const [synthOpen, setSynthOpen] = useState(false);
-  const [synthPreset, setSynthPreset] = useState<{
-    pageIds: string[];
-    itemIds: string[];
-    title: string;
-  } | null>(null);
-  const [synthDocType, setSynthDocType] = useState<"tech_doc" | "wechat_article" | "architecture_rfc" | "comparison">("tech_doc");
-  const [synthTitle, setSynthTitle] = useState("");
-  const [synthAudience, setSynthAudience] = useState("研发工程师 / 技术专家");
-  const [synthInstr, setSynthInstr] = useState("");
-  const [synthBusy, setSynthBusy] = useState(false);
+  const [createPreset, setCreatePreset] = useState<CreateOutputPreset | null>(null);
 
   // 专题专栏与高价值聚合选题
   const [clusters, setClusters] = useState<VaultTopicCluster[]>([]);
@@ -100,7 +93,22 @@ export function LibraryView({
   const [notes, setNotes] = useState<UserNote[]>([]);
   const [noteTitle, setNoteTitle] = useState("");
   const [noteBody, setNoteBody] = useState("");
+  const [noteDomain, setNoteDomain] = useState("");
   const [noteBusy, setNoteBusy] = useState(false);
+  const [noteFormOpen, setNoteFormOpen] = useState(false);
+  const [noteQuery, setNoteQuery] = useState("");
+  const [expandedNoteId, setExpandedNoteId] = useState("");
+
+  const filteredNotes = useMemo(() => {
+    const q = noteQuery.trim().toLowerCase();
+    if (!q) return notes;
+    return notes.filter(
+      (n) =>
+        n.title.toLowerCase().includes(q) ||
+        (n.domain || "").toLowerCase().includes(q) ||
+        (n.body || "").toLowerCase().includes(q),
+    );
+  }, [notes, noteQuery]);
 
   // 有据问答
   const [qaQuery, setQaQuery] = useState("");
@@ -288,58 +296,28 @@ export function LibraryView({
   const selectedPageIds = selectedIds
     .filter((k) => k.startsWith("knowledge_page:"))
     .map((k) => k.slice("knowledge_page:".length));
-  const selectedItemIds = selectedIds
-    .filter((k) => k.startsWith("item:"))
-    .map((k) => k.slice("item:".length));
 
   const openSubtopicSynthesize = (sub: {
     title: string;
     doc_type?: "tech_doc" | "comparison";
-    docs: { id: string; page_id?: string | null }[];
+    docs: { id: string; page_id?: string | null; title?: string; trust_tier?: string }[];
   }) => {
-    const pageIds = sub.docs.map((d) => d.page_id).filter((pid): pid is string => Boolean(pid));
-    const itemIds = sub.docs.filter((d) => !d.page_id).map((d) => d.id);
-    if (!pageIds.length && !itemIds.length) return;
-    setSynthPreset({ pageIds, itemIds, title: sub.title });
-    setSynthTitle(sub.title);
-    setSynthDocType(sub.doc_type === "comparison" ? "comparison" : "tech_doc");
-    setSynthInstr("");
-    setSynthOpen(true);
-  };
-
-  const synthPageIds = synthPreset ? synthPreset.pageIds : selectedPageIds;
-  const synthItemIds = synthPreset ? synthPreset.itemIds : selectedItemIds;
-  const synthCount = synthPageIds.length + synthItemIds.length;
-
-  const runSynthesize = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!synthCount || synthBusy) return;
-    setSynthBusy(true);
-    setKError("");
-    try {
-      const res = await api<{ output: Output }>("/studio/synthesize", {
-        method: "POST",
-        timeoutMs: 180000,
-        body: JSON.stringify({
-          page_ids: synthPageIds,
-          item_ids: synthItemIds,
-          doc_type: synthDocType,
-          title: synthTitle,
-          audience: synthAudience,
-          instructions: synthInstr,
-          request_id: crypto.randomUUID(),
-        }),
-      });
-      setSynthOpen(false);
-      setSynthPreset(null);
-      setSelectedIds([]);
-      onChanged();
-      openOutput(res.output);
-    } catch (err) {
-      setKError(message(err));
-    } finally {
-      setSynthBusy(false);
-    }
+    const refs: CreationRefItem[] = sub.docs
+      .filter((d) => Boolean(d.page_id || d.id))
+      .map((d) => ({
+        type: d.page_id ? ("knowledge_page" as const) : ("item" as const),
+        id: (d.page_id || d.id) as string,
+        title: d.title || d.id,
+        trust_tier: d.trust_tier,
+      }));
+    if (!refs.length) return;
+    setCreatePreset({
+      refs,
+      title: sub.title,
+      docType: sub.doc_type === "comparison" ? "comparison" : "tech_doc",
+      instructions: "",
+      prefill: true,
+    });
   };
 
   const runCompare = async (pageIds: string[] = selectedPageIds) => {
@@ -373,11 +351,13 @@ export function LibraryView({
         body: JSON.stringify({
           title: noteTitle,
           body: noteBody,
-          domain: domain || domains[0] || "未分类",
+          domain: noteDomain.trim() || domain || domains[0] || "未分类",
         }),
       });
       setNoteTitle("");
       setNoteBody("");
+      setNoteDomain("");
+      setNoteFormOpen(false);
       const d = await api<{ notes: UserNote[] }>("/notes");
       setNotes(d.notes);
     } catch (err) {
@@ -506,27 +486,29 @@ export function LibraryView({
             onImport={importFile}
             onOpenKnowledge={openKnowledge}
             onOpenItemId={openItemId}
-            onOpenOutput={openOutput}
             onSynthesizeSubtopic={openColumnSynthesis}
-            onSynthesizeSelected={(pageIds, itemIds, defaultTitle) => {
-              setSynthPreset({ pageIds, itemIds, title: defaultTitle });
-              setSynthTitle(defaultTitle);
-              setSynthDocType("tech_doc");
-              setSynthInstr("");
-              setSynthOpen(true);
-            }}
             onSynthesizeWithTheme={({
               pageIds,
               itemIds,
+              refs,
               defaultTitle,
               defaultInstructions,
               docType,
+              prefill,
+              prefillId,
             }) => {
-              setSynthPreset({ pageIds, itemIds, title: defaultTitle });
-              setSynthTitle(defaultTitle);
-              setSynthDocType(docType);
-              setSynthInstr(defaultInstructions);
-              setSynthOpen(true);
+              const fallbackRefs: CreationRefItem[] = [
+                ...pageIds.map((id) => ({ type: "knowledge_page" as const, id, title: id })),
+                ...itemIds.map((id) => ({ type: "item" as const, id, title: id })),
+              ];
+              setCreatePreset({
+                refs: refs && refs.length ? refs : fallbackRefs,
+                title: defaultTitle,
+                docType,
+                instructions: defaultInstructions,
+                prefill: prefill === true,
+                prefillId,
+              });
             }}
             onCompareSelected={(pageIds) => void runCompare(pageIds)}
             onChanged={onChanged}
@@ -565,7 +547,7 @@ export function LibraryView({
             <Search size={16} aria-hidden="true" />
             <input
               aria-label="检索知识与资料"
-              placeholder="搜专栏、概念、聚合选题，或跨专栏全库检索文章…"
+              placeholder="搜索智库"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -585,7 +567,7 @@ export function LibraryView({
             <input
               required
               aria-label="向智库有据提问"
-              placeholder="向全库有据提问（未命中可一键挂起后台探针）…"
+              placeholder="向全库提问"
               value={qaQuery}
               onChange={(e) => setQaQuery(e.target.value)}
             />
@@ -642,7 +624,7 @@ export function LibraryView({
                 }}
               >
                 <strong style={{ color: "var(--v5-warn)", fontSize: 12.5, display: "block", marginBottom: 4 }}>
-                  🎯 检测到知识缺口 · QA Miss
+                  检测到知识缺口 · QA Miss
                 </strong>
                 {qaResult.probe_suggestion.should_prompt ? (
                   <div className="workspace-form">
@@ -700,7 +682,7 @@ export function LibraryView({
                 const statusBadge = cl.is_archive
                   ? { label: "历史归档", tone: "neutral" }
                   : isRecent
-                    ? { label: `近7天 +${cl.recent_count}`, tone: "mica" }
+                    ? { label: `近7天 +${cl.recent_count}`, tone: "neutral" }
                     : hasAnchored
                       ? { label: `L2/L3 ${cl.anchored_count}`, tone: "info" }
                       : { label: "专业专栏", tone: "neutral" };
@@ -743,15 +725,6 @@ export function LibraryView({
                       >
                         进入专栏
                       </button>
-                      {leadSub && (
-                        <button
-                          type="button"
-                          className="v5-btn soft"
-                          onClick={() => openColumnSynthesis(leadSub)}
-                        >
-                          <Sparkles size={13} aria-hidden="true" /> 融合写文档
-                        </button>
-                      )}
                     </div>
                   </article>
                 );
@@ -776,17 +749,6 @@ export function LibraryView({
                 </div>
                 {selectedIds.length >= 1 && (
                   <div className="v5-library-subbar-right">
-                    <button
-                      type="button"
-                      className="v5-btn primary"
-                      onClick={() => {
-                        setSynthPreset(null);
-                        setSynthTitle("");
-                        setSynthOpen(true);
-                      }}
-                    >
-                      AI 融合写技术文档 ({selectedIds.length})
-                    </button>
                     {selectedPageIds.length >= 2 && (
                       <button
                         type="button"
@@ -846,25 +808,25 @@ export function LibraryView({
                         </button>
                         <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
                           <span className={`v5-badge ${isL3 ? "solid-mica" : isL2 ? "mica" : "neutral"}`}>
-                            {isL3 ? "✓ L3 权威核验" : isL2 ? "✦ L2 自动锚定" : "智库沉淀"}
+                            {isL3 ? "L3 权威核验" : isL2 ? "L2 自动锚定" : "智库沉淀"}
                           </span>
                           {doc.visibility === "local_only" && (
-                            <span className="v5-badge neutral">🔒 local_only</span>
+                            <span className="v5-badge neutral">仅本地</span>
                           )}
                           {doc.status === "disputed" && (
-                            <span className="v5-badge warn">⚡ 冲突</span>
+                            <span className="v5-badge warn">冲突</span>
                           )}
                         </div>
                         <div style={{ display: "flex", gap: 5 }} className="v5-tabular">
-                          <span className="v5-badge neutral">📄 引用 {doc.usage?.output_count ?? 0}</span>
-                          <span className="v5-badge neutral">🤖 MCP {doc.usage?.mcp_count ?? 0}</span>
+                          <span className="v5-badge neutral">引用 {doc.usage?.output_count ?? 0}</span>
+                          <span className="v5-badge neutral">MCP {doc.usage?.mcp_count ?? 0}</span>
                         </div>
                         <div style={{ textAlign: "right" }}>
                           {isL2 && doc.status !== "retracted" ? (
                             <button
                               type="button"
                               className="v5-btn soft"
-                              style={{ padding: "4px 10px", fontSize: 12 }}
+                              style={{ padding: "4px 10px", fontSize: 12.5 }}
                               disabled={verifyingId === doc.id}
                               onClick={() => void verifyToL3(doc)}
                             >
@@ -874,7 +836,7 @@ export function LibraryView({
                             <button
                               type="button"
                               className="v5-btn"
-                              style={{ padding: "4px 10px", fontSize: 12 }}
+                              style={{ padding: "4px 10px", fontSize: 12.5 }}
                               onClick={() =>
                                 doc.target_type === "knowledge_page"
                                   ? openKnowledge(doc.id)
@@ -940,149 +902,184 @@ export function LibraryView({
       )}
 
       {tab === "notes" && (
-        <div className="workspace-wide">
-          <Card title="新建个人笔记（AI 不可改写）" icon={Bookmark}>
-            <form className="workspace-form" onSubmit={submitNote}>
-              <label>
-                标题
-                <input
-                  required
-                  value={noteTitle}
-                  onChange={(e) => setNoteTitle(e.target.value)}
-                />
-              </label>
-              <label>
-                内容
-                <textarea
-                  required
-                  rows={5}
-                  value={noteBody}
-                  onChange={(e) => setNoteBody(e.target.value)}
-                />
-              </label>
-              <button className="workspace-primary" disabled={noteBusy}>
-                {noteBusy ? "正在保存…" : "保存笔记"}
-              </button>
-            </form>
-          </Card>
-          <Card title="我的收藏与笔记">
-            {notes.length ? (
-              notes.map((n) => (
-                <article key={n.id} className="workspace-noteitem">
-                  <div className="workspace-cardhead">
-                    <strong>{n.title}</strong>
-                    <div className="workspace-actions" style={{ margin: 0 }}>
-                      <button
-                        className="workspace-btn"
-                        onClick={async () => {
-                          const res = await api<{ output: Output }>(
-                            `/notes/${n.id}/promote`,
-                            {
-                              method: "POST",
-                              body: JSON.stringify({
-                                request_id: crypto.randomUUID(),
-                              }),
-                            },
-                          );
-                          onChanged();
-                          openOutput(res.output);
-                        }}
-                      >
-                        升级为调研备忘
-                      </button>
-                      <button
-                        className="workspace-icon"
-                        aria-label="删除笔记"
-                        onClick={async () => {
-                          await api(`/notes/${n.id}`, { method: "DELETE" });
-                          setNotes((prev) => prev.filter((x) => x.id !== n.id));
-                        }}
-                      >
-                        <Trash2 size={16} />
-                      </button>
-                    </div>
-                  </div>
-                  <MarkdownView content={n.body} compact allowRemoteImages={false} />
-                  <small className="workspace-note">
-                    {n.domain} · {date(n.updated_at)} · 引用 {n.citations.length} 条
-                  </small>
-                </article>
-              ))
-            ) : (
-              <Empty>还没有笔记，可在问答中一键保存回答或在此新建。</Empty>
-            )}
-          </Card>
+        <div className="workspace-wide v5-notes-page">
+          <div className="v5-notes-toolbar">
+            <div className="v5-notes-count v5-tabular">
+              共 <strong>{filteredNotes.length}</strong> 篇
+              {noteQuery && <span> · 命中 {filteredNotes.length}/{notes.length}</span>}
+            </div>
+            <label className="v5-notes-search">
+              <Search size={14} aria-hidden="true" />
+              <input
+                value={noteQuery}
+                onChange={(e) => setNoteQuery(e.target.value)}
+                placeholder="按标题、专栏或内容筛选笔记…"
+                aria-label="筛选收藏与笔记"
+              />
+              {noteQuery && (
+                <button
+                  type="button"
+                  className="v5-library-clear"
+                  aria-label="清空筛选"
+                  onClick={() => setNoteQuery("")}
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              )}
+            </label>
+            <button
+              type="button"
+              className={`v5-btn${noteFormOpen ? " soft" : " primary"}`}
+              aria-expanded={noteFormOpen}
+              onClick={() => setNoteFormOpen((v) => !v)}
+            >
+              {noteFormOpen ? <><X size={14} aria-hidden="true" /> 收起新建</> : <><Plus size={14} aria-hidden="true" /> 新建笔记</>}
+            </button>
+          </div>
+
+          {noteFormOpen && (
+            <Card title="新建个人笔记（AI 不可改写）" icon={Bookmark}>
+              <form className="workspace-form" onSubmit={submitNote}>
+                <div className="workspace-two">
+                  <label>
+                    标题
+                    <input
+                      required
+                      value={noteTitle}
+                      onChange={(e) => setNoteTitle(e.target.value)}
+                      placeholder="例如：CPO 运维边界的关键参数备忘"
+                    />
+                  </label>
+                  <label>
+                    所属专栏
+                    <input
+                      value={noteDomain}
+                      onChange={(e) => setNoteDomain(e.target.value)}
+                      placeholder="留空归入「未分类」"
+                    />
+                  </label>
+                </div>
+                <label>
+                  内容
+                  <textarea
+                    required
+                    rows={5}
+                    value={noteBody}
+                    onChange={(e) => setNoteBody(e.target.value)}
+                    placeholder="记录你的个人理解、实验结论或待验证假设…"
+                  />
+                </label>
+                <button className="workspace-primary" disabled={noteBusy}>
+                  {noteBusy ? "正在保存…" : "保存笔记"}
+                </button>
+              </form>
+            </Card>
+          )}
+
+          {filteredNotes.length ? (
+            <div className="v5-notes-list">
+              {filteredNotes.map((n) => {
+                const expanded = expandedNoteId === n.id;
+                return (
+                  <article key={n.id} className={`v5-notecard${expanded ? " expanded" : ""}`}>
+                    <button
+                      type="button"
+                      className="v5-notecard-head"
+                      aria-expanded={expanded}
+                      onClick={() => setExpandedNoteId(expanded ? "" : n.id)}
+                    >
+                      <span className="v5-badge neutral">{n.domain || "未分类"}</span>
+                      <strong className="v5-notecard-title" title={n.title}>{n.title}</strong>
+                      <small className="v5-tabular">
+                        {date(n.updated_at)} · 引用 {n.citations.length} 条
+                      </small>
+                      <ChevronDown size={15} aria-hidden="true" className={`v5-notecard-chev${expanded ? " up" : ""}`} />
+                    </button>
+                    {!expanded && (
+                      <p className="v5-notecard-preview">{n.body}</p>
+                    )}
+                    {expanded && (
+                      <div className="v5-notecard-body">
+                        <MarkdownView content={n.body} compact allowRemoteImages={false} />
+                        {(n.citations || []).length > 0 && (
+                          <div className="v5-notecard-cites">
+                            <span className="workspace-note">引用来源：</span>
+                            {(n.citations || []).map((c, i) => (
+                              <span key={i} className="v5-badge neutral" title={c.excerpt || c.title || ""}>
+                                {c.title || c.page_id || c.source_item_id}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        <div className="workspace-actions" style={{ margin: "10px 0 0" }}>
+                          <button
+                            className="workspace-primary"
+                            onClick={() => {
+                              const refs: CreationRefItem[] = [
+                                { type: "note", id: n.id, title: n.title },
+                              ];
+                              for (const c of n.citations || []) {
+                                if (c.page_id) {
+                                  refs.push({
+                                    type: "knowledge_page",
+                                    id: c.page_id,
+                                    title: c.title || c.page_id,
+                                  });
+                                } else if (c.source_item_id) {
+                                  refs.push({
+                                    type: "item",
+                                    id: c.source_item_id,
+                                    title: c.title || c.source_item_id,
+                                  });
+                                }
+                              }
+                              setCreatePreset({
+                                refs,
+                                title: n.title,
+                                docType: "tech_doc",
+                                instructions: `基于个人笔记展开调研备忘：\n${(n.body || "").slice(0, 800)}`,
+                                prefill: true,
+                                prefillId: n.id,
+                              });
+                            }}
+                          >
+                            进入创作平台
+                          </button>
+                          <button
+                            className="workspace-btn"
+                            onClick={async () => {
+                              await api(`/notes/${n.id}`, { method: "DELETE" });
+                              setNotes((prev) => prev.filter((x) => x.id !== n.id));
+                            }}
+                          >
+                            <Trash2 size={14} /> 删除
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          ) : (
+            <Empty>{notes.length ? "当前筛选下暂无笔记。" : "还没有笔记：伴读「存为精读笔记」、有据问答「保存为笔记」都会汇入这里，也可点右上角「新建笔记」。"}</Empty>
+          )}
         </div>
       )}
         </>
       )}
 
-      {synthOpen && (
-        <Modal
-          title={`融合 ${synthCount} 篇智库资产写技术文档`}
-          close={() => {
-            if (synthBusy) return;
-            setSynthOpen(false);
-            setSynthPreset(null);
+      {createPreset && (
+        <CreateOutputModal
+          preset={createPreset}
+          close={() => setCreatePreset(null)}
+          created={(out) => {
+            setCreatePreset(null);
+            setSelectedIds([]);
+            onChanged();
+            openOutput(out);
           }}
-        >
-          <form className="workspace-form" onSubmit={runSynthesize}>
-            <label>
-              输出文档形态
-              <select
-                value={synthDocType}
-                onChange={(e) => setSynthDocType(e.target.value as typeof synthDocType)}
-              >
-                <option value="tech_doc">团队技术分享文档（原理细节 + 工程建议，可一键导出 HTML 分享）</option>
-                <option value="wechat_article">微信公众号深度技术文章（痛点切入 + 图文结构，可一键推草稿箱）</option>
-                <option value="architecture_rfc">架构技术调研备忘（RFC 风格）</option>
-                <option value="comparison">多方案横向对比分析</option>
-              </select>
-            </label>
-            <div className="workspace-two">
-              <label>
-                文档标题（留空由 AI 自动提炼）
-                <input
-                  value={synthTitle}
-                  onChange={(e) => setSynthTitle(e.target.value)}
-                  placeholder="例如：面向长上下文的 KV Cache 卸载与量化技术综述"
-                />
-              </label>
-              <label>
-                目标读者
-                <input
-                  value={synthAudience}
-                  onChange={(e) => setSynthAudience(e.target.value)}
-                />
-              </label>
-            </div>
-            <label>
-              侧重点或补充写作指令（可选）
-              <textarea
-                rows={3}
-                value={synthInstr}
-                onChange={(e) => setSynthInstr(e.target.value)}
-                placeholder="例如：重点讲清楚电路约束、实测吞吐对比以及对我们现有方案的启发"
-              />
-            </label>
-            <div className="workspace-actions" style={{ marginBottom: 0 }}>
-              <button type="submit" className="workspace-primary" disabled={synthBusy}>
-                {synthBusy ? "AI 正在融合多篇文档…" : "开始融合并进入工坊"}
-              </button>
-              <button
-                type="button"
-                className="workspace-btn"
-                disabled={synthBusy}
-                onClick={() => {
-                  setSynthOpen(false);
-                  setSynthPreset(null);
-                }}
-              >
-                取消
-              </button>
-            </div>
-          </form>
-        </Modal>
+        />
       )}
     </div>
   );
@@ -1096,6 +1093,7 @@ export function KnowledgeDetailView({
   openOutput,
   openItemId,
   openKnowledge,
+  onSynthesizeWithTheme,
 }: {
   pageId: string;
   domains?: string[];
@@ -1104,6 +1102,7 @@ export function KnowledgeDetailView({
   openOutput: (o: Output) => void;
   openItemId?: (id: string) => void;
   openKnowledge?: (id: string) => void;
+  onSynthesizeWithTheme?: (payload: { pageIds: string[]; itemIds: string[]; refs?: CreationRefItem[]; defaultTitle: string; defaultInstructions: string; docType: "tech_doc" | "wechat_article" | "comparison" | "architecture_rfc"; prefill?: boolean; prefillId?: string; }) => void;
 }) {
   const [data, setData] = useState<{
     entry: KnowledgeEntry;
@@ -1113,6 +1112,7 @@ export function KnowledgeDetailView({
     usage?: { total: number; output_count: number; answer_count: number; mcp_count: number };
   } | null>(null);
   const [sideTab, setSideTab] = useState<"reader" | "related" | "evidence">("reader");
+  const [sideCollapsed, setSideCollapsed] = useState(false);
   const [diff, setDiff] = useState<KnowledgeDiff | null>(null);
   const [retractReason, setRetractReason] = useState("");
   const [showRetract, setShowRetract] = useState(false);
@@ -1215,10 +1215,24 @@ export function KnowledgeDetailView({
       )}
       {!data && !error && <p role="status">正在读取知识发布记录…</p>}
       {data && (
-        <div className="workspace-document-layout">
+        <div className={`workspace-document-layout${sideCollapsed ? " side-collapsed" : ""}`}>
           <article className="workspace-reading-panel">
             <MarkdownView content={data.markdown} allowRemoteImages={data.entry.visibility === "public_source"} />
           </article>
+          {sideCollapsed ? (
+            <aside className="workspace-doc-siderail" aria-label="右侧辅助栏已收起">
+              <button
+                type="button"
+                className="workspace-railexpand"
+                aria-label="展开右侧栏"
+                title="展开 AI 伴读 / 关联 / 证据"
+                onClick={() => setSideCollapsed(false)}
+              >
+                <PanelRightOpen size={16} aria-hidden="true" />
+              </button>
+              <span className="workspace-railtext">伴读与关联</span>
+            </aside>
+          ) : (
           <aside className="settings-panel workspace-form" aria-label="AI 伴读、关联与知识证据">
           <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
             <button
@@ -1245,6 +1259,15 @@ export function KnowledgeDetailView({
             >
               证据与分享
             </button>
+            <button
+              type="button"
+              className="workspace-sidecollapse"
+              aria-label="收起右侧栏"
+              title="收起右侧栏（AI 伴读 / 关联 / 证据）"
+              onClick={() => setSideCollapsed(true)}
+            >
+              <PanelRightClose size={15} aria-hidden="true" />
+            </button>
           </div>
 
           {sideTab === "reader" && (
@@ -1258,15 +1281,15 @@ export function KnowledgeDetailView({
             />
           )}
 
-          {sideTab === "related" && openItemId && openKnowledge && (
+          {sideTab === "related" && openItemId && openKnowledge && onSynthesizeWithTheme && (
             <RelatedDocsPanel
               targetType="knowledge_page"
               targetId={pageId}
               docTitle={data.entry.title}
               openItemId={openItemId}
               openKnowledge={openKnowledge}
-              openOutput={openOutput}
               onChanged={onChanged}
+              onSynthesizeWithTheme={onSynthesizeWithTheme}
             />
           )}
 
@@ -1274,7 +1297,7 @@ export function KnowledgeDetailView({
             <>
           <div className="workspace-detailmeta">
             {(data.entry.topics?.length ? data.entry.topics : [data.entry.domain]).map((t, idx) => (
-              <span key={t} style={idx === 0 ? { fontWeight: 700 } : undefined}>
+              <span key={t} style={idx === 0 ? { fontWeight: 600 } : undefined}>
                 {t}
               </span>
             ))}
@@ -1426,6 +1449,7 @@ export function KnowledgeDetailView({
           )}
 
           </aside>
+          )}
         </div>
       )}
 

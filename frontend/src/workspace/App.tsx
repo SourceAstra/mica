@@ -2,10 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import {
   api,
-  kinds,
   message,
 } from "./api";
 import type { Item, Output, Workspace } from "./api";
+import { CreateOutputModal, type CreateOutputPreset, type CreationRefItem } from "./CreateOutputModal";
 import { DiscoverView } from "./DiscoverView";
 import { InboxView } from "./InboxView";
 import { ItemDetailView } from "./ItemDetailView";
@@ -45,7 +45,7 @@ export function WorkspaceApp({
     [outputError, setOutputError] = useState(""),
     [libraryColumn, setLibraryColumn] = useState(""),
     [settingsVersion, setSettingsVersion] = useState(0),
-    [creating, setCreating] = useState<{ source: Item | null } | null>(null),
+    [createPreset, setCreatePreset] = useState<CreateOutputPreset | null>(null),
     [refreshKey, setRefreshKey] = useState(0);
   const workspaceRequest = useRef<AbortController | null>(null);
   const editorHint = useRef<Output | null>(null);
@@ -150,6 +150,30 @@ export function WorkspaceApp({
   const openItem = (item: Item) => navigate(libraryLocation("materials", item.id));
   const openItemId = (id: string) => navigate(libraryLocation("materials", id));
   const openKnowledge = (id: string) => navigate(libraryLocation("knowledge", id));
+  const openSynthesisPreset = (p: {
+    pageIds: string[];
+    itemIds: string[];
+    refs?: CreationRefItem[];
+    title: string;
+    instructions?: string;
+    docType?: "tech_doc" | "wechat_article" | "comparison" | "architecture_rfc";
+    prefill?: boolean;
+    prefillId?: string;
+  }) => {
+    const fallbackRefs: CreationRefItem[] = [
+      ...p.pageIds.map((id) => ({ type: "knowledge_page" as const, id, title: id })),
+      ...p.itemIds.map((id) => ({ type: "item" as const, id, title: id })),
+    ];
+    setCreatePreset({
+      refs: p.refs && p.refs.length ? p.refs : fallbackRefs,
+      title: p.title || "",
+      instructions: p.instructions || "",
+      docType: p.docType || "tech_doc",
+      prefill: p.prefill !== false,
+      prefillId: p.prefillId,
+      defaultKind: profile.output_kind,
+    });
+  };
   const openOutput = (item: Output) => {
     editorHint.current = item;
     navigate(outputLocation(item.id));
@@ -232,14 +256,42 @@ export function WorkspaceApp({
           </div>
           {screen.tab === "materials" && screen.id && <ItemDetailView key={screen.id} itemId={screen.id}
             domains={domains}
-            updated={refresh} create={(source) => setCreating({ source })}
+            updated={refresh}
+            create={(source) => setCreatePreset({
+              refs: [{ type: "item", id: source.id, title: source.title, domain: source.domain }],
+              title: source.title,
+              sourceId: source.id,
+              prefill: true,
+              prefillId: source.id,
+              defaultKind: profile.output_kind,
+            })}
             onDeleted={() => { refresh(); navigate(libraryLocation("columns")); }}
-            openItemId={openItemId} openKnowledge={openKnowledge} openOutput={openOutput}
+            openItemId={openItemId} openKnowledge={openKnowledge}
+            onSynthesizeWithTheme={(p) => openSynthesisPreset({
+              pageIds: p.pageIds,
+              itemIds: p.itemIds,
+              refs: p.refs,
+              title: p.defaultTitle,
+              instructions: p.defaultInstructions,
+              docType: p.docType,
+              prefill: p.prefill,
+              prefillId: p.prefillId,
+            })}
             published={(id) => { refresh(); openKnowledge(id); }} />}
           {screen.tab === "knowledge" && screen.id && <KnowledgeDetailView key={screen.id} pageId={screen.id}
             domains={domains}
             onDeleted={() => { refresh(); navigate(libraryLocation("columns")); }}
-            onChanged={refresh} openOutput={openOutput} openItemId={openItemId} openKnowledge={openKnowledge} />}
+            onChanged={refresh} openOutput={openOutput} openItemId={openItemId} openKnowledge={openKnowledge}
+            onSynthesizeWithTheme={(p) => openSynthesisPreset({
+              pageIds: p.pageIds,
+              itemIds: p.itemIds,
+              refs: p.refs,
+              title: p.defaultTitle,
+              instructions: p.defaultInstructions,
+              docType: p.docType,
+              prefill: p.prefill,
+              prefillId: p.prefillId,
+            })} />}
         </>}
 
         {route === "discover" && (
@@ -260,7 +312,7 @@ export function WorkspaceApp({
             domains={domains}
             refreshKey={refreshKey}
             openOutput={openOutput}
-            openCreate={() => setCreating({ source: null })}
+            openCreate={() => setCreatePreset({ refs: [], defaultKind: profile.output_kind })}
             openLibraryColumn={(dom) => {
               setLibraryColumn(dom);
               navigate(libraryLocation("columns"));
@@ -284,7 +336,6 @@ export function WorkspaceApp({
           <StudioWorkbench key={output.id} output={output} active={editorActive}
             allOutputs={workspace?.outputs || []} onSelectOutput={openOutput}
             close={() => go("outputs")} updated={refresh}
-            openSettings={() => openSettings("models")} openPrompts={() => openSettings("prompts")}
             onDirtyChange={updateEditorDirty} settingsVersion={settingsVersion} />
         </div>}
         {screen.page === "settings" && <SettingsView tab={screen.tab} discoveryTab={screen.discoveryTab}
@@ -328,14 +379,12 @@ export function WorkspaceApp({
         />
       )}
 
-      {creating && (
-        <CreateModal
-          items={workspace?.items || []}
-          initialSource={creating.source}
-          defaultKind={profile.output_kind}
-          close={() => setCreating(null)}
-          done={(o) => {
-            setCreating(null);
+      {createPreset && (
+        <CreateOutputModal
+          preset={createPreset}
+          close={() => setCreatePreset(null)}
+          created={(o) => {
+            setCreatePreset(null);
             openOutput(o);
             refresh();
           }}
@@ -437,116 +486,6 @@ function ImportModal({
         )}
         <button className="workspace-primary" disabled={busy || !file}>
           {busy ? "正在导入…" : "导入资料"}
-        </button>
-      </form>
-    </Modal>
-  );
-}
-
-function CreateModal({
-  items,
-  initialSource,
-  defaultKind,
-  close,
-  done,
-}: {
-  items: Item[];
-  initialSource: Item | null;
-  defaultKind: Output["kind"];
-  close: () => void;
-  done: (o: Output) => void;
-}) {
-  const [kind, setKind] = useState<Output["kind"]>(defaultKind),
-    [title, setTitle] = useState(""),
-    [source, setSource] = useState(initialSource?.id || ""),
-    [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
-  const [requestId] = useState(() => crypto.randomUUID());
-  const sources =
-    initialSource && !items.some((item) => item.id === initialSource.id)
-      ? [initialSource, ...items]
-      : items;
-
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      done(
-        (
-          await api<{ output: Output; body: string }>("/outputs", {
-            method: "POST",
-            body: JSON.stringify({
-              kind,
-              title,
-              source_id: source || undefined,
-              request_id: requestId,
-            }),
-          })
-        ).output,
-      );
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Modal
-      title="新建工作产物"
-      close={() => {
-        if (!busy) close();
-      }}
-    >
-      <form className="workspace-form" onSubmit={submit}>
-        <label>
-          形式
-          <select
-            value={kind}
-            disabled={busy}
-            onChange={(e) => setKind(e.target.value as Output["kind"])}
-          >
-            {Object.entries(kinds).map(([id, label]) => (
-              <option key={id} value={id}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          标题
-          <input
-            placeholder="留空时按输出语言生成默认标题"
-            maxLength={300}
-            readOnly={busy}
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-          />
-        </label>
-        <label>
-          关联资料
-          <select
-            value={source}
-            disabled={busy}
-            onChange={(e) => setSource(e.target.value)}
-          >
-            <option value="">暂不关联</option>
-            {sources.map((i) => (
-              <option key={i.id} value={i.id}>
-                {i.title}
-              </option>
-            ))}
-          </select>
-        </label>
-        <small>创建可编辑的本地文稿，由你撰写与核对。</small>
-        {error && (
-          <p className="workspace-error" role="alert">
-            {error}
-          </p>
-        )}
-        <button className="workspace-primary" disabled={busy || !title.trim()}>
-          {busy ? "正在创建…" : "创建并编辑"}
         </button>
       </form>
     </Modal>

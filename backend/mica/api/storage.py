@@ -6,6 +6,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from mica.api.workspace import WORKSPACE_API, _field, _object_body
+from mica.knowledge.workspace import WorkspaceError
 
 
 async def storage_usage(request: Request) -> JSONResponse:
@@ -51,6 +52,59 @@ async def verify_backup(request: Request) -> JSONResponse:
     return JSONResponse({"verified": res})
 
 
+# ===== 清理中心 =====
+def _window_days(value: object, default: int) -> int:
+    """窗口天数：None → 默认；非法/负数 → 422（负窗会误删新鲜数据，绝不宽容）。"""
+    if value is None:
+        return default
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise WorkspaceError("保留窗口须为整数天数", 422)
+    if n < 0 or n > 3650:
+        raise WorkspaceError("保留窗口须在 0–3650 天之间", 422)
+    return n
+
+
+async def cleanup_preview(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    res = await run_in_threadpool(
+        request.app.state.storage.cleanup_preview,
+        filtered_days=_window_days(body.get("filtered_days"), 14),
+        stale_days=_window_days(body.get("stale_days"), 30),
+    )
+    return JSONResponse(res)
+
+
+async def cleanup_execute(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    raw_cats = body.get("categories")
+    cats = [str(c) for c in raw_cats if str(c).strip()] if isinstance(raw_cats, list) else []
+    raw_keys = body.get("keys")
+    keys = (
+        {str(k): [str(x) for x in v] for k, v in raw_keys.items() if isinstance(v, list)}
+        if isinstance(raw_keys, dict)
+        else None
+    )
+    # 备份类别必须显式逐项给出 key，不允许整类清空
+    if "backups" in cats and not (keys and keys.get("backups")):
+        raise WorkspaceError("备份清理必须逐项指定要删除的文件", 422)
+    res = await run_in_threadpool(
+        request.app.state.storage.cleanup_execute,
+        categories=cats,
+        keys=keys,
+        filtered_days=_window_days(body.get("filtered_days"), 14),
+        stale_days=_window_days(body.get("stale_days"), 30),
+        confirm=body.get("confirm") is True,
+    )
+    return JSONResponse(res)
+
+
+async def cleanup_journal(request: Request) -> JSONResponse:
+    res = await run_in_threadpool(request.app.state.storage.cleanup_journal, 30)
+    return JSONResponse({"journal": res})
+
+
 def storage_routes() -> list[Route]:
     return [
         Route(f"{WORKSPACE_API}/storage/usage", storage_usage, methods=["GET"]),
@@ -59,4 +113,7 @@ def storage_routes() -> list[Route]:
         Route(f"{WORKSPACE_API}/storage/gc/{{plan_id}}/approve", gc_approve, methods=["POST"]),
         Route(f"{WORKSPACE_API}/storage/backups", backups, methods=["GET", "POST"]),
         Route(f"{WORKSPACE_API}/storage/backups/verify", verify_backup, methods=["POST"]),
+        Route(f"{WORKSPACE_API}/storage/cleanup/preview", cleanup_preview, methods=["POST"]),
+        Route(f"{WORKSPACE_API}/storage/cleanup/execute", cleanup_execute, methods=["POST"]),
+        Route(f"{WORKSPACE_API}/storage/cleanup/journal", cleanup_journal, methods=["GET"]),
     ]

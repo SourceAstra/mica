@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
-import { Filter, Radio } from "lucide-react";
+import { Filter, Moon, Radio } from "lucide-react";
 import { api, message } from "./api";
 import { DiscoveryConnections, DiscoveryPacks } from "./DiscoveryConnections";
 import { DiscoverySourceSettings } from "./DiscoverySourceSettings";
@@ -8,7 +8,7 @@ import { discoveryDate } from "./discoveryDisplay";
 import { modelChoiceLabel } from "./modelPool";
 import { discoverySettingsTabs } from "./routes";
 import type { DiscoverySettingsTab } from "./routes";
-import type { DiscoveryLimitField, DiscoveryOverview, DiscoveryPolicy, DiscoveryProcessingResult, DiscoveryStage, ModelPoolEntry, ModelPoolResponse } from "./types";
+import type { DiscoveryLimitField, DiscoveryOverview, DiscoveryPolicy, DiscoveryProcessingResult, DiscoveryStage, ModelPoolResponse } from "./types";
 import { Tabs } from "./ui";
 import "./discovery.css";
 
@@ -47,14 +47,13 @@ function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
 }) {
   const [saved, setSaved] = useState<DiscoveryOverview | null>(null);
   const [draft, setDraft] = useState<DiscoveryPolicy | null>(null);
-  const [models, setModels] = useState<ModelPoolEntry[]>([]);
+  const [pool, setPool] = useState<ModelPoolResponse | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
   const [processing, setProcessing] = useState(false);
   const [runResult, setRunResult] = useState<DiscoveryProcessingResult | null>(null);
-  const enabledModels = models.filter((model) => model.enabled);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -63,17 +62,17 @@ function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
     void Promise.all([
       api<DiscoveryOverview>("/settings/discovery", { signal }),
       api<ModelPoolResponse>("/models/pool", { signal }),
-    ]).then(([settings, pool]) => {
+    ]).then(([settings, modelPool]) => {
       if (signal.aborted) return;
       setSaved(settings);
       setDraft(settings.value);
-      setModels(pool.models);
+      setPool(modelPool);
     }).catch((e) => { if (!signal.aborted) setError(message(e)); });
     return () => controller.abort();
   }, [reload]);
 
   useEffect(() => {
-    if (!saved?.jobs.screening?.running && !processing) return;
+    if (!saved?.jobs.screening?.running && !saved?.sleep_run?.running && !processing) return;
     const controller = new AbortController();
     let loading = false;
     const timer = window.setInterval(() => {
@@ -82,13 +81,13 @@ function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
       void api<DiscoveryOverview>("/settings/discovery", { signal: controller.signal })
         .then((next) => {
           if (controller.signal.aborted) return;
-          setSaved((current) => current && { ...current, jobs: next.jobs, last_collection: next.last_collection });
+          setSaved((current) => current && { ...current, jobs: next.jobs, last_collection: next.last_collection, sleep_run: next.sleep_run });
         })
         .catch(() => undefined)
         .finally(() => { loading = false; });
     }, 6000);
     return () => { controller.abort(); window.clearInterval(timer); };
-  }, [saved?.jobs.screening?.running, processing]);
+  }, [saved?.jobs.screening?.running, saved?.sleep_run?.running, processing]);
 
   if (!draft || !saved) return error ? (
     <div className="workspace-error" role="alert">
@@ -130,7 +129,7 @@ function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
       if (result.error) setError(result.error);
       if (!result.started) setNotice(result.running ? "已有情报处理任务运行中。" : result.reason === "retry_limit" ? "已达本日连续失败上限，明日恢复。" : "正在等待下次重试。");
       const next = await api<DiscoveryOverview>("/settings/discovery");
-      setSaved((current) => current && { ...current, jobs: next.jobs, last_collection: next.last_collection });
+      setSaved((current) => current && { ...current, jobs: next.jobs, last_collection: next.last_collection, sleep_run: next.sleep_run });
       onChanged();
     } catch (e) {
       setError(message(e));
@@ -141,14 +140,40 @@ function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
 
   const recommendation = saved.jobs.recommend;
   const screening = saved.jobs.screening;
+  const sleep = draft.sleep;
+  const sleepRun = saved.sleep_run;
   const result = screening?.result || (runResult?.started ? runResult : undefined);
   const retryAt = screening?.retry_at || runResult?.retry_at;
+  const autoRecommend = Boolean(draft.collection.auto_recommend ?? draft.collection.model_uid);
+  const formatRouteSummary = (appKey: "collection" | "screening") => {
+    const allModels = pool?.models || [];
+    const enabled = allModels.filter((m) => m.enabled);
+    const routeUids = pool?.apps?.[appKey] || [];
+    const cfg = pool?.app_configs?.[appKey];
+    const thinking =
+      cfg?.thinking === "off" ? "关闭思考" : cfg?.thinking === "on" ? "开启思考" : "思考默认";
+    const suffix =
+      appKey === "screening"
+        ? `（${thinking} · ${cfg?.workers ?? pool?.app_workers?.screening ?? 1} 并发）`
+        : `（${thinking}）`;
+    if (routeUids.length > 0) {
+      const names = routeUids
+        .map((uid) => allModels.find((m) => m.uid === uid))
+        .filter((m): m is NonNullable<typeof m> => Boolean(m))
+        .map((m) => modelChoiceLabel(m, allModels));
+      if (names.length > 0) return `${names.join(" · ")}${suffix}`;
+    }
+    const fallback = enabled.find((m) => m.uid === pool?.active_model_uid) || enabled[0];
+    return fallback ? `跟随全局默认：${modelChoiceLabel(fallback, allModels)}${suffix}` : "尚未配置可用模型";
+  };
+  const collectionRouteSummary = formatRouteSummary("collection");
+  const screeningRouteSummary = formatRouteSummary("screening");
   return (
     <form className="workspace-form discovery-schedule" onSubmit={save}>
       <div className="discovery-schedule-head">
         <div>
           <h3>采集与预处理</h3>
-          <p className="workspace-note">先采集公开标题与短摘，再筛选并编制逐条情报。</p>
+          <p className="workspace-note">先采集公开标题与短摘，再经 0-Token 本地降噪后交由 AI 提纯筛选。</p>
         </div>
         <label>调度时区
           <input required list="discovery-timezones" value={draft.timezone} onChange={(e) => setDraft({ ...draft, timezone: e.target.value })} />
@@ -163,7 +188,7 @@ function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
       <div className="discovery-stages">
         <ScheduleStage
           title="主动采集" icon={<Radio size={19} aria-hidden="true" />} stage={draft.collection}
-          description="从已启用的知识源获取公开更新。"
+          description="0 Token 采集覆盖全部 5 类已启用知识源：RSS/Atom 订阅、arXiv 学术论文、GitHub Releases、公开网页与 Tavily 检索，均不消耗大模型 Token。"
           onChange={(fields) => patch("collection", fields)}
         >
           <label>采集安排
@@ -180,13 +205,21 @@ function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
               <small>到点后采集符合各自间隔的来源。</small>
             </label>
           )}
-          <PhaseModel label="采集模型" emptyLabel="仅使用采集协议" value={draft.collection.model_uid}
-            models={enabledModels} onChange={(model_uid) => patch("collection", { model_uid })}
-            help={!draft.collection.model_uid
-              ? "手动 AI 推荐可使用工作区默认模型。"
-              : draft.collection.time
-                ? "到点自动寻找新来源，建议保存在「知识源」等待确认。"
-                : "用于手动 AI 推荐。启用每日定时后，也会自动寻找新来源。"} />
+          <label className="workspace-inlinecheck" title="开启且设为每日定时后，到点将调用「信息采集」路由模型自动寻找新来源">
+            <input
+              type="checkbox"
+              checked={autoRecommend}
+              onChange={(e) => patch("collection", { auto_recommend: e.target.checked, model_uid: "" })}
+            />
+            <span>定时自动 AI 推荐新来源</span>
+          </label>
+          <small className="workspace-note">
+            {autoRecommend
+              ? draft.collection.time
+                ? "已启用：每日定时采集后将调用「信息采集」模型路由推荐新信源，存入「知识源」待确认。"
+                : "需将上方采集安排设为「每日定时」才会自动执行；也可在「知识源」随时手动触发推荐。"
+              : "已关闭：仅执行上述 5 类知识源的 0 Token 协议抓取，不主动调用大模型推荐新来源。"}
+          </small>
           <StageLimits kind="collection" stage={draft.collection} fields={saved.limit_fields?.collection}
             onChange={(fields) => patch("collection", fields)} />
           {recommendation?.running && <p className="workspace-note">正在寻找新来源…</p>}
@@ -199,18 +232,23 @@ function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
 
         <ScheduleStage
           title="情报预处理" icon={<Filter size={19} aria-hidden="true" />} stage={draft.screening}
-          description="按排除词去噪，根据来源短摘编制情报。"
+          description="无论选择哪种模式，都会先执行 0-Token 本地降噪（GitHub 发布噪声、近期标题去重、排除词、认知画像抑制词与泛源门控），仅把通过降噪的高潜候选送入 AI。"
           onChange={(fields) => patch("screening", fields)}
         >
           <label>每日处理时间
             <input type="time" required value={draft.screening.time} onChange={(e) => patch("screening", { time: e.target.value })} />
             <small>处理开始时已入库的待预处理线索。</small>
           </label>
-          <PhaseModel label="预处理模型" emptyLabel="继承工作区默认模型" rulesMode value={draft.screening.model_uid || (draft.screening.use_default_model === false ? "@rules" : "")}
-            models={enabledModels} onChange={(value) => patch("screening", value === "@rules"
-              ? { model_uid: "", use_default_model: false }
-              : { model_uid: value, use_default_model: true })}
-            help="按输出语言生成标题和摘要，并基于来源短摘判断领域相关性。" />
+          <label>处理模式
+            <select
+              value={draft.screening.use_default_model === false ? "rules" : "ai"}
+              onChange={(e) => patch("screening", { use_default_model: e.target.value === "ai", model_uid: "" })}
+            >
+              <option value="ai">先 0-Token 规则降噪，再 AI 筛选与摘要（推荐）</option>
+              <option value="rules">仅 0-Token 本地规则降噪（全程不调模型）</option>
+            </select>
+            <small>「信息采集」与「信息处理」各自独立的模型路由、思考开关和装箱边界统一在「模型池与路由」配置。</small>
+          </label>
           <StageLimits kind="screening" stage={draft.screening} fields={saved.limit_fields?.screening}
             onChange={(fields) => patch("screening", fields)} />
           <div className="material-processing-actions">
@@ -236,6 +274,49 @@ function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
         </ScheduleStage>
       </div>
 
+      {sleep && (
+        <ScheduleStage title="每日睡梦" icon={<Moon size={19} aria-hidden="true" />} stage={sleep}
+          description="复盘标签、伴读和收藏行为，给下一轮采集补充检索词。"
+          onChange={(fields) => setDraft({ ...draft, sleep: { ...sleep, ...fields } })}
+        >
+          <div className="discovery-schedule-head">
+            <label>每日开始时间
+              <input type="time" required value={sleep.time}
+                onChange={(event) => setDraft({ ...draft, sleep: { ...sleep, time: event.target.value } })} />
+            </label>
+          </div>
+          {sleepRun?.running && <p className="workspace-note" role="status">正在复盘文章反馈…</p>}
+          {sleepRun?.error && <p className="workspace-note">{sleepRun.day} · {sleepRun.error}</p>}
+          {sleepRun?.status === "no_evidence" && <p className="workspace-note">{sleepRun.day} · 暂无可分析的新反馈 · 0 Token</p>}
+          {sleepRun?.status === "reviewed" && <p className="workspace-note" role="status">
+            {sleepRun.day} · 分析 {sleepRun.articles ?? 0} 篇 · 有价值 {sleepRun.valuable} · 高价值 {sleepRun.high} · 低价值 {sleepRun.low} · 待深挖 {sleepRun.deeper}
+            {sleepRun.input_tokens != null && sleepRun.output_tokens != null
+              ? ` · ${sleepRun.input_tokens + sleepRun.output_tokens} Token` : " · 供应商用量待报"}
+          </p>}
+          {sleepRun?.searches.map((search) => <p className="workspace-note" key={search.id}>
+            {search.query} · {search.status === "collected" || search.status === "already_collected"
+              ? `采入 ${search.imported} 条 · ${search.useful} 条伴读 · ${search.high_value} 条伴读后入库`
+              : search.status === "unavailable" ? "等待可用搜索来源"
+                : search.status === "failed" ? "待重试"
+                  : search.status === "inactive" ? "已停止" : "待采集"}
+          </p>)}
+        </ScheduleStage>
+      )}
+
+      <div className="discovery-route-summary">
+        <div className="discovery-route-summary-items">
+          <span>
+            信息采集路由：<strong>{collectionRouteSummary}</strong>
+          </span>
+          <span>
+            信息处理路由：<strong>{screeningRouteSummary}</strong>
+          </span>
+        </div>
+        <button type="button" className="workspace-text" onClick={openModels}>
+          调整模型路由与推理参数 →
+        </button>
+      </div>
+
       {error && (
         <div className="workspace-error" role="alert">
           {error} <button type="button" disabled={busy} onClick={() => setReload((value) => value + 1)}>重新加载</button>
@@ -244,7 +325,6 @@ function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
       {notice && <p className="workspace-banner" role="status">{notice}</p>}
       <div className="discovery-schedule-footer">
         <div className="discovery-source-actions">
-          <button type="button" className="workspace-btn" onClick={openModels}>管理模型</button>
           <button type="button" className="workspace-btn" onClick={openPrompts}>编辑预处理口径</button>
         </div>
         <button type="submit" className="workspace-primary" disabled={busy || !dirty}>
@@ -258,7 +338,7 @@ function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
 function ScheduleStage({ title, icon, stage, description, onChange, children }: {
   title: string;
   icon: ReactNode;
-  stage: DiscoveryStage;
+  stage: Pick<DiscoveryStage, "enabled">;
   description: string;
   onChange: (fields: Partial<DiscoveryStage>) => void;
   children: ReactNode;
@@ -277,34 +357,6 @@ function ScheduleStage({ title, icon, stage, description, onChange, children }: 
     </section>
   );
 }
-
-function PhaseModel({ label, value, emptyLabel, help, models, onChange, rulesMode = false }: {
-  label: string;
-  value: string;
-  emptyLabel: string;
-  help: string;
-  models: ModelPoolEntry[];
-  onChange: (uid: string) => void;
-  rulesMode?: boolean;
-}) {
-  const missing = Boolean(value) && value !== "@rules" && !models.some((model) => model.uid === value);
-  return (
-    <label>{label}
-      <select value={value} onChange={(e) => onChange(e.target.value)}>
-        <option value="">{emptyLabel}</option>
-        {rulesMode && <option value="@rules">仅使用本地规则</option>}
-        {missing && <option value={value} disabled>{value}（已停用或移除）</option>}
-        {models.map((model) => (
-          <option key={model.uid} value={model.uid} disabled={!model.api_key_configured}>
-            {modelChoiceLabel(model, models)}{model.api_key_configured ? "" : "（缺少密钥）"}
-          </option>
-        ))}
-      </select>
-      <small>{missing ? "请重新选择阶段模型。" : help}</small>
-    </label>
-  );
-}
-
 
 function StageLimits({ kind, stage, fields, onChange }: {
   kind: "collection" | "screening";

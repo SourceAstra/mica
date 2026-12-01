@@ -1,25 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ClipboardEvent as ReactClipboardEvent, DragEvent } from "react";
 import {
+  Image as ImageIcon,
+  Lock,
+  Presentation,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  BookmarkCheck,
   Check,
   Download,
+  ExternalLink,
   FileUp,
-  GitCompare,
   ImagePlus,
-  PanelLeft,
+  MoreHorizontal,
+  PencilLine,
   Radar,
+  RefreshCw,
   Save,
   Send,
-  Settings,
   Share2,
   Sparkles,
+  Square,
   Trash2,
   Wand2,
+  X,
 } from "lucide-react";
-import { api, date, kinds, message } from "./api";
+import { api, date, kinds, message, streamSse } from "./api";
 import { modelChoiceLabel } from "./modelPool";
 import {
   MarkdownView,
@@ -27,8 +34,8 @@ import {
   type MarkdownBlock,
 } from "./MarkdownView";
 import type {
+  ChannelVariant,
   DeepIntelFinding,
-  DiffRow,
   DomainDocTypeConfig,
   DomainPromptsConfig,
   FigureItem,
@@ -37,16 +44,25 @@ import type {
   Output,
   OutputBrief,
   OutputDocType,
+  OutputReference,
   RelatedDoc,
   SignalCluster,
   StudioChatMessage,
-  VisualSuggestion,
   WeChatMPConfig,
 } from "./types";
+import { SharedFigureLibrary } from "./SharedFigureLibrary";
 import { StudioActions } from "./StudioActions";
+import { VersionCompareView } from "./VersionCompareView";
 import { Empty, Modal, StatusPill } from "./ui";
 
-type CanvasTab = "read" | "edit" | "diff" | "figures" | "audit";
+type CanvasView =
+  | "read"
+  | "edit"
+  | "diff"
+  | "stage_audit"
+  | "stage_finalize"
+  | "stage_publish";
+type AiPipelinePhase = "idle" | "drafting" | "auditing" | "finalizing" | "error";
 type RevisionRow = Output & { body_sha256: string };
 type ReleaseRow = { id: string; revision_id: string };
 
@@ -115,8 +131,6 @@ export function StudioWorkbench({
   onSelectOutput,
   close,
   updated,
-  openSettings,
-  openPrompts,
   onDirtyChange,
   settingsVersion = 0,
 }: {
@@ -126,8 +140,6 @@ export function StudioWorkbench({
   onSelectOutput: (o: Output) => void;
   close: () => void;
   updated: () => void;
-  openSettings: () => void;
-  openPrompts?: () => void;
   onDirtyChange: (id: string, dirty: boolean) => void;
   settingsVersion?: number;
 }) {
@@ -140,27 +152,41 @@ export function StudioWorkbench({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
-  const [drawerOpen, setDrawerOpen] = useState(true);
-  const [canvasTab, setCanvasTab] = useState<CanvasTab>("read");
+  const [canvasView, setCanvasView] = useState<CanvasView>(() =>
+    (output.author_mode || "manual") === "ai" ? "read" : "edit",
+  );
   const [mobilePane, setMobilePane] = useState<"canvas" | "dock">("canvas");
 
-  // 版本树、DIFF 与发布状态
+  // 版本对比与发布状态
   const [revisions, setRevisions] = useState<RevisionRow[]>([]);
   const [releases, setReleases] = useState<ReleaseRow[]>([]);
   const [hasAudit, setHasAudit] = useState(false);
-  const [delRevIds, setDelRevIds] = useState<string[]>([]);
+  const [auditStatus, setAuditStatus] = useState<"pass" | "revise" | "block" | null>(null);
   const [fromRev, setFromRev] = useState("");
   const [toRev, setToRev] = useState("");
-  const [diffRows, setDiffRows] = useState<DiffRow[]>([]);
-  const [diffBusy, setDiffBusy] = useState(false);
+  const [actionsRefreshTick, setActionsRefreshTick] = useState(0);
 
-  // 配图与拖放
+  // AI 撰稿流式流水线状态
+  const [aiPhase, setAiPhase] = useState<AiPipelinePhase>("idle");
+  const [aiStreamModel, setAiStreamModel] = useState("");
+  const [aiPipelineError, setAiPipelineError] = useState("");
+
+  // 多平台渠道发布状态
+  const [variants, setVariants] = useState<ChannelVariant[]>([]);
+  const [selChannel, setSelChannel] = useState<ChannelVariant["channel"]>("wechat_official_account");
+  const [variantBusy, setVariantBusy] = useState("");
+  const [variantAccountLabel, setVariantAccountLabel] = useState("");
+  const [variantPreview, setVariantPreview] = useState<{ title: string; safe_html: string } | null>(null);
+
+  // 配图、拖拽与截图插入
   const [figures, setFigures] = useState<FigureItem[]>([]);
+  const [figTab, setFigTab] = useState<"own" | "shared">("own");
+  const [draggingFigure, setDraggingFigure] = useState<FigureItem | null>(null);
+  const [draggingExternal, setDraggingExternal] = useState(false);
   const [dropSlotIdx, setDropSlotIdx] = useState<number | null>(null);
   const [anchorEndLine, setAnchorEndLine] = useState<number | null>(null);
-  const [figDragOver, setFigDragOver] = useState(false);
 
-  // AI 共创与模型池
+  // 右侧工作台：AI 助手 / 关联智库 / 配图
   const [poolModels, setPoolModels] = useState<ModelPoolEntry[]>([]);
   const [selectedModelUid, setSelectedModelUid] = useState("");
   const [chatMsgs, setChatMsgs] = useState<StudioChatMessage[]>([]);
@@ -168,8 +194,8 @@ export function StudioWorkbench({
   const [chatMode, setChatMode] = useState<"discuss" | "revise">("discuss");
   const [chatBusy, setChatBusy] = useState(false);
   const [selectedExcerpt, setSelectedExcerpt] = useState("");
-  const [stripPrivate, setStripPrivate] = useState(false);
-  const [dockMode, setDockMode] = useState<"ai" | "evidence">("ai");
+  const [dockMode, setDockMode] = useState<"ai" | "evidence" | "figures">("ai");
+  const [boundRefs, setBoundRefs] = useState<OutputReference[]>([]);
   const [dockSignals, setDockSignals] = useState<SignalCluster[]>([]);
   const [dockRelated, setDockRelated] = useState<RelatedDoc[]>([]);
   const [dockSearch, setDockSearch] = useState("");
@@ -183,9 +209,58 @@ export function StudioWorkbench({
   const [briefSaving, setBriefSaving] = useState(false);
   const [deepFindings, setDeepFindings] = useState<DeepIntelFinding[]>([]);
   const [deepHunting, setDeepHunting] = useState(false);
-  const [visualSuggestions, setVisualSuggestions] = useState<VisualSuggestion[]>([]);
-  const [visualBusy, setVisualBusy] = useState(false);
 
+  // 演讲 PPT（NotebookLM，按需手动触发）
+  const [pptEnabled, setPptEnabled] = useState(false);
+  const [pptBusy, setPptBusy] = useState(false);
+
+  useEffect(() => {
+    void api<{ ppt: { enabled: boolean } }>("/settings/studio-channels")
+      .then((c) => setPptEnabled(Boolean(c.ppt?.enabled)))
+      .catch(() => setPptEnabled(false));
+  }, []);
+
+  const generatePpt = async () => {
+    setPptBusy(true);
+    setNotice("");
+    setError("");
+    try {
+      const res = await api<{ message: string; download_url?: string }>(
+        `/outputs/${encodeURIComponent(outputId)}/ppt`,
+        { method: "POST", body: "{}", timeoutMs: 900000 },
+      );
+      setNotice(res.message);
+    } catch (e) {
+      const msg = message(e);
+      // 未接入 / 未登录：引导去设置页的三步向导，而不是只甩一句报错
+      if (/尚未接入|未找到 notebooklm|未启用/.test(msg)) {
+        setError(`${msg} → 前往「设置 → 创作台 → 演讲 PPT」`);
+      } else {
+        setError(msg);
+      }
+    } finally {
+      setPptBusy(false);
+    }
+  };
+
+  // 顶栏「更多」下拉（导入/导出/分享/公众号/PPT），点击外部自动收起
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (!moreRef.current?.contains(e.target as Node)) setMoreOpen(false);
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setMoreOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [moreOpen]);
   // 一键推公众号草稿箱弹窗
   const [wxModalOpen, setWxModalOpen] = useState(false);
   const [wxCfg, setWxCfg] = useState<WeChatMPConfig | null>(null);
@@ -203,8 +278,16 @@ export function StudioWorkbench({
   const mdImportRef = useRef<HTMLInputElement | null>(null);
   const figImportRef = useRef<HTMLInputElement | null>(null);
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const aiAutoStartedRef = useRef<string>("");
 
   const outputId = output.id;
+  const authorMode = record.author_mode || "manual";
+  const isAiLocked = authorMode === "ai" && releases.length === 0;
+  // 仅标题被改（用于输入框高亮提示「待保存的重命名」）
+  const titleDirty = title.trim() !== (record.title || "").trim();
+  const isAiStreaming = aiPhase === "drafting";
+  const isAiBusy = aiPhase === "drafting" || aiPhase === "auditing" || aiPhase === "finalizing";
 
   const refreshModels = useCallback(async () => {
     try {
@@ -224,9 +307,9 @@ export function StudioWorkbench({
   const loadOutputBundle = useCallback(async () => {
     setError("");
     try {
-      const [doc, revRes, relRes, figRes, chatRes, auditRes, poolRes, briefRes, deepRes, promptRes] =
+      const [doc, revRes, relRes, figRes, chatRes, auditRes, poolRes, briefRes, deepRes, promptRes, varRes] =
         await Promise.all([
-          api<{ output: Output; body: string }>(
+          api<{ output: Output; body: string; bound_references?: OutputReference[] }>(
             `/outputs/${encodeURIComponent(outputId)}`,
           ),
           api<{ revisions: RevisionRow[] }>(
@@ -241,55 +324,231 @@ export function StudioWorkbench({
           api<{ messages: StudioChatMessage[] }>(
             `/outputs/${encodeURIComponent(outputId)}/chat`,
           ),
-          api<{ audit: { id: string } | null }>(
+          api<{ audit: { id: string; status?: "pass" | "revise" | "block"; overall_score?: number | null } | null }>(
             `/outputs/${encodeURIComponent(outputId)}/audit`,
           ),
           api<ModelPoolResponse>("/models/pool"),
           api<{ brief: OutputBrief }>(`/outputs/${encodeURIComponent(outputId)}/brief`).catch(() => ({ brief: null })),
           api<{ findings: DeepIntelFinding[] }>(`/deep-intel?target_type=output&target_id=${encodeURIComponent(outputId)}`).catch(() => ({ findings: [] })),
           api<{ value: DomainPromptsConfig }>("/settings/prompts").catch(() => ({ value: null })),
+          api<{ variants: ChannelVariant[] }>("/studio/variants").catch(() => ({ variants: [] })),
         ]);
       setRecord(doc.output);
       setTitle(doc.output.title);
       setBody(doc.body);
       setDirty(false);
+      const nextBoundRefs = doc.bound_references ?? doc.output.references ?? [];
+      setBoundRefs(nextBoundRefs);
       if (briefRes.brief) setBrief(briefRes.brief);
       if (promptRes.value?.policy?.doc_types?.length) {
         setDocTypes(promptRes.value.policy.doc_types);
       }
       setDeepFindings(deepRes.findings || []);
-      setVisualSuggestions([]);
       const revs = revRes.revisions || [];
       setRevisions(revs);
-      setDelRevIds([]);
+      // revs 按 rowid DESC 返回：revs[0] 最新，revs[1] 次新
       if (revs.length >= 2) {
-        setFromRev(revs[revs.length - 2].revision_id);
-        setToRev(revs[revs.length - 1].revision_id);
+        setFromRev((prev) => (prev && revs.some((r) => r.revision_id === prev) ? prev : revs[1].revision_id));
+        setToRev((prev) => (prev && revs.some((r) => r.revision_id === prev) ? prev : revs[0].revision_id));
       } else if (revs.length === 1) {
         setFromRev(revs[0].revision_id);
         setToRev(revs[0].revision_id);
       }
       setReleases(relRes.releases || []);
       setHasAudit(Boolean(auditRes.audit));
+      setAuditStatus(auditRes.audit?.status ?? null);
       setFigures(figRes.figures || []);
       setChatMsgs(chatRes.messages || []);
+      setVariants((varRes.variants || []).filter((v) => v.output_id === outputId));
       const enabledModels = (poolRes.models || []).filter((m) => m.enabled);
       setPoolModels(enabledModels);
-      setSelectedModelUid((prev) =>
-        enabledModels.some((m) => m.uid === prev)
-          ? prev
-          : poolRes.active_model_uid || enabledModels[0]?.uid || "",
-      );
+      const chosenModel = enabledModels.some((m) => m.uid === selectedModelUid)
+        ? selectedModelUid
+        : poolRes.active_model_uid || enabledModels[0]?.uid || "";
+      setSelectedModelUid(chosenModel);
+      return {
+        output: doc.output,
+        brief: briefRes.brief,
+        boundRefs: nextBoundRefs,
+        modelUid: chosenModel,
+      };
     } catch (e) {
       setError(message(e));
+      return null;
     }
-  }, [outputId]);
+  }, [outputId, selectedModelUid]);
+
+  const runAuditAndFinalizePipeline = useCallback(
+    async (
+      targetOutput: Output,
+      targetBrief: OutputBrief | null,
+      targetBoundRefs: OutputReference[],
+      modelUidArg: string,
+    ) => {
+      const outlet: "internal" | "external" =
+        targetBrief?.doc_type === "wechat_article" ? "external" : "internal";
+      const pinnedContext = [
+        ...pinnedRefs.map((p) => `[${p.title}] ${p.summary}`),
+        ...targetBoundRefs
+          .filter((r) => !pinnedRefs.some((p) => p.target_type === r.type && p.id === r.id))
+          .map((r) => `[参考材料:${r.title}] ${r.excerpt || ""}`),
+      ].join("\n");
+      setAiPhase("auditing");
+      setNotice("AI 撰稿已完成，正在自动推进至「3.审计」执行独立隔离审计…");
+      try {
+        const auditRes = await api<{
+          audit: { id: string; status: "pass" | "revise" | "block"; overall_score?: number | null };
+        }>(`/outputs/${encodeURIComponent(outputId)}/audit`, {
+          method: "POST",
+          timeoutMs: 120000,
+          body: JSON.stringify({
+            revision_id: targetOutput.revision_id,
+            outlet,
+            mode: "ai",
+            pinned_context: pinnedContext,
+            model_uid: modelUidArg,
+          }),
+        });
+        const aud = auditRes.audit;
+        setHasAudit(true);
+        setAuditStatus(aud.status);
+        setActionsRefreshTick((t) => t + 1);
+
+        if (aud.status === "pass") {
+          setAiPhase("finalizing");
+          setNotice(
+            `独立审计通过（${aud.overall_score?.toFixed(1) ?? "达标"}/10），正在自动推进至「4.定稿」…`,
+          );
+          await api(`/outputs/${encodeURIComponent(outputId)}/finalize`, {
+            method: "POST",
+            timeoutMs: 30000,
+            body: JSON.stringify({
+              revision_id: targetOutput.revision_id,
+              audit_id: aud.id,
+              confirm: true,
+              outlet,
+            }),
+          });
+          await loadOutputBundle();
+          setActionsRefreshTick((t) => t + 1);
+          updated();
+          setAiPhase("idle");
+          setCanvasView("stage_publish");
+          setNotice(
+            "AI 写作流水线已完成「撰稿 → 审计 → 定稿」，现在所有流程与人工撰稿一致，可直接发布到公众号或其他平台！",
+          );
+        } else {
+          await loadOutputBundle();
+          setActionsRefreshTick((t) => t + 1);
+          setAiPhase("idle");
+          setCanvasView("stage_audit");
+          setNotice(
+            `独立审计结论：${aud.status === "revise" ? "待修订" : "存在阻断项"}${
+              aud.overall_score != null ? `（${aud.overall_score.toFixed(1)}/10）` : ""
+            }。请查看下方改进意见，点击「一键修复全部问题」后重新审计即可定稿。`,
+          );
+        }
+      } catch (e) {
+        setAiPhase("error");
+        setAiPipelineError(message(e));
+        setError(message(e));
+        setCanvasView("stage_audit");
+      }
+    },
+    [loadOutputBundle, outputId, pinnedRefs, updated],
+  );
+
+  const runAiStreamingPipeline = useCallback(
+    async (
+      targetBrief: OutputBrief | null,
+      targetBoundRefs: OutputReference[],
+      modelUidArg: string,
+    ) => {
+      streamAbortRef.current?.abort();
+      const controller = new AbortController();
+      streamAbortRef.current = controller;
+      setAiPhase("drafting");
+      setAiPipelineError("");
+      setError("");
+      setNotice("");
+      setCanvasView("read");
+      setBody("");
+      setDirty(false);
+
+      let streamed = "";
+      let finishedPayload: { output: Output; body: string } | null = null;
+      try {
+        await streamSse(`/outputs/${encodeURIComponent(outputId)}/draft/stream`, {
+          model_uid: modelUidArg || targetBrief?.model_uid || "",
+          instructions: targetBrief?.instructions || "",
+        }, {
+          signal: controller.signal,
+          onEvent: (eventName, data) => {
+            if (eventName === "start") {
+              setAiStreamModel(String(data.model_uid || ""));
+            } else if (eventName === "delta") {
+              streamed += String(data.text || "");
+              setBody(streamed);
+            } else if (eventName === "done") {
+              const outObj = data.output as Output | undefined;
+              const bodyStr = typeof data.body === "string" ? data.body : streamed;
+              if (outObj) {
+                finishedPayload = { output: outObj, body: bodyStr };
+                setRecord(outObj);
+                setTitle(outObj.title);
+                setBody(bodyStr);
+                setDirty(false);
+              }
+            }
+          },
+        });
+        if (controller.signal.aborted) return;
+        if (finishedPayload) {
+          const doneOut = (finishedPayload as { output: Output; body: string }).output;
+          await loadOutputBundle();
+          updated();
+          await runAuditAndFinalizePipeline(doneOut, targetBrief, targetBoundRefs, modelUidArg);
+        } else {
+          setAiPhase("idle");
+        }
+      } catch (e) {
+        if (controller.signal.aborted) {
+          setAiPhase("idle");
+          setNotice("已停止 AI 流式撰稿。");
+          return;
+        }
+        setAiPhase("error");
+        const msg = message(e);
+        setAiPipelineError(msg);
+        setError(msg);
+      }
+    },
+    [loadOutputBundle, outputId, runAuditAndFinalizePipeline, updated],
+  );
 
   useEffect(() => {
-    loadOutputBundle();
     setAnchorEndLine(null);
     setSelectedExcerpt("");
-  }, [loadOutputBundle]);
+    void loadOutputBundle().then((loaded) => {
+      if (
+        loaded &&
+        (loaded.output.author_mode || "manual") === "ai" &&
+        loaded.output.ai_draft_state === "pending" &&
+        aiAutoStartedRef.current !== loaded.output.id
+      ) {
+        aiAutoStartedRef.current = loaded.output.id;
+        void runAiStreamingPipeline(
+          loaded.brief,
+          loaded.boundRefs,
+          loaded.modelUid,
+        );
+      }
+    });
+    return () => {
+      streamAbortRef.current?.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [outputId]);
 
   const recallVaultForDraft = useCallback(
     (seedQuery: string) => {
@@ -326,7 +585,7 @@ export function StudioWorkbench({
   };
 
   const insertEvidenceCitation = async (
-    targetType: "signal_cluster" | "knowledge_page",
+    targetType: "signal_cluster" | "knowledge_page" | "item",
     targetId: string,
     titleText: string,
     excerptText: string,
@@ -334,13 +593,37 @@ export function StudioWorkbench({
   ) => {
     const snippet = `\n> **[引用依据：${titleText}]**（${metaLine}）\n> ${excerptText.replace(/\n+/g, "\n> ")}\n`;
     insertAtCursor(snippet);
-    setCanvasTab("edit");
-    setNotice(`已插入「${titleText}」引用并回写 +1.0 权重至 AI 认知画像。`);
-    await api("/usage/cite", {
-      method: "POST",
-      body: JSON.stringify({ target_type: targetType, target_id: targetId, output_id: outputId }),
-    }).catch(() => null);
+    setCanvasView("edit");
+    if (targetType === "knowledge_page" || targetType === "signal_cluster") {
+      setNotice(`已插入「${titleText}」引用并回写 +1.0 权重至 AI 认知画像。`);
+      await api("/usage/cite", {
+        method: "POST",
+        body: JSON.stringify({ target_type: targetType, target_id: targetId, output_id: outputId }),
+      }).catch(() => null);
+    } else {
+      setNotice(`已插入「${titleText}」引用至正文。`);
+    }
   };
+
+  const toRelatedDoc = (ref: OutputReference): RelatedDoc => ({
+    id: ref.id,
+    target_type: ref.type === "knowledge_page" ? "knowledge_page" : "item",
+    source_item_id: ref.source_item_id,
+    title: ref.title,
+    domain: ref.domain || "未分类",
+    summary: ref.excerpt || "",
+    trust_tier: ref.trust_tier || "ai_anchored",
+    visibility: ref.visibility || "local_only",
+    score: 1,
+    shared_concepts: [],
+    reason: "带入创作平台",
+    updated_at: "",
+  });
+
+  const filteredDockRelated = useMemo(() => {
+    const boundKeys = new Set(boundRefs.map((r) => `${r.type}:${r.id}`));
+    return dockRelated.filter((d) => !boundKeys.has(`${d.target_type}:${d.id}`));
+  }, [boundRefs, dockRelated]);
 
   const saveBrief = async () => {
     if (!brief || briefSaving) return;
@@ -400,31 +683,6 @@ export function StudioWorkbench({
     }
   };
 
-  const diagnoseVisuals = async () => {
-    if (visualBusy) return;
-    setVisualBusy(true);
-    setError("");
-    try {
-      const res = await api<{ suggestions: VisualSuggestion[] }>(
-        `/outputs/${encodeURIComponent(outputId)}/diagnose-visuals`,
-        {
-          method: "POST",
-          body: JSON.stringify({ model_uid: selectedModelUid }),
-          timeoutMs: 120000,
-        },
-      );
-      setVisualSuggestions(res.suggestions || []);
-      setNotice(
-        (res.suggestions || []).length > 0
-          ? `视觉结构导演已诊断出 ${res.suggestions.length} 处最值得配图的认知节点。`
-          : "当前文章结构已较紧凑，未发现必须额外配图的认知卡点。",
-      );
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setVisualBusy(false);
-    }
-  };
 
   useEffect(() => {
     if (active && settingsVersion > 0) {
@@ -476,7 +734,12 @@ export function StudioWorkbench({
       const revRes = await api<{ revisions: RevisionRow[] }>(
         `/outputs/${encodeURIComponent(outputId)}/revisions`,
       );
-      setRevisions(revRes.revisions || []);
+      const nextRevs = revRes.revisions || [];
+      setRevisions(nextRevs);
+      if (nextRevs.length >= 2) {
+        setFromRev(nextRevs[1].revision_id);
+        setToRev(nextRevs[0].revision_id);
+      }
       updated();
     } catch (e) {
       setError(message(e));
@@ -497,28 +760,6 @@ export function StudioWorkbench({
     return () => window.removeEventListener("keydown", onKey);
   }, [active, saveDraft]);
 
-  const loadDiff = useCallback(async () => {
-    if (!fromRev || !toRev) return;
-    setDiffBusy(true);
-    setError("");
-    try {
-      const res = await api<{ rows: DiffRow[] }>(
-        `/outputs/${encodeURIComponent(outputId)}/diff?from=${encodeURIComponent(fromRev)}&to=${encodeURIComponent(toRev)}`,
-      );
-      setDiffRows(res.rows || []);
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setDiffBusy(false);
-    }
-  }, [fromRev, outputId, toRev]);
-
-  useEffect(() => {
-    if (canvasTab === "diff" && fromRev && toRev) {
-      loadDiff();
-    }
-  }, [canvasTab, fromRev, loadDiff, toRev]);
-
   const mdBlocks = useMemo(() => splitMarkdownBlocks(body), [body]);
   const mergedOutputs = useMemo(() => {
     const map = new Map<string, Output>();
@@ -529,24 +770,27 @@ export function StudioWorkbench({
     return Array.from(map.values());
   }, [allOutputs, record]);
 
-  const insertAtCursor = (snippet: string) => {
-    const ta = editorRef.current;
-    if (ta && canvasTab === "edit") {
-      const start = ta.selectionStart ?? body.length;
-      const end = ta.selectionEnd ?? body.length;
-      const next = body.slice(0, start) + snippet + body.slice(end);
-      setBody(next);
-      setDirty(true);
-      requestAnimationFrame(() => {
-        ta.focus();
-        ta.setSelectionRange(start + snippet.length, start + snippet.length);
-      });
-    } else {
-      const sep = body.endsWith("\n") || !body ? "" : "\n\n";
-      setBody(`${body}${sep}${snippet}\n`);
-      setDirty(true);
-    }
-  };
+  const insertAtCursor = useCallback(
+    (snippet: string) => {
+      const ta = editorRef.current;
+      if (ta && canvasView === "edit") {
+        const start = ta.selectionStart ?? body.length;
+        const end = ta.selectionEnd ?? body.length;
+        const next = body.slice(0, start) + snippet + body.slice(end);
+        setBody(next);
+        setDirty(true);
+        requestAnimationFrame(() => {
+          ta.focus();
+          ta.setSelectionRange(start + snippet.length, start + snippet.length);
+        });
+      } else {
+        const sep = body.endsWith("\n") || !body ? "" : "\n\n";
+        setBody(`${body}${sep}${snippet}\n`);
+        setDirty(true);
+      }
+    },
+    [body, canvasView],
+  );
 
   const insertFiguresAtLine = useCallback(
     (lineIdx: number, figs: FigureItem[], tip?: string) => {
@@ -561,6 +805,7 @@ export function StudioWorkbench({
     },
     [body],
   );
+
 
   const moveImageBlock = (blkIdx: number, delta: -1 | 1) => {
     const targetIdx = blkIdx + delta;
@@ -602,24 +847,28 @@ export function StudioWorkbench({
       } catch (e) {
         setError(message(e));
         return null;
+      } finally {
       }
     },
     [outputId],
   );
 
+
+
   useEffect(() => {
     const onDocPaste = async (e: globalThis.ClipboardEvent) => {
-      if (mobilePane === "dock" && window.innerWidth <= 780) return;
-      const active = document.activeElement as HTMLElement | null;
+      if (!active) return;
+      if (mobilePane === "dock" && dockMode !== "figures" && window.innerWidth <= 780) return;
+      const activeEl = document.activeElement as HTMLElement | null;
       if (
-        active &&
-        (active.tagName === "TEXTAREA" ||
-          active.tagName === "INPUT" ||
-          active.isContentEditable)
+        activeEl &&
+        (activeEl.tagName === "TEXTAREA" ||
+          activeEl.tagName === "INPUT" ||
+          activeEl.isContentEditable)
       ) {
         return;
       }
-      if (canvasTab !== "read" && canvasTab !== "figures") return;
+      if (canvasView !== "read" && dockMode !== "figures") return;
       const imgs = extractClipboardImages(e.clipboardData);
       if (!imgs.length) return;
       e.preventDefault();
@@ -629,8 +878,8 @@ export function StudioWorkbench({
         if (fig) uploaded.push(fig);
       }
       if (!uploaded.length) return;
-      if (canvasTab === "figures") {
-        setNotice(`已通过截图粘贴保存 ${uploaded.length} 张配图到图库`);
+      if (dockMode === "figures") {
+        setNotice(`已粘贴保存 ${uploaded.length} 张截图到配图区`);
         return;
       }
       const lineIdx =
@@ -644,9 +893,11 @@ export function StudioWorkbench({
     document.addEventListener("paste", onDocPaste);
     return () => document.removeEventListener("paste", onDocPaste);
   }, [
+    active,
     anchorEndLine,
     body,
-    canvasTab,
+    canvasView,
+    dockMode,
     insertFiguresAtLine,
     mobilePane,
     uploadFigureFile,
@@ -701,6 +952,8 @@ export function StudioWorkbench({
   ) => {
     e.preventDefault();
     setDropSlotIdx(null);
+    setDraggingExternal(false);
+    setDraggingFigure(null);
     const raw = e.dataTransfer.getData("application/x-mica-figjson");
     if (raw) {
       try {
@@ -710,6 +963,10 @@ export function StudioWorkbench({
       } catch {
         // ignore invalid payload
       }
+    }
+    if (draggingFigure) {
+      insertFiguresAtLine(lineIdx, [draggingFigure]);
+      return;
     }
     const files = extractClipboardImages(e.dataTransfer);
     if (files.length > 0) {
@@ -727,6 +984,7 @@ export function StudioWorkbench({
       }
     }
   };
+
 
   const handleImportMarkdown = async (file: File) => {
     const fd = new FormData();
@@ -763,17 +1021,17 @@ export function StudioWorkbench({
     URL.revokeObjectURL(url);
   };
 
-  const deleteSelectedRevisions = async () => {
-    if (!delRevIds.length) return;
-    if (!window.confirm(`确定删除选中的 ${delRevIds.length} 份历史草稿吗？`))
+  const deleteSelectedRevisions = async (revIds: string[]) => {
+    if (!revIds.length) return;
+    if (!window.confirm(`确定删除选中的 ${revIds.length} 份历史草稿吗？`))
       return;
     setError("");
     try {
       await api(`/outputs/${encodeURIComponent(outputId)}/revisions/delete`, {
         method: "POST",
-        body: JSON.stringify({ revision_ids: delRevIds }),
+        body: JSON.stringify({ revision_ids: revIds }),
       });
-      setNotice(`已删除 ${delRevIds.length} 份历史草稿。`);
+      setNotice(`已删除 ${revIds.length} 份历史草稿。`);
       await loadOutputBundle();
     } catch (e) {
       setError(message(e));
@@ -787,7 +1045,7 @@ export function StudioWorkbench({
       );
       setBody(res.body);
       setDirty(true);
-      setCanvasTab("edit");
+      setCanvasView("edit");
       setNotice("已将该历史版本载入编辑区（保存后会生成新的最新版本）。");
     } catch (e) {
       setError(message(e));
@@ -797,6 +1055,7 @@ export function StudioWorkbench({
   const sendChat = async (
     overrideText?: string,
     forceMode?: "discuss" | "revise",
+    autoContinuePipeline = false,
   ) => {
     const text = (overrideText ?? chatInput).trim();
     const mode = forceMode ?? chatMode;
@@ -822,7 +1081,6 @@ export function StudioWorkbench({
             model_uid: selectedModelUid,
             mode,
             selected_excerpt: selectedExcerpt,
-            strip_private: stripPrivate,
             pinned_refs: pinnedRefs.map((p) => ({ target_type: p.target_type, id: p.id })),
           }),
         },
@@ -842,8 +1100,17 @@ export function StudioWorkbench({
         setBody(data.updated.body);
         setDirty(false);
         setNotice(`AI 一键改稿已生成新版本（${data.model_uid}）。`);
-        await loadOutputBundle();
+        const loaded = await loadOutputBundle();
+        setActionsRefreshTick((t) => t + 1);
         updated();
+        if (autoContinuePipeline && loaded) {
+          await runAuditAndFinalizePipeline(
+            data.updated.output,
+            loaded.brief,
+            loaded.boundRefs,
+            loaded.modelUid,
+          );
+        }
       }
     } catch (e) {
       setError(message(e));
@@ -864,86 +1131,277 @@ export function StudioWorkbench({
     }
   };
 
-  const stages: { id: string; label: string; done: boolean; tab: CanvasTab }[] =
-    [
-      { id: "topic", label: "1.选题", done: Boolean(title.trim()), tab: "read" },
+  const hasPublished = Boolean(
+    wxResult ||
+      brief?.wechat_draft?.pushed_at ||
+      variants.some((v) =>
+        ["approved", "published_manually", "pushed_to_draft"].includes(v.status),
+      ),
+  );
+
+  const openWxPublishModal = async () => {
+    if (isAiLocked) {
+      setError("AI 撰稿模式须先完成「撰稿 → 审计 → 定稿」后才可推送发布。");
+      return;
+    }
+    setWxModalOpen(true);
+    setWxResult(null);
+    setError("");
+    const cfg = await api<WeChatMPConfig>("/settings/wechat").catch(() => null);
+    if (cfg) {
+      setWxCfg(cfg);
+      setWxAppId(cfg.app_id || "");
+      setWxAuthor(cfg.author || "");
+      setWxThumbId(cfg.default_thumb_media_id || "");
+    }
+  };
+
+  const ensureReleaseForVariant = async (): Promise<string | null> => {
+    if (releases.length > 0) return releases[0].id;
+    if (isAiLocked) {
+      setError("AI 撰稿须先通过「3.审计」并「4.定稿」后才可派生多平台渠道稿。");
+      return null;
+    }
+    if (dirty) await saveDraft();
+    const res = await api<{ release: ReleaseRow }>(
+      `/outputs/${encodeURIComponent(outputId)}/finalize`,
       {
-        id: "draft",
-        label: "2.撰稿",
-        done: revisions.length >= 1 && body.trim().length > 60,
-        tab: "edit",
+        method: "POST",
+        body: JSON.stringify({
+          revision_id: record.revision_id,
+          audit_id: "",
+          skip_audit: true,
+          confirm: true,
+          outlet: "external",
+        }),
       },
-      {
-        id: "fig",
-        label: "3.配图",
-        done: figures.length > 0 || body.includes("!["),
-        tab: "figures",
+    );
+    await loadOutputBundle();
+    return res.release?.id || null;
+  };
+
+  const stages: {
+    id: string;
+    label: string;
+    done: boolean;
+    running: boolean;
+    active: boolean;
+    locked: boolean;
+    hint: string;
+    onClick: () => void;
+  }[] = [
+    {
+      id: "topic",
+      label: "1.选题",
+      done: Boolean(title.trim()),
+      running: false,
+      active: canvasView === "read" && briefOpen,
+      locked: false,
+      hint: "查看或调整选题与文档契约",
+      onClick: () => {
+        setCanvasView("read");
+        setBriefOpen((v) => !v);
       },
-      { id: "audit", label: "4.审计", done: hasAudit, tab: "audit" },
-      {
-        id: "release",
-        label: "5.定稿",
-        done: releases.length > 0,
-        tab: "audit",
-      },
-      {
-        id: "publish",
-        label: "6.发布",
-        done: releases.length > 0,
-        tab: "audit",
-      },
-    ];
+    },
+    {
+      id: "draft",
+      label: "2.撰稿",
+      done:
+        body.trim().length > 60 &&
+        record.ai_draft_state !== "pending" &&
+        aiPhase !== "drafting",
+      running: aiPhase === "drafting",
+      active:
+        canvasView === "edit" ||
+        canvasView === "diff" ||
+        (canvasView === "read" && !briefOpen),
+      locked: false,
+      hint: isAiStreaming ? "正在流式撰稿…" : "撰写与编辑正文",
+      onClick: () => setCanvasView(isAiStreaming ? "read" : "edit"),
+    },
+    {
+      id: "audit",
+      label: isAiLocked ? "3.审计" : "3.审计(可选)",
+      done: isAiLocked ? auditStatus === "pass" : hasAudit,
+      running: aiPhase === "auditing",
+      active: canvasView === "stage_audit",
+      locked: false,
+      hint: isAiLocked
+        ? "AI 撰稿必经独立质量审计"
+        : "可选：获取四维审计评分与改进意见",
+      onClick: () => setCanvasView("stage_audit"),
+    },
+    {
+      id: "release",
+      label: "4.定稿",
+      done: releases.length > 0,
+      running: aiPhase === "finalizing",
+      active: canvasView === "stage_finalize",
+      locked: isAiLocked && auditStatus !== "pass",
+      hint: isAiLocked
+        ? "审计通过后定稿"
+        : "人工撰稿默认已进入定稿流程",
+      onClick: () => setCanvasView("stage_finalize"),
+    },
+    {
+      id: "publish",
+      label: "5.发布",
+      done: hasPublished,
+      running: false,
+      active: canvasView === "stage_publish",
+      locked: isAiLocked,
+      hint: isAiLocked
+        ? "需先完成 撰稿 → 审计 → 定稿"
+        : "推送公众号、分享 HTML 或派生多平台稿件",
+      onClick: () => setCanvasView("stage_publish"),
+    },
+  ];
 
   const dismiss = () => {
-    if (!busy) close();
+    if (!busy && !isAiBusy) close();
   };
 
   return (
     <section className="studio-page" aria-label="创作台工作区">
       <div className="studio-workbench">
         <header className="studio-topbar">
-          <div className="studio-topbar-left">
-            <button
-              type="button"
-              className="workspace-btn"
-              onClick={() => setDrawerOpen((v) => !v)}
-              title="展开/收起专题与版本树"
-            >
-              <PanelLeft size={16} /> 版本树
-            </button>
-            <StatusPill tone="neutral">{kinds[record.kind]}</StatusPill>
-            <input
-              className="studio-titleinput"
-              value={title}
-              maxLength={300}
+          <div className="studio-topbar-row">
+            <StatusPill tone={authorMode === "ai" ? "ok" : "neutral"}>
+              {authorMode === "ai" ? "AI 撰稿" : "人工撰稿"}
+            </StatusPill>
+            <select
+              className="studio-topicselect"
+              value={record.id}
+              aria-label="切换创作主题"
+              title="切换其他创作产物主题"
               onChange={(e) => {
-                setTitle(e.target.value);
-                setDirty(true);
-              }}
-              aria-label="作品标题"
-            />
-          </div>
-
-          <div className="studio-stages" aria-label="六阶段创作进度">
-            {stages.map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                className={
-                  canvasTab === s.tab
-                    ? "studio-stage active"
-                    : s.done
-                      ? "studio-stage done"
-                      : "studio-stage"
+                const target = mergedOutputs.find((o) => o.id === e.target.value);
+                if (target && target.id !== record.id) {
+                  onSelectOutput(target);
                 }
-                onClick={() => setCanvasTab(s.tab)}
+              }}
+            >
+              {mergedOutputs.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.title} · {kinds[o.kind]}
+                </option>
+              ))}
+            </select>
+            <div className={`studio-titlerow${titleDirty ? " dirty" : ""}`}>
+              <PencilLine size={13} className="studio-titlepen" aria-hidden="true" />
+              <input
+                className="studio-titleinput"
+                value={title}
+                maxLength={300}
+                disabled={isAiStreaming}
+                onChange={(e) => {
+                  setTitle(e.target.value);
+                  setDirty(true);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void saveDraft();
+                  }
+                }}
+                aria-label="作品标题（可直接修改，回车保存）"
+                title="点击即可重命名，回车或点「保存」生效"
+              />
+            </div>
+
+            <div className="studio-topbar-primary">
+              <button
+                type="button"
+                className="workspace-primary"
+                disabled={busy || isAiStreaming || !title.trim()}
+                onClick={saveDraft}
+                title={dirty ? "保存标题与正文（Ctrl+S）" : "暂无改动"}
               >
-                {s.done && <Check size={12} />} {s.label}
+                <Save size={15} />{" "}
+                {busy ? "保存中..." : dirty ? "保存 *" : savedAt ? `已存 ${savedAt}` : "保存"}
               </button>
-            ))}
+              <button
+                type="button"
+                className="workspace-btn"
+                onClick={dismiss}
+                aria-label="返回产出"
+              >
+                <ArrowLeft size={16} aria-hidden="true" /> 返回产出
+              </button>
+              <div className="studio-more" ref={moreRef}>
+                <button
+                  type="button"
+                  className="workspace-btn"
+                  aria-label="更多操作"
+                  aria-expanded={moreOpen}
+                  title="导入 / 导出 / 分享 / 公众号 / PPT"
+                  onClick={() => setMoreOpen((v) => !v)}
+                >
+                  <MoreHorizontal size={16} aria-hidden="true" />
+                </button>
+                {moreOpen && (
+                  <div className="studio-moremenu" role="menu">
+                    <button type="button" role="menuitem" className="workspace-btn"
+                      disabled={isAiStreaming}
+                      onClick={() => { setMoreOpen(false); mdImportRef.current?.click(); }}>
+                      <FileUp size={14} /> 导入 .md
+                    </button>
+                    <button type="button" role="menuitem" className="workspace-btn"
+                      disabled={isAiStreaming || !body.trim()}
+                      onClick={() => { setMoreOpen(false); downloadMarkdown(); }}>
+                      <Download size={14} /> 导出 .md
+                    </button>
+                    {isAiLocked ? (
+                      <button type="button" role="menuitem" className="workspace-btn" disabled
+                        title="AI 撰稿须先完成「撰稿 → 审计 → 定稿」后才可分享 HTML">
+                        <Share2 size={14} /> 分享 HTML
+                      </button>
+                    ) : (
+                      <a role="menuitem" className="workspace-btn"
+                        href={`/api/v1/outputs/${encodeURIComponent(outputId)}/share-html?download=1`}
+                        title="生成独立可分享 HTML 技术文档（发飞书/微信群直接阅读）"
+                        onClick={() => setMoreOpen(false)}>
+                        <Share2 size={14} /> 分享 HTML
+                      </a>
+                    )}
+                    <button type="button" role="menuitem" className="workspace-btn"
+                      disabled={isAiLocked || isAiBusy}
+                      onClick={() => { setMoreOpen(false); void openWxPublishModal(); }}
+                      title={isAiLocked ? "AI 撰稿须先完成「撰稿 → 审计 → 定稿」后才可推送公众号" : "一键排版并推送到微信公众号草稿箱"}>
+                      <Send size={14} /> 公众号
+                    </button>
+                    {pptEnabled && (
+                      <button type="button" role="menuitem" className="workspace-btn"
+                        disabled={pptBusy || isAiLocked || isAiBusy}
+                        onClick={() => { setMoreOpen(false); void generatePpt(); }}
+                        title={isAiLocked ? "AI 撰稿须先完成「撰稿 → 审计 → 定稿」后才可生成 PPT" : "按需手动触发 NotebookLM 生成演讲 PPT（不改写正文）"}>
+                        <Presentation size={14} /> {pptBusy ? "PPT 生成中…" : "生成PPT"}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
 
-          <div className="studio-topbar-right">
+          <div className="studio-topbar-row studio-flowrow">
+            <input
+              ref={figImportRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/svg+xml,image/gif"
+              multiple
+              hidden
+              onChange={async (e) => {
+                const files = Array.from(e.target.files || []);
+                let count = 0;
+                for (const f of files) {
+                  const res = await uploadFigureFile(f);
+                  if (res) count++;
+                }
+                if (count > 0) setNotice(`已上传并插入 ${count} 张截图`);
+                e.target.value = "";
+              }}
+            />
             <input
               ref={mdImportRef}
               type="file"
@@ -955,67 +1413,109 @@ export function StudioWorkbench({
                 e.target.value = "";
               }}
             />
-            <button
-              type="button"
-              className="workspace-btn"
-              onClick={() => mdImportRef.current?.click()}
-            >
-              <FileUp size={15} /> 导入 .md
-            </button>
-            <button
-              type="button"
-              className="workspace-btn"
-              onClick={downloadMarkdown}
-            >
-              <Download size={15} /> 导出 .md
-            </button>
-            <a
-              className="workspace-btn"
-              href={`/api/v1/outputs/${encodeURIComponent(outputId)}/share-html?download=1`}
-              title="生成独立可分享 HTML 技术文档（发飞书/微信群直接阅读）"
-            >
-              <Share2 size={15} /> 分享 HTML
-            </a>
-            <button
-              type="button"
-              className="workspace-btn"
-              onClick={async () => {
-                setWxModalOpen(true);
-                setWxResult(null);
-                setError("");
-                const cfg = await api<WeChatMPConfig>("/settings/wechat").catch(() => null);
-                if (cfg) {
-                  setWxCfg(cfg);
-                  setWxAppId(cfg.app_id || "");
-                  setWxAuthor(cfg.author || "");
-                  setWxThumbId(cfg.default_thumb_media_id || "");
-                }
-              }}
-              title="一键排版并推送到微信公众号草稿箱"
-            >
-              <Send size={15} /> 推公众号草稿箱
-            </button>
-            <button
-              type="button"
-              className="workspace-primary"
-              disabled={busy || !title.trim()}
-              onClick={saveDraft}
-            >
-              <Save size={15} />{" "}
-              {busy ? "保存中..." : dirty ? "保存 *" : savedAt ? `已存 ${savedAt}` : "保存"}
-            </button>
-            <button
-              type="button"
-              className="workspace-btn"
-              onClick={dismiss}
-              aria-label="返回产出"
-            >
-              <ArrowLeft size={16} aria-hidden="true" /> 返回产出
-            </button>
+            <div className="studio-stages" aria-label="五阶段创作流水线">
+              {stages.map((s, idx) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  title={s.hint}
+                  className={[
+                    "studio-stage",
+                    s.running ? "running" : "",
+                    s.active ? "active" : "",
+                    s.done ? "done" : "",
+                    s.locked ? "locked" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  onClick={s.onClick}
+                >
+                  {s.running ? (
+                    <span className="tr-stream-dot" aria-hidden="true" />
+                  ) : s.done ? (
+                    <Check size={12} aria-hidden="true" />
+                  ) : s.locked ? (
+                    <Lock size={11} aria-hidden="true" />
+                  ) : null}
+                  <span>{s.label}</span>
+                  {idx < stages.length - 1 && (
+                    <span className="studio-stage-sep" aria-hidden="true">→</span>
+                  )}
+                </button>
+              ))}
+            </div>
+
+            <div className="studio-flowstatus" role="status">
+              {isAiBusy ? (
+                <>
+                  <span className="tr-stream-dot" aria-hidden="true" />
+                  <strong>
+                    {aiPhase === "drafting"
+                      ? `流式撰稿中 · 已生成 ${body.length} 字${aiStreamModel ? ` · ${aiStreamModel}` : ""}`
+                      : aiPhase === "auditing"
+                        ? "初稿完成 → 自动推进独立审计…"
+                        : "审计通过 → 正在定稿…"}
+                  </strong>
+                </>
+              ) : aiPhase === "error" ? (
+                <span className="studio-flowerr">
+                  流水线中断：{aiPipelineError || "请检查模型配置后重试"}
+                </span>
+              ) : isAiLocked ? (
+                <span>须依次完成 <b>撰稿 → 审计 → 定稿</b> 后即可发布</span>
+              ) : (
+                <span className="studio-flowhint">{authorMode === "ai" ? "已定稿 · 可直接发布" : "人工撰稿 · 默认已入定稿流程，可直接发布"}</span>
+              )}
+            </div>
+
+            <div className="studio-flowactions">
+              {aiPhase === "drafting" && (
+                <button
+                  type="button"
+                  className="workspace-btn"
+                  onClick={() => streamAbortRef.current?.abort()}
+                >
+                  <Square size={12} aria-hidden="true" /> 停止
+                </button>
+              )}
+              {(aiPhase === "error" ||
+                (authorMode === "ai" && record.ai_draft_state === "pending" && aiPhase === "idle")) && (
+                <button
+                  type="button"
+                  className="workspace-primary"
+                  onClick={() =>
+                    void runAiStreamingPipeline(brief, boundRefs, selectedModelUid)
+                  }
+                >
+                  <RefreshCw size={13} aria-hidden="true" />{" "}
+                  {body.trim() ? "重新撰稿" : "启动 AI 撰稿"}
+                </button>
+              )}
+              {!isAiBusy && isAiLocked && record.ai_draft_state !== "pending" && (
+                <button
+                  type="button"
+                  className="workspace-btn"
+                  onClick={() =>
+                    setCanvasView(auditStatus === "pass" ? "stage_finalize" : "stage_audit")
+                  }
+                >
+                  {auditStatus === "pass" ? "前往定稿" : "查看审计"}
+                </button>
+              )}
+              {!isAiBusy && !isAiLocked && canvasView !== "stage_publish" && (
+                <button
+                  type="button"
+                  className="workspace-btn"
+                  onClick={() => setCanvasView("stage_publish")}
+                >
+                  <Send size={13} aria-hidden="true" /> 发布
+                </button>
+              )}
+            </div>
           </div>
         </header>
 
-        {(error || notice) && (
+        {(error || (notice && !isAiBusy)) && (
           <div className="studio-alerts">
             {error && (
               <div className="workspace-error" role="alert">
@@ -1029,9 +1529,17 @@ export function StudioWorkbench({
                 </button>
               </div>
             )}
-            {notice && (
-              <p className="workspace-banner" role="status">
-                {notice}
+            {notice && !isAiBusy && (
+              <p className="workspace-banner studio-notice" role="status">
+                <span>{notice}</span>
+                <button
+                  type="button"
+                  className="studio-noticeclose"
+                  aria-label="关闭提示"
+                  onClick={() => setNotice("")}
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
               </p>
             )}
           </div>
@@ -1050,114 +1558,11 @@ export function StudioWorkbench({
             className={mobilePane === "dock" ? "workspace-primary" : "workspace-btn"}
             onClick={() => setMobilePane("dock")}
           >
-            AI 共创与配图
+            共创与智库
           </button>
         </div>
 
-        <div className={drawerOpen ? "studio-split with-drawer" : "studio-split"}>
-          {drawerOpen && (
-            <aside className="studio-drawer" aria-label="专题与版本历史">
-              <div className="studio-drawer-section">
-                <h4>创作产物列表 ({mergedOutputs.length})</h4>
-                <div className="workspace-list">
-                  {mergedOutputs.map((o) => (
-                    <button
-                      key={o.id}
-                      type="button"
-                      className={
-                        o.id === record.id
-                          ? "studio-outitem active"
-                          : "studio-outitem"
-                      }
-                      onClick={() => {
-                        if (o.id === record.id) return;
-                        onSelectOutput(o);
-                      }}
-                    >
-                      <span>{o.title}</span>
-                      <small>{kinds[o.kind]}</small>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="studio-drawer-section">
-                <div className="workspace-toolbar">
-                  <h4 className="workspace-fill">版本树 ({revisions.length})</h4>
-                  {delRevIds.length > 0 && (
-                    <button
-                      type="button"
-                      className="workspace-btn"
-                      onClick={deleteSelectedRevisions}
-                    >
-                      <Trash2 size={13} /> 删 {delRevIds.length}
-                    </button>
-                  )}
-                </div>
-                <div className="workspace-list">
-                  {revisions
-                    .slice()
-                    .reverse()
-                    .map((rv, idx) => {
-                      const verNum = revisions.length - idx;
-                      const isCurrent = rv.revision_id === record.revision_id;
-                      const isReleased = releases.some(
-                        (r) => r.revision_id === rv.revision_id,
-                      );
-                      const checked = delRevIds.includes(rv.revision_id);
-                      return (
-                        <div
-                          key={rv.revision_id}
-                          className={
-                            isCurrent ? "studio-revrow active" : "studio-revrow"
-                          }
-                        >
-                          <label className="workspace-inlinecheck">
-                            <input
-                              type="checkbox"
-                              disabled={isCurrent || isReleased}
-                              checked={checked}
-                              onChange={(e) =>
-                                setDelRevIds((prev) =>
-                                  e.target.checked
-                                    ? [...prev, rv.revision_id]
-                                    : prev.filter((x) => x !== rv.revision_id),
-                                )
-                              }
-                            />
-                            <strong>v{verNum}</strong>
-                            {isCurrent && <StatusPill tone="ok">当前</StatusPill>}
-                            {isReleased && <StatusPill tone="warn">定稿</StatusPill>}
-                          </label>
-                          <small>{date(rv.updated_at)}</small>
-                          <div className="workspace-actions">
-                            <button
-                              type="button"
-                              className="workspace-btn"
-                              onClick={() => loadRevisionAsDraft(rv.revision_id)}
-                            >
-                              载入
-                            </button>
-                            <button
-                              type="button"
-                              className="workspace-btn"
-                              onClick={() => {
-                                setFromRev(rv.revision_id);
-                                setToRev(record.revision_id);
-                                setCanvasTab("diff");
-                              }}
-                            >
-                              对比
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                </div>
-              </div>
-            </aside>
-          )}
-
+        <div className="studio-split">
           <main
             className={
               mobilePane === "canvas" ? "studio-canvas" : "studio-canvas hide-mobile"
@@ -1168,20 +1573,19 @@ export function StudioWorkbench({
                 [
                   ["read", "排版阅读"],
                   ["edit", "编辑正文"],
-                  ["diff", "DIFF 对比"],
-                  ["figures", `配图 (${figures.length})`],
-                  ["audit", "审计与定稿"],
-                ] as [CanvasTab, string][]
+                  ["diff", "版本对比"],
+                ] as ["read" | "edit" | "diff", string][]
               ).map(([id, label]) => (
                 <button
                   key={id}
                   type="button"
                   role="tab"
-                  aria-selected={canvasTab === id}
+                  disabled={id === "edit" && isAiStreaming}
+                  aria-selected={canvasView === id}
                   className={
-                    canvasTab === id ? "workspace-primary" : "workspace-btn"
+                    canvasView === id ? "workspace-primary" : "workspace-btn"
                   }
-                  onClick={() => setCanvasTab(id)}
+                  onClick={() => setCanvasView(id)}
                 >
                   {label}
                 </button>
@@ -1248,133 +1652,193 @@ export function StudioWorkbench({
               </div>
             )}
 
-            <div className="studio-canvasbody">
-              {canvasTab === "read" && (
+            <div
+              className="studio-canvasbody"
+              onDragOver={(e) => {
+                if (e.dataTransfer.types.includes("Files")) {
+                  e.preventDefault();
+                  if (!draggingExternal) setDraggingExternal(true);
+                }
+              }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                  setDraggingExternal(false);
+                }
+              }}
+              onDrop={() => setDraggingExternal(false)}
+            >
+              {canvasView === "read" && (
                 <div className="studio-reading">
                   <div className="studio-readtip">
                     <span>
-                      点击任意段落可锚定供 AI 修改或按 <strong>Ctrl+V</strong> 贴入截图；拖拽配图至段落间隙即可定位插图。
+                      点击某段落后按{" "}
+                      <strong>Ctrl+V</strong> 可直接粘贴截图插在该段下方。
                     </span>
-                    {anchorEndLine !== null && (
-                      <button
-                        type="button"
-                        className="workspace-btn"
-                        onClick={() => {
-                          setAnchorEndLine(null);
-                          setSelectedExcerpt("");
-                        }}
-                      >
-                        已锚定第 {anchorEndLine} 行 · 取消
-                      </button>
-                    )}
+                    <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                      {dockMode !== "figures" && (
+                        <button
+                          type="button"
+                          className="workspace-btn"
+                          onClick={() => {
+                            setDockMode("figures");
+                            setMobilePane("dock");
+                          }}
+                        >
+                          <ImageIcon size={13} /> 打开右侧配图栏
+                        </button>
+                      )}
+                      {anchorEndLine !== null && (
+                        <button
+                          type="button"
+                          className="workspace-btn"
+                          onClick={() => {
+                            setAnchorEndLine(null);
+                            setSelectedExcerpt("");
+                          }}
+                        >
+                          已锚定第 {anchorEndLine} 行 · 取消
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {mdBlocks.length === 0 ? (
-                    <Empty>
-                      正文尚为空。请切换到「编辑正文」、拖入配图或使用右侧 AI 共创起草。
-                    </Empty>
+                    <div
+                      className={
+                        draggingFigure || draggingExternal
+                          ? "studio-dropslot active over"
+                          : "studio-dropslot"
+                      }
+                      style={{ minHeight: 80, display: "grid", placeItems: "center" }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setDropSlotIdx(0);
+                      }}
+                      onDrop={(e) => void handleDropOnReadSlot(e, 0)}
+                    >
+                      <Empty>
+                        {isAiStreaming
+                          ? "AI 正在连接模型并流式撰稿，实时内容即将呈现…"
+                          : "正文尚为空。请切换到「编辑正文」撰写，或使用右侧 AI 共创起草。"}
+                      </Empty>
+                    </div>
                   ) : (
                     <>
-                      <div
-                        className={
-                          dropSlotIdx === 0
-                            ? "studio-dropslot over"
-                            : "studio-dropslot"
-                        }
-                        onDragOver={(e) => {
-                          e.preventDefault();
-                          setDropSlotIdx(0);
-                        }}
-                        onDragLeave={() => setDropSlotIdx(null)}
-                        onDrop={(e) => void handleDropOnReadSlot(e, 0)}
-                      />
-                      {mdBlocks.map((blk, bIdx) => {
-                        const isAnchored = anchorEndLine === blk.endLine;
-                        return (
-                          <div key={blk.id}>
+                      {(() => {
+                        const isDropActive = Boolean(draggingFigure || draggingExternal);
+                        const renderSlot = (slotKey: number, lineIdx: number, label: string) => {
+                          const hovered = dropSlotIdx === slotKey;
+                          return (
                             <div
+                              key={`slot-${slotKey}`}
                               className={
-                                isAnchored
-                                  ? "studio-blockwrap anchored"
-                                  : "studio-blockwrap"
-                              }
-                              onClick={() => {
-                                if (isAnchored) {
-                                  setAnchorEndLine(null);
-                                  setSelectedExcerpt("");
-                                } else {
-                                  setAnchorEndLine(blk.endLine);
-                                  setSelectedExcerpt(blk.text);
-                                }
-                              }}
-                              title="点击锚定该段供 AI 修改或按 Ctrl+V 贴图"
-                            >
-                              {blk.isImage && (
-                                <div className="studio-imgbar">
-                                  <button
-                                    type="button"
-                                    className="workspace-btn"
-                                    disabled={bIdx === 0}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      moveImageBlock(bIdx, -1);
-                                    }}
-                                  >
-                                    <ArrowUp size={13} /> 上移
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="workspace-btn"
-                                    disabled={bIdx === mdBlocks.length - 1}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      moveImageBlock(bIdx, 1);
-                                    }}
-                                  >
-                                    <ArrowDown size={13} /> 下移
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="workspace-btn"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      removeImageBlock(blk);
-                                    }}
-                                  >
-                                    <Trash2 size={13} /> 移出正文
-                                  </button>
-                                </div>
-                              )}
-                              <MarkdownView content={blk.text} />
-                            </div>
-                            <div
-                              className={
-                                dropSlotIdx === bIdx + 1
-                                  ? "studio-dropslot over"
-                                  : "studio-dropslot"
+                                isDropActive
+                                  ? hovered
+                                    ? "studio-dropslot active over"
+                                    : "studio-dropslot active"
+                                  : hovered
+                                    ? "studio-dropslot over"
+                                    : "studio-dropslot"
                               }
                               onDragOver={(e) => {
                                 e.preventDefault();
-                                setDropSlotIdx(bIdx + 1);
+                                e.dataTransfer.dropEffect = "copy";
+                                if (dropSlotIdx !== slotKey) setDropSlotIdx(slotKey);
                               }}
-                              onDragLeave={() => setDropSlotIdx(null)}
-                              onDrop={(e) =>
-                                void handleDropOnReadSlot(e, blk.endLine)
-                              }
-                            />
-                          </div>
+                              onDragLeave={() => {
+                                if (dropSlotIdx === slotKey) setDropSlotIdx(null);
+                              }}
+                              onDrop={(e) => void handleDropOnReadSlot(e, lineIdx)}
+                            >
+                              {isDropActive ? (hovered ? `松手将配图插入此处（${label}）` : label) : null}
+                            </div>
+                          );
+                        };
+                        return (
+                          <>
+                            {renderSlot(0, 0, "文章开头")}
+                            {mdBlocks.map((blk, bIdx) => {
+                              const isAnchored = anchorEndLine === blk.endLine;
+                              return (
+                                <div key={blk.id}>
+                                  <div
+                                    className={
+                                      isAnchored
+                                        ? "studio-blockwrap anchored"
+                                        : "studio-blockwrap"
+                                    }
+                                    onClick={() => {
+                                      if (isAnchored) {
+                                        setAnchorEndLine(null);
+                                        setSelectedExcerpt("");
+                                      } else {
+                                        setAnchorEndLine(blk.endLine);
+                                        setSelectedExcerpt(blk.text);
+                                      }
+                                    }}
+                                    title="点击锚定该段供 AI 修改或按 Ctrl+V 贴图"
+                                  >
+                                    {blk.isImage && (
+                                      <div className="studio-imgbar">
+                                        <button
+                                          type="button"
+                                          className="workspace-btn"
+                                          disabled={bIdx === 0}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            moveImageBlock(bIdx, -1);
+                                          }}
+                                        >
+                                          <ArrowUp size={13} /> 上移
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="workspace-btn"
+                                          disabled={bIdx === mdBlocks.length - 1}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            moveImageBlock(bIdx, 1);
+                                          }}
+                                        >
+                                          <ArrowDown size={13} /> 下移
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="workspace-btn"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            removeImageBlock(blk);
+                                          }}
+                                        >
+                                          <Trash2 size={13} /> 移出正文
+                                        </button>
+                                      </div>
+                                    )}
+                                    <MarkdownView content={blk.text} />
+                                  </div>
+                                  {renderSlot(bIdx + 1, blk.endLine, `第 ${bIdx + 1} 块之后`)}
+                                </div>
+                              );
+                            })}
+                          </>
                         );
-                      })}
+                      })()}
+                      {isAiStreaming && (
+                        <div className="tr-stream-bar" role="status" style={{ marginTop: 12 }}>
+                          <span className="tr-stream-dot" aria-hidden="true" />
+                          <span>正在实时生成后续章节…</span>
+                        </div>
+                      )}
                     </>
                   )}
                 </div>
               )}
 
-              {canvasTab === "edit" && (
+              {canvasView === "edit" && (
                 <div className="workspace-stack">
                   <p className="workspace-note">
                     提示：支持直接 <strong>Ctrl+V / ⌘+V</strong>{" "}
-                    粘贴截图自动上传插图，或从右侧拖入配图到光标位置，<strong>Ctrl+S / ⌘+S</strong> 保存。
+                    在正文光标处可直接粘贴截图自动插图，<strong>Ctrl+S / ⌘+S</strong> 保存。
                   </p>
                   <textarea
                     ref={editorRef}
@@ -1392,212 +1856,44 @@ export function StudioWorkbench({
                 </div>
               )}
 
-              {canvasTab === "diff" && (
-                <div className="workspace-stack">
-                  <div className="studio-diffcontrols">
-                    <label>
-                      基准版本
-                      <select
-                        value={fromRev}
-                        onChange={(e) => setFromRev(e.target.value)}
-                      >
-                        {revisions.map((r, i) => (
-                          <option key={r.revision_id} value={r.revision_id}>
-                            v{i + 1} · {date(r.updated_at)}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label>
-                      对比版本
-                      <select
-                        value={toRev}
-                        onChange={(e) => setToRev(e.target.value)}
-                      >
-                        {revisions.map((r, i) => (
-                          <option key={r.revision_id} value={r.revision_id}>
-                            v{i + 1} · {date(r.updated_at)}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <button
-                      type="button"
-                      className="workspace-btn"
-                      disabled={diffBusy}
-                      onClick={loadDiff}
-                    >
-                      <GitCompare size={15} /> {diffBusy ? "比对中..." : "刷新比对"}
-                    </button>
-                  </div>
-                  <div className="studio-diffview">
-                    {diffRows.length === 0 ? (
-                      <Empty>两版本无差异，或尚未选择不同历史版本。</Empty>
-                    ) : (
-                      diffRows.map((row, idx) => (
-                        <div
-                          key={idx}
-                          className={`studio-diffrow ${row.op}`}
-                        >
-                          <span className="studio-diffln">
-                            {row.ln_a ?? ""}
-                          </span>
-                          <span className="studio-diffln">
-                            {row.ln_b ?? ""}
-                          </span>
-                          <pre>
-                            {row.op === "delete"
-                              ? `- ${row.a}`
-                              : row.op === "insert"
-                                ? `+ ${row.b}`
-                                : row.op === "replace"
-                                  ? `- ${row.a}\n+ ${row.b}`
-                                  : `  ${row.b}`}
-                          </pre>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
+              {canvasView === "diff" && (
+                <VersionCompareView
+                  outputId={outputId}
+                  currentRevisionId={record.revision_id}
+                  revisions={revisions}
+                  releases={releases}
+                  fromRev={fromRev}
+                  toRev={toRev}
+                  onChangeFromRev={setFromRev}
+                  onChangeToRev={setToRev}
+                  onLoadRevision={loadRevisionAsDraft}
+                  onDeleteRevisions={deleteSelectedRevisions}
+                />
               )}
 
-              {canvasTab === "figures" && (
-                <div className="workspace-stack">
-                  <div className="workspace-card" style={{ padding: "12px 14px" }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <div>
-                        <strong>AI 视觉结构诊断（文图协同）</strong>
-                        <small style={{ display: "block", color: "var(--v5-muted)" }}>
-                          通读正文认知卡点，建议最需配图说明的章节并生成 Mermaid 结构图/时序图/状态机（绝不插占位符）。
-                        </small>
-                      </div>
-                      <button
-                        type="button"
-                        className="workspace-primary"
-                        disabled={visualBusy}
-                        onClick={() => void diagnoseVisuals()}
-                      >
-                        <Wand2 size={14} /> {visualBusy ? "诊断生成中…" : "AI 诊断配图节点"}
-                      </button>
-                    </div>
-                    {visualSuggestions.length > 0 && (
-                      <div className="workspace-stack" style={{ marginTop: 10 }}>
-                        {visualSuggestions.map((sug, idx) => (
-                          <div key={idx} className="workspace-noteitem">
-                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 4 }}>
-                              <strong>{sug.title}</strong>
-                              <small>建议位置：{sug.target_section} · {sug.diagram_type}</small>
-                            </div>
-                            <p className="workspace-description" style={{ margin: "2px 0 6px" }}>
-                              {sug.rationale}
-                            </p>
-                            <pre style={{ margin: "0 0 8px", padding: "8px 10px", borderRadius: 8, background: "var(--v5-field)", fontSize: 12, overflowX: "auto" }}>
-                              {sug.mermaid_code}
-                            </pre>
-                            <button
-                              type="button"
-                              className="workspace-btn"
-                              onClick={() => {
-                                insertAtCursor(`\n\n### ${sug.title}\n\n\`\`\`mermaid\n${sug.mermaid_code}\n\`\`\`\n`);
-                                setNotice(`已将「${sug.title}」结构图插入正文。`);
-                              }}
-                            >
-                              插入结构图到正文
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  <input
-                    ref={figImportRef}
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp,image/svg+xml,image/gif"
-                    multiple
-                    hidden
-                    onChange={async (e) => {
-                      const files = Array.from(e.target.files || []);
-                      for (const f of files) await uploadFigureFile(f);
-                      e.target.value = "";
-                    }}
-                  />
-                  <div
-                    className={
-                      figDragOver
-                        ? "studio-uploadzone over"
-                        : "studio-uploadzone"
-                    }
-                    onClick={() => figImportRef.current?.click()}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setFigDragOver(true);
-                    }}
-                    onDragLeave={() => setFigDragOver(false)}
-                    onDrop={async (e) => {
-                      e.preventDefault();
-                      setFigDragOver(false);
-                      const files = Array.from(e.dataTransfer.files || []);
-                      for (const f of files) await uploadFigureFile(f);
-                    }}
-                  >
-                    <ImagePlus size={22} />
-                    <span>点击选择或拖拽图片到此处上传（PNG / JPG / WebP / SVG / GIF）</span>
-                  </div>
-
-                  {figures.length === 0 ? (
-                    <Empty>暂无本篇配图。上传后可拖拽插入「排版阅读」或「编辑正文」。</Empty>
-                  ) : (
-                    <div className="studio-figgrid">
-                      {figures.map((fig) => (
-                        <div key={fig.name} className="studio-figcard">
-                          <img src={fig.path} alt={fig.name} />
-                          <strong>{fig.name}</strong>
-                          <small>{Math.max(1, Math.round(fig.size / 1024))} KB</small>
-                          <div className="workspace-actions">
-                            <button
-                              type="button"
-                              className="workspace-btn"
-                              onClick={() => {
-                                insertAtCursor(`\n![${fig.name}](${fig.path})\n`);
-                                setNotice(`已插入配图 ${fig.name}`);
-                              }}
-                            >
-                              插入正文
-                            </button>
-                            <button
-                              type="button"
-                              className="workspace-btn"
-                              onClick={async () => {
-                                await api(
-                                  `/outputs/${encodeURIComponent(outputId)}/figures/${encodeURIComponent(fig.name)}`,
-                                  { method: "DELETE" },
-                                );
-                                setFigures((prev) =>
-                                  prev.filter((x) => x.name !== fig.name),
-                                );
-                              }}
-                            >
-                              删除
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {canvasTab === "audit" && (
+              {(canvasView === "stage_audit" || canvasView === "stage_finalize") && (
                 <StudioActions
                   record={record}
-                  disabled={dirty || busy}
-                  pinnedContext={pinnedRefs.map((p) => `[${p.title}] ${p.summary}`).join("\n")}
+                  disabled={dirty || busy || isAiBusy}
+                  section={canvasView === "stage_audit" ? "audit" : "finalize"}
+                  isAiLocked={isAiLocked}
+                  refreshTrigger={actionsRefreshTick}
+                  pinnedContext={[
+                    ...pinnedRefs.map((p) => `[${p.title}] ${p.summary}`),
+                    ...boundRefs
+                      .filter((r) => !pinnedRefs.some((p) => p.target_type === r.type && p.id === r.id))
+                      .map((r) => `[参考材料:${r.title}] ${r.excerpt || ""}`),
+                  ].join("\n")}
                   modelUid={selectedModelUid}
+                  onGoToAudit={() => setCanvasView("stage_audit")}
+                  onActionDone={() => {
+                    void loadOutputBundle();
+                    updated();
+                  }}
                   onReviseFromAudit={(instruction) => {
                     setDockMode("ai");
                     setMobilePane("dock");
-                    void sendChat(instruction, "revise");
+                    void sendChat(instruction, "revise", isAiLocked);
                   }}
                   onHuntGap={(gapQuery) => {
                     setDockMode("evidence");
@@ -1605,6 +1901,241 @@ export function StudioWorkbench({
                     void huntOutputGaps(gapQuery);
                   }}
                 />
+              )}
+
+              {canvasView === "stage_publish" && (
+                <section aria-label="发布中心" className="workspace-form">
+                  <h3>多平台发布与分发</h3>
+                  {isAiLocked ? (
+                    <div className="v5-focus-banner">
+                      <span>
+                        当前为 AI 撰稿模式，须先完成「2.撰稿 → 3.审计（通过） → 4.定稿」才可解锁发布；定稿后所有流程与人工撰稿完全一致。
+                      </span>
+                      <button
+                        type="button"
+                        className="workspace-primary"
+                        onClick={() =>
+                          setCanvasView(auditStatus === "pass" ? "stage_finalize" : "stage_audit")
+                        }
+                      >
+                        {auditStatus === "pass" ? "前往 4.定稿" : "前往 3.审计"}
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <p className="workspace-description">
+                        {authorMode === "manual"
+                          ? "人工撰稿默认已进入定稿流程，无需强制审计即可直接推送微信公众号、导出分享或派生多平台渠道稿。"
+                          : "本文已完成「撰稿 → 审计 → 定稿」，现在可自由向微信公众号或其他平台发布。"}
+                      </p>
+
+                      <div className="workspace-card" style={{ padding: "12px 14px" }}>
+                        <div className="workspace-cardhead">
+                          <strong>1. 微信公众号草稿箱</strong>
+                          {(wxResult || brief?.wechat_draft?.pushed_at) && (
+                            <StatusPill tone="ok">
+                              已推草稿箱 · {date(wxResult?.pushed_at || brief?.wechat_draft?.pushed_at || "")}
+                            </StatusPill>
+                          )}
+                        </div>
+                        <p className="workspace-note" style={{ margin: "4px 0 10px" }}>
+                          自动转为微信兼容内联排版 HTML，并执行 P01 隐私边界脱敏校验。
+                        </p>
+                        <div className="workspace-actions" style={{ margin: 0 }}>
+                          <button
+                            type="button"
+                            className="workspace-primary"
+                            onClick={() => void openWxPublishModal()}
+                          >
+                            <Send size={14} /> 推送到微信公众号草稿箱
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="workspace-card" style={{ padding: "12px 14px" }}>
+                        <strong>2. 独立分享与文档导出</strong>
+                        <div className="workspace-actions" style={{ margin: "8px 0 0" }}>
+                          <a
+                            className="workspace-btn"
+                            href={`/api/v1/outputs/${encodeURIComponent(outputId)}/share-html?download=1`}
+                          >
+                            <Share2 size={14} /> 分享独立 HTML
+                          </a>
+                          <button type="button" className="workspace-btn" onClick={downloadMarkdown}>
+                            <Download size={14} /> 导出 Markdown (.md)
+                          </button>
+                          {pptEnabled && (
+                            <button
+                              type="button"
+                              className="workspace-btn"
+                              disabled={pptBusy}
+                              onClick={async () => {
+                                setPptBusy(true);
+                                setError("");
+                                try {
+                                  const res = await api<{ message: string }>(
+                                    `/outputs/${encodeURIComponent(outputId)}/ppt`,
+                                    { method: "POST", body: "{}", timeoutMs: 900000 },
+                                  );
+                                  setNotice(res.message);
+                                } catch (e) {
+                                  setError(message(e));
+                                } finally {
+                                  setPptBusy(false);
+                                }
+                              }}
+                            >
+                              <Presentation size={14} /> {pptBusy ? "PPT 生成中…" : "生成演讲 PPT"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="workspace-card" style={{ padding: "12px 14px" }}>
+                        <strong>3. 其他平台渠道稿派生与发布</strong>
+                        <p className="workspace-note" style={{ margin: "4px 0 8px" }}>
+                          一键派生 Markdown 博客、微博短内容或公众号渠道稿（若尚未定稿将自动以当前草稿生成 Release 后派生）。
+                        </p>
+                        <div className="workspace-toolbar" style={{ marginBottom: 8 }}>
+                          <select
+                            value={selChannel}
+                            onChange={(e) =>
+                              setSelChannel(e.target.value as ChannelVariant["channel"])
+                            }
+                          >
+                            <option value="wechat_official_account">微信公众号</option>
+                            <option value="markdown_blog">个人 Markdown 博客</option>
+                            <option value="weibo">微博短内容</option>
+                          </select>
+                          <button
+                            type="button"
+                            className="workspace-primary"
+                            disabled={variantBusy === "create"}
+                            onClick={async () => {
+                              setVariantBusy("create");
+                              setError("");
+                              try {
+                                const relId = await ensureReleaseForVariant();
+                                if (!relId) return;
+                                await api(`/studio/masters/${encodeURIComponent(outputId)}/${encodeURIComponent(relId)}/variants`, {
+                                  method: "POST",
+                                  body: JSON.stringify({ channel: selChannel }),
+                                });
+                                await loadOutputBundle();
+                                setNotice("已派生渠道发布稿，可执行预检与发布。");
+                              } catch (e) {
+                                setError(message(e));
+                              } finally {
+                                setVariantBusy("");
+                              }
+                            }}
+                          >
+                            {variantBusy === "create" ? "派生中…" : "一键生成渠道稿"}
+                          </button>
+                        </div>
+
+                        {variants.map((v) => (
+                          <article key={v.id} className="workspace-noteitem">
+                            <div className="workspace-cardhead">
+                              <strong>
+                                [{v.channel === "wechat_official_account" ? "微信公众号" : v.channel === "markdown_blog" ? "Markdown 博客" : "微博短内容"}] {v.title}
+                              </strong>
+                              <StatusPill
+                                tone={
+                                  ["approved", "published_manually", "pushed_to_draft"].includes(v.status)
+                                    ? "ok"
+                                    : "neutral"
+                                }
+                              >
+                                {v.status === "pushed_to_draft"
+                                  ? "已推草稿箱"
+                                  : v.status === "published_manually"
+                                    ? "已手动发布"
+                                    : v.status === "approved"
+                                      ? "已授权"
+                                      : v.status === "preflight_passed"
+                                        ? "预检通过"
+                                        : "待预检"}
+                              </StatusPill>
+                            </div>
+                            <div className="workspace-actions" style={{ margin: "6px 0 0" }}>
+                              <button
+                                type="button"
+                                className="workspace-btn"
+                                onClick={async () => {
+                                  await api(`/studio/variants/${v.id}/preflight`, {
+                                    method: "POST",
+                                    body: JSON.stringify({}),
+                                  });
+                                  await loadOutputBundle();
+                                }}
+                              >
+                                执行预检
+                              </button>
+                              <button
+                                type="button"
+                                className="workspace-btn"
+                                onClick={async () => {
+                                  const r = await api<{ safe_html: string }>(`/studio/variants/${v.id}/render`);
+                                  setVariantPreview({ title: v.title, safe_html: r.safe_html });
+                                }}
+                              >
+                                预览 HTML
+                              </button>
+                              <input
+                                placeholder="发布账号说明"
+                                value={variantAccountLabel}
+                                onChange={(e) => setVariantAccountLabel(e.target.value)}
+                                style={{ maxWidth: 160 }}
+                              />
+                              <button
+                                type="button"
+                                className="workspace-btn"
+                                onClick={async () => {
+                                  try {
+                                    await api(`/studio/variants/${v.id}/approve`, {
+                                      method: "POST",
+                                      body: JSON.stringify({
+                                        account_label: variantAccountLabel || "个人账号发布",
+                                        confirm: true,
+                                      }),
+                                    });
+                                    await loadOutputBundle();
+                                  } catch (e) {
+                                    setError(message(e));
+                                  }
+                                }}
+                              >
+                                人工授权
+                              </button>
+                              {v.status === "approved" && (
+                                <button
+                                  type="button"
+                                  className="workspace-primary"
+                                  onClick={async () => {
+                                    await api(`/studio/variants/${v.id}/published-manually`, {
+                                      method: "POST",
+                                      body: JSON.stringify({ note: "已在创作区发布" }),
+                                    });
+                                    await loadOutputBundle();
+                                    updated();
+                                  }}
+                                >
+                                  标记已发布
+                                </button>
+                              )}
+                            </div>
+                          </article>
+                        ))}
+                        {variantPreview && (
+                          <div className="workspace-wechatpreview" style={{ marginTop: 10 }}>
+                            <div dangerouslySetInnerHTML={{ __html: variantPreview.safe_html }} />
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </section>
               )}
             </div>
           </main>
@@ -1615,7 +2146,7 @@ export function StudioWorkbench({
             }
           >
             <div className="studio-dockhead">
-              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <div className="studio-docktabs">
                 <button
                   type="button"
                   className={dockMode === "ai" ? "workspace-primary" : "workspace-btn"}
@@ -1628,31 +2159,110 @@ export function StudioWorkbench({
                   className={dockMode === "evidence" ? "workspace-primary" : "workspace-btn"}
                   onClick={() => setDockMode("evidence")}
                 >
-                  关联智库 ({dockRelated.length})
-                </button>
-              </div>
-              <div className="workspace-actions">
-                <button
-                  type="button"
-                  className="workspace-btn"
-                  onClick={openPrompts ?? openSettings}
-                  title="微调领域共创与审计提示词"
-                >
-                  领域提示词
+                  关联智库 ({boundRefs.length + filteredDockRelated.length})
                 </button>
                 <button
                   type="button"
-                  className="workspace-btn"
-                  onClick={openSettings}
-                  title="前往模型设置"
+                  className={dockMode === "figures" ? "workspace-primary" : "workspace-btn"}
+                  onClick={() => setDockMode("figures")}
+                  title="配图区：上传、点击或拖拽插入正文"
                 >
-                  <Settings size={14} />
+                  <ImageIcon size={14} /> 配图 ({figures.length})
                 </button>
               </div>
             </div>
 
             {dockMode === "evidence" && (
               <div className="studio-chat" style={{ padding: "10px 12px", overflowY: "auto", flex: 1 }}>
+                {boundRefs.length > 0 && (
+                  <div className="studio-refbox">
+                    <div className="studio-refbox-head">
+                      <strong>
+                        <BookmarkCheck size={14} /> 参考材料（带入创作平台）({boundRefs.length})
+                      </strong>
+                      <button
+                        type="button"
+                        className="v5-btn soft"
+                        style={{ padding: "2px 8px", fontSize: 11 }}
+                        onClick={() => {
+                          setPinnedRefs((prev) => {
+                            const next = [...prev];
+                            for (const ref of boundRefs) {
+                              if (next.length >= 6) break;
+                              if (!next.some((p) => p.target_type === ref.type && p.id === ref.id)) {
+                                next.push(toRelatedDoc(ref));
+                              }
+                            }
+                            return next;
+                          });
+                          setNotice(`已将参考材料钉选供 AI 共创参照（最多 6 篇）。`);
+                        }}
+                      >
+                        全部钉选供 AI
+                      </button>
+                    </div>
+                    {boundRefs.map((ref) => {
+                      const docObj = toRelatedDoc(ref);
+                      const isPinned = pinnedRefs.some(
+                        (p) => p.target_type === ref.type && p.id === ref.id,
+                      );
+                      const viewHref =
+                        ref.type === "knowledge_page"
+                          ? `#library/knowledge/${encodeURIComponent(ref.id)}`
+                          : `#library/materials/${encodeURIComponent(ref.id)}`;
+                      return (
+                        <div key={`${ref.type}:${ref.id}`} className="studio-refcard">
+                          <div className="studio-refcard-meta">
+                            <span className="v5-badge mica">
+                              {ref.type === "knowledge_page" ? "L2 知识页" : "原始资料"}
+                            </span>
+                            {ref.domain && <span>{ref.domain}</span>}
+                            {ref.visibility === "local_only" && <span>仅本机</span>}
+                          </div>
+                          <b className="studio-refcard-title">{ref.title}</b>
+                          {ref.excerpt && (
+                            <small className="studio-refcard-excerpt">{ref.excerpt}</small>
+                          )}
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                            <button
+                              type="button"
+                              className={`v5-btn ${isPinned ? "primary" : "soft"}`}
+                              style={{ padding: "3px 9px", fontSize: 11 }}
+                              onClick={() => togglePinned(docObj)}
+                            >
+                              {isPinned ? "已钉选供 AI 参考" : "钉选供 AI 参考"}
+                            </button>
+                            <button
+                              type="button"
+                              className="v5-btn"
+                              style={{ padding: "3px 9px", fontSize: 11 }}
+                              onClick={() =>
+                                void insertEvidenceCitation(
+                                  ref.type === "knowledge_page" ? "knowledge_page" : "item",
+                                  ref.id,
+                                  ref.title,
+                                  ref.excerpt || ref.title,
+                                  `${ref.domain || "智库"} · 带入创作平台`,
+                                )
+                              }
+                            >
+                              ＋ 插入引用
+                            </button>
+                            <a
+                              href={viewHref}
+                              className="v5-btn soft"
+                              style={{ padding: "3px 8px", fontSize: 11 }}
+                              title="跳转到智库查看原文"
+                            >
+                              <ExternalLink size={11} /> 原文
+                            </a>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
                 <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
                   <input
                     value={dockSearch}
@@ -1671,7 +2281,7 @@ export function StudioWorkbench({
                       background: "var(--v5-field)",
                       color: "var(--v5-text)",
                       padding: "5px 9px",
-                      fontSize: 12,
+                      fontSize: 12.5,
                     }}
                   />
                   <button
@@ -1684,13 +2294,13 @@ export function StudioWorkbench({
                   </button>
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, marginBottom: 8 }}>
-                  <span style={{ fontSize: 12, color: "var(--v5-muted)" }}>
-                    全库召回 {dockRelated.length} 篇强关联资料
+                  <span style={{ fontSize: 12.5, color: "var(--v5-muted)" }}>
+                    全库召回 {filteredDockRelated.length} 篇强关联资料
                   </span>
                   <button
                     type="button"
                     className="v5-btn primary"
-                    style={{ padding: "4px 10px", fontSize: 11.5 }}
+                    style={{ padding: "4px 10px", fontSize: 11 }}
                     disabled={deepHunting}
                     onClick={() => void huntOutputGaps()}
                   >
@@ -1700,7 +2310,7 @@ export function StudioWorkbench({
 
                 {deepFindings.filter((f) => f.status !== "dismissed").length > 0 && (
                   <div style={{ marginBottom: 10 }}>
-                    <strong style={{ fontSize: 12, color: "var(--v5-mica-strong)", display: "block", marginBottom: 6 }}>
+                    <strong style={{ fontSize: 12.5, color: "var(--v5-mica-strong)", display: "block", marginBottom: 6 }}>
                       本文定向深挖新证据 ({deepFindings.filter((f) => f.status !== "dismissed").length})
                     </strong>
                     {deepFindings
@@ -1719,7 +2329,7 @@ export function StudioWorkbench({
                               <button
                                 type="button"
                                 className="v5-btn primary"
-                                style={{ padding: "3px 9px", fontSize: 11.5 }}
+                                style={{ padding: "3px 9px", fontSize: 11 }}
                                 onClick={async () => {
                                   await api(`/deep-intel/${encodeURIComponent(f.id)}/keep`, { method: "POST", body: JSON.stringify({}) });
                                   setDeepFindings((prev) => prev.map((x) => (x.id === f.id ? { ...x, status: "kept" } : x)));
@@ -1732,7 +2342,7 @@ export function StudioWorkbench({
                             <button
                               type="button"
                               className="v5-btn"
-                              style={{ padding: "3px 9px", fontSize: 11.5 }}
+                              style={{ padding: "3px 9px", fontSize: 11 }}
                               onClick={() =>
                                 void insertEvidenceCitation(
                                   "signal_cluster",
@@ -1751,10 +2361,10 @@ export function StudioWorkbench({
                   </div>
                 )}
 
-                <strong style={{ fontSize: 12, color: "var(--v5-mica-strong)", display: "block", marginBottom: 6 }}>
-                  与当前草稿强关联的智库核心资料 ({dockRelated.length})
+                <strong style={{ fontSize: 12.5, color: "var(--v5-mica-strong)", display: "block", marginBottom: 6 }}>
+                  与当前草稿强关联的智库核心资料 ({filteredDockRelated.length})
                 </strong>
-                {dockRelated.map((d) => {
+                {filteredDockRelated.map((d) => {
                   const isPinned = pinnedRefs.some((p) => p.target_type === d.target_type && p.id === d.id);
                   return (
                     <div key={`${d.target_type}:${d.id}`} className="workspace-card" style={{ padding: "9px 11px", marginBottom: 8 }}>
@@ -1766,18 +2376,18 @@ export function StudioWorkbench({
                         <button
                           type="button"
                           className={`v5-btn ${isPinned ? "primary" : "soft"}`}
-                          style={{ padding: "3px 9px", fontSize: 11.5 }}
+                          style={{ padding: "3px 9px", fontSize: 11 }}
                           onClick={() => togglePinned(d)}
                         >
-                          {isPinned ? "✓ 已钉选供 AI 参考" : "📌 钉选供 AI 参考"}
+                          {isPinned ? "已钉选供 AI 参考" : "钉选供 AI 参考"}
                         </button>
                         <button
                           type="button"
                           className="v5-btn"
-                          style={{ padding: "3px 9px", fontSize: 11.5 }}
+                          style={{ padding: "3px 9px", fontSize: 11 }}
                           onClick={() =>
                             void insertEvidenceCitation(
-                              d.target_type === "knowledge_page" ? "knowledge_page" : "signal_cluster",
+                              d.target_type === "knowledge_page" ? "knowledge_page" : "item",
                               d.id,
                               d.title,
                               d.summary || d.title,
@@ -1794,7 +2404,7 @@ export function StudioWorkbench({
 
                 {dockSignals.length > 0 && (
                   <>
-                    <strong style={{ fontSize: 12, color: "var(--v5-mica-strong)", display: "block", margin: "12px 0 6px" }}>
+                    <strong style={{ fontSize: 12.5, color: "var(--v5-mica-strong)", display: "block", margin: "12px 0 6px" }}>
                       今日高价值信号
                     </strong>
                     {dockSignals.slice(0, 5).map((sig) => (
@@ -1806,7 +2416,7 @@ export function StudioWorkbench({
                         <button
                           type="button"
                           className="v5-btn soft"
-                          style={{ padding: "3px 9px", fontSize: 11.5 }}
+                          style={{ padding: "3px 9px", fontSize: 11 }}
                           onClick={() =>
                             void insertEvidenceCitation(
                               "signal_cluster",
@@ -1825,19 +2435,18 @@ export function StudioWorkbench({
                 )}
               </div>
             )}
-
-            {dockMode === "ai" && (
+{dockMode === "ai" && (
               <>
             {pinnedRefs.length > 0 && (
               <div className="v5-pinned-bar">
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-                  <small style={{ fontWeight: 700, color: "var(--v5-mica-strong)" }}>
+                  <small style={{ fontWeight: 600, color: "var(--v5-mica-strong)" }}>
                     已钉选 {pinnedRefs.length} 篇智库资料供 AI 参照写作
                   </small>
                   <button
                     type="button"
                     className="workspace-text"
-                    style={{ fontSize: 11.5, padding: 0 }}
+                    style={{ fontSize: 11, padding: 0 }}
                     onClick={() => setDockMode("evidence")}
                   >
                     增减资料
@@ -1875,36 +2484,6 @@ export function StudioWorkbench({
               >
                 一键改稿
               </button>
-            </div>
-
-            <div className="studio-modelbar">
-              <select
-                value={selectedModelUid}
-                onChange={(e) => setSelectedModelUid(e.target.value)}
-                aria-label="选择共创模型"
-              >
-                {poolModels.length === 0 ? (
-                  <option value="">尚未启用模型（点击右侧齿轮配置）</option>
-                ) : (
-                  poolModels.map((m) => (
-                    <option key={m.uid} value={m.uid}>
-                      {modelChoiceLabel(m, poolModels)}
-                      {m.is_private_boundary ? " [私有边界]" : ""}
-                    </option>
-                  ))
-                )}
-              </select>
-              <label
-                className="workspace-inlinecheck"
-                title="仅剥离人物画像中的私有约束字段；若文稿已绑定 local_only 资料则仍受 P01 硬拦截"
-              >
-                <input
-                  type="checkbox"
-                  checked={stripPrivate}
-                  onChange={(e) => setStripPrivate(e.target.checked)}
-                />
-                剥离人物私有约束后再发送
-              </label>
             </div>
 
             {selectedExcerpt && (
@@ -1980,7 +2559,7 @@ export function StudioWorkbench({
                           onClick={() => {
                             setBody(m.content);
                             setDirty(true);
-                            setCanvasTab("edit");
+                            setCanvasView("edit");
                           }}
                         >
                           设为草稿
@@ -2010,19 +2589,33 @@ export function StudioWorkbench({
                     : "与 AI 讨论观点、结构或润色段落（Ctrl+Enter 发送）..."
                 }
               />
-              <div className="workspace-actions">
+              <div className="studio-composerbar">
+                <select
+                  className="studio-composer-model"
+                  value={selectedModelUid}
+                  onChange={(e) => setSelectedModelUid(e.target.value)}
+                  aria-label="选择共创模型"
+                  title="选择本次创作讨论使用的模型"
+                >
+                  {poolModels.length === 0 ? (
+                    <option value="">尚未启用模型（请前往设置配置）</option>
+                  ) : (
+                    poolModels.map((m) => (
+                      <option key={m.uid} value={m.uid}>
+                        {modelChoiceLabel(m, poolModels)}
+                      </option>
+                    ))
+                  )}
+                </select>
                 <button
                   type="button"
-                  className="workspace-primary workspace-fill"
+                  className="workspace-primary"
                   disabled={chatBusy || !chatInput.trim()}
                   onClick={() => sendChat()}
+                  aria-label={chatBusy ? "生成中" : chatMode === "revise" ? "生成修订版" : "发送讨论"}
+                  title={chatBusy ? "生成中…" : chatMode === "revise" ? "生成修订版" : "发送讨论"}
                 >
-                  <Send size={14} />{" "}
-                  {chatBusy
-                    ? "生成中..."
-                    : chatMode === "revise"
-                      ? "生成修订版"
-                      : "发送讨论"}
+                  <Send size={14} aria-hidden="true" />
                 </button>
                 {chatMsgs.length > 0 && (
                   <button
@@ -2036,45 +2629,108 @@ export function StudioWorkbench({
               </div>
             </div>
 
-            <div className="studio-figstrip">
-              <div className="workspace-toolbar">
-                <small className="workspace-fill">拖入画布或点击插图 ({figures.length})</small>
-                <button
-                  type="button"
-                  className="workspace-btn"
-                  onClick={() => figImportRef.current?.click()}
-                >
-                  <ImagePlus size={13} /> 上传
-                </button>
-              </div>
-              <div className="studio-figstrip-list">
-                {figures.map((fig) => (
-                  <div
-                    key={fig.name}
-                    className="studio-figthumb"
-                    draggable
-                    onDragStart={(e) => {
-                      e.dataTransfer.setData(
-                        "application/x-mica-figure",
-                        `![${fig.name}](${fig.path})`,
-                      );
-                      e.dataTransfer.setData(
-                        "application/x-mica-figjson",
-                        JSON.stringify(fig),
-                      );
-                    }}
-                    onClick={() => insertAtCursor(`\n![${fig.name}](${fig.path})\n`)}
-                    title={`点击或拖拽插入 ${fig.name}`}
-                  >
-                    <img src={fig.path} alt={fig.name} />
-                    <span>{fig.name}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
               </>
             )}
-          </aside>
+
+            {dockMode === "figures" && (
+              <div className="studio-dock-figures">
+                <div className="studio-figsubtabs" role="tablist" aria-label="配图来源">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={figTab === "own"}
+                    className={figTab === "own" ? "active" : ""}
+                    onClick={() => setFigTab("own")}
+                  >
+                    本篇配图 ({figures.length})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={figTab === "shared"}
+                    className={figTab === "shared" ? "active" : ""}
+                    onClick={() => setFigTab("shared")}
+                    title="跨文章复用的公共配图，按分组管理"
+                  >
+                    公共图库
+                  </button>
+                </div>
+
+                {figTab === "own" ? (
+                  <>
+                    <div className="workspace-toolbar">
+                      <small className="workspace-fill">
+                        点击插图到光标处；或拖拽到正文段落间插入
+                      </small>
+                      <button
+                        type="button"
+                        className="workspace-btn"
+                        onClick={() => figImportRef.current?.click()}
+                      >
+                        <ImagePlus size={13} /> 上传
+                      </button>
+                    </div>
+                    <div className="studio-figstrip-list" style={{ overflowY: "auto" }}>
+                      {figures.length === 0 ? (
+                        <p className="workspace-note" style={{ margin: 8 }}>
+                          暂无配图。点击「上传」或直接在正文 Ctrl+V 粘贴截图。专属本文的图放这里，通用图示可放到「公共图库」复用。
+                        </p>
+                      ) : (
+                        figures.map((fig) => (
+                          <div
+                            key={fig.name}
+                            className="studio-figthumb"
+                            draggable
+                            onDragStart={(e) => {
+                              e.dataTransfer.setData(
+                                "application/x-mica-figure",
+                                `![${fig.name}](${fig.path})`,
+                              );
+                              e.dataTransfer.setData(
+                                "application/x-mica-figjson",
+                                JSON.stringify(fig),
+                              );
+                            }}
+                            onClick={() => insertAtCursor(`\n![${fig.name}](${fig.path})\n`)}
+                            title={`点击插入到光标处，或拖拽到正文段落间 ${fig.name}`}
+                          >
+                            <img src={fig.path} alt={fig.name} />
+                            <span>{fig.name}</span>
+                            <button
+                              type="button"
+                              className="workspace-btn"
+                              style={{ padding: "1px 7px", fontSize: 11 }}
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                await api(
+                                  `/outputs/${encodeURIComponent(outputId)}/figures/${encodeURIComponent(fig.name)}`,
+                                  { method: "DELETE" },
+                                );
+                                setFigures((prev) => prev.filter((x) => x.name !== fig.name));
+                              }}
+                            >
+                              删除
+                            </button>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <SharedFigureLibrary
+                    onInsert={(md) => {
+                      insertAtCursor(md);
+                      setCanvasView("edit");
+                      setNotice("已插入公共图库配图。");
+                    }}
+                    onNotice={(text) => setNotice(text)}
+                  />
+                )}
+              </div>
+            )}
+
+
+                      </aside>
         </div>
       </div>
 
@@ -2172,7 +2828,7 @@ export function StudioWorkbench({
                   setWxBusy(true);
                   setError("");
                   try {
-                    const pushed = await api<{ media_id: string; pushed_at: string }>(
+                    const pushed = await api<{ media_id: string; pushed_at: string; wechat_draft?: OutputBrief["wechat_draft"] }>(
                       `/outputs/${encodeURIComponent(outputId)}/wechat-draft`,
                       {
                         method: "POST",
@@ -2188,6 +2844,12 @@ export function StudioWorkbench({
                       },
                     );
                     setWxResult(pushed);
+                    if (pushed.wechat_draft) {
+                      setBrief((prev) =>
+                        prev ? { ...prev, wechat_draft: pushed.wechat_draft } : prev,
+                      );
+                    }
+                    updated();
                   } catch (err) {
                     setError(message(err));
                   } finally {

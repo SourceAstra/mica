@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Iterator
 
 from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.settings import SettingsStore
@@ -65,7 +65,7 @@ class DocumentReaderService:
             )
 
     def list_chat(self, target_type: str, target_id: str) -> list[dict[str, Any]]:
-        if target_type not in ("item", "knowledge_page"):
+        if target_type not in ("candidate", "item", "knowledge_page"):
             raise WorkspaceError("伴读目标类型无效", 422)
         with self.workspace.connection() as db:
             rows = db.execute(
@@ -75,7 +75,7 @@ class DocumentReaderService:
         return [dict(r) for r in rows]
 
     def clear_chat(self, target_type: str, target_id: str) -> dict[str, Any]:
-        if target_type not in ("item", "knowledge_page"):
+        if target_type not in ("candidate", "item", "knowledge_page"):
             raise WorkspaceError("伴读目标类型无效", 422)
         with self.workspace.connection(write=True) as db:
             db.execute(
@@ -85,6 +85,32 @@ class DocumentReaderService:
         return {"cleared": True}
 
     def _load_context(self, target_type: str, target_id: str) -> dict[str, Any]:
+        if target_type == "candidate":
+            from mica.knowledge.reading_sources import ReadingSources
+
+            rs = ReadingSources(self.workspace)
+            cand = rs.candidate(target_id)
+            captured = rs.captured_candidate(target_id)
+            body = ""
+            if captured:
+                try:
+                    body = self.workspace.read_object(captured.text_hash).decode("utf-8", errors="replace").strip()
+                except WorkspaceError:
+                    body = ""
+            if not body:
+                body = cand.excerpt
+            with self.workspace.connection() as db:
+                row = db.execute(
+                    "SELECT s.domain FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id WHERE c.id=?",
+                    (target_id,),
+                ).fetchone()
+            return {
+                "title": cand.title or target_id,
+                "domain": row["domain"] if row else "",
+                "visibility": "public_source",
+                "conditions": "",
+                "body_text": body[:28000],
+            }
         if target_type == "item":
             doc = self.workspace.get_item(target_id)
             item = doc["item"]
@@ -116,17 +142,16 @@ class DocumentReaderService:
             "body_text": "\n".join(p for p in parts if p)[:25000],
         }
 
-    def ask(
+    def _prepare_ask(
         self,
         target_type: str,
         target_id: str,
         *,
         message: str = "",
         preset: str = "",
-        model_uid: str = "",
         active_profile: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        if target_type not in ("item", "knowledge_page"):
+    ) -> tuple[str, str, list[dict[str, str]], bool]:
+        if target_type not in ("candidate", "item", "knowledge_page"):
             raise WorkspaceError("伴读目标类型无效", 422)
         user_display = message.strip()
         prompt_text = user_display
@@ -163,14 +188,17 @@ class DocumentReaderService:
             if m["role"] in ("user", "assistant")
         ]
         messages.append({"role": "user", "content": prompt_text})
+        return user_display, system_prompt, messages, has_local_only
 
-        res = self.settings.invoke_pool_model(
-            model_uid=model_uid,
-            system=system_prompt,
-            messages=messages,
-            has_local_only=has_local_only,
-        )
-
+    def _save_chat_turn(
+        self,
+        target_type: str,
+        target_id: str,
+        user_display: str,
+        reply: str,
+        model_uid: str,
+        duration_ms: int,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         user_msg = {
             "id": _id(),
             "target_type": target_type,
@@ -186,9 +214,9 @@ class DocumentReaderService:
             "target_type": target_type,
             "target_id": target_id,
             "role": "assistant",
-            "content": res["reply"],
-            "model": res["model_uid"],
-            "duration_ms": res["duration_ms"],
+            "content": reply,
+            "model": model_uid,
+            "duration_ms": duration_ms,
             "created_at": _now(),
         }
         with self.workspace.connection(write=True) as db:
@@ -206,9 +234,78 @@ class DocumentReaderService:
                         msg["created_at"],
                     ),
                 )
+        return user_msg, assistant_msg
+
+    def ask(
+        self,
+        target_type: str,
+        target_id: str,
+        *,
+        message: str = "",
+        preset: str = "",
+        model_uid: str = "",
+        active_profile: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        user_display, system_prompt, messages, has_local_only = self._prepare_ask(
+            target_type, target_id, message=message, preset=preset, active_profile=active_profile
+        )
+        res = self.settings.invoke_pool_model(
+            app="reading",
+            model_uid=model_uid,
+            system=system_prompt,
+            messages=messages,
+            has_local_only=has_local_only,
+        )
+        user_msg, assistant_msg = self._save_chat_turn(
+            target_type, target_id, user_display, res["reply"], res["model_uid"], res["duration_ms"]
+        )
         return {
             "user_message": user_msg,
             "assistant_message": assistant_msg,
             "model_uid": res["model_uid"],
             "duration_ms": res["duration_ms"],
+        }
+
+    def stream_ask(
+        self,
+        target_type: str,
+        target_id: str,
+        *,
+        message: str = "",
+        preset: str = "",
+        model_uid: str = "",
+        active_profile: dict[str, Any] | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        user_display, system_prompt, messages, has_local_only = self._prepare_ask(
+            target_type, target_id, message=message, preset=preset, active_profile=active_profile
+        )
+        active_model = model_uid
+        reply = ""
+        duration_ms = 0
+        for ev in self.settings.stream_pool_model(
+            app="reading",
+            model_uid=model_uid,
+            strict_model=bool(model_uid),
+            system=system_prompt,
+            messages=messages,
+            has_local_only=has_local_only,
+        ):
+            if ev["type"] == "start":
+                active_model = ev["model_uid"]
+                yield {"type": "meta", "model_uid": active_model, "user_display": user_display}
+            elif ev["type"] == "delta":
+                yield {"type": "delta", "text": ev["text"]}
+            elif ev["type"] == "done":
+                reply = ev["reply"]
+                active_model = ev["model_uid"]
+                duration_ms = ev["duration_ms"]
+        user_msg, assistant_msg = self._save_chat_turn(
+            target_type, target_id, user_display, reply, active_model, duration_ms
+        )
+        yield {
+            "type": "done",
+            "user_message": user_msg,
+            "assistant_message": assistant_msg,
+            "model_uid": active_model,
+            "duration_ms": duration_ms,
         }

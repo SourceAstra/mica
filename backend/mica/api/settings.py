@@ -1,6 +1,7 @@
 """模型、搜索、二元自治模式与自动处理日志接口。"""
 
 import asyncio
+import sys
 
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
@@ -10,6 +11,7 @@ from starlette.routing import Route
 from mica.api.workspace import WORKSPACE_API, _field, _object_body
 from mica.knowledge import worker_settings
 from mica.knowledge.wechat_mp import WeChatMPClient
+from mica.knowledge.workspace import WorkspaceError
 
 
 async def model_setting(request: Request) -> JSONResponse:
@@ -40,6 +42,13 @@ async def budgets_setting(request: Request) -> JSONResponse:
     if request.method == "GET":
         return JSONResponse(await run_in_threadpool(store.get_budgets))
     return JSONResponse(await run_in_threadpool(store.update_budgets, await _object_body(request)))
+
+
+async def model_usage(request: Request) -> JSONResponse:
+    days = request.query_params.get("days", "1")
+    if days not in ("1", "7", "30"):
+        raise WorkspaceError("请选择今天、近 7 天或近 30 天", 422)
+    return JSONResponse(await run_in_threadpool(request.app.state.settings.model_usage_summary, int(days)))
 
 
 async def workers_setting(request: Request) -> JSONResponse:
@@ -233,17 +242,166 @@ async def test_wechat_setting(request: Request) -> JSONResponse:
     return JSONResponse(await run_in_threadpool(_run))
 
 
+async def studio_channels_setting(request: Request) -> JSONResponse:
+    store = request.app.state.settings
+    if request.method == "GET":
+        return JSONResponse(await run_in_threadpool(store.get_studio_channels))
+    body = await _object_body(request)
+    return JSONResponse(await run_in_threadpool(store.update_studio_channels, body))
+
+
+async def notebooklm_connection(request: Request) -> JSONResponse:
+    """检测 NotebookLM CLI 的安装与 Google 登录状态（调用 `notebooklm auth check --json`）。
+
+    只做只读诊断，不触发登录。面向新用户按三步引导：
+      ① 安装 CLI        pip install "notebooklm-py[browser]"
+      ② 安装浏览器内核  playwright install chromium
+      ③ 登录 Google     notebooklm login   （弹浏览器点登录，默认等 5 分钟）
+    Mica 是本机 Web 服务，不能代跑 ③（需要 GUI 交互且会阻塞数分钟），只能检测并引导。
+    """
+    import shutil
+    import subprocess
+
+    # CLI 的 login 子命令用 Playwright 拉浏览器；缺它是最常见的"装了 CLI 却登不上"的坑
+    PROBE_BROWSER_DEPS = (
+        "import playwright.sync_api; "
+        "from playwright.sync_api import sync_playwright; "
+        "p = sync_playwright().start(); "
+        "b = p.chromium.launch(headless=True); b.close(); p.stop()"
+    )
+
+    def _run() -> dict:
+        cfg = request.app.state.settings.get_studio_channels()
+        cli = cfg.get("ppt_cli_path") or shutil.which("notebooklm") or ""
+        out: dict = {
+            "cli_found": bool(cli),
+            "cli_path": cli,
+            "cli_version": "",
+            "browser_ready": False,
+            "browser_hint": "",
+            "logged_in": False,
+            "account": "",
+            "cookie_expires_at": "",
+            "auth_source": "",
+            "profile": "",
+            "status": "cli_missing",
+            "hint": "",
+            "steps": [],
+            "next_step": "",
+        }
+
+        def _steps() -> None:
+            """按三步向导生成每一步的状态，供前端渲染清单。"""
+            s1 = {
+                "id": "install_cli",
+                "title": "安装 NotebookLM CLI",
+                "cmd": 'pip install "notebooklm-py[browser]"',
+                "done": out["cli_found"],
+                "note": "需要 Python 3.10+。[browser] 额外装上登录用的 Playwright。",
+            }
+            # 浏览器内核只在"登录那一刻"需要。已经登录过就无需再装，
+            # 否则会把一台已能用 PPT 的机器误判成"第②步未完成"。
+            s2 = {
+                "id": "install_browser",
+                "title": "安装浏览器内核（登录时弹窗用）",
+                "cmd": "playwright install chromium",
+                "done": bool(out["cli_found"] and (out["browser_ready"] or out["logged_in"])),
+                "note": "只需一次，约 150 MB。已有 Chrome/Edge 的机器可跳过，登录时加 --browser chrome。",
+            }
+            s3 = {
+                "id": "login",
+                "title": "登录 Google 账号",
+                "cmd": "notebooklm login",
+                "done": bool(out["logged_in"]),
+                "note": "会弹出浏览器窗口，用你的 Google 账号登录一次即可；之后凭据自动保存在 ~/.notebooklm/ 并自动刷新，本机永久免登录。",
+            }
+            out["steps"] = [s1, s2, s3]
+            # 当前应做的那一步（前端用它高亮）
+            out["next_step"] = next((x["id"] for x in out["steps"] if not x["done"]), "")
+
+        if not cli:
+            out["hint"] = "未检测到 notebooklm 命令，请先完成第 ① 步安装。"
+            _steps()
+            return out
+        try:
+            ver = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=15)
+            out["cli_version"] = (ver.stdout or ver.stderr or "").strip()[:60]
+        except (OSError, subprocess.SubprocessError):
+            pass
+        # 探测 Playwright + Chromium 是否就绪。用 Mica 后端自己的解释器探测：
+        # 新用户通常把 CLI 和 Mica 装在同一 Python 环境；这只是提示，不是硬门禁。
+        try:
+            probe = subprocess.run(
+                [sys.executable, "-c", PROBE_BROWSER_DEPS],
+                capture_output=True, text=True, timeout=40,
+            )
+            out["browser_ready"] = probe.returncode == 0
+            if probe.returncode != 0:
+                err = (probe.stderr or probe.stdout or "").strip()
+                if "No module named" in err and "playwright" in err:
+                    out["browser_hint"] = "未安装 Playwright：请执行第 ① 步的完整命令（带 [browser]）"
+                elif "Executable doesn't exist" in err or "playwright install" in err:
+                    out["browser_hint"] = "Chromium 内核未安装：请执行第 ② 步"
+                else:
+                    out["browser_hint"] = err[-200:] or "浏览器依赖未就绪"
+        except (OSError, subprocess.SubprocessError):
+            out["browser_ready"] = False
+            out["browser_hint"] = "浏览器依赖检测失败，请手动执行第 ② 步"
+        try:
+            proc = subprocess.run(
+                [cli, "auth", "check", "--json"], capture_output=True, text=True, timeout=60
+            )
+        except subprocess.TimeoutExpired:
+            out["status"] = "timeout"
+            out["hint"] = "检测超时，请稍后重试"
+            _steps()
+            return out
+        except (OSError, subprocess.SubprocessError) as exc:
+            out["status"] = "error"
+            out["hint"] = f"CLI 执行失败：{str(exc)[:160]}"
+            _steps()
+            return out
+        import json as _json
+
+        try:
+            data = _json.loads(proc.stdout or "{}")
+        except ValueError:
+            data = {}
+        checks = data.get("checks") or {}
+        psidts = data.get("psidts") or {}
+        logged_in = bool(checks.get("storage_exists") and checks.get("cookies_present"))
+        out.update(
+            {
+                "logged_in": logged_in,
+                "account": str((data.get("account") or {}).get("email") or ""),
+                "cookie_expires_at": str(psidts.get("expires_at") or ""),
+                "auth_source": str((data.get("details") or {}).get("auth_source") or ""),
+                "profile": str(data.get("profile") or "default"),
+                "status": "ok" if logged_in else "not_logged_in",
+            }
+        )
+        if not logged_in:
+            out["hint"] = "尚未登录：请在终端运行第 ③ 步命令，弹出的浏览器里用 Google 账号登录一次。"
+        _steps()
+        return out
+
+    return JSONResponse(await run_in_threadpool(_run))
+
+
 def settings_routes() -> list[Route]:
     return [
         Route(f"{WORKSPACE_API}/settings/output-language", output_language_setting, methods=["GET", "PUT"]),
         Route(f"{WORKSPACE_API}/settings/model", model_setting, methods=["GET", "PUT"]),
         Route(f"{WORKSPACE_API}/settings/search", search_setting, methods=["GET", "PUT"]),
         Route(f"{WORKSPACE_API}/settings/budgets", budgets_setting, methods=["GET", "PUT"]),
+        Route(f"{WORKSPACE_API}/settings/model-usage", model_usage, methods=["GET"]),
         Route(f"{WORKSPACE_API}/settings/workers", workers_setting, methods=["GET", "PUT"]),
         Route(f"{WORKSPACE_API}/settings/discovery", discovery_setting, methods=["GET", "PUT"]),
         Route(f"{WORKSPACE_API}/settings/prompts", domain_prompts_setting, methods=["GET", "PUT"]),
         Route(f"{WORKSPACE_API}/settings/wechat", wechat_setting, methods=["GET", "PUT"]),
         Route(f"{WORKSPACE_API}/settings/wechat/test", test_wechat_setting, methods=["POST"]),
+        Route(f"{WORKSPACE_API}/settings/studio-channels", studio_channels_setting, methods=["GET", "PUT"]),
+        Route(f"{WORKSPACE_API}/settings/notebooklm/connection", notebooklm_connection, methods=["GET"]),
         Route(
             f"{WORKSPACE_API}/settings/prompts/generate",
             generate_domain_prompts_endpoint,

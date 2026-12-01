@@ -33,3 +33,6 @@ frontend/.deploy-build.*/
 *.log
 /*.png
 .DS_Store
+
+# ---- 旧构建快照 ----
+frontend/build.prev-*/

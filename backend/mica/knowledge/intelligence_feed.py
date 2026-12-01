@@ -8,6 +8,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .discovery_papers import arxiv_id, paper_state
 from .intelligence import BRIEF_READY_SQL
 from .output_language import read_value as read_output_language
 from .workspace import WorkspaceError
@@ -218,7 +219,9 @@ def read_intelligence_feed(
     ).fetchall()))
     rows = db.execute(
         _ENTRIES + """
-        SELECT * FROM ranked WHERE position=1
+        SELECT ranked.*, p.source_hash AS paper_hash, p.item_id AS paper_item_id
+        FROM ranked LEFT JOIN paper_downloads p ON p.candidate_id=ranked.id
+        WHERE position=1
           AND (:status='all'
                OR (:status='unprocessed' AND reader_view IN ('pending','needs_excerpt'))
                OR (:status='current' AND status<>'filtered')
@@ -273,6 +276,9 @@ def read_intelligence_feed(
         entry["brief"] = brief
         entry["analysis"] = _build_analysis(view, entry.get("model_uid") or "", brief, score_meta)
         entry["signal"] = signal_by_candidate.get(entry["id"])
+        paper_hash = entry.pop("paper_hash")
+        paper_item_id = entry.pop("paper_item_id")
+        entry["paper"] = paper_state(entry["id"], paper_hash, paper_item_id) if arxiv_id(entry["url"]) else None
         attempts = entry.pop("excerpt_attempts")
         attempt = {
             "attempts": attempts,

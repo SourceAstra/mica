@@ -9,7 +9,10 @@ import {
   FileUp,
   GitCompare,
   Layers,
+  ListTree,
   MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
   Search,
   Sparkles,
   Tag,
@@ -26,7 +29,6 @@ import type {
   ColumnSubtopic,
   Item,
   KnowledgeEntry,
-  Output,
   UnifiedVaultDoc,
   UserNote,
   VaultTopicCluster,
@@ -38,6 +40,7 @@ type KindFilter = "all" | "l3" | "l2" | "pdf" | "doc" | "note";
 type ColumnEntry = {
   key: string;
   id: string;
+  groupId: string;
   entryType: "knowledge_page" | "item" | "note";
   kind: Exclude<KindFilter, "all">;
   title: string;
@@ -75,8 +78,8 @@ function entryKind(doc: UnifiedVaultDoc): Exclude<KindFilter, "all" | "note"> {
 }
 
 function entryBadge(entry: ColumnEntry): { label: string; tone: string } {
-  if (entry.kind === "l3") return { label: "✓ L3 权威", tone: "solid-mica" };
-  if (entry.kind === "l2") return { label: "✦ L2 锚定", tone: "mica" };
+  if (entry.kind === "l3") return { label: "L3 权威", tone: "solid-mica" };
+  if (entry.kind === "l2") return { label: "L2 锚定", tone: "mica" };
   if (entry.kind === "pdf") return { label: "PDF", tone: "info" };
   if (entry.kind === "note") return { label: "笔记", tone: "neutral" };
   return { label: "文档", tone: "neutral" };
@@ -91,9 +94,7 @@ export function ColumnWorkbench({
   onImport,
   onOpenKnowledge,
   onOpenItemId,
-  onOpenOutput,
   onSynthesizeSubtopic,
-  onSynthesizeSelected,
   onSynthesizeWithTheme,
   onCompareSelected,
   onChanged,
@@ -106,9 +107,7 @@ export function ColumnWorkbench({
   onImport: () => void;
   onOpenKnowledge: (id: string) => void;
   onOpenItemId: (id: string) => void;
-  onOpenOutput: (output: Output) => void;
   onSynthesizeSubtopic: (sub: ColumnSubtopic) => void;
-  onSynthesizeSelected: (pageIds: string[], itemIds: string[], defaultTitle: string) => void;
   onSynthesizeWithTheme: (payload: ThemeSynthesisPayload) => void;
   onCompareSelected: (pageIds: string[]) => void;
   onChanged: () => void;
@@ -117,6 +116,9 @@ export function ColumnWorkbench({
   const [kindFilter, setKindFilter] = useState<KindFilter>("all");
   const [filterQuery, setFilterQuery] = useState("");
   const [docs, setDocs] = useState<UnifiedVaultDoc[]>([]);
+  const [itemGroups, setItemGroups] = useState<{ id: string; name: string; count: number }[]>([]);
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
+  const [groupBusy, setGroupBusy] = useState(false);
   const [notes, setNotes] = useState<UserNote[]>([]);
   const [listBusy, setListBusy] = useState(false);
   const [listError, setListError] = useState("");
@@ -129,7 +131,10 @@ export function ColumnWorkbench({
   const [rightDock, setRightDock] = useState<"none" | "related" | "reader">(() =>
     typeof window !== "undefined" && window.innerWidth >= 1220 ? "related" : "none",
   );
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [mobileReaderOpen, setMobileReaderOpen] = useState(false);
+  // 伴读模式自动收起左边栏时记录来源；手动展开/收起后清掉，避免切回时误恢复。
+  const autoHiddenLeftRef = useRef(false);
 
   const [docCache, setDocCache] = useState<Record<string, CachedDetail>>({});
   const [loadingKey, setLoadingKey] = useState("");
@@ -152,6 +157,19 @@ export function ColumnWorkbench({
     setMobileReaderOpen(false);
   }, [domain]);
 
+  // 伴读模式时左边栏自动隐藏（阅读器+伴读双栏时腾出正文宽度）；切回关联/关闭时自动恢复。
+  useEffect(() => {
+    if (rightDock === "reader") {
+      setLeftCollapsed((cur) => {
+        if (!cur) autoHiddenLeftRef.current = true;
+        return true;
+      });
+    } else if (autoHiddenLeftRef.current) {
+      autoHiddenLeftRef.current = false;
+      setLeftCollapsed(false);
+    }
+  }, [rightDock]);
+
   useEffect(() => {
     const controller = new AbortController();
     setListBusy(true);
@@ -166,13 +184,17 @@ export function ColumnWorkbench({
       api<{ documents: UnifiedVaultDoc[] }>(`/library/unified?${qs.toString()}`, {
         signal: controller.signal,
       }),
+      api<{ groups: { id: string; name: string; count: number }[] }>("/library/item-groups", {
+        signal: controller.signal,
+      }).catch(() => ({ groups: [] })),
       api<{ notes: UserNote[] }>(`/notes?domain=${encodeURIComponent(domain)}`, {
         signal: controller.signal,
       }).catch(() => ({ notes: [] as UserNote[] })),
     ])
-      .then(([u, n]) => {
+      .then(([u, g, n]) => {
         if (controller.signal.aborted) return;
         setDocs(u.documents || []);
+        setItemGroups(g.groups || []);
         setNotes(n.notes || []);
       })
       .catch((e) => {
@@ -188,6 +210,7 @@ export function ColumnWorkbench({
     const docEntries: ColumnEntry[] = docs.map((d) => ({
       key: `${d.target_type}:${d.id}`,
       id: d.id,
+      groupId: d.group_id || "",
       entryType: d.target_type,
       kind: entryKind(d),
       title: d.title,
@@ -203,6 +226,7 @@ export function ColumnWorkbench({
     const noteEntries: ColumnEntry[] = notes.map((n) => ({
       key: `note:${n.id}`,
       id: n.id,
+      groupId: "",
       entryType: "note",
       kind: "note",
       title: n.title,
@@ -323,9 +347,14 @@ export function ColumnWorkbench({
     return () => controller.abort();
   }, [selectedEntry, docCache]);
 
+  const entryIsPdf = (entry: ColumnEntry) =>
+    entry.entryType === "item" &&
+    isPdfDoc(entry.filename, entry.media_type);
+
   const selectEntry = (entry: ColumnEntry) => {
     setSelectedKey(entry.key);
-    setReadMode("rich");
+    // PDF 资料默认直接显示原稿，其余默认排版阅读。
+    setReadMode(entryIsPdf(entry) ? "pdf_embed" : "rich");
     setDocError("");
     setMobileReaderOpen(true);
   };
@@ -339,9 +368,151 @@ export function ColumnWorkbench({
   const checkedPageIds = checkedKeys
     .filter((k) => k.startsWith("knowledge_page:"))
     .map((k) => k.slice("knowledge_page:".length));
-  const checkedItemIds = checkedKeys
-    .filter((k) => k.startsWith("item:"))
-    .map((k) => k.slice("item:".length));
+
+  const reloadGroups = async () => {
+    const g = await api<{ groups: { id: string; name: string; count: number }[] }>(
+      "/library/item-groups",
+    ).catch(() => null);
+    if (g) setItemGroups(g.groups || []);
+  };
+
+  const createGroup = async () => {
+    const name = window.prompt("新分组名称：")?.trim();
+    if (!name) return;
+    setGroupBusy(true);
+    try {
+      await api("/library/item-groups", { method: "POST", body: JSON.stringify({ name }) });
+      await reloadGroups();
+    } catch (e) {
+      setDocError(message(e));
+    } finally {
+      setGroupBusy(false);
+    }
+  };
+
+  const renameGroup = async (gid: string, cur: string) => {
+    const name = window.prompt("修改分组名称：", cur)?.trim();
+    if (!name || name === cur) return;
+    setGroupBusy(true);
+    try {
+      await api(`/library/item-groups/${encodeURIComponent(gid)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name }),
+      });
+      await reloadGroups();
+    } catch (e) {
+      setDocError(message(e));
+    } finally {
+      setGroupBusy(false);
+    }
+  };
+
+  const deleteGroup = async (gid: string, name: string) => {
+    if (!window.confirm(`删除分组「${name}」？组内资料将移回未分组，不会被删除。`)) return;
+    setGroupBusy(true);
+    try {
+      await api(`/library/item-groups/${encodeURIComponent(gid)}`, {
+        method: "DELETE",
+        body: "{}",
+      });
+      setDocs((prev) => prev.map((d) => (d.group_id === gid ? { ...d, group_id: "" } : d)));
+      await reloadGroups();
+    } catch (e) {
+      setDocError(message(e));
+    } finally {
+      setGroupBusy(false);
+    }
+  };
+
+  const moveEntryGroup = async (entry: ColumnEntry, groupId: string) => {
+    const itemId =
+      entry.entryType === "item" ? entry.id : entry.doc?.source_item_id || "";
+    if (!itemId) return;
+    try {
+      await api(`/library/items/${encodeURIComponent(itemId)}/group`, {
+        method: "PUT",
+        body: JSON.stringify({ group_id: groupId }),
+      });
+      setDocs((prev) =>
+        prev.map((d) =>
+          d.id === itemId || d.source_item_id === itemId ? { ...d, group_id: groupId } : d,
+        ),
+      );
+      await reloadGroups();
+    } catch (e) {
+      setDocError(message(e));
+    }
+  };
+
+  const renameEntryTitle = async (entry: ColumnEntry) => {
+    if (entry.entryType !== "item") return;
+    const title = window.prompt("修改资料标题：", entry.title)?.trim();
+    if (!title || title === entry.title) return;
+    try {
+      await api(`/library/items/${encodeURIComponent(entry.id)}/title`, {
+        method: "PUT",
+        body: JSON.stringify({ title }),
+      });
+      setDocs((prev) => prev.map((d) => (d.id === entry.id ? { ...d, title } : d)));
+    } catch (e) {
+      setDocError(message(e));
+    }
+  };
+
+  const selectableKeys = () =>
+    filteredEntries.filter((e) => e.entryType !== "note").map((e) => e.key);
+
+  const selectAllEntries = () => {
+    setCheckedKeys((prev) => Array.from(new Set([...prev, ...selectableKeys()])));
+  };
+
+  const invertSelection = () => {
+    const targets = new Set(selectableKeys());
+    setCheckedKeys((prev) => {
+      const kept = prev.filter((k) => !targets.has(k));
+      const inverted = selectableKeys().filter((k) => !prev.includes(k));
+      return [...kept, ...inverted];
+    });
+  };
+
+  const deleteCheckedEntries = async () => {
+    const targets = allEntries.filter(
+      (e) => e.entryType !== "note" && checkedKeys.includes(e.key),
+    );
+    if (!targets.length) return;
+    if (
+      !window.confirm(
+        `确定删除所选 ${targets.length} 份资料？该操作会连同其知识页/配图一并移除，不可恢复。`,
+      )
+    )
+      return;
+    setGroupBusy(true);
+    setDocError("");
+    let done = 0;
+    for (const target of targets) {
+      try {
+        if (target.entryType === "knowledge_page") {
+          await api(`/knowledge/${encodeURIComponent(target.id)}?delete_source=1`, {
+            method: "DELETE",
+          });
+        } else {
+          await api(`/library/${encodeURIComponent(target.id)}`, { method: "DELETE" });
+        }
+        done += 1;
+        setDocs((prev) =>
+          prev.filter((d) => `${d.target_type}:${d.id}` !== target.key),
+        );
+      } catch (e) {
+        setDocError(message(e));
+      }
+    }
+    setCheckedKeys([]);
+    setGroupBusy(false);
+    if (done) {
+      onChanged();
+      await reloadGroups();
+    }
+  };
 
   const confirmDeleteEntry = async () => {
     if (!deleteTarget || deletingKey || deleteTarget.entryType === "note") return;
@@ -488,19 +659,6 @@ export function ColumnWorkbench({
           </button>
           {checkedKeys.length >= 1 ? (
             <>
-              <button
-                type="button"
-                className="v5-btn primary"
-                onClick={() =>
-                  onSynthesizeSelected(
-                    checkedPageIds,
-                    checkedItemIds,
-                    `${domain}核心资料融合技术分析`,
-                  )
-                }
-              >
-                <Sparkles size={14} aria-hidden="true" /> 融合已选 ({checkedKeys.length})
-              </button>
               {checkedPageIds.length >= 2 && (
                 <button
                   type="button"
@@ -518,17 +676,7 @@ export function ColumnWorkbench({
                 清空
               </button>
             </>
-          ) : (
-            subtopics.length > 0 && (
-              <button
-                type="button"
-                className="v5-btn primary"
-                onClick={() => onSynthesizeSubtopic(subtopics[0])}
-              >
-                <Sparkles size={14} aria-hidden="true" /> 融合写技术文档
-              </button>
-            )
-          )}
+          ) : null}
         </div>
       </header>
 
@@ -579,9 +727,43 @@ export function ColumnWorkbench({
 
       {/* 主体双栏 */}
       <div className="v5-colwb-split">
-        {/* ② 左栏：固定搜索过滤 + 独立滚动目录 */}
+        {/* ② 左栏：固定搜索过滤 + 独立滚动目录（可收起成窄轨） */}
+        {leftCollapsed ? (
+          <aside className="v5-colwb-siderail" aria-label="资料目录已收起">
+            <button
+              type="button"
+              className="v5-colwb-railexpand"
+              aria-label="展开资料目录"
+              title="展开资料目录"
+              onClick={() => {
+                autoHiddenLeftRef.current = false;
+                setLeftCollapsed(false);
+              }}
+            >
+              <PanelLeftOpen size={16} aria-hidden="true" />
+            </button>
+            <span className="v5-colwb-railtext">资料目录</span>
+          </aside>
+        ) : (
         <aside className="v5-colwb-sidebar" aria-label="专栏资料目录">
           <div className="v5-colwb-sidehead">
+            <div className="v5-colwb-sideheadtop">
+              <span className="v5-colwb-sideheadtitle">
+                <ListTree size={13} aria-hidden="true" /> 资料目录
+              </span>
+              <button
+                type="button"
+                className="v5-colwb-sidecollapse"
+                aria-label="收起资料目录"
+                title="收起资料目录（伴读模式会自动收起）"
+                onClick={() => {
+                  autoHiddenLeftRef.current = false;
+                  setLeftCollapsed(true);
+                }}
+              >
+                <PanelLeftClose size={15} aria-hidden="true" />
+              </button>
+            </div>
             {focusedSubtopic && (
               <div className="v5-colwb-focusbar">
                 <span>聚焦：{focusedSubtopic.title}</span>
@@ -616,7 +798,44 @@ export function ColumnWorkbench({
             </label>
 
             <div className="v5-colwb-filterrow">
-              <div className="v5-colwb-filters">
+              <div className="v5-colwb-filters" style={{ flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="v5-chip"
+                  disabled={groupBusy}
+                  onClick={() => void createGroup()}
+                  title="创建资料分组"
+                >
+                  ＋分组
+                </button>
+                <button
+                  type="button"
+                  className="v5-chip"
+                  onClick={selectAllEntries}
+                  title="全选当前筛选结果（不含笔记）"
+                >
+                  全选
+                </button>
+                <button
+                  type="button"
+                  className="v5-chip"
+                  onClick={invertSelection}
+                  title="反选：勾选未选的、取消已选的"
+                >
+                  反选
+                </button>
+                {checkedKeys.length > 0 && (
+                  <button
+                    type="button"
+                    className="v5-chip"
+                    style={{ color: "var(--v5-danger, #b3261e)" }}
+                    disabled={groupBusy}
+                    onClick={() => void deleteCheckedEntries()}
+                    title="删除所有勾选的资料"
+                  >
+                    删除所选 ({checkedKeys.filter((k) => !k.startsWith("note:")).length})
+                  </button>
+                )}
                 {filterLabels
                   .filter((f) => f.id === "all" || kindCounts[f.id] > 0)
                   .map((f) => (
@@ -654,51 +873,141 @@ export function ColumnWorkbench({
                 正在读取专栏资料…
               </p>
             )}
-            {filteredEntries.map((entry) => {
-              const selected = entry.key === selectedEntry?.key;
-              const badge = entryBadge(entry);
-              const canCheck = entry.entryType !== "note";
+            {[
+              ...itemGroups.map((g) => ({ id: g.id, name: g.name })),
+              { id: "", name: "未分组" },
+            ].map((sec) => {
+              const secEntries = filteredEntries.filter((e) => e.groupId === sec.id);
+              if (!secEntries.length) return null;
+              const collapsed = collapsedGroups.has(sec.id);
               return (
-                <div
-                  key={entry.key}
-                  className={`v5-colwb-item${selected ? " active" : ""}`}
-                  onClick={() => selectEntry(entry)}
-                >
-                  <div className="v5-colwb-itemtop">
-                    <div className="v5-colwb-itemmeta">
-                      {canCheck && (
-                        <input
-                          type="checkbox"
-                          aria-label={`勾选 ${entry.title}`}
-                          checked={checkedKeys.includes(entry.key)}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={() => toggleCheck(entry.key)}
-                        />
-                      )}
-                      <span className={`v5-badge ${badge.tone}`}>{badge.label}</span>
-                      {entry.topics.length > 1 && (
-                        <span className="v5-badge neutral" title={entry.topics.join(" / ")}>
-                          +{entry.topics.length - 1} 专题
-                        </span>
-                      )}
-                      {entry.filename && (
-                        <span className="v5-colwb-fname">{entry.filename}</span>
-                      )}
-                    </div>
-                    <span className="v5-colwb-date v5-tabular">
-                      {date(entry.updated_at)}
-                    </span>
+                <div key={sec.id || "ungrouped"} className="v5-colwb-group">
+                  <div className="v5-colwb-grouphead">
+                    <button
+                      type="button"
+                      className="v5-colwb-grouptoggle"
+                      onClick={() =>
+                        setCollapsedGroups((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(sec.id)) next.delete(sec.id);
+                          else next.add(sec.id);
+                          return next;
+                        })
+                      }
+                    >
+                      {collapsed ? "▸" : "▾"} {sec.name} ({secEntries.length})
+                    </button>
+                    {sec.id && (
+                      <span className="v5-colwb-groupops">
+                        <button
+                          type="button"
+                          aria-label={`重命名分组 ${sec.name}`}
+                          title="重命名分组"
+                          disabled={groupBusy}
+                          onClick={() => void renameGroup(sec.id, sec.name)}
+                        >
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`删除分组 ${sec.name}`}
+                          title="删除分组（资料移回未分组）"
+                          disabled={groupBusy}
+                          onClick={() => void deleteGroup(sec.id, sec.name)}
+                        >
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                        </button>
+                      </span>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    className="v5-colwb-itembtn"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      selectEntry(entry);
-                    }}
-                  >
-                    <h4>{entry.title}</h4>
-                  </button>
+                  {!collapsed &&
+                    secEntries.map((entry) => {
+                      const selected = entry.key === selectedEntry?.key;
+                      const badge = entryBadge(entry);
+                      const canCheck = entry.entryType !== "note";
+                      const canRename = entry.entryType === "item";
+                      const itemId =
+                        entry.entryType === "item" ? entry.id : entry.doc?.source_item_id || "";
+                      return (
+                        <div
+                          key={entry.key}
+                          className={`v5-colwb-item${selected ? " active" : ""}`}
+                          onClick={() => selectEntry(entry)}
+                        >
+                          <div className="v5-colwb-itemtop">
+                            <div className="v5-colwb-itemmeta">
+                              {canCheck && (
+                                <input
+                                  type="checkbox"
+                                  aria-label={`勾选 ${entry.title}`}
+                                  checked={checkedKeys.includes(entry.key)}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={() => toggleCheck(entry.key)}
+                                />
+                              )}
+                              <span className={`v5-badge ${badge.tone}`}>{badge.label}</span>
+                              {entry.topics.length > 1 && (
+                                <span className="v5-badge neutral" title={entry.topics.join(" / ")}>
+                                  +{entry.topics.length - 1} 专题
+                                </span>
+                              )}
+                              {entry.filename && (
+                                <span className="v5-colwb-fname">{entry.filename}</span>
+                              )}
+                            </div>
+                            <span className="v5-colwb-date v5-tabular">
+                              {date(entry.updated_at)}
+                            </span>
+                          </div>
+                          <div className="v5-colwb-itemmain">
+                            <button
+                              type="button"
+                              className="v5-colwb-itembtn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                selectEntry(entry);
+                              }}
+                            >
+                              <h4>{entry.title}</h4>
+                            </button>
+                            {canRename && (
+                              <button
+                                type="button"
+                                className="v5-colwb-itemop"
+                                aria-label={`重命名 ${entry.title}`}
+                                title="重命名资料"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void renameEntryTitle(entry);
+                                }}
+                              >
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+                              </button>
+                            )}
+                            {itemId && itemGroups.length > 0 && (
+                              <select
+                                className="v5-colwb-groupselect"
+                                aria-label={`移动 ${entry.title} 到分组`}
+                                title="移入分组"
+                                value={entry.groupId}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) => {
+                                  e.stopPropagation();
+                                  void moveEntryGroup(entry, e.target.value);
+                                }}
+                              >
+                                <option value="">未分组</option>
+                                {itemGroups.map((g) => (
+                                  <option key={g.id} value={g.id}>
+                                    {g.name}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
                 </div>
               );
             })}
@@ -709,6 +1018,7 @@ export function ColumnWorkbench({
             )}
           </div>
         </aside>
+        )}
 
         {/* ① 右栏：深度全文阅读器 */}
         <section className="v5-colwb-reader" aria-label="专栏全文阅读器">
@@ -745,10 +1055,10 @@ export function ColumnWorkbench({
                       {date(selectedEntry.updated_at)}
                     </span>
                     {selectedEntry.visibility === "local_only" && (
-                      <span className="v5-badge neutral">🔒 local_only</span>
+                      <span className="v5-badge neutral">仅本地</span>
                     )}
                     {selectedEntry.status === "disputed" && (
-                      <span className="v5-badge warn">⚡ 冲突</span>
+                      <span className="v5-badge warn">冲突</span>
                     )}
                   </div>
                   <h3>{selectedEntry.title}</h3>
@@ -879,8 +1189,12 @@ export function ColumnWorkbench({
               </div>
 
               <div className="v5-colwb-readercontent">
-                <div className="v5-colwb-readerbody">
-                  {summaryText && (
+                <div
+                  className={`v5-colwb-readerbody${
+                    selectedIsPdf && readMode === "pdf_embed" ? " pdf-full" : ""
+                  }`}
+                >
+                  {summaryText && !(selectedIsPdf && readMode === "pdf_embed") && (
                     <div className="v5-colwb-summary">
                       <div className="v5-colwb-summaryhead">
                         <Sparkles size={14} aria-hidden="true" />
@@ -960,6 +1274,29 @@ export function ColumnWorkbench({
                   )}
                 </div>
 
+                {rightDock === "none" && selectedEntry.entryType !== "note" && (
+                  <aside className="v5-colwb-dockrail" aria-label="右侧辅助栏已收起">
+                    <button
+                      type="button"
+                      className="v5-colwb-railexpand"
+                      aria-label="展开 AI 伴读"
+                      title="展开 AI 伴读"
+                      onClick={() => setRightDock("reader")}
+                    >
+                      <MessageSquare size={16} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="v5-colwb-railexpand"
+                      aria-label="展开关联文章"
+                      title="展开关联文章"
+                      onClick={() => setRightDock("related")}
+                    >
+                      <Layers size={16} aria-hidden="true" />
+                    </button>
+                  </aside>
+                )}
+
                 {rightDock !== "none" && selectedEntry.entryType !== "note" && (
                   <aside
                     className="v5-colwb-aidock"
@@ -1006,7 +1343,6 @@ export function ColumnWorkbench({
                           docTitle={selectedEntry.title}
                           openItemId={onOpenItemId}
                           openKnowledge={onOpenKnowledge}
-                          openOutput={onOpenOutput}
                           onSynthesizeWithTheme={onSynthesizeWithTheme}
                           onChanged={onChanged}
                         />

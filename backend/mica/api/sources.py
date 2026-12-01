@@ -1,12 +1,13 @@
 """公开来源授权、多协议采集、领域分支与监视目标接口。"""
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from mica.knowledge.catalog import list_catalog_domains, match_catalog_for_domains
+from mica.knowledge.discovery_papers import DiscoveryPapers, paper_state
 from mica.knowledge.workspace import WorkspaceError
-from .workspace import _field, _object_body, _offset
+from .workspace import _field, _object_body, _offset, _source_text
 
 
 async def catalog_domains(_request: Request) -> JSONResponse:
@@ -61,6 +62,51 @@ async def discovery_candidates(request: Request) -> JSONResponse:
     ))
 
 
+async def discovery_paper_pdf(request: Request) -> Response:
+    papers = DiscoveryPapers(request.app.state.workspace)
+    candidate_id = request.path_params["candidate_id"]
+    if request.method == "POST":
+        await _object_body(request)
+        async with request.app.state.upload_slot:
+            return JSONResponse(await run_in_threadpool(papers.download, candidate_id))
+    paper = await run_in_threadpool(papers.read_download, candidate_id)
+    disposition = "inline" if request.query_params.get("inline") == "1" else "attachment"
+    return Response(
+        paper.data,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{paper.filename}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+async def keep_discovery_paper(request: Request) -> JSONResponse:
+    await _object_body(request)
+    papers = DiscoveryPapers(request.app.state.workspace)
+    async with request.app.state.upload_slot:
+        paper = await run_in_threadpool(papers.read_download, request.path_params["candidate_id"])
+        if paper.item_id:
+            return JSONResponse(paper_state(paper.candidate_id, paper.source_hash, paper.item_id))
+        sources = request.app.state.reading_sources
+        candidate = await run_in_threadpool(sources.candidate, paper.candidate_id)
+        source = await run_in_threadpool(sources.candidate_pdf_source, paper.candidate_id, paper.source_hash)
+        if source and source.coverage == "full_text":
+            content = await run_in_threadpool(sources.workspace.read_object, source.text_hash)
+            text = content.decode("utf-8")
+        else:
+            text = await _source_text(paper.data, ".pdf")
+
+        def link_reading(db, item):
+            if source:
+                sources.link_item(db, item, source)
+
+        result = await run_in_threadpool(papers.keep, paper, text, on_imported=link_reading)
+        await run_in_threadpool(request.app.state.usage.record_candidate_kept, paper.candidate_id,
+                                material_revision=candidate.material_revision)
+        return JSONResponse(result)
+
+
 async def discovery_funnel(request: Request) -> JSONResponse:
     filters = request.query_params
     return JSONResponse(
@@ -77,6 +123,14 @@ async def discovery_funnel(request: Request) -> JSONResponse:
 async def process_discovery(request: Request) -> JSONResponse:
     await _object_body(request)
     return JSONResponse(await run_in_threadpool(request.app.state.discovery.process_now))
+
+
+async def collect_discovery_now(request: Request) -> JSONResponse:
+    """对全部启用信源立即各采集一轮（忽略调度到期时间），并返回逐源结果。"""
+    await _object_body(request)
+    return JSONResponse(
+        await run_in_threadpool(request.app.state.discovery.collect_now)
+    )
 
 
 async def rescreen_discovery(request: Request) -> JSONResponse:
@@ -237,6 +291,7 @@ async def keep_candidate(request: Request) -> JSONResponse:
     body = await _object_body(request)
     source_id = request.path_params["source_id"]
     candidate_id = request.path_params["candidate_id"]
+    candidate = await run_in_threadpool(request.app.state.reading_sources.candidate, candidate_id)
     if body.get("mode") == "anchored":
         result = await run_in_threadpool(
             request.app.state.briefing.keep_candidate_l2,
@@ -244,13 +299,22 @@ async def keep_candidate(request: Request) -> JSONResponse:
             candidate_id,
             request_id=_field(body, "request_id"),
         )
-        return JSONResponse(result)
-    item = await run_in_threadpool(
-        request.app.state.sources.keep,
-        source_id,
-        candidate_id,
+    else:
+        item = await run_in_threadpool(
+            request.app.state.sources.keep,
+            source_id,
+            candidate_id,
+        )
+        result = {"item": item}
+    await run_in_threadpool(
+        request.app.state.reading_sources.link_kept_item, "candidate", candidate_id, result["item"]
     )
-    return JSONResponse({"item": item})
+    reading_id = result.pop("reading_candidate_id", candidate_id)
+    reading_revision = result.pop("reading_material_revision", candidate.material_revision)
+    if not result.get("already_kept") and reading_id:
+        await run_in_threadpool(request.app.state.usage.record_candidate_kept, reading_id,
+                                material_revision=reading_revision)
+    return JSONResponse(result)
 
 
 async def branches(request: Request) -> JSONResponse:
@@ -324,7 +388,10 @@ def source_routes() -> list[Route]:
         Route("/api/v1/catalog/domains", catalog_domains, methods=["GET"]),
         Route("/api/v1/catalog/match", catalog_match, methods=["POST"]),
         Route("/api/v1/discovery/candidates", discovery_candidates, methods=["GET"]),
+        Route("/api/v1/discovery/papers/{candidate_id}/pdf", discovery_paper_pdf, methods=["GET", "POST"]),
+        Route("/api/v1/discovery/papers/{candidate_id}/keep", keep_discovery_paper, methods=["POST"]),
         Route("/api/v1/discovery/funnel", discovery_funnel, methods=["GET"]),
+        Route("/api/v1/discovery/collect", collect_discovery_now, methods=["POST"]),
         Route("/api/v1/discovery/process", process_discovery, methods=["POST"]),
         Route("/api/v1/discovery/rescreen", rescreen_discovery, methods=["POST"]),
         Route("/api/v1/deep-intel", list_deep_intel, methods=["GET"]),

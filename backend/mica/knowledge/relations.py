@@ -413,13 +413,19 @@ def unified_library(
                     fts_matched_ids = None
 
         raw_item_rows = db.execute(
-            f"""SELECT ir.metadata,{catalog.COLUMNS} FROM items i
+            f"""SELECT ir.metadata, i.group_id, {catalog.COLUMNS} FROM items i
                JOIN item_revisions ir ON ir.revision_id=i.revision_id
                {catalog.JOIN}
                WHERE {catalog.SCOPES[scope]} AND (?='' OR {catalog.DOMAIN})
                ORDER BY i.updated_at DESC, i.id""",
             (domain.strip(), *catalog.domain_args(domain.strip())),
         ).fetchall()
+        item_group_map = {
+            json.loads(row["metadata"])["id"]: (
+                row["group_id"] if "group_id" in row.keys() else ""
+            )
+            for row in raw_item_rows
+        }
         domain_item_ids = {
             row["id"] for row in db.execute(
                 f"SELECT i.id FROM items i WHERE {catalog.DOMAIN}",
@@ -454,6 +460,7 @@ def unified_library(
                 "visibility": p.get("visibility") or "local_only",
                 "usage": usage_map.get(p["id"], {"output_count": 0, "answer_count": 0, "mcp_count": 0}),
                 "updated_at": p.get("updated_at") or "",
+                "group_id": item_group_map.get(p.get("source_item_id") or "", ""),
             }
         )
 
@@ -484,6 +491,7 @@ def unified_library(
                 "media_type": m.get("media_type") or "",
                 "usage": {"output_count": 0, "answer_count": 0, "mcp_count": 0},
                 "updated_at": m.get("updated_at") or "",
+                "group_id": row["group_id"] if "group_id" in row.keys() else "",
                 **({"curation": m["curation"]} if "curation" in m else {}),
             }
         )

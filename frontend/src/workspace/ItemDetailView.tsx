@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { Download, Tag, Trash2 } from "lucide-react";
+import { Download, PanelRightClose, PanelRightOpen, Tag, Trash2 } from "lucide-react";
 import { api, itemStatusLabels, message } from "./api";
 import { DocumentReaderDock } from "./DocumentReaderDock";
 import { MarkdownView } from "./MarkdownView";
 import { RelatedDocsPanel } from "./RelatedDocsPanel";
 import { libraryLocation, settingsLocation } from "./routes";
+import type { CreationRefItem } from "./CreateOutputModal";
 import { TopicTagsModal } from "./TopicTagsModal";
-import type { Item, Output } from "./types";
+import type { Item } from "./types";
 import { Empty, Modal, WorkspaceDetail } from "./ui";
 import "./pages.css";
 
@@ -20,7 +21,7 @@ export function ItemDetailView({
   onDeleted,
   openItemId,
   openKnowledge,
-  openOutput,
+  onSynthesizeWithTheme,
 }: {
   itemId: string;
   domains?: string[];
@@ -30,7 +31,7 @@ export function ItemDetailView({
   onDeleted?: () => void;
   openItemId?: (id: string) => void;
   openKnowledge?: (id: string) => void;
-  openOutput?: (o: Output) => void;
+  onSynthesizeWithTheme?: (payload: { pageIds: string[]; itemIds: string[]; refs?: CreationRefItem[]; defaultTitle: string; defaultInstructions: string; docType: "tech_doc" | "wechat_article" | "comparison" | "architecture_rfc"; prefill?: boolean; prefillId?: string; }) => void;
 }) {
   const [data, setData] = useState<{
       item: Item;
@@ -47,6 +48,7 @@ export function ItemDetailView({
     [busy, setBusy] = useState(false),
     [retry, setRetry] = useState(0),
     [sideTab, setSideTab] = useState<"reader" | "related" | "review">("reader"),
+    [sideCollapsed, setSideCollapsed] = useState(false),
     [showSource, setShowSource] = useState(false),
     [topicsOpen, setTopicsOpen] = useState(false),
     [confirmDelete, setConfirmDelete] = useState(false);
@@ -235,7 +237,7 @@ export function ItemDetailView({
       {item && <div className="workspace-detailmeta">
         <span>{itemStatusLabels[item.status]}</span>
         {(item.topics?.length ? item.topics : [item.domain || "未分类"]).map((t, idx) => (
-          <span key={t} style={idx === 0 ? { fontWeight: 700 } : undefined}>
+          <span key={t} style={idx === 0 ? { fontWeight: 600 } : undefined}>
             {t}
           </span>
         ))}
@@ -276,7 +278,7 @@ export function ItemDetailView({
       )}
       {!data && !error && <p role="status">正在读取原文…</p>}
       {data && (
-        <div className="workspace-document-layout">
+        <div className={`workspace-document-layout${sideCollapsed ? " side-collapsed" : ""}`}>
           <article className="workspace-reading-panel">
             <div className="workspace-toolbar workspace-reading-tools">
               <h2 className="workspace-fill">
@@ -300,6 +302,20 @@ export function ItemDetailView({
               {data.item.start_line !== null && <> · 摘录第 {data.item.start_line}–{data.item.end_line} 行</>}
             </div>
           </article>
+          {sideCollapsed ? (
+            <aside className="workspace-doc-siderail" aria-label="右侧辅助栏已收起">
+              <button
+                type="button"
+                className="workspace-railexpand"
+                aria-label="展开右侧栏"
+                title="展开 AI 伴读 / 关联 / 核对"
+                onClick={() => setSideCollapsed(false)}
+              >
+                <PanelRightOpen size={16} aria-hidden="true" />
+              </button>
+              <span className="workspace-railtext">伴读与关联</span>
+            </aside>
+          ) : (
           <aside id="material-preparation" className="workspace-document-sidebar workspace-stack" aria-label="AI 伴读、关联与核对">
           <div style={{ display: "flex", gap: 6 }}>
             <button
@@ -326,6 +342,15 @@ export function ItemDetailView({
             >
               提要与核对
             </button>
+            <button
+              type="button"
+              className="workspace-sidecollapse"
+              aria-label="收起右侧栏"
+              title="收起右侧栏（AI 伴读 / 关联 / 核对）"
+              onClick={() => setSideCollapsed(true)}
+            >
+              <PanelRightClose size={15} aria-hidden="true" />
+            </button>
           </div>
           {sideTab === "reader" && (
             <DocumentReaderDock
@@ -337,15 +362,15 @@ export function ItemDetailView({
               onSavedNote={updated}
             />
           )}
-          {sideTab === "related" && openItemId && openKnowledge && openOutput && (
+          {sideTab === "related" && openItemId && openKnowledge && onSynthesizeWithTheme && (
             <RelatedDocsPanel
               targetType="item"
               targetId={itemId}
               docTitle={data.item.title}
               openItemId={openItemId}
               openKnowledge={openKnowledge}
-              openOutput={openOutput}
               onChanged={updated}
+              onSynthesizeWithTheme={onSynthesizeWithTheme}
             />
           )}
           {sideTab === "review" && (
@@ -461,6 +486,7 @@ export function ItemDetailView({
             </>
           )}
           </aside>
+          )}
         </div>
       )}
 

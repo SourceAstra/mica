@@ -350,6 +350,7 @@ class DeepIntelService:
             try:
                 rubric_block = f"\n本领域深挖口径：{deep_rubric}" if deep_rubric else ""
                 reply = self.settings.invoke_pool_model(
+                    app="writing",
                     model_uid=chosen_uid,
                     strict_model=False,
                     system=(

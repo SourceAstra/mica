@@ -319,7 +319,7 @@ export function DiscoveryFocus({
             )}
             {deepFindings.filter((f) => f.status !== "dismissed").length > 0 && (
               <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--v5-line)" }}>
-                <strong style={{ fontSize: 13, display: "block", marginBottom: 8 }}>
+                <strong style={{ fontSize: 12.5, display: "block", marginBottom: 8 }}>
                   专题主动深挖增量 ({deepFindings.filter((f) => f.status !== "dismissed").length})
                 </strong>
                 {deepFindings

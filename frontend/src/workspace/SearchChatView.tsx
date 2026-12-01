@@ -18,6 +18,7 @@ import {
 import { api, date, message } from "./api";
 import { MarkdownView } from "./MarkdownView";
 import { modelChoiceLabel } from "./modelPool";
+import { MicaLogoMark } from "./ui";
 import type {
   ModelPoolEntry,
   ModelPoolResponse,
@@ -35,9 +36,9 @@ const TIER_LABELS: Record<string, { label: string; tone: string }> = {
 };
 
 const FALLBACK_PROMPTS = [
-  "448G 电接口为何被迫升阶 PAM6，光接口却退回 NRZ？",
-  "Scale-Up 超节点互连中 NVLink、UALink 与以太网路线如何权衡？",
-  "汇总近 7 天智库中最值得深挖的技术拐点与工程边界",
+  "汇总近期智库中最值得深入研究的主题与关键结论",
+  "对比智库中相关资料的核心观点差异与适用边界",
+  "帮我梳理当前关注领域近 7 天的新增信号与演进脉络",
 ];
 
 export function SearchChatView({
@@ -314,18 +315,17 @@ export function SearchChatView({
             .filter(Boolean),
         ),
       );
-      const res = await api<{ output: Output }>("/studio/synthesize", {
+      // 不原地调模型：创建挂好引用的草稿后直接进工坊编辑器。
+      const res = await api<{ output: Output }>("/outputs", {
         method: "POST",
-        timeoutMs: 180000,
         body: JSON.stringify({
-          page_ids: pageIds,
-          item_ids: itemIds,
-          doc_type: "tech_doc",
+          kind: "research_memo",
           title:
             m.citations[0]?.title
               ? `${m.citations[0].title.slice(0, 34)} 等 ${m.citations.length} 篇研究综述`
               : "智库对话研究沉淀文档",
-          instructions: `基于以下科研问答结论展开系统化深度撰写：\n${m.content.slice(0, 1200)}`,
+          reference_pages: pageIds,
+          reference_items: itemIds,
           request_id: crypto.randomUUID(),
         }),
       });
@@ -367,7 +367,7 @@ export function SearchChatView({
         value={input}
         onChange={(e) => setInput(e.target.value)}
         onKeyDown={handleKeyDown}
-        placeholder="向 Mica 智库提问、查证一手论文技术参数，或对任意专栏文献发起跨篇推演…（Enter 发送，Shift+Enter 换行）"
+        placeholder="基于你的智库提问，或直接检索观点…"
       />
       <div className="v5-chat-composer-foot">
         <div className="v5-chat-composer-opts">
@@ -462,7 +462,7 @@ export function SearchChatView({
               );
             })}
             {!sessions.length && (
-              <p className="workspace-note" style={{ padding: "14px 10px", fontSize: 12 }}>
+              <p className="workspace-note" style={{ padding: "14px 10px", fontSize: 12.5 }}>
                 发送第一条问题后自动保存会话历史。
               </p>
             )}
@@ -543,8 +543,9 @@ export function SearchChatView({
             <div className="v5-chat-empty">
               <div className="v5-chat-empty-inner">
                 <div className="v5-chat-hero">
-                  <Sparkles size={22} className="v5-chat-hero-icon" aria-hidden="true" />
-                  <h1>今天研究哪项底层机制？</h1>
+                  <MicaLogoMark size={40} />
+                  <h1>{scopeDomain ? `围绕「${scopeDomain}」提问` : "有什么想探索的？"}</h1>
+                  <p className="v5-chat-hero-sub">Personal AI Think Tank · 让知识主动到来，创造价值</p>
                 </div>
                 {composerBox}
                 <div className="v5-chat-prompts">
@@ -745,7 +746,7 @@ export function SearchChatView({
                             {t}
                           </span>
                         ))}
-                        <span style={{ marginLeft: "auto", fontSize: 11.5, color: "var(--v5-muted)" }}>
+                        <span style={{ marginLeft: "auto", fontSize: 11, color: "var(--v5-muted)" }}>
                           {date(doc.updated_at)}
                         </span>
                       </div>

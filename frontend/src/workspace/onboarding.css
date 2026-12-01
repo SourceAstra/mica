@@ -11,7 +11,7 @@
   background: var(--onb-bg);
   color: var(--onb-text);
   font-family: Inter, "PingFang SC", "Microsoft YaHei", sans-serif;
-  font-size: 15px;
+  font-size: 14px;
   line-height: 1.65;
 }
 .theme-light .mica-onboarding {
@@ -37,7 +37,7 @@
   min-height: 44px;
   padding: 9px 16px;
   border: 1px solid var(--onb-line);
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--onb-surface);
   color: var(--onb-text);
   cursor: pointer;
@@ -61,11 +61,26 @@
   gap: 16px;
 }
 .onb-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
   text-decoration: none;
-  color: var(--onb-green);
-  font-size: 23px;
-  font-weight: 750;
-  letter-spacing: -.04em;
+  color: var(--mica-wordmark, var(--onb-green));
+}
+.onb-brand-name {
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.045em;
+  line-height: 1;
+  transform: translateY(-1px);
+}
+.onb-brand-sub {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--onb-muted);
+  padding-left: 10px;
+  margin-left: 2px;
+  border-left: 1px solid var(--onb-line);
 }
 .onb-main {
   max-width: 1050px;
@@ -94,7 +109,7 @@
   display: flex;
   align-items: center;
   gap: 9px;
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--onb-muted);
 }
 .onb-steps span {
@@ -108,7 +123,7 @@
 }
 .onb-steps [aria-current] {
   color: var(--onb-green);
-  font-weight: 700;
+  font-weight: 600;
 }
 .onb-steps [aria-current] span {
   background: var(--onb-soft);
@@ -122,7 +137,7 @@
   box-shadow: 0 4px 20px #00000005;
 }
 .onb-card h2 {
-  font-size: 23px;
+  font-size: 21px;
   line-height: 1.4;
   margin: 0 0 14px;
 }
@@ -150,7 +165,7 @@
   width: 100%;
   min-width: 0;
   border: 1px solid var(--onb-line);
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--onb-field);
   color: var(--onb-text);
   padding: 11px 12px;
@@ -164,7 +179,7 @@
 .onb-fields small,
 .onb-muted {
   color: var(--onb-muted);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 400;
 }
 .onb-fields input::placeholder,
@@ -178,11 +193,11 @@
   gap: 18px;
 }
 .onb-question {
-  font-size: 20px !important;
+  font-size: 21px !important;
 }
 .onb-question textarea {
   margin-top: 8px;
-  font-size: 15px;
+  font-size: 14px;
 }
 .onb-languages > span {
   font-size: 14px;
@@ -227,7 +242,7 @@
 }
 .onb-error p {
   margin: 5px 0 12px;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 .onb-notice,
 .onb-saved {
@@ -235,7 +250,7 @@
   background: var(--onb-soft);
   border-radius: 8px;
   color: var(--onb-green);
-  font-size: 13px;
+  font-size: 12.5px;
   margin: 0 0 22px;
 }
 .onb-coverage {
@@ -253,7 +268,7 @@
 }
 .onb-coverage article header span,
 .onb-coverage article > p {
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--onb-muted);
 }
 .onb-sample {
@@ -278,7 +293,7 @@
 }
 .onb-summary dt {
   color: var(--onb-muted);
-  font-size: 13px;
+  font-size: 12.5px;
 }
 .onb-summary dd {
   margin: 0;
@@ -294,7 +309,7 @@
   color: var(--onb-green);
 }
 .onb-local p {
-  font-size: 13px;
+  font-size: 12.5px;
   margin: 8px 0 0;
 }
 .onb-footer {
@@ -304,7 +319,7 @@
   gap: 16px;
   margin-top: 22px;
   color: var(--onb-muted);
-  font-size: 12px;
+  font-size: 12.5px;
 }
 .onb-loading {
   padding: 30px 0;
@@ -327,7 +342,7 @@
     gap: 7px;
   }
   .onb-steps li {
-    font-size: 12px;
+    font-size: 12.5px;
     gap: 5px;
   }
   .onb-steps span {
@@ -336,6 +351,9 @@
   }
 }
 @media (max-width: 480px) {
+  .onb-brand-sub {
+    display: none;
+  }
   .mica-onboarding .onb-steps .onb-stepbtn {
     flex-direction: column;
     gap: 4px;
@@ -379,15 +397,15 @@
 .onb-chip {
   min-height: 32px !important;
   padding: 4px 11px !important;
-  border-radius: 999px !important;
-  font-size: 12px !important;
+  border-radius: 8px !important;
+  font-size: 12.5px !important;
   background: var(--onb-field) !important;
 }
 .onb-chip.active {
   background: var(--onb-soft) !important;
   border-color: var(--onb-green) !important;
   color: var(--onb-green) !important;
-  font-weight: 700;
+  font-weight: 600;
 }
 .onb-inlinebtns {
   display: flex;
@@ -398,7 +416,7 @@
 .onb-inlinebtns button {
   min-height: 36px;
   padding: 6px 12px;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 .onb-sourcebox {
   margin-bottom: 24px;
@@ -447,18 +465,18 @@
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  font-size: 12px;
+  font-size: 12.5px;
   color: var(--onb-green);
 }
 .onb-sourceurl {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
+  font-size: 12.5px;
   color: var(--onb-muted);
   overflow-wrap: anywhere;
 }
 .onb-sourcereason {
   margin: 2px 0;
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--onb-text);
 }
 .onb-manualsrc {
@@ -497,6 +515,6 @@
 }
 .onb-warn p {
   margin: 6px 0 12px;
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--onb-muted);
 }

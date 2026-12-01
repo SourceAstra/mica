@@ -158,6 +158,7 @@ class MaterialBriefStore:
         if not result.get("summary"):
             raise WorkspaceError("资料暂无可读正文，无法按目标语言生成提要", 409)
         response = settings.invoke_pool_model(
+            app="reading",
             model_uid=policy["private_model_uid"], strict_model=True, has_local_only=True,
             system="你是本地资料提要翻译编辑。只依据给定标题和原文片段，生成目标语言标题与简洁提要。只输出JSON对象，字段title和summary。不得添加片段未提供的事实、数字或判断，不输出或改写原文引文。",
             messages=[{"role": "user", "content": _json({"title": meta["title"], "source_excerpt": result["summary"]})}],

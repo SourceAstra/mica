@@ -135,7 +135,7 @@ export function TasteModelDrawer({
         <div className="v5-drawer-head">
           <div>
             <div className="v5-eyebrow">LIVING TASTE MODEL · REV.{taste?.revision ?? "-"}</div>
-            <h2 style={{ margin: "0 0 4px", fontSize: 19 }}>AI 对我的认知画像</h2>
+            <h2 style={{ margin: "0 0 4px", fontSize: 21 }}>AI 对我的认知画像</h2>
             <p style={{ margin: 0, fontSize: 12.5, color: "var(--v5-muted)" }}>
               基于近 30 天 {taste?.signal_count_30d ?? 0} 次行为信号自动演化 · 仅本机计算
             </p>
@@ -156,7 +156,7 @@ export function TasteModelDrawer({
             borderRadius: 9,
             background: "var(--v5-mica-soft)",
             border: "1px solid var(--v5-mica-border)",
-            fontSize: 12,
+            fontSize: 12.5,
             color: "var(--v5-mica-strong)",
             display: "flex",
             gap: 8,
@@ -234,7 +234,7 @@ export function TasteModelDrawer({
                 <>
                   {preferred.length > 0 && (
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                      <span style={{ fontSize: 12, color: "var(--v5-muted)" }}>偏好概念：</span>
+                      <span style={{ fontSize: 12.5, color: "var(--v5-muted)" }}>偏好概念：</span>
                       {preferred.map(([term, val]) => (
                         <span key={term} className="v5-badge mica v5-tabular">
                           {term} +{Math.round(val.score * 100)}%
@@ -252,7 +252,7 @@ export function TasteModelDrawer({
                   )}
                   {suppressed.length > 0 && (
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                      <span style={{ fontSize: 12, color: "var(--v5-muted)" }}>自动降噪：</span>
+                      <span style={{ fontSize: 12.5, color: "var(--v5-muted)" }}>自动降噪：</span>
                       {suppressed.map(([term, val]) => (
                         <span key={term} className="v5-badge danger v5-tabular">
                           {term} {Math.round(val.score * 100)}%
@@ -270,7 +270,7 @@ export function TasteModelDrawer({
                   )}
                   {typeEntries.length > 0 && (
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                      <span style={{ fontSize: 12, color: "var(--v5-muted)" }}>信息形态偏好：</span>
+                      <span style={{ fontSize: 12.5, color: "var(--v5-muted)" }}>信息形态偏好：</span>
                       {typeEntries.map(([st, val]) => (
                         <span key={st} className={`v5-badge ${val.score >= 0 ? "info" : "neutral"} v5-tabular`}>
                           {SIGNAL_TYPE_LABELS[st] || st} {val.score >= 0 ? "+" : ""}
@@ -293,19 +293,19 @@ export function TasteModelDrawer({
             {rules.map((rule) => (
               <div key={rule.id} className="v5-rule-item">
                 <div style={{ minWidth: 0 }}>
-                  <p style={{ margin: "0 0 2px", fontSize: 13 }}>
+                  <p style={{ margin: "0 0 2px", fontSize: 12.5 }}>
                     <span className={`v5-badge ${rule.polarity === "prefer" ? "mica" : "danger"}`} style={{ marginRight: 6 }}>
                       {rule.polarity === "prefer" ? "优先保留" : "自动降噪"}
                     </span>
                     {rule.text}
                   </p>
-                  <small style={{ color: "var(--v5-muted)", fontSize: 11.5 }}>{rule.evidence}</small>
+                  <small style={{ color: "var(--v5-muted)", fontSize: 11 }}>{rule.evidence}</small>
                 </div>
                 <div style={{ display: "flex", gap: 5, flex: "none" }}>
                   <button
                     type="button"
                     className={`v5-btn ${rule.locked ? "soft" : ""}`}
-                    style={{ padding: "3px 8px", fontSize: 11.5 }}
+                    style={{ padding: "3px 8px", fontSize: 11 }}
                     disabled={busy}
                     onClick={() =>
                       void saveRules(
@@ -361,7 +361,7 @@ export function TasteModelDrawer({
 
         <div>
           <h3 style={{ margin: "0 0 6px", fontSize: 14 }}>3. 最近行为如何塑造画像</h3>
-          <div className="workspace-card" style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: 6, fontSize: 12 }}>
+          <div className="workspace-card" style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5 }}>
             {(taste?.recent_deltas || []).slice(0, 5).map((d, idx) => (
               <div key={`${d.at}-${idx}`}>
                 <span className="v5-badge info" style={{ marginRight: 6 }}>{d.action}</span>

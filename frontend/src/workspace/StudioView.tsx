@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import type { FormEvent } from "react";
 import {
   Bell,
   Bookmark,
@@ -12,23 +11,18 @@ import {
   RefreshCw,
   Search,
   Send,
-  Settings2,
   Sparkles,
   Trash2,
   X,
 } from "lucide-react";
-import { api, date, kinds, message, searchLibrary } from "./api";
+import { api, date, kinds, message } from "./api";
+import { CreateOutputModal, type CreateOutputPreset, type CreationDocType, type CreationRefItem } from "./CreateOutputModal";
 import type {
   ChannelVariant,
-  CreatorProfile,
   ImpactNotice,
-  Item,
-  KnowledgeEntry,
   Output,
   StudioIdea,
-  UserNote,
   VaultTopicCluster,
-  WeChatMPConfig,
 } from "./types";
 import { Card, Empty, Modal, StatusPill, Tabs, WorkspacePageHeader } from "./ui";
 
@@ -62,12 +56,11 @@ const READINESS_LABELS: Record<string, string> = {
   needs_research: "待补充实证",
 };
 
-type StudioTab = "opportunities" | "outputs";
+type StudioTab = "opportunities" | "outputs" | "studio";
 type OpportunityCategory = "featured" | "signals" | "columns";
 type FeaturedFilter = "all" | "ai" | "column" | "saved";
 type SignalFilter = "all" | "high_signal" | "delta" | "user_manual";
 type OutputStageFilter = "all" | "draft" | "released" | "published";
-type SettingsPane = "creator" | "wechat";
 
 type ReleaseItem = {
   id: string;
@@ -97,10 +90,8 @@ export function StudioView({
 }) {
   const [tab, setTab] = useState<StudioTab>("opportunities");
   const [outputStage, setOutputStage] = useState<OutputStageFilter>("all");
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsPane, setSettingsPane] = useState<SettingsPane>("creator");
   const [manualIdeaOpen, setManualIdeaOpen] = useState(false);
-  const [creator, setCreator] = useState<CreatorProfile | null>(null);
+  const [variantWxBusy, setVariantWxBusy] = useState("");
   const [outputs, setOutputs] = useState<Output[]>([]);
   const [todayData, setTodayData] = useState<{
     local_date: string;
@@ -139,26 +130,10 @@ export function StudioView({
   );
   const [accountLabel, setAccountLabel] = useState("");
 
-  // 多篇智库文档融合合成
-  const [synthOpen, setSynthOpen] = useState(false);
-  const [synthLoading, setSynthLoading] = useState(false);
-  const [synthBusy, setSynthBusy] = useState(false);
-  const [synthQuery, setSynthQuery] = useState("");
-  const [synthPages, setSynthPages] = useState<KnowledgeEntry[]>([]);
-  const [synthItems, setSynthItems] = useState<Item[]>([]);
-  const [synthNotes, setSynthNotes] = useState<UserNote[]>([]);
-  const [selPageIds, setSelPageIds] = useState<string[]>([]);
-  const [selItemIds, setSelItemIds] = useState<string[]>([]);
-  const [selNoteIds, setSelNoteIds] = useState<string[]>([]);
-  const [synthDocType, setSynthDocType] = useState<"tech_doc" | "wechat_article" | "architecture_rfc" | "comparison">("tech_doc");
-  const [synthTitle, setSynthTitle] = useState("");
-  const [synthAudience, setSynthAudience] = useState("研发工程师 / 技术专家");
-  const [synthInstr, setSynthInstr] = useState("");
+  // 统一发起创作弹窗
+  const [createPreset, setCreatePreset] = useState<CreateOutputPreset | null>(null);
 
   // 微信公众号草稿箱配置
-  const [wxCfg, setWxCfg] = useState<WeChatMPConfig | null>(null);
-  const [wxSecretInput, setWxSecretInput] = useState("");
-  const [wxBusy, setWxBusy] = useState(false);
 
   // 智库专业领域集群主动推荐与分专栏智慧选题
   const [vaultClusters, setVaultClusters] = useState<VaultTopicCluster[]>([]);
@@ -176,25 +151,21 @@ export function StudioView({
   const loadAll = () => {
     setError("");
     Promise.all([
-      api<{ profile: CreatorProfile }>("/creator/profile"),
       api<{ outputs: Output[] }>("/outputs?offset=0"),
       api<NonNullable<typeof todayData>>("/studio/ideas/today"),
       api<{ ideas: StudioIdea[] }>("/studio/ideas"),
       api<{ notices: ImpactNotice[] }>("/studio/impact-notices"),
       api<{ releases: ReleaseItem[] }>("/studio/releases"),
       api<{ variants: ChannelVariant[] }>("/studio/variants"),
-      api<WeChatMPConfig>("/settings/wechat").catch(() => null),
       api<{ clusters: VaultTopicCluster[] }>("/library/clusters?limit=24&include_archive=0").catch(() => ({ clusters: [] })),
     ])
-      .then(([cp, out, ti, pool, im, rel, vr, wx, cl]) => {
-        setCreator(cp.profile);
+      .then(([out, ti, pool, im, rel, vr, cl]) => {
         setOutputs(out.outputs);
         setTodayData(ti);
         setIdeaPool(pool.ideas);
         setImpacts(im.notices);
         setReleases(rel.releases);
         setVariants(vr.variants);
-        if (wx) setWxCfg(wx);
         setVaultClusters(cl.clusters || []);
         if (!selRelease && rel.releases.length) {
           setSelRelease(`${rel.releases[0].output_id}:${rel.releases[0].id}`);
@@ -223,74 +194,31 @@ export function StudioView({
     }
   };
 
-  const promoteIdea = async (idea: StudioIdea) => {
-    setBusy(true);
-    try {
-      const res = await api<{ output: Output }>(`/studio/ideas/${idea.id}/promote`, {
-        method: "POST",
-        body: JSON.stringify({
-          request_id: crypto.randomUUID(),
-          kind: "research_memo",
-        }),
-      });
-      onChanged();
-      openOutput(res.output);
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const saveCreator = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!creator) return;
-    setBusy(true);
-    setError("");
-    try {
-      await api("/creator/profile", {
-        method: "PUT",
-        body: JSON.stringify(creator),
-      });
-      setNotice("已保存创作画像配置。");
-      loadAll();
-    } catch (err) {
-      setError(message(err));
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const openSynthesizeModal = (preselect?: {
+    refs?: CreationRefItem[];
     pageIds?: string[];
     itemIds?: string[];
-    query?: string;
     title?: string;
-    docType?: typeof synthDocType;
+    docType?: CreationDocType;
     instructions?: string;
   }) => {
-    setSynthOpen(true);
-    setSynthLoading(true);
     setError("");
-    setSelPageIds(preselect?.pageIds ?? []);
-    setSelItemIds(preselect?.itemIds ?? []);
-    setSelNoteIds([]);
-    setSynthQuery(preselect?.query ?? "");
-    setSynthTitle(preselect?.title ?? "");
-    setSynthDocType(preselect?.docType ?? "tech_doc");
-    setSynthInstr(preselect?.instructions ?? "");
-    Promise.all([
-      api<{ entries: KnowledgeEntry[] }>("/knowledge?include_disputed=1").catch(() => ({ entries: [] })),
-      searchLibrary({ query: preselect?.query || "", domain: "" }).catch(() => ({ items: [] as Item[] })),
-      api<{ notes: UserNote[] }>("/notes").catch(() => ({ notes: [] })),
-    ])
-      .then(([k, m, n]) => {
-        setSynthPages(k.entries || []);
-        setSynthItems((m.items || []).slice(0, 30));
-        setSynthNotes(n.notes || []);
-      })
-      .finally(() => setSynthLoading(false));
+    const fallbackRefs: CreationRefItem[] = [
+      ...(preselect?.pageIds || []).map((id) => ({ type: "knowledge_page" as const, id, title: id })),
+      ...(preselect?.itemIds || []).map((id) => ({ type: "item" as const, id, title: id })),
+    ];
+    const refs = preselect?.refs && preselect.refs.length ? preselect.refs : fallbackRefs;
+    setCreatePreset({
+      refs,
+      title: preselect?.title || "",
+      docType: preselect?.docType || "tech_doc",
+      instructions: preselect?.instructions || "",
+      prefill: refs.length > 0,
+    });
   };
+
+  // 其它视图（资料详情等）的带材料创作交接由 App 层 openSynthesisPreset 直接打开统一创作弹窗。
 
   const generateColumnIdeas = async (colDomain: string) => {
     if (!colDomain || generatingCol) return;
@@ -317,79 +245,7 @@ export function StudioView({
     }
   };
 
-  const submitSynthesize = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!(selPageIds.length + selItemIds.length + selNoteIds.length) || synthBusy) return;
-    setSynthBusy(true);
-    setError("");
-    try {
-      const res = await api<{ output: Output }>("/studio/synthesize", {
-        method: "POST",
-        timeoutMs: 180000,
-        body: JSON.stringify({
-          page_ids: selPageIds,
-          item_ids: selItemIds,
-          note_ids: selNoteIds,
-          doc_type: synthDocType,
-          title: synthTitle,
-          audience: synthAudience,
-          instructions: synthInstr,
-          request_id: crypto.randomUUID(),
-        }),
-      });
-      setSynthOpen(false);
-      setSelPageIds([]);
-      setSelItemIds([]);
-      setSelNoteIds([]);
-      onChanged();
-      openOutput(res.output);
-    } catch (err) {
-      setError(message(err));
-    } finally {
-      setSynthBusy(false);
-    }
-  };
 
-  const saveWeChatCfg = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!wxCfg) return;
-    setWxBusy(true);
-    setError("");
-    setNotice("");
-    try {
-      const saved = await api<WeChatMPConfig>("/settings/wechat", {
-        method: "PUT",
-        body: JSON.stringify({
-          ...wxCfg,
-          app_secret: wxSecretInput.trim() || undefined,
-        }),
-      });
-      setWxCfg(saved);
-      setWxSecretInput("");
-      setNotice("已保存微信公众号草稿箱接口配置。");
-    } catch (err) {
-      setError(message(err));
-    } finally {
-      setWxBusy(false);
-    }
-  };
-
-  const testWeChatCfg = async () => {
-    setWxBusy(true);
-    setError("");
-    setNotice("");
-    try {
-      const res = await api<{ ok: boolean; message: string }>("/settings/wechat/test", {
-        method: "POST",
-        body: "{}",
-      });
-      setNotice(res.message);
-    } catch (err) {
-      setError(message(err));
-    } finally {
-      setWxBusy(false);
-    }
-  };
 
   const confirmDeleteOutput = async () => {
     if (!deleteTarget || deletingId) return;
@@ -543,14 +399,22 @@ export function StudioView({
 
   const renderIdeaCard = (idea: StudioIdea, highlightTag?: string) => {
     const refs = idea.knowledge_refs || [];
-    const pageIds = refs
-      .map((r) => (r.type === "knowledge_page" ? r.id || r.page_id : r.page_id))
-      .filter((x): x is string => Boolean(x));
-    const itemIds = refs
-      .filter((r) => r.type === "item" || (!r.page_id && (r.item_id || r.id)))
-      .map((r) => r.item_id || r.id)
-      .filter((x): x is string => Boolean(x));
-    const refCount = pageIds.length + itemIds.length;
+    const creationRefs: CreationRefItem[] = refs
+      .map((r) => {
+        const type =
+          r.type === "knowledge_page" || r.page_id
+            ? ("knowledge_page" as const)
+            : ("item" as const);
+        const id = (type === "knowledge_page" ? r.id || r.page_id : r.item_id || r.id) || "";
+        return {
+          type,
+          id,
+          title: r.title || id,
+          trust_tier: r.trust_tier,
+        };
+      })
+      .filter((r) => Boolean(r.id));
+    const refCount = creationRefs.length;
     const docType = idea.readiness?.doc_type || "tech_doc";
     const isAi = idea.origin === "column_ai";
     return (
@@ -558,7 +422,7 @@ export function StudioView({
         <div className="v5-cluster-badges v5-tabular">
           <span className="v5-badge solid-mica">{idea.domain}</span>
           {isAi ? (
-            <span className="v5-badge mica">✦ AI 精炼</span>
+            <span className="v5-badge mica">AI 精炼</span>
           ) : (
             <span className="v5-badge neutral">
               {highlightTag || ORIGIN_LABELS[idea.origin] || "智库关联"}
@@ -593,21 +457,18 @@ export function StudioView({
         <div className="v5-studio-opfoot">
           <button
             type="button"
-            className="v5-btn primary"
+            className="v5-btn"
             onClick={() =>
-              refCount > 0
-                ? openSynthesizeModal({
-                    pageIds,
-                    itemIds,
-                    title: idea.title,
-                    docType,
-                    instructions: idea.angle || idea.reason,
-                  })
-                : void promoteIdea(idea)
+              openSynthesizeModal({
+                refs: creationRefs,
+                title: idea.title,
+                docType,
+                instructions: idea.angle || idea.reason,
+              })
             }
           >
             <Layers size={13} aria-hidden="true" />{" "}
-            {refCount > 0 ? `带 ${refCount} 篇证据融合开写` : "开始创作"}
+            {refCount > 0 ? `带 ${refCount} 篇证据进入创作工作台` : "进入创作工作台"}
           </button>
           {!isAi && (
             <button
@@ -661,14 +522,18 @@ export function StudioView({
     sub: NonNullable<VaultTopicCluster["subtopics"]>[number],
     showJumpColumn: boolean,
   ) => {
-    const pageIds = sub.docs
-      .map((d) => d.page_id)
-      .filter((pid): pid is string => Boolean(pid));
-    const itemIds = sub.docs.filter((d) => !d.page_id).map((d) => d.id);
+    const creationRefs: CreationRefItem[] = sub.docs
+      .filter((d) => Boolean(d.page_id || d.id))
+      .map((d) => ({
+        type: d.page_id ? ("knowledge_page" as const) : ("item" as const),
+        id: (d.page_id || d.id) as string,
+        title: d.title || d.id,
+        trust_tier: d.trust_tier,
+      }));
     return (
       <article key={sub.id} className="workspace-card v5-studio-opcard">
         <div className="v5-cluster-badges v5-tabular">
-          <span className="v5-badge mica">{cl.domain}</span>
+          <span className="v5-badge neutral">{cl.domain}</span>
           {sub.angle_type && <span className="v5-badge neutral">{sub.angle_type}</span>}
           {sub.readiness_label && <span className="v5-badge ok">{sub.readiness_label}</span>}
         </div>
@@ -700,11 +565,10 @@ export function StudioView({
         <div className="v5-studio-opfoot">
           <button
             type="button"
-            className="v5-btn primary"
+            className="v5-btn"
             onClick={() =>
               openSynthesizeModal({
-                pageIds,
-                itemIds,
+                refs: creationRefs,
                 title: sub.title,
                 docType: sub.doc_type,
                 instructions: sub.angle,
@@ -743,28 +607,17 @@ export function StudioView({
             onChange={setTab}
             items={[
               { id: "opportunities", label: "创作机会", count: opportunityCount },
+              { id: "studio", label: "创作区" },
               { id: "outputs", label: "我的产出", count: outputs.length },
             ]}
           />
         }
         actions={
           <>
-            <button type="button" className="workspace-primary" onClick={() => openSynthesizeModal()}>
-              <Sparkles size={15} aria-hidden="true" /> 多篇智库 AI 合成
-            </button>
             <button type="button" className="workspace-btn" onClick={openCreate}>
               <Plus size={15} aria-hidden="true" /> 空白新建
             </button>
-            <button
-              type="button"
-              className="workspace-btn"
-              onClick={() => {
-                setSettingsPane("creator");
-                setSettingsOpen(true);
-              }}
-            >
-              <Settings2 size={15} aria-hidden="true" /> 创作配置
-            </button>
+
           </>
         }
       />
@@ -948,7 +801,7 @@ export function StudioView({
                 <div>
                   <h2>高价值选题 · 跨专栏 Top 精选</h2>
                   <small>
-                    汇聚已收藏选题、AI 专栏精炼、各专栏首选聚合切入点与高分信号（按综合价值排序）
+                    汇聚已收藏选题、AI 专栏精炼、各专栏首选聚合切入点与高分信号
                   </small>
                 </div>
               </div>
@@ -1080,9 +933,14 @@ export function StudioView({
                         <button
                           type="button"
                           className="workspace-btn"
-                          onClick={() => promoteIdea(idea)}
+                          onClick={() =>
+                            openSynthesizeModal({
+                              title: idea.title,
+                              instructions: idea.angle || idea.reason,
+                            })
+                          }
                         >
-                          转为草稿
+                          进入创作平台
                         </button>
                       </div>
                     ))
@@ -1165,8 +1023,8 @@ export function StudioView({
                     {activeCluster && (
                       <div className="v5-studio-colbanner">
                         <div style={{ minWidth: 0, flex: "1 1 240px" }}>
-                          <strong style={{ fontSize: 15 }}>{activeCluster.domain}</strong>
-                          <div className="workspace-note v5-tabular" style={{ margin: "3px 0 6px", fontSize: 12 }}>
+                          <strong style={{ fontSize: 14 }}>{activeCluster.domain}</strong>
+                          <div className="workspace-note v5-tabular" style={{ margin: "3px 0 6px", fontSize: 12.5 }}>
                             共 {activeCluster.count} 篇资料 · L2/L3 锚定 {activeCluster.anchored_count ?? 0} 篇 · 近 7 天新增 {activeCluster.recent_count ?? 0} 篇
                           </div>
                           {activeCluster.top_concepts.length > 0 && (
@@ -1226,6 +1084,41 @@ export function StudioView({
             </section>
           )}
         </div>
+      )}
+
+      {tab === "studio" && (
+        <section className="settings-panel workspace-stack" aria-label="创作区入口">
+          <div className="workspace-toolbar">
+            <div className="workspace-fill">
+              <h2 style={{ margin: 0 }}>创作区</h2>
+              <p className="workspace-note" style={{ margin: "4px 0 0" }}>
+                直接进入正在进行的创作草稿继续编辑；「进入创作平台」的入口都会落在这里。
+              </p>
+            </div>
+            <button type="button" className="workspace-primary" onClick={openCreate}>
+              <Plus size={15} aria-hidden="true" /> 新建空白草稿
+            </button>
+          </div>
+          {outputs.length === 0 ? (
+            <Empty>还没有创作草稿。可从「创作机会」选题进入创作，或点击右上角新建空白草稿。</Empty>
+          ) : (
+            <div className="workspace-list">
+              {outputs.slice(0, 6).map((o) => (
+                <div key={o.id} className="workspace-row">
+                  <span className="workspace-fill">
+                    <b>{o.title || "（未命名草稿）"}</b>
+                    <small>
+                      {o.author_mode === "ai" ? "AI 撰稿" : "人工撰稿"} · {kinds[o.kind]} · {date(o.updated_at)} · 修订 {o.revision_count ?? 1} 版
+                    </small>
+                  </span>
+                  <button type="button" className="workspace-primary" onClick={() => openOutput(o)}>
+                    <PenLine size={14} aria-hidden="true" /> 继续创作
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
       )}
 
       {tab === "outputs" && (
@@ -1296,7 +1189,7 @@ export function StudioView({
                     </div>
                     <div className="v5-output-card-topactions">
                       {openImpactCount > 0 && (
-                        <span className="v5-badge warn">⚡ 冲突 ({openImpactCount})</span>
+                        <span className="v5-badge warn">冲突 ({openImpactCount})</span>
                       )}
                       <button
                         type="button"
@@ -1465,9 +1358,9 @@ export function StudioView({
                           <button
                             type="button"
                             className="workspace-primary"
-                            disabled={wxBusy}
+                            disabled={variantWxBusy === v.id}
                             onClick={async () => {
-                              setWxBusy(true);
+                              setVariantWxBusy(v.id);
                               setError("");
                               try {
                                 const res = await api<{ draft: { media_id: string } }>(
@@ -1482,7 +1375,7 @@ export function StudioView({
                               } catch (err) {
                                 setError(message(err));
                               } finally {
-                                setWxBusy(false);
+                                setVariantWxBusy("");
                               }
                             }}
                           >
@@ -1544,269 +1437,17 @@ export function StudioView({
         </div>
       )}
 
-      {settingsOpen && (
-        <Modal wide title="创作画像与发布配置" close={() => setSettingsOpen(false)}>
-          <div className="workspace-form">
-            <Tabs
-              className="v5-segmented"
-              label="创作与发布配置面板"
-              active={settingsPane}
-              onChange={setSettingsPane}
-              items={[
-                { id: "creator", label: "创作画像" },
-                { id: "wechat", label: "微信公众号草稿箱" },
-              ]}
-            />
-            {settingsPane === "creator" && creator && (
-              <form className="workspace-form" onSubmit={saveCreator}>
-                <label className="workspace-inlinecheck">
-                  <input
-                    type="checkbox"
-                    checked={creator.enabled}
-                    onChange={(e) =>
-                      setCreator({ ...creator, enabled: e.target.checked })
-                    }
-                  />
-                  启用主动创作选题推荐（Today 同步展示高价值灵感精选）
-                </label>
-                <div className="workspace-two">
-                  <label>
-                    创作者定位
-                    <input
-                      value={creator.identity}
-                      onChange={(e) =>
-                        setCreator({ ...creator, identity: e.target.value })
-                      }
-                    />
-                  </label>
-                  <label>
-                    每日灵感上限（0–10，0 暂停）
-                    <input
-                      type="number"
-                      min={0}
-                      max={10}
-                      value={creator.daily_ideas.max_items}
-                      onChange={(e) =>
-                        setCreator({
-                          ...creator,
-                          daily_ideas: {
-                            ...creator.daily_ideas,
-                            max_items: Number(e.target.value),
-                          },
-                        })
-                      }
-                    />
-                  </label>
-                </div>
-                <label>
-                  表达风格与约束
-                  <textarea
-                    rows={3}
-                    value={creator.voice}
-                    onChange={(e) => setCreator({ ...creator, voice: e.target.value })}
-                  />
-                </label>
-                <div className="workspace-actions" style={{ marginBottom: 0 }}>
-                  <button type="submit" className="workspace-primary" disabled={busy}>
-                    保存创作画像
-                  </button>
-                </div>
-              </form>
-            )}
-            {settingsPane === "wechat" && wxCfg && (
-              <form className="workspace-form" onSubmit={saveWeChatCfg}>
-                <div className="workspace-two">
-                  <label>
-                    公众号 AppID
-                    <input
-                      value={wxCfg.app_id}
-                      onChange={(e) => setWxCfg({ ...wxCfg, app_id: e.target.value })}
-                      placeholder="wx1234567890abcdef"
-                    />
-                  </label>
-                  <label>
-                    AppSecret {wxCfg.secret_configured ? `（已保存：${wxCfg.secret_masked}，留空不修改）` : "（未配置）"}
-                    <input
-                      type="password"
-                      value={wxSecretInput}
-                      onChange={(e) => setWxSecretInput(e.target.value)}
-                      placeholder="输入新的 AppSecret"
-                    />
-                  </label>
-                </div>
-                <div className="workspace-two">
-                  <label>
-                    默认作者署名
-                    <input
-                      value={wxCfg.author}
-                      onChange={(e) => setWxCfg({ ...wxCfg, author: e.target.value })}
-                      placeholder="例如：芯片研发架构组"
-                    />
-                  </label>
-                  <label>
-                    默认永久封面 thumb_media_id（可选，文章自带配图时可自动上传）
-                    <input
-                      value={wxCfg.default_thumb_media_id}
-                      onChange={(e) => setWxCfg({ ...wxCfg, default_thumb_media_id: e.target.value })}
-                      placeholder="若文稿内已上传 PNG/JPG 配图可留空自动上传首图"
-                    />
-                  </label>
-                </div>
-                <div className="workspace-actions" style={{ marginBottom: 0 }}>
-                  <button type="submit" className="workspace-primary" disabled={wxBusy}>
-                    保存公众号配置
-                  </button>
-                  <button type="button" className="workspace-btn" disabled={wxBusy} onClick={() => void testWeChatCfg()}>
-                    测试连通性与 IP 白名单
-                  </button>
-                </div>
-              </form>
-            )}
-          </div>
-        </Modal>
-      )}
 
-      {synthOpen && (
-        <Modal title="多篇智库文档 AI 融合创作" close={() => !synthBusy && setSynthOpen(false)}>
-          <form className="workspace-form" onSubmit={submitSynthesize}>
-            <div className="workspace-two">
-              <label>
-                输出体裁
-                <select
-                  value={synthDocType}
-                  onChange={(e) => setSynthDocType(e.target.value as typeof synthDocType)}
-                >
-                  <option value="tech_doc">团队技术分享文档（讲清原理/细节/权衡，可导出 HTML 分享）</option>
-                  <option value="wechat_article">微信公众号技术长文（深度+可读，可直接推草稿箱）</option>
-                  <option value="architecture_rfc">架构技术调研备忘（RFC 风格）</option>
-                  <option value="comparison">多方案横向对比矩阵</option>
-                </select>
-              </label>
-              <label>
-                目标读者
-                <input value={synthAudience} onChange={(e) => setSynthAudience(e.target.value)} />
-              </label>
-            </div>
-            <label>
-              筛选智库文档与精读笔记
-              <input
-                value={synthQuery}
-                onChange={(e) => setSynthQuery(e.target.value)}
-                placeholder="输入标题或领域关键词快速过滤…"
-              />
-            </label>
-            <div className="v5-synth-picker">
-              {(selPageIds.length > 0 || selItemIds.length > 0) && (
-                <div className="v5-badge mica" style={{ alignSelf: "flex-start" }}>
-                  已锚定证据：{selPageIds.length} 篇知识页 · {selItemIds.length} 篇原始资料
-                </div>
-              )}
-              {synthLoading && <p className="workspace-note">正在读取智库认知资产与笔记…</p>}
-              {!synthLoading && (
-                <>
-                  {synthPages.filter((p) => !synthQuery || p.title.toLowerCase().includes(synthQuery.toLowerCase())).length > 0 && (
-                    <div className="v5-synth-group">
-                      <small>已沉淀认知资产（优先推荐）</small>
-                      {synthPages
-                        .filter((p) => !synthQuery || p.title.toLowerCase().includes(synthQuery.toLowerCase()))
-                        .slice(0, 15)
-                        .map((p) => (
-                          <label key={p.id} className="v5-synth-option">
-                            <input
-                              type="checkbox"
-                              checked={selPageIds.includes(p.id)}
-                              onChange={() =>
-                                setSelPageIds((prev) =>
-                                  prev.includes(p.id) ? prev.filter((x) => x !== p.id) : [...prev, p.id],
-                                )
-                              }
-                            />
-                            <span>{p.title} <small>({p.domain})</small></span>
-                          </label>
-                        ))}
-                    </div>
-                  )}
-                  {synthNotes.filter((n) => !synthQuery || n.title.toLowerCase().includes(synthQuery.toLowerCase())).length > 0 && (
-                    <div className="v5-synth-group">
-                      <small>我的精读笔记（个人理解沉淀）</small>
-                      {synthNotes
-                        .filter((n) => !synthQuery || n.title.toLowerCase().includes(synthQuery.toLowerCase()))
-                        .slice(0, 10)
-                        .map((n) => (
-                          <label key={n.id} className="v5-synth-option">
-                            <input
-                              type="checkbox"
-                              checked={selNoteIds.includes(n.id)}
-                              onChange={() =>
-                                setSelNoteIds((prev) =>
-                                  prev.includes(n.id) ? prev.filter((x) => x !== n.id) : [...prev, n.id],
-                                )
-                              }
-                            />
-                            <span>{n.title}</span>
-                          </label>
-                        ))}
-                    </div>
-                  )}
-                  {synthItems.filter((i) => !synthQuery || i.title.toLowerCase().includes(synthQuery.toLowerCase())).length > 0 && (
-                    <div className="v5-synth-group">
-                      <small>原始 PDF / 论文资料</small>
-                      {synthItems
-                        .filter((i) => !synthQuery || i.title.toLowerCase().includes(synthQuery.toLowerCase()))
-                        .slice(0, 12)
-                        .map((i) => (
-                          <label key={i.id} className="v5-synth-option">
-                            <input
-                              type="checkbox"
-                              checked={selItemIds.includes(i.id)}
-                              onChange={() =>
-                                setSelItemIds((prev) =>
-                                  prev.includes(i.id) ? prev.filter((x) => x !== i.id) : [...prev, i.id],
-                                )
-                              }
-                            />
-                            <span>{i.title} <small>({i.domain || "未分类"})</small></span>
-                          </label>
-                        ))}
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-            <label>
-              文稿标题（留空由 AI 自动拟定）
-              <input
-                value={synthTitle}
-                onChange={(e) => setSynthTitle(e.target.value)}
-                placeholder="例如：从 MRC 论文看新一代内存控制器功耗与延迟权衡"
-              />
-            </label>
-            <label>
-              融合重点或写作说明（可选）
-              <textarea
-                rows={2}
-                value={synthInstr}
-                onChange={(e) => setSynthInstr(e.target.value)}
-                placeholder="例如：请把 A 论文的架构和 B 论文的时序边界放到一起对比分析，适合组会分享"
-              />
-            </label>
-            <div className="workspace-actions" style={{ marginBottom: 0 }}>
-              <button
-                type="submit"
-                className="workspace-primary"
-                disabled={synthBusy || selPageIds.length + selItemIds.length + selNoteIds.length === 0}
-              >
-                <Layers size={14} />{" "}
-                {synthBusy
-                  ? "AI 正在融合多篇文档…"
-                  : `开始融合生成（已选 ${selPageIds.length + selItemIds.length + selNoteIds.length} 份）`}
-              </button>
-              <button type="button" className="workspace-btn" disabled={synthBusy} onClick={() => setSynthOpen(false)}>
-                取消
-              </button>
-            </div>
-          </form>
-        </Modal>
+      {createPreset && (
+        <CreateOutputModal
+          preset={createPreset}
+          close={() => setCreatePreset(null)}
+          created={(out) => {
+            setCreatePreset(null);
+            onChanged();
+            openOutput(out);
+          }}
+        />
       )}
 
       {deleteTarget && (

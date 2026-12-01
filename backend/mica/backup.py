@@ -27,6 +27,8 @@ DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 OBJECT = re.compile(r"objects/sha256/([0-9a-f]{2})/([0-9a-f]{62})\Z")
 REFERENCES = {
     "items": ("source_hash",),
+    "paper_downloads": ("source_hash",),
+    "reading_source_revisions": ("source_hash", "text_hash"),
     "item_revisions": ("text_hash",),
     "output_revisions": ("body_hash",),
     "knowledge_revisions": ("body_hash",),

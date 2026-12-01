@@ -1,4 +1,4 @@
-"""每日智库简报、雷达聚簇、信号反馈/一键沉淀与个人认知画像 API。"""
+"""每日智库简报、发现信号聚簇、信号反馈与个人认知画像 API。"""
 
 from __future__ import annotations
 
@@ -55,11 +55,20 @@ async def signal_feedback(request: Request) -> JSONResponse:
 
 async def signal_keep(request: Request) -> JSONResponse:
     body = await _object_body(request)
+    cluster_id = request.path_params["cluster_id"]
     res = await run_in_threadpool(
         request.app.state.briefing.keep_signal,
-        request.path_params["cluster_id"],
+        cluster_id,
         request_id=_field(body, "request_id"),
     )
+    await run_in_threadpool(
+        request.app.state.reading_sources.link_kept_item, "signal_cluster", cluster_id, res["item"]
+    )
+    candidate_id = res.pop("reading_candidate_id", None)
+    material_revision = res.pop("reading_material_revision", None)
+    if not res.get("already_kept") and candidate_id:
+        await run_in_threadpool(request.app.state.usage.record_candidate_kept, candidate_id,
+                                material_revision=material_revision)
     return JSONResponse(res)
 
 
