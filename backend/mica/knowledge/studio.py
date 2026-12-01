@@ -43,11 +43,14 @@ class StudioStore:
         gate: VerificationGate | None = None,
         usage: Any = None,
         settings: Any = None,
+        *,
+        on_usage_event: Callable[[dict[str, Any]], None] | None = None,
     ):
         self.workspace = workspace
         self.gate = gate or VerificationGate(workspace)
         self.usage = usage
         self.settings = settings
+        self._on_usage_event = on_usage_event
         self._impact_hooks: list[Callable[[dict[str, Any]], None]] = []
 
     def add_impact_hook(self, hook: Callable[[dict[str, Any]], None]) -> None:
@@ -837,14 +840,17 @@ class StudioStore:
         if not existing and self.usage is not None and evidence:
             for ref in linked_refs:
                 if ref.get("page_id"):
-                    self.usage.record_event(
+                    event = self.usage.record_event(
                         target_type="knowledge_page",
                         target_id=ref["page_id"],
                         release_id=final_release["id"],
                         action="cited_in_output",
                         actor="studio",
                         context_ref=output_id,
+                        visibility=evidence.get("visibility", "local_only"),
                     )
+                    if self._on_usage_event is not None:
+                        self._on_usage_event(event)
         return final_release
 
     def list_releases(self, output_id: str) -> list[dict[str, Any]]:

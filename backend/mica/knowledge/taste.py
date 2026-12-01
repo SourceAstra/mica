@@ -392,9 +392,9 @@ class TasteModelService:
         task_title = str(prof.get("task_title") or "").strip()
         if task_title:
             _push(f"课题：{task_title[:110]}")
-        for q in self.questions.list_questions().get("questions", []):
-            if q.get("demand_state") in ("active", "open"):
-                _push(f"探针：{q.get('public_query') or q.get('keyword') or q.get('text', '')[:80]}")
+        for q in self.questions.list_questions(refresh=False).get("questions", []):
+            if q.get("demand_state") in ("active", "open") and q.get("public_query_confirmed") and q.get("public_query"):
+                _push(f"探针：{q['public_query'][:80]}")
             if len(anchors) >= 6:
                 break
 
@@ -418,7 +418,7 @@ class TasteModelService:
                             _push(f"追问：{norm}")
                         if len(anchors) >= 8:
                             return anchors[:8]
-        for miss in self.usage.top_misses(days=7, limit=5):
+        for miss in self.usage.top_misses(days=7, limit=5, public_only=True):
             terms = extract_concepts(str(miss.get("query") or ""), limit=2)
             for t in terms:
                 norm = normalize_concept(t)
@@ -601,11 +601,16 @@ class TasteModelService:
         source: str = "realtime_feedback",
         change_log: dict[str, Any] | None = None,
         acknowledged_at: str | None = None,
+        expected_revision: int | None = None,
     ) -> dict[str, Any]:
         ts = _now()
         payload = {**payload, "computed_at": ts, "signal_count_30d": signal_count_30d}
         log_dict = dict(change_log) if change_log is not None else {}
         with self.workspace.connection(write=True) as db:
+            if expected_revision is not None and db.execute(
+                "SELECT 1 FROM taste_models WHERE is_active=1 AND revision=?", (expected_revision,),
+            ).fetchone() is None:
+                raise WorkspaceError("认知画像在睡梦巩固期间已更新", 409)
             db.execute("UPDATE taste_models SET is_active=0 WHERE is_active=1")
             cur = db.execute(
                 """INSERT INTO taste_models
@@ -640,6 +645,7 @@ class TasteModelService:
             "active_anchors": list(state.get("active_anchors") or []),
             "recent_deltas": list(state.get("recent_deltas") or []),
             "source_signals": dict(state.get("source_signals") or {"proven_hosts": [], "noisy_hosts": []}),
+            "sleep_learning": dict(state.get("sleep_learning") or {}),
             "manual_overrides": {
                 "topics": dict((state.get("manual_overrides") or {}).get("topics") or {}),
                 "concepts": dict((state.get("manual_overrides") or {}).get("concepts") or {}),
@@ -905,6 +911,24 @@ class TasteModelService:
         )
         return {**updated, "last_effect": effect}
 
+    def apply_usage_event(self, event: dict[str, Any]) -> None:
+        """对成功写入的新公开事件应用与夜间回放相同的权重。"""
+        if event["deduplicated"] or event["visibility"] != "public_source":
+            return
+        verdict = _VALUE_EVENT_TO_VERDICT.get(event["action"])
+        meta = _json_obj(event["meta_json"])
+        if not verdict or not (meta.get("domain") or meta.get("topic_branch")):
+            return
+        self.apply_signal_feedback(
+            domain=meta.get("domain") or "",
+            topic_branch=meta.get("topic_branch") or "",
+            title=meta.get("title") or "",
+            summary=meta.get("summary") or "",
+            signal_type=meta.get("signal_type") or "",
+            concepts=meta.get("concepts") or [],
+            verdict=verdict,
+        )
+
     def reverse_feedback(
         self,
         *,
@@ -1108,8 +1132,13 @@ class TasteModelService:
 
         eval_by_key = {e["article_key"]: e for e in evaluations if e.get("article_key")}
         eval_targets: set[str] = {e["target_id"] for e in evaluations if e.get("target_id")}
+        current_votes: dict[str, str] = {}
         for fb in feedbacks:
             if fb.get("article_key") in eval_by_key:
+                if fb.get("actor") == "user" and fb["verdict"] in (
+                    "high_value", "medium_value", "no_value", "useful", "irrelevant", "known", "too_shallow"
+                ):
+                    current_votes.setdefault(fb["article_key"], fb["verdict"])
                 ev = fb.get("evidence") or {}
                 for tid in (fb.get("target_id"), ev.get("candidate_id"), ev.get("item_id")):
                     if tid:
@@ -1117,10 +1146,13 @@ class TasteModelService:
 
         ledger_items: list[dict[str, Any]] = []
         for ev in evaluations:
+            vote = current_votes.get(ev["article_key"])
+            if vote in ("known", "too_shallow"):
+                continue
             ledger_items.append(
                 {
                     "at": ev.get("updated_at") or ev.get("created_at") or _now(),
-                    "verdict": ev["rating"],
+                    "verdict": vote if vote in ("useful", "irrelevant") else ev["rating"],
                     "reason": ev.get("reason") or "",
                     "domain": ev.get("domain") or "",
                     "topic": ev.get("topic_branch") or ev.get("domain") or "",
@@ -1154,6 +1186,8 @@ class TasteModelService:
                 continue
             seen_fb_keys.add(dedup_key)
             evd = fb.get("evidence") or {}
+            if fb["target_type"] == "question" and not evd.get("domain"):
+                continue
             ledger_items.append(
                 {
                     "at": fb.get("at") or _now(),
@@ -1178,6 +1212,8 @@ class TasteModelService:
             if not verdict:
                 continue
             meta = evt.get("meta") or {}
+            if not meta.get("domain") and not meta.get("topic_branch"):
+                continue
             ak = str(meta.get("article_key") or "")
             if action == "kept_to_vault" and ((ak and ak in eval_by_key) or evt.get("target_id") in eval_targets):
                 continue
@@ -1245,52 +1281,70 @@ class TasteModelService:
 
         # 3. 睡梦深度校准与 LLM 提纯概念增量
         depth_reasons: dict[str, str] = {}
-        if isinstance(sleep_updates, dict):
-            for raw_term in (sleep_updates.get("prefer_concepts") or [])[:10]:
-                norm = normalize_concept(str(raw_term))
-                if not norm:
-                    continue
-                entry = dict(concept_weights.get(norm) or {"pos": 0.0, "neg": 0.0, "score": 0.0})
-                entry["pos"] = round(float(entry.get("pos", 0.0)) + 0.8, 3)
-                entry["score"] = _bayesian_score(entry["pos"], float(entry.get("neg", 0.0)))
-                entry["updated_at"] = _now()
-                concept_weights[norm] = entry
+        learned = base["sleep_learning"]
+        min_day = (now_utc - timedelta(days=30)).date().isoformat()
+        concepts_by_term = {
+            term: item for term, item in (learned.get("concepts") or {}).items()
+            if item["day"] >= min_day and item["day"] > forgotten_concepts.get(term, "")[:10]
+        }
+        depth_by_topic = {
+            key: item for key, item in (learned.get("depth") or {}).items() if item["day"] >= min_day
+        }
+        if sleep_updates:
+            day = sleep_updates["day"]
+            for polarity, key in (("prefer", "prefer_concepts"), ("suppress", "suppress_concepts")):
+                for term in sleep_updates[key][:10]:
+                    concepts_by_term[term] = {"polarity": polarity, "day": day}
+            for adjustment in sleep_updates["depth_adjustments"][:8]:
+                if isinstance(adjustment, dict) and (topic := str(adjustment.get("topic") or "").strip()):
+                    depth_by_topic[topic.casefold()] = {**adjustment, "day": day}
+        base["sleep_learning"] = {"concepts": concepts_by_term, "depth": depth_by_topic}
 
-            for raw_term in (sleep_updates.get("suppress_concepts") or [])[:10]:
-                norm = normalize_concept(str(raw_term))
-                if not norm or self._is_protected(norm, protected):
+        sleep_concepts: dict[str, dict[str, Any]] = {}
+        for norm, learning in concepts_by_term.items():
+            if learning["day"] >= min_day and learning["day"] > forgotten_concepts.get(norm, "")[:10]:
+                sleep_concepts[norm] = learning
+            if learning["polarity"] == "prefer":
+                self._apply_verdict_delta(
+                    matched=self._match_or_create_topic(topics, domain="", topic="", topic_branch="", base_floor=base_floor),
+                    concept_weights=concept_weights, type_weights=type_weights, terms=[norm],
+                    signal_type="", verdict="high_value", reason="", protected=protected,
+                    decay=math.exp(-DECAY_LAMBDA * max(0, (now_utc.date() - datetime.fromisoformat(learning["day"]).date()).days)),
+                    ts_now=learning["day"],
+                )
+            else:
+                if self._is_protected(norm, protected):
                     continue
                 if norm in manual_concepts and (manual_concepts[norm].get("polarity") == "prefer"):
                     continue
-                entry = dict(concept_weights.get(norm) or {"pos": 0.0, "neg": 0.0, "score": 0.0})
-                entry["neg"] = round(float(entry.get("neg", 0.0)) + 0.8, 3)
-                entry["score"] = _bayesian_score(float(entry.get("pos", 0.0)), entry["neg"])
-                entry["updated_at"] = _now()
-                concept_weights[norm] = entry
-
-            for adj in (sleep_updates.get("depth_adjustments") or [])[:8]:
-                if not isinstance(adj, dict):
-                    continue
-                tname = str(adj.get("topic") or "").strip()
-                if not tname:
-                    continue
-                if (manual_topics.get(tname) or {}).get("depth_floor") is not None:
-                    continue
-                try:
-                    delta = max(-0.5, min(0.5, float(adj.get("delta") or 0.0)))
-                except (TypeError, ValueError):
-                    continue
-                if abs(delta) < 0.05:
-                    continue
-                matched = self._match_or_create_topic(
-                    topics, domain=tname, topic=tname, topic_branch="", base_floor=base_floor,
+                self._apply_verdict_delta(
+                    matched=self._match_or_create_topic(topics, domain="", topic="", topic_branch="", base_floor=base_floor),
+                    concept_weights=concept_weights, type_weights=type_weights, terms=[norm],
+                    signal_type="", verdict="no_value", reason="", protected=protected,
+                    decay=math.exp(-DECAY_LAMBDA * max(0, (now_utc.date() - datetime.fromisoformat(learning["day"]).date()).days)),
+                    ts_now=learning["day"],
                 )
-                if matched.get("manual_depth"):
-                    continue
-                new_floor = max(1.0, min(4.0, round(float(matched["depth_floor"]) + delta, 1)))
-                matched["depth_floor"] = new_floor
-                matched["depth_label"] = self.depth_label(new_floor)
-                depth_reasons[matched["name"].casefold()] = str(adj.get("reason") or "睡梦深度校准")[:120]
+        base["sleep_learning"]["concepts"] = sleep_concepts
+
+        for adj in depth_by_topic.values():
+            tname = str(adj.get("topic") or "").strip()
+            if not tname or (manual_topics.get(tname) or {}).get("depth_floor") is not None:
+                continue
+            try:
+                delta = max(-0.5, min(0.5, float(adj.get("delta") or 0.0)))
+            except (TypeError, ValueError):
+                continue
+            if abs(delta) < 0.05:
+                continue
+            matched = self._match_or_create_topic(
+                topics, domain=tname, topic=tname, topic_branch="", base_floor=base_floor,
+            )
+            if matched.get("manual_depth"):
+                continue
+            new_floor = max(1.0, min(4.0, round(float(matched["depth_floor"]) + delta, 1)))
+            matched["depth_floor"] = new_floor
+            matched["depth_label"] = self.depth_label(new_floor)
+            depth_reasons[matched["name"].casefold()] = str(adj.get("reason") or "睡梦深度校准")[:120]
 
         # 4. 30 天无交互主题向默认水位回调 0.2（按日幂等），及沉默疲劳主题温和降温
         fatigued_topics = {
@@ -1519,6 +1573,7 @@ class TasteModelService:
         sanitized_updates: dict[str, Any] | None = None
         if isinstance(taste_updates, dict):
             sanitized_updates = {
+                "day": sleep_day,
                 "prefer_concepts": [
                     norm
                     for raw in (taste_updates.get("prefer_concepts") or [])
@@ -1634,6 +1689,7 @@ class TasteModelService:
             source="sleep_consolidation",
             change_log=change_log,
             acknowledged_at=None,
+            expected_revision=prev["revision"],
         )
 
     def sync_static_profile(self) -> dict[str, Any]:
@@ -1886,6 +1942,10 @@ class TasteModelService:
                 raise WorkspaceError("撤销项格式无效", 422)
             if kind == "concept":
                 norm = normalize_concept(val) or val.lower()
+                base["sleep_learning"]["concepts"] = {
+                    term: entry for term, entry in (base["sleep_learning"].get("concepts") or {}).items()
+                    if term != norm
+                }
                 base["concept_weights"] = {
                     k: v
                     for k, v in base["concept_weights"].items()
@@ -1900,6 +1960,10 @@ class TasteModelService:
                 ]
                 effects.append("已撤销睡梦筛选条款")
             else:  # depth
+                base["sleep_learning"]["depth"] = {
+                    key: entry for key, entry in (base["sleep_learning"].get("depth") or {}).items()
+                    if key != val.casefold()
+                }
                 matched = next((t for t in base["topics"] if t["name"].casefold() == val.casefold()), None)
                 if matched is not None:
                     prev_floor = None
@@ -2055,6 +2119,6 @@ class TasteModelService:
             "suppress_rules": [
                 r["text"] for r in (state.get("editorial_rules") or []) if r.get("polarity") == "suppress"
             ][:6],
-            "active_anchors": (state.get("active_anchors") or [])[:8],
+            "active_anchors": self._collect_active_anchors((self.profiles.current() or {}).get("profile") or {}),
             "source_signals": state.get("source_signals") or {"proven_hosts": [], "noisy_hosts": []},
         }

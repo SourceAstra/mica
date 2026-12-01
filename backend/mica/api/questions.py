@@ -59,7 +59,7 @@ async def dismiss(request: Request) -> JSONResponse:
         revision_id=_field(body, "revision_id"),
         reason=_field(body, "reason"),
     )
-    kw = str(question.get("public_query") or question.get("keyword") or "")
+    kw = str(question.get("public_query") or "") if question.get("public_query_confirmed") else ""
     domain = str(question.get("domain") or "")
     await run_in_threadpool(
         request.app.state.usage.record_event,
@@ -68,8 +68,8 @@ async def dismiss(request: Request) -> JSONResponse:
         release_id=question.get("revision_id", ""),
         action="question_dismiss",
         actor="user",
-        visibility="public_source",
-        meta={"domain": domain, "keyword": kw[:120]},
+        visibility="public_source" if kw else "local_only",
+        meta={"domain": domain, "title": kw[:120]} if kw else None,
     )
     return JSONResponse({"question": question})
 
@@ -84,17 +84,17 @@ async def insufficient(request: Request) -> JSONResponse:
         reason=reason,
         cooldown_days=body.get("cooldown_days", 14),
     )
-    kw = str(question.get("public_query") or question.get("keyword") or "")
+    kw = str(question.get("public_query") or "") if question.get("public_query_confirmed") else ""
     domain = str(question.get("domain") or "")
-    await run_in_threadpool(
+    event = await run_in_threadpool(
         request.app.state.usage.record_event,
         target_type="question",
         target_id=question["id"],
         release_id=question.get("revision_id", ""),
         action="question_insufficient",
         actor="user",
-        visibility="public_source",
-        meta={"domain": domain, "keyword": kw[:120]},
+        visibility="public_source" if kw else "local_only",
+        meta={"domain": domain, "title": kw[:120]} if kw else None,
     )
     await run_in_threadpool(
         request.app.state.usage.record_feedback,
@@ -103,18 +103,9 @@ async def insufficient(request: Request) -> JSONResponse:
         verdict="insufficient",
         reason=reason,
         actor="user",
-        visibility="public_source",
+        visibility="local_only",
     )
-    if domain:
-        await run_in_threadpool(
-            request.app.state.taste.apply_signal_feedback,
-            domain=domain,
-            topic=domain,
-            title=kw or domain,
-            verdict="insufficient",
-            concepts=[kw] if kw else None,
-            visibility="public_source",
-        )
+    await run_in_threadpool(request.app.state.taste.apply_usage_event, event)
     return JSONResponse({"question": question})
 
 

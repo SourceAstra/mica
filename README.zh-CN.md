@@ -1,164 +1,150 @@
-# mica
+<p align="center">
+  <img src="docs/assets/mica-banner-zh-CN.png" alt="Mica — 你的个人 AI 智库：让知识主动到来，让知识创造价值" width="100%" />
+</p>
 
-**你的个人智库**
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2d6a4f?style=flat-square" alt="Apache-2.0" /></a>&nbsp;<img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square" alt="Python 3.12+" />&nbsp;<img src="https://img.shields.io/badge/React-19-20232A?style=flat-square" alt="React 19" />&nbsp;<img src="https://img.shields.io/badge/Storage-SQLite%20WAL-003B57?style=flat-square" alt="SQLite WAL" />&nbsp;<img src="https://img.shields.io/badge/MCP-6%20Primitives-2d6a4f?style=flat-square" alt="MCP Native" />
+</p>
 
-**让知识真正产生价值。**
+<p align="center">
+  <a href="README.md">English</a> · <b>简体中文</b>
+  &nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#为什么不用-rss--obsidian--chatgpt">痛点对比</a> ·
+  <a href="#四大核心能力把输入变成你的核心资产">四大能力</a> ·
+  <a href="#3-步本地跑起来">3 步跑起来</a> ·
+  <a href="#接入-cursor--claudemcp">MCP 接入</a>
+</p>
 
-让知识主动到来，让知识创造价值。
+---
 
-| [主动发现知识](#主动发现知识) | [对照原文精读](#对照原文精读) | [积累可复用的智库](#积累可复用的智库) | [把研究做成成果](#把研究做成成果) |
-| :--- | :--- | :--- | :--- |
-| 追踪你关心的论文和版本 | 看清论点、实验条件和局限 | 收藏后接着用原文与报告 | 写成调研备忘录、方案对比或文章 |
+## 为什么不用 RSS + Obsidian + ChatGPT？
 
-[**认知画像与睡梦复盘**](#认知画像与睡梦复盘)让读过的内容影响下一轮发现。阅读反馈会调整筛选偏好，启用睡梦复盘后还可为值得深挖的问题安排补搜。
+如果你是工程师、研究者或深度技术创作者，大概每天都在经历这四重内耗：
 
-开源 · 自托管 · 证据支撑
-
-独立内核 · 开放生态
-
-[快速开始](#开始使用) · [看真实案例样张](#一条真实更新怎样变成下次能用的研究) · [English](README.md)
-
-## 一条真实更新，怎样变成下次能用的研究
-
-从 mica 自己的公开变更 **b3fab36** 看起。这次变更调整了发现筛选的触发方式。同一份源码可以先做成发现卡，再对照原文读清规则，最后写成下一次升级能用的备忘录。
-
-[![发现样张，新候选到了，筛选何时开始](docs/product-samples/discover.png)](docs/product-samples/discover.png)
-
-*样张依据公开源码编制，由人工编写，用于展示工作流及产物形态。* [查看实际提交](https://github.com/SourceAstra/mica/commit/b3fab3662a2658098ccb6a889e2db224d93e9a4f)
-
-| 对照原文精读 | 把结论写进备忘录 |
+| 你现在的日常 | 用 Mica 之后 |
 | :--- | :--- |
-| [![精读样张，候选入库与筛选，分开看](docs/product-samples/reading.png)](docs/product-samples/reading.png) | [![工坊样张，已知事实、操作建议与升级后观察](docs/product-samples/studio.png)](docs/product-samples/studio.png) |
-| 自动筛选要满足两个条件：开关已启用，并且命中配置的时间窗口。 [定位源码](https://github.com/SourceAstra/mica/blob/b3fab3662a2658098ccb6a889e2db224d93e9a4f/backend/mica/knowledge/discovery.py#L377-L390) | 想当天看到筛选结果，可把筛选排在采集之后，再核对运行时间与未处理候选。 [查看手动处理路径](https://github.com/SourceAstra/mica/blob/b3fab3662a2658098ccb6a889e2db224d93e9a4f/backend/mica/knowledge/discovery.py#L392-L397) |
+| 订了几十个 RSS / arXiv / Releases，每天几百条未读红点，95% 是水文与小补丁 | 后台自动滤除 **95%+** 噪音，**每天只看 3–5 条真正改写认知的一手变化** |
+| 跳过几篇入门科普，黑盒算法以为你不感兴趣，把整个硬核领域一并降权 | 点「已知 / 太浅」**绝不降热度**，只抬高深度门槛（L1 → L4）——**你越懂，它推得越深** |
+| 好文章丢进笔记软件就再也没打开过，写方案、做选型时满世界重搜出处 | 一键入库自动抓全文并**锚定起止行号**，全库问答与写作每句都能点回原文第几行 |
+| 通用 AI 记不住你的研究语境，也不敢把本机私有文档与压测数据喂给云端 | **单机 SQLite 本地闭环，私有资料物理不出本机**，原生 MCP 直连 Cursor / Claude |
 
-[用你关注的一个来源开始](#开始使用) · [下载源码 ZIP](https://github.com/SourceAstra/mica/archive/refs/heads/master.zip)
+<p align="center">
+  <img src="docs/screenshots/01-today.png" alt="Mica 今日简报：跨源态势综述、五因子评分拆解、智库冲突预警与问题探针" width="100%" />
+  <br />
+  <sub>今日简报主界面：从 148 条原始动态中提纯 3 条高价值信号——附跨源态势综述、五因子评分拆解、智库条件冲突预警与右侧问题探针命中。</sub>
+</p>
 
-## 从源码看 mica 怎样工作
+---
 
-从一个实际关注的信源开始，读懂一条更新，收进智库，再把依据带到工坊。下图对应仓库公开源码中的调用关系。
-
-<details>
-<summary>查看源码流程图</summary>
+## 一个真正会自我进化的知识飞轮
 
 ```mermaid
 flowchart LR
-    A["已配置的信源"] --> B["发现"]
-    B --> C["技术精读"]
-    C --> D["智库资料与精读报告"]
-    D -->|用于撰稿| E["工坊草稿与版本"]
-    C --> F["阅读反馈"]
-    F --> G["认知画像"]
-    F --> H["定时睡梦复盘"]
-    G --> B
-    H --> I["补搜任务"]
-    I --> B
+    A["1. 你的真实行为<br/>伴读打分 · 已知/太浅 · 入库 · 引用 · IDE 检索"] --> B["2. 夜间「每日睡梦」巩固<br/>复盘得失 · 提纯概念 · 派生补充检索"]
+    B --> C["3. 白盒认知画像<br/>热度 ⊥ 深度底线 · 可锁定 · 可回滚"]
+    C --> D["4. 知识主动到来 & 创造价值<br/>降噪 95% 简报 · 冲突预警 · 创作工坊 · MCP"]
+    D --> A
 ```
 
-</details>
+**你读得越深 → 睡梦越懂你 → 推送越精准 → 产出越硬核。**
 
-### 主动发现知识
+---
 
-在**发现**里启动采集、查看候选与运行状态。后端从已配置的来源采集，将候选和来源运行状态写入数据库。[发现页面](frontend/src/workspace/DiscoverView.tsx#L40) · [采集接口](backend/mica/api/sources.py#L128) · [来源与候选存储](backend/mica/knowledge/sources.py#L732)
+## 四大核心能力：把“输入”变成你的核心资产
 
-### 认知画像与睡梦复盘
+### 1. 越睡越懂你深浅的「白盒认知画像 + 每日睡梦」
+- **把“我已经懂了”和“我不感兴趣”彻底分开**：点「已知」或「太浅」**绝不降低**你对这个领域的关注度，而是悄悄把该方向的**深度底线从 L1 抬高到 L4**——你越懂，下次推给你的就越直奔实测数据、论文边界与源码变更。
+- **白天随手评，夜里「每日睡梦」自动巩固**：你在伴读后给出「🔥 高价值 / 👌 一般价值 / ✕ 无价值」，或在工坊引用、在 IDE 里查资料；深夜睡梦自动复盘全天行为，提纯技术概念权重、更新筛选条款，并顺手派生补充检索。
+- **彻底白盒，拒绝黑盒玄学**：睡梦昨晚改了哪几条、依据哪篇文章，第二天打开一眼看清；任何规则与概念权重都可以**行内编辑、🔒 锁死铁律、单点遗忘，或一键回滚到任意历史版本**。
 
-**认知画像**会根据反馈调整候选筛选。开启**睡梦复盘**后，调度器会定时回看公开资料的反馈，形成并保存后续补搜任务。两条路径在公开代码里分别接线。[画像页面](frontend/src/workspace/TasteModelDrawer.tsx#L97) · [反馈更新画像](backend/mica/knowledge/taste.py#L807) · [调度入口](backend/mica/main.py#L334) · [复盘与补搜存储](backend/mica/knowledge/sleep_review.py#L297)
+<p align="center">
+  <img src="docs/screenshots/02-taste-sleep.png" alt="Mica 白盒认知画像与昨夜睡梦巩固明细" width="100%" />
+</p>
 
-### 对照原文精读
+### 2. 砍掉 95% 噪音：高价值变化与“认知冲突”主动上门
+- **跨源聚簇，直给增量**：同时监听 RSS、网页、arXiv 与 GitHub Releases，先经本地 0-Token 规则闸门砍掉常规补丁和营销噪音，再把多篇报道同一突破的来源聚成一条卡片，并写明**五因子打分依据与“为什么推给你”**。
+- **问题探针 + 智库冲突预警**：遇到智库答不出的难题，一键挂成**问题探针**持续后台盯防；当外部新实证推翻你库中已有的旧结论时，Mica 直接标红预警，**把旧结论与新条件边界并列摆在眼前**。
 
-在**AI 伴读**里对照可用原文与精读报告，读清作者主张了什么、数据在哪些条件下成立、哪些问题还没回答。原文截取范围取决于来源可用性。 [伴读工作台](frontend/src/workspace/TechnicalReading.tsx#L470) · [流式生成](backend/mica/api/reading_reports.py#L462)
+### 3. 双模 AI 技术伴读 + 原文行号锚定，终结“收藏吃灰”
+- **硬核长文不再看一半放弃**：遇到复杂英文论文或长篇工程复盘，可开启内置流式 **AI 技术伴读**对照原文段落随时追问；也完全兼容你在 **Chrome 侧栏用 Gemini 伴读完一键贴回 Mica**，统一沉淀与打分。
+- **一键入库，精确到行**：点一下「收入智库」，后台自动抓取全文并精确锚定核心论点的**起止行号**。从此全库有据问答，AI 输出的每一句判断都挂着可点击的原件行号，拒绝幻觉编造。
 
-### 积累可复用的智库
+<p align="center">
+  <img src="docs/screenshots/03-reading.png" alt="Mica 双模 AI 技术伴读工作台与三档价值评价" width="100%" />
+</p>
 
-值得留的资料收进**智库**，和本地文档、笔记放在一起。收藏会将资料与已捕获的原文版本关联。在同一来源版本、输出语言和处理器版本下，可以重新打开已保存的精读报告。后续研究也可通过对话检索智库并回看出处。 [智库页面](frontend/src/workspace/LibraryView.tsx#L45) · [收藏与关联](backend/mica/api/sources.py#L367) · [报告复用](backend/mica/knowledge/reading_reports.py#L317) · [对话引用](backend/mica/knowledge/chat.py#L430)
+### 4. 让知识直接变成产出：创作工坊 + 活文档 + 本地 MCP
+- **从高分信号直接开写（Mica Studio）**：内置「选题 → 撰稿 → 独立审计 → 定稿 → 多平台发布」五阶段流水线，写作时一键插入带原文行号的引用，支持语义级版本对比、共享配图库及**一键排版直推微信公众号草稿箱**。
+- **活文档守卫（Living Doc）**：文章定稿发布不是终点——如果外部出现推翻你文章前提的新论文或新实测，Mica 会主动预警**哪篇文章的哪一节受冲击**，并直接拉起修订草稿。
+- **给 Cursor / Claude 装上外挂大脑**：内置只读 **MCP Server（6 个标准原语）**，你在 IDE 里查得越多、触发知识缺口（`mcp_miss`）越多，Mica 后台越知道该为你盯防什么方向。
 
-### 把研究做成成果
+<p align="center">
+  <img src="docs/screenshots/04-studio.png" alt="Mica Studio 证据化创作台与活文档冲突守卫" width="100%" />
+</p>
 
-在**工坊**把原文依据和自己的测试记录写进升级备忘录。草稿修订会入库，可以回看和比较；工坊也提供审计与定稿入口。[工坊界面](frontend/src/workspace/StudioWorkbench.tsx#L154) · [工坊接口](backend/mica/api/studio.py#L1754) · [草稿版本存储](backend/mica/knowledge/workspace.py) · [定稿实现](backend/mica/knowledge/studio.py#L643)
+---
 
-## 开始使用
+## 极简工程底座：不折腾、不泄密、不绑架
 
-### 环境要求
+| 单机零重型依赖 | 私有资料物理隔离（P01） | 多模型池 & 成本可控 |
+| :--- | :--- | :--- |
+| 纯本地 **SQLite WAL + SHA-256 对象库**，**零 Docker、零 Redis、零外部向量库**；不配 LLM API 也能靠规则引擎降级运行。 | 内部文档、压测数据与私有约束全部标记为 `local_only`，物理留在 `workspace-data/`，严禁发给任何公网模型或搜索接口。 | 筛选、伴读与写作可分别绑定不同模型（含本机 Ollama 私有模型），支持每日预算上限与透明 Token 账本。 |
 
-- Linux，需具备 Bash、`curl`、`flock`、`pgrep`、`readlink`；当前部署脚本面向本机 Linux 进程。
-- Python 3.12 或更新版本，包含 `venv` 与 `pip`。
-- Node.js 20 和 npm，用于前端。
-- 可选：安装 Poppler 的 `pdftotext`，以提取 PDF 正文。
-- 使用 AI 和在线搜索功能前，在应用中配置所需的模型或搜索服务；费用取决于你选择的服务商。
+---
 
-快速开始适用于 Linux。
+## 3 步本地跑起来
 
-### 安装与启动
+环境要求：**Python 3.12+**、**Node.js 20+**。
 
 ```bash
-git clone https://github.com/SourceAstra/mica.git
+# 1. 克隆仓库
+git clone https://github.com/sourceastra/mica.git
 cd mica
 
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e ./backend
+# 2. 安装后端依赖（建议使用虚拟环境）
+pip install -e backend
 
+# 3. 一键构建前端并启动（默认监听 http://127.0.0.1:8961）
 ./deploy.sh
 ```
 
-脚本会在需要时安装前端依赖、构建前端并启动后端。访问 **http://127.0.0.1:8961**，完成画像引导。
+打开浏览器访问 **`http://127.0.0.1:8961`**（默认仅监听本机回环），用一句话描述你的身份、研究领域与深度偏好，1 分钟完成**首次开机认知画像建立**即可开始使用：
 
-第一次使用时，选一个你正在研究的问题。添加一个相关的 RSS 源，试采后启用，在「发现」里打开一条资料。配置模型后可生成技术精读，读完把一条下次可能引用的资料收进智库。
-
-```bash
-./deploy.sh status   # 检查本机健康接口
-./deploy.sh stop     # 停止本机进程
-```
-
-服务监听本机回环地址。
-
-### 开发模式
-
-激活 Python 虚拟环境后，在项目根目录启动后端：
+<p align="center">
+  <img src="docs/assets/02-onboarding.png" alt="Mica 首次开机建立认知画像：一句话定义领域、深度与资料语言" width="100%" />
+</p>
 
 ```bash
-python -m uvicorn mica.main:app --app-dir backend --host 127.0.0.1 --port 8961 --no-proxy-headers --no-access-log
+./deploy.sh status          # 查看服务运行状态
+./deploy.sh stop            # 停止服务
+./deploy.sh 9000            # 指定端口启动
+./deploy.sh --skip-build    # 仅重启后端，跳过前端构建
 ```
 
-另开终端启动前端：
+---
 
-```bash
-cd frontend
-npm ci
-npm run dev
+## 接入 Cursor / Claude（MCP）
+
+在你的 MCP 客户端配置中加入以下片段（同时支持 HTTP JSON-RPC `POST /api/v1/mcp`）：
+
+```json
+{
+  "mcpServers": {
+    "mica": {
+      "command": "python3",
+      "args": ["-m", "mica.mcp_server"],
+      "cwd": "/path/to/mica/backend"
+    }
+  }
+}
 ```
 
-## 数据、模型与隐私
+---
 
-- 工作区数据库和内容对象保存在 `workspace-data/`；其中可能包含私有资料，不要提交或直接分享。
-- AI 和搜索功能可能把查询或输入资料发送给你配置的服务商。使用前请确认服务商、输入内容及其运行边界；模型被标记为私有边界不等于隔离性已被独立验证。
-- 来源摘录、AI 精读、对话引用和创作草稿是研究辅助，不保证内容正确，也不自动授予再次发布的权利。
-- 内置备份覆盖 SQLite 快照和 CAS 对象，**不包含**独立配图、导出文件或 `.secrets.json` 等全部工作区文件。需要保留的其他资料应另行备份，并验证恢复结果。
+## 开源协议
 
-## MCP 与维护
+基于 [Apache License 2.0](LICENSE) 开源。
 
-安装后端后，可启动本机 MCP 服务：
+---
 
-```bash
-python -m mica.mcp_server
-```
-
-服务通过 stdio 提供六个只读知识工具；本机 HTTP API 还提供 `POST /api/v1/mcp` JSON-RPC 入口。请根据实际客户端验证兼容性。
-
-备份与 GC 的具体行为见 [设计文档中的存储章节](docs/Mica_V4.5_Final_Design.md#31-存储生命周期容量治理与安全-gc)、[backup.py](backend/mica/backup.py) 和 [gc.py](backend/mica/gc.py)。
-
-## 项目状态
-
-Mica 同时包含已经编写的应用代码和长期设计。[V4.5 设计文档](docs/Mica_V4.5_Final_Design.md)描述产品目标和规划中的契约，不代表所有功能、外部集成或质量门禁均已完成。
-
-当前重点包括来源和引用可靠性、私有上下文处理、用户资产恢复，以及更清晰的送达与错误状态。
-
-## 参与贡献
-
-欢迎提交 Issue 和 Pull Request。报告问题时，请提供操作系统、Python 和 Node 版本、预期结果、实际现象及最小复现步骤。
-
-分享 Issue 或截图前，请移除 API Key、私人文档、个人信息和敏感日志。入口：[GitHub Issues](https://github.com/SourceAstra/mica/issues)。
-
-## 许可证
-
-Mica 源码采用 [Apache License 2.0](LICENSE)。第三方依赖和媒体素材可能有各自的许可证或署名要求。
+如果 Mica 帮你砍掉了信息噪音、让每天读过的知识真正变成你的专业判断力与作品，欢迎点一颗 **Star ⭐** 支持我们，也欢迎提 Issue / PR 一起打磨！

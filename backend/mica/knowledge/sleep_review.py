@@ -393,7 +393,7 @@ class SleepReview:
             LOGGER.exception("信源域名画像聚合失败 day=%s", day)
             source_signals = {"proven_hosts": [], "noisy_hosts": []}
 
-        if self.taste is not None:
+        if self.taste is not None and result["status"] != "failed":
             try:
                 consolidated = self.taste.consolidate_from_sleep(
                     sleep_day=day,
@@ -406,6 +406,9 @@ class SleepReview:
                 result["change_log"] = consolidated.get("change_log") or {}
             except Exception:
                 LOGGER.exception("睡梦认知画像巩固回写失败 day=%s", day)
+                result.update(status="failed", error="认知画像保存失败，反馈留待下次分析")
+                cursor = initial
+                plans = []
 
         if newly_cooled:
             result["cooled_terms"] = newly_cooled

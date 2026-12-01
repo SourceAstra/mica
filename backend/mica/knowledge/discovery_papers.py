@@ -163,6 +163,7 @@ class DiscoveryPapers:
                 text=text,
                 origin="external_readonly",
                 origin_url=paper.origin_url,
+                visibility="public_source",
                 on_imported=link_item,
             )
         runlog.log("PAPER", "KEEP", "ok", arxiv=arxiv_id(paper.origin_url) or paper.origin_url[:40],

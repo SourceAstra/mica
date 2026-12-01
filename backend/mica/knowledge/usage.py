@@ -98,7 +98,7 @@ def _normalize_visibility(visibility: str | None) -> str:
 
 _FEEDBACK_EVAL_SPECS: dict[str, tuple[str, str]] = {
     "high_value": ("high_value", ""),
-    "useful": ("high_value", ""),
+    "useful": ("medium_value", ""),
     "medium_value": ("medium_value", ""),
     "known": ("medium_value", "已知"),
     "too_shallow": ("medium_value", "太浅"),
@@ -275,9 +275,13 @@ class UsageStore:
                     origin TEXT NOT NULL,
                     query TEXT NOT NULL,
                     domain TEXT NOT NULL,
-                    at TEXT NOT NULL
+                    at TEXT NOT NULL,
+                    visibility TEXT NOT NULL DEFAULT 'local_only'
                 )"""
             )
+            miss_columns = {row[1] for row in db.execute("PRAGMA table_info(miss_events)")}
+            if "visibility" not in miss_columns:
+                db.execute("ALTER TABLE miss_events ADD COLUMN visibility TEXT NOT NULL DEFAULT 'local_only'")
 
     def record_event(
         self,
@@ -296,7 +300,6 @@ class UsageStore:
         if action not in ACTION_WEIGHTS:
             raise WorkspaceError("使用动作类型无效", 422)
         vis = _normalize_visibility(visibility)
-        meta_json = json.dumps(meta or {}, ensure_ascii=False)
         ts = _now()
         window_start = (
             datetime.now(timezone.utc) - timedelta(days=30)
@@ -334,6 +337,24 @@ class UsageStore:
             if existing is not None:
                 return dict(existing) | {"deduplicated": True}
 
+            if (
+                vis == "public_source"
+                and target_type in ("knowledge_page", "item", "evidence")
+                and action in ("verify_l3", "retract", "cited_in_output", "cited_in_answer", "mcp_fetched", "wechat_pushed")
+            ):
+                identity_type = "item" if target_type == "evidence" else target_type
+                try:
+                    identity = self.resolve_article_identity(identity_type, target_id, connection=db)
+                except WorkspaceError as exc:
+                    if exc.status != 404:
+                        raise
+                    identity = {"visibility": "local_only"}
+                vis = identity["visibility"]
+                meta = {
+                    key: identity[key]
+                    for key in ("article_key", "domain", "topic_branch", "title", "summary", "signal_type", "concepts")
+                } if vis == "public_source" else None
+            meta_json = json.dumps(meta or {}, ensure_ascii=False)
             event = {
                 "id": _id(),
                 "target_type": target_type,
@@ -1366,13 +1387,15 @@ class UsageStore:
             cursor = {"at": page[-1]["updated_at"], "id": page[-1]["id"]} if page else {"at": after_at, "id": after_id}
         return {"feedbacks": list(states.values()), "cursor": cursor, "has_more": len(changed) > limit}
 
-    def record_miss(self, *, origin: str, query: str, domain: str = "") -> None:
+    def record_miss(
+        self, *, origin: str, query: str, domain: str = "", visibility: str = "local_only"
+    ) -> None:
         if origin not in ("qa_miss", "mcp_miss") or not query.strip():
             return
         with self.workspace.connection(write=True) as db:
             db.execute(
-                "INSERT INTO miss_events VALUES (?,?,?,?,?)",
-                (_id(), origin, query.strip()[:300], domain.strip()[:200], _now()),
+                "INSERT INTO miss_events(id,origin,query,domain,at,visibility) VALUES (?,?,?,?,?,?)",
+                (_id(), origin, query.strip()[:300], domain.strip()[:200], _now(), _normalize_visibility(visibility)),
             )
 
     def target_summary(self, target_id: str) -> dict[str, Any]:
@@ -1530,17 +1553,19 @@ class UsageStore:
             "useful_rate": round(useful / total, 2) if total else None,
         }
 
-    def top_misses(self, days: int = 30, limit: int = 5) -> list[dict[str, Any]]:
+    def top_misses(
+        self, days: int = 30, limit: int = 5, *, public_only: bool = False
+    ) -> list[dict[str, Any]]:
         since = (
             datetime.now(timezone.utc) - timedelta(days=days)
         ).isoformat(timespec="microseconds")
         with self.workspace.connection() as db:
             rows = db.execute(
                 """SELECT query, domain, origin, COUNT(*) AS count, MAX(at) AS last_at
-                   FROM miss_events WHERE at>=?
+                   FROM miss_events WHERE at>=? AND (?=0 OR visibility='public_source')
                    GROUP BY lower(query), domain, origin
                    ORDER BY count DESC, last_at DESC LIMIT ?""",
-                (since, limit),
+                (since, public_only, limit),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -1717,7 +1742,7 @@ class UsageStore:
                     item["taste_applied"] = bool(item.get("taste_applied"))
                     evaluations.append(item)
 
-        misses = self.top_misses(days=days, limit=10)
+        misses = self.top_misses(days=days, limit=10, public_only=public_only)
         silent_fatigue = self.detect_silent_fatigue(days=3)
         return {
             "events": events,

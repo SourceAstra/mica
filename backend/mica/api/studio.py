@@ -587,7 +587,7 @@ def _run_studio_chat(
                     + (f"绑定原文节选：\n{raw_extra}" if raw_extra else "")
                 )
                 vis = entry.get("visibility", "local_only")
-                usage.record_event(
+                event = usage.record_event(
                     target_type="knowledge_page",
                     target_id=entry["id"],
                     release_id=entry["revision_id"],
@@ -595,17 +595,7 @@ def _run_studio_chat(
                     context_ref=output_id,
                     visibility=vis,
                 )
-                if vis == "public_source":
-                    taste.apply_signal_feedback(
-                        domain=entry.get("domain", ""),
-                        topic=entry.get("branch") or entry.get("domain", ""),
-                        topic_branch=entry.get("branch") or "",
-                        title=entry["title"],
-                        summary=str(entry.get("conditions") or "")[:160],
-                        verdict="cited_in_output",
-                        weight=1.0,
-                        visibility="public_source",
-                    )
+                taste.apply_usage_event(event)
             elif r_type == "item":
                 idoc = ws.get_item(r_id)
                 it = idoc["item"]
@@ -1227,7 +1217,7 @@ def _record_cited_pages_usage(request: Request, cited_pages: list[dict], output_
     taste = request.app.state.taste
     for entry in cited_pages:
         vis = entry.get("visibility", "local_only")
-        usage.record_event(
+        event = usage.record_event(
             target_type="knowledge_page",
             target_id=entry["id"],
             release_id=entry["revision_id"],
@@ -1235,17 +1225,7 @@ def _record_cited_pages_usage(request: Request, cited_pages: list[dict], output_
             context_ref=output_id,
             visibility=vis,
         )
-        if vis == "public_source":
-            taste.apply_signal_feedback(
-                domain=entry.get("domain", ""),
-                topic=entry.get("branch") or entry.get("domain", ""),
-                topic_branch=entry.get("branch") or "",
-                title=entry["title"],
-                summary=str(entry.get("conditions") or "")[:160],
-                verdict="cited_in_output",
-                weight=1.0,
-                visibility="public_source",
-            )
+        taste.apply_usage_event(event)
 
 
 def _record_output_refs_usage(request: Request, output_id: str, *, action: str) -> None:
@@ -1276,17 +1256,7 @@ def _record_output_refs_usage(request: Request, output_id: str, *, action: str) 
             context_ref=output_id,
             visibility="public_source",
         )
-        if not (isinstance(evt, dict) and evt.get("deduplicated")):
-            taste.apply_signal_feedback(
-                domain=entry.get("domain") or "",
-                topic=entry.get("branch") or entry.get("domain") or "",
-                topic_branch=entry.get("branch") or "",
-                title=entry.get("title") or "",
-                summary=str(entry.get("conditions") or "")[:160],
-                verdict="cited_in_output",
-                weight=1.0,
-                visibility="public_source",
-            )
+        taste.apply_usage_event(evt)
 
 
 async def stream_output_draft(request: Request) -> StreamingResponse:

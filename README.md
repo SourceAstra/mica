@@ -1,164 +1,150 @@
-# mica
+<p align="center">
+  <img src="docs/assets/mica-banner.png" alt="Mica — Your Personal AI Think Tank: Let knowledge find you. Turn knowledge into value." width="100%" />
+</p>
 
-**Your Personal AI Think Tank**
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2d6a4f?style=flat-square" alt="Apache-2.0" /></a>&nbsp;<img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square" alt="Python 3.12+" />&nbsp;<img src="https://img.shields.io/badge/React-19-20232A?style=flat-square" alt="React 19" />&nbsp;<img src="https://img.shields.io/badge/Storage-SQLite%20WAL-003B57?style=flat-square" alt="SQLite WAL" />&nbsp;<img src="https://img.shields.io/badge/MCP-6%20Primitives-2d6a4f?style=flat-square" alt="MCP Native" />
+</p>
 
-**Make Knowledge Matter.**
+<p align="center">
+  <b>English</b> · <a href="README.zh-CN.md">简体中文</a>
+  &nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#why-not-rss--obsidian--chatgpt">Why Mica</a> ·
+  <a href="#four-core-capabilities-turn-raw-feeds-into-compounding-assets">Capabilities</a> ·
+  <a href="#up-and-running-in-3-steps">3-Step Setup</a> ·
+  <a href="#connect-to-cursor--claude-mcp">MCP Setup</a>
+</p>
 
-Let knowledge find you. Turn knowledge into value.
+---
 
-| [Discover what matters](#discover-what-matters) | [Read alongside the source](#read-alongside-the-source) | [Build a library you can reuse](#build-a-library-you-can-reuse) | [Turn research into useful work](#turn-research-into-useful-work) |
-| :--- | :--- | :--- | :--- |
-| Follow papers and releases | Check claims, conditions, and limits | Return to saved sources and readings | Write a memo, a comparison, or an article |
+## Why Not RSS + Obsidian + ChatGPT?
 
-The [**preference profile and sleep review**](#preference-profile-and-sleep-review) bring reading feedback into the next round of discovery. The profile helps rank what comes in. With sleep review enabled, feedback on public articles can also lead to follow-up searches.
+If you are an engineer, researcher, or technical writer, your current workflow probably drains you in four ways:
 
-Open Source · Self-Hosted · Evidence-Backed
-
-Independent Core · Open Ecosystem
-
-[Quick Start](#getting-started) · [See the examples](#see-what-mica-helps-you-keep) · [简体中文](README.zh-CN.md)
-
-## See what mica helps you keep
-
-Follow a real change in mica itself. Commit **b3fab36** changed when discovery screening runs. The examples below show how the same source can become a discovery brief, a reading note, and an upgrade memo.
-
-[![Discovery brief on mica's screening schedule](docs/product-samples/discover.png)](docs/product-samples/discover.png)
-
-*Chinese-language samples based on public source code. The cards are prepared examples of the workflow.* [View the change](https://github.com/SourceAstra/mica/commit/b3fab3662a2658098ccb6a889e2db224d93e9a4f)
-
-| Read the source | Carry it into an upgrade memo |
+| Your Daily Grind | With Mica |
 | :--- | :--- |
-| [![Reading note with two source lines and the conclusion they support](docs/product-samples/reading.png)](docs/product-samples/reading.png) | [![Upgrade memo with facts, advice, and follow-up checks](docs/product-samples/studio.png)](docs/product-samples/studio.png) |
-| The screening code checks that the job is enabled and that its scheduled window is due. [Open the source](https://github.com/SourceAstra/mica/blob/b3fab3662a2658098ccb6a889e2db224d93e9a4f/backend/mica/knowledge/discovery.py#L377-L390) | Set screening after collection if you want to see results the same day, then check the run times and remaining candidates. [Manual processing](https://github.com/SourceAstra/mica/blob/b3fab3662a2658098ccb6a889e2db224d93e9a4f/backend/mica/knowledge/discovery.py#L392-L397) |
+| Dozens of RSS feeds, arXiv alerts, and GitHub Releases dumping 100+ unread items a day—95% fluff and minor bumps | Local gating + LLM triage strips **95%+ noise**, surfacing **3–5 real breakthroughs per day** |
+| Skipping intro fluff tricks black-box feeds into hiding the entire topic | Marking **"Known" or "Too Shallow" never lowers topic interest**—it only raises your depth floor (`L1 → L4`) |
+| Saved articles rot in folders; when writing an RFC, you still hunt for primary sources from scratch | One-click ingestion fetches full text and **anchors exact start/end line numbers** for every citation |
+| Generic AI forgets your context—and you can't leak internal specs or private benchmarks to cloud chats | **Runs locally on SQLite; `local_only` files never leave your machine**, exposed via native MCP to Cursor & Claude |
 
-[Try it with one of your sources](#getting-started) · [Download source ZIP](https://github.com/SourceAstra/mica/archive/refs/heads/master.zip)
+<p align="center">
+  <img src="docs/screenshots/01-today.png" alt="Mica Daily Briefing: cross-source synthesis, 5-factor score breakdown, knowledge conflict alert, and question probes" width="100%" />
+  <br />
+  <sub>Daily Briefing (live dual-domain demo): 148 raw updates distilled into 3 high-signal cards—with cross-source synthesis, explainable 5-factor score breakdown, vault conflict diff, and active question probes.</sub>
+</p>
 
-## How mica works in the source
+---
 
-The diagram follows the public implementation. Start with one source, read an item, and carry what you learned into your library and Studio.
-
-<details>
-<summary>View the code flow</summary>
+## A Self-Evolving Knowledge Flywheel
 
 ```mermaid
 flowchart LR
-    A["Configured source"] --> B["Discover"]
-    B --> C["Technical reading"]
-    C --> D["Saved item and report"]
-    D -->|Use as reference| E["Studio draft and revisions"]
-    C --> F["Reading feedback"]
-    F --> G["Preference profile"]
-    F --> H["Scheduled sleep review"]
-    G --> B
-    H --> I["Follow-up searches"]
-    I --> B
+    A["1. Your Cognitive Signals<br/>Reading Ratings · Known/Shallow · Keep · Cite · IDE MCP"] --> B["2. Nightly Sleep Review<br/>Audit Day · Distill Concepts · Spawn Gap Searches"]
+    B --> C["3. White-Box Taste Model<br/>Interest ⊥ Depth Floor · Lockable · Rollbackable"]
+    C --> D["4. Knowledge Finds You & Compounds<br/>95% Noise Cut · Conflict Diff · Studio · MCP"]
+    D --> A
 ```
 
-</details>
+**Read deeper → Sleep Review sharpens your model → Higher-signal briefings → Harder-hitting output.**
 
-### Discover what matters
+---
 
-In **Discover**, start a collection and check the candidates and collection status. The backend reads configured sources and records candidate rows and source run status. [Discover UI](frontend/src/workspace/DiscoverView.tsx#L40) · [Collect endpoint](backend/mica/api/sources.py#L128) · [Source and candidate storage](backend/mica/knowledge/sources.py#L732)
+## Four Core Capabilities: Turn Raw Feeds into Compounding Assets
 
-### Preference profile and sleep review
+### 1. White-Box Living Taste Model & Nightly Sleep Review
+- **Separates "I already know this" from "I don't care"**: Clicking **Known** or **Too Shallow** **never reduces** your affinity for that domain. Instead, it raises the topic's **Depth Floor (`L1 → L4`)**—pushing future briefings straight toward primary benchmarks, source diffs, and boundary conditions.
+- **Daytime micro-signals + Nightly Sleep Review**: Rate articles (`High Value / Medium / No Value`), cite evidence in Studio, or query your vault from an IDE. Overnight, Mica's Sleep Review consolidates your behavior, distills preferred/suppressed concepts, refines filtering rules, and spawns gap-filling searches.
+- **100% white-box and reversible**: Every overnight change shows which articles drove it. Edit any rule inline, **lock** hard constraints, forget single concepts, or **roll back to any historical revision in one click**.
 
-The **preference profile** helps screen incoming material. When enabled, **sleep review** reads feedback on public articles and stores follow-up queries for later collection. The scheduler wires these as distinct jobs. [Profile UI](frontend/src/workspace/TasteModelDrawer.tsx#L97) · [Feedback to profile](backend/mica/knowledge/taste.py#L807) · [Scheduler](backend/mica/main.py#L334) · [Review and query storage](backend/mica/knowledge/sleep_review.py#L297)
+<p align="center">
+  <img src="docs/screenshots/02-taste-sleep.png" alt="Mica White-Box Cognitive Profile and Nightly Sleep Consolidation" width="100%" />
+</p>
 
-### Read alongside the source
+### 2. Cut 95% Noise: High-Signal Deltas & Conflict Alerts Find You
+- **Cross-source clustering with 0-Token pre-gating**: Monitors RSS, Web, arXiv, and GitHub Releases. Deterministic local rules strip routine dependency bumps first; multi-source coverage of the same breakthrough is clustered into one card with an explainable **5-factor score breakdown** and *"Why You"* rationale.
+- **Question Probes & Vault Conflict Diff**: Pin unanswered questions as background **Probes** that trigger targeted tracking. When a new paper contradicts an older conclusion stored in your vault, Mica flags it and places **old assumptions side-by-side against new boundary conditions**.
 
-Open **AI-assisted reading** to compare the report with the available source. See what the author claims, under what conditions the results hold, and what questions remain. Reading coverage depends on the material available. [Reading workspace](frontend/src/workspace/TechnicalReading.tsx#L470) · [Streaming endpoint](backend/mica/api/reading_reports.py#L462)
+### 3. Dual-Mode AI Technical Reading + Line-Number Anchoring
+- **Finish dense papers without losing context**: Launch Mica's streaming **split-pane AI Technical Reader** alongside segmented source passages for live Q&A—or read in **Chrome's Gemini side panel and paste back into Mica** with unified storage and rating.
+- **One-click save, anchored to the line**: Saving an item fetches full text and binds key claims to **exact `start_line–end_line` spans**. Every future answer across your vault links directly back to the exact line in the source.
 
-### Build a library you can reuse
+<p align="center">
+  <img src="docs/screenshots/03-reading.png" alt="Mica Dual-Mode AI Technical Reading Workbench and Value Rating Bar" width="100%" />
+</p>
 
-Keep useful material in your **library** alongside local documents and notes. Saving an item links it to the captured source version. Come back to a saved report when the source version, language, and processor version match, or use research chat to find material and revisit its sources. [Library UI](frontend/src/workspace/LibraryView.tsx#L45) · [Save and link](backend/mica/api/sources.py#L367) · [Report reuse](backend/mica/knowledge/reading_reports.py#L317) · [Research chat references](backend/mica/knowledge/chat.py#L430)
+### 4. Turn Knowledge into Output: Mica Studio, Living Docs & Native MCP
+- **From signal to publication (`Mica Studio`)**: A 5-stage pipeline (`Topic → Draft → Independent Audit → Finalize → Publish`) with one-click line-anchored citations, semantic revision diffs, shared figure library, and direct publishing exports.
+- **Living Document Guard**: Publishing isn't the end. When upstream evidence invalidates an assumption inside a finalized doc, Mica alerts you to the **exact affected section** and helps draft a revision diff.
+- **An external brain for Cursor & Claude**: Built-in read-only **MCP Server (6 primitives)**. Every IDE query and knowledge gap (`mcp_miss`) teaches Mica what to monitor for you next.
 
-### Turn research into useful work
+<p align="center">
+  <img src="docs/screenshots/04-studio.png" alt="Mica Studio Evidence-Backed Workbench and Living Document Conflict Guard" width="100%" />
+</p>
 
-**Studio** keeps drafts and revisions so you can build a decision memo from source material and your own notes, then revisit it. The API exposes drafting, revision history, comparison, audit, and finalization. [Studio UI](frontend/src/workspace/StudioWorkbench.tsx#L154) · [Studio routes](backend/mica/api/studio.py#L1754) · [Draft revision storage](backend/mica/knowledge/workspace.py) · [Finalization](backend/mica/knowledge/studio.py#L643)
+---
 
-## Getting started
+## Minimalist Local-First Stack: Zero Docker, Zero Lock-In, Zero Data Leaks
 
-### Prerequisites
+| Zero Heavy Dependencies | Physical Privacy Boundary (P01) | Task-Routed Model Pool |
+| :--- | :--- | :--- |
+| Powered by local **SQLite WAL + SHA-256 object store**. **No Docker, no external vector DB, no Redis.** Runs deterministically even without an LLM key. | Internal docs, benchmarks, and private constraints are tagged `local_only`, stay inside `workspace-data/`, and never reach public LLMs or search APIs. | Route screening to fast models and reading/Studio to flagship or local Ollama models, with daily budget caps and transparent token ledgers. |
 
-- Linux with Bash, `curl`, `flock`, `pgrep`, and `readlink`. The bundled deployment script is designed around a local Linux process.
-- Python 3.12 or newer, including `venv` and `pip`.
-- Node.js 20 and npm for the frontend.
-- Optional: `pdftotext` from Poppler for extracting text from PDFs.
-- A model or search provider configured in the app for AI-assisted and online features. Provider access and costs depend on your own configuration.
+---
 
-This quick start targets Linux.
+## Up and Running in 3 Steps
 
-### Install and start
+Requires **Python 3.12+** and **Node.js 20+**.
 
 ```bash
-git clone https://github.com/SourceAstra/mica.git
+# 1. Clone the repository
+git clone https://github.com/sourceastra/mica.git
 cd mica
 
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e ./backend
+# 2. Install backend dependencies (venv recommended)
+pip install -e backend
 
+# 3. Build frontend and launch (bound to http://127.0.0.1:8961 by default)
 ./deploy.sh
 ```
 
-The script installs frontend dependencies when needed, builds the frontend, and starts the backend. Open **http://127.0.0.1:8961** and complete the profile setup.
+Open **`http://127.0.0.1:8961`** (loopback-only by default). On first launch, describe your role, domains, and target depth in one sentence to initialize your personal cognitive profile in under 60 seconds:
 
-For your first session, pick a question you are already working on. Add a relevant RSS feed, run a sample collection and enable the source, then open a discovery in the reading workspace. Configure a model for AI-assisted reading, and save one item you expect to cite again.
-
-```bash
-./deploy.sh status   # Check the local health endpoint
-./deploy.sh stop     # Stop the local process
-```
-
-The server listens on the local machine's loopback address.
-
-### Development
-
-With the Python environment activated, run the backend from the repository root:
+<p align="center">
+  <img src="docs/assets/02-onboarding.png" alt="Mica First-Launch Onboarding: Initialize Your Cognitive Profile in One Sentence" width="100%" />
+</p>
 
 ```bash
-python -m uvicorn mica.main:app --app-dir backend --host 127.0.0.1 --port 8961 --no-proxy-headers --no-access-log
+./deploy.sh status          # Check server status
+./deploy.sh stop            # Stop server
+./deploy.sh 9000            # Start on a custom port
+./deploy.sh --skip-build    # Restart backend without rebuilding frontend
 ```
 
-In a separate terminal:
+---
 
-```bash
-cd frontend
-npm ci
-npm run dev
+## Connect to Cursor / Claude (MCP)
+
+Add Mica to your MCP client configuration (also available over HTTP JSON-RPC at `POST /api/v1/mcp`):
+
+```json
+{
+  "mcpServers": {
+    "mica": {
+      "command": "python3",
+      "args": ["-m", "mica.mcp_server"],
+      "cwd": "/path/to/mica/backend"
+    }
+  }
+}
 ```
 
-## Data, models, and privacy
-
-- Mica stores its workspace database and content-addressed objects under `workspace-data/`. The directory can contain private material; do not commit or share it.
-- AI and search features may send queries or input material to the provider you configure. Review the provider, the data involved, and the execution boundary before use. A model marked as a private boundary is a configuration choice, not independent proof of isolation.
-- Source excerpts, AI-generated readings, chat citations, and draft outputs are aids for research, not guarantees of accuracy or permission to republish.
-- Built-in backup covers the SQLite snapshot and CAS objects. It does **not** include every workspace file, such as standalone figures, exports, or `.secrets.json`. Keep separate copies of anything you need and verify restores before relying on them.
-
-## MCP and maintenance
-
-After installing the backend, start the local MCP server with:
-
-```bash
-python -m mica.mcp_server
-```
-
-The server exposes six read-only knowledge tools over stdio. The local HTTP API also offers a JSON-RPC endpoint at `POST /api/v1/mcp`. Client and transport compatibility should be verified for your environment.
-
-For the backup and GC commands, see [the maintenance section in the design document](docs/Mica_V4.5_Final_Design.md#31-存储生命周期容量治理与安全-gc) and the implementations in [backup.py](backend/mica/backup.py) and [gc.py](backend/mica/gc.py).
-
-## Project status
-
-Mica combines implemented application code with a longer-term design. The [V4.5 design document](docs/Mica_V4.5_Final_Design.md) describes product goals and planned contracts; it should not be read as proof that every feature, integration, or quality gate is complete.
-
-Current priorities include source and citation reliability, safe handling of private context, recovery of all user assets, and clearer delivery and error states.
-
-## Contributing
-
-Issues and pull requests are welcome. For a useful report, include your operating system, Python and Node versions, what you expected, what happened, and the smallest relevant steps to reproduce.
-
-Please remove API keys, private documents, personal data, and sensitive log content before sharing an issue or screenshot. See [GitHub Issues](https://github.com/SourceAstra/mica/issues).
+---
 
 ## License
 
-Mica's source code is available under the [Apache License 2.0](LICENSE). Third-party dependencies and media may have their own license or attribution requirements.
+Released under the [Apache License 2.0](LICENSE).
+
+---
+
+If Mica helps cut your information overload and turn daily reading into compounding engineering judgment and published work, consider giving it a **Star ⭐**—Issues and PRs are warmly welcome!

@@ -46,6 +46,7 @@ class QuestionStore:
         raw_status = q.get("status", "active")
         q.setdefault("origin", "user")
         q.setdefault("public_query", q.get("keyword", ""))
+        q.setdefault("public_query_confirmed", q.get("origin") == "user")
         q.setdefault("private_context_ref", None)
         q.setdefault("signal_refs", [])
         q.setdefault("notify_on_satisfied", q.get("origin") in ("qa_miss", "studio_gap"))
@@ -56,17 +57,18 @@ class QuestionStore:
         q["demand_state"] = STATUS_MAP_LEGACY.get(raw_status, raw_status)
         return q
 
-    def list_questions(self) -> dict[str, Any]:
-        with self.workspace.connection() as db:
-            active = db.execute(
-                "SELECT id,revision_id,metadata FROM knowledge_questions WHERE json_extract(metadata,'$.status') NOT IN ('archived','closed','dismissed')"
-            ).fetchall()
-        for row in active:
-            try:
-                self.check(row["id"], revision_id=row["revision_id"])
-            except WorkspaceError as exc:
-                if exc.status != 409:
-                    raise
+    def list_questions(self, *, refresh: bool = True) -> dict[str, Any]:
+        if refresh:
+            with self.workspace.connection() as db:
+                active = db.execute(
+                    "SELECT id,revision_id,metadata FROM knowledge_questions WHERE json_extract(metadata,'$.status') NOT IN ('archived','closed','dismissed')"
+                ).fetchall()
+            for row in active:
+                try:
+                    self.check(row["id"], revision_id=row["revision_id"])
+                except WorkspaceError as exc:
+                    if exc.status != 409:
+                        raise
         with self.workspace.connection() as db:
             rows = db.execute(
                 "SELECT metadata FROM knowledge_questions ORDER BY json_extract(metadata,'$.updated_at') DESC,id"
@@ -112,6 +114,7 @@ class QuestionStore:
                 text=text,
                 keyword=keyword,
                 public_query=keyword,
+                public_query_confirmed=origin == "user",
                 domain=domain,
                 origin=origin,
                 private_context_ref=private_context_ref,
@@ -215,6 +218,7 @@ class QuestionStore:
                 revision_id=_id(),
                 keyword=public_query,
                 public_query=public_query,
+                public_query_confirmed=True,
                 status="open",
                 cooldown_until=None,
                 suppressed_until=None,

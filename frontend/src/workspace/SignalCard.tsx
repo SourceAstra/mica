@@ -113,7 +113,7 @@ export function SignalCard({
         onDismissed(signal, res.effect, res.taste_revision);
       } else {
         const fbLabel =
-          next === "known" ? "已知" : next === "too_shallow" ? "太浅" : next === "useful" ? "高价值" : next;
+          next === "known" ? "已知" : next === "too_shallow" ? "太浅" : next === "useful" ? "一般价值" : next;
         onFeedback(fbLabel, res.effect, res.taste_revision);
       }
     } catch (e) {

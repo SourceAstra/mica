@@ -280,9 +280,6 @@ class DiscoveryService:
         if not slot:
             return
         self.sources.run_due(limit=stage["round_limit"], daily_slot=slot)
-        if self.sleep_review is not None and policy["sleep"]["enabled"]:
-            day = datetime.now(ZoneInfo(policy["timezone"])).date().isoformat()
-            self.sleep_review.collect_due(day)
 
     def sleep_due(self) -> None:
         policy = self._policy()["value"]
@@ -294,6 +291,7 @@ class DiscoveryService:
             day = datetime.fromisoformat(slot).astimezone(ZoneInfo(zone)).date()
             start, end = collection_bounds(zone, day=(day - timedelta(days=1)).isoformat())
             self.sleep_review.run(day=day.isoformat(), start=start, cutoff=end)
+            self.sleep_review.collect_due(day.isoformat())
 
     def collect_now(self) -> dict[str, Any]:
         """手动立即采集：对全部启用信源各跑一轮（忽略到期时间），逐源汇总结果。"""

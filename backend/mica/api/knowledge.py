@@ -51,7 +51,7 @@ async def verify_l3(request: Request) -> JSONResponse:
         revision_id=_field(body, "revision_id"),
     )
     vis = entry.get("visibility", "local_only")
-    await run_in_threadpool(
+    event = await run_in_threadpool(
         request.app.state.usage.record_event,
         target_type="knowledge_page",
         target_id=entry["id"],
@@ -60,17 +60,7 @@ async def verify_l3(request: Request) -> JSONResponse:
         actor="user",
         visibility=vis,
     )
-    if vis == "public_source":
-        await run_in_threadpool(
-            request.app.state.taste.apply_signal_feedback,
-            domain=entry.get("domain") or "",
-            topic=entry.get("branch") or entry.get("domain") or "",
-            topic_branch=entry.get("branch") or "",
-            title=entry.get("title") or "",
-            summary=entry.get("conditions") or "",
-            verdict="high_value",
-            visibility="public_source",
-        )
+    await run_in_threadpool(request.app.state.taste.apply_usage_event, event)
     return JSONResponse({"entry": entry})
 
 
@@ -227,7 +217,7 @@ async def retract(request: Request) -> JSONResponse:
         confirm=body.get("confirm") is True,
     )
     vis = entry.get("visibility", "local_only")
-    await run_in_threadpool(
+    event = await run_in_threadpool(
         request.app.state.usage.record_event,
         target_type="knowledge_page",
         target_id=entry["id"],
@@ -236,17 +226,7 @@ async def retract(request: Request) -> JSONResponse:
         actor="user",
         visibility=vis,
     )
-    if vis == "public_source":
-        await run_in_threadpool(
-            request.app.state.taste.apply_signal_feedback,
-            domain=entry.get("domain") or "",
-            topic=entry.get("branch") or entry.get("domain") or "",
-            topic_branch=entry.get("branch") or "",
-            title=entry.get("title") or "",
-            summary=entry.get("conditions") or "",
-            verdict="no_value",
-            visibility="public_source",
-        )
+    await run_in_threadpool(request.app.state.taste.apply_usage_event, event)
     return JSONResponse({"entry": entry})
 
 
