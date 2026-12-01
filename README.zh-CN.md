@@ -27,12 +27,33 @@
 
 ## 你的智库怎样积累
 
-- **今日与发现**汇集已订阅来源的变化。对读过的内容给出反馈，让后续发现更贴近你关心的方向。
-- **认知画像与睡梦复盘**把反馈用在两个地方。认知画像帮助筛选下一批内容，睡梦复盘按计划回看公开资料的反馈，并据此安排补搜。
-- **智库与研究对话**把收藏、技术精读、本地资料和笔记放在一起。回到同一个问题时，可以继续使用已经积累的资料并查阅出处。
-- **工坊**把研究转化为方案对比、专题讲义、决策记录或文章草稿，方便后续修订。兼容的 AI 工具也可以通过只读 MCP 接口查阅智库。
+### 主动发现｜持续看见变化
 
-[查看功能海报与发布素材](docs/github-launch.md#重点功能宣传图)
+<a href="docs/launch-assets/discovery.jpg"><img src="docs/launch-assets/discovery.jpg" alt="主动发现｜持续看见变化" width="440"></a>
+
+把关注的论文、订阅和软件版本集中到「发现」。打开工作区就能查看近期收到了哪些更新。
+
+### 认知画像与睡梦｜让反馈改变下一次发现
+
+<a href="docs/launch-assets/taste-sleep.jpg"><img src="docs/launch-assets/taste-sleep.jpg" alt="认知画像与睡梦｜让反馈改变下一次发现" width="440"></a>
+
+阅读反馈会影响认知画像筛选下一批内容。睡梦复盘还可按计划回看公开资料的反馈，为值得深挖的问题安排补搜。
+
+### AI 伴读｜先读懂，再收藏
+
+<a href="docs/launch-assets/ai-reading.jpg"><img src="docs/launch-assets/ai-reading.jpg" alt="AI 伴读｜先读懂，再收藏" width="440"></a>
+
+对照原文弄清核心论点、实验条件和局限，再决定要不要收入智库。原文、语言和处理版本匹配时，可以接着用已保存的精读报告。
+
+### 创作工坊｜把研究写成可用的成果
+
+<a href="docs/launch-assets/studio.jpg"><img src="docs/launch-assets/studio.jpg" alt="创作工坊｜把研究写成可用的成果" width="440"></a>
+
+把原文依据和自己的测试记录放进同一份调研备忘录、方案对比或文章草稿。下次遇到同样的问题，可以沿着已有判断继续。
+
+也可以在研究对话中查阅智库，或通过只读 MCP 接口把资料提供给兼容的 AI 工具。
+
+[更多发布素材](docs/github-launch.md)
 
 ## 开始使用
 

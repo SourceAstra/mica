@@ -29,12 +29,33 @@ With mica, follow the project’s releases and relevant papers. When something l
 
 ## A think tank that builds on your work
 
-- **Today and Discover** bring updates from configured sources into one place. Your interests and reading feedback help shape what surfaces next.
-- **Preference profile and sleep review** use your feedback in two ways. Your profile helps rank new material, while a scheduled review can turn feedback on public articles into follow-up searches.
-- **Library and research chat** bring saved readings, local documents, and notes together, so you can return to what you read and see which sources inform a discussion.
-- **Studio** turns that research into a comparison, briefing, decision record, or draft you can revisit and revise. The read-only MCP interface gives compatible AI tools another way to consult your library.
+### Discover what changed
 
-[Feature posters and launch materials](docs/github-launch.md#重点功能宣传图)
+<a href="docs/launch-assets/discovery.jpg"><img src="docs/launch-assets/discovery.jpg" alt="Discover what changed" width="440"></a>
+
+Follow papers, feeds, and software releases in one place. See what has arrived since you last checked.
+
+### Let feedback shape the next discovery
+
+<a href="docs/launch-assets/taste-sleep.jpg"><img src="docs/launch-assets/taste-sleep.jpg" alt="Let feedback shape the next discovery" width="440"></a>
+
+Your preference profile helps rank new material. Scheduled sleep review can use feedback on public articles to plan follow-up searches.
+
+### Read deeply before you save
+
+<a href="docs/launch-assets/ai-reading.jpg"><img src="docs/launch-assets/ai-reading.jpg" alt="Read deeply before you save" width="440"></a>
+
+Read the technical explanation alongside the available source, check the experimental conditions, and save what you expect to use again. Reopen the saved report when the source, language, and report version match.
+
+### Turn research into something you can use
+
+<a href="docs/launch-assets/studio.jpg"><img src="docs/launch-assets/studio.jpg" alt="Turn research into something you can use" width="440"></a>
+
+Bring source excerpts and your own notes into Studio to write a decision memo, compare options, or develop an article.
+
+Use research chat to revisit your library, or connect a compatible AI tool through the read-only MCP interface.
+
+[More launch materials](docs/github-launch.md)
 
 ## Getting started
 
