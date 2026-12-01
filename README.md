@@ -1,48 +1,40 @@
-<p align="center">
-  <img src="frontend/public/icon.svg" alt="Mica logo" width="72">
-</p>
+# mica
 
-<h1 align="center">Mica</h1>
+**Your Personal AI Think Tank**
 
-<p align="center"><strong>Your personal AI think tank.</strong><br>
-Discover continuously. Read deeply. Turn knowledge into useful work.</p>
+**Make Knowledge Matter.**
 
-<p align="center">
-  <a href="README.zh-CN.md">简体中文</a> ·
-  <a href="#getting-started">Get started</a> ·
-  <a href="#how-mica-works">How it works</a> ·
-  <a href="#project-status">Project status</a>
-</p>
+Let knowledge find you. Turn knowledge into value.
 
-Mica is a self-hosted knowledge workspace for people who need to keep up with a technical field. It brings together source discovery, AI-assisted reading, a personal library, research chat, and a writing studio in one place.
+- Discover what matters — proactively find relevant knowledge.
+- Understand what changed — track meaningful changes with evidence.
+- Make informed decisions — apply knowledge to your own context.
+- Create lasting work — turn knowledge into professional outputs.
 
-Follow the sources you care about, investigate a paper before saving it, bring your own material into the library, and use that context to develop research notes or drafts.
+Open Source · Self-Hosted · Evidence-Backed
 
-> **Early-stage software (v0.1).** Mica is under active development. Check important claims against the original material, and review the privacy and backup boundaries below before using it with sensitive data.
+Independent Core · Open Ecosystem
 
-## How Mica works
+[Quick Start](#getting-started) · [Browse the design showcase](docs/assets/03-today.png) · [简体中文](README.zh-CN.md)
 
-### 1. Discover what matters
+![mica campaign cover: Your Personal AI Think Tank. Make Knowledge Matter.](docs/launch-assets/github-cover.jpg)
 
-Configure sources such as RSS/Atom feeds, webpages, arXiv, and GitHub Releases. Mica can collect updates on a schedule, show collection status, and use your interests and feedback to help surface relevant material.
+## Stop re-running Deep Research every morning
 
-Source recommendations are suggestions: a source needs to be added, sampled, and enabled before it participates in collection.
+Say you’re deciding whether to upgrade an inference runtime. You need to know what changed since your last review, which results apply to your hardware, and what your team still needs to test. The answer should still be useful the next time a release lands.
 
-### 2. Read before you keep
+With mica, follow the project’s releases and relevant papers. When something looks worth your time, open the technical reading alongside the available source and check the mechanism, benchmark conditions, and limits. Save it to your library and reuse the reading report when the source and report version match. Then bring in your own test notes and use Studio to build a decision memo with three sections: what the upstream evidence supports, what you observed, and what you still need to measure.
 
-Open a discovery item in the reading workspace to examine available source text alongside an AI-assisted technical reading. Mica can retrieve arXiv PDFs and extract webpage text where available; when only an excerpt is available, the reading is based on that smaller scope.
+*Illustrative workflow. The [Today showcase](docs/assets/03-today.png) is a design preview.*
 
-Reading reports can be reused after an item is saved when the source version, output language, and processing version match. Generated explanations and citations still need human review.
+## A think tank that builds on your work
 
-### 3. Build a library that reflects your interests
+- **Today and Discover** bring updates from configured sources into one place. Your interests and reading feedback help shape what surfaces next.
+- **Preference profile and sleep review** use your feedback in two ways. Your profile helps rank new material, while a scheduled review can turn feedback on public articles into follow-up searches.
+- **Library and research chat** bring saved readings, local documents, and notes together, so you can return to what you read and see which sources inform a discussion.
+- **Studio** turns that research into a comparison, briefing, decision record, or draft you can revisit and revise. The read-only MCP interface gives compatible AI tools another way to consult your library.
 
-Save useful material, import local documents, organize your library, and keep notes. A configurable preference profile and periodic review use feedback to inform future discovery; you can inspect and adjust the profile.
-
-### 4. Research and create
-
-Search and chat with materials in your library, then use Studio for research notes, comparisons, decision records, briefings, and drafts. Knowledge pages can link back to source revisions and excerpts; Studio offers version history, review, and impact notifications.
-
-Mica also exposes a read-only MCP interface for compatible AI tools and supports configurable model providers, including OpenAI-compatible, Anthropic, and Ollama protocols.
+[Feature posters and launch materials](docs/github-launch.md#重点功能宣传图)
 
 ## Getting started
 
@@ -54,7 +46,7 @@ Mica also exposes a read-only MCP interface for compatible AI tools and supports
 - Optional: `pdftotext` from Poppler for extracting text from PDFs.
 - A model or search provider configured in the app for AI-assisted and online features. Provider access and costs depend on your own configuration.
 
-Other operating systems and clean installations have not yet been verified as part of this documentation update.
+This quick start targets Linux.
 
 ### Install and start
 
@@ -69,14 +61,16 @@ python -m pip install -e ./backend
 ./deploy.sh
 ```
 
-The script installs frontend dependencies when needed, builds the frontend, and starts the backend. Open **http://127.0.0.1:8961**, complete the profile setup, then configure a model and the sources you want to follow.
+The script installs frontend dependencies when needed, builds the frontend, and starts the backend. Open **http://127.0.0.1:8961** and complete the profile setup.
+
+For your first session, pick a question you are already working on. Add a relevant RSS feed, run a sample collection and enable the source, then open a discovery in the reading workspace. Configure a model for AI-assisted reading, and save one item you expect to cite again.
 
 ```bash
 ./deploy.sh status   # Check the local health endpoint
 ./deploy.sh stop     # Stop the local process
 ```
 
-The server is restricted to the local machine. Responsive layouts do not by themselves expose it to other devices on your network.
+The server listens on the local machine's loopback address.
 
 ### Development
 
