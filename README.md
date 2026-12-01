@@ -6,9 +6,11 @@
 
 Let knowledge find you. Turn knowledge into value.
 
-| [Discover what matters](#discover-what-changed) | [Understand what changed](#read-deeply-before-you-save) | [Make informed decisions](#stop-re-running-deep-research-every-morning) | [Create lasting work](#turn-research-into-something-you-can-use) |
+| [Discover what matters](#discover-what-matters) | [Read alongside the source](#read-alongside-the-source) | [Build a library you can reuse](#build-a-library-you-can-reuse) | [Turn research into useful work](#turn-research-into-useful-work) |
 | :--- | :--- | :--- | :--- |
-| 主动发现知识 | 持续理解变化 | 辅助专业判断 | 创造专业成果 |
+| Follow papers and releases | Check claims, conditions, and limits | Return to saved sources and readings | Write a memo, a comparison, or an article |
+
+The [**preference profile and sleep review**](#preference-profile-and-sleep-review) bring reading feedback into the next round of discovery. The profile helps rank what comes in. With sleep review enabled, feedback on public articles can also lead to follow-up searches.
 
 Open Source · Self-Hosted · Evidence-Backed
 
@@ -42,21 +44,25 @@ flowchart LR
     I --> B
 ```
 
-### Discover what changed
+### Discover what matters
 
 In **Discover**, start a collection and check the candidates and collection status. The backend reads configured sources and records candidate rows and source run status. [Discover UI](frontend/src/workspace/DiscoverView.tsx#L40) · [Collect endpoint](backend/mica/api/sources.py#L128) · [Source and candidate storage](backend/mica/knowledge/sources.py#L732)
 
-### Let feedback shape the next discovery
+### Preference profile and sleep review
 
-The **preference profile** helps screen incoming material. When enabled, **sleep review** reads feedback on public articles and stores follow-up queries for later collection. The scheduler wires these as distinct jobs. [Profile UI](frontend/src/workspace/TasteModelDrawer.tsx#L14) · [Feedback to profile](backend/mica/knowledge/taste.py#L251) · [Scheduler](backend/mica/main.py#L334) · [Review and query storage](backend/mica/knowledge/sleep_review.py#L92)
+The **preference profile** helps screen incoming material. When enabled, **sleep review** reads feedback on public articles and stores follow-up queries for later collection. The scheduler wires these as distinct jobs. [Profile UI](frontend/src/workspace/TasteModelDrawer.tsx#L97) · [Feedback to profile](backend/mica/knowledge/taste.py#L807) · [Scheduler](backend/mica/main.py#L334) · [Review and query storage](backend/mica/knowledge/sleep_review.py#L297)
 
-### Read deeply before you save
+### Read alongside the source
 
-**Technical reading** shows source passages alongside the report. The streaming endpoint uses a report cache keyed by source ID, language, and processor version. Saving a candidate links the library item back to the reading source, so opening the matching report can reuse it. [Reader UI](frontend/src/workspace/TechnicalReading.tsx#L181) · [Stream endpoint](backend/mica/api/reading_reports.py#L311) · [Save and link](backend/mica/api/sources.py#L290) · [Reading source relation](backend/mica/knowledge/reading_sources.py#L199) · [Report cache](backend/mica/knowledge/reading_reports.py#L163)
+Open **AI-assisted reading** to compare the report with the available source. See what the author claims, under what conditions the results hold, and what questions remain. Reading coverage depends on the material available. [Reading workspace](frontend/src/workspace/TechnicalReading.tsx#L470) · [Streaming endpoint](backend/mica/api/reading_reports.py#L462)
 
-### Turn research into something you can use
+### Build a library you can reuse
 
-**Studio** keeps drafts and revisions so you can build a decision memo from source material and your own notes, then revisit it. The API exposes drafting, revision history, comparison, audit, and finalization. [Studio UI](frontend/src/workspace/StudioWorkbench.tsx#L127) · [Studio routes](backend/mica/api/studio.py#L1506) · [Draft revision storage](backend/mica/knowledge/workspace.py#L1385) · [Finalization](backend/mica/knowledge/studio.py#L643)
+Keep useful material in your **library** alongside local documents and notes. Saving an item links it to the captured source version. Come back to a saved report when the source version, language, and processor version match, or use research chat to find material and revisit its sources. [Library UI](frontend/src/workspace/LibraryView.tsx#L45) · [Save and link](backend/mica/api/sources.py#L367) · [Report reuse](backend/mica/knowledge/reading_reports.py#L317) · [Research chat references](backend/mica/knowledge/chat.py#L430)
+
+### Turn research into useful work
+
+**Studio** keeps drafts and revisions so you can build a decision memo from source material and your own notes, then revisit it. The API exposes drafting, revision history, comparison, audit, and finalization. [Studio UI](frontend/src/workspace/StudioWorkbench.tsx#L154) · [Studio routes](backend/mica/api/studio.py#L1754) · [Draft revision storage](backend/mica/knowledge/workspace.py) · [Finalization](backend/mica/knowledge/studio.py#L643)
 
 ## Getting started
 

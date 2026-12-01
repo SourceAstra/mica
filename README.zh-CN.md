@@ -6,9 +6,11 @@
 
 让知识主动到来，让知识创造价值。
 
-| [主动发现知识](#主动发现持续看见变化) | [持续理解变化](#ai-伴读先读懂再收藏) | [辅助专业判断](#下次做判断用得上这次做过的研究) | [创造专业成果](#创作工坊把研究写成可用的成果) |
+| [主动发现知识](#主动发现知识) | [对照原文精读](#对照原文精读) | [积累可复用的智库](#积累可复用的智库) | [把研究做成成果](#把研究做成成果) |
 | :--- | :--- | :--- | :--- |
-| Discover what matters | Understand what changed | Make informed decisions | Create lasting work |
+| 追踪你关心的论文和版本 | 看清论点、实验条件和局限 | 收藏后接着用原文与报告 | 写成调研备忘录、方案对比或文章 |
+
+[**认知画像与睡梦复盘**](#认知画像与睡梦复盘)让读过的内容影响下一轮发现。阅读反馈会调整筛选偏好，启用睡梦复盘后还可为值得深挖的问题安排补搜。
 
 开源 · 自托管 · 证据支撑
 
@@ -42,21 +44,25 @@ flowchart LR
     I --> B
 ```
 
-### 主动发现｜持续看见变化
+### 主动发现知识
 
 在**发现**里启动采集、查看候选与运行状态。后端从已配置的来源采集，将候选和来源运行状态写入数据库。[发现页面](frontend/src/workspace/DiscoverView.tsx#L40) · [采集接口](backend/mica/api/sources.py#L128) · [来源与候选存储](backend/mica/knowledge/sources.py#L732)
 
-### 认知画像与睡梦｜让反馈改变下一次发现
+### 认知画像与睡梦复盘
 
-**认知画像**会根据反馈调整候选筛选。开启**睡梦复盘**后，调度器会定时回看公开资料的反馈，形成并保存后续补搜任务。两条路径在公开代码里分别接线。[画像页面](frontend/src/workspace/TasteModelDrawer.tsx#L14) · [反馈更新画像](backend/mica/knowledge/taste.py#L251) · [调度入口](backend/mica/main.py#L334) · [复盘与补搜存储](backend/mica/knowledge/sleep_review.py#L92)
+**认知画像**会根据反馈调整候选筛选。开启**睡梦复盘**后，调度器会定时回看公开资料的反馈，形成并保存后续补搜任务。两条路径在公开代码里分别接线。[画像页面](frontend/src/workspace/TasteModelDrawer.tsx#L97) · [反馈更新画像](backend/mica/knowledge/taste.py#L807) · [调度入口](backend/mica/main.py#L334) · [复盘与补搜存储](backend/mica/knowledge/sleep_review.py#L297)
 
-### AI 伴读｜先读懂，再收藏
+### 对照原文精读
 
-**技术精读**把可用的原文段落和报告放在一起。流式接口按来源 ID、语言和处理器版本查找报告；收藏候选时，入库资料关联到已捕获的原文，之后可复用匹配的报告。[伴读工作台](frontend/src/workspace/TechnicalReading.tsx#L181) · [流式接口](backend/mica/api/reading_reports.py#L311) · [收藏与关联](backend/mica/api/sources.py#L290) · [阅读来源关系](backend/mica/knowledge/reading_sources.py#L199) · [报告缓存](backend/mica/knowledge/reading_reports.py#L163)
+在**AI 伴读**里对照可用原文与精读报告，读清作者主张了什么、数据在哪些条件下成立、哪些问题还没回答。原文截取范围取决于来源可用性。 [伴读工作台](frontend/src/workspace/TechnicalReading.tsx#L470) · [流式生成](backend/mica/api/reading_reports.py#L462)
 
-### 创作工坊｜把研究写成可用的成果
+### 积累可复用的智库
 
-在**工坊**把原文依据和自己的测试记录写进升级备忘录。草稿修订会入库，可以回看和比较；工坊也提供审计与定稿入口。[工坊界面](frontend/src/workspace/StudioWorkbench.tsx#L127) · [工坊接口](backend/mica/api/studio.py#L1506) · [草稿版本存储](backend/mica/knowledge/workspace.py#L1385) · [定稿实现](backend/mica/knowledge/studio.py#L643)
+值得留的资料收进**智库**，和本地文档、笔记放在一起。收藏会将资料与已捕获的原文版本关联。在同一来源版本、输出语言和处理器版本下，可以重新打开已保存的精读报告。后续研究也可通过对话检索智库并回看出处。 [智库页面](frontend/src/workspace/LibraryView.tsx#L45) · [收藏与关联](backend/mica/api/sources.py#L367) · [报告复用](backend/mica/knowledge/reading_reports.py#L317) · [对话引用](backend/mica/knowledge/chat.py#L430)
+
+### 把研究做成成果
+
+在**工坊**把原文依据和自己的测试记录写进升级备忘录。草稿修订会入库，可以回看和比较；工坊也提供审计与定稿入口。[工坊界面](frontend/src/workspace/StudioWorkbench.tsx#L154) · [工坊接口](backend/mica/api/studio.py#L1754) · [草稿版本存储](backend/mica/knowledge/workspace.py) · [定稿实现](backend/mica/knowledge/studio.py#L643)
 
 ## 开始使用
 
