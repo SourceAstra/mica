@@ -6,10 +6,9 @@
 
 Let knowledge find you. Turn knowledge into value.
 
-- Discover what matters — proactively find relevant knowledge.
-- Understand what changed — track meaningful changes with evidence.
-- Make informed decisions — apply knowledge to your own context.
-- Create lasting work — turn knowledge into professional outputs.
+| [Discover what matters](#discover-what-changed) | [Understand what changed](#read-deeply-before-you-save) | [Make informed decisions](#stop-re-running-deep-research-every-morning) | [Create lasting work](#turn-research-into-something-you-can-use) |
+| :--- | :--- | :--- | :--- |
+| 主动发现知识 | 持续理解变化 | 辅助专业判断 | 创造专业成果 |
 
 Open Source · Self-Hosted · Evidence-Backed
 
