@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/mica-banner.png" alt="Mica — Your Personal AI Think Tank: Let knowledge find you. Turn knowledge into value." width="100%" />
+  <img src="docs/assets/mica-banner-zh-CN.png" alt="Mica — 你的个人 AI 智库：让知识主动到来，让知识创造价值" width="100%" />
 </p>
 
 <p align="center">
@@ -7,125 +7,125 @@
 </p>
 
 <p align="center">
-  <b>English</b> · <a href="README.zh-CN.md">简体中文</a>
+  <a href="README.EN.md">English</a> · <b>简体中文</b>
   &nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="#why-not-rss--obsidian--chatgpt">Why Mica</a> ·
-  <a href="#four-core-capabilities-turn-raw-feeds-into-compounding-assets">Capabilities</a> ·
-  <a href="#up-and-running-in-3-steps">3-Step Setup</a> ·
-  <a href="#connect-to-cursor--claude-mcp">MCP Setup</a>
+  <a href="#为什么不用-rss--obsidian--chatgpt">痛点对比</a> ·
+  <a href="#四大核心能力把输入变成你的核心资产">四大能力</a> ·
+  <a href="#3-步本地跑起来">3 步跑起来</a> ·
+  <a href="#接入-cursor--claudemcp">MCP 接入</a>
 </p>
 
 ---
 
-## Why Not RSS + Obsidian + ChatGPT?
+## 为什么不用 RSS + Obsidian + ChatGPT？
 
-If you are an engineer, researcher, or technical writer, your current workflow probably drains you in four ways:
+如果你是工程师、研究者或深度技术创作者，大概每天都在经历这四重内耗：
 
-| Your Daily Grind | With Mica |
+| 你现在的日常 | 用 Mica 之后 |
 | :--- | :--- |
-| Dozens of RSS feeds, arXiv alerts, and GitHub Releases dumping 100+ unread items a day—95% fluff and minor bumps | Local gating + LLM triage strips **95%+ noise**, surfacing **3–5 real breakthroughs per day** |
-| Skipping intro fluff tricks black-box feeds into hiding the entire topic | Marking **"Known" or "Too Shallow" never lowers topic interest**—it only raises your depth floor (`L1 → L4`) |
-| Saved articles rot in folders; when writing an RFC, you still hunt for primary sources from scratch | One-click ingestion fetches full text and **anchors exact start/end line numbers** for every citation |
-| Generic AI forgets your context—and you can't leak internal specs or private benchmarks to cloud chats | **Runs locally on SQLite; `local_only` files never leave your machine**, exposed via native MCP to Cursor & Claude |
+| 订了几十个 RSS / arXiv / Releases，每天几百条未读红点，95% 是水文与小补丁 | 后台自动滤除 **95%+** 噪音，**每天只看 3–5 条真正改写认知的一手变化** |
+| 跳过几篇入门科普，黑盒算法以为你不感兴趣，把整个硬核领域一并降权 | 点「已知 / 太浅」**绝不降热度**，只抬高深度门槛（L1 → L4）——**你越懂，它推得越深** |
+| 好文章丢进笔记软件就再也没打开过，写方案、做选型时满世界重搜出处 | 一键入库自动抓全文并**锚定起止行号**，全库问答与写作每句都能点回原文第几行 |
+| 通用 AI 记不住你的研究语境，也不敢把本机私有文档与压测数据喂给云端 | **单机 SQLite 本地闭环，私有资料物理不出本机**，原生 MCP 直连 Cursor / Claude |
 
 <p align="center">
-  <img src="docs/screenshots/01-today.png" alt="Mica Daily Briefing: cross-source synthesis, 5-factor score breakdown, knowledge conflict alert, and question probes" width="100%" />
+  <img src="docs/screenshots/01-today.png" alt="Mica 今日简报：跨源态势综述、五因子评分拆解、智库冲突预警与问题探针" width="100%" />
   <br />
-  <sub>Daily Briefing (live dual-domain demo): 148 raw updates distilled into 3 high-signal cards—with cross-source synthesis, explainable 5-factor score breakdown, vault conflict diff, and active question probes.</sub>
+  <sub>今日简报主界面：从 148 条原始动态中提纯 3 条高价值信号——附跨源态势综述、五因子评分拆解、智库条件冲突预警与右侧问题探针命中。</sub>
 </p>
 
 ---
 
-## A Self-Evolving Knowledge Flywheel
+## 一个真正会自我进化的知识飞轮
 
 ```mermaid
 flowchart LR
-    A["1. Your Cognitive Signals<br/>Reading Ratings · Known/Shallow · Keep · Cite · IDE MCP"] --> B["2. Nightly Sleep Review<br/>Audit Day · Distill Concepts · Spawn Gap Searches"]
-    B --> C["3. White-Box Taste Model<br/>Interest ⊥ Depth Floor · Lockable · Rollbackable"]
-    C --> D["4. Knowledge Finds You & Compounds<br/>95% Noise Cut · Conflict Diff · Studio · MCP"]
+    A["1. 你的真实行为<br/>伴读打分 · 已知/太浅 · 入库 · 引用 · IDE 检索"] --> B["2. 夜间「每日睡梦」巩固<br/>复盘得失 · 提纯概念 · 派生补充检索"]
+    B --> C["3. 白盒认知画像<br/>热度 ⊥ 深度底线 · 可锁定 · 可回滚"]
+    C --> D["4. 知识主动到来 & 创造价值<br/>降噪 95% 简报 · 冲突预警 · 创作工坊 · MCP"]
     D --> A
 ```
 
-**Read deeper → Sleep Review sharpens your model → Higher-signal briefings → Harder-hitting output.**
+**你读得越深 → 睡梦越懂你 → 推送越精准 → 产出越硬核。**
 
 ---
 
-## Four Core Capabilities: Turn Raw Feeds into Compounding Assets
+## 四大核心能力：把“输入”变成你的核心资产
 
-### 1. White-Box Living Taste Model & Nightly Sleep Review
-- **Separates "I already know this" from "I don't care"**: Clicking **Known** or **Too Shallow** **never reduces** your affinity for that domain. Instead, it raises the topic's **Depth Floor (`L1 → L4`)**—pushing future briefings straight toward primary benchmarks, source diffs, and boundary conditions.
-- **Daytime micro-signals + Nightly Sleep Review**: Rate articles (`High Value / Medium / No Value`), cite evidence in Studio, or query your vault from an IDE. Overnight, Mica's Sleep Review consolidates your behavior, distills preferred/suppressed concepts, refines filtering rules, and spawns gap-filling searches.
-- **100% white-box and reversible**: Every overnight change shows which articles drove it. Edit any rule inline, **lock** hard constraints, forget single concepts, or **roll back to any historical revision in one click**.
+### 1. 越睡越懂你深浅的「白盒认知画像 + 每日睡梦」
+- **把“我已经懂了”和“我不感兴趣”彻底分开**：点「已知」或「太浅」**绝不降低**你对这个领域的关注度，而是悄悄把该方向的**深度底线从 L1 抬高到 L4**——你越懂，下次推给你的就越直奔实测数据、论文边界与源码变更。
+- **白天随手评，夜里「每日睡梦」自动巩固**：你在伴读后给出「🔥 高价值 / 👌 一般价值 / ✕ 无价值」，或在工坊引用、在 IDE 里查资料；深夜睡梦自动复盘全天行为，提纯技术概念权重、更新筛选条款，并顺手派生补充检索。
+- **彻底白盒，拒绝黑盒玄学**：睡梦昨晚改了哪几条、依据哪篇文章，第二天打开一眼看清；任何规则与概念权重都可以**行内编辑、🔒 锁死铁律、单点遗忘，或一键回滚到任意历史版本**。
 
 <p align="center">
-  <img src="docs/screenshots/02-taste-sleep.png" alt="Mica White-Box Cognitive Profile and Nightly Sleep Consolidation" width="100%" />
+  <img src="docs/screenshots/02-taste-sleep.png" alt="Mica 白盒认知画像与昨夜睡梦巩固明细" width="100%" />
 </p>
 
-### 2. Cut 95% Noise: High-Signal Deltas & Conflict Alerts Find You
-- **Cross-source clustering with 0-Token pre-gating**: Monitors RSS, Web, arXiv, and GitHub Releases. Deterministic local rules strip routine dependency bumps first; multi-source coverage of the same breakthrough is clustered into one card with an explainable **5-factor score breakdown** and *"Why You"* rationale.
-- **Question Probes & Vault Conflict Diff**: Pin unanswered questions as background **Probes** that trigger targeted tracking. When a new paper contradicts an older conclusion stored in your vault, Mica flags it and places **old assumptions side-by-side against new boundary conditions**.
+### 2. 砍掉 95% 噪音：高价值变化与“认知冲突”主动上门
+- **跨源聚簇，直给增量**：同时监听 RSS、网页、arXiv 与 GitHub Releases，先经本地 0-Token 规则闸门砍掉常规补丁和营销噪音，再把多篇报道同一突破的来源聚成一条卡片，并写明**五因子打分依据与“为什么推给你”**。
+- **问题探针 + 智库冲突预警**：遇到智库答不出的难题，一键挂成**问题探针**持续后台盯防；当外部新实证推翻你库中已有的旧结论时，Mica 直接标红预警，**把旧结论与新条件边界并列摆在眼前**。
 
-### 3. Dual-Mode AI Technical Reading + Line-Number Anchoring
-- **Finish dense papers without losing context**: Launch Mica's streaming **split-pane AI Technical Reader** alongside segmented source passages for live Q&A—or read in **Chrome's Gemini side panel and paste back into Mica** with unified storage and rating.
-- **One-click save, anchored to the line**: Saving an item fetches full text and binds key claims to **exact `start_line–end_line` spans**. Every future answer across your vault links directly back to the exact line in the source.
+### 3. 双模 AI 技术伴读 + 原文行号锚定，终结“收藏吃灰”
+- **硬核长文不再看一半放弃**：遇到复杂英文论文或长篇工程复盘，可开启内置流式 **AI 技术伴读**对照原文段落随时追问；也完全兼容你在 **Chrome 侧栏用 Gemini 伴读完一键贴回 Mica**，统一沉淀与打分。
+- **一键入库，精确到行**：点一下「收入智库」，后台自动抓取全文并精确锚定核心论点的**起止行号**。从此全库有据问答，AI 输出的每一句判断都挂着可点击的原件行号，拒绝幻觉编造。
 
 <p align="center">
-  <img src="docs/screenshots/03-reading.png" alt="Mica Dual-Mode AI Technical Reading Workbench and Value Rating Bar" width="100%" />
+  <img src="docs/screenshots/03-reading.png" alt="Mica 双模 AI 技术伴读工作台与三档价值评价" width="100%" />
 </p>
 
-### 4. Turn Knowledge into Output: Mica Studio, Living Docs & Native MCP
-- **From signal to publication (`Mica Studio`)**: A 5-stage pipeline (`Topic → Draft → Independent Audit → Finalize → Publish`) with one-click line-anchored citations, semantic revision diffs, shared figure library, and direct publishing exports.
-- **Living Document Guard**: Publishing isn't the end. When upstream evidence invalidates an assumption inside a finalized doc, Mica alerts you to the **exact affected section** and helps draft a revision diff.
-- **An external brain for Cursor & Claude**: Built-in read-only **MCP Server (6 primitives)**. Every IDE query and knowledge gap (`mcp_miss`) teaches Mica what to monitor for you next.
+### 4. 让知识直接变成产出：创作工坊 + 活文档 + 本地 MCP
+- **从高分信号直接开写（Mica Studio）**：内置「选题 → 撰稿 → 独立审计 → 定稿 → 多平台发布」五阶段流水线，写作时一键插入带原文行号的引用，支持语义级版本对比、共享配图库及**一键排版直推微信公众号草稿箱**。
+- **活文档守卫（Living Doc）**：文章定稿发布不是终点——如果外部出现推翻你文章前提的新论文或新实测，Mica 会主动预警**哪篇文章的哪一节受冲击**，并直接拉起修订草稿。
+- **给 Cursor / Claude 装上外挂大脑**：内置只读 **MCP Server（6 个标准原语）**，你在 IDE 里查得越多、触发知识缺口（`mcp_miss`）越多，Mica 后台越知道该为你盯防什么方向。
 
 <p align="center">
-  <img src="docs/screenshots/04-studio.png" alt="Mica Studio Evidence-Backed Workbench and Living Document Conflict Guard" width="100%" />
+  <img src="docs/screenshots/04-studio.png" alt="Mica Studio 证据化创作台与活文档冲突守卫" width="100%" />
 </p>
 
 ---
 
-## Minimalist Local-First Stack: Zero Docker, Zero Lock-In, Zero Data Leaks
+## 极简工程底座：不折腾、不泄密、不绑架
 
-| Zero Heavy Dependencies | Physical Privacy Boundary (P01) | Task-Routed Model Pool |
+| 单机零重型依赖 | 私有资料物理隔离（P01） | 多模型池 & 成本可控 |
 | :--- | :--- | :--- |
-| Powered by local **SQLite WAL + SHA-256 object store**. **No Docker, no external vector DB, no Redis.** Runs deterministically even without an LLM key. | Internal docs, benchmarks, and private constraints are tagged `local_only`, stay inside `workspace-data/`, and never reach public LLMs or search APIs. | Route screening to fast models and reading/Studio to flagship or local Ollama models, with daily budget caps and transparent token ledgers. |
+| 纯本地 **SQLite WAL + SHA-256 对象库**，**零 Docker、零 Redis、零外部向量库**；不配 LLM API 也能靠规则引擎降级运行。 | 内部文档、压测数据与私有约束全部标记为 `local_only`，物理留在 `workspace-data/`，严禁发给任何公网模型或搜索接口。 | 筛选、伴读与写作可分别绑定不同模型（含本机 Ollama 私有模型），支持每日预算上限与透明 Token 账本。 |
 
 ---
 
-## Up and Running in 3 Steps
+## 3 步本地跑起来
 
-Requires **Python 3.12+** and **Node.js 20+**.
+环境要求：**Python 3.12+**、**Node.js 20+**。
 
 ```bash
-# 1. Clone the repository
+# 1. 克隆仓库
 git clone https://github.com/sourceastra/mica.git
 cd mica
 
-# 2. Install backend dependencies (venv recommended)
+# 2. 安装后端依赖（建议使用虚拟环境）
 pip install -e backend
 
-# 3. Build frontend and launch (bound to http://127.0.0.1:8961 by default)
+# 3. 一键构建前端并启动（默认监听 http://127.0.0.1:8961）
 ./deploy.sh
 ```
 
-Open **`http://127.0.0.1:8961`** (loopback-only by default). On first launch, describe your role, domains, and target depth in one sentence to initialize your personal cognitive profile in under 60 seconds:
+打开浏览器访问 **`http://127.0.0.1:8961`**（默认仅监听本机回环），用一句话描述你的身份、研究领域与深度偏好，1 分钟完成**首次开机认知画像建立**即可开始使用：
 
 <p align="center">
-  <img src="docs/assets/02-onboarding.png" alt="Mica First-Launch Onboarding: Initialize Your Cognitive Profile in One Sentence" width="100%" />
+  <img src="docs/assets/02-onboarding.png" alt="Mica 首次开机建立认知画像：一句话定义领域、深度与资料语言" width="100%" />
 </p>
 
 ```bash
-./deploy.sh status          # Check server status
-./deploy.sh stop            # Stop server
-./deploy.sh 9000            # Start on a custom port
-./deploy.sh --skip-build    # Restart backend without rebuilding frontend
+./deploy.sh status          # 查看服务运行状态
+./deploy.sh stop            # 停止服务
+./deploy.sh 9000            # 指定端口启动
+./deploy.sh --skip-build    # 仅重启后端，跳过前端构建
 ```
 
 ---
 
-## Connect to Cursor / Claude (MCP)
+## 接入 Cursor / Claude（MCP）
 
-Add Mica to your MCP client configuration (also available over HTTP JSON-RPC at `POST /api/v1/mcp`):
+在你的 MCP 客户端配置中加入以下片段（同时支持 HTTP JSON-RPC `POST /api/v1/mcp`）：
 
 ```json
 {
@@ -141,10 +141,10 @@ Add Mica to your MCP client configuration (also available over HTTP JSON-RPC at 
 
 ---
 
-## License
+## 开源协议
 
-Released under the [Apache License 2.0](LICENSE).
+基于 [Apache License 2.0](LICENSE) 开源。
 
 ---
 
-If Mica helps cut your information overload and turn daily reading into compounding engineering judgment and published work, consider giving it a **Star ⭐**—Issues and PRs are warmly welcome!
+如果 Mica 帮你砍掉了信息噪音、让每天读过的知识真正变成你的专业判断力与作品，欢迎点一颗 **Star ⭐** 支持我们，也欢迎提 Issue / PR 一起打磨！
