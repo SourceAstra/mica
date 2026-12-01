@@ -7,6 +7,7 @@ dependencies = [
   "starlette",
   "uvicorn",
   "python-multipart",
+  "httpx",
 ]
 
 [tool.setuptools.packages.find]
