@@ -25,35 +25,39 @@
 
 *以上为使用场景示例。[「今日」样板](docs/assets/03-today.png)为设计预览。*
 
-## 你的智库怎样积累
+## 从源码看 mica 怎样工作
+
+从一个实际关注的信源开始，读懂一条更新，收进智库，再把依据带到工坊。下图对应仓库公开源码中的调用关系。
+
+```mermaid
+flowchart LR
+    A["已配置的信源"] --> B["发现"]
+    B --> C["技术精读"]
+    C --> D["智库资料与精读报告"]
+    D -->|用于撰稿| E["工坊草稿与版本"]
+    C --> F["阅读反馈"]
+    F --> G["认知画像"]
+    F --> H["定时睡梦复盘"]
+    G --> B
+    H --> I["补搜任务"]
+    I --> B
+```
 
 ### 主动发现｜持续看见变化
 
-<a href="docs/launch-assets/discovery.jpg"><img src="docs/launch-assets/discovery.jpg" alt="主动发现｜持续看见变化" width="440"></a>
-
-把关注的论文、订阅和软件版本集中到「发现」。打开工作区就能查看近期收到了哪些更新。
+在**发现**里启动采集、查看候选与运行状态。后端从已配置的来源采集，将候选和来源运行状态写入数据库。[发现页面](frontend/src/workspace/DiscoverView.tsx#L40) · [采集接口](backend/mica/api/sources.py#L128) · [来源与候选存储](backend/mica/knowledge/sources.py#L732)
 
 ### 认知画像与睡梦｜让反馈改变下一次发现
 
-<a href="docs/launch-assets/taste-sleep.jpg"><img src="docs/launch-assets/taste-sleep.jpg" alt="认知画像与睡梦｜让反馈改变下一次发现" width="440"></a>
-
-阅读反馈会影响认知画像筛选下一批内容。睡梦复盘还可按计划回看公开资料的反馈，为值得深挖的问题安排补搜。
+**认知画像**会根据反馈调整候选筛选。开启**睡梦复盘**后，调度器会定时回看公开资料的反馈，形成并保存后续补搜任务。两条路径在公开代码里分别接线。[画像页面](frontend/src/workspace/TasteModelDrawer.tsx#L14) · [反馈更新画像](backend/mica/knowledge/taste.py#L251) · [调度入口](backend/mica/main.py#L334) · [复盘与补搜存储](backend/mica/knowledge/sleep_review.py#L92)
 
 ### AI 伴读｜先读懂，再收藏
 
-<a href="docs/launch-assets/ai-reading.jpg"><img src="docs/launch-assets/ai-reading.jpg" alt="AI 伴读｜先读懂，再收藏" width="440"></a>
-
-对照原文弄清核心论点、实验条件和局限，再决定要不要收入智库。原文、语言和处理版本匹配时，可以接着用已保存的精读报告。
+**技术精读**把可用的原文段落和报告放在一起。流式接口按来源 ID、语言和处理器版本查找报告；收藏候选时，入库资料关联到已捕获的原文，之后可复用匹配的报告。[伴读工作台](frontend/src/workspace/TechnicalReading.tsx#L181) · [流式接口](backend/mica/api/reading_reports.py#L311) · [收藏与关联](backend/mica/api/sources.py#L290) · [阅读来源关系](backend/mica/knowledge/reading_sources.py#L199) · [报告缓存](backend/mica/knowledge/reading_reports.py#L163)
 
 ### 创作工坊｜把研究写成可用的成果
 
-<a href="docs/launch-assets/studio.jpg"><img src="docs/launch-assets/studio.jpg" alt="创作工坊｜把研究写成可用的成果" width="440"></a>
-
-把原文依据和自己的测试记录放进同一份调研备忘录、方案对比或文章草稿。下次遇到同样的问题，可以沿着已有判断继续。
-
-也可以在研究对话中查阅智库，或通过只读 MCP 接口把资料提供给兼容的 AI 工具。
-
-[更多发布素材](docs/github-launch.md)
+在**工坊**把原文依据和自己的测试记录写进升级备忘录。草稿修订会入库，可以回看和比较；工坊也提供审计与定稿入口。[工坊界面](frontend/src/workspace/StudioWorkbench.tsx#L127) · [工坊接口](backend/mica/api/studio.py#L1506) · [草稿版本存储](backend/mica/knowledge/workspace.py#L1385) · [定稿实现](backend/mica/knowledge/studio.py#L643)
 
 ## 开始使用
 

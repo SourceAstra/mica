@@ -17,8 +17,6 @@ Independent Core · Open Ecosystem
 
 [Quick Start](#getting-started) · [Browse the design showcase](docs/assets/03-today.png) · [简体中文](README.zh-CN.md)
 
-![mica campaign cover: Your Personal AI Think Tank. Make Knowledge Matter.](docs/launch-assets/github-cover.jpg)
-
 ## Stop re-running Deep Research every morning
 
 Say you’re deciding whether to upgrade an inference runtime. You need to know what changed since your last review, which results apply to your hardware, and what your team still needs to test. The answer should still be useful the next time a release lands.
@@ -27,35 +25,39 @@ With mica, follow the project’s releases and relevant papers. When something l
 
 *Illustrative workflow. The [Today showcase](docs/assets/03-today.png) is a design preview.*
 
-## A think tank that builds on your work
+## How mica works in the source
+
+The diagram follows the public implementation. Start with one source, read an item, and carry what you learned into your library and Studio.
+
+```mermaid
+flowchart LR
+    A["Configured source"] --> B["Discover"]
+    B --> C["Technical reading"]
+    C --> D["Saved item and report"]
+    D -->|Use as reference| E["Studio draft and revisions"]
+    C --> F["Reading feedback"]
+    F --> G["Preference profile"]
+    F --> H["Scheduled sleep review"]
+    G --> B
+    H --> I["Follow-up searches"]
+    I --> B
+```
 
 ### Discover what changed
 
-<a href="docs/launch-assets/discovery.jpg"><img src="docs/launch-assets/discovery.jpg" alt="Discover what changed" width="440"></a>
-
-Follow papers, feeds, and software releases in one place. See what has arrived since you last checked.
+In **Discover**, start a collection and check the candidates and collection status. The backend reads configured sources and records candidate rows and source run status. [Discover UI](frontend/src/workspace/DiscoverView.tsx#L40) · [Collect endpoint](backend/mica/api/sources.py#L128) · [Source and candidate storage](backend/mica/knowledge/sources.py#L732)
 
 ### Let feedback shape the next discovery
 
-<a href="docs/launch-assets/taste-sleep.jpg"><img src="docs/launch-assets/taste-sleep.jpg" alt="Let feedback shape the next discovery" width="440"></a>
-
-Your preference profile helps rank new material. Scheduled sleep review can use feedback on public articles to plan follow-up searches.
+The **preference profile** helps screen incoming material. When enabled, **sleep review** reads feedback on public articles and stores follow-up queries for later collection. The scheduler wires these as distinct jobs. [Profile UI](frontend/src/workspace/TasteModelDrawer.tsx#L14) · [Feedback to profile](backend/mica/knowledge/taste.py#L251) · [Scheduler](backend/mica/main.py#L334) · [Review and query storage](backend/mica/knowledge/sleep_review.py#L92)
 
 ### Read deeply before you save
 
-<a href="docs/launch-assets/ai-reading.jpg"><img src="docs/launch-assets/ai-reading.jpg" alt="Read deeply before you save" width="440"></a>
-
-Read the technical explanation alongside the available source, check the experimental conditions, and save what you expect to use again. Reopen the saved report when the source, language, and report version match.
+**Technical reading** shows source passages alongside the report. The streaming endpoint uses a report cache keyed by source ID, language, and processor version. Saving a candidate links the library item back to the reading source, so opening the matching report can reuse it. [Reader UI](frontend/src/workspace/TechnicalReading.tsx#L181) · [Stream endpoint](backend/mica/api/reading_reports.py#L311) · [Save and link](backend/mica/api/sources.py#L290) · [Reading source relation](backend/mica/knowledge/reading_sources.py#L199) · [Report cache](backend/mica/knowledge/reading_reports.py#L163)
 
 ### Turn research into something you can use
 
-<a href="docs/launch-assets/studio.jpg"><img src="docs/launch-assets/studio.jpg" alt="Turn research into something you can use" width="440"></a>
-
-Bring source excerpts and your own notes into Studio to write a decision memo, compare options, or develop an article.
-
-Use research chat to revisit your library, or connect a compatible AI tool through the read-only MCP interface.
-
-[More launch materials](docs/github-launch.md)
+**Studio** keeps drafts and revisions so you can build a decision memo from source material and your own notes, then revisit it. The API exposes drafting, revision history, comparison, audit, and finalization. [Studio UI](frontend/src/workspace/StudioWorkbench.tsx#L127) · [Studio routes](backend/mica/api/studio.py#L1506) · [Draft revision storage](backend/mica/knowledge/workspace.py#L1385) · [Finalization](backend/mica/knowledge/studio.py#L643)
 
 ## Getting started
 
