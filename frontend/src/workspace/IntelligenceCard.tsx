@@ -1,4 +1,6 @@
+import { useEffect, useState } from "react";
 import { ArrowUpRight, Bookmark, Check, ChevronDown, FilterX, Sparkles } from "lucide-react";
+import { EvaluationBadge } from "./EvaluationBadge";
 import { TechnicalReadingAction } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
 import { adapterLabels, discoveryDate } from "./discoveryDisplay";
@@ -61,6 +63,11 @@ export function IntelligenceCard({
   const topicBranch = entry.analysis?.topic_branch || brief?.topic_branch || "";
   const signal = entry.signal;
   const alreadyKept = Boolean(isKept || signal?.kept_item_id);
+  const [evalState, setEvalState] = useState(entry.evaluation ?? null);
+
+  useEffect(() => {
+    setEvalState(entry.evaluation ?? null);
+  }, [entry.evaluation, entry.id]);
 
   return (
     <article className={`intelligence-article stage-${stage}`}>
@@ -108,6 +115,15 @@ export function IntelligenceCard({
               {substage === "model_filtered" ? "AI 已过滤" : "规则降噪"}
             </span>
           )}
+          <EvaluationBadge
+            targetType="candidate"
+            targetId={entry.id}
+            visibility="public_source"
+            evaluation={evalState}
+            size="sm"
+            align="left"
+            onEvaluated={(res) => setEvalState(res.evaluation)}
+          />
         </div>
 
         <div className="intelligence-article-meta">
@@ -129,7 +145,7 @@ export function IntelligenceCard({
             <p className="workspace-note">
               {substage === "needs_excerpt"
                 ? "刚从知识源抓回标题与链接，待补齐正文短摘后再进入 AI 筛选。"
-                : "已抓回短摘，正在排队等待 AI 筛选与提炼。"}
+                : "已抓回短摘，等待 AI 筛选与提炼（每日定时或手动触发）。"}
             </p>
           )}
         </>

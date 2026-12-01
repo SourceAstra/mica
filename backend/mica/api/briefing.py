@@ -107,6 +107,73 @@ async def usage_cite(request: Request) -> JSONResponse:
 
 async def taste_model(request: Request) -> JSONResponse:
     data = await run_in_threadpool(request.app.state.taste.current)
+    return JSONResponse({"taste": data, "unseen_sleep_update": data.get("unseen_sleep_update")})
+
+
+async def acknowledge_taste_sleep(request: Request) -> JSONResponse:
+    if request.headers.get("content-type"):
+        await _object_body(request)
+    elif await request.body():
+        raise WorkspaceError("请求格式应为 JSON", 415)
+    data = await run_in_threadpool(request.app.state.taste.acknowledge_sleep_update)
+    return JSONResponse({"taste": data})
+
+
+async def taste_sleep_log(request: Request) -> JSONResponse:
+    raw_limit = request.query_params.get("limit", "7")
+    try:
+        limit = max(1, min(30, int(raw_limit)))
+    except ValueError as exc:
+        raise WorkspaceError("limit 参数必须为整数", 400) from exc
+    logs = await run_in_threadpool(request.app.state.taste.sleep_logs, limit=limit)
+    return JSONResponse({"logs": logs})
+
+
+async def update_taste_preferences(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    rev = body.get("revision")
+    if type(rev) is not int:
+        raise WorkspaceError("画像版本号必须为整数", 422)
+    add_concepts = body.get("add_concepts")
+    if add_concepts is None and isinstance(body.get("add_concept"), dict):
+        add_concepts = [body["add_concept"]]
+    undo_sleep_item = body.get("undo_sleep_item")
+    if undo_sleep_item is not None and not isinstance(undo_sleep_item, dict):
+        raise WorkspaceError("撤销项格式无效", 422)
+    data = await run_in_threadpool(
+        request.app.state.taste.update_preferences,
+        revision=rev,
+        topic_updates=body.get("topic_updates"),
+        exploration_quota=body.get("exploration_quota"),
+        add_concepts=add_concepts,
+        flip_concept=_field(body, "flip_concept") or None,
+        forget_signal_type=_field(body, "forget_signal_type") or None,
+        undo_sleep_item=undo_sleep_item,
+    )
+    return JSONResponse({"taste": data})
+
+
+async def taste_history(request: Request) -> JSONResponse:
+    raw_limit = request.query_params.get("limit", "10")
+    try:
+        limit = max(1, min(30, int(raw_limit)))
+    except ValueError as exc:
+        raise WorkspaceError("limit 参数必须为整数", 400) from exc
+    items = await run_in_threadpool(request.app.state.taste.history, limit=limit)
+    return JSONResponse({"history": items})
+
+
+async def rollback_taste(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    target_rev = body.get("target_revision")
+    if type(target_rev) is not int:
+        raise WorkspaceError("目标版本号必须为整数", 422)
+    rev = body.get("revision")
+    if rev is not None and type(rev) is not int:
+        raise WorkspaceError("当前版本号必须为整数", 422)
+    data = await run_in_threadpool(
+        request.app.state.taste.rollback, target_revision=target_rev, revision=rev
+    )
     return JSONResponse({"taste": data})
 
 
@@ -155,6 +222,11 @@ def briefing_routes() -> list[Route]:
         Route("/api/v1/signals/{cluster_id}/draft", signal_draft, methods=["POST"]),
         Route("/api/v1/usage/cite", usage_cite, methods=["POST"]),
         Route("/api/v1/taste-model", taste_model, methods=["GET"]),
+        Route("/api/v1/taste-model/acknowledge", acknowledge_taste_sleep, methods=["POST"]),
+        Route("/api/v1/taste-model/sleep-log", taste_sleep_log, methods=["GET"]),
+        Route("/api/v1/taste-model/preferences", update_taste_preferences, methods=["PATCH"]),
+        Route("/api/v1/taste-model/history", taste_history, methods=["GET"]),
+        Route("/api/v1/taste-model/rollback", rollback_taste, methods=["POST"]),
         Route("/api/v1/taste-model/rules", update_taste_rules, methods=["PUT"]),
         Route("/api/v1/taste-model/concepts/forget", forget_taste_concept, methods=["POST"]),
         Route("/api/v1/taste-model/evolve", evolve_taste, methods=["POST"]),

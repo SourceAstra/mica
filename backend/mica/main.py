@@ -255,7 +255,7 @@ def create_app() -> Starlette:
         await run_in_threadpool(questions.open)
         taste = TasteModelService(store, profiles, usage, questions, settings)
         await run_in_threadpool(taste.open)
-        sleep_review = SleepReview(store, usage, settings, sources, reading_sources)
+        sleep_review = SleepReview(store, usage, settings, sources, reading_sources, taste=taste)
         discovery = DiscoveryService(
             store, sources, settings, taste_provider=taste.public_prompt_context, sleep_review=sleep_review,
         )
@@ -278,7 +278,7 @@ def create_app() -> Starlette:
         await run_in_threadpool(deep_intel.open)
         reader = DocumentReaderService(store, knowledge, settings)
         await run_in_threadpool(reader.open)
-        chat = ResearchChatService(store, knowledge, settings)
+        chat = ResearchChatService(store, knowledge, settings, usage=usage)
         await run_in_threadpool(chat.open)
         discovery.add_screen_hook(lambda: briefing.build_due(force=True))
         connectors = ConnectorStore(store, knowledge)
@@ -328,10 +328,9 @@ def create_app() -> Starlette:
         schedulers = [
             asyncio.create_task(_scheduler_loop(profiles, name, tick, store, lambda: app.state.worker_schedule_changed))
             for name, tick in (
-                ("采集公开来源", lambda _: discovery.collect_due()),
-                ("推荐公开来源", discovery.recommend_due),
-                ("预处理公开情报", lambda _: discovery.screen_due()),
-                ("维护个人认知画像权重", lambda _: taste.evolve_if_due(use_model=False)),
+                ("主动采集", lambda _: discovery.collect_due()),
+                ("AI寻源推荐", discovery.recommend_due),
+                ("AI筛选与提炼", lambda _: discovery.screen_due()),
                 ("每日睡梦", lambda _: discovery.sleep_due()),
                 ("跨源聚簇与合成每日简报", lambda _: briefing.build_due()),
                 ("整理本机资料", lambda _: materials.process_pending()),

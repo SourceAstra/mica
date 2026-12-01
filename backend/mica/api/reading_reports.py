@@ -78,8 +78,23 @@ async def reading_report(request: Request) -> JSONResponse:
     else:
         source = await run_in_threadpool(state.reading_sources.item_source, target_type, target_id, register=True)
     result = await run_in_threadpool(state.reading_reports.generate, source, model_uid=model_uid)
-    if candidate_revision is not None and result.get("status") == "ready" and result.get("markdown"):
-        await run_in_threadpool(state.usage.record_candidate_reading, target_id, material_revision=candidate_revision)
+    if result.get("status") == "ready" and result.get("markdown"):
+        if target_type == "candidate" and candidate_revision is not None:
+            await run_in_threadpool(
+                state.usage.record_reading_completed,
+                "candidate",
+                target_id,
+                visibility="public_source",
+                release_id=str(candidate_revision),
+            )
+        else:
+            await run_in_threadpool(
+                state.usage.record_reading_completed,
+                target_type,
+                target_id,
+                visibility=source.visibility,
+                release_id=str(source.id),
+            )
     return JSONResponse(result)
 
 
@@ -87,20 +102,36 @@ def _build_workspace_payload(state: Any, target_type: str, target_id: str) -> di
     """只读组装伴读工作台状态（0 Token），含附件检测、原文段落与已有缓存报告。"""
     settings = state.settings.get_output_language()
     default_lang = settings["value"]["language"]
+    evaluation = state.usage.get_reading_evaluation(target_type, target_id)
     if target_type == "candidate":
         cand = state.reading_sources.candidate(target_id)
         with state.workspace.connection() as db:
             row = db.execute(
-                """SELECT s.domain, p.source_hash, p.item_id
+                """SELECT c.source_id, s.domain, p.source_hash, p.item_id
                    FROM feed_candidates c
                    JOIN feed_sources s ON s.id=c.source_id
                    LEFT JOIN paper_downloads p ON p.candidate_id=c.id
                    WHERE c.id=?""",
                 (target_id,),
             ).fetchone()
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            cluster_row = None
+            if {"signal_cluster_members", "signal_clusters"} <= tables:
+                cluster_row = db.execute(
+                    """SELECT sc.id AS cluster_id, sc.kept_item_id
+                       FROM signal_cluster_members m
+                       JOIN signal_clusters sc ON sc.id=m.cluster_id
+                       WHERE m.candidate_id=?
+                       ORDER BY sc.dismissed ASC, m.is_primary DESC, sc.day DESC
+                       LIMIT 1""",
+                    (target_id,),
+                ).fetchone()
         domain = row["domain"] if row else ""
+        source_id = row["source_id"] if row else ""
         source_hash = row["source_hash"] if row else None
         item_id = row["item_id"] if row else None
+        cluster_id = cluster_row["cluster_id"] if cluster_row else None
+        kept_item_id = (cluster_row["kept_item_id"] if cluster_row and cluster_row["kept_item_id"] else None) or item_id
         is_arxiv = bool(arxiv_id(cand.url))
         downloaded = bool(source_hash)
         pdf_url = ""
@@ -139,11 +170,15 @@ def _build_workspace_payload(state: Any, target_type: str, target_id: str) -> di
             "target_type": target_type,
             "target_id": target_id,
             "material_revision": cand.material_revision,
+            "source_id": source_id,
+            "cluster_id": cluster_id,
+            "kept_item_id": kept_item_id,
             "title": cand.title,
             "domain": domain,
             "url": cand.url,
             "visibility": "public_source",
             "prepared": prepared,
+            "evaluation": evaluation,
             "attachment": {
                 "has_attachment": is_arxiv,
                 "kind": "pdf" if is_arxiv else None,
@@ -185,6 +220,7 @@ def _build_workspace_payload(state: Any, target_type: str, target_id: str) -> di
         "url": source.url,
         "visibility": source.visibility,
         "prepared": True,
+        "evaluation": evaluation,
         "attachment": {
             "has_attachment": is_pdf,
             "kind": "pdf" if is_pdf else None,
@@ -263,10 +299,16 @@ async def reading_workspace(request: Request) -> JSONResponse:
     target_id = request.path_params["target_id"]
     payload = await run_in_threadpool(_build_workspace_payload, state, target_type, target_id)
     report = payload.get("report") or {}
-    if (target_type == "candidate" and request.query_params.get("opened") == "1"
-            and report.get("status") == "ready" and report.get("markdown")):
-        await run_in_threadpool(state.usage.record_candidate_reading, target_id,
-                                material_revision=payload["material_revision"])
+    if request.query_params.get("opened") == "1" and report.get("status") == "ready" and report.get("markdown"):
+        mat_rev = payload.get("material_revision")
+        release_id = str(mat_rev) if mat_rev is not None else target_id
+        await run_in_threadpool(
+            state.usage.record_reading_completed,
+            target_type,
+            target_id,
+            visibility=payload.get("visibility", "public_source"),
+            release_id=release_id,
+        )
     return JSONResponse(payload)
 
 
@@ -281,12 +323,121 @@ async def reading_external_report(request: Request) -> JSONResponse:
         state.reading_sources.save_external_report, target_type, target_id,
         revision=_field(body, "revision"), markdown=markdown,
     )
-    if target_type == "candidate" and markdown is not None:
-        # 导入即实际发生过伴读，与打开内置伴读同记为有价值；删除不撤销已发生的行为。
-        candidate = await run_in_threadpool(state.reading_sources.candidate, target_id)
-        await run_in_threadpool(state.usage.record_candidate_reading, target_id,
-                                material_revision=candidate.material_revision)
+    if markdown is not None:
+        if target_type == "candidate":
+            candidate = await run_in_threadpool(state.reading_sources.candidate, target_id)
+            await run_in_threadpool(
+                state.usage.record_reading_completed,
+                "candidate",
+                target_id,
+                visibility="public_source",
+                release_id=str(candidate.material_revision),
+                meta={"external_report": True},
+            )
+        else:
+            ident = await run_in_threadpool(state.usage.resolve_article_identity, target_type, target_id)
+            await run_in_threadpool(
+                state.usage.record_reading_completed,
+                target_type,
+                target_id,
+                visibility=ident["visibility"],
+                release_id=target_id,
+                meta={"external_report": True},
+            )
     return JSONResponse(result)
+
+
+def _cached_report_concepts(state: Any, target_type: str, target_id: str) -> list[str] | None:
+    source = None
+    try:
+        if target_type == "candidate":
+            source = state.reading_sources.captured_candidate(target_id)
+        elif target_type in ("item", "knowledge_page"):
+            source = state.reading_sources.item_source(target_type, target_id)
+    except WorkspaceError:
+        source = None
+    if source is not None:
+        rv = state.reading_reports.get(source)
+        report = rv.get("report")
+        if isinstance(report, dict) and isinstance(report.get("concepts"), list):
+            clean = [str(c).strip() for c in report["concepts"] if str(c).strip()]
+            if clean:
+                return clean
+    return None
+
+
+async def evaluate_reading(request: Request) -> JSONResponse:
+    state = request.app.state
+    target_type = request.path_params["target_type"]
+    target_id = request.path_params["target_id"]
+    body = await _object_body(request)
+    rating = _field(body, "rating")
+    reason = _field(body, "reason")
+
+    def _run() -> dict[str, Any]:
+        cached_concepts = _cached_report_concepts(state, target_type, target_id)
+        saved = state.usage.save_reading_evaluation(
+            target_type=target_type,
+            target_id=target_id,
+            rating=rating,
+            reason=reason,
+            concepts=cached_concepts,
+        )
+        ident = saved["identity"]
+        if target_type in ("candidate", "signal_cluster") and rating == "no_value":
+            with state.workspace.connection(write=True) as db:
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "signal_clusters" in tables:
+                    cids = list(ident.get("cluster_ids") or [])
+                    if target_type == "signal_cluster" and target_id not in cids:
+                        cids.append(target_id)
+                    if target_type == "candidate" and "signal_cluster_members" in tables:
+                        for mr in db.execute(
+                            "SELECT cluster_id FROM signal_cluster_members WHERE candidate_id=?",
+                            (target_id,),
+                        ).fetchall():
+                            if mr["cluster_id"] not in cids:
+                                cids.append(mr["cluster_id"])
+                    if cids:
+                        ph = ",".join("?" for _ in cids)
+                        db.execute(
+                            f"UPDATE signal_clusters SET dismissed=1, updated_at=? WHERE id IN ({ph})",
+                            (saved["evaluation"]["updated_at"], *cids),
+                        )
+        visibility = ident["visibility"]
+        if visibility != "public_source":
+            return {
+                "evaluation": saved["evaluation"],
+                "taste_revision": None,
+                "effect": "仅用于本机智库分级，不外发概念",
+                "dismissed": False,
+            }
+        replace_verdict = saved.get("previous_verdict") or saved["previous_rating"] or ("kept_to_vault" if saved["had_unrated_keep"] else None)
+        replace_reason = saved["previous_reason"]
+        taste_res = state.taste.apply_signal_feedback(
+            domain=ident["domain"],
+            topic=ident["domain"],
+            topic_branch=ident["topic_branch"],
+            title=ident["title"],
+            summary=ident["summary"],
+            signal_type=ident["signal_type"],
+            concepts=saved["evaluation"]["concepts"] or ident["concepts"],
+            verdict=rating,
+            reason=reason,
+            visibility="public_source",
+            replace_verdict=replace_verdict,
+            replace_reason=replace_reason,
+        )
+        state.usage.mark_evaluation_taste_applied(saved["evaluation"]["article_key"])
+        evaluation = {**saved["evaluation"], "taste_applied": True}
+        return {
+            "evaluation": evaluation,
+            "taste_revision": taste_res["revision"],
+            "effect": taste_res.get("last_effect", ""),
+            "dismissed": target_type in ("candidate", "signal_cluster") and rating == "no_value",
+        }
+
+    return JSONResponse(await run_in_threadpool(_run))
 
 
 async def reading_prepare(request: Request) -> JSONResponse:
@@ -319,9 +470,14 @@ async def reading_stream(request: Request) -> StreamingResponse:
     if target_type == "candidate":
         candidate = await run_in_threadpool(state.reading_sources.candidate, target_id)
         source = await _prepare_candidate(request, target_id)
-        on_read = lambda: state.usage.record_candidate_reading(target_id, material_revision=candidate.material_revision)
+        on_read = lambda: state.usage.record_reading_completed(
+            "candidate", target_id, visibility="public_source", release_id=str(candidate.material_revision)
+        )
     else:
         source = await run_in_threadpool(state.reading_sources.item_source, target_type, target_id, register=True)
+        on_read = lambda: state.usage.record_reading_completed(
+            target_type, target_id, visibility=source.visibility, release_id=str(source.id)
+        )
     return _sse_stream(
         lambda: state.reading_reports.stream_markdown(source, model_uid=model_uid, force=force),
         on_read=on_read,
@@ -337,6 +493,24 @@ async def reader_chat_stream(request: Request) -> StreamingResponse:
     preset = _field(body, "preset")
     model_uid = _field(body, "model_uid")
     active_profile = getattr(request.state, "active_profile", None)
+    if msg.strip():
+        def _record_followup() -> None:
+            try:
+                ident = state.usage.resolve_article_identity(target_type, target_id)
+                if ident["visibility"] == "public_source":
+                    state.usage.record_event(
+                        target_type=target_type,
+                        target_id=target_id,
+                        release_id=target_id,
+                        action="reader_followup",
+                        actor="user",
+                        visibility="public_source",
+                        meta={"query": msg.strip()[:200]},
+                    )
+            except Exception:
+                pass
+
+        await run_in_threadpool(_record_followup)
     return _sse_stream(
         lambda: state.reader.stream_ask(
             target_type,

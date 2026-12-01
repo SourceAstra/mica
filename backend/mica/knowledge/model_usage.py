@@ -12,13 +12,30 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS model_token_usage_daily (
     day TEXT NOT NULL,
     model_id TEXT NOT NULL,
     protocol TEXT NOT NULL,
+    app TEXT NOT NULL DEFAULT '',
     requests INTEGER NOT NULL,
     input_tokens INTEGER NOT NULL,
     output_tokens INTEGER NOT NULL,
     input_reports INTEGER NOT NULL,
     output_reports INTEGER NOT NULL,
-    PRIMARY KEY (day, model_id, protocol)
+    PRIMARY KEY (day, model_id, protocol, app)
 )"""
+
+
+def ensure_app_dimension(db: sqlite3.Connection) -> None:
+    """旧表无 app 维度时原地重建；历史用量统一记为未标注（''），总量不受影响。"""
+    cols = {row[1] for row in db.execute("PRAGMA table_info(model_token_usage_daily)")}
+    if "app" in cols:
+        return
+    db.execute("ALTER TABLE model_token_usage_daily RENAME TO model_token_usage_daily_old")
+    db.execute(SCHEMA)
+    db.execute(
+        """INSERT INTO model_token_usage_daily
+               (day, model_id, protocol, app, requests, input_tokens, output_tokens, input_reports, output_reports)
+           SELECT day, model_id, protocol, '', requests, input_tokens, output_tokens, input_reports, output_reports
+           FROM model_token_usage_daily_old"""
+    )
+    db.execute("DROP TABLE model_token_usage_daily_old")
 
 
 def _count(value: Any) -> int | None:
@@ -40,20 +57,21 @@ def _tokens(protocol: str, usage: Any) -> tuple[int | None, int | None]:
     return input_tokens, _count(usage.get("output_tokens"))
 
 
-def record(workspace: WorkspaceStore, *, day: str, model_id: str, protocol: str, usage: Any) -> None:
+def record(workspace: WorkspaceStore, *, day: str, model_id: str, protocol: str, usage: Any,
+           app: str = "") -> None:
     input_tokens, output_tokens = _tokens(protocol, usage)
     with workspace.connection(write=True) as db:
         db.execute(
             """INSERT INTO model_token_usage_daily
-                   (day, model_id, protocol, requests, input_tokens, output_tokens, input_reports, output_reports)
-               VALUES (?, ?, ?, 1, ?, ?, ?, ?)
-               ON CONFLICT(day, model_id, protocol) DO UPDATE SET
+                   (day, model_id, protocol, app, requests, input_tokens, output_tokens, input_reports, output_reports)
+               VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)
+               ON CONFLICT(day, model_id, protocol, app) DO UPDATE SET
                    requests=model_token_usage_daily.requests+1,
                    input_tokens=model_token_usage_daily.input_tokens+excluded.input_tokens,
                    output_tokens=model_token_usage_daily.output_tokens+excluded.output_tokens,
                    input_reports=model_token_usage_daily.input_reports+excluded.input_reports,
                    output_reports=model_token_usage_daily.output_reports+excluded.output_reports""",
-            (day, model_id, protocol, input_tokens or 0, output_tokens or 0,
+            (day, model_id, protocol, app, input_tokens or 0, output_tokens or 0,
              int(input_tokens is not None), int(output_tokens is not None)),
         )
 
@@ -74,8 +92,20 @@ def summary(db: sqlite3.Connection, days: int) -> dict[str, Any]:
             (start, end),
         )
     ]
+    apps = [
+        dict(row)
+        for row in db.execute(
+            """SELECT app, SUM(requests) AS requests,
+                      SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+                      SUM(input_reports) AS input_reports, SUM(output_reports) AS output_reports
+               FROM model_token_usage_daily WHERE day BETWEEN ? AND ?
+               GROUP BY app
+               ORDER BY SUM(input_tokens+output_tokens) DESC, app""",
+            (start, end),
+        )
+    ]
     totals = {
         key: sum(row[key] for row in models)
         for key in ("requests", "input_tokens", "output_tokens", "input_reports", "output_reports")
     }
-    return {"start_day": start, "end_day": end, "models": models, **totals}
+    return {"start_day": start, "end_day": end, "models": models, "apps": apps, **totals}

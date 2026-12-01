@@ -117,7 +117,7 @@ export function TodayView({
       const proc = await api<DiscoveryProcessingResult>("/discovery/process", {
         method: "POST",
         body: "{}",
-        timeoutMs: 180000,
+        timeoutMs: 1200000,
       }).catch(() => null);
       await api("/briefing/refresh", { method: "POST", body: "{}" });
       loadBriefing();

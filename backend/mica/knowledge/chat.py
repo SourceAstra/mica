@@ -24,10 +24,12 @@ class ResearchChatService:
         workspace: WorkspaceStore,
         knowledge: KnowledgeStore,
         settings: SettingsStore,
+        usage: Any = None,
     ):
         self.workspace = workspace
         self.knowledge = knowledge
         self.settings = settings
+        self.usage = usage
 
     def open(self) -> None:
         with self.workspace.connection(write=True) as db:
@@ -308,6 +310,7 @@ class ResearchChatService:
                     "target_type": "knowledge_page",
                     "id": page["id"],
                     "page_id": page["id"],
+                    "revision_id": page.get("revision_id") or "",
                     "source_item_id": sid,
                     "title": title,
                     "domain": page.get("domain") or "未分类",
@@ -552,6 +555,22 @@ class ResearchChatService:
                    FROM research_chat_sessions s WHERE s.id=?""",
                 (session_id,),
             ).fetchone()
+
+        if self.usage is not None:
+            if not retrieved:
+                self.usage.record_miss(origin="qa_miss", query=text, domain=scope_domain)
+            else:
+                for d in retrieved:
+                    if d.get("target_type") == "knowledge_page":
+                        target_id = d.get("page_id") or d["id"]
+                        self.usage.record_event(
+                            target_type="knowledge_page",
+                            target_id=target_id,
+                            release_id=d.get("revision_id") or target_id,
+                            action="cited_in_answer",
+                            actor="user",
+                            visibility=d.get("visibility", "local_only"),
+                        )
 
         return {
             "session": self._session_view(updated_sess, int(updated_sess["msg_count"] or 0)),

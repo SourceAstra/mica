@@ -1,0 +1,1711 @@
+"""Mica V5.1 个人认知画像、睡梦巩固与反馈闭环全链路单元测试（Stage 1 / Stage 2 / Stage 3）。"""
+
+from __future__ import annotations
+
+import json
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from starlette.applications import Starlette
+from starlette.routing import Route
+from starlette.testclient import TestClient
+
+_BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(_BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_ROOT))
+
+from mica.api.knowledge import retract as api_retract, verify_l3 as api_verify_l3
+from mica.api.questions import (
+    archive as api_question_archive,
+    insufficient as api_question_insufficient,
+)
+from mica.api.reading_reports import evaluate_reading as api_evaluate_reading
+from mica.api.sources import (
+    dismiss_deep_intel as api_dismiss_deep_intel,
+    keep_deep_intel as api_keep_deep_intel,
+)
+from mica.api.studio import _record_cited_pages_usage, output_chat as api_output_chat
+from mica.knowledge.briefing import BriefingService
+from mica.knowledge.deep_intel import DeepIntelService
+from mica.knowledge.discovery import DiscoveryService
+from mica.knowledge.gate import VerificationGate
+from mica.knowledge.inbox import InboxService
+from mica.knowledge.intelligence import BRIEF_VERSION, preprocess_batch
+from mica.knowledge.profile import ProfileStore
+from mica.knowledge.questions import QuestionStore
+from mica.knowledge.reading_reports import ReadingReports
+from mica.knowledge.reading_sources import ReadingSources
+from mica.knowledge.releases import KnowledgeStore
+from mica.knowledge.settings import SettingsStore
+from mica.knowledge.sleep_review import SleepReview
+from mica.knowledge.sources import DomainBranchStore, SourceStore
+from mica.knowledge.studio import StudioStore
+from mica.knowledge.taste import TasteModelService, extract_concepts, normalize_concept
+from mica.knowledge.usage import UsageStore, canonical_article_key
+from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
+from mica.mcp_server import MicaMCPService
+
+
+class _StubReviewModel:
+    """可控睡梦复盘模型桩：按实际输入 rows 动态构造合法 JSON 响应。"""
+
+    def __init__(self, handler: Any = None):
+        self.handler = handler
+        self.calls: list[dict[str, Any]] = []
+
+    def invoke_bounded_review(
+        self,
+        *,
+        system: str,
+        messages: list[dict[str, str]],
+        max_input_tokens: int,
+        max_output_tokens: int,
+    ) -> dict[str, Any]:
+        self.calls.append(
+            {
+                "system": system,
+                "messages": messages,
+                "max_input_tokens": max_input_tokens,
+                "max_output_tokens": max_output_tokens,
+            }
+        )
+        if callable(self.handler):
+            return self.handler(
+                system=system,
+                messages=messages,
+                max_input_tokens=max_input_tokens,
+                max_output_tokens=max_output_tokens,
+            )
+        payload = json.loads(messages[0]["content"])
+        reviews = []
+        for row in payload.get("rows", []):
+            key, _sec, vote, _eng, _title, _claim, _exc = row
+            if vote in ("no_value", "irrelevant"):
+                reviews.append([key, "no_value", False])
+            elif vote == "high_value":
+                reviews.append([key, "high_value", True])
+            elif vote in ("too_shallow", "insufficient"):
+                reviews.append([key, "medium_value", True])
+            else:
+                reviews.append([key, "medium_value", False])
+        return {
+            "reply": json.dumps({"reviews": reviews, "searches": [], "taste_updates": {}}, ensure_ascii=False),
+            "input_tokens": 120,
+            "output_tokens": 80,
+        }
+
+
+def _make_env(tmp_path: Path, *, review_model: Any = None) -> SimpleNamespace:
+    ws = WorkspaceStore(tmp_path)
+    ws.open()
+    profiles = ProfileStore(ws.connection)
+    profiles.open()
+    gate = VerificationGate(ws)
+    gate.open()
+    usage = UsageStore(ws)
+    usage.open()
+    settings = SettingsStore(ws)
+    settings.open()
+    knowledge = KnowledgeStore(ws, gate)
+    knowledge.open()
+    sources = SourceStore(ws, settings=settings)
+    sources.open()
+    branches = DomainBranchStore(ws)
+    branches.open()
+    reading_sources = ReadingSources(ws)
+    reading_sources.open()
+    reading_reports = ReadingReports(ws, settings)
+    reading_reports.open()
+    questions = QuestionStore(ws, knowledge)
+    questions.open()
+    taste = TasteModelService(ws, profiles, usage, questions, settings)
+    taste.open()
+    sleep_model = review_model if review_model is not None else _StubReviewModel()
+    sleep_review = SleepReview(ws, usage, sleep_model, sources, reading_sources, taste=taste)
+    discovery = DiscoveryService(
+        ws,
+        sources,
+        settings,
+        taste_provider=taste.public_prompt_context,
+        sleep_review=sleep_review,
+    )
+    discovery.open()
+    inbox = InboxService(ws)
+    inbox.open()
+    briefing = BriefingService(
+        ws, discovery, taste, usage, questions, knowledge, sources, inbox, settings
+    )
+    briefing.open()
+    deep_intel = DeepIntelService(ws, settings, sources, knowledge)
+    deep_intel.open()
+    studio = StudioStore(ws, gate, usage, settings=settings)
+    studio.open()
+    mcp = MicaMCPService(ws, knowledge, usage)
+    return SimpleNamespace(
+        workspace=ws,
+        profiles=profiles,
+        gate=gate,
+        usage=usage,
+        settings=settings,
+        knowledge=knowledge,
+        sources=sources,
+        branches=branches,
+        reading_sources=reading_sources,
+        reading_reports=reading_reports,
+        questions=questions,
+        taste=taste,
+        sleep_review=sleep_review,
+        discovery=discovery,
+        inbox=inbox,
+        briefing=briefing,
+        deep_intel=deep_intel,
+        studio=studio,
+        mcp=mcp,
+    )
+
+
+def _activate_profile(
+    env: SimpleNamespace,
+    *,
+    domains: list[str] | None = None,
+    depth: str = "practical",
+    private_constraints: str = "",
+) -> dict[str, Any]:
+    active = env.profiles.current()
+    rev = active["revision_id"] if active else None
+    profile_data = {
+        "description": "高速光互连与 AI 算力系统架构研究",
+        "occupation": "系统架构师",
+        "goal": "追踪 448G SerDes 与 CPO 一手实证边界",
+        "domains": domains or ["AI算力", "光互连"],
+        "depth": depth,
+        "languages": ["zh", "en"],
+        "task_title": "448G-SerDes 互连评估",
+        "task_question": "CPO 与铜缆能耗拐点",
+        "private_constraints": private_constraints,
+        "output_kind": "research_memo",
+    }
+    snap = env.profiles.save(profile=profile_data, revision_id=rev)
+    snap = env.profiles.review(revision_id=snap["draft"]["revision_id"])
+    return env.profiles.activate(revision_id=snap["draft"]["revision_id"])
+
+
+def _make_test_client(env: SimpleNamespace) -> TestClient:
+    app = Starlette(
+        routes=[
+            Route("/api/v1/reader/{target_type}/{target_id}/evaluate", api_evaluate_reading, methods=["POST"]),
+            Route("/api/v1/knowledge/{page_id}/verify", api_verify_l3, methods=["POST"]),
+            Route("/api/v1/knowledge/{page_id}/retract", api_retract, methods=["POST"]),
+            Route("/api/v1/outputs/{output_id}/chat", api_output_chat, methods=["POST"]),
+            Route("/api/v1/deep-intel/{finding_id}/keep", api_keep_deep_intel, methods=["POST"]),
+            Route("/api/v1/deep-intel/{finding_id}/dismiss", api_dismiss_deep_intel, methods=["POST"]),
+            Route("/api/v1/questions/{question_id}/insufficient", api_question_insufficient, methods=["POST"]),
+            Route("/api/v1/questions/{question_id}/archive", api_question_archive, methods=["POST"]),
+        ]
+    )
+    for k, v in vars(env).items():
+        setattr(app.state, k, v)
+
+    @app.middleware("http")
+    async def _attach_profile(request: Any, call_next: Any) -> Any:
+        request.state.active_profile = env.profiles.current() or {
+            "revision_id": "test-profile",
+            "profile": {
+                "task_title": "测试课题",
+                "goal": "测试目标",
+                "occupation": "研究员",
+                "domains": ["AI算力"],
+                "depth": "practical",
+                "languages": ["zh"],
+                "task_question": "测试问题",
+                "private_constraints": "",
+            },
+        }
+        return await call_next(request)
+
+    return TestClient(app)
+
+
+def _seed_candidate(
+    env: SimpleNamespace,
+    *,
+    source_id: str,
+    title: str,
+    url: str,
+    excerpt: str,
+    domain: str,
+    concepts: list[str] | None = None,
+    signal_type: str = "deep_dive",
+    topic_branch: str = "",
+    depth: int = 3,
+    relevance: float = 4.2,
+    novelty: float = 3.8,
+    metrics: list[str] | None = None,
+    evidence_level: str = "primary",
+    cluster_key: str = "",
+    seen_at: str | None = None,
+    screened: bool = True,
+) -> str:
+    cid = _id()
+    ts = seen_at or _now()
+    ck = cluster_key or f"ck-{cid[:10]}"
+    brief = {
+        "version": BRIEF_VERSION,
+        "language": "zh-CN",
+        "title": title,
+        "summary": excerpt[:200],
+        "topic": domain,
+        "key_points": [excerpt[:80]],
+        "relevance": relevance,
+        "novelty": novelty,
+        "depth": depth,
+        "signal_type": signal_type,
+        "why_you": f"与 {domain} 高度相关",
+        "cluster_key": ck,
+        "metrics": metrics or [],
+        "evidence_level": evidence_level,
+        "topic_branch": topic_branch,
+        "knowledge_delta": "new_evidence",
+        "concepts": concepts or [],
+    }
+    score = {
+        "relevance": relevance,
+        "novelty": novelty,
+        "depth": depth,
+        "signal_type": signal_type,
+        "metrics": metrics or [],
+        "evidence_level": evidence_level,
+        "topic_branch": topic_branch,
+        "knowledge_delta": "new_evidence",
+        "concepts": concepts or [],
+        "why_you": brief["why_you"],
+    }
+    with env.workspace.connection(write=True) as db:
+        db.execute(
+            """INSERT INTO feed_candidates
+               (id,source_id,title,url,published_at,seen_at,excerpt,excerpt_kind,material_revision)
+               VALUES (?,?,?,?,?,?,?,?,0)""",
+            (cid, source_id, title, url, ts, ts, excerpt, "rss"),
+        )
+        if screened:
+            db.execute(
+                """INSERT INTO discovery_screenings
+                   (candidate_id,decision,reason,model_uid,screened_at,material_revision,brief_json,score_json,cluster_key)
+                   VALUES (?,?,?,?,?,0,?,?,?)""",
+                (cid, "selected", "测试精选", "stub-model", ts, _json(brief), _json(score), ck),
+            )
+    return cid
+
+
+def _seed_cluster(
+    env: SimpleNamespace,
+    *,
+    source_id: str,
+    title: str,
+    url: str,
+    excerpt: str,
+    domain: str,
+    concepts: list[str] | None = None,
+    signal_type: str = "trend",
+    topic_branch: str = "",
+    day: str | None = None,
+) -> tuple[str, str]:
+    cand_id = _seed_candidate(
+        env,
+        source_id=source_id,
+        title=title,
+        url=url,
+        excerpt=excerpt,
+        domain=domain,
+        concepts=concepts,
+        signal_type=signal_type,
+        topic_branch=topic_branch,
+    )
+    cluster_id = _id()
+    target_day = day or datetime.now(timezone.utc).date().isoformat()
+    ts = _now()
+    bd = {
+        "concepts": concepts or [],
+        "topic_branch": topic_branch,
+        "evidence_level": "primary",
+    }
+    with env.workspace.connection(write=True) as db:
+        db.execute(
+            """INSERT INTO signal_clusters
+               (id,cluster_key,day,domain,title,summary,signal_type,why_you,metrics_json,
+                depth,relevance,novelty,score,score_breakdown_json,tier,is_exploration,
+                matched_probes_json,conflict_page_id,conflict_summary,kept_item_id,dismissed,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,'[]',NULL,'',NULL,0,?,?)""",
+            (
+                cluster_id,
+                f"ck-{cluster_id[:10]}",
+                target_day,
+                domain,
+                title,
+                excerpt[:200],
+                signal_type,
+                "测试信号",
+                "[]",
+                3,
+                4.0,
+                3.5,
+                7.2,
+                _json(bd),
+                "T1",
+                ts,
+                ts,
+            ),
+        )
+        db.execute(
+            "INSERT INTO signal_cluster_members(cluster_id,candidate_id,is_primary) VALUES (?,?,1)",
+            (cluster_id, cand_id),
+        )
+    return cluster_id, cand_id
+
+
+# ==============================================================================
+# Stage 1 测试项
+# ==============================================================================
+
+
+def test_01_negative_learning_protected_set_and_zero_token_gate(tmp_path: Path) -> None:
+    """Test 1: 负向学习立即入 suppressed_concepts，0-Token 闸门拦截，保护集免于扣负分。"""
+    env = _make_env(tmp_path)
+    _activate_profile(env, domains=["光互连"])
+    env.settings.update_domain_prompts({"high_keywords": ["cpo"]})
+    env.branches.create(domain="光互连", name="448G-SerDes", locked=True)
+    src = env.sources.add(
+        title="Optical Feed",
+        domain="光互连",
+        url="https://example-optical.org/rss.xml",
+        adapter="rss",
+    )
+
+    cluster_id, _ = _seed_cluster(
+        env,
+        source_id=src["id"],
+        title="Hype Buzzword with CPO and 448G-SerDes",
+        url="https://example-optical.org/posts/hype-1",
+        excerpt="Empty hype announcement mentioning cpo and 448g-serdes without measurements.",
+        domain="光互连",
+        concepts=["hype-buzzword", "cpo", "448g-serdes"],
+        signal_type="trend",
+    )
+
+    fb = env.briefing.submit_feedback(cluster_id, verdict="no_value", reason="无实证空谈")
+    assert fb["dismissed"] is True
+
+    state = env.taste.current()
+    cw = state["concept_weights"]
+    # 非保护词立即负分并进入 suppressed_concepts
+    assert "hype-buzzword" in cw
+    assert cw["hype-buzzword"]["neg"] > 0
+    assert cw["hype-buzzword"]["score"] <= -0.18
+
+    # high_keywords ("cpo") 与锁定分支 ("448g-serdes") 免疫负分惩罚
+    assert cw.get("cpo", {}).get("neg", 0.0) == 0.0
+    assert cw.get("448g-serdes", {}).get("neg", 0.0) == 0.0
+
+    ctx = env.taste.public_prompt_context()
+    assert "hype-buzzword" in ctx["suppressed_concepts"]
+    assert "cpo" not in ctx["suppressed_concepts"]
+    assert "448g-serdes" not in ctx["suppressed_concepts"]
+
+    # irrelevant 同样触发负向概念抑制且免疫保护集
+    cluster2_id, _ = _seed_cluster(
+        env,
+        source_id=src["id"],
+        title="Clickbait Noise mentioning 448G-SerDes",
+        url="https://example-optical.org/posts/clickbait-2",
+        excerpt="Pure clickbait noise without data.",
+        domain="光互连",
+        concepts=["clickbait-noise", "448g-serdes"],
+        signal_type="trend",
+    )
+    env.briefing.submit_feedback(cluster2_id, verdict="irrelevant", reason="偏离主题")
+    ctx = env.taste.public_prompt_context()
+    assert "clickbait-noise" in ctx["suppressed_concepts"]
+    assert env.taste.current()["concept_weights"].get("448g-serdes", {}).get("neg", 0.0) == 0.0
+
+    # 0-Token 前置闸门拦截含被抑制词的新候选
+    prompt_cfg = env.settings.get_domain_prompts()["value"]
+    rows = [
+        {
+            "title": "Weekly hype-buzzword roundup for optics",
+            "excerpt": "Detailed summary with 120Gbps numbers to ensure excerpt is non-empty.",
+            "domain": "光互连",
+            "adapter": "rss",
+            "url": "https://example-optical.org/posts/new-hype",
+        },
+        {
+            "title": "Measured 448G-SerDes PAM4 BER eye diagram at 120Gbps",
+            "excerpt": "Experimental bench results showing 1e-12 BER at 12dB channel loss.",
+            "domain": "光互连",
+            "adapter": "academic_arxiv",
+            "url": "https://arxiv.org/abs/2501.00001",
+        },
+    ]
+    results = preprocess_batch(
+        env.settings,
+        rows,
+        prompt_cfg,
+        model_uid="",
+        language="source",
+        taste_context=ctx,
+        use_model=False,
+    )
+    assert results[0].decision == "filtered"
+    assert "抑制概念" in results[0].reason
+    assert results[1].decision == "selected"
+
+
+def test_02_orthogonal_depth_calibration_preserves_concepts_and_affinity(tmp_path: Path) -> None:
+    """Test 2: too_shallow 与 insufficient 仅抬高 depth_floor 并对浅层 signal_type 写负分，绝不扣概念分、不降 affinity。"""
+    env = _make_env(tmp_path)
+    _activate_profile(env, domains=["AI算力"], depth="practical")
+
+    # 先给概念 kv-cache 写入正向兴趣分
+    pos_state = env.taste.apply_signal_feedback(
+        domain="AI算力",
+        topic="AI算力",
+        title="KV-Cache Compression Benchmark",
+        verdict="high_value",
+        signal_type="benchmark",
+        concepts=["kv-cache"],
+        visibility="public_source",
+    )
+    before_topic = next(t for t in pos_state["topics"] if t["name"] == "AI算力")
+    before_aff = before_topic["affinity"]
+    before_floor = before_topic["depth_floor"]
+    before_kv = dict(pos_state["concept_weights"]["kv-cache"])
+
+    # 提交 too_shallow
+    s1 = env.taste.apply_signal_feedback(
+        domain="AI算力",
+        topic="AI算力",
+        title="KV-Cache Intro Post",
+        verdict="too_shallow",
+        signal_type="trend",
+        concepts=["kv-cache", "flash-attention"],
+        reason="缺少实测对比",
+        visibility="public_source",
+    )
+    t1 = next(t for t in s1["topics"] if t["name"] == "AI算力")
+    assert t1["depth_floor"] == round(before_floor + 0.5, 1)
+    assert t1["affinity"] == before_aff
+    # 绝不扣概念负分
+    assert s1["concept_weights"]["kv-cache"]["neg"] == before_kv["neg"] == 0.0
+    assert s1["concept_weights"]["kv-cache"]["score"] == before_kv["score"]
+    assert "flash-attention" not in s1["concept_weights"]
+    # 仅对浅层 signal_type 写负分
+    assert s1["signal_type_weights"]["trend"]["neg"] == pytest.approx(0.4)
+    assert s1["signal_type_weights"]["trend"]["score"] < 0
+
+    # 再提交 insufficient
+    s2 = env.taste.apply_signal_feedback(
+        domain="AI算力",
+        topic="AI算力",
+        title="KV-Cache Shallow Summary",
+        verdict="insufficient",
+        signal_type="routine",
+        concepts=["kv-cache", "paged-attention"],
+        reason="证据不足",
+        visibility="public_source",
+    )
+    t2 = next(t for t in s2["topics"] if t["name"] == "AI算力")
+    assert t2["depth_floor"] == round(before_floor + 0.5 + 0.3, 1)
+    assert t2["affinity"] == before_aff
+    assert s2["concept_weights"]["kv-cache"]["neg"] == 0.0
+    assert s2["concept_weights"]["kv-cache"]["score"] == before_kv["score"]
+    assert "paged-attention" not in s2["concept_weights"]
+    assert s2["signal_type_weights"]["routine"]["neg"] == pytest.approx(0.4)
+    assert s2["signal_type_weights"]["routine"]["score"] < 0
+
+
+def test_03_explicit_reading_override_reverses_kept_to_vault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test 3: 候选先顺手 kept_to_vault (+0.6)，伴读评价为 no_value 后对称撤销原正分并写入负分。"""
+    import mica.knowledge.briefing as briefing_mod
+
+    monkeypatch.setattr(
+        briefing_mod,
+        "_https_get",
+        lambda *_a, **_kw: (_ for _ in ()).throw(WorkspaceError("offline stub", 422)),
+    )
+
+    env = _make_env(tmp_path)
+    _activate_profile(env, domains=["AI算力"])
+    src = env.sources.add(
+        title="Sys Feed",
+        domain="AI算力",
+        url="https://example-sys.org/feed.xml",
+        adapter="rss",
+    )
+    cand_id = _seed_candidate(
+        env,
+        source_id=src["id"],
+        title="Speculative Decoding Engine Overview",
+        url="https://example-sys.org/posts/spec-decode-1",
+        excerpt="Speculative decoding accelerates autoregressive inference across batch sizes.",
+        domain="AI算力",
+        concepts=["speculative-decoding"],
+        signal_type="deep_dive",
+    )
+
+    kept = env.briefing.keep_candidate_l2(src["id"], cand_id, request_id="keep-cand-override")
+    assert kept["already_kept"] is False
+
+    after_keep = env.taste.current()
+    assert after_keep["concept_weights"]["speculative-decoding"]["pos"] == pytest.approx(0.6)
+    assert after_keep["concept_weights"]["speculative-decoding"]["neg"] == pytest.approx(0.0)
+    assert after_keep["signal_type_weights"]["deep_dive"]["pos"] == pytest.approx(0.4)
+
+    # 通过真实伴读评价接口评为 no_value
+    client = _make_test_client(env)
+    resp = client.post(
+        f"/api/v1/reader/candidate/{cand_id}/evaluate",
+        json={"rating": "no_value", "reason": "精读后发现无实验增量"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["evaluation"]["rating"] == "no_value"
+    assert body["taste_revision"] is not None
+
+    after_eval = env.taste.current()
+    entry = after_eval["concept_weights"]["speculative-decoding"]
+    # 原 pos=0.6 被对称撤销为 0.0，同时写入 no_value 负分 neg=1.2
+    assert entry["pos"] == pytest.approx(0.0)
+    assert entry["neg"] == pytest.approx(1.2)
+    assert entry["score"] == pytest.approx(-0.375)
+    assert after_eval["signal_type_weights"]["deep_dive"]["pos"] == pytest.approx(0.0)
+    assert after_eval["signal_type_weights"]["deep_dive"]["neg"] == pytest.approx(0.8)
+
+
+def test_04_p01_physical_privacy_isolation_for_local_only(tmp_path: Path) -> None:
+    """Test 4: local_only 文档在伴读评价、verify_l3、retract、工坊引用、MCP 全链路物理隔离于 TasteModel。"""
+    env = _make_env(tmp_path)
+    _activate_profile(env, domains=["机密研发"])
+    # 先初始化一次基准 taste revision，以便核对后续全链路完全不写 concept_weights/editorial_rules
+    base_taste = env.taste.current()
+    base_rev = base_taste["revision"]
+
+    sentinel_a = "secret-cobalt-reactor"
+    sentinel_b = "private-titanium-alloy"
+
+    raw_text = (
+        f"Line 1: Confidential {sentinel_a} architecture notes.\n"
+        f"Line 2: Thermal margin under {sentinel_b} housing."
+    )
+    item = env.workspace.import_item(
+        filename="internal_cobalt_spec.txt",
+        title=f"Internal {sentinel_a} Spec",
+        domain="机密研发",
+        media_type="text/plain",
+        data=raw_text.encode("utf-8"),
+        text=raw_text,
+        origin="user_provided",
+        visibility="local_only",
+    )
+    reviewed = env.workspace.review_item(
+        item["id"],
+        revision_id=item["revision_id"],
+        excerpt=f"Line 1: Confidential {sentinel_a} architecture notes.",
+    )
+    page1 = env.knowledge.publish(
+        item_id=item["id"],
+        item_revision_id=reviewed["revision_id"],
+        conditions=f"仅用于内部 {sentinel_b} 原型边界",
+        title=f"{sentinel_a} 私有结论页",
+        request_id="pub-local-page-1",
+        confirm=True,
+        trust_tier="ai_anchored",
+    )
+    assert page1["visibility"] == "local_only"
+
+    # 另建一页保持 active，供工坊与 MCP 调取
+    raw_text2 = f"Line 1: Active {sentinel_b} design rules for internal review."
+    item2 = env.workspace.import_item(
+        filename="internal_titanium_spec.txt",
+        title=f"Internal {sentinel_b} Guide",
+        domain="机密研发",
+        media_type="text/plain",
+        data=raw_text2.encode("utf-8"),
+        text=raw_text2,
+        origin="user_provided",
+        visibility="local_only",
+    )
+    reviewed2 = env.workspace.review_item(
+        item2["id"],
+        revision_id=item2["revision_id"],
+        excerpt=f"Line 1: Active {sentinel_b} design rules for internal review.",
+    )
+    page2 = env.knowledge.publish(
+        item_id=item2["id"],
+        item_revision_id=reviewed2["revision_id"],
+        conditions=f"内部 {sentinel_b} 适用约束",
+        title=f"{sentinel_b} 私有指南页",
+        request_id="pub-local-page-2",
+        confirm=True,
+    )
+    assert page2["visibility"] == "local_only"
+
+    # 桩接 invoke_pool_model，验证工坊聊天不触发真实网络并校验 has_local_only=True
+    chat_calls: list[dict[str, Any]] = []
+
+    def _stub_invoke_pool_model(**kwargs: Any) -> dict[str, Any]:
+        chat_calls.append(kwargs)
+        return {"reply": "私有边界内改稿建议", "model_uid": "private-local", "duration_ms": 5}
+
+    env.settings.invoke_pool_model = _stub_invoke_pool_model  # type: ignore[method-assign]
+    client = _make_test_client(env)
+
+    # 1. 伴读评价（save_reading_evaluation + evaluate_reading）
+    r_item = client.post(
+        f"/api/v1/reader/item/{item['id']}/evaluate",
+        json={"rating": "high_value", "reason": f"内部 {sentinel_a} 关键文档"},
+    )
+    assert r_item.status_code == 200
+    assert r_item.json()["taste_revision"] is None
+    assert r_item.json()["evaluation"]["visibility"] == "local_only"
+    assert r_item.json()["evaluation"]["taste_applied"] is False
+
+    r_page = client.post(
+        f"/api/v1/reader/knowledge_page/{page1['id']}/evaluate",
+        json={"rating": "no_value", "reason": f"内部 {sentinel_b} 失效"},
+    )
+    assert r_page.status_code == 200
+    assert r_page.json()["taste_revision"] is None
+
+    # 2. verify_l3 与 retract
+    r_verify = client.post(
+        f"/api/v1/knowledge/{page1['id']}/verify",
+        json={"revision_id": page1["revision_id"]},
+    )
+    assert r_verify.status_code == 200
+    verified_rev = r_verify.json()["entry"]["revision_id"]
+
+    r_retract = client.post(
+        f"/api/v1/knowledge/{page1['id']}/retract",
+        json={
+            "revision_id": verified_rev,
+            "reason": "内部版本作废",
+            "request_id": "retract-local-1",
+            "confirm": True,
+        },
+    )
+    assert r_retract.status_code == 200
+
+    # 3. 工坊引用：_run_studio_chat (via output_chat) 与 _record_cited_pages_usage
+    active_prof = env.profiles.current()
+    out = env.workspace.create_output(
+        kind="research_memo",
+        title="私有内部备忘",
+        source_id=item2["id"],
+        request_id="out-local-1",
+        task_profile=active_prof,
+        generated_body="# 私有内部备忘\n\n初始内容",
+        generated_title="私有内部备忘",
+    )
+    r_chat = client.post(
+        f"/api/v1/outputs/{out['output']['id']}/chat",
+        json={
+            "message": "请基于私有参考分析风险",
+            "mode": "discuss",
+            "pinned_refs": [{"target_type": "knowledge_page", "id": page2["id"]}],
+        },
+    )
+    assert r_chat.status_code == 200
+    assert chat_calls and chat_calls[0]["has_local_only"] is True
+
+    fake_req = SimpleNamespace(app=SimpleNamespace(state=env))
+    _record_cited_pages_usage(fake_req, [page2], out["output"]["id"])
+
+    # 4. MCP get_knowledge / get_evidence
+    mcp_k = env.mcp.get_knowledge(id=page2["id"], client="local-agent")
+    assert mcp_k["entry"]["id"] == page2["id"]
+    mcp_e = env.mcp.get_evidence(evidence_id=item2["id"], client="local-agent")
+    assert mcp_e["evidence_id"] == item2["id"]
+
+    # 以上全部 local_only 操作未新增任何 taste_models revision
+    assert env.taste.current()["revision"] == base_rev
+
+    # 即使执行 30 天公开账本重算，local_only 词条也物理不进入 payload_json
+    evolved = env.taste.evolve_if_due(force=True, use_model=False)
+    assert evolved["concept_weights"] == {}
+
+    with env.workspace.connection() as db:
+        rows = db.execute("SELECT revision, payload_json FROM taste_models").fetchall()
+        for row in rows:
+            payload_str = row["payload_json"].lower()
+            for forbidden in (sentinel_a, sentinel_b, "cobalt", "titanium"):
+                assert forbidden not in payload_str
+            parsed = json.loads(row["payload_json"])
+            assert parsed["concept_weights"] == {}
+            assert parsed["editorial_rules"] == []
+
+
+def test_05_cross_page_article_key_inheritance(tmp_path: Path) -> None:
+    """Test 5: candidate 伴读评价后入库为 item / knowledge_page（arXiv 与 utm_ URL 归一化），自动继承评价。"""
+    env = _make_env(tmp_path)
+    _activate_profile(env, domains=["AI算力"])
+    src = env.sources.add(
+        title="Mixed Feed",
+        domain="AI算力",
+        url="https://example-mixed.org/rss.xml",
+        adapter="rss",
+    )
+
+    # Case A: arXiv PDF v2 -> arXiv abs v1 归一化同一 article_key
+    cand_arxiv = _seed_candidate(
+        env,
+        source_id=src["id"],
+        title="FlashAttention-3 Fast Inference",
+        url="https://arxiv.org/pdf/2501.12345v2.pdf",
+        excerpt="Asynchronous GEMM and warp specialization achieve 740 TFLOPs/s.",
+        domain="AI算力",
+        concepts=["flashattention"],
+    )
+    saved_a = env.usage.save_reading_evaluation(
+        target_type="candidate",
+        target_id=cand_arxiv,
+        rating="high_value",
+        reason="硬件异步流水实证扎实",
+    )
+    assert saved_a["evaluation"]["article_key"] == "https://arxiv.org/abs/2501.12345"
+
+    item_a = env.workspace.import_item(
+        filename="fa3.txt",
+        title="FlashAttention-3 Fast Inference",
+        domain="AI算力",
+        media_type="text/plain",
+        data=b"Line 1: Asynchronous GEMM benchmark 740 TFLOPs/s",
+        text="Line 1: Asynchronous GEMM benchmark 740 TFLOPs/s",
+        origin="user_provided",
+        origin_url="http://export.arxiv.org/abs/2501.12345v1",
+        visibility="public_source",
+    )
+    rev_a = env.workspace.review_item(
+        item_a["id"],
+        revision_id=item_a["revision_id"],
+        excerpt="Line 1: Asynchronous GEMM benchmark 740 TFLOPs/s",
+    )
+    page_a = env.knowledge.publish(
+        item_id=item_a["id"],
+        item_revision_id=rev_a["revision_id"],
+        conditions="Hopper H100 FP16/FP8 矩阵乘法",
+        title="FlashAttention-3 实证边界",
+        request_id="pub-arxiv-inherit",
+        confirm=True,
+    )
+
+    eval_item_a = env.usage.get_reading_evaluation("item", item_a["id"])
+    eval_page_a = env.usage.get_reading_evaluation("knowledge_page", page_a["id"])
+    assert eval_item_a is not None
+    assert eval_page_a is not None
+    assert eval_item_a["rating"] == "high_value"
+    assert eval_page_a["rating"] == "high_value"
+    assert eval_item_a["article_key"] == eval_page_a["article_key"] == "https://arxiv.org/abs/2501.12345"
+
+    # Case B: 带 utm_ 与跟踪参数的 URL 归一化继承
+    cand_utm = _seed_candidate(
+        env,
+        source_id=src["id"],
+        title="448G PAM4 Link Budget Study",
+        url="https://example-tech.org/posts/serdes-study/?utm_source=hn&utm_medium=social&ref=feed&id=42",
+        excerpt="Channel loss budget and FEC overhead analysis at 224G/448G.",
+        domain="AI算力",
+        concepts=["pam4"],
+    )
+    saved_b = env.usage.save_reading_evaluation(
+        target_type="candidate",
+        target_id=cand_utm,
+        rating="medium_value",
+        reason="口径清晰但缺少实测芯片样本",
+    )
+    assert saved_b["evaluation"]["article_key"] == "https://example-tech.org/posts/serdes-study?id=42"
+
+    item_b = env.workspace.import_item(
+        filename="serdes42.txt",
+        title="448G PAM4 Link Budget Study",
+        domain="AI算力",
+        media_type="text/plain",
+        data=b"Line 1: Channel loss budget 28dB at Nyquist.",
+        text="Line 1: Channel loss budget 28dB at Nyquist.",
+        origin="user_provided",
+        origin_url="https://example-tech.org/posts/serdes-study?id=42&utm_campaign=weekly&fbclid=xyz",
+        visibility="public_source",
+    )
+    rev_b = env.workspace.review_item(
+        item_b["id"],
+        revision_id=item_b["revision_id"],
+        excerpt="Line 1: Channel loss budget 28dB at Nyquist.",
+    )
+    page_b = env.knowledge.publish(
+        item_id=item_b["id"],
+        item_revision_id=rev_b["revision_id"],
+        conditions="448G PAM4 通道损耗边界",
+        title="448G PAM4 链路预算",
+        request_id="pub-utm-inherit",
+        confirm=True,
+    )
+
+    eval_item_b = env.usage.get_reading_evaluation("item", item_b["id"])
+    eval_page_b = env.usage.get_reading_evaluation("knowledge_page", page_b["id"])
+    assert eval_item_b is not None and eval_item_b["rating"] == "medium_value"
+    assert eval_page_b is not None and eval_page_b["rating"] == "medium_value"
+    assert canonical_article_key(url=item_b["origin_url"]) == saved_b["evaluation"]["article_key"]
+
+
+def test_06_restore_signal_idempotent_rollback(tmp_path: Path) -> None:
+    """Test 6: signal_cluster 提交 irrelevant 再调用 restore_signal，dismissed=0、revoked_at 置位且权重对称回滚无残留。"""
+    env = _make_env(tmp_path)
+    _activate_profile(env, domains=["光互连"])
+    src = env.sources.add(
+        title="Optical News",
+        domain="光互连",
+        url="https://example-restore.org/rss.xml",
+        adapter="rss",
+    )
+    cluster_id, _ = _seed_cluster(
+        env,
+        source_id=src["id"],
+        title="Silicon Waveguide Thermal Tuning Analysis",
+        url="https://example-restore.org/posts/waveguide-1",
+        excerpt="Thermo-optic phase shifter consumes 18mW/pi in silicon photonics.",
+        domain="光互连",
+        concepts=["thermo-optic-shifter", "waveguide-loss"],
+        signal_type="deep_dive",
+    )
+
+    before_taste = env.taste.current()
+    before_concepts = dict(before_taste["concept_weights"])
+    before_types = dict(before_taste["signal_type_weights"])
+    before_count = before_taste["signal_count_30d"]
+
+    fb = env.briefing.submit_feedback(cluster_id, verdict="irrelevant", reason="误触剔除")
+    assert fb["dismissed"] is True
+    mid_taste = env.taste.current()
+    assert mid_taste["concept_weights"]["thermo-optic-shifter"]["neg"] == pytest.approx(1.0)
+
+    restored = env.briefing.restore_signal(cluster_id)
+    assert restored["restored"] is True
+
+    with env.workspace.connection() as db:
+        sc = db.execute("SELECT dismissed FROM signal_clusters WHERE id=?", (cluster_id,)).fetchone()
+        assert sc["dismissed"] == 0
+        fb_rows = db.execute(
+            "SELECT verdict, revoked_at FROM feedback_records WHERE target_type='signal_cluster' AND target_id=?",
+            (cluster_id,),
+        ).fetchall()
+        assert len(fb_rows) == 1
+        assert fb_rows[0]["revoked_at"] is not None
+
+    after_taste = env.taste.current()
+    assert after_taste["concept_weights"] == before_concepts
+    assert after_taste["signal_type_weights"] == before_types
+    assert after_taste["signal_count_30d"] == before_count
+
+    # 幂等性：重复调用 restore_signal 不产生二次回滚或负计数
+    restored_again = env.briefing.restore_signal(cluster_id)
+    assert restored_again["restored"] is True
+    after_again = env.taste.current()
+    assert after_again["concept_weights"] == before_concepts
+    assert after_again["signal_count_30d"] == before_count
+
+
+# ==============================================================================
+# Stage 2 测试项
+# ==============================================================================
+
+
+def test_07_sleep_review_rules_protection_changelog_and_ack(tmp_path: Path) -> None:
+    """Test 7: SleepReview.run() 产出 taste_revision 与完整 change_log，保护 locked=True 条款，并校验未读提醒与确认清空。"""
+    def _mock_sleep_handler(*, messages: list[dict[str, str]], **_kw: Any) -> dict[str, Any]:
+        payload = json.loads(messages[0]["content"])
+        reviews = []
+        high_key = None
+        for row in payload["rows"]:
+            key, _sec, vote, _eng, _title, _claim, _exc = row
+            if vote == "high_value":
+                high_key = high_key or key
+                reviews.append([key, "high_value", True])
+            elif vote in ("no_value", "irrelevant"):
+                reviews.append([key, "no_value", False])
+            else:
+                reviews.append([key, "medium_value", False])
+        reply = {
+            "reviews": reviews,
+            "searches": [
+                {
+                    "query": "448G SerDes PAM4 equalization",
+                    "refs": [high_key],
+                    "reason": "deepen power data",
+                }
+            ]
+            if high_key
+            else [],
+            "taste_updates": {
+                "prefer_concepts": ["coherent-dsp"],
+                "suppress_concepts": ["press-release-fluff"],
+                "depth_adjustments": [
+                    {"topic": "光互连", "delta": 0.3, "reason": "偏好底层链路实测"}
+                ],
+                "editorial_rules": [
+                    {
+                        "polarity": "prefer",
+                        "text": "睡梦新条款：优先保留含实测眼图与功耗边界的报告",
+                        "evidence": "近期高价值反馈归纳",
+                    }
+                ],
+            },
+        }
+        return {
+            "reply": json.dumps(reply, ensure_ascii=False),
+            "input_tokens": 420,
+            "output_tokens": 180,
+        }
+
+    env = _make_env(tmp_path, review_model=_StubReviewModel(_mock_sleep_handler))
+    _activate_profile(env, domains=["光互连"])
+
+    init_state = env.taste.current()
+    rules_state = env.taste.update_rules(
+        revision=init_state["revision"],
+        rules=[
+            {
+                "polarity": "prefer",
+                "text": "锁定条款：必须保留一手硬件测试数据",
+                "evidence": "用户手工锁定",
+                "locked": True,
+            },
+            {
+                "polarity": "suppress",
+                "text": "旧未锁定条款：应被睡梦更新替换",
+                "evidence": "自动初始化",
+                "locked": False,
+            },
+        ],
+    )
+    rev_before_sleep = rules_state["revision"]
+
+    good_src = env.sources.add(
+        title="Good Optics Journal",
+        domain="光互连",
+        url="https://research.goodhost.org/feed.xml",
+        adapter="rss",
+    )
+    noisy_src = env.sources.add(
+        title="Noisy Blog",
+        domain="光互连",
+        url="https://spam.noisyhost.org/feed.xml",
+        adapter="rss",
+    )
+
+    start_ts = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="microseconds")
+    c_high1 = _seed_candidate(
+        env,
+        source_id=good_src["id"],
+        title="448G SerDes PAM4 Link Margin and Coherent DSP",
+        url="https://research.goodhost.org/papers/serdes-1",
+        excerpt="Measured 448G SerDes PAM4 link budget achieves 1e-12 BER at 28dB insertion loss.",
+        domain="光互连",
+        concepts=["448g-serdes", "pam4"],
+    )
+    c_high2 = _seed_candidate(
+        env,
+        source_id=good_src["id"],
+        title="Coherent DSP Power Scaling at 1.6Tbps",
+        url="https://research.goodhost.org/papers/dsp-2",
+        excerpt="7nm DSP measurements show 5.2pJ/bit at 1.6Tbps reach.",
+        domain="光互连",
+        concepts=["coherent-dsp"],
+    )
+    c_med = _seed_candidate(
+        env,
+        source_id=good_src["id"],
+        title="Optical Interconnect Packaging Overview",
+        url="https://research.goodhost.org/posts/pkg-3",
+        excerpt="Overview of substrate and thermal interface choices in optical modules.",
+        domain="光互连",
+        concepts=["optical-packaging"],
+    )
+    c_low1 = _seed_candidate(
+        env,
+        source_id=noisy_src["id"],
+        title="Press Release Fluff About AI Optics",
+        url="https://spam.noisyhost.org/posts/fluff-1",
+        excerpt="Generic vendor press release fluff claiming revolutionary breakthroughs.",
+        domain="光互连",
+        concepts=["press-release-fluff"],
+    )
+    c_low2 = _seed_candidate(
+        env,
+        source_id=noisy_src["id"],
+        title="More Marketing Hype Without Benchmarks",
+        url="https://spam.noisyhost.org/posts/fluff-2",
+        excerpt="Another marketing article with zero measurements or schematics.",
+        domain="光互连",
+        concepts=["marketing-fluff"],
+    )
+
+    env.usage.save_reading_evaluation(target_type="candidate", target_id=c_high1, rating="high_value", reason="一手眼图")
+    env.usage.save_reading_evaluation(target_type="candidate", target_id=c_high2, rating="high_value", reason="功耗数据")
+    env.usage.save_reading_evaluation(target_type="candidate", target_id=c_med, rating="medium_value", reason="一般综述")
+    env.usage.save_reading_evaluation(target_type="candidate", target_id=c_low1, rating="no_value", reason="软文")
+    env.usage.save_reading_evaluation(target_type="candidate", target_id=c_low2, rating="no_value", reason="无增量")
+
+    today = datetime.now(timezone.utc).date().isoformat()
+    cutoff_ts = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(timespec="microseconds")
+    env.sleep_review.run(day=today, start=start_ts, cutoff=cutoff_ts)
+
+    with env.workspace.connection() as db:
+        run_row = db.execute("SELECT * FROM sleep_review_runs WHERE day=?", (today,)).fetchone()
+        assert run_row is not None
+        res = json.loads(run_row["result_json"])
+        assert res["status"] == "reviewed"
+        taste_rev = res["taste_revision"]
+        assert isinstance(taste_rev, int) and taste_rev > rev_before_sleep
+
+        tm_row = db.execute(
+            "SELECT source, change_log_json, acknowledged_at FROM taste_models WHERE revision=?",
+            (taste_rev,),
+        ).fetchone()
+        assert tm_row["source"] == "sleep_consolidation"
+        assert tm_row["acknowledged_at"] is None
+        changelog = json.loads(tm_row["change_log_json"])
+
+    assert changelog["from_revision"] == rev_before_sleep
+    assert changelog["to_revision"] == taste_rev
+    assert len(changelog["reviewed_articles"]) >= 3
+    assert "coherent-dsp" in changelog["concepts_added_prefer"]
+    assert "press-release-fluff" in changelog["concepts_added_suppress"]
+    assert any(r["text"] == "睡梦新条款：优先保留含实测眼图与功耗边界的报告" for r in changelog["rules_added"])
+    assert "research.goodhost.org" in changelog["hosts_promoted"]
+    assert "spam.noisyhost.org" in changelog["hosts_demoted"]
+    assert len(changelog["searches_spawned"]) == 1
+
+    # 验证 locked=True 条款 100% 保留，仅替换 locked=False 条款
+    current_rules = env.taste.current()["editorial_rules"]
+    rule_texts = {r["text"]: r for r in current_rules}
+    assert "锁定条款：必须保留一手硬件测试数据" in rule_texts
+    assert rule_texts["锁定条款：必须保留一手硬件测试数据"]["locked"] is True
+    assert "旧未锁定条款：应被睡梦更新替换" not in rule_texts
+    assert "睡梦新条款：优先保留含实测眼图与功耗边界的报告" in rule_texts
+
+    # 未读睡梦更新摘要非空，确认后清空
+    unseen = env.taste.unseen_sleep_update()
+    assert unseen is not None
+    assert unseen["revision"] == taste_rev
+    assert unseen["to_revision"] == taste_rev
+
+    env.taste.acknowledge_sleep_update()
+    assert env.taste.unseen_sleep_update() is None
+
+
+def test_08_30d_ledger_idempotent_recomputation(tmp_path: Path) -> None:
+    """Test 8: 连续调用 3 次 evolve_if_due(force=True, use_model=False)，权重数值完全一致，绝不重复累乘归零衰减。"""
+    env = _make_env(tmp_path)
+    _activate_profile(env, domains=["AI算力", "光互连"])
+
+    src = env.sources.add(
+        title="Ledger Source",
+        domain="AI算力",
+        url="https://example-ledger.org/rss.xml",
+        adapter="rss",
+    )
+    c1 = _seed_candidate(
+        env,
+        source_id=src["id"],
+        title="PagedAttention Memory Efficiency Study",
+        url="https://example-ledger.org/posts/paged-1",
+        excerpt="PagedAttention reduces KV-cache waste to under 4%.",
+        domain="AI算力",
+        concepts=["paged-attention", "kv-cache"],
+        signal_type="benchmark",
+    )
+    c2 = _seed_candidate(
+        env,
+        source_id=src["id"],
+        title="Generic AI Newsletter Fluff",
+        url="https://example-ledger.org/posts/fluff-2",
+        excerpt="Weekly hype summary with no measurements.",
+        domain="AI算力",
+        concepts=["weekly-fluff"],
+        signal_type="trend",
+    )
+
+    env.usage.save_reading_evaluation(target_type="candidate", target_id=c1, rating="high_value", reason="实测充分")
+    env.usage.save_reading_evaluation(target_type="candidate", target_id=c2, rating="no_value", reason="无数据")
+    env.usage.record_feedback(target_type="candidate", target_id=c1, verdict="too_shallow", reason="再深一点")
+    env.usage.record_event(
+        target_type="knowledge_page",
+        target_id="page-sim-1",
+        release_id="rev-sim-1",
+        action="cited_in_output",
+        visibility="public_source",
+        meta={"domain": "光互连", "title": "CPO Link Budget", "concepts": ["cpo", "link-budget"]},
+    )
+
+    r1 = env.taste.evolve_if_due(force=True, use_model=False)
+    r2 = env.taste.evolve_if_due(force=True, use_model=False)
+    r3 = env.taste.evolve_if_due(force=True, use_model=False)
+
+    def _snapshot_metrics(st: dict[str, Any]) -> tuple[Any, Any, Any]:
+        topics_sig = [
+            (t["name"], t["affinity"], t["depth_floor"], t["known_count"], t["neg_streak"])
+            for t in st["topics"]
+        ]
+        concepts_sig = {
+            k: (v["pos"], v["neg"], v["score"]) for k, v in st["concept_weights"].items()
+        }
+        types_sig = {
+            k: (v["pos"], v["neg"], v["score"]) for k, v in st["signal_type_weights"].items()
+        }
+        return topics_sig, concepts_sig, types_sig
+
+    sig1 = _snapshot_metrics(r1)
+    sig2 = _snapshot_metrics(r2)
+    sig3 = _snapshot_metrics(r3)
+    assert sig1 == sig2 == sig3
+    assert sig1[1]["paged-attention"][0] > 0
+    assert sig1[1]["weekly-fluff"][1] > 0
+    assert sig1[2]["benchmark"][0] > 0
+
+
+def test_09_roi_cooldown_multichannel_and_no_llm_graceful_degradation(tmp_path: Path) -> None:
+    """Test 9: 二阶 ROI 冷却、多通道闭环（sync_static_profile/探针/深挖/MCP）以及无 LLM 时的睡梦优雅降级。"""
+    def _cooldown_test_handler(*, messages: list[dict[str, str]], **_kw: Any) -> dict[str, Any]:
+        payload = json.loads(messages[0]["content"])
+        reviews = []
+        target_key = None
+        for row in payload["rows"]:
+            key, _sec, vote, _eng, title, _claim, _exc = row
+            if "Quantum Hype Benchmark" in title:
+                target_key = key
+            reviews.append([key, "high_value" if vote == "high_value" else "no_value", vote == "high_value"])
+        return {
+            "reply": json.dumps(
+                {
+                    "reviews": reviews,
+                    "searches": [
+                        {
+                            "query": "quantum hype benchmark details",
+                            "refs": [target_key] if target_key else [1],
+                            "reason": "should be blocked by cooldown",
+                        }
+                    ],
+                    "taste_updates": {},
+                },
+                ensure_ascii=False,
+            ),
+            "input_tokens": 100,
+            "output_tokens": 60,
+        }
+
+    env = _make_env(tmp_path, review_model=_StubReviewModel(_cooldown_test_handler))
+    _activate_profile(env, domains=["AI算力", "光互连"])
+
+    # 1. 多通道：sync_static_profile() 含 profile.activate() 与 domain_branches 增删
+    synced = env.taste.sync_static_profile()
+    topic_names = {t["name"] for t in synced["topics"]}
+    assert {"AI算力", "光互连"} <= topic_names
+
+    branch_tmp = env.branches.create(domain="光互连", name="CPO共封装光学", locked=False)
+    synced_add = env.taste.sync_static_profile()
+    assert "CPO共封装光学" in {t["name"] for t in synced_add["topics"]}
+
+    env.branches.delete(branch_tmp["id"])
+    synced_del = env.taste.sync_static_profile()
+    assert "CPO共封装光学" not in {t["name"] for t in synced_del["topics"]}
+
+    # 2. 二阶 ROI 冷却：近 7 天 sleep_review_queries 拉回候选 no_value>=2 且 high_value==0
+    src = env.sources.add(
+        title="ROI Feed",
+        domain="AI算力",
+        url="https://example-roi.org/rss.xml",
+        adapter="rss",
+    )
+    past_ts = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat(timespec="microseconds")
+    yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
+    today = datetime.now(timezone.utc).date().isoformat()
+
+    bad1 = _seed_candidate(
+        env,
+        source_id=src["id"],
+        title="Quantum Hype Fluff 1",
+        url="https://example-roi.org/bad-1",
+        excerpt="Empty quantum hype claim.",
+        domain="AI算力",
+        seen_at=past_ts,
+    )
+    bad2 = _seed_candidate(
+        env,
+        source_id=src["id"],
+        title="Quantum Hype Fluff 2",
+        url="https://example-roi.org/bad-2",
+        excerpt="Another empty quantum hype claim.",
+        domain="AI算力",
+        seen_at=past_ts,
+    )
+    old_qid = _id()
+    with env.workspace.connection(write=True) as db:
+        db.execute(
+            "INSERT INTO sleep_review_runs(day,started_at,finished_at,cursor_at,cursor_id,result_json) VALUES (?,?,?,?,?,?)",
+            (yesterday, past_ts, past_ts, past_ts, "", _json({"status": "reviewed"})),
+        )
+        db.execute(
+            "INSERT INTO sleep_review_queries(id,run_day,domain,query,reason,feedback_ids_json,next_at,status) VALUES (?,?,?,?,?,?,NULL,'collected')",
+            (old_qid, yesterday, "AI算力", "quantum hype benchmark", "old search", _json(["fb0"])),
+        )
+        db.execute(
+            "INSERT INTO supplemental_searches(query_id,query,domain,source_id,lease_token,status,candidate_ids_json,error,updated_at) VALUES (?,?,?,?,NULL,'collected',?,NULL,?)",
+            (old_qid, "quantum hype benchmark", "AI算力", src["id"], _json([bad1, bad2]), past_ts),
+        )
+    env.usage.save_reading_evaluation(target_type="candidate", target_id=bad1, rating="no_value", reason="无价值1")
+    env.usage.save_reading_evaluation(target_type="candidate", target_id=bad2, rating="no_value", reason="无价值2")
+
+    # 准备一条新鲜 high_value 候选触发本轮睡梦，模型试图派生同类 quantum hype benchmark 查询
+    fresh_start = _now()
+    good_c = _seed_candidate(
+        env,
+        source_id=src["id"],
+        title="Quantum Hype Benchmark Architecture Study",
+        url="https://example-roi.org/good-quantum-bench",
+        excerpt="Measured latency and error correction threshold across 64 qubits.",
+        domain="AI算力",
+        concepts=["error-correction"],
+    )
+    env.usage.save_reading_evaluation(target_type="candidate", target_id=good_c, rating="high_value", reason="真实数据")
+    cutoff = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(timespec="microseconds")
+
+    env.sleep_review.run(day=today, start=fresh_start, cutoff=cutoff)
+
+    with env.workspace.connection() as db:
+        cooldowns = {
+            r["term"]: dict(r)
+            for r in db.execute("SELECT * FROM sleep_query_cooldowns").fetchall()
+        }
+        assert {"quantum", "hype"} <= set(cooldowns.keys())
+        spawned_rows = db.execute("SELECT query FROM sleep_review_queries WHERE run_day=?", (today,)).fetchall()
+        assert spawned_rows == []
+        today_run = json.loads(
+            db.execute("SELECT result_json FROM sleep_review_runs WHERE day=?", (today,)).fetchone()["result_json"]
+        )
+        assert "cooled_terms" in today_run
+
+    # 3. 多通道：探针 insufficient / archive、深度情报 keep / dismiss、MCP mcp_fetched / mcp_miss
+    client = _make_test_client(env)
+    q1 = env.questions.create(text="448G SerDes 功耗边界？", keyword="448G-SerDes", domain="光互连")
+    before_opt_floor = next(t for t in env.taste.current()["topics"] if t["name"] == "光互连")["depth_floor"]
+    r_insuff = client.post(
+        f"/api/v1/questions/{q1['id']}/insufficient",
+        json={"revision_id": q1["revision_id"], "reason": "公开实测不足", "cooldown_days": 14},
+    )
+    assert r_insuff.status_code == 200
+    assert r_insuff.json()["question"]["status"] == "insufficient"
+    after_opt_floor = next(t for t in env.taste.current()["topics"] if t["name"] == "光互连")["depth_floor"]
+    assert after_opt_floor == round(before_opt_floor + 0.3, 1)
+
+    q2 = env.questions.create(text="CXL 交换机延迟？", keyword="cxl-switch", domain="AI算力")
+    r_arch = client.post(
+        f"/api/v1/questions/{q2['id']}/archive",
+        json={"revision_id": q2["revision_id"]},
+    )
+    assert r_arch.status_code == 200
+    assert r_arch.json()["question"]["status"] == "archived"
+
+    # 深度情报 keep / dismiss
+    f_keep_id = _id()
+    f_dismiss_id = _id()
+    ts_now = _now()
+    with env.workspace.connection(write=True) as db:
+        for fid, title, url in (
+            (f_keep_id, "Silicon-Modulator 120GHz Bandwidth", "https://example-deep.org/modulator"),
+            (f_dismiss_id, "Vendor-Hype-Brochure Without Data", "https://example-deep.org/brochure"),
+        ):
+            db.execute(
+                """INSERT INTO deep_intel_findings
+                   (id,target_type,target_id,target_title,domain,title,url,source,published_at,
+                    impact,evidence_level,key_params,summary,why_relevant,suggested_action,status,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'new',?)""",
+                (
+                    fid,
+                    "branch",
+                    "branch-1",
+                    "光互连",
+                    "光互连",
+                    title,
+                    url,
+                    "arXiv",
+                    "2026-12-01",
+                    "new_evidence",
+                    "primary",
+                    "120GHz",
+                    f"Summary for {title}",
+                    "命中专题",
+                    "核对原文",
+                    ts_now,
+                ),
+            )
+    r_dk = client.post(f"/api/v1/deep-intel/{f_keep_id}/keep", json={})
+    assert r_dk.status_code == 200
+    assert r_dk.json()["status"] == "kept"
+
+    r_dd = client.post(f"/api/v1/deep-intel/{f_dismiss_id}/dismiss", json={})
+    assert r_dd.status_code == 200
+    assert r_dd.json()["status"] == "dismissed"
+
+    # MCP mcp_fetched / mcp_miss
+    pub_item = env.workspace.import_item(
+        filename="pub_optics.txt",
+        title="Optical Switch Radix Scaling",
+        domain="光互连",
+        media_type="text/plain",
+        data=b"Line 1: 64-port MEMS optical switch achieves 1.2dB insertion loss.",
+        text="Line 1: 64-port MEMS optical switch achieves 1.2dB insertion loss.",
+        origin="user_provided",
+        origin_url="https://example-pub.org/optical-switch",
+        visibility="public_source",
+    )
+    pub_rev = env.workspace.review_item(
+        pub_item["id"],
+        revision_id=pub_item["revision_id"],
+        excerpt="Line 1: 64-port MEMS optical switch achieves 1.2dB insertion loss.",
+    )
+    pub_page = env.knowledge.publish(
+        item_id=pub_item["id"],
+        item_revision_id=pub_rev["revision_id"],
+        conditions="64 端口光开关插损边界",
+        title="64-Port MEMS Optical Switch",
+        request_id="pub-mcp-page",
+        confirm=True,
+    )
+    env.mcp.get_knowledge(id=pub_page["id"], client="test-mcp")
+    env.mcp.search_knowledge(query="photonic-waveguide-gap", domain="光互连")
+
+    evolved = env.taste.evolve_if_due(force=True, use_model=False)
+    assert any("缺口：" in a for a in evolved["active_anchors"])
+    assert evolved["concept_weights"]["silicon-modulator"]["pos"] > 0
+    assert evolved["concept_weights"]["vendor-hype-brochure"]["neg"] > 0
+
+    with env.workspace.connection() as db:
+        actions = {
+            r[0]
+            for r in db.execute("SELECT DISTINCT action FROM usage_events").fetchall()
+        }
+        assert {
+            "question_insufficient",
+            "question_closed",
+            "deep_intel_keep",
+            "deep_intel_dismiss",
+            "mcp_fetched",
+        } <= actions
+
+    # 4. 无 LLM 配置时（409 / 403 WorkspaceError）优雅降级为纯 30 天账本重算
+    for err_status, offset_days in ((409, 1), (403, 2)):
+        def _raise_no_llm(*_a: Any, status: int = err_status, **_kw: Any) -> dict[str, Any]:
+            raise WorkspaceError("无可用模型配置", status)
+
+        env.sleep_review.model = _StubReviewModel(_raise_no_llm)
+        degraded_day = (datetime.now(timezone.utc) + timedelta(days=offset_days)).date().isoformat()
+        start_d = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat(timespec="microseconds")
+        cutoff_d = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat(timespec="microseconds")
+        # 插入一条新反馈确保 samples 非空以触发 invoke_bounded_review
+        c_deg = _seed_candidate(
+            env,
+            source_id=src["id"],
+            title=f"Degraded Mode Article {err_status}",
+            url=f"https://example-roi.org/degraded-{err_status}",
+            excerpt="Measured 2.4pJ/bit link efficiency in testbed.",
+            domain="光互连",
+            concepts=[f"degraded-concept-{err_status}"],
+        )
+        env.usage.save_reading_evaluation(
+            target_type="candidate",
+            target_id=c_deg,
+            rating="high_value",
+            reason="降级测试",
+        )
+        env.sleep_review.run(day=degraded_day, start=start_d, cutoff=cutoff_d)
+
+        with env.workspace.connection() as db:
+            row = db.execute(
+                "SELECT finished_at, result_json FROM sleep_review_runs WHERE day=?",
+                (degraded_day,),
+            ).fetchone()
+            assert row is not None and row["finished_at"] is not None
+            rjson = json.loads(row["result_json"])
+            assert rjson["status"] == "degraded_no_llm"
+            assert rjson["requests"] == 0
+            assert isinstance(rjson["taste_revision"], int)
+        assert env.taste.unseen_sleep_update() is not None
+
+
+# ==============================================================================
+# Stage 3 测试项
+# ==============================================================================
+
+
+def test_10_whitebox_preferences_and_409_optimistic_lock(tmp_path: Path) -> None:
+    """Test 10: update_preferences 白盒调节（depth_floor/exploration_quota/增翻概念/遗忘形态/撤销睡梦条款）与 409 乐观锁。"""
+    env = _make_env(tmp_path)
+    _activate_profile(env, domains=["AI算力", "光互连"], depth="expert")
+
+    # 先沉淀一次信号形态权重 + 睡梦变更（含新增概念、新增条款、深度变更）
+    env.taste.apply_signal_feedback(
+        domain="AI算力",
+        topic="AI算力",
+        title="AI Infra Overview",
+        verdict="too_shallow",
+        signal_type="trend",
+        concepts=["tensor-parallel"],
+        visibility="public_source",
+    )
+    sleep_state = env.taste.consolidate_from_sleep(
+        sleep_day="2026-12-01",
+        reviewed_articles=[],
+        taste_updates={
+            "prefer_concepts": ["sleep-term"],
+            "depth_adjustments": [{"topic": "光互连", "delta": 0.4, "reason": "睡梦抬高"}],
+            "editorial_rules": [
+                {"polarity": "prefer", "text": "睡梦临时条款：待撤销测试", "evidence": "睡梦测试"}
+            ],
+        },
+        searches_spawned=[],
+        source_signals={"proven_hosts": [], "noisy_hosts": []},
+    )
+    rev = sleep_state["revision"]
+    sleep_rule_id = next(
+        r["id"] for r in sleep_state["editorial_rules"] if r["text"] == "睡梦临时条款：待撤销测试"
+    )
+    before_opt_floor = next(
+        dc["before"] for dc in sleep_state["change_log"]["depth_changes"] if dc["topic"] == "光互连"
+    )
+
+    # 1. 修改单主题 depth_floor（调低解锁浅层/调整 L4）与 exploration_quota
+    s1 = env.taste.update_preferences(
+        revision=rev,
+        topic_updates=[{"name": "AI算力", "depth_floor": 2.0, "pinned": True}],
+        exploration_quota=0.2,
+    )
+    ai_topic = next(t for t in s1["topics"] if t["name"] == "AI算力")
+    assert ai_topic["depth_floor"] == pytest.approx(2.0)
+    assert ai_topic["pinned"] is True
+    assert s1["exploration_quota"] == pytest.approx(0.2)
+
+    # 2. 传入过期 revision 抛出 409 WorkspaceError
+    with pytest.raises(WorkspaceError) as exc_info:
+        env.taste.update_preferences(revision=rev, exploration_quota=0.3)
+    assert exc_info.value.status == 409
+
+    # 3. 手动添加概念并翻转极性
+    s2 = env.taste.update_preferences(
+        revision=s1["revision"],
+        add_concepts=[{"term": "silicon-photonics", "polarity": "prefer"}],
+    )
+    assert s2["concept_weights"]["silicon-photonics"]["score"] > 0
+    assert s2["concept_weights"]["silicon-photonics"]["manual"] is True
+
+    s3 = env.taste.update_preferences(
+        revision=s2["revision"],
+        flip_concept="silicon-photonics",
+    )
+    assert s3["concept_weights"]["silicon-photonics"]["pos"] == pytest.approx(0.0)
+    assert s3["concept_weights"]["silicon-photonics"]["neg"] >= 1.5
+    assert s3["concept_weights"]["silicon-photonics"]["score"] < 0
+
+    # 4. 遗忘信息形态
+    assert "trend" in s3["signal_type_weights"]
+    s4 = env.taste.update_preferences(
+        revision=s3["revision"],
+        forget_signal_type="trend",
+    )
+    assert "trend" not in s4["signal_type_weights"]
+    assert "trend" in s4["manual_overrides"]["forgotten_signal_types"]
+
+    # 5. 撤销睡梦单条变更（concept / rule / depth）
+    s5 = env.taste.update_preferences(
+        revision=s4["revision"],
+        undo_sleep_item={"kind": "concept", "value": "sleep-term"},
+    )
+    assert "sleep-term" not in s5["concept_weights"]
+
+    s6 = env.taste.update_preferences(
+        revision=s5["revision"],
+        undo_sleep_item={"kind": "rule", "value": sleep_rule_id},
+    )
+    assert all(r["id"] != sleep_rule_id for r in s6["editorial_rules"])
+
+    s7 = env.taste.update_preferences(
+        revision=s6["revision"],
+        undo_sleep_item={"kind": "depth", "value": "光互连"},
+    )
+    opt_topic = next(t for t in s7["topics"] if t["name"] == "光互连")
+    assert opt_topic["depth_floor"] == pytest.approx(before_opt_floor)
+
+
+def test_11_version_history_and_rollback(tmp_path: Path) -> None:
+    """Test 11: history(limit=10) 返回 source 与 change_log；rollback 校验 409 后生成 source='rollback' 新版本并保留历史。"""
+    env = _make_env(tmp_path)
+    _activate_profile(env, domains=["AI算力"])
+
+    v1 = env.taste.current()
+    v2 = env.taste.update_preferences(
+        revision=v1["revision"],
+        exploration_quota=0.2,
+        add_concepts=[{"term": "nvlink-c2c", "polarity": "prefer"}],
+    )
+    v3 = env.taste.update_preferences(
+        revision=v2["revision"],
+        exploration_quota=0.3,
+        add_concepts=[{"term": "pcie-gen7", "polarity": "suppress"}],
+    )
+
+    hist = env.taste.history(limit=10)
+    assert len(hist) >= 3
+    assert hist[0]["revision"] == v3["revision"]
+    assert all("source" in h and "change_log" in h for h in hist)
+
+    # 过期 revision 触发 409 乐观锁
+    with pytest.raises(WorkspaceError) as exc_info:
+        env.taste.rollback(target_revision=v1["revision"], revision=v2["revision"])
+    assert exc_info.value.status == 409
+
+    # 正确回滚至 v1，生成新 revision 且保留全量历史
+    rolled = env.taste.rollback(target_revision=v1["revision"], revision=v3["revision"])
+    assert rolled["revision"] > v3["revision"]
+    assert rolled["source"] == "rollback"
+    assert rolled["change_log"]["rolled_back_to"] == v1["revision"]
+    assert rolled["change_log"]["from_revision"] == v3["revision"]
+    assert rolled["exploration_quota"] == pytest.approx(v1["exploration_quota"])
+    assert rolled["concept_weights"] == {}
+
+    hist_after = env.taste.history(limit=10)
+    revs_after = {h["revision"] for h in hist_after}
+    assert {v1["revision"], v2["revision"], v3["revision"], rolled["revision"]} <= revs_after
+
+
+def test_12_exploration_quota_and_no_llm_concept_fallback(tmp_path: Path) -> None:
+    """Test 12: exploration_quota=0.0 严格不插入探索槽，0.2 按配额插入；preprocess_batch 无 LLM 回退 extract_concepts。"""
+    env = _make_env(tmp_path)
+    _activate_profile(env, domains=["AI算力"])
+
+    s1 = env.sources.add(title="AI Arxiv", domain="AI算力", url="https://arxiv.org/rss/cs.DC", adapter="academic_arxiv")
+    s2 = env.sources.add(title="AI Releases", domain="AI算力", url="https://github.com/org/repo/releases.atom", adapter="git_releases")
+    s3 = env.sources.add(title="Quantum Arxiv", domain="量子计算", url="https://arxiv.org/rss/quant-ph", adapter="academic_arxiv")
+
+    ai_arxiv_titles = [
+        "CUDA Kernel Fusion Matrix Tiling",
+        "TensorRT Quantization Calibration Latency",
+        "NCCL AllReduce Ring Topology",
+    ]
+    ai_git_titles = [
+        "PyTorch Compiler Dynamo Graph",
+        "Triton Warp Scheduling Throughput",
+        "vLLM PagedAttention Memory Allocation",
+    ]
+    for i, (t_arxiv, t_git) in enumerate(zip(ai_arxiv_titles, ai_git_titles), 1):
+        _seed_candidate(
+            env,
+            source_id=s1["id"],
+            title=t_arxiv,
+            url=f"https://arxiv.org/abs/2502.1000{i}",
+            excerpt=f"Achieves 1.6Tbps throughput and 35% speedup in {t_arxiv}.",
+            domain="AI算力",
+            concepts=["kernel-fusion"],
+            signal_type="benchmark",
+            depth=4,
+            relevance=4.6,
+            novelty=4.2,
+            metrics=["1.6Tbps 吞吐"],
+            cluster_key=f"ai-arxiv-{i}",
+        )
+        _seed_candidate(
+            env,
+            source_id=s2["id"],
+            title=t_git,
+            url=f"https://github.com/org/repo/releases/tag/v{i}.0.0",
+            excerpt=f"New runtime engine delivers 224Gbps interconnect throughput in {t_git}.",
+            domain="AI算力",
+            concepts=["runtime-engine"],
+            signal_type="benchmark",
+            depth=4,
+            relevance=4.5,
+            novelty=4.0,
+            metrics=["224Gbps 速率"],
+            cluster_key=f"ai-git-{i}",
+        )
+
+    quantum_titles = [
+        "Topological Qubit Majorana Braiding",
+        "Superconducting Transmon Flux Noise",
+    ]
+    for j, q_title in enumerate(quantum_titles, 1):
+        _seed_candidate(
+            env,
+            source_id=s3["id"],
+            title=q_title,
+            url=f"https://arxiv.org/abs/2502.2000{j}",
+            excerpt=f"Measures {q_title} coherence boundary in experiment.",
+            domain="量子计算",
+            concepts=["topological-qubit"],
+            signal_type="deep_dive",
+            depth=4,
+            relevance=3.0,
+            novelty=3.0,
+            metrics=[],
+            cluster_key=f"quantum-exp-{j}",
+        )
+
+    day = datetime.now(timezone.utc).date().isoformat()
+    st0 = env.taste.update_preferences(revision=env.taste.current()["revision"], exploration_quota=0.0)
+    env.briefing.build_due(force=True, day=day)
+    with env.workspace.connection() as db:
+        exp0 = db.execute(
+            "SELECT id FROM signal_clusters WHERE day=? AND is_exploration=1",
+            (day,),
+        ).fetchall()
+        assert len(exp0) == 0
+
+    env.taste.update_preferences(revision=st0["revision"], exploration_quota=0.2)
+    env.briefing.build_due(force=True, day=day)
+    with env.workspace.connection() as db:
+        exp2 = db.execute(
+            "SELECT id, domain, tier, is_exploration FROM signal_clusters WHERE day=? AND is_exploration=1",
+            (day,),
+        ).fetchall()
+        assert len(exp2) == 1
+        assert exp2[0]["domain"] == "量子计算"
+        assert exp2[0]["tier"] == "T1"
+
+    # 无 LLM 时 preprocess_batch(..., use_model=False) 回退 extract_concepts 填充 IntelligenceBrief.concepts
+    prompt_cfg = env.settings.get_domain_prompts()["value"]
+    row = {
+        "title": "448G-SerDes Co-Packaged Optics Link Margin Analysis",
+        "excerpt": "Experiments measure 1.6Tbps throughput and PAM4 BER across optical channels.",
+        "domain": "光互连",
+        "adapter": "academic_arxiv",
+        "url": "https://arxiv.org/abs/2502.99999",
+    }
+    entries = preprocess_batch(
+        env.settings,
+        [row],
+        prompt_cfg,
+        model_uid="",
+        language="source",
+        taste_context=env.taste.public_prompt_context(),
+        use_model=False,
+    )
+    assert len(entries) == 1
+    assert entries[0].decision == "selected"
+    assert entries[0].brief is not None
+    assert entries[0].brief.method == "source"
+    expected_concepts = tuple(extract_concepts(f"{row['title']} {row['excerpt'][:200]}", limit=5))
+    assert entries[0].brief.concepts == expected_concepts
+    assert len(entries[0].brief.concepts) >= 2
+    assert normalize_concept("448G-SerDes") == "448g-serdes"

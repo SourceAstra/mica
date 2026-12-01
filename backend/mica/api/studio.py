@@ -145,9 +145,10 @@ async def diagnose_visuals(request: Request) -> JSONResponse:
 
 async def finalize_output(request: Request) -> JSONResponse:
     body = await _object_body(request)
+    output_id = request.path_params["output_id"]
     release = await run_in_threadpool(
         _store(request).finalize,
-        request.path_params["output_id"],
+        output_id,
         revision_id=_field(body, "revision_id"),
         audit_id=_field(body, "audit_id"),
         confirm=body.get("confirm"),
@@ -155,6 +156,9 @@ async def finalize_output(request: Request) -> JSONResponse:
         saved_time_band=_field(body, "saved_time_band"),
         key_claims=body.get("key_claims") if isinstance(body.get("key_claims"), list) else None,
         skip_audit=body.get("skip_audit") is True,
+    )
+    await run_in_threadpool(
+        _record_output_refs_usage, request, output_id, action="cited_in_output"
     )
     return JSONResponse({"release": release})
 
@@ -273,27 +277,103 @@ async def generate_column_ideas(request: Request) -> JSONResponse:
 
 
 
+def _idea_visibility(request: Request, idea: dict) -> str:
+    ws = _ws(request)
+    knowledge = request.app.state.knowledge
+    for ref in idea.get("knowledge_refs") or []:
+        if not isinstance(ref, dict):
+            continue
+        if ref.get("visibility") == "local_only":
+            return "local_only"
+        page_id = ref.get("page_id") or (ref.get("id") if ref.get("type") == "knowledge_page" else None)
+        if page_id:
+            try:
+                entry = knowledge.get(str(page_id))["entry"]
+                if entry.get("visibility") != "public_source":
+                    return "local_only"
+            except WorkspaceError:
+                if ref.get("visibility") != "public_source":
+                    return "local_only"
+            continue
+        item_id = ref.get("item_id") or (ref.get("id") if ref.get("type") == "item" else None)
+        if item_id:
+            try:
+                item = ws.get_item(str(item_id))["item"]
+                if item.get("visibility") != "public_source":
+                    return "local_only"
+            except WorkspaceError:
+                if ref.get("visibility") != "public_source":
+                    return "local_only"
+    return "public_source"
+
+
+def _record_idea_action(
+    request: Request, idea: dict, *, action: str, release_id: str = ""
+) -> None:
+    vis = _idea_visibility(request, idea)
+    meta = (
+        {"domain": idea.get("domain", ""), "title": str(idea.get("title") or "")[:120]}
+        if vis == "public_source"
+        else None
+    )
+    evt = request.app.state.usage.record_event(
+        target_type="idea",
+        target_id=idea["id"],
+        release_id=release_id or idea["id"],
+        action=action,
+        actor="user",
+        visibility=vis,
+        meta=meta,
+    )
+    if vis == "public_source" and not (isinstance(evt, dict) and evt.get("deduplicated")):
+        request.app.state.taste.apply_signal_feedback(
+            domain=idea.get("domain") or "",
+            topic=idea.get("domain") or "",
+            title=idea.get("title") or "",
+            summary=str(idea.get("angle") or "")[:160],
+            verdict=action,
+            visibility="public_source",
+        )
+
+
 async def update_idea(request: Request) -> JSONResponse:
     body = await _object_body(request)
+    saved_flag = body.get("saved") if isinstance(body.get("saved"), bool) else None
+    dismissed_flag = body.get("dismissed") if isinstance(body.get("dismissed"), bool) else None
     idea = await run_in_threadpool(
         _store(request).update_idea,
         request.path_params["idea_id"],
-        saved=body.get("saved") if isinstance(body.get("saved"), bool) else None,
-        dismissed=body.get("dismissed") if isinstance(body.get("dismissed"), bool) else None,
+        saved=saved_flag,
+        dismissed=dismissed_flag,
         angle=body.get("angle") if isinstance(body.get("angle"), str) else None,
     )
+    if saved_flag is True:
+        await run_in_threadpool(_record_idea_action, request, idea, action="idea_adopted")
+    elif dismissed_flag is True:
+        await run_in_threadpool(_record_idea_action, request, idea, action="idea_dismissed")
     return JSONResponse({"idea": idea})
 
 
 async def promote_idea(request: Request) -> JSONResponse:
     body = await _object_body(request)
+    idea_id = request.path_params["idea_id"]
     res = await run_in_threadpool(
         _store(request).promote_idea,
-        request.path_params["idea_id"],
+        idea_id,
         request_id=_field(body, "request_id"),
         kind=_field(body, "kind") or "research_memo",
         task_profile=request.state.active_profile,
     )
+
+    def _record() -> None:
+        with _ws(request).connection() as db:
+            row = db.execute("SELECT * FROM studio_ideas WHERE id=?", (idea_id,)).fetchone()
+        if row is not None:
+            idea = _store(request)._idea_view(row)
+            release_id = str((res.get("output") or {}).get("id") or idea_id)
+            _record_idea_action(request, idea, action="idea_adopted", release_id=release_id)
+
+    await run_in_threadpool(_record)
     return JSONResponse(res)
 
 
@@ -436,6 +516,19 @@ def _strip_code_fence(text: str) -> str:
     return cleaned
 
 
+_REVISE_CARD_MARKER = "<!--mica-revise:"
+
+
+def _looks_like_echoed_full_doc(body_norm: str, anchor: str, candidate: str) -> bool:
+    if len(body_norm) <= max(400, len(anchor) * 2):
+        return False
+    idx = body_norm.find(anchor)
+    before = body_norm[:idx].strip()
+    after = body_norm[idx + len(anchor):].strip()
+    probes = [p[:80].strip() for p in (before, after) if len(p.strip()) >= 40]
+    return any(probe in candidate for probe in probes)
+
+
 def _run_studio_chat(
     request: Request,
     *,
@@ -493,21 +586,26 @@ def _run_studio_chat(
                     f"{detail.get('markdown', '')[:2200]}\n"
                     + (f"绑定原文节选：\n{raw_extra}" if raw_extra else "")
                 )
+                vis = entry.get("visibility", "local_only")
                 usage.record_event(
                     target_type="knowledge_page",
                     target_id=entry["id"],
                     release_id=entry["revision_id"],
                     action="cited_in_output",
                     context_ref=output_id,
+                    visibility=vis,
                 )
-                taste.apply_signal_feedback(
-                    domain=entry.get("domain", ""),
-                    topic=entry.get("domain", ""),
-                    title=entry["title"],
-                    summary=str(entry.get("conditions") or "")[:160],
-                    verdict="cited_in_output",
-                    weight=1.0,
-                )
+                if vis == "public_source":
+                    taste.apply_signal_feedback(
+                        domain=entry.get("domain", ""),
+                        topic=entry.get("branch") or entry.get("domain", ""),
+                        topic_branch=entry.get("branch") or "",
+                        title=entry["title"],
+                        summary=str(entry.get("conditions") or "")[:160],
+                        verdict="cited_in_output",
+                        weight=1.0,
+                        visibility="public_source",
+                    )
             elif r_type == "item":
                 idoc = ws.get_item(r_id)
                 it = idoc["item"]
@@ -548,10 +646,20 @@ def _run_studio_chat(
     if figures:
         fig_refs = ", ".join(f"![{f['name']}]({f['path']})" for f in figures[:20])
         sys_parts.append(f"本篇已上传配图清单：{fig_refs}")
+    body_norm = body.replace("\r\n", "\n")
+    anchor = selected_excerpt.strip()
+    can_local_revise = bool(mode == "revise" and anchor and body_norm.count(anchor) == 1)
+
     if mode == "revise":
-        sys_parts.append(
-            "【工作模式：AI 一键改稿】请根据用户修改意见，直接输出修订后的完整 Markdown 正文（不要输出解释性前后缀或代码块包裹），保留既有事实锚点与已插入配图语法。"
-        )
+        if can_local_revise:
+            sys_parts.append(
+                "【工作模式：AI 局部锚定改稿】用户已锚定正文中的指定段落。请严格依据修改意见，仅输出修订后的这一段 Markdown 内容"
+                "（不要重复输出文章其余章节，不要输出解释性前后缀或代码块包裹），保留该段原有事实锚点与已插入配图语法。"
+            )
+        else:
+            sys_parts.append(
+                "【工作模式：AI 全文改稿】请根据用户修改意见，直接输出修订后的完整 Markdown 正文（不要输出解释性前后缀或代码块包裹），保留既有事实锚点与已插入配图语法。"
+            )
     else:
         sys_parts.append(
             "【工作模式：实时讨论】请针对当前草稿与用户关注点给出具体、可执行的修改建议或段落示例。"
@@ -565,9 +673,33 @@ def _run_studio_chat(
     sys_parts.append(f"--- 当前正文草稿 ---\n{body[:12000]}")
 
     history = ws.list_output_chat(output_id)[-12:]
-    prompt_msgs = [{"role": m["role"], "content": m["content"]} for m in history if m["role"] in ("user", "assistant")]
-    user_content = f"（针对段落：{selected_excerpt.strip()}）\n{message}" if selected_excerpt.strip() else message
-    prompt_msgs.append({"role": "user", "content": user_content})
+    prompt_msgs: list[dict[str, str]] = []
+    for m in history:
+        role = m.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        content = str(m.get("content") or "")
+        if _REVISE_CARD_MARKER in content:
+            content = content.split(_REVISE_CARD_MARKER, 1)[0].strip() or "已完成该次改稿并同步至最新正文草稿。"
+        if not prompt_msgs and role == "assistant":
+            continue
+        if prompt_msgs and prompt_msgs[-1]["role"] == role:
+            prompt_msgs[-1]["content"] += "\n" + content
+        else:
+            prompt_msgs.append({"role": role, "content": content})
+    if can_local_revise:
+        prompt_user_content = (
+            f"（局部改稿：仅修订以下锚定段落，不要输出文章其余部分）\n"
+            f"--- 锚定原段 ---\n{anchor}\n--- 修改要求 ---\n{message}"
+        )
+        saved_user_content = f"（局部改稿 · 锚定段落：{anchor[:72]}{'…' if len(anchor) > 72 else ''}）\n{message}"
+    elif anchor:
+        prompt_user_content = f"（针对段落：{anchor}）\n{message}"
+        saved_user_content = f"（针对段落：{anchor[:120]}{'…' if len(anchor) > 120 else ''}）\n{message}"
+    else:
+        prompt_user_content = message
+        saved_user_content = message
+    prompt_msgs.append({"role": "user", "content": prompt_user_content})
 
     res = settings.invoke_pool_model(
         app="writing",
@@ -576,29 +708,67 @@ def _run_studio_chat(
         messages=prompt_msgs,
         has_local_only=has_local_only,
     )
-    user_msg = ws.append_output_chat(output_id, role="user", content=user_content)
+
+    updated = None
+    revise_meta: dict | None = None
+    assistant_content = res["reply"]
+    if mode == "revise":
+        reply_clean = _strip_code_fence(res["reply"]).strip()
+        if reply_clean:
+            if can_local_revise and not _looks_like_echoed_full_doc(body_norm, anchor, reply_clean):
+                revised = body_norm.replace(anchor, reply_clean, 1)
+                actual_scope = "local"
+            else:
+                revised = reply_clean
+                actual_scope = "full"
+            if revised.strip() == body_norm.strip():
+                assistant_content = "本次改稿结果与当前正文一致，未生成重复版本。"
+            else:
+                updated = ws.update_output(
+                    output_id,
+                    revision_id=out["revision_id"],
+                    title=out["title"],
+                    body=revised,
+                )
+                prev_rev = out["revision_id"]
+                new_rev = updated["output"]["revision_id"]
+                structured = ws.diff_output_revisions_structured(
+                    output_id, from_revision_id=prev_rev, to_revision_id=new_rev
+                )
+                diff_rows = structured.get("rows") or []
+                diff_info = structured.get("diff") or {}
+                added = sum(1 for r in diff_rows if r.get("op") != "equal" and r.get("ln_b") is not None)
+                removed = sum(1 for r in diff_rows if r.get("op") != "equal" and r.get("ln_a") is not None)
+                ver_a = (diff_info.get("a") or {}).get("version") or ""
+                ver_b = (diff_info.get("b") or {}).get("version") or ""
+                revise_meta = {
+                    "from_rev": prev_rev,
+                    "to_rev": new_rev,
+                    "from_ver": ver_a,
+                    "to_ver": ver_b,
+                    "added": added,
+                    "removed": removed,
+                    "scope": actual_scope,
+                }
+                scope_label = "局部锚定改稿" if actual_scope == "local" else "全文改稿"
+                assistant_content = (
+                    f"已完成 **{scope_label}**：`{ver_a}` → `{ver_b}`（+{added} / -{removed} 行）\n"
+                    f"{_REVISE_CARD_MARKER}{_json(revise_meta)}-->"
+                )
+
+    user_msg = ws.append_output_chat(output_id, role="user", content=saved_user_content)
     assistant_msg = ws.append_output_chat(
         output_id,
         role="assistant",
-        content=res["reply"],
+        content=assistant_content,
         model=res["model_uid"],
         duration_ms=res["duration_ms"],
     )
-
-    updated = None
-    if mode == "revise":
-        revised = _strip_code_fence(res["reply"])
-        if revised:
-            updated = ws.update_output(
-                output_id,
-                revision_id=out["revision_id"],
-                title=out["title"],
-                body=revised,
-            )
     return {
         "user_message": user_msg,
         "assistant_message": assistant_msg,
         "updated": updated,
+        "revise_meta": revise_meta,
         "model_uid": res["model_uid"],
         "duration_ms": res["duration_ms"],
     }
@@ -1056,21 +1226,67 @@ def _record_cited_pages_usage(request: Request, cited_pages: list[dict], output_
     usage = request.app.state.usage
     taste = request.app.state.taste
     for entry in cited_pages:
+        vis = entry.get("visibility", "local_only")
         usage.record_event(
             target_type="knowledge_page",
             target_id=entry["id"],
             release_id=entry["revision_id"],
             action="cited_in_output",
             context_ref=output_id,
+            visibility=vis,
         )
-        taste.apply_signal_feedback(
-            domain=entry.get("domain", ""),
-            topic=entry.get("domain", ""),
-            title=entry["title"],
-            summary=str(entry.get("conditions") or "")[:160],
-            verdict="cited_in_output",
-            weight=1.0,
+        if vis == "public_source":
+            taste.apply_signal_feedback(
+                domain=entry.get("domain", ""),
+                topic=entry.get("branch") or entry.get("domain", ""),
+                topic_branch=entry.get("branch") or "",
+                title=entry["title"],
+                summary=str(entry.get("conditions") or "")[:160],
+                verdict="cited_in_output",
+                weight=1.0,
+                visibility="public_source",
+            )
+
+
+def _record_output_refs_usage(request: Request, output_id: str, *, action: str) -> None:
+    ws = _ws(request)
+    knowledge = request.app.state.knowledge
+    usage = request.app.state.usage
+    taste = request.app.state.taste
+    try:
+        doc = ws.get_output(output_id)
+    except WorkspaceError:
+        return
+    for ref in doc.get("bound_references") or []:
+        if not isinstance(ref, dict) or ref.get("type") != "knowledge_page" or not ref.get("id"):
+            continue
+        if ref.get("visibility") != "public_source":
+            continue
+        try:
+            entry = knowledge.get(ref["id"])["entry"]
+        except WorkspaceError:
+            continue
+        if entry.get("visibility") != "public_source":
+            continue
+        evt = usage.record_event(
+            target_type="knowledge_page",
+            target_id=entry["id"],
+            release_id=entry["revision_id"],
+            action=action,
+            context_ref=output_id,
+            visibility="public_source",
         )
+        if not (isinstance(evt, dict) and evt.get("deduplicated")):
+            taste.apply_signal_feedback(
+                domain=entry.get("domain") or "",
+                topic=entry.get("branch") or entry.get("domain") or "",
+                topic_branch=entry.get("branch") or "",
+                title=entry.get("title") or "",
+                summary=str(entry.get("conditions") or "")[:160],
+                verdict="cited_in_output",
+                weight=1.0,
+                visibility="public_source",
+            )
 
 
 async def stream_output_draft(request: Request) -> StreamingResponse:
@@ -1357,6 +1573,7 @@ async def push_output_wechat_draft(request: Request) -> JSONResponse:
             pushed_at=pushed["pushed_at"],
             title=final_title,
         )
+        _record_output_refs_usage(request, output_id, action="wechat_pushed")
         return {**pushed, "wechat_draft": wechat_draft}
 
     return JSONResponse(await run_in_threadpool(_run))
@@ -1408,6 +1625,7 @@ async def push_variant_wechat_draft(request: Request) -> JSONResponse:
                 (_json(approval), _now(), variant_id),
             )
             updated_row = db.execute("SELECT * FROM channel_variants WHERE id=?", (variant_id,)).fetchone()
+        _record_output_refs_usage(request, v["output_id"], action="wechat_pushed")
         return {"variant": studio._variant_view(updated_row), "draft": pushed}
 
     return JSONResponse(await run_in_threadpool(_run))
@@ -1454,14 +1672,24 @@ async def generate_output_ppt(request: Request) -> JSONResponse:
                 raise WorkspaceError(f"NotebookLM 命令失败：{detail or proc.returncode}", 502)
             return proc.stdout
 
+        from mica.knowledge.output_language import read_value as read_output_language
+        with state.workspace.connection() as db:
+            lang = read_output_language(db)["language"]
+        nb_lang = {"zh-CN": "zh_Hans", "zh-TW": "zh_Hant", "en": "en", "ja": "ja", "ko": "ko", "fr": "fr", "de": "de", "es": "es"}.get(lang, "")
+
         with tempfile.TemporaryDirectory(prefix="mica-ppt-") as tmp:
             src = Path(tmp) / "draft.md"
             src.write_text(f"# {title}\n\n{body}", encoding="utf-8")
-            nb_out = run_cli(["notebook", "create", title[:80], "--json"], 120)
+            nb_out = run_cli(["create", title[:80], "--json"], 120)
             import json as _json
             try:
-                notebook_id = (_json.loads(nb_out).get("id")
-                               or _json.loads(nb_out).get("notebook_id") or "")
+                nb_payload = _json.loads(nb_out)
+                notebook_id = (
+                    (nb_payload.get("notebook") or {}).get("id")
+                    or nb_payload.get("id")
+                    or nb_payload.get("notebook_id")
+                    or ""
+                )
             except ValueError:
                 notebook_id = ""
             if not notebook_id:
@@ -1470,24 +1698,44 @@ async def generate_output_ppt(request: Request) -> JSONResponse:
                     break
             if not notebook_id:
                 raise WorkspaceError("无法解析 NotebookLM 返回的笔记本 ID", 502)
-            run_cli(["source", "add", str(src), "-n", notebook_id], 180)
+            src_out = run_cli(
+                ["source", "add", str(src), "-n", notebook_id, "--type", "file", "--title", title[:80], "--json"],
+                180,
+            )
+            try:
+                src_payload = _json.loads(src_out)
+                source_id = (
+                    (src_payload.get("source") or {}).get("id")
+                    or src_payload.get("source_id")
+                    or src_payload.get("id")
+                    or ""
+                )
+            except ValueError:
+                source_id = ""
+            if source_id:
+                run_cli(["source", "wait", source_id, "-n", notebook_id, "--timeout", "120"], 150)
+
             ppt_prompt = str(ppt_cfg.get("prompt") or "").strip()
             gen_args = ["generate", "slide-deck"]
             if ppt_prompt:
-                gen_args.append(ppt_prompt)
-            gen_args += ["--format", style, "--wait", "-n", notebook_id]
+                prompt_file = Path(tmp) / "slide_prompt.txt"
+                prompt_file.write_text(ppt_prompt, encoding="utf-8")
+                gen_args += ["--prompt-file", str(prompt_file)]
+            gen_args += ["--format", style, "--wait", "--timeout", "600", "-n", notebook_id]
+            if nb_lang:
+                gen_args += ["--language", nb_lang]
             run_cli(gen_args, 900)
             out_dir = state.workspace.root / "figures" / output_id
             out_dir.mkdir(parents=True, exist_ok=True)
             safe_title = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", title)[:40] or "slides"
             out_path = out_dir / f"{safe_title}.{fmt}"
             run_cli(
-                ["download", "slide-deck", str(out_path), "--format", fmt, "-n", notebook_id],
+                ["download", "slide-deck", str(out_path), "--format", fmt, "--force", "-n", notebook_id],
                 300,
             )
             if ppt_cfg.get("auto_delete_notebook"):
                 try:
-                    run_cli(["notebook", "delete", notebook_id, "--yes"], 60)
+                    run_cli(["delete", "-n", notebook_id, "--yes"], 60)
                 except WorkspaceError:
                     pass
             from . import runlog

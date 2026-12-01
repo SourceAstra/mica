@@ -393,6 +393,28 @@ def _extract_env_name(raw: str) -> str:
     return ""
 
 
+
+def _bind_runlog_app(func):
+    """把 invoke/stream_pool_model 的 app 参数绑定到运行日志上下文，协议层打 TOKENS 行时能标出任务名。"""
+    code = func.__code__
+    # app 是 keyword-only 参数，只可能经 kwargs 传入。
+    names = code.co_varnames[code.co_argcount: code.co_argcount + code.co_kwonlyargcount]
+    assert "app" in names, func.__name__
+
+    def wrapped(self, *args, **kwargs):
+        app = str(kwargs.get("app") or "")
+        log_token = runlog.bind_app(app)
+        # 计费归属默认跟随应用；调用方可用 usage_app 单独标注（如睡梦复盘走 screening 池但记到 sleep）。
+        usage_token = runlog.bind_usage_app(str(kwargs.get("usage_app") or "") or app)
+        try:
+            return func(self, *args, **kwargs)
+        finally:
+            runlog.unbind_usage_app(usage_token)
+            runlog.unbind_app(log_token)
+
+    return wrapped
+
+
 def _build_http_client(timeout: float, *, target_url: str = "") -> httpx.Client:
     """统一构造安全客户端：禁止跟随重定向，仅透传 HTTP(S) 代理（本地环回地址免代理）。"""
     host = (urlsplit(target_url).hostname or "").lower() if target_url else ""
@@ -442,7 +464,7 @@ class SettingsStore:
     # 应用模型路由：每个应用可绑定一组有序模型池与独立推理/装箱参数；未配置的应用沿用全局默认模型。
     MODEL_APPS = {
         "collection": "信息采集（AI 寻源推荐与知识源拓展）",
-        "screening": "信息处理（情报预处理、摘要提纯与信号聚簇）",
+        "screening": "信息处理（AI筛选与提炼、摘要提纯与信号聚簇）",
         "reading": "精读伴读（技术伴读、追问、资料简报与问答）",
         "writing": "工坊写作（多文档融合创作、专题深挖与画像提炼）",
     }
@@ -594,6 +616,7 @@ class SettingsStore:
             )
             db.execute(budgets.FEED_BUDGET_TABLE)
             db.execute(model_usage.SCHEMA)
+            model_usage.ensure_app_dimension(db)
             db.execute(
                 """CREATE TABLE IF NOT EXISTS tavily_key_pool_state (
                     fingerprint TEXT PRIMARY KEY,
@@ -785,6 +808,7 @@ class SettingsStore:
         record = self.get_setting("model_pool")
         pool = record["value"]
         secrets = self._read_secrets()
+        runlog.register_models(pool.get("models", []))
         models = []
         for m in pool.get("models", []):
             uid = m["uid"]
@@ -1185,7 +1209,8 @@ class SettingsStore:
             except Exception:
                 used_in = used_out = None
             runlog.log("LLM", "TOKENS", "", model=model_id,
-                       tokens=f"{used_in if used_in is not None else '?'}/{used_out if used_out is not None else '?'}")
+                       tokens=f"{used_in if used_in is not None else '?'}/{used_out if used_out is not None else '?'}",
+                       app=runlog.usage_app() or None)
         try:
             model_usage.record(
                 self.workspace,
@@ -1193,6 +1218,7 @@ class SettingsStore:
                 model_id=model_id,
                 protocol=protocol,
                 usage=usage if isinstance(usage, dict) else None,
+                app=runlog.usage_app(),
             )
         except sqlite3.Error as exc:
             LOGGER.warning("模型 Token 用量写入失败（%s）", type(exc).__name__)
@@ -1427,8 +1453,8 @@ class SettingsStore:
         max_output_tokens: int,
     ) -> dict[str, Any]:
         """一次筛选模型调用；输入预算用完整请求 JSON 字节保守估算，非实际 Token 保证。"""
-        if not 0 < max_input_tokens <= 3000 or not 0 < max_output_tokens <= 500:
-            raise WorkspaceError("睡梦复盘预算必须为输入 1–3000、输出 1–500", 422)
+        if not 0 < max_input_tokens <= 4500 or not 0 < max_output_tokens <= 900:
+            raise WorkspaceError("睡梦复盘预算必须为输入 1–4500、输出 1–900", 422)
         candidates, policy, app_cfg = self._resolve_pool_candidates(app="screening")
         chosen = candidates[0]
         key = self._resolve_key(api_key_env=chosen.get("api_key_env", ""), existing_uid=chosen["uid"])
@@ -1446,6 +1472,8 @@ class SettingsStore:
             raise WorkspaceError("睡梦复盘输入超过封装字节预算", 422)
         self.consume_budget("model", 1)
         result: dict[str, Any] = {"model_uid": chosen["uid"], "input_tokens": None, "output_tokens": None}
+        # 睡梦复盘走 screening 模型池，但 Token 用量单独记到 sleep，供按应用统计。
+        usage_token = runlog.bind_usage_app("sleep")
         with self._pool_lock:
             self._pool_inflight[chosen["uid"]] = self._pool_inflight.get(chosen["uid"], 0) + 1
         try:
@@ -1457,15 +1485,18 @@ class SettingsStore:
                 thinking="off", usage_result=result, max_payload_bytes=max_input_tokens,
             )
         finally:
+            runlog.unbind_usage_app(usage_token)
             with self._pool_lock:
                 self._pool_inflight[chosen["uid"]] = max(0, self._pool_inflight.get(chosen["uid"], 1) - 1)
         return result
 
+    @_bind_runlog_app
     def invoke_pool_model(
         self,
         *,
         model_uid: str = "",
         app: str = "",
+        usage_app: str = "",
         system: str,
         messages: list[dict[str, str]],
         has_local_only: bool = False,
@@ -1545,11 +1576,13 @@ class SettingsStore:
                 }
         raise WorkspaceError(last_error, 502)
 
+    @_bind_runlog_app
     def stream_pool_model(
         self,
         *,
         model_uid: str = "",
         app: str = "",
+        usage_app: str = "",
         system: str,
         messages: list[dict[str, str]],
         has_local_only: bool = False,

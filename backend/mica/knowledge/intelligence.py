@@ -13,6 +13,7 @@ from .budgets import BudgetExhausted
 from . import runlog
 from .source_excerpt import specific_excerpt
 from .source_recommendations import DiscoveryModels, parse_json_block
+from .taste import extract_concepts, normalize_concept
 from .workspace import WorkspaceError, _json
 
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
@@ -93,6 +94,7 @@ class IntelligenceBrief:
     core_result: str = ""
     core_claim_evidence: str = ""
     core_result_evidence: str = ""
+    concepts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -210,6 +212,7 @@ def _source_brief(
             signal_type="trend",
             why_you=why[:60],
             cluster_key=_fallback_cluster_key(title, domain),
+            concepts=tuple(extract_concepts(f"{title} {excerpt[:200]}", limit=5)),
         )
     return None
 
@@ -244,8 +247,14 @@ def _editorial_brief(result: dict[str, Any], material: dict[str, Any], language:
     supplied_numbers = set(_NUMBER.findall(material["title"] + "\n" + excerpt))
     output_numbers = set(_NUMBER.findall("\n".join((title, summary, topic))))
     if not title or not specific_excerpt(summary, title) or output_numbers - supplied_numbers:
+        raw_title = " ".join(str(result.get("title")).split()) if result.get("title") is not None else ""
+        runlog.log("SCREEN", "BRIEF", "✗",
+                   why=("no_title" if not title else "same_as_title" if not specific_excerpt(summary, title) else "number"),
+                   extra=sorted(output_numbers - supplied_numbers)[:8],
+                   title_len=len(raw_title), title_head=raw_title[:60] or None)
         return None
     if language in ("zh-CN", "zh-TW") and not _matches_chinese(title, summary):
+        runlog.log("SCREEN", "BRIEF", "✗", why="language", title_head=title[:60])
         return None
 
     points: dict[str, None] = {}
@@ -283,6 +292,25 @@ def _editorial_brief(result: dict[str, Any], material: dict[str, Any], language:
     raw_ck = _field(result.get("cluster_key"), 64).lower()
     cluster_key = re.sub(r"[^a-z0-9._-]+", "-", raw_ck).strip("-") or _fallback_cluster_key(title, material["domain"])
 
+    raw_concepts = result.get("concepts")
+    concepts_list: list[str] = []
+    seen_concepts: set[str] = set()
+    if isinstance(raw_concepts, list):
+        for rc in raw_concepts:
+            if not isinstance(rc, str):
+                continue
+            nc = normalize_concept(rc)
+            if not nc:
+                low = rc.strip().lower()
+                nc = low if 2 <= len(low) <= 40 and not low.isdigit() else ""
+            if nc and nc not in seen_concepts:
+                seen_concepts.add(nc)
+                concepts_list.append(nc)
+            if len(concepts_list) == 6:
+                break
+    if not concepts_list:
+        concepts_list = extract_concepts(f"{title} {excerpt[:200]}", limit=5)
+
     return IntelligenceBrief(
         title,
         summary,
@@ -303,6 +331,7 @@ def _editorial_brief(result: dict[str, Any], material: dict[str, Any], language:
         evidence_level=ev_level,  # type: ignore[arg-type]
         topic_branch=topic_branch,
         knowledge_delta=k_delta,  # type: ignore[arg-type]
+        concepts=tuple(concepts_list),
     )
 
 
@@ -326,10 +355,25 @@ def _screen_shard(
         )
         if reply.get("output_language", language) != language:
             raise WorkspaceError("输出语言已变更，待按新语言重新处理", 409)
-        parsed = parse_json_block(reply["reply"])
+        try:
+            parsed = parse_json_block(reply["reply"])
+        except (ValueError, TypeError) as exc:
+            raise WorkspaceError(f"模型返回的筛选 JSON 格式无效：{str(exc)[:120]}", 502) from exc
+        invalid_msg = "模型未返回完整有效的逐条情报，相关线索仍待预处理"
         if not isinstance(parsed, list):
-            raise WorkspaceError("模型未返回完整有效的逐条情报，相关线索仍待预处理", 502)
-        kept = sum(1 for r in parsed if isinstance(r, dict) and r.get("keep") is True)
+            raise WorkspaceError(invalid_msg, 502)
+        seen_idx: set[int] = set()
+        for item in parsed:
+            if not isinstance(item, dict):
+                raise WorkspaceError(invalid_msg, 502)
+            idx, keep = item.get("index"), item.get("keep")
+            reason = _field(item.get("reason"), 240)
+            if type(idx) is not int or idx not in shard or idx in seen_idx or type(keep) is not bool or not reason:
+                raise WorkspaceError(invalid_msg, 502)
+            seen_idx.add(idx)
+        if len(seen_idx) != len(shard):
+            raise WorkspaceError(invalid_msg, 502)
+        kept = sum(1 for r in parsed if r.get("keep") is True)
         runlog.log("SCREEN", "SHARD", "✓", shard=label, items=len(shard),
                    model=str(reply.get("model_uid") or "?"), kept=kept,
                    filtered=len(parsed) - kept, dur=f"{time.monotonic() - t0:.1f}s")
@@ -484,13 +528,14 @@ def preprocess_batch(
         "evidence_level('primary'一手规范/指南/论文/源码/临床或官方发布 | 'secondary'深度研究解析 | 'noise'软文/营销/浅层动态)、"
         "topic_branch(精确匹配的活跃专题名，未命中可留空字符串)、"
         "knowledge_delta('new_evidence'|'data_update'|'counter_evidence'|'routine')、"
-        "why_you(<=60字具体关联理由)、cluster_key(用于多源同事件聚合的英文短横线标识)、metrics(至多4个来自原文的量化短标签)。"
+        "why_you(<=60字具体关联理由)、cluster_key(用于多源同事件聚合的英文短横线标识)、metrics(至多4个来自原文的量化短标签)、"
+        "concepts(可选，2至5个标准化中英技术术语数组，英文用小写短横线如448g-serdes，无明显专有名词可留空数组)。"
         "core_claim(<=160字，简洁核心论点，说明对象和机制)、core_result(<=280字，主要结论，保留对象、指标名、单位、比较基线/适用条件及代价，原文缺失则不补写)。"
         "各自提供 core_claim_evidence、core_result_evidence(<=600字符的连续原文逐字片段，必须完整支撑对应结论)；无依据的字段留空。"
         "数字必须保持所绑定片段中的单位、口径和方向，不能用另一个指标的同值数字充当依据；metrics须含指标名和口径，禁止裸数字标签。"
         "严禁编造或补写原文未给出的数字与结论。\n"
         "只输出 JSON 数组，每个输入原 index 出现一次，字段 index、keep(bool)、reason(简短理由)、title、summary、topic、key_points、"
-        "relevance、novelty、depth、signal_type、evidence_level、topic_branch、knowledge_delta、why_you、cluster_key、metrics、core_claim、core_result、core_claim_evidence、core_result_evidence。\n"
+        "relevance、novelty、depth、signal_type、evidence_level、topic_branch、knowledge_delta、why_you、cluster_key、metrics、concepts、core_claim、core_result、core_claim_evidence、core_result_evidence。\n"
         f"工作区专属筛选口径：{prompt['prompts']['digest_filter']}\n"
         f"关注词：{'、'.join(high_kws)}"
         f"{taste_block}"
@@ -555,6 +600,8 @@ def preprocess_batch(
         runlog.log("SCREEN", "BATCH", "✗", error="预算耗尽", dur=f"{time.monotonic() - batch_t0:.1f}s")
         raise budget_error
     # 失败分片按配置的 retries 进行隔离拆条重试，避免单条坏数据拖垮整批。
+    isolated_failures: dict[int, str] = {}
+    first_fatal: WorkspaceError | None = None
     for shard, last_exc in failures:
         if retries <= 0:
             runlog.log("SCREEN", "BATCH", "✗", error=str(last_exc)[:120],
@@ -563,25 +610,48 @@ def preprocess_batch(
         if len(shard) > 1:
             for item_idx, item_val in shard.items():
                 single_shard = {item_idx: item_val}
+                item_exc: WorkspaceError | None = None
                 for att in range(retries):
                     try:
                         parsed, used_uid = _screen_shard(models, model_uid, single_shard, system, language, "retry")
                         shard_results.append((single_shard, parsed, used_uid))
+                        item_exc = None
                         break
                     except WorkspaceError as exc:
-                        if isinstance(exc, BudgetExhausted) or att == retries - 1:
+                        if isinstance(exc, BudgetExhausted):
                             raise
+                        item_exc = exc
+                if item_exc is not None:
+                    first_fatal = first_fatal or item_exc
+                    isolated_failures[item_idx] = str(item_exc)[:120]
         else:
+            item_idx = next(iter(shard))
+            item_exc = last_exc
             for att in range(retries):
                 try:
                     parsed, used_uid = _screen_shard(models, model_uid, shard, system, language, "retry")
                     shard_results.append((shard, parsed, used_uid))
+                    item_exc = None
                     break
                 except WorkspaceError as exc:
-                    if isinstance(exc, BudgetExhausted) or att == retries - 1:
-                        runlog.log("SCREEN", "BATCH", "✗", error=str(exc)[:120],
-                                   dur=f"{time.monotonic() - batch_t0:.1f}s")
+                    if isinstance(exc, BudgetExhausted):
                         raise
+                    item_exc = exc
+            if item_exc is not None:
+                first_fatal = first_fatal or item_exc
+                isolated_failures[item_idx] = str(item_exc)[:120]
+
+    if not shard_results and first_fatal is not None:
+        runlog.log("SCREEN", "BATCH", "✗", error=str(first_fatal)[:120],
+                   dur=f"{time.monotonic() - batch_t0:.1f}s")
+        raise first_fatal
+    for item_idx, err_msg in isolated_failures.items():
+        entries[item_idx] = PreprocessedEntry(
+            "selected",
+            f"单条筛选输出异常，已延后重试（{err_msg[:80]}）",
+            None,
+            model_uid or "__retry__",
+        )
 
     invalid = WorkspaceError("模型未返回完整有效的逐条情报，相关线索仍待预处理", 502)
     for shard, parsed, used_uid in shard_results:

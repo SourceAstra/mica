@@ -3,15 +3,132 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
-from .discovery_papers import arxiv_id, paper_state
+from .discovery_papers import _ARXIV_VERSION, arxiv_id, paper_state
 from .intelligence import BRIEF_READY_SQL
 from .output_language import read_value as read_output_language
+from .usage import UsageStore, canonical_article_key
 from .workspace import WorkspaceError
+
+_TRACKING_PARAMS = frozenset({"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid", "ref", "spm"})
+
+
+def canonical_signal_url(url: str) -> str:
+    """将信号 URL 归一化为去噪后的跨源/跨版本唯一地址（如统一 arXiv v1/v2 与 abs/pdf）。"""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    aid = arxiv_id(raw)
+    if aid:
+        return f"https://arxiv.org/abs/{_ARXIV_VERSION.sub('', aid)}"
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw
+    if not parts.scheme or not parts.netloc:
+        return raw
+    kept_q = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() not in _TRACKING_PARAMS and not k.lower().startswith("utm_")
+    ]
+    path = re.sub(r"/+$", "", parts.path) or "/"
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, urlencode(kept_q), ""))
+
+
+def cluster_identity_key(cluster_id: str, candidate_id: str | None, url: str | None) -> str:
+    canon = canonical_signal_url(url or "")
+    if canon:
+        return f"url:{canon}"
+    if candidate_id:
+        return f"cand:{candidate_id}"
+    return f"cluster:{cluster_id}"
+
+
+def select_unique_active_clusters(
+    db: sqlite3.Connection,
+    *,
+    target_day: str,
+    start: str = "",
+    end: str = "",
+    domain: str = "",
+    source_id: str = "",
+    tier: str = "",
+    include_exploration: bool = True,
+    query: str = "",
+    exclude_headline: bool = False,
+) -> list[sqlite3.Row]:
+    """跨天按规范信号实体去重，仅保留最新代表簇；与简报漏斗共享同一套过滤口径。"""
+    if not (_has_table(db, "signal_clusters") and _has_table(db, "signal_cluster_members")):
+        return []
+    q_clean = query.strip()
+    rows = db.execute(
+        """SELECT sc.*, m.candidate_id AS _primary_candidate_id, c.url AS _primary_url
+           FROM signal_clusters sc
+           LEFT JOIN signal_cluster_members m ON m.cluster_id=sc.id AND m.is_primary=1
+           LEFT JOIN feed_candidates c ON c.id=m.candidate_id
+           WHERE sc.dismissed=0
+             AND ((:start='' AND :source_id='') OR EXISTS (
+                 SELECT 1 FROM signal_cluster_members m2 JOIN feed_candidates c2 ON c2.id=m2.candidate_id
+                 WHERE m2.cluster_id=sc.id
+                   AND (:start='' OR (c2.seen_at>=:start AND c2.seen_at<:end))
+                   AND (:source_id='' OR c2.source_id=:source_id)
+             ))
+             AND (:domain='' OR sc.domain=:domain)
+             AND (:tier='' OR sc.tier=:tier)
+             AND (:include_exploration=1 OR sc.is_exploration=0)
+             AND (:query='' OR instr(lower(sc.title || ' ' || sc.summary || ' ' || sc.why_you), lower(:query))>0)
+           ORDER BY sc.day DESC, (sc.kept_item_id IS NOT NULL) DESC, sc.updated_at DESC, sc.id DESC""",
+        {
+            "start": start,
+            "end": end,
+            "source_id": source_id,
+            "domain": domain,
+            "tier": tier,
+            "include_exploration": int(include_exploration),
+            "query": q_clean,
+        },
+    ).fetchall()
+
+    headline_keys: set[str] = set()
+    if exclude_headline:
+        for hr in db.execute(
+            """SELECT sc.id, m.candidate_id, c.url
+               FROM signal_clusters sc
+               LEFT JOIN signal_cluster_members m ON m.cluster_id=sc.id AND m.is_primary=1
+               LEFT JOIN feed_candidates c ON c.id=m.candidate_id
+               WHERE sc.day=? AND sc.dismissed=0 AND sc.tier IN ('T0','T1')""",
+            (target_day,),
+        ).fetchall():
+            headline_keys.add(cluster_identity_key(hr["id"], hr["candidate_id"], hr["url"]))
+
+    deduped: list[sqlite3.Row] = []
+    seen_keys: set[str] = set()
+    for row in rows:
+        ident = cluster_identity_key(row["id"], row["_primary_candidate_id"], row["_primary_url"])
+        if ident in seen_keys:
+            continue
+        seen_keys.add(ident)
+        if exclude_headline and (ident in headline_keys or (row["day"] == target_day and row["tier"] in ("T0", "T1"))):
+            continue
+        deduped.append(row)
+
+    deduped.sort(
+        key=lambda r: (
+            r["day"] == target_day,
+            int(r["is_exploration"]),
+            float(r["score"]),
+            str(r["updated_at"]),
+        ),
+        reverse=True,
+    )
+    return deduped
 
 PAGE_SIZE = 40
 _VIEWS = ("intelligence", "pending", "needs_excerpt", "filtered")
@@ -149,30 +266,18 @@ def read_pipeline_funnel(
     filtered = counts["filtered"]
     raw_total = unprocessed + analyzed_passed + filtered
 
-    signal_clusters = 0
-    headline_clusters = 0
-    if _has_table(db, "signal_clusters") and _has_table(db, "signal_cluster_members"):
-        cluster_rows = db.execute(
-            """SELECT sc.day, sc.tier
-               FROM signal_clusters sc
-               WHERE sc.dismissed=0
-                 AND (:domain='' OR sc.domain=:domain)
-                 AND (
-                     (:start='' AND :source_id='')
-                     OR EXISTS (
-                         SELECT 1 FROM signal_cluster_members m
-                         JOIN feed_candidates c ON c.id=m.candidate_id
-                         WHERE m.cluster_id=sc.id
-                           AND (:start='' OR (c.seen_at>=:start AND c.seen_at<:end))
-                           AND (:source_id='' OR c.source_id=:source_id)
-                     )
-                 )""",
-            params,
-        ).fetchall()
-        signal_clusters = len(cluster_rows)
-        headline_clusters = sum(
-            1 for r in cluster_rows if r["day"] == today_local and r["tier"] in ("T0", "T1")
-        )
+    unique_clusters = select_unique_active_clusters(
+        db,
+        target_day=today_local,
+        start=start,
+        end=end,
+        domain=domain,
+        source_id=source_id,
+    )
+    signal_clusters = len(unique_clusters)
+    headline_clusters = sum(
+        1 for r in unique_clusters if r["day"] == today_local and r["tier"] in ("T0", "T1")
+    )
 
     return {
         "range": date_range or "all",
@@ -263,6 +368,17 @@ def read_intelligence_feed(
                 "dismissed": dismissed,
             }
 
+    eval_keys = {
+        row["id"]: canonical_article_key(
+            url=row["url"] or "",
+            target_type="candidate",
+            target_id=row["id"],
+            visibility="public_source",
+        )
+        for row in page_rows
+    }
+    eval_map = UsageStore.fetch_evaluation_map(db, list(eval_keys.values()))
+
     candidates = []
     for row in page_rows:
         entry = dict(row)
@@ -276,6 +392,7 @@ def read_intelligence_feed(
         entry["brief"] = brief
         entry["analysis"] = _build_analysis(view, entry.get("model_uid") or "", brief, score_meta)
         entry["signal"] = signal_by_candidate.get(entry["id"])
+        entry["evaluation"] = eval_map.get(eval_keys.get(entry["id"], ""))
         paper_hash = entry.pop("paper_hash")
         paper_item_id = entry.pop("paper_item_id")
         entry["paper"] = paper_state(entry["id"], paper_hash, paper_item_id) if arxiv_id(entry["url"]) else None

@@ -59,18 +59,62 @@ async def dismiss(request: Request) -> JSONResponse:
         revision_id=_field(body, "revision_id"),
         reason=_field(body, "reason"),
     )
+    kw = str(question.get("public_query") or question.get("keyword") or "")
+    domain = str(question.get("domain") or "")
+    await run_in_threadpool(
+        request.app.state.usage.record_event,
+        target_type="question",
+        target_id=question["id"],
+        release_id=question.get("revision_id", ""),
+        action="question_dismiss",
+        actor="user",
+        visibility="public_source",
+        meta={"domain": domain, "keyword": kw[:120]},
+    )
     return JSONResponse({"question": question})
 
 
 async def insufficient(request: Request) -> JSONResponse:
     body = await _object_body(request)
+    reason = _field(body, "reason")
     question = await run_in_threadpool(
         request.app.state.questions.mark_insufficient,
         request.path_params["question_id"],
         revision_id=_field(body, "revision_id"),
-        reason=_field(body, "reason"),
+        reason=reason,
         cooldown_days=body.get("cooldown_days", 14),
     )
+    kw = str(question.get("public_query") or question.get("keyword") or "")
+    domain = str(question.get("domain") or "")
+    await run_in_threadpool(
+        request.app.state.usage.record_event,
+        target_type="question",
+        target_id=question["id"],
+        release_id=question.get("revision_id", ""),
+        action="question_insufficient",
+        actor="user",
+        visibility="public_source",
+        meta={"domain": domain, "keyword": kw[:120]},
+    )
+    await run_in_threadpool(
+        request.app.state.usage.record_feedback,
+        target_type="question",
+        target_id=question["id"],
+        verdict="insufficient",
+        reason=reason,
+        actor="user",
+        visibility="public_source",
+    )
+    if domain:
+        await run_in_threadpool(
+            request.app.state.taste.apply_signal_feedback,
+            domain=domain,
+            topic=domain,
+            title=kw or domain,
+            verdict="insufficient",
+            concepts=[kw] if kw else None,
+            visibility="public_source",
+        )
     return JSONResponse({"question": question})
 
 
@@ -94,6 +138,16 @@ async def answer(request: Request) -> JSONResponse:
         knowledge_revision_id=_field(body, "knowledge_revision_id"),
         confirm=body.get("confirm") is True,
     )
+    await run_in_threadpool(
+        request.app.state.usage.record_event,
+        target_type="question",
+        target_id=question["id"],
+        release_id=question.get("revision_id", ""),
+        action="question_closed",
+        actor="user",
+        visibility="public_source",
+    )
+    await run_in_threadpool(request.app.state.taste.sync_static_profile)
     return JSONResponse({"question": question})
 
 
@@ -114,6 +168,16 @@ async def archive(request: Request) -> JSONResponse:
         request.path_params["question_id"],
         revision_id=_field(body, "revision_id"),
     )
+    await run_in_threadpool(
+        request.app.state.usage.record_event,
+        target_type="question",
+        target_id=question["id"],
+        release_id=question.get("revision_id", ""),
+        action="question_closed",
+        actor="user",
+        visibility="public_source",
+    )
+    await run_in_threadpool(request.app.state.taste.sync_static_profile)
     return JSONResponse({"question": question})
 
 

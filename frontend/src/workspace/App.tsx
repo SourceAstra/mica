@@ -4,7 +4,7 @@ import {
   api,
   message,
 } from "./api";
-import type { Item, Output, Workspace } from "./api";
+import type { Item, Output, SleepChangeLog, TasteModel, Workspace } from "./api";
 import { CreateOutputModal, type CreateOutputPreset, type CreationRefItem } from "./CreateOutputModal";
 import { DiscoverView } from "./DiscoverView";
 import { InboxView } from "./InboxView";
@@ -38,6 +38,7 @@ export function WorkspaceApp({
     [domain, setDomain] = useState(""),
     [tasteOpen, setTasteOpen] = useState(false),
     [tasteRevision, setTasteRevision] = useState<number | undefined>(undefined),
+    [unseenSleepUpdate, setUnseenSleepUpdate] = useState<SleepChangeLog | null>(null),
     [inboxCount, setInboxCount] = useState(0),
     [settingsBackId, setSettingsBackId] = useState<string | null>(null),
     [importOpen, setImportOpen] = useState(false),
@@ -66,11 +67,18 @@ export function WorkspaceApp({
       api<{ total: number }>("/inbox", { signal: controller.signal }).catch(() => ({
         total: 0,
       })),
+      api<{ taste: TasteModel; unseen_sleep_update: SleepChangeLog | null }>("/taste-model", {
+        signal: controller.signal,
+      }).catch(() => null),
     ])
-      .then(([data, ib]) => {
+      .then(([data, ib, tm]) => {
         if (!controller.signal.aborted) {
           setWorkspace(data);
           setInboxCount(ib.total);
+          if (tm?.taste) {
+            setTasteRevision(tm.taste.revision);
+            setUnseenSleepUpdate(tm.unseen_sleep_update ?? tm.taste.unseen_sleep_update ?? null);
+          }
         }
       })
       .catch((e) => {
@@ -204,6 +212,7 @@ export function WorkspaceApp({
         light={light}
         inboxCount={inboxCount}
         tasteRevision={tasteRevision}
+        unseenSleepUpdate={unseenSleepUpdate}
         openSearch={() => {
           go("search");
           window.setTimeout(() => {
@@ -304,6 +313,7 @@ export function WorkspaceApp({
             openKnowledge={openKnowledge}
             openSettings={(section) => openSettings("discovery", section)}
             onChanged={refresh}
+            onTasteRevision={setTasteRevision}
           />
         )}
 
@@ -340,7 +350,8 @@ export function WorkspaceApp({
         </div>}
         {screen.page === "settings" && <SettingsView tab={screen.tab} discoveryTab={screen.discoveryTab}
           onTabChange={openSettings} backHref={settingsBackId ? outputLocation(settingsBackId) : undefined}
-          domains={domains} onChanged={() => { refresh(); setSettingsVersion((value) => value + 1); }} />}
+          domains={domains} onChanged={() => { refresh(); setSettingsVersion((value) => value + 1); }}
+          openTaste={() => setTasteOpen(true)} />}
         {route === "inbox" && <InboxView navigate={(target, entry) => {
           if (entry.category === "pending_review_item") navigate(libraryLocation("materials", entry.target_id));
           else if (entry.category === "disputed_knowledge") openKnowledge(entry.target_id);
@@ -360,6 +371,7 @@ export function WorkspaceApp({
       {tasteOpen && (
         <TasteModelDrawer
           close={() => setTasteOpen(false)}
+          onAcknowledged={() => setUnseenSleepUpdate(null)}
           onUpdated={(rev) => {
             setTasteRevision(rev);
             refresh();

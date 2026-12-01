@@ -7,11 +7,17 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from mica.knowledge.discovery_papers import arxiv_id, paper_state
 from mica.knowledge.intelligence import BRIEF_READY_SQL
-from mica.knowledge.intelligence_feed import collection_bounds
+from mica.knowledge.intelligence_feed import (
+    canonical_signal_url,
+    cluster_identity_key,
+    collection_bounds,
+    select_unique_active_clusters,
+)
 from mica.knowledge.inbox import InboxService
 from mica.knowledge.output_language import read_value as read_output_language
 from mica.knowledge.questions import QuestionStore
@@ -20,8 +26,8 @@ from mica.knowledge.settings import DEFAULT_DOMAIN_POLICY
 from mica.knowledge.source_excerpt import candidate_page_excerpt
 from mica.knowledge.source_recommendations import parse_json_block
 from mica.knowledge.sources import SourceStore, _https_get
-from mica.knowledge.taste import TasteModelService, extract_concepts
-from mica.knowledge.usage import UsageStore
+from mica.knowledge.taste import TasteModelService, extract_concepts, normalize_concept
+from mica.knowledge.usage import UsageStore, canonical_article_key, evaluation_from_feedback
 from mica.knowledge.worker_settings import get_settings as get_worker_settings
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
@@ -185,6 +191,81 @@ class BriefingService:
                     generated_at TEXT NOT NULL
                 )"""
             )
+            self._sync_cluster_states(db)
+
+    @staticmethod
+    def _sibling_cluster_ids(db: Any, cluster_id: str) -> list[str]:
+        rows = db.execute(
+            """SELECT m.candidate_id, c.url
+               FROM signal_cluster_members m
+               JOIN feed_candidates c ON c.id=m.candidate_id
+               WHERE m.cluster_id=? AND m.is_primary=1""",
+            (cluster_id,),
+        ).fetchall()
+        if not rows:
+            return [cluster_id]
+        target_keys = {cluster_identity_key(cluster_id, r["candidate_id"], r["url"]) for r in rows}
+        all_rows = db.execute(
+            """SELECT sc.id, m.candidate_id, c.url
+               FROM signal_clusters sc
+               JOIN signal_cluster_members m ON m.cluster_id=sc.id AND m.is_primary=1
+               JOIN feed_candidates c ON c.id=m.candidate_id"""
+        ).fetchall()
+        matched = [
+            r["id"]
+            for r in all_rows
+            if cluster_identity_key(r["id"], r["candidate_id"], r["url"]) in target_keys
+        ]
+        return matched or [cluster_id]
+
+    @staticmethod
+    def _sync_cluster_states(db: Any) -> None:
+        """同步跨天重复簇的收藏与剔除状态，消除已剔除信息复活或已收藏状态割裂。"""
+        has_feedback = bool(
+            db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='feedback_records'").fetchone()
+        )
+        rows = db.execute(
+            """SELECT sc.id, sc.kept_item_id, sc.dismissed, sc.day, sc.updated_at,
+                      m.candidate_id, c.url
+               FROM signal_clusters sc
+               LEFT JOIN signal_cluster_members m ON m.cluster_id=sc.id AND m.is_primary=1
+               LEFT JOIN feed_candidates c ON c.id=m.candidate_id
+               ORDER BY sc.day DESC, sc.updated_at DESC"""
+        ).fetchall()
+        active_irrelevant_ids: set[str] = set()
+        if has_feedback:
+            active_irrelevant_ids = {
+                r["target_id"]
+                for r in db.execute(
+                    "SELECT target_id FROM feedback_records WHERE target_type='signal_cluster' AND verdict IN ('irrelevant','no_value') AND revoked_at IS NULL"
+                ).fetchall()
+            }
+        groups: dict[str, list[Any]] = {}
+        for r in rows:
+            key = cluster_identity_key(r["id"], r["candidate_id"], r["url"])
+            groups.setdefault(key, []).append(r)
+
+        ts = _now()
+        for group in groups.values():
+            if len(group) <= 1:
+                continue
+            kept = next((r["kept_item_id"] for r in group if r["kept_item_id"]), None)
+            if kept:
+                missing_kept = [(kept, ts, r["id"]) for r in group if not r["kept_item_id"]]
+                if missing_kept:
+                    db.executemany(
+                        "UPDATE signal_clusters SET kept_item_id=?, updated_at=? WHERE id=?",
+                        missing_kept,
+                    )
+                continue
+            any_dismissed = any(r["dismissed"] or r["id"] in active_irrelevant_ids for r in group)
+            if any_dismissed:
+                revive_blocked = [(ts, r["id"]) for r in group if not r["dismissed"]]
+                if revive_blocked:
+                    db.executemany(
+                        "UPDATE signal_clusters SET dismissed=1, updated_at=? WHERE id=?",
+                        revive_blocked,
+                    )
 
     def _local_day(self) -> str:
         zone_name = self.discovery._policy()["value"].get("timezone", "Asia/Shanghai")
@@ -204,6 +285,9 @@ class BriefingService:
         }
         concept_weights: dict[str, dict[str, Any]] = taste_state.get("concept_weights") or {}
         type_weights: dict[str, dict[str, Any]] = taste_state.get("signal_type_weights") or {}
+        source_signals = taste_state.get("source_signals") or {}
+        proven_hosts = {str(h).lower() for h in (source_signals.get("proven_hosts") or []) if h}
+        noisy_hosts = {str(h).lower() for h in (source_signals.get("noisy_hosts") or []) if h}
         health_map = {
             h["source_id"]: h for h in self.usage.source_health()
         }
@@ -297,6 +381,33 @@ class BriefingService:
                 r["cluster_key"]: dict(r)
                 for r in db.execute("SELECT * FROM signal_clusters WHERE day=?", (target_day,)).fetchall()
             }
+            hist_kept_by_ident: dict[str, str] = {}
+            hist_dismissed_idents: set[str] = set()
+            has_feedback = bool(
+                db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='feedback_records'").fetchone()
+            )
+            active_irr = (
+                {
+                    r["target_id"]
+                    for r in db.execute(
+                        "SELECT target_id FROM feedback_records WHERE target_type='signal_cluster' AND verdict IN ('irrelevant','no_value') AND revoked_at IS NULL"
+                    ).fetchall()
+                }
+                if has_feedback
+                else set()
+            )
+            for hr in db.execute(
+                """SELECT sc.id, sc.kept_item_id, sc.dismissed, m.candidate_id, c.url
+                   FROM signal_clusters sc
+                   LEFT JOIN signal_cluster_members m ON m.cluster_id=sc.id AND m.is_primary=1
+                   LEFT JOIN feed_candidates c ON c.id=m.candidate_id
+                   ORDER BY sc.day DESC, sc.updated_at DESC"""
+            ).fetchall():
+                ident = cluster_identity_key(hr["id"], hr["candidate_id"], hr["url"])
+                if hr["kept_item_id"] and ident not in hist_kept_by_ident:
+                    hist_kept_by_ident[ident] = hr["kept_item_id"]
+                if hr["dismissed"] or hr["id"] in active_irr:
+                    hist_dismissed_idents.add(ident)
             has_branches = bool(
                 db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='domain_branches'").fetchone()
             )
@@ -328,6 +439,7 @@ class BriefingService:
 
         groups: list[dict[str, Any]] = []
         by_key: dict[str, dict[str, Any]] = {}
+        by_url: dict[str, dict[str, Any]] = {}
         for r in rows:
             brief = json.loads(r["brief_json"]) if r["brief_json"] else {}
             score_meta = json.loads(r["score_json"]) if r["score_json"] else {}
@@ -385,6 +497,21 @@ class BriefingService:
             if k_delta not in ("new_evidence", "data_update", "counter_evidence", "routine"):
                 k_delta = "new_evidence"
 
+            raw_concepts = [
+                str(c).strip()
+                for c in (score_meta.get("concepts") or brief.get("concepts") or [])
+                if str(c).strip()
+            ]
+            if not raw_concepts:
+                raw_concepts = extract_concepts(f"{title} {summary[:160]}", limit=8)
+            norm_concepts: list[str] = []
+            seen_concepts: set[str] = set()
+            for rc in raw_concepts:
+                nc = normalize_concept(rc) or rc.lower()
+                if nc and nc not in seen_concepts:
+                    seen_concepts.add(nc)
+                    norm_concepts.append(nc)
+
             item = {
                 "candidate_id": r["id"],
                 "source_id": r["source_id"],
@@ -410,12 +537,19 @@ class BriefingService:
                 "metrics": metrics,
                 "kw_hits": kw_hits,
                 "excl_hits": excl_hits,
-                "concepts": extract_concepts(f"{title} {summary[:160]}", limit=8),
+                "concepts": norm_concepts[:8],
                 "tokens": _title_tokens(title),
                 "cluster_key": ck,
+                "canon_url": canonical_signal_url(r["url"]),
             }
+            canon_url = item["canon_url"]
+            if canon_url and canon_url in by_url:
+                by_url[canon_url]["members"].append(item)
+                continue
             if ck in by_key:
                 by_key[ck]["members"].append(item)
+                if canon_url:
+                    by_url.setdefault(canon_url, by_key[ck])
                 continue
             merged = None
             for grp in groups:
@@ -424,6 +558,8 @@ class BriefingService:
                     break
             if merged:
                 merged["members"].append(item)
+                if canon_url:
+                    by_url.setdefault(canon_url, merged)
             else:
                 grp = {
                     "cluster_key": ck,
@@ -433,6 +569,8 @@ class BriefingService:
                 }
                 groups.append(grp)
                 by_key[ck] = grp
+                if canon_url:
+                    by_url[canon_url] = grp
 
         ts = _now()
         built_clusters: list[dict[str, Any]] = []
@@ -444,7 +582,12 @@ class BriefingService:
                 float((health_map.get(sid) or {}).get("snr_pct") or 65)
                 for sid in unique_sources
             ) / max(1, len(unique_sources))
-            topic_entry = topic_map.get(primary["topic"].casefold()) or topic_map.get(primary["domain"].casefold())
+            branch_key = (primary.get("topic_branch") or "").strip().casefold()
+            topic_entry = (
+                (topic_map.get(branch_key) if branch_key else None)
+                or topic_map.get(primary["topic"].casefold())
+                or topic_map.get(primary["domain"].casefold())
+            )
             affinity = float(topic_entry.get("affinity", 0.65)) if topic_entry else 0.55
             depth_floor = float(topic_entry.get("depth_floor", 2.0)) if topic_entry else 2.0
 
@@ -474,7 +617,7 @@ class BriefingService:
             suppressed_concepts: list[str] = []
             c_scores: list[float] = []
             for term in primary["concepts"]:
-                cw = concept_weights.get(term)
+                cw = concept_weights.get(term) or concept_weights.get(normalize_concept(term))
                 if not cw:
                     continue
                 sc = float(cw.get("score", 0.0))
@@ -563,7 +706,12 @@ class BriefingService:
                 trust_vals.append((kept_n + 2.0) / (kept_n + drop_n + 4.0))
             avg_trust = sum(trust_vals) / max(1, len(trust_vals))
             snr_adj = ((avg_snr - 50.0) / 100.0) * 0.25
-            freshness_score = round(max(-0.6, min(0.6, time_adj + (avg_trust - 0.5) * 0.7 + snr_adj)), 2)
+            primary_host = (urlsplit(primary.get("url") or "").hostname or "").lower()
+            host_signal_adj = 0.35 if primary_host in proven_hosts else (-0.45 if primary_host in noisy_hosts else 0.0)
+            freshness_score = round(
+                max(-0.6, min(0.6, time_adj + (avg_trust - 0.5) * 0.7 + snr_adj)) + host_signal_adj,
+                2,
+            )
 
             score = round(
                 min(9.9, max(1.0, 2.7 + quality_score + taste_score + vault_score + anchor_score + freshness_score)),
@@ -576,6 +724,8 @@ class BriefingService:
                 "vault": round(vault_score, 2),
                 "anchor": anchor_score,
                 "freshness": freshness_score,
+                "source_signal": host_signal_adj,
+                "concepts": primary["concepts"][:6],
                 "matched_concepts": matched_concepts[:4],
                 "suppressed_concepts": suppressed_concepts[:3],
                 "evidence_level": primary["evidence_level"],
@@ -613,8 +763,16 @@ class BriefingService:
 
             prev = existing_clusters.get(grp["cluster_key"])
             cluster_id = prev["id"] if prev else _id()
-            kept_item_id = prev["kept_item_id"] if prev else None
+            member_idents = [
+                cluster_identity_key(cluster_id, m["candidate_id"], m["url"]) for m in members
+            ]
+            kept_item_id = (prev["kept_item_id"] if prev else None) or next(
+                (hist_kept_by_ident[ident] for ident in member_idents if ident in hist_kept_by_ident),
+                None,
+            )
             dismissed = int(prev.get("dismissed", 0)) if prev else 0
+            if not kept_item_id and any(ident in hist_dismissed_idents for ident in member_idents):
+                dismissed = 1
             built_clusters.append(
                 {
                     "id": cluster_id,
@@ -692,28 +850,32 @@ class BriefingService:
             if c["id"] not in selected_ids and c["tier"] in ("T0", "T1") and not c["dismissed"]:
                 c["tier"] = "T2"
 
-        # 另选一条高客观含金量但非当前头部概念/领域的跨界探索线索
-        lead_domains = {c["domain"] for c in selected_head[:5]}
-        exploration_pool = [
-            c for c in built_clusters
-            if not c["dismissed"] and c["id"] not in selected_ids and c["quality_score"] >= 2.2
-        ]
-        exploration_pick = next(
-            (c for c in exploration_pool if c["domain"] not in lead_domains),
-            exploration_pool[0] if exploration_pool else None,
-        )
-        if exploration_pick:
-            exploration_pick["is_exploration"] = 1
-            exploration_pick["tier"] = "T1"
-            exploration_pick["why_you"] = f"跨界探索槽（高含金量破茧）：{exploration_pick['domain']}"
-            selected_head.append(exploration_pick)
-            selected_ids.add(exploration_pick["id"])
+        # 按探索槽配额选出高客观含金量的跨界探索线索（配额为 0 时严格不插入探索槽）
+        try:
+            quota = float(taste_state.get("exploration_quota", 0.1))
+        except (TypeError, ValueError):
+            quota = 0.1
+        exp_count = 0 if quota <= 0 else min(3, max(1, round(config["briefing_head_limit"] * quota)))
+        if exp_count > 0:
+            lead_domains = {c["domain"] for c in selected_head[:5]}
+            exploration_pool = [
+                c for c in built_clusters
+                if not c["dismissed"] and c["id"] not in selected_ids and c["quality_score"] >= 2.2
+            ]
+            cross_domain = [c for c in exploration_pool if c["domain"] not in lead_domains]
+            same_domain = [c for c in exploration_pool if c["domain"] in lead_domains]
+            for exploration_pick in [*cross_domain, *same_domain][:exp_count]:
+                exploration_pick["is_exploration"] = 1
+                exploration_pick["tier"] = "T1"
+                exploration_pick["why_you"] = f"跨界探索槽（高含金量破茧）：{exploration_pick['domain']}"
+                selected_head.append(exploration_pick)
+                selected_ids.add(exploration_pick["id"])
 
         top_clusters = sorted(
             [c for c in built_clusters if c["id"] in selected_ids],
             key=lambda c: c["score"],
             reverse=True,
-        )[:config["briefing_head_limit"] + 1]
+        )[:config["briefing_head_limit"] + exp_count]
         zone_name = self.discovery._policy()["value"].get("timezone", "Asia/Shanghai")
         today_start, _ = collection_bounds(zone_name, date_range="today")
         today_new_count = sum(
@@ -915,15 +1077,55 @@ class BriefingService:
                 paper_by_cluster[m["cluster_id"]] = paper_state(m["candidate_id"], paper_hash, paper_item_id)
             members_by_cluster[m["cluster_id"]].append(member)
 
+        key_by_cluster: dict[str, str] = {}
+        for r in rows:
+            members = members_by_cluster.get(r["id"], [])
+            primary_m = members[0] if members else None
+            primary_cid = str(primary_m["candidate_id"]) if primary_m and primary_m.get("candidate_id") else ""
+            primary_url = str(primary_m["url"]) if primary_m and primary_m.get("url") else ""
+            key_by_cluster[r["id"]] = canonical_article_key(
+                url=primary_url,
+                target_type="candidate" if primary_cid else "signal_cluster",
+                target_id=primary_cid or r["id"],
+                visibility="public_source",
+            )
+        eval_map = self.usage.evaluation_map_for_keys(list(key_by_cluster.values()), connection=db)
+
+        verdict_by_key: dict[str, str] = {}
+        unique_keys = [k for k in dict.fromkeys(key_by_cluster.values()) if k]
+        if unique_keys:
+            k_ph = ",".join("?" for _ in unique_keys)
+            for f in db.execute(
+                f"""SELECT article_key, verdict FROM feedback_records
+                    WHERE article_key IN ({k_ph}) AND actor='user' AND revoked_at IS NULL
+                      AND verdict IN ('high_value','medium_value','no_value','useful','irrelevant','known','too_shallow')
+                    ORDER BY at DESC, id DESC""",
+                unique_keys,
+            ).fetchall():
+                verdict_by_key.setdefault(f["article_key"], f["verdict"])
+
         fb_rows = db.execute(
             f"""SELECT target_id, verdict FROM feedback_records
-                WHERE target_type='signal_cluster' AND target_id IN ({placeholders}) AND revoked_at IS NULL
+                WHERE target_type='signal_cluster' AND target_id IN ({placeholders})
+                  AND actor='user' AND revoked_at IS NULL
                 ORDER BY at DESC, id DESC""",
             cluster_ids,
         ).fetchall()
         verdict_by_cluster: dict[str, str] = {}
         for f in fb_rows:
             verdict_by_cluster.setdefault(f["target_id"], f["verdict"])
+        for cid, art_key in key_by_cluster.items():
+            if art_key in verdict_by_key:
+                verdict_by_cluster[cid] = verdict_by_key[art_key]
+            elif cid not in verdict_by_cluster and art_key in eval_map:
+                ev = eval_map[art_key]
+                ev_reason = str(ev.get("reason") or "").strip()
+                if ev.get("rating") == "medium_value" and ev_reason == "已知":
+                    verdict_by_cluster[cid] = "known"
+                elif ev.get("rating") == "medium_value" and ev_reason == "太浅":
+                    verdict_by_cluster[cid] = "too_shallow"
+                else:
+                    verdict_by_cluster[cid] = str(ev.get("rating") or "")
 
         out: list[dict[str, Any]] = []
         for r in rows:
@@ -965,6 +1167,7 @@ class BriefingService:
                     "kept_item_id": r["kept_item_id"],
                     "paper": paper_by_cluster.get(r["id"]),
                     "user_verdict": verdict_by_cluster.get(r["id"]),
+                    "evaluation": eval_map.get(key_by_cluster.get(r["id"], "")),
                     "members": members,
                     "created_at": r["created_at"],
                     "updated_at": r["updated_at"],
@@ -1009,12 +1212,31 @@ class BriefingService:
                 {"start": today_start, "end": today_end, "domain": domain, "language": lang},
             ).fetchone()
             cluster_rows = db.execute(
-                """SELECT * FROM signal_clusters
-                   WHERE day=? AND dismissed=0 AND tier IN ('T0','T1') AND (?='' OR domain=?)
-                   ORDER BY score DESC, updated_at DESC LIMIT ?""",
-                (target_day, domain, domain, config["briefing_head_limit"] + 1),
+                """SELECT sc.*, m.candidate_id AS _primary_candidate_id, c.url AS _primary_url
+                   FROM signal_clusters sc
+                   LEFT JOIN signal_cluster_members m ON m.cluster_id=sc.id AND m.is_primary=1
+                   LEFT JOIN feed_candidates c ON c.id=m.candidate_id
+                   WHERE sc.day=? AND sc.dismissed=0 AND sc.tier IN ('T0','T1') AND (?='' OR sc.domain=?)
+                   ORDER BY sc.score DESC, sc.updated_at DESC""",
+                (target_day, domain, domain),
             ).fetchall()
-            signals = self._hydrate_clusters(db, cluster_rows)
+            taste_state = self.taste.current()
+            try:
+                quota = float(taste_state.get("exploration_quota", 0.1))
+            except (TypeError, ValueError):
+                quota = 0.1
+            exp_count = 0 if quota <= 0 else min(3, max(1, round(config["briefing_head_limit"] * quota)))
+            seen_head: set[str] = set()
+            dedup_head: list[Any] = []
+            for cr in cluster_rows:
+                ident = cluster_identity_key(cr["id"], cr["_primary_candidate_id"], cr["_primary_url"])
+                if ident in seen_head:
+                    continue
+                seen_head.add(ident)
+                dedup_head.append(cr)
+                if len(dedup_head) >= config["briefing_head_limit"] + exp_count:
+                    break
+            signals = self._hydrate_clusters(db, dedup_head)
             domain_counts = {
                 r["domain"]: r["cnt"]
                 for r in db.execute(
@@ -1034,7 +1256,6 @@ class BriefingService:
             "signal_count": len(today_signals),
         }
 
-        taste_state = self.taste.current()
         probes = self.questions.list_questions().get("questions", [])
         inbox_high = self.inbox.list_items(limit=4, high_only=True)
         noise_pct = (
@@ -1042,6 +1263,10 @@ class BriefingService:
             if briefing and briefing["raw_candidates"] > 0
             else 0.0
         )
+        try:
+            self.usage.record_signal_exposures(target_day, signals)
+        except Exception:
+            LOGGER.debug("记录当日简报信号曝光失败", exc_info=True)
         return {
             "day": target_day,
             "funnel": {
@@ -1081,43 +1306,20 @@ class BriefingService:
         now = datetime.now(timezone.utc)
         target_day = now.astimezone(ZoneInfo(zone)).date().isoformat()
         start, end = collection_bounds(zone, day=day, date_range=date_range, now=now)
-        exclude_headline = 1 if (scope == "discover" and not tier and not query.strip()) else 0
+        exclude_headline = bool(scope == "discover" and not tier and not query.strip())
         with self.workspace.connection() as db:
-            rows = db.execute(
-                """SELECT * FROM signal_clusters
-                   WHERE dismissed=0
-                     AND ((?='' AND ?='') OR EXISTS (
-                         SELECT 1 FROM signal_cluster_members m JOIN feed_candidates c ON c.id=m.candidate_id
-                         WHERE m.cluster_id=signal_clusters.id
-                           AND (?='' OR (c.seen_at>=? AND c.seen_at<?))
-                           AND (?='' OR c.source_id=?)
-                     ))
-                     AND (?=0 OR NOT (day=? AND tier IN ('T0','T1')))
-                     AND (?='' OR domain=?)
-                     AND (?='' OR tier=?)
-                     AND (?=1 OR is_exploration=0)
-                     AND (?='' OR instr(lower(title || ' ' || summary || ' ' || why_you), lower(?))>0)
-                   ORDER BY (day=?) DESC, is_exploration DESC, score DESC, updated_at DESC LIMIT 80""",
-                (
-                    start,
-                    source_id,
-                    start,
-                    start,
-                    end,
-                    source_id,
-                    source_id,
-                    exclude_headline,
-                    target_day,
-                    domain,
-                    domain,
-                    tier,
-                    tier,
-                    int(include_exploration),
-                    query.strip(),
-                    query.strip(),
-                    target_day,
-                ),
-            ).fetchall()
+            rows = select_unique_active_clusters(
+                db,
+                target_day=target_day,
+                start=start,
+                end=end,
+                domain=domain,
+                source_id=source_id,
+                tier=tier,
+                include_exploration=include_exploration,
+                query=query,
+                exclude_headline=exclude_headline,
+            )[:80]
             clusters = self._hydrate_clusters(db, rows)
             queue_counts = {
                 "total_candidates": db.execute("SELECT COUNT(*) FROM feed_candidates").fetchone()[0],
@@ -1129,48 +1331,137 @@ class BriefingService:
     def submit_feedback(
         self, cluster_id: str, *, verdict: str, reason: str = ""
     ) -> dict[str, Any]:
-        if verdict not in ("useful", "known", "too_shallow", "irrelevant"):
-            raise WorkspaceError("信号反馈类型须为 useful / known / too_shallow / irrelevant", 422)
+        if verdict not in ("high_value", "medium_value", "no_value", "useful", "known", "too_shallow", "irrelevant"):
+            raise WorkspaceError("信号反馈类型须为 high_value / medium_value / no_value / useful / known / too_shallow / irrelevant", 422)
         with self.workspace.connection(write=True) as db:
             row = db.execute("SELECT * FROM signal_clusters WHERE id=?", (cluster_id,)).fetchone()
             if row is None:
                 raise WorkspaceError("信号簇不存在", 404)
-            evidence = self.usage.feedback_evidence(db, "signal_cluster", cluster_id, row)
-            if verdict == "irrelevant":
-                db.execute("UPDATE signal_clusters SET dismissed=1, updated_at=? WHERE id=?", (_now(), cluster_id))
-            self.usage.record_feedback(
-                target_type="signal_cluster", target_id=cluster_id, verdict=verdict,
-                reason=reason, release_id=row["day"], evidence=evidence, connection=db,
-            )
+            if verdict in ("irrelevant", "no_value"):
+                sibling_ids = self._sibling_cluster_ids(db, cluster_id)
+                ph = ",".join("?" for _ in sibling_ids)
+                db.execute(
+                    f"UPDATE signal_clusters SET dismissed=1, updated_at=? WHERE id IN ({ph})",
+                    (_now(), *sibling_ids),
+                )
+        bd = json.loads(row["score_breakdown_json"] or "{}") if "score_breakdown_json" in row.keys() else {}
+        rating, eval_reason = evaluation_from_feedback(verdict, reason)
+        raw_concepts = bd.get("concepts") if isinstance(bd.get("concepts"), list) else None
+        saved = self.usage.save_reading_evaluation(
+            target_type="signal_cluster",
+            target_id=cluster_id,
+            rating=rating,
+            reason=eval_reason,
+            concepts=raw_concepts,
+            feedback_verdict=verdict,
+            release_id=row["day"],
+        )
+        identity = saved["identity"]
+        topic_branch = identity.get("topic_branch") or str(bd.get("topic_branch") or "").strip()
+        concepts = saved["evaluation"]["concepts"] or identity.get("concepts") or raw_concepts or None
+        replace_verdict = saved.get("previous_verdict") or ("kept_to_vault" if saved.get("had_unrated_keep") else None)
+        replace_reason = saved.get("previous_reason") or ""
         taste_res = self.taste.apply_signal_feedback(
             domain=row["domain"],
-            topic=row["domain"],
+            topic=topic_branch or row["domain"],
+            topic_branch=topic_branch,
             title=row["title"],
             summary=row["summary"],
             signal_type=row["signal_type"],
             verdict=verdict,
-            weight=0.5 if verdict == "useful" else 0.0,
+            weight=0.5 if verdict in ("useful", "high_value") else 0.0,
+            concepts=concepts,
+            reason=eval_reason,
+            visibility="public_source",
+            replace_verdict=replace_verdict,
+            replace_reason=replace_reason,
         )
+        self.usage.mark_evaluation_taste_applied(saved["evaluation"]["article_key"])
+        evaluation = {**saved["evaluation"], "taste_applied": True}
         return {
             "cluster_id": cluster_id,
             "verdict": verdict,
-            "dismissed": verdict == "irrelevant",
+            "dismissed": verdict in ("irrelevant", "no_value"),
+            "evaluation": evaluation,
             "taste_revision": taste_res["revision"],
             "effect": taste_res.get("last_effect", ""),
         }
 
     def restore_signal(self, cluster_id: str) -> dict[str, Any]:
-        """撤销误剔除，恢复信号簇在首页和发现页的展示。"""
+        """撤销误剔除，恢复信号簇在首页和发现页的展示并对称回滚画像权重。"""
         with self.workspace.connection(write=True) as db:
             row = db.execute("SELECT * FROM signal_clusters WHERE id=?", (cluster_id,)).fetchone()
             if row is None:
                 raise WorkspaceError("信号簇不存在", 404)
+            sibling_ids = self._sibling_cluster_ids(db, cluster_id)
+            ph = ",".join("?" for _ in sibling_ids)
+            active_rows = db.execute(
+                f"""SELECT verdict FROM feedback_records
+                    WHERE target_type='signal_cluster' AND target_id IN ({ph})
+                      AND verdict IN ('irrelevant','no_value') AND revoked_at IS NULL
+                    ORDER BY at DESC, id DESC""",
+                sibling_ids,
+            ).fetchall()
             db.execute(
-                "UPDATE signal_clusters SET dismissed=0, updated_at=? WHERE id=?",
-                (_now(), cluster_id),
+                f"UPDATE signal_clusters SET dismissed=0, updated_at=? WHERE id IN ({ph})",
+                (_now(), *sibling_ids),
             )
-            self.usage.revoke_feedback(target_type="signal_cluster", target_id=cluster_id, verdict="irrelevant", connection=db)
-        return {"cluster_id": cluster_id, "restored": True}
+            revoked_count = 0
+            for sid in sibling_ids:
+                revoked_count += self.usage.revoke_feedback(
+                    target_type="signal_cluster", target_id=sid, verdict="irrelevant", connection=db
+                )
+                revoked_count += self.usage.revoke_feedback(
+                    target_type="signal_cluster", target_id=sid, verdict="no_value", connection=db
+                )
+            identity = self.usage.resolve_article_identity("signal_cluster", cluster_id, connection=db)
+            article_key = identity["article_key"]
+            if not active_rows:
+                active_rows = db.execute(
+                    """SELECT verdict FROM feedback_records
+                       WHERE article_key=? AND verdict IN ('irrelevant','no_value') AND revoked_at IS NULL
+                       ORDER BY at DESC, id DESC""",
+                    (article_key,),
+                ).fetchall()
+            if active_rows:
+                ts_rev = _now()
+                revoked_count += db.execute(
+                    """UPDATE feedback_records SET revoked_at=?, updated_at=?
+                       WHERE article_key=? AND verdict IN ('irrelevant','no_value') AND revoked_at IS NULL""",
+                    (ts_rev, ts_rev, article_key),
+                ).rowcount
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "reading_evaluations" in tables:
+                db.execute(
+                    "DELETE FROM reading_evaluations WHERE article_key=? AND rating='no_value'",
+                    (article_key,),
+                )
+        if revoked_count > 0 and active_rows:
+            verdict_to_reverse = active_rows[0]["verdict"]
+            bd = json.loads(row["score_breakdown_json"] or "{}") if "score_breakdown_json" in row.keys() else {}
+            topic_branch = identity.get("topic_branch") or str(bd.get("topic_branch") or "").strip()
+            concepts = identity.get("concepts") or bd.get("concepts") or None
+            taste_res = self.taste.reverse_feedback(
+                domain=row["domain"],
+                topic=topic_branch or row["domain"],
+                topic_branch=topic_branch,
+                title=row["title"],
+                summary=row["summary"],
+                signal_type=row["signal_type"],
+                verdict=verdict_to_reverse,
+                concepts=concepts,
+                visibility="public_source",
+            )
+            effect = taste_res.get("last_effect", "")
+        else:
+            taste_res = self.taste.current()
+            effect = "该信号未被标记剔除，无需回滚权重"
+        return {
+            "cluster_id": cluster_id,
+            "restored": True,
+            "taste_revision": taste_res["revision"],
+            "effect": effect,
+        }
 
     def _anchor_and_publish_l2(
         self,
@@ -1279,7 +1570,7 @@ class BriefingService:
                     "already_kept": True,
                 }
             primary = db.execute(
-                """SELECT c.*, f.brief_json FROM signal_cluster_members m
+                """SELECT c.*, f.brief_json, f.score_json FROM signal_cluster_members m
                    JOIN feed_candidates c ON c.id=m.candidate_id
                    LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
                    WHERE m.cluster_id=? ORDER BY m.is_primary DESC LIMIT 1""",
@@ -1288,6 +1579,17 @@ class BriefingService:
 
         url = primary["url"] if primary else ""
         brief = json.loads(primary["brief_json"]) if primary and primary["brief_json"] else {}
+        score_meta = json.loads(primary["score_json"]) if primary and primary["score_json"] else {}
+        bd = json.loads(row["score_breakdown_json"] or "{}") if "score_breakdown_json" in row.keys() else {}
+        topic_branch = str(bd.get("topic_branch") or score_meta.get("topic_branch") or brief.get("topic_branch") or "").strip()
+        concepts = [
+            str(c).strip()
+            for c in (brief.get("concepts") or bd.get("concepts") or [])
+            if str(c).strip()
+        ]
+        article_key = canonical_article_key(
+            url=url, target_type="signal_cluster", target_id=cluster_id, visibility="public_source"
+        )
         raw_excerpt = (primary["excerpt"] if primary else "") or row["summary"]
         key_points = [str(p).strip() for p in (brief.get("key_points") or []) if str(p).strip()]
         item, page = self._anchor_and_publish_l2(
@@ -1306,25 +1608,40 @@ class BriefingService:
             request_id=request_id or f"keep-signal:{cluster_id}",
         )
         with self.workspace.connection(write=True) as db:
+            sibling_ids = self._sibling_cluster_ids(db, cluster_id)
+            ph = ",".join("?" for _ in sibling_ids)
             db.execute(
-                "UPDATE signal_clusters SET kept_item_id=?, updated_at=? WHERE id=?",
-                (item["id"], _now(), cluster_id),
+                f"UPDATE signal_clusters SET kept_item_id=?, updated_at=? WHERE id IN ({ph})",
+                (item["id"], _now(), *sibling_ids),
             )
         self.usage.record_event(
             target_type="signal_cluster",
             target_id=cluster_id,
             release_id=row["day"],
             action="kept_to_vault",
+            visibility="public_source",
+            meta={
+                "article_key": article_key,
+                "domain": row["domain"],
+                "topic_branch": topic_branch,
+                "title": row["title"],
+                "concepts": concepts,
+            },
         )
-        self.taste.apply_signal_feedback(
-            domain=row["domain"],
-            topic=row["domain"],
-            title=row["title"],
-            summary=row["summary"],
-            signal_type=row["signal_type"],
-            verdict="kept_to_vault",
-            weight=0.8,
-        )
+        existing_eval = self.usage.get_reading_evaluation("signal_cluster", cluster_id)
+        if existing_eval is None:
+            self.taste.apply_signal_feedback(
+                domain=row["domain"],
+                topic=topic_branch or row["domain"],
+                topic_branch=topic_branch,
+                title=row["title"],
+                summary=row["summary"],
+                signal_type=row["signal_type"],
+                verdict="kept_to_vault",
+                weight=0.8,
+                concepts=concepts or None,
+                visibility="public_source",
+            )
         return {
             "cluster_id": cluster_id,
             "item": item,
@@ -1393,6 +1710,15 @@ class BriefingService:
         why_you = str(score_meta.get("why_you") or brief.get("why_you") or f"来自知识源「{row['source_title']}」").strip()
         metrics = [str(m).strip() for m in (score_meta.get("metrics") or brief.get("metrics") or []) if str(m).strip()]
         signal_type = str(score_meta.get("signal_type") or brief.get("signal_type") or "trend")
+        topic_branch = str(score_meta.get("topic_branch") or brief.get("topic_branch") or "").strip()
+        concepts = [
+            str(c).strip()
+            for c in (score_meta.get("concepts") or brief.get("concepts") or [])
+            if str(c).strip()
+        ]
+        article_key = canonical_article_key(
+            url=row["url"] or "", target_type="candidate", target_id=candidate_id, visibility="public_source"
+        )
         day = self._local_day()
 
         item, page = self._anchor_and_publish_l2(
@@ -1415,16 +1741,29 @@ class BriefingService:
             target_id=candidate_id,
             release_id=day,
             action="kept_to_vault",
+            visibility="public_source",
+            meta={
+                "article_key": article_key,
+                "domain": row["domain"],
+                "topic_branch": topic_branch,
+                "title": title,
+                "concepts": concepts,
+            },
         )
-        self.taste.apply_signal_feedback(
-            domain=row["domain"],
-            topic=row["domain"],
-            title=title,
-            summary=summary,
-            signal_type=signal_type,
-            verdict="kept_to_vault",
-            weight=0.8,
-        )
+        existing_eval = self.usage.get_reading_evaluation("candidate", candidate_id)
+        if existing_eval is None:
+            self.taste.apply_signal_feedback(
+                domain=row["domain"],
+                topic=topic_branch or row["domain"],
+                topic_branch=topic_branch,
+                title=title,
+                summary=summary,
+                signal_type=signal_type,
+                verdict="kept_to_vault",
+                weight=0.8,
+                concepts=concepts or None,
+                visibility="public_source",
+            )
         return {
             "cluster_id": None,
             "item": item,
@@ -1483,6 +1822,9 @@ class BriefingService:
             generated_body=generated_body,
             generated_title=draft_title,
         )
+        bd = json.loads(row["score_breakdown_json"] or "{}") if row and "score_breakdown_json" in row.keys() else {}
+        topic_branch = str(bd.get("topic_branch") or "").strip()
+        concepts = [str(c).strip() for c in (bd.get("concepts") or []) if str(c).strip()]
         if page and page.get("id"):
             self.usage.record_event(
                 target_type="knowledge_page",
@@ -1490,6 +1832,13 @@ class BriefingService:
                 release_id=page["revision_id"],
                 action="cited_in_output",
                 context_ref=out["output"]["id"],
+                visibility="public_source",
+                meta={
+                    "domain": row["domain"] if row else item.get("domain", ""),
+                    "topic_branch": topic_branch,
+                    "title": draft_title,
+                    "concepts": concepts,
+                },
             )
         self.usage.record_event(
             target_type="signal_cluster",
@@ -1497,15 +1846,25 @@ class BriefingService:
             release_id=row["day"] if row else _now()[:10],
             action="cited_in_output",
             context_ref=out["output"]["id"],
+            visibility="public_source",
+            meta={
+                "domain": row["domain"] if row else item.get("domain", ""),
+                "topic_branch": topic_branch,
+                "title": draft_title,
+                "concepts": concepts,
+            },
         )
         self.taste.apply_signal_feedback(
             domain=row["domain"] if row else item.get("domain", ""),
-            topic=row["domain"] if row else item.get("domain", ""),
+            topic=topic_branch or (row["domain"] if row else item.get("domain", "")),
+            topic_branch=topic_branch,
             title=draft_title,
             summary=row["summary"] if row else item.get("summary", ""),
             signal_type=row["signal_type"] if row else "",
             verdict="cited_in_output",
             weight=1.0,
+            concepts=concepts or None,
+            visibility="public_source",
         )
         return {
             "output": out["output"],
@@ -1516,14 +1875,18 @@ class BriefingService:
     def record_citation(
         self, *, target_type: str, target_id: str, output_id: str
     ) -> dict[str, Any]:
-        """工坊编辑器插入智库/信号引用时回写 +1.0 学习权重。"""
+        """工坊编辑器插入智库/信号引用时回写 +1.0 学习权重（严格遵守 P01 隐私隔离）。"""
         if target_type not in ("knowledge_page", "signal_cluster"):
             raise WorkspaceError("引用目标类型无效", 422)
         domain = ""
+        topic_branch = ""
         title = target_id
         release_id = target_id
         signal_type = ""
         summary_text = ""
+        concepts: list[str] = []
+        visibility = "public_source"
+        article_key = ""
         with self.workspace.connection() as db:
             if target_type == "knowledge_page":
                 row = db.execute(
@@ -1536,28 +1899,68 @@ class BriefingService:
                     title = meta.get("title", target_id)
                     summary_text = str(meta.get("conditions", ""))[:160]
                     release_id = row["revision_id"]
+                try:
+                    ident = self.usage.resolve_article_identity("knowledge_page", target_id, connection=db)
+                    visibility = ident["visibility"]
+                    topic_branch = ident["topic_branch"]
+                    signal_type = ident["signal_type"]
+                    concepts = ident["concepts"]
+                    article_key = ident["article_key"]
+                except WorkspaceError:
+                    visibility = "local_only"
             else:
-                row = db.execute("SELECT day, domain, title, summary, signal_type FROM signal_clusters WHERE id=?", (target_id,)).fetchone()
+                row = db.execute(
+                    "SELECT day, domain, title, summary, signal_type, score_breakdown_json FROM signal_clusters WHERE id=?",
+                    (target_id,),
+                ).fetchone()
                 if row:
                     domain = row["domain"]
                     title = row["title"]
                     summary_text = str(row["summary"] or "")[:160]
                     signal_type = row["signal_type"] or ""
                     release_id = row["day"]
+                    bd = json.loads(row["score_breakdown_json"] or "{}") if "score_breakdown_json" in row.keys() else {}
+                    topic_branch = str(bd.get("topic_branch") or "").strip()
+                    concepts = [str(c).strip() for c in (bd.get("concepts") or []) if str(c).strip()]
+                try:
+                    ident = self.usage.resolve_article_identity("signal_cluster", target_id, connection=db)
+                    article_key = ident["article_key"]
+                    if not topic_branch:
+                        topic_branch = ident["topic_branch"]
+                    if not concepts:
+                        concepts = ident["concepts"]
+                except WorkspaceError:
+                    pass
+
         self.usage.record_event(
             target_type=target_type,
             target_id=target_id,
             release_id=release_id,
             action="cited_in_output",
             context_ref=output_id or None,
+            visibility=visibility,
+            meta=(
+                {
+                    "article_key": article_key,
+                    "domain": domain,
+                    "topic_branch": topic_branch,
+                    "title": title,
+                    "concepts": concepts,
+                }
+                if visibility == "public_source"
+                else {"article_key": article_key}
+            ),
         )
         taste_res = self.taste.apply_signal_feedback(
             domain=domain,
-            topic=domain,
-            title=title,
-            summary=summary_text,
+            topic=topic_branch or domain,
+            topic_branch=topic_branch,
+            title=title if visibility == "public_source" else "",
+            summary=summary_text if visibility == "public_source" else "",
             signal_type=signal_type,
             verdict="cited_in_output",
             weight=1.0,
+            concepts=concepts or None,
+            visibility=visibility,
         )
         return {"recorded": True, "taste_revision": taste_res["revision"]}

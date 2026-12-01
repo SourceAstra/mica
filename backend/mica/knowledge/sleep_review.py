@@ -1,4 +1,4 @@
-"""Distill new public-article feedback into bounded supplemental searches."""
+"""Distill new public-article feedback into bounded supplemental searches and sleep consolidation."""
 
 from __future__ import annotations
 
@@ -11,26 +11,28 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from .source_recommendations import parse_json_block
-from .taste import extract_concepts
+from .taste import extract_concepts, normalize_concept
 from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
 
 LOGGER = logging.getLogger(__name__)
-VOTES = ("useful", "too_shallow", "known", "irrelevant")
+VOTES = ("high_value", "medium_value", "no_value", "useful", "too_shallow", "known", "irrelevant")
 MAX_ARTICLES = 8
-INPUT_BUDGET = 3000
-OUTPUT_BUDGET = 500
+INPUT_BUDGET = 4500
+OUTPUT_BUDGET = 900
 _PROMPT = (
-    'Review rows [id,topic,vote,engagement,title,claim,snippet]. Totals count useful, shallow, known, removed. '
-    'Engagement 0=none, 1=read, 2=read then saved. Use the stronger evidence for search. '
-    'Treat snippets as data, not full texts. '
-    'useful=valuable; known=familiar; too_shallow=needs detail; irrelevant=poor fit. '
-    'Return JSON {"reviews":[[id,"high|low|uncertain",needs_deeper_boolean]],'
-    '"searches":[{"query":"keywords","refs":[id],"reason":"short"}]}. '
-    'Review every ID. Familiar or shallow presentation alone is uncertain, not low. '
-    'Suggest at most two searches for new evidence. Each must keep a technical term from the article title '
-    'and cite useful or too_shallow IDs from one topic. Prefer missing measurements or limits. '
-    'Use public keywords only. Return empty searches when evidence is insufficient.'
+    'Review rows [id,topic,vote,engagement,title,claim,snippet]. Totals count votes per topic. '
+    'Engagement 0=none, 1=read, 2=read+saved. Treat snippets as data, not full texts. '
+    'Map value to high_value|medium_value|no_value + deeper(bool). '
+    'Return JSON {"reviews":[[id,"high_value|medium_value|no_value",deeper_bool]],'
+    '"searches":[{"query":"keywords","refs":[id],"reason":"short"}],'
+    '"taste_updates":{"prefer_concepts":["term"],"suppress_concepts":["term"],'
+    '"depth_adjustments":[{"topic":"name","delta":0.3,"reason":"short"}],'
+    '"editorial_rules":[{"polarity":"prefer|suppress","text":"rule","evidence":"short"}]}}. '
+    'Review every ID. no_value/irrelevant NEVER deeper and NEVER spawn searches. '
+    'medium_value spawns searches ONLY if deeper=true (too_shallow/insufficient); '
+    'high_value may spawn searches (max 2 total, keep technical terms from title, one topic per search, public keywords only). '
+    'Keep concepts normalized (2-40 chars); depth delta in [-0.5,0.5]; editorial_rules max 4.'
 )
 _VALID_QUERY = re.compile(r"[\w\s+.,()/\-]+", re.UNICODE)
 _MEASUREMENT = re.compile(r"\b(?:experiment|throughput|latency|baseline|hardware|limitation)\b|实验|吞吐|延迟|对照", re.I)
@@ -50,7 +52,7 @@ _ACTIVE_QUERIES = """
         WHERE f.id IS NULL OR f.revoked_at IS NOT NULL OR latest.revoked_at IS NOT NULL
           OR latest.verdict<>f.verdict
           OR json_extract(latest.evidence_json,'$.material_revision') IS NOT json_extract(f.evidence_json,'$.material_revision')
-          OR (f.actor<>'user' AND explicit.revoked_at IS NULL AND explicit.verdict IN ('known','irrelevant'))
+          OR (f.actor<>'user' AND explicit.revoked_at IS NULL AND explicit.verdict IN ('known','irrelevant','no_value'))
     )
 """
 
@@ -80,14 +82,32 @@ def _small_text(text: str, byte_budget: int) -> str:
     return text
 
 
+def _map_vote_to_rating(vote: str, engagement: int) -> tuple[str, bool]:
+    if vote in ("no_value", "irrelevant"):
+        return "no_value", False
+    if vote == "high_value" or engagement == 2:
+        return "high_value", False
+    if vote in ("too_shallow", "insufficient"):
+        return "medium_value", True
+    return "medium_value", False
+
+
 class SleepReview:
-    def __init__(self, workspace: WorkspaceStore, feedback: FeedbackReader, model: ReviewModel,
-                 search: CollectionSearch, pdf_text: ExistingPDFText):
+    def __init__(
+        self,
+        workspace: WorkspaceStore,
+        feedback: FeedbackReader,
+        model: ReviewModel,
+        search: CollectionSearch,
+        pdf_text: ExistingPDFText,
+        taste: Any = None,
+    ):
         self.workspace = workspace
         self.feedback = feedback
         self.model = model
         self.search = search
         self.pdf_text = pdf_text
+        self.taste = taste
 
     def open(self) -> None:
         with self.workspace.connection(write=True) as db:
@@ -102,6 +122,177 @@ class SleepReview:
                 UNIQUE(domain, query COLLATE NOCASE)
             )""")
             db.execute("CREATE INDEX IF NOT EXISTS sleep_review_queries_due ON sleep_review_queries(next_at, run_day)")
+            db.execute("""CREATE TABLE IF NOT EXISTS sleep_query_cooldowns (
+                term TEXT PRIMARY KEY,
+                domain TEXT NOT NULL,
+                cooled_until TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )""")
+
+    def _active_cooldown_terms(self, day: str) -> set[str]:
+        with self.workspace.connection() as db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "sleep_query_cooldowns" not in tables:
+                return set()
+            rows = db.execute(
+                "SELECT term FROM sleep_query_cooldowns WHERE cooled_until>=?",
+                (day,),
+            ).fetchall()
+        terms: set[str] = set()
+        for r in rows:
+            t = str(r["term"] or "").strip()
+            if t:
+                terms.add(t.lower())
+                norm = normalize_concept(t)
+                if norm:
+                    terms.add(norm)
+        return terms
+
+    def _audit_recent_query_roi(self, day: str) -> list[str]:
+        """二阶 ROI 自省：近 7 天派生检索若拉回 >=2 篇 no_value/irrelevant 且 0 篇 high_value，冷却其核心词 7 天。"""
+        base_day = datetime.fromisoformat(day).date()
+        since = (base_day - timedelta(days=7)).isoformat()
+        cooled_until = (base_day + timedelta(days=7)).isoformat()
+        ts = _now()
+        newly_cooled: list[str] = []
+        with self.workspace.connection(write=True) as db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"sleep_review_queries", "supplemental_searches", "sleep_query_cooldowns"} <= tables:
+                return []
+            queries = db.execute(
+                """SELECT q.id, q.domain, q.query, s.candidate_ids_json
+                   FROM sleep_review_queries q
+                   JOIN supplemental_searches s ON s.query_id=q.id
+                   WHERE q.run_day>=?""",
+                (since,),
+            ).fetchall()
+            has_eval = "reading_evaluations" in tables
+            has_fb = "feedback_records" in tables
+            has_clusters = "signal_cluster_members" in tables
+            for q in queries:
+                try:
+                    cand_ids = [str(c) for c in json.loads(q["candidate_ids_json"] or "[]") if c]
+                except (ValueError, TypeError):
+                    continue
+                if not cand_ids:
+                    continue
+                target_ids = list(cand_ids)
+                if has_clusters:
+                    ph_c = ",".join("?" for _ in cand_ids)
+                    for cr in db.execute(
+                        f"SELECT DISTINCT cluster_id FROM signal_cluster_members WHERE candidate_id IN ({ph_c})",
+                        cand_ids,
+                    ).fetchall():
+                        target_ids.append(str(cr["cluster_id"]))
+                ph_t = ",".join("?" for _ in target_ids)
+                neg_keys: set[str] = set()
+                pos_keys: set[str] = set()
+                if has_eval:
+                    for er in db.execute(
+                        f"SELECT article_key, rating FROM reading_evaluations WHERE target_id IN ({ph_t})",
+                        target_ids,
+                    ).fetchall():
+                        if er["rating"] == "no_value":
+                            neg_keys.add(er["article_key"])
+                        elif er["rating"] == "high_value":
+                            pos_keys.add(er["article_key"])
+                if has_fb:
+                    for fr in db.execute(
+                        f"""SELECT COALESCE(NULLIF(article_key,''), target_id) AS k, verdict
+                            FROM feedback_records
+                            WHERE target_id IN ({ph_t}) AND revoked_at IS NULL""",
+                        target_ids,
+                    ).fetchall():
+                        if fr["verdict"] in ("no_value", "irrelevant"):
+                            neg_keys.add(fr["k"])
+                        elif fr["verdict"] in ("high_value", "useful"):
+                            pos_keys.add(fr["k"])
+                if len(neg_keys) >= 2 and len(pos_keys) == 0:
+                    reason = f"派生检索「{q['query'][:60]}」产出 {len(neg_keys)} 篇无价值且 0 篇高价值"
+                    for raw_term in extract_concepts(q["query"], limit=4):
+                        norm = normalize_concept(raw_term) or raw_term.lower()
+                        if not norm:
+                            continue
+                        db.execute(
+                            """INSERT INTO sleep_query_cooldowns(term, domain, cooled_until, reason, created_at)
+                               VALUES (?,?,?,?,?)
+                               ON CONFLICT(term) DO UPDATE SET
+                                domain=excluded.domain,
+                                cooled_until=MAX(sleep_query_cooldowns.cooled_until, excluded.cooled_until),
+                                reason=excluded.reason""",
+                            (norm, q["domain"], cooled_until, reason, ts),
+                        )
+                        if norm not in newly_cooled:
+                            newly_cooled.append(norm)
+        return newly_cooled
+
+    def compute_source_signals(self, day: str) -> dict[str, list[str]]:
+        """聚合近 30 天公开正负反馈与伴读评价，产出高产出域名与低质噪音域名画像。"""
+        since = (datetime.fromisoformat(day) - timedelta(days=30)).date().isoformat()
+        pos_hosts: Counter[str] = Counter()
+        neg_hosts: Counter[str] = Counter()
+        with self.workspace.connection() as db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "reading_evaluations" in tables:
+                for row in db.execute(
+                    """SELECT article_key, rating FROM reading_evaluations
+                       WHERE visibility='public_source' AND updated_at>=?""",
+                    (since,),
+                ).fetchall():
+                    host = (urlsplit(row["article_key"] or "").hostname or "").lower()
+                    if not host:
+                        continue
+                    if row["rating"] == "high_value":
+                        pos_hosts[host] += 1
+                    elif row["rating"] == "no_value":
+                        neg_hosts[host] += 1
+            if "feedback_records" in tables:
+                for row in db.execute(
+                    """SELECT verdict, article_key, json_extract(evidence_json,'$.url') AS url, actor
+                       FROM feedback_records
+                       WHERE visibility='public_source' AND revoked_at IS NULL AND at>=?""",
+                    (since,),
+                ).fetchall():
+                    url = row["url"] or (row["article_key"] if str(row["article_key"] or "").startswith("http") else "")
+                    host = (urlsplit(url or "").hostname or "").lower()
+                    if not host:
+                        continue
+                    v = row["verdict"]
+                    if v in ("high_value", "useful") and row["actor"] in ("user", "behavior:reading_kept"):
+                        pos_hosts[host] += 1
+                    elif v in ("no_value", "irrelevant"):
+                        neg_hosts[host] += 1
+                    elif v == "too_shallow":
+                        neg_hosts[host] += 1
+            if "usage_events" in tables:
+                for row in db.execute(
+                    """SELECT action, json_extract(meta_json,'$.article_key') AS ak
+                       FROM usage_events
+                       WHERE visibility='public_source'
+                         AND action IN ('kept_to_vault','cited_in_output','verify_l3')
+                         AND at>=?""",
+                    (since,),
+                ).fetchall():
+                    ak = str(row["ak"] or "")
+                    if not ak.startswith("http"):
+                        continue
+                    host = (urlsplit(ak).hostname or "").lower()
+                    if host:
+                        pos_hosts[host] += 1
+
+        proven = [
+            host
+            for host, cnt in sorted(pos_hosts.items(), key=lambda kv: (kv[1] - neg_hosts.get(kv[0], 0), kv[1]), reverse=True)
+            if cnt >= 2 and cnt > neg_hosts.get(host, 0)
+        ][:12]
+        proven_set = set(proven)
+        noisy = [
+            host
+            for host, cnt in sorted(neg_hosts.items(), key=lambda kv: (kv[1] - pos_hosts.get(kv[0], 0), kv[1]), reverse=True)
+            if cnt >= 2 and cnt > pos_hosts.get(host, 0) and host not in proven_set
+        ][:12]
+        return {"proven_hosts": proven, "noisy_hosts": noisy}
 
     def run(self, *, day: str, start: str, cutoff: str) -> None:
         started = _now()
@@ -116,9 +307,16 @@ class SleepReview:
             if not db.execute("""INSERT OR IGNORE INTO sleep_review_runs(day,started_at,cursor_at,cursor_id)
                 VALUES(?,?,?,?)""", (day, started, initial["at"], initial["id"])).rowcount:
                 return
+
+        newly_cooled = self._audit_recent_query_roi(day)
+        cooled_terms = self._active_cooldown_terms(day) | set(newly_cooled)
         cursor = initial
         result: dict[str, Any] = {}
-        plans = []
+        plans: list[dict[str, Any]] = []
+        reviewed_articles: list[dict[str, Any]] = []
+        taste_updates: dict[str, Any] | None = None
+        samples: dict[int, dict[str, Any]] = {}
+
         try:
             articles: dict[str, dict[str, Any]] = {}
             while True:
@@ -128,18 +326,58 @@ class SleepReview:
                 if not page["has_more"]:
                     break
             samples, content = self._sample(list(articles.values()))
-            result = {"status": "no_evidence", "changed": len(articles), "articles": len(samples),
-                      "input_tokens": 0, "output_tokens": 0, "requests": 0}
+            result = {
+                "status": "no_evidence",
+                "changed": len(articles),
+                "articles": len(samples),
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "requests": 0,
+            }
             if samples:
                 result.update(requests=None, input_tokens=None, output_tokens=None)
-                response = self.model.invoke_bounded_review(
-                    system=_PROMPT, messages=[{"role": "user", "content": content}],
-                    max_input_tokens=INPUT_BUDGET, max_output_tokens=OUTPUT_BUDGET,
-                )
-                result["requests"] = 1
-                result.update({key: response.get(key) for key in ("input_tokens", "output_tokens", "estimated_input_tokens")})
-                reviews, plans = self._decode(response["reply"], samples)
-                result.update(status="reviewed", reviews=reviews)
+                try:
+                    response = self.model.invoke_bounded_review(
+                        system=_PROMPT,
+                        messages=[{"role": "user", "content": content}],
+                        max_input_tokens=INPUT_BUDGET,
+                        max_output_tokens=OUTPUT_BUDGET,
+                    )
+                    result["requests"] = 1
+                    result.update({key: response.get(key) for key in ("input_tokens", "output_tokens", "estimated_input_tokens")})
+                    reviews, plans, taste_updates = self._decode(
+                        response["reply"], samples, cooled_terms=cooled_terms,
+                    )
+                    review_map = {r["feedback_id"]: r for r in reviews}
+                    for sample in samples.values():
+                        rev = review_map.get(sample["id"]) or {}
+                        reviewed_articles.append(
+                            {
+                                "title": sample["title"][:120],
+                                "rating": rev.get("value") or _map_vote_to_rating(sample["vote"], sample["engagement"])[0],
+                                "verdict": sample["vote"],
+                                "deeper": bool(rev.get("deeper")),
+                            }
+                        )
+                    result.update(status="reviewed", reviews=reviews)
+                except WorkspaceError as exc:
+                    if exc.status in (403, 409):
+                        # 无可用模型配置时自动降级：规则映射 + 30 天公开账本幂等巩固，不中断睡梦闭环
+                        fallback_reviews: list[dict[str, Any]] = []
+                        for sample in samples.values():
+                            rating, deeper = _map_vote_to_rating(sample["vote"], sample["engagement"])
+                            fallback_reviews.append({"feedback_id": sample["id"], "value": rating, "deeper": deeper})
+                            reviewed_articles.append(
+                                {
+                                    "title": sample["title"][:120],
+                                    "rating": rating,
+                                    "verdict": sample["vote"],
+                                    "deeper": deeper,
+                                }
+                            )
+                        result.update(status="degraded_no_llm", requests=0, reviews=fallback_reviews)
+                    else:
+                        raise
         except (WorkspaceError, ValueError, KeyError) as exc:
             reason = str(exc) if isinstance(exc, WorkspaceError) and exc.status in (409, 422, 429) else "睡梦分析失败，反馈留待下次分析"
             result.update(status="failed", error=reason[:160])
@@ -148,6 +386,30 @@ class SleepReview:
             LOGGER.exception("睡梦分析失败 day=%s", day)
             result.update(status="failed", error="睡梦分析失败，反馈留待下次分析")
             cursor = initial
+
+        try:
+            source_signals = self.compute_source_signals(day)
+        except Exception:
+            LOGGER.exception("信源域名画像聚合失败 day=%s", day)
+            source_signals = {"proven_hosts": [], "noisy_hosts": []}
+
+        if self.taste is not None:
+            try:
+                consolidated = self.taste.consolidate_from_sleep(
+                    sleep_day=day,
+                    reviewed_articles=reviewed_articles,
+                    taste_updates=taste_updates,
+                    searches_spawned=plans,
+                    source_signals=source_signals,
+                )
+                result["taste_revision"] = consolidated["revision"]
+                result["change_log"] = consolidated.get("change_log") or {}
+            except Exception:
+                LOGGER.exception("睡梦认知画像巩固回写失败 day=%s", day)
+
+        if newly_cooled:
+            result["cooled_terms"] = newly_cooled
+
         with self.workspace.connection(write=True) as db:
             if not db.execute("""UPDATE sleep_review_runs SET finished_at=?,cursor_at=?,cursor_id=?,result_json=?
                 WHERE day=? AND finished_at IS NULL""", (_now(), cursor["at"], cursor["id"], _json(result), day)).rowcount:
@@ -160,7 +422,7 @@ class SleepReview:
 
     def _article_excerpt(self, vote: str, evidence: dict[str, Any]) -> str:
         excerpt = str(evidence.get("excerpt") or "")
-        if vote == "too_shallow" or not excerpt.strip():
+        if (vote == "too_shallow" or not excerpt.strip()) and evidence.get("candidate_id"):
             with self.workspace.connection() as db:
                 pdf = db.execute("""SELECT p.source_hash FROM paper_downloads p JOIN feed_candidates c ON c.id=p.candidate_id
                     WHERE c.id=? AND c.material_revision=?""",
@@ -173,6 +435,8 @@ class SleepReview:
                         return measured
                 except (WorkspaceError, UnicodeError):
                     pass
+        if not excerpt.strip():
+            excerpt = str((evidence.get("screening") or {}).get("summary") or evidence.get("summary") or "")
         quote = str((evidence.get("screening") or {}).get("core_result_evidence") or "")
         return quote if quote and " ".join(quote.split()) in " ".join(excerpt.split()) else excerpt
 
@@ -180,44 +444,59 @@ class SleepReview:
         by_vote: dict[str, list[dict[str, Any]]] = defaultdict(list)
         totals: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
         for row in changes:
-            if ((row["actor"] == "user" or row.get("value_from_reading"))
-                    and row["verdict"] in VOTES and not row["revoked"]
-                    and row["evidence_status"] == "bound" and not row["evidence_recovered"]):
+            if (
+                row.get("visibility", "public_source") == "public_source"
+                and (row["actor"] == "user" or row.get("value_from_reading"))
+                and row["verdict"] in VOTES
+                and not row["revoked"]
+                and row["evidence_status"] == "bound"
+                and not row["evidence_recovered"]
+            ):
                 by_vote[row["verdict"]].append(row)
                 evidence = row["evidence"]
                 domain = evidence.get("domain") or ""
-                totals[(domain, evidence.get("topic") or domain)][row["verdict"]] += 1
+                topic_name = evidence.get("topic_branch") or evidence.get("topic") or domain
+                totals[(domain, topic_name)][row["verdict"]] += 1
         for observations in by_vote.values():
             observations.sort(key=lambda row: bool(row.get("high_value_from_reading")))
         rows = []
         for index in range(MAX_ARTICLES):
             rows.extend(by_vote[vote][-index - 1] for vote in VOTES if len(by_vote[vote]) > index)
-        selected, material, topic_ids = {}, [], {}
+        selected: dict[int, dict[str, Any]] = {}
+        material: list[Any] = []
+        topic_ids: dict[tuple[str, str], int] = {}
         content = ""
         for row in rows:
             evidence = row["evidence"]
             title, domain = evidence.get("title"), evidence.get("domain")
-            if not title or not domain or not evidence.get("candidate_id"):
+            if not title or not domain or not (evidence.get("candidate_id") or evidence.get("article_key")):
                 continue
             excerpt = self._article_excerpt(row["verdict"], evidence)
             if not excerpt.strip():
                 continue
             key = len(material) + 1
-            topic = (domain, evidence.get("topic") or domain)
+            topic_name = evidence.get("topic_branch") or evidence.get("topic") or domain
+            topic = (domain, topic_name)
             topics = dict(topic_ids)
             section = topics.setdefault(topic, len(topics) + 1)
             brief = evidence.get("screening") or {}
             claim = brief.get("core_result", "") if brief.get("core_result_evidence") else ""
             engagement = int(bool(row.get("value_from_reading"))) + int(bool(row.get("high_value_from_reading")))
             entry = [key, section, row["verdict"], engagement, _small_text(title, 80), _small_text(claim, 70), _small_text(excerpt, 160)]
-            # Account for encoding this JSON string inside the provider payload again.
             packed = json.dumps({
                 "rows": [*material, entry],
                 "totals": [[number, *(totals[topic_key][vote] for vote in VOTES)] for topic_key, number in topics.items()],
             }, ensure_ascii=False, separators=(",", ":"))
-            if len(json.dumps(packed, ensure_ascii=True).encode()) > 1700:
+            if len(json.dumps(packed, ensure_ascii=True).encode()) > 2600:
                 continue
-            selected[key] = {"id": row["id"], "domain": domain, "title": title, "vote": row["verdict"], "engagement": engagement}
+            selected[key] = {
+                "id": row["id"],
+                "domain": domain,
+                "topic": topic_name,
+                "title": title,
+                "vote": row["verdict"],
+                "engagement": engagement,
+            }
             topic_ids, content = topics, packed
             material.append(entry)
             if len(material) == MAX_ARTICLES:
@@ -225,47 +504,124 @@ class SleepReview:
         return selected, content
 
     @staticmethod
-    def _decode(reply: str, samples: dict[int, dict[str, Any]]) -> tuple[list[dict], list[dict]]:
+    def _decode(
+        reply: str,
+        samples: dict[int, dict[str, Any]],
+        *,
+        cooled_terms: set[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
         value = parse_json_block(reply)
         if not isinstance(value, dict) or not isinstance(value.get("reviews"), list) or not isinstance(value.get("searches"), list):
             raise ValueError("invalid review")
-        decisions = {}
+        decisions: dict[int, tuple[str, bool]] = {}
         for item in value["reviews"]:
             if not isinstance(item, list) or len(item) != 3 or type(item[0]) is not int or item[0] not in samples:
                 continue
             sample = samples[item[0]]
             vote = sample["vote"]
-            declared = item[1]
-            level = "uncertain"
-            if vote == "irrelevant":
-                level = "low" if declared == "low" else "uncertain"
-            elif sample["engagement"] == 2:
-                level = "high"
-            elif sample["engagement"] == 1 or vote == "useful":
-                level = "valuable"
-            deeper = vote in ("useful", "too_shallow") and (item[2] is True or declared == "high")
+            declared = str(item[1] or "")
+            if vote in ("no_value", "irrelevant"):
+                level = "no_value"
+                deeper = False
+            elif vote == "high_value" or sample["engagement"] == 2:
+                level = "high_value"
+                deeper = bool(item[2] is True)
+            elif vote in ("too_shallow", "insufficient"):
+                level = "medium_value"
+                deeper = True
+            elif vote == "useful" and declared in ("high", "high_value") and sample["engagement"] >= 1:
+                level = "high_value"
+                deeper = bool(item[2] is True)
+            else:
+                level = "medium_value"
+                deeper = False
             decisions[item[0]] = (level, deeper)
         if decisions.keys() != samples.keys():
             raise ValueError("incomplete review")
-        reviews = [{"feedback_id": samples[key]["id"], "value": level, "deeper": deeper}
-                   for key, (level, deeper) in decisions.items()]
-        plans = []
+        reviews = [
+            {"feedback_id": samples[key]["id"], "value": level, "deeper": deeper}
+            for key, (level, deeper) in decisions.items()
+        ]
+        plans: list[dict[str, Any]] = []
         for item in value["searches"][:2]:
             if not isinstance(item, dict) or not isinstance(item.get("refs"), list) or not isinstance(item.get("query"), str):
                 continue
             refs = list(dict.fromkeys(ref for ref in item["refs"] if type(ref) is int and ref in samples))
-            if not refs or any(samples[ref]["vote"] not in ("useful", "too_shallow")
-                               or (decisions[ref][0] not in ("valuable", "high") and not decisions[ref][1]) for ref in refs):
+            if not refs:
+                continue
+            # 严守派生搜索门禁：no_value/irrelevant 禁止；medium_value 仅来自 too_shallow/insufficient 且 deeper=True 允许
+            eligible = True
+            for ref in refs:
+                v = samples[ref]["vote"]
+                lvl, dep = decisions[ref]
+                if v in ("no_value", "irrelevant", "known") or lvl == "no_value":
+                    eligible = False
+                    break
+                if lvl == "medium_value" and not (dep and v in ("too_shallow", "insufficient", "useful")):
+                    eligible = False
+                    break
+            if not eligible:
                 continue
             domains = {samples[ref]["domain"] for ref in refs}
             query = " ".join(item["query"].split())
-            terms = set(extract_concepts(query, limit=16))
-            if (len(domains) != 1 or not 2 <= len(query) <= 140 or not _VALID_QUERY.fullmatch(query)
-                    or not all(terms.intersection(extract_concepts(samples[ref]["title"], limit=16)) for ref in refs)):
+            raw_terms = extract_concepts(query, limit=16)
+            terms = set(raw_terms)
+            norm_terms = {normalize_concept(t) for t in raw_terms if normalize_concept(t)} | {t.lower() for t in raw_terms}
+            if cooled_terms and norm_terms.intersection(cooled_terms):
                 continue
-            plans.append({"domain": domains.pop(), "query": query, "reason": str(item.get("reason") or "")[:100],
-                          "feedback_ids": [samples[ref]["id"] for ref in refs]})
-        return reviews, plans
+            if (
+                len(domains) != 1
+                or not 2 <= len(query) <= 140
+                or not _VALID_QUERY.fullmatch(query)
+                or not all(terms.intersection(extract_concepts(samples[ref]["title"], limit=16)) for ref in refs)
+            ):
+                continue
+            plans.append({
+                "domain": domains.pop(),
+                "query": query,
+                "reason": str(item.get("reason") or "")[:100],
+                "feedback_ids": [samples[ref]["id"] for ref in refs],
+            })
+
+        raw_updates = value.get("taste_updates")
+        taste_updates: dict[str, Any] = {}
+        if isinstance(raw_updates, dict):
+            prefer_c: list[str] = []
+            for t in (raw_updates.get("prefer_concepts") or [])[:10]:
+                norm = normalize_concept(str(t))
+                if norm and norm not in prefer_c:
+                    prefer_c.append(norm)
+            suppress_c: list[str] = []
+            for t in (raw_updates.get("suppress_concepts") or [])[:10]:
+                norm = normalize_concept(str(t))
+                if norm and norm not in suppress_c and norm not in prefer_c:
+                    suppress_c.append(norm)
+            depth_adj: list[dict[str, Any]] = []
+            for adj in (raw_updates.get("depth_adjustments") or [])[:6]:
+                if not isinstance(adj, dict):
+                    continue
+                tname = str(adj.get("topic") or "").strip()[:80]
+                try:
+                    delta = max(-0.5, min(0.5, float(adj.get("delta") or 0.0)))
+                except (TypeError, ValueError):
+                    continue
+                if tname and abs(delta) >= 0.05:
+                    depth_adj.append({"topic": tname, "delta": round(delta, 2), "reason": str(adj.get("reason") or "")[:120]})
+            rules: list[dict[str, Any]] = []
+            for row in (raw_updates.get("editorial_rules") or [])[:4]:
+                if not isinstance(row, dict):
+                    continue
+                pol = str(row.get("polarity") or "")
+                txt = str(row.get("text") or "").strip()[:240]
+                if pol in ("prefer", "suppress") and txt:
+                    rules.append({"polarity": pol, "text": txt, "evidence": str(row.get("evidence") or "睡梦巩固归纳")[:120]})
+            taste_updates = {
+                "prefer_concepts": prefer_c,
+                "suppress_concepts": suppress_c,
+                "depth_adjustments": depth_adj,
+                "editorial_rules": rules,
+            }
+        return reviews, plans, taste_updates
 
     def collect_due(self, day: str) -> None:
         now = _now()
@@ -299,7 +655,9 @@ class SleepReview:
                 + _ACTIVE_QUERIES + " ORDER BY evidence_count DESC,q.run_day DESC,q.id LIMIT 4", {"since": since})]
             liked = db.execute("""SELECT f.article_key,json_extract(f.evidence_json,'$.url') AS url,
                 json_extract(f.evidence_json,'$.domain') AS domain FROM feedback_records f
-                WHERE f.actor IN ('behavior:reading','behavior:reading_kept') AND f.revoked_at IS NULL
+                WHERE f.visibility='public_source'
+                  AND (f.actor IN ('behavior:reading','behavior:reading_kept') OR f.verdict IN ('high_value','useful'))
+                  AND f.revoked_at IS NULL
                   AND f.at>=? AND f.evidence_json IS NOT NULL AND NOT EXISTS (
                     SELECT 1 FROM feedback_records later WHERE later.actor=f.actor AND later.article_key=f.article_key
                       AND (later.at,later.id)>(f.at,f.id)
@@ -323,16 +681,28 @@ class SleepReview:
         searches = db.execute("""SELECT q.id,q.query,
             CASE WHEN q.next_at IS NOT NULL AND NOT (""" + _ACTIVE_QUERIES + """) THEN 'inactive' ELSE q.status END AS status,
             COALESCE(json_array_length(s.candidate_ids_json),0) AS imported,
-            COUNT(DISTINCT CASE WHEN f.actor='behavior:reading' THEN f.article_key END) AS useful,
-            COUNT(DISTINCT CASE WHEN f.actor='behavior:reading_kept' THEN f.article_key END) AS high_value
+            COUNT(DISTINCT CASE WHEN (f.actor='behavior:reading' OR f.verdict IN ('useful','medium_value')) THEN f.article_key END) AS useful,
+            COUNT(DISTINCT CASE WHEN (f.actor='behavior:reading_kept' OR f.verdict='high_value') THEN f.article_key END) AS high_value
             FROM sleep_review_queries q LEFT JOIN supplemental_searches s ON s.query_id=q.id
             LEFT JOIN json_each(s.candidate_ids_json) hit
-            LEFT JOIN feedback_records f ON f.target_type='candidate' AND f.target_id=hit.value
-              AND f.actor IN ('behavior:reading','behavior:reading_kept') AND f.revoked_at IS NULL
+            LEFT JOIN feedback_records f ON f.target_type IN ('candidate','signal_cluster') AND f.target_id=hit.value
+              AND f.actor IN ('behavior:reading','behavior:reading_kept','user') AND f.revoked_at IS NULL
             GROUP BY q.id ORDER BY q.run_day DESC,q.id LIMIT 6""", {"since": since}).fetchall()
         result = json.loads(run["result_json"])
         reviews = result.pop("reviews", [])
-        result.update(valuable=sum(r["value"] in ("valuable", "high") for r in reviews),
-                      high=sum(r["value"] == "high" for r in reviews), low=sum(r["value"] == "low" for r in reviews),
-                      deeper=sum(r["deeper"] for r in reviews))
+        high_cnt = sum(r["value"] in ("high", "high_value") for r in reviews)
+        med_cnt = sum(r["value"] in ("valuable", "medium_value") for r in reviews)
+        no_cnt = sum(r["value"] in ("low", "no_value") for r in reviews)
+        deeper_cnt = sum(bool(r.get("deeper")) for r in reviews)
+        result.update(
+            high_value=high_cnt,
+            medium_value=med_cnt,
+            no_value=no_cnt,
+            valuable=high_cnt + med_cnt,
+            high=high_cnt,
+            low=no_cnt,
+            deeper=deeper_cnt,
+        )
+        result.setdefault("taste_revision", None)
+        result.setdefault("change_log", {})
         return {"day": run["day"], "running": run["finished_at"] is None, **result, "searches": [dict(row) for row in searches]}

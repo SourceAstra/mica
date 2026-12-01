@@ -1808,6 +1808,11 @@ body.mica-workspace-body.theme-light {
   border-color: var(--green);
   background: var(--soft);
 }
+.studio-bubble.studio-revise-card {
+  border-color: var(--green);
+  background: var(--surface);
+  gap: 8px;
+}
 .studio-bubble pre {
   margin: 0;
   white-space: pre-wrap;
@@ -2217,6 +2222,18 @@ body.mica-workspace-body.theme-light {
   color: var(--muted);
   text-transform: uppercase;
   letter-spacing: 0.05em;
+}
+.md-math-block {
+  margin: 12px 0;
+  padding: 6px 8px;
+  overflow-x: auto;
+  text-align: center;
+}
+.md-math-block .katex-display {
+  margin: 0;
+}
+.md-math-inline .katex {
+  font-size: 1.04em;
 }
 .md-quote {
   margin: 10px 0;

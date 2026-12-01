@@ -150,7 +150,7 @@ class DocumentReaderService:
         message: str = "",
         preset: str = "",
         active_profile: dict[str, Any] | None = None,
-    ) -> tuple[str, str, list[dict[str, str]], bool]:
+    ) -> tuple[str, str, list[dict[str, str]], bool, dict[str, Any]]:
         if target_type not in ("candidate", "item", "knowledge_page"):
             raise WorkspaceError("伴读目标类型无效", 422)
         user_display = message.strip()
@@ -188,7 +188,7 @@ class DocumentReaderService:
             if m["role"] in ("user", "assistant")
         ]
         messages.append({"role": "user", "content": prompt_text})
-        return user_display, system_prompt, messages, has_local_only
+        return user_display, system_prompt, messages, has_local_only, ctx
 
     def _save_chat_turn(
         self,
@@ -246,7 +246,7 @@ class DocumentReaderService:
         model_uid: str = "",
         active_profile: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        user_display, system_prompt, messages, has_local_only = self._prepare_ask(
+        user_display, system_prompt, messages, has_local_only, ctx = self._prepare_ask(
             target_type, target_id, message=message, preset=preset, active_profile=active_profile
         )
         res = self.settings.invoke_pool_model(
@@ -264,6 +264,8 @@ class DocumentReaderService:
             "assistant_message": assistant_msg,
             "model_uid": res["model_uid"],
             "duration_ms": res["duration_ms"],
+            "visibility": ctx["visibility"],
+            "domain": ctx["domain"],
         }
 
     def stream_ask(
@@ -276,7 +278,7 @@ class DocumentReaderService:
         model_uid: str = "",
         active_profile: dict[str, Any] | None = None,
     ) -> Iterator[dict[str, Any]]:
-        user_display, system_prompt, messages, has_local_only = self._prepare_ask(
+        user_display, system_prompt, messages, has_local_only, ctx = self._prepare_ask(
             target_type, target_id, message=message, preset=preset, active_profile=active_profile
         )
         active_model = model_uid
@@ -308,4 +310,6 @@ class DocumentReaderService:
             "assistant_message": assistant_msg,
             "model_uid": active_model,
             "duration_ms": duration_ms,
+            "visibility": ctx["visibility"],
+            "domain": ctx["domain"],
         }

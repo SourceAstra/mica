@@ -44,6 +44,7 @@ export function DiscoverView({
   openKnowledge,
   openSettings,
   onChanged,
+  onTasteRevision,
 }: {
   domains: string[];
   items: Item[];
@@ -53,6 +54,7 @@ export function DiscoverView({
   openKnowledge: (id: string) => void;
   openSettings: (section: "automation" | "sources") => void;
   onChanged: () => void;
+  onTasteRevision?: (rev: number) => void;
 }) {
   const [tab, setTab] = useState<DiscoverTab>("stream");
   const [stage, setStage] = useState<RadarPipelineStage>("signals");
@@ -198,7 +200,7 @@ export function DiscoverView({
       const result = await api<DiscoveryProcessingResult>("/discovery/process", {
         method: "POST",
         body: "{}",
-        timeoutMs: 180000,
+        timeoutMs: 1200000,
       });
       await api("/briefing/refresh", { method: "POST", body: "{}" }).catch(() => null);
       if (result.error) {
@@ -264,7 +266,8 @@ export function DiscoverView({
     }
   };
 
-  const handleDismissed = (cluster: SignalCluster, effect: string) => {
+  const handleDismissed = (cluster: SignalCluster, effect: string, tasteRevision?: number) => {
+    if (tasteRevision) onTasteRevision?.(tasteRevision);
     setRadarRead((current) => current?.result ? {
       ...current,
       result: { ...current.result, clusters: current.result.clusters.filter((c) => c.id !== cluster.id) },
@@ -280,7 +283,8 @@ export function DiscoverView({
     const target = undoItem;
     setUndoItem(null);
     try {
-      await api(`/signals/${encodeURIComponent(target.id)}/restore`, { method: "POST", body: "{}" });
+      const res = await api<{ taste_revision?: number }>(`/signals/${encodeURIComponent(target.id)}/restore`, { method: "POST", body: "{}" });
+      if (res.taste_revision) onTasteRevision?.(res.taste_revision);
       setNotice(`已恢复《${target.title}》。`);
       refresh();
     } catch (e) {
@@ -457,7 +461,10 @@ export function DiscoverView({
                             onChanged();
                           }}
                           onDismissed={handleDismissed}
-                          onFeedback={(_v, effect) => setNotice(effect)}
+                          onFeedback={(_v, effect, tasteRevision) => {
+                            if (tasteRevision) onTasteRevision?.(tasteRevision);
+                            setNotice(effect);
+                          }}
                           onOpenKnowledge={openKnowledge}
                         />
                       ))}
@@ -514,7 +521,7 @@ export function DiscoverView({
           {stage === "unprocessed" && (funnel?.unprocessed ?? 0) > 0 && (
             <div className="radar-unprocessed-banner">
               <span>
-                以下 <strong>{funnel?.unprocessed}</strong> 条为从知识源同步回来的原始动态，尚未经 AI 筛选与提炼（系统会在采集后自动排队处理）。
+                以下 <strong>{funnel?.unprocessed}</strong> 条为从知识源同步回来的原始动态，尚未经 AI 筛选与提炼（每日定时处理一次，或点击右侧按钮立即萃取）。
               </span>
               <button
                 type="button"

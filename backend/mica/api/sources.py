@@ -183,20 +183,77 @@ async def run_deep_intel(request: Request) -> JSONResponse:
 
 async def keep_deep_intel(request: Request) -> JSONResponse:
     await _object_body(request)
-    return JSONResponse(
-        await run_in_threadpool(
-            request.app.state.deep_intel.keep_finding, request.path_params["finding_id"]
-        )
+    finding_id = request.path_params["finding_id"]
+    res = await run_in_threadpool(
+        request.app.state.deep_intel.keep_finding, finding_id
     )
+    item = res.get("item") or {}
+    domain = str(item.get("domain") or "")
+    title = str(item.get("title") or "")
+    summary = str(item.get("excerpt") or item.get("summary") or "")
+    await run_in_threadpool(
+        request.app.state.usage.record_event,
+        target_type="deep_intel",
+        target_id=finding_id,
+        release_id=finding_id,
+        action="deep_intel_keep",
+        actor="user",
+        visibility="public_source",
+        meta={"domain": domain, "title": title[:120]},
+    )
+    await run_in_threadpool(
+        request.app.state.taste.apply_signal_feedback,
+        domain=domain,
+        topic=domain,
+        title=title,
+        summary=summary,
+        verdict="high_value",
+        visibility="public_source",
+    )
+    return JSONResponse(res)
 
 
 async def dismiss_deep_intel(request: Request) -> JSONResponse:
     await _object_body(request)
-    return JSONResponse(
-        await run_in_threadpool(
-            request.app.state.deep_intel.dismiss_finding, request.path_params["finding_id"]
-        )
+    finding_id = request.path_params["finding_id"]
+    res = await run_in_threadpool(
+        request.app.state.deep_intel.dismiss_finding, finding_id
     )
+
+    def _record() -> None:
+        domain = str(res.get("domain") or "")
+        title = str(res.get("title") or "")
+        summary = str(res.get("summary") or "")
+        if not (domain and title):
+            with request.app.state.workspace.connection() as db:
+                row = db.execute(
+                    "SELECT domain, title, summary FROM deep_intel_findings WHERE id=?",
+                    (finding_id,),
+                ).fetchone()
+            if row is not None:
+                domain = domain or str(row["domain"] or "")
+                title = title or str(row["title"] or "")
+                summary = summary or str(row["summary"] or "")
+        request.app.state.usage.record_event(
+            target_type="deep_intel",
+            target_id=finding_id,
+            release_id=finding_id,
+            action="deep_intel_dismiss",
+            actor="user",
+            visibility="public_source",
+            meta={"domain": domain, "title": title[:120]},
+        )
+        request.app.state.taste.apply_signal_feedback(
+            domain=domain,
+            topic=domain,
+            title=title,
+            summary=summary,
+            verdict="no_value",
+            visibility="public_source",
+        )
+
+    await run_in_threadpool(_record)
+    return JSONResponse(res)
 
 
 async def sources_health(request: Request) -> JSONResponse:
@@ -267,12 +324,32 @@ async def source_action(request: Request) -> JSONResponse:
                 store.set_status, source_id, revision_id=revision, active=action == "enable"
             )
         }
+        await run_in_threadpool(
+            request.app.state.usage.record_event,
+            target_type="source",
+            target_id=source_id,
+            release_id=revision or source_id,
+            action="saved",
+            actor="user",
+            visibility="public_source",
+            meta={"source_action": action},
+        )
     elif action == "lock":
         result = {
             "source": await run_in_threadpool(
                 store.set_lock, source_id, revision_id=revision, locked=body.get("locked") is True
             )
         }
+        await run_in_threadpool(
+            request.app.state.usage.record_event,
+            target_type="source",
+            target_id=source_id,
+            release_id=revision or source_id,
+            action="saved",
+            actor="user",
+            visibility="public_source",
+            meta={"source_action": action},
+        )
     else:
         result = await run_in_threadpool(
             store.collect, source_id, revision_id=revision, sample=action == "sample"
@@ -334,6 +411,7 @@ async def branches(request: Request) -> JSONResponse:
         name=_field(body, "name"),
         locked=body.get("locked") is True,
     )
+    await run_in_threadpool(request.app.state.taste.sync_static_profile)
     return JSONResponse({"branch": branch})
 
 
@@ -344,15 +422,16 @@ async def branch_lock(request: Request) -> JSONResponse:
         request.path_params["branch_id"],
         locked=body.get("locked") is True,
     )
+    await run_in_threadpool(request.app.state.taste.sync_static_profile)
     return JSONResponse({"branch": branch})
 
 
 async def branch_delete(request: Request) -> JSONResponse:
-    return JSONResponse(
-        await run_in_threadpool(
-            request.app.state.branches.delete, request.path_params["branch_id"]
-        )
+    res = await run_in_threadpool(
+        request.app.state.branches.delete, request.path_params["branch_id"]
     )
+    await run_in_threadpool(request.app.state.taste.sync_static_profile)
+    return JSONResponse(res)
 
 
 async def watch_targets(request: Request) -> JSONResponse:

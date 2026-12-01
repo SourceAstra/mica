@@ -14,15 +14,24 @@ import {
   FileText,
   PanelRight,
   RefreshCw,
+  ShieldCheck,
   Square,
   Trash2,
   X,
 } from "lucide-react";
 import { api, message, streamSse } from "./api";
+import {
+  EVALUATION_OPTIONS as RATING_OPTIONS,
+  EvaluationBadge,
+  LOCAL_ONLY_EVAL_NOTE,
+  ratingMeta,
+  submitReadingEvaluation,
+} from "./EvaluationBadge";
 import { GeminiReading } from "./GeminiReading";
 import type { ExternalReadingReport } from "./GeminiReading";
 import { MarkdownView } from "./MarkdownView";
 import { modelChoiceLabel } from "./modelPool";
+import type { KnowledgeEntry, ReadingEvaluation, ReadingRating } from "./types";
 import { READER_FOLLOWUP_PRESETS, useReaderChat } from "./useReaderChat";
 import "./technicalReading.css";
 
@@ -66,7 +75,287 @@ type ReadingWorkspaceResponse = {
   report: ReadingReportView;
   external_revision: string | null;
   external_report: ExternalReadingReport | null;
+  evaluation?: ReadingEvaluation | null;
+  cluster_id?: string | null;
+  kept_item_id?: string | null;
+  source_id?: string | null;
 };
+
+export function ReadingEvaluationBar({
+  targetType,
+  targetId,
+  visibility,
+  evaluation,
+  clusterId,
+  keptItemId,
+  sourceId,
+  onEvaluated,
+  onKept,
+}: {
+  targetType: TargetType;
+  targetId: string;
+  visibility: "public_source" | "local_only";
+  evaluation: ReadingEvaluation | null;
+  clusterId?: string | null;
+  keptItemId?: string | null;
+  sourceId?: string | null;
+  onEvaluated: (ev: ReadingEvaluation, effect?: string) => void;
+  onKept?: (itemId: string) => void;
+}) {
+  const [reason, setReason] = useState(evaluation?.reason || "");
+  const [busy, setBusy] = useState(false);
+  const [keepBusy, setKeepBusy] = useState(false);
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [localKeptId, setLocalKeptId] = useState<string | null>(keptItemId ?? null);
+  const [knowledgeMeta, setKnowledgeMeta] = useState<{ revisionId: string; isL3: boolean } | null>(null);
+  const [effectMsg, setEffectMsg] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    setEffectMsg("");
+    setError("");
+    setKnowledgeMeta(null);
+  }, [targetType, targetId]);
+
+  useEffect(() => {
+    setReason(evaluation?.reason || "");
+  }, [evaluation?.reason]);
+
+  useEffect(() => {
+    setLocalKeptId(keptItemId ?? null);
+  }, [keptItemId, targetId]);
+
+  useEffect(() => {
+    if (
+      targetType !== "knowledge_page" ||
+      visibility !== "public_source" ||
+      evaluation?.rating !== "high_value" ||
+      knowledgeMeta !== null
+    ) {
+      return;
+    }
+    const controller = new AbortController();
+    api<{ entry: KnowledgeEntry }>(`/knowledge/${encodeURIComponent(targetId)}`, {
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setKnowledgeMeta({
+            revisionId: res.entry.revision_id,
+            isL3: res.entry.trust_tier === "human_verified",
+          });
+        }
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [targetType, targetId, visibility, evaluation?.rating, knowledgeMeta]);
+
+  const effectiveKeptId = keptItemId || localKeptId;
+  const currentRating = evaluation?.rating ?? null;
+  const reasonDirty = Boolean(currentRating) && reason.trim() !== (evaluation?.reason || "").trim();
+
+  const handleRate = async (rating: ReadingRating) => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const res = await submitReadingEvaluation(targetType, targetId, rating, reason);
+      setEffectMsg(res.effect || "");
+      onEvaluated(res.evaluation, res.effect);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReasonSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!currentRating) return;
+    void handleRate(currentRating);
+  };
+
+  const handleKeep = async () => {
+    if (keepBusy || effectiveKeptId || (!clusterId && !sourceId)) return;
+    setKeepBusy(true);
+    setError("");
+    try {
+      const path = clusterId
+        ? `/signals/${encodeURIComponent(clusterId)}/keep`
+        : `/sources/${encodeURIComponent(sourceId!)}/candidates/${encodeURIComponent(targetId)}/keep`;
+      const payload = clusterId
+        ? { request_id: crypto.randomUUID() }
+        : { mode: "anchored", request_id: crypto.randomUUID() };
+      const res = await api<{ item: { id: string } }>(path, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      setLocalKeptId(res.item.id);
+      onKept?.(res.item.id);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setKeepBusy(false);
+    }
+  };
+
+  const handleVerifyL3 = async () => {
+    if (verifyBusy || knowledgeMeta?.isL3) return;
+    setVerifyBusy(true);
+    setError("");
+    try {
+      let revId = knowledgeMeta?.revisionId || "";
+      if (!revId) {
+        const detail = await api<{ entry: KnowledgeEntry }>(`/knowledge/${encodeURIComponent(targetId)}`);
+        revId = detail.entry.revision_id;
+        if (detail.entry.trust_tier === "human_verified") {
+          setKnowledgeMeta({ revisionId: revId, isL3: true });
+          return;
+        }
+      }
+      await api(`/knowledge/${encodeURIComponent(targetId)}/verify`, {
+        method: "POST",
+        body: JSON.stringify({ revision_id: revId }),
+      });
+      setKnowledgeMeta({ revisionId: revId, isL3: true });
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setVerifyBusy(false);
+    }
+  };
+
+  const showKeepAction = targetType === "candidate" && currentRating === "high_value";
+  const showNoValueHint = targetType === "candidate" && currentRating === "no_value";
+  const showVerifyAction =
+    targetType === "knowledge_page" &&
+    visibility === "public_source" &&
+    currentRating === "high_value";
+
+  return (
+    <section className="tr-eval-bar" aria-label="伴读价值评价">
+      <div className="tr-eval-head">
+        <span className="tr-eval-title">这篇伴读对你有多大价值？</span>
+        {visibility === "local_only" ? (
+          <span className="tr-eval-privacy">{LOCAL_ONLY_EVAL_NOTE}</span>
+        ) : (
+          currentRating && (
+            <span className="tr-eval-status">
+              已评：{ratingMeta(currentRating).label}
+            </span>
+          )
+        )}
+      </div>
+
+      <div className="tr-eval-actions">
+        {RATING_OPTIONS.map((opt) => (
+          <button
+            key={opt.rating}
+            type="button"
+            className={`tr-eval-btn ${opt.tone}${currentRating === opt.rating ? " active" : ""}`}
+            aria-pressed={currentRating === opt.rating}
+            disabled={busy}
+            onClick={() => void handleRate(opt.rating)}
+          >
+            {opt.label}
+          </button>
+        ))}
+      </div>
+
+      <form className="tr-eval-reason-row" onSubmit={handleReasonSubmit}>
+        <input
+          type="text"
+          className="tr-eval-reason-input"
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+          placeholder="可选：补充评价理由，例如 实测详实 / 概念科普太浅"
+          disabled={busy}
+          aria-label="评价理由"
+        />
+        {reasonDirty && (
+          <button type="submit" className="v5-btn soft" disabled={busy}>
+            {busy ? "保存中…" : "保存理由"}
+          </button>
+        )}
+      </form>
+
+      {(effectMsg || showKeepAction || showNoValueHint || showVerifyAction) && (
+        <div className="tr-eval-feedback">
+          {effectMsg && (
+            <span className="tr-eval-effect" role="status">
+              {effectMsg}
+            </span>
+          )}
+          {showKeepAction && (
+            effectiveKeptId ? (
+              <span className="v5-badge mica">
+                <Check size={12} aria-hidden="true" /> 已收入智库
+              </span>
+            ) : (clusterId || sourceId) ? (
+              <button
+                type="button"
+                className="v5-btn primary"
+                disabled={keepBusy}
+                onClick={() => void handleKeep()}
+              >
+                <BookmarkPlus size={14} aria-hidden="true" />
+                {keepBusy ? "正在收入智库…" : "一键收入智库（L2）"}
+              </button>
+            ) : null
+          )}
+          {showNoValueHint && (
+            <span className="tr-eval-hint">已标记无价值并移出今日推荐流</span>
+          )}
+          {showVerifyAction && (
+            knowledgeMeta?.isL3 ? (
+              <span className="v5-badge solid-mica">
+                <Check size={12} aria-hidden="true" /> 已为 L3 权威
+              </span>
+            ) : (
+              <button
+                type="button"
+                className="v5-btn soft"
+                disabled={verifyBusy}
+                onClick={() => void handleVerifyL3()}
+              >
+                <ShieldCheck size={14} aria-hidden="true" />
+                {verifyBusy ? "核验中…" : "升格 L3 权威"}
+              </button>
+            )
+          )}
+        </div>
+      )}
+
+      {error && <p className="workspace-error" role="alert" style={{ margin: 0 }}>{error}</p>}
+    </section>
+  );
+}
+
+export function SilentEvaluationBadge({
+  targetType,
+  targetId,
+  visibility,
+  initialEvaluation = null,
+  onEvaluated,
+}: {
+  targetType: "item" | "knowledge_page";
+  targetId: string;
+  visibility: "public_source" | "local_only";
+  initialEvaluation?: ReadingEvaluation | null;
+  onEvaluated?: (ev: ReadingEvaluation) => void;
+}) {
+  return (
+    <EvaluationBadge
+      targetType={targetType}
+      targetId={targetId}
+      visibility={visibility}
+      evaluation={initialEvaluation}
+      size="md"
+      align="right"
+      onEvaluated={(res) => onEvaluated?.(res.evaluation)}
+    />
+  );
+}
 
 type Target = {
   targetType: TargetType;
@@ -212,6 +501,9 @@ function TechnicalReadingWorkbench({
   const [chatInput, setChatInput] = useState("");
   const [savedNotes, setSavedNotes] = useState({ gemini: false, internal: false });
   const [noteBusy, setNoteBusy] = useState(false);
+  const [evalSkipped, setEvalSkipped] = useState(false);
+  const [pendingExitAction, setPendingExitAction] = useState<"close" | "back" | null>(null);
+  const [exitEvalBusy, setExitEvalBusy] = useState(false);
 
   // 伴读对话与智库 DocumentReaderDock 共享同一内核（流式追问/历史/模型池/预设）。
   const {
@@ -233,6 +525,7 @@ function TechnicalReadingWorkbench({
   const reportAbortRef = useRef<AbortController | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const aiScrollRef = useRef<HTMLDivElement | null>(null);
+  const requestCloseRef = useRef<() => void>(() => {});
 
   const base = `/reader/${encodeURIComponent(targetType)}/${encodeURIComponent(targetId)}`;
 
@@ -242,7 +535,7 @@ function TechnicalReadingWorkbench({
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        requestCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -252,7 +545,7 @@ function TechnicalReadingWorkbench({
       reportAbortRef.current?.abort();
       if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
     };
-  }, [onClose]);
+  }, []);
 
   const applyWorkspace = useCallback((next: ReadingWorkspaceResponse) => {
     setWs(next);
@@ -446,10 +739,16 @@ function TechnicalReadingWorkbench({
   // 下载闸门只拦从未伴读过的 PDF；已有结果（哪怕基于摘要）直接打开。
   const gate = needsDownload(ws) && !savedMode(ws);
   const showInternal = mode === "internal" && !gate && !loading;
+  const showGemini = mode === "gemini" && !gate && !loading;
+  const showSplit = Boolean(ws && (showInternal || showGemini));
   const sourceUrl = originalLink(ws);
   const badge = coverageLabel(ws);
+  const normalizedVisibility: "public_source" | "local_only" =
+    ws?.visibility === "local_only" ? "local_only" : "public_source";
+  const hasReport = (!streaming && Boolean(markdown)) || Boolean(ws?.external_report);
+  const needsEvalPrompt = hasReport && ws?.evaluation == null && !evalSkipped;
 
-  function back() {
+  const performBack = useCallback(() => {
     if (mode === "choose" || gate) {
       onClose();
       return;
@@ -459,10 +758,110 @@ function TechnicalReadingWorkbench({
     setMode("choose");
     setError("");
     setNotice("");
-  }
+  }, [gate, mode, onClose, stopChat]);
+
+  const requestClose = useCallback(() => {
+    if (needsEvalPrompt) {
+      setPendingExitAction("close");
+      return;
+    }
+    onClose();
+  }, [needsEvalPrompt, onClose]);
+
+  requestCloseRef.current = requestClose;
+
+  const back = useCallback(() => {
+    if (mode === "choose" || gate) {
+      requestClose();
+      return;
+    }
+    if (needsEvalPrompt) {
+      setPendingExitAction("back");
+      return;
+    }
+    performBack();
+  }, [gate, mode, needsEvalPrompt, performBack, requestClose]);
+
+  const handleExitQuickEvaluate = async (rating: ReadingRating) => {
+    if (exitEvalBusy) return;
+    setExitEvalBusy(true);
+    setError("");
+    try {
+      const res = await submitReadingEvaluation(targetType, targetId, rating);
+      setWs((cur) => cur && { ...cur, evaluation: res.evaluation });
+      setPendingExitAction(null);
+      setNotice(
+        normalizedVisibility === "local_only"
+          ? `${res.effect ? `${res.effect} · ` : ""}${LOCAL_ONLY_EVAL_NOTE}`
+          : res.effect || "已记录评价",
+      );
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setExitEvalBusy(false);
+    }
+  };
+
+  const handleSkipExit = () => {
+    const action = pendingExitAction;
+    setEvalSkipped(true);
+    setPendingExitAction(null);
+    if (action === "back") {
+      performBack();
+    } else {
+      onClose();
+    }
+  };
+
+  const renderGeminiContent = () =>
+    ws ? (
+      <>
+        <GeminiReading
+          key={ws.external_revision || base}
+          apiBase={base}
+          revision={ws.external_revision}
+          report={ws.external_report}
+          sourceUrl={sourceUrl}
+          downloadUrl={ws.attachment.download_url}
+          privateSource={ws.visibility !== "public_source"}
+          language={ws.report.language}
+          onReportChange={(external_report) => {
+            setWs((current) => current && { ...current, external_report });
+            setSavedNotes((current) => ({ ...current, gemini: false }));
+            setError("");
+            setNotice("");
+          }}
+          onSaveNote={() => void saveReportAsNote("gemini")}
+          savingNote={noteBusy}
+          savedNote={savedNotes.gemini}
+          evaluationSlot={
+            ws.external_report ? (
+              <ReadingEvaluationBar
+                targetType={targetType}
+                targetId={targetId}
+                visibility={normalizedVisibility}
+                evaluation={ws.evaluation ?? null}
+                clusterId={ws.cluster_id}
+                keptItemId={ws.kept_item_id}
+                sourceId={ws.source_id || ws.source?.id}
+                onEvaluated={(ev) => {
+                  setWs((current) => current && { ...current, evaluation: ev });
+                  setPendingExitAction(null);
+                }}
+                onKept={(itemId) => {
+                  setWs((current) => current && { ...current, kept_item_id: itemId });
+                }}
+              />
+            ) : null
+          }
+        />
+        {error && <p className="workspace-error" role="alert">{error}</p>}
+        {notice && <p className="workspace-banner" role="status">{notice}</p>}
+      </>
+    ) : null;
 
   return (
-    <div className="tr-overlay" role="dialog" aria-modal="true" aria-label="AI 伴读工作台" onClick={onClose}>
+    <div className="tr-overlay" role="dialog" aria-modal="true" aria-label="AI 伴读工作台" onClick={requestClose}>
       <div className="tr-shell" onClick={(e) => e.stopPropagation()}>
         <header className="tr-topbar">
           <div className="tr-topbar-left">
@@ -484,7 +883,7 @@ function TechnicalReadingWorkbench({
           </div>
 
           <div className="tr-topbar-right">
-            {showInternal && ws && (
+            {showSplit && ws && (
               <>
                 {ws.attachment.pdf_url && (
                   <div className="tr-seg" role="group" aria-label="原文视图切换">
@@ -514,7 +913,11 @@ function TechnicalReadingWorkbench({
                   {layoutMode === "split" ? <PanelRight size={14} /> : <Columns2 size={14} />}
                   <span>{layoutMode === "split" ? "单栏专注" : "双栏对照"}</span>
                 </button>
+              </>
+            )}
 
+            {showInternal && ws && (
+              <>
                 {models.length > 0 && (
                   <label className="tr-model-select" title="选择伴读大模型">
                     <Cpu size={13} aria-hidden="true" />
@@ -551,13 +954,52 @@ function TechnicalReadingWorkbench({
               </>
             )}
 
-            <button type="button" className="tr-icon-btn" onClick={onClose} aria-label="关闭工作台" title="关闭 (Esc)">
+            <button type="button" className="tr-icon-btn" onClick={requestClose} aria-label="关闭工作台" title="关闭 (Esc)">
               <X size={17} aria-hidden="true" />
             </button>
           </div>
         </header>
 
-        {showInternal && ws && (
+        {pendingExitAction && ws && (
+          <div className="tr-eval-close-banner" role="region" aria-label="离开前价值评价提醒">
+            <span className="tr-eval-close-text">
+              离开前给这篇伴读打个价值分？将用于优化后续推荐
+            </span>
+            <div className="tr-eval-close-actions">
+              {RATING_OPTIONS.map((opt) => (
+                <button
+                  key={opt.rating}
+                  type="button"
+                  className={`tr-eval-btn ${opt.tone}`}
+                  disabled={exitEvalBusy}
+                  onClick={() => void handleExitQuickEvaluate(opt.rating)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="v5-btn"
+                disabled={exitEvalBusy}
+                onClick={handleSkipExit}
+              >
+                {pendingExitAction === "back" ? "跳过并返回" : "跳过并关闭"}
+              </button>
+              <button
+                type="button"
+                className="tr-icon-btn tr-eval-close-dismiss"
+                disabled={exitEvalBusy}
+                onClick={() => setPendingExitAction(null)}
+                aria-label="继续查看伴读"
+                title="继续查看伴读"
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {showSplit && ws && (
           <div className="tr-mobile-tabs" role="tablist" aria-label="移动端伴读视图切换">
             <button
               type="button"
@@ -566,7 +1008,7 @@ function TechnicalReadingWorkbench({
               className={mobileTab === "ai" ? "active" : ""}
               onClick={() => setMobileTab("ai")}
             >
-              AI 伴读
+              {showGemini ? "Gemini 伴读" : "AI 伴读"}
             </button>
             <button
               type="button"
@@ -587,21 +1029,6 @@ function TechnicalReadingWorkbench({
         ) : !ws || loading || mode === "choose" ? (
           <div className="tr-center-state">
             <ReadingEntry ws={ws} loading={loading} error={error} onReload={loadInitial} onChoose={chooseMode} />
-          </div>
-        ) : mode === "gemini" ? (
-          <div className="tr-center-state tr-gemini-scroll">
-            <GeminiReading key={ws.external_revision || base} apiBase={base} revision={ws.external_revision}
-              report={ws.external_report} sourceUrl={sourceUrl} downloadUrl={ws.attachment.download_url}
-              privateSource={ws.visibility !== "public_source"} language={ws.report.language}
-              onReportChange={(external_report) => {
-                setWs((current) => current && { ...current, external_report });
-                setSavedNotes((current) => ({ ...current, gemini: false }));
-                setError("");
-                setNotice("");
-              }}
-              onSaveNote={() => void saveReportAsNote("gemini")} savingNote={noteBusy} savedNote={savedNotes.gemini} />
-            {error && <p className="workspace-error" role="alert">{error}</p>}
-            {notice && <p className="workspace-banner" role="status">{notice}</p>}
           </div>
         ) : (
           <div className={`tr-body ${layoutMode} mobile-${mobileTab}`}>
@@ -646,7 +1073,14 @@ function TechnicalReadingWorkbench({
               </section>
             )}
 
-            <section className="tr-pane tr-ai-pane" aria-label="AI 理解与追问">
+            {showGemini ? (
+              <section className="tr-pane tr-ai-pane tr-gemini-pane" aria-label="Gemini 伴读">
+                <div className="tr-ai-scroll tr-gemini-pane-scroll">
+                  {renderGeminiContent()}
+                </div>
+              </section>
+            ) : (
+              <section className="tr-pane tr-ai-pane" aria-label="AI 理解与追问">
               <div className="tr-ai-scroll" ref={aiScrollRef}>
                 {(error || chatError) && <p className="workspace-error" role="alert">{error || chatError}</p>}
                 {notice && <p className="workspace-banner" role="status">{notice}</p>}
@@ -694,6 +1128,25 @@ function TechnicalReadingWorkbench({
                       </footer>
                     )}
                   </div>
+                )}
+
+                {!streaming && Boolean(markdown) && ws && (
+                  <ReadingEvaluationBar
+                    targetType={targetType}
+                    targetId={targetId}
+                    visibility={normalizedVisibility}
+                    evaluation={ws.evaluation ?? null}
+                    clusterId={ws.cluster_id}
+                    keptItemId={ws.kept_item_id}
+                    sourceId={ws.source_id || ws.source?.id}
+                    onEvaluated={(ev) => {
+                      setWs((current) => current && { ...current, evaluation: ev });
+                      setPendingExitAction(null);
+                    }}
+                    onKept={(itemId) => {
+                      setWs((current) => current && { ...current, kept_item_id: itemId });
+                    }}
+                  />
                 )}
 
                 {(chatMessages.length > 0 || chatStreaming) && (
@@ -790,6 +1243,7 @@ function TechnicalReadingWorkbench({
                 </form>
               </div>
             </section>
+            )}
           </div>
         )}
       </div>

@@ -7,8 +7,9 @@ import { MarkdownView } from "./MarkdownView";
 import { RelatedDocsPanel } from "./RelatedDocsPanel";
 import { libraryLocation, settingsLocation } from "./routes";
 import type { CreationRefItem } from "./CreateOutputModal";
+import { SilentEvaluationBadge } from "./TechnicalReading";
 import { TopicTagsModal } from "./TopicTagsModal";
-import type { Item } from "./types";
+import type { Item, ReadingEvaluation } from "./types";
 import { Empty, Modal, WorkspaceDetail } from "./ui";
 import "./pages.css";
 
@@ -37,6 +38,7 @@ export function ItemDetailView({
       item: Item;
       text: string;
       truncated: boolean;
+      evaluation?: ReadingEvaluation | null;
     } | null>(null),
     [excerpt, setExcerpt] = useState(""),
     [conditions, setConditions] = useState(""),
@@ -67,7 +69,7 @@ export function ItemDetailView({
     const controller = new AbortController();
     setData(null);
     setError("");
-    api<{ item: Item; text: string; truncated: boolean }>(
+    api<{ item: Item; text: string; truncated: boolean; evaluation?: ReadingEvaluation | null }>(
       itemPath,
       { signal: controller.signal },
     )
@@ -94,8 +96,15 @@ export function ItemDetailView({
     const timer = window.setInterval(() => {
       if (loading) return;
       loading = true;
-      void api<{ item: Item; text: string; truncated: boolean }>(itemPath, { signal: controller.signal })
-        .then((next) => { if (!controller.signal.aborted) setData(next); })
+      void api<{ item: Item; text: string; truncated: boolean; evaluation?: ReadingEvaluation | null }>(itemPath, { signal: controller.signal })
+        .then((next) => {
+          if (!controller.signal.aborted) {
+            setData((cur) => ({
+              ...next,
+              evaluation: next.evaluation !== undefined ? next.evaluation : cur?.evaluation,
+            }));
+          }
+        })
         .catch(() => undefined)
         .finally(() => { loading = false; });
     }, 6000);
@@ -196,6 +205,13 @@ export function ItemDetailView({
   return (
     <WorkspaceDetail title={item?.title || "资料详情"} backHref={libraryLocation("materials")} backLabel="原始资料"
       actions={item && <>
+        <SilentEvaluationBadge
+          targetType="item"
+          targetId={itemId}
+          visibility={item.visibility}
+          initialEvaluation={data?.evaluation ?? null}
+          onEvaluated={(ev) => setData((cur) => (cur ? { ...cur, evaluation: ev } : cur))}
+        />
         <a
           className="workspace-btn"
           href={`/api/v1${itemPath}/original`}

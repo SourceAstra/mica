@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { FormEvent } from "react";
+import type { FormEvent, ReactNode } from "react";
 import { ArrowUpRight, BookmarkPlus, Check, Clipboard, Download, Pencil } from "lucide-react";
 import { api, message } from "./api";
 import { MarkdownView } from "./MarkdownView";
@@ -18,6 +18,7 @@ export function GeminiReading({
   onSaveNote,
   savingNote,
   savedNote,
+  evaluationSlot,
 }: {
   apiBase: string;
   revision: string | null;
@@ -30,6 +31,7 @@ export function GeminiReading({
   onSaveNote: () => void;
   savingNote: boolean;
   savedNote: boolean;
+  evaluationSlot?: ReactNode;
 }) {
   const [draft, setDraft] = useState(report?.markdown || "");
   const [editing, setEditing] = useState(!report);
@@ -142,6 +144,7 @@ export function GeminiReading({
             </div>
           </div>
           <MarkdownView content={report.markdown} allowRemoteImages={false} />
+          {evaluationSlot}
           <button type="button" className="v5-btn tr-gemini-remove" disabled={!revision || saving || savingNote} onClick={() => {
             if (window.confirm("删除这篇原文的 Gemini 伴读结果？")) void changeReport(null);
           }}>删除导入结果</button>

@@ -10,6 +10,7 @@ from typing import Any
 
 from mica.knowledge.taste import extract_concepts
 from mica.knowledge import material_catalog as catalog
+from mica.knowledge.usage import canonical_article_key
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore
 
 
@@ -538,6 +539,43 @@ def unified_library(
     filtered.sort(key=lambda d: tier_rank.get(d["trust_tier"], 3))
 
     sliced = filtered[offset : offset + limit]
+    if sliced:
+        item_urls: dict[str, str] = {}
+        for row in raw_item_rows:
+            meta = json.loads(row["metadata"])
+            if meta.get("origin_url"):
+                item_urls[meta["id"]] = str(meta["origin_url"])
+        missing_item_ids = [
+            str(d["source_item_id"])
+            for d in sliced
+            if d["visibility"] == "public_source"
+            and d.get("source_item_id")
+            and str(d["source_item_id"]) not in item_urls
+        ]
+        if missing_item_ids:
+            ph = ",".join("?" for _ in missing_item_ids)
+            with workspace.connection() as db:
+                for ir in db.execute(
+                    f"""SELECT i.id, json_extract(ir.metadata,'$.origin_url') AS origin_url
+                        FROM items i JOIN item_revisions ir ON ir.revision_id=i.revision_id
+                        WHERE i.id IN ({ph})""",
+                    missing_item_ids,
+                ).fetchall():
+                    if ir["origin_url"]:
+                        item_urls[ir["id"]] = str(ir["origin_url"])
+        doc_keys = [
+            canonical_article_key(
+                url=item_urls.get(str(d.get("source_item_id") or ""), ""),
+                target_type=d["target_type"],
+                target_id=d["id"],
+                visibility=d["visibility"],
+                item_id=str(d.get("source_item_id") or ""),
+            )
+            for d in sliced
+        ]
+        eval_map = usage.evaluation_map_for_keys(doc_keys)
+        for d, akey in zip(sliced, doc_keys):
+            d["evaluation"] = eval_map.get(akey)
     next_offset = offset + len(sliced) if offset + len(sliced) < len(filtered) else None
     return {
         "documents": sliced,

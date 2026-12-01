@@ -6,6 +6,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from mica.api.reading_reports import (
+    evaluate_reading,
     reader_chat_stream,
     reading_external_report,
     reading_prepare,
@@ -49,6 +50,27 @@ async def verify_l3(request: Request) -> JSONResponse:
         request.path_params["page_id"],
         revision_id=_field(body, "revision_id"),
     )
+    vis = entry.get("visibility", "local_only")
+    await run_in_threadpool(
+        request.app.state.usage.record_event,
+        target_type="knowledge_page",
+        target_id=entry["id"],
+        release_id=entry["revision_id"],
+        action="verify_l3",
+        actor="user",
+        visibility=vis,
+    )
+    if vis == "public_source":
+        await run_in_threadpool(
+            request.app.state.taste.apply_signal_feedback,
+            domain=entry.get("domain") or "",
+            topic=entry.get("branch") or entry.get("domain") or "",
+            topic_branch=entry.get("branch") or "",
+            title=entry.get("title") or "",
+            summary=entry.get("conditions") or "",
+            verdict="high_value",
+            visibility="public_source",
+        )
     return JSONResponse({"entry": entry})
 
 
@@ -93,11 +115,15 @@ async def detail(request: Request) -> JSONResponse:
             release_id=entry["revision_id"],
             action="opened",
             actor="user",
+            visibility=entry.get("visibility", "local_only"),
         )
     usage_summary = await run_in_threadpool(
         request.app.state.usage.target_summary, page_id
     )
     data["usage"] = usage_summary
+    data["evaluation"] = await run_in_threadpool(
+        request.app.state.usage.get_reading_evaluation, "knowledge_page", page_id
+    )
     return JSONResponse(data)
 
 
@@ -200,6 +226,27 @@ async def retract(request: Request) -> JSONResponse:
         request_id=_field(body, "request_id"),
         confirm=body.get("confirm") is True,
     )
+    vis = entry.get("visibility", "local_only")
+    await run_in_threadpool(
+        request.app.state.usage.record_event,
+        target_type="knowledge_page",
+        target_id=entry["id"],
+        release_id=entry["revision_id"],
+        action="retract",
+        actor="user",
+        visibility=vis,
+    )
+    if vis == "public_source":
+        await run_in_threadpool(
+            request.app.state.taste.apply_signal_feedback,
+            domain=entry.get("domain") or "",
+            topic=entry.get("branch") or entry.get("domain") or "",
+            topic_branch=entry.get("branch") or "",
+            title=entry.get("title") or "",
+            summary=entry.get("conditions") or "",
+            verdict="no_value",
+            visibility="public_source",
+        )
     return JSONResponse({"entry": entry})
 
 
@@ -221,15 +268,34 @@ async def reader_chat(request: Request) -> JSONResponse:
         res = await run_in_threadpool(reader.clear_chat, target_type, target_id)
         return JSONResponse(res)
     body = await _object_body(request)
+    msg = _field(body, "message")
     res = await run_in_threadpool(
         reader.ask,
         target_type,
         target_id,
-        message=_field(body, "message"),
+        message=msg,
         preset=_field(body, "preset"),
         model_uid=_field(body, "model_uid"),
         active_profile=getattr(request.state, "active_profile", None),
     )
+    if msg.strip():
+        def _record_followup() -> None:
+            try:
+                ident = request.app.state.usage.resolve_article_identity(target_type, target_id)
+                if ident["visibility"] == "public_source":
+                    request.app.state.usage.record_event(
+                        target_type=target_type,
+                        target_id=target_id,
+                        release_id=target_id,
+                        action="reader_followup",
+                        actor="user",
+                        visibility="public_source",
+                        meta={"query": msg.strip()[:200]},
+                    )
+            except Exception:
+                pass
+
+        await run_in_threadpool(_record_followup)
     return JSONResponse(res)
 
 
@@ -403,6 +469,7 @@ def knowledge_routes() -> list[Route]:
         Route("/api/v1/reader/{target_type}/{target_id}/chat/stream", reader_chat_stream, methods=["POST"]),
         Route("/api/v1/reader/{target_type}/{target_id}/report", reading_report, methods=["GET", "POST"]),
         Route("/api/v1/reader/{target_type}/{target_id}/external-report", reading_external_report, methods=["PUT", "DELETE"]),
+        Route("/api/v1/reader/{target_type}/{target_id}/evaluate", evaluate_reading, methods=["POST"]),
         Route("/api/v1/chat/sessions", chat_sessions, methods=["GET", "POST"]),
         Route("/api/v1/chat/sessions/{session_id}", chat_session_detail, methods=["DELETE"]),
         Route("/api/v1/chat/sessions/{session_id}/messages", chat_session_messages, methods=["GET", "POST"]),

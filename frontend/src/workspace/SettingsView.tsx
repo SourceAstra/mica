@@ -93,7 +93,7 @@ type AppRouteKey = (typeof APP_ORDER)[number];
 
 const APP_ROUTE_META: Record<AppRouteKey, { label: string; hint: string }> = {
   collection: { label: "信息采集", hint: "AI 寻源推荐与知识源拓展（定时或手动推荐新来源）" },
-  screening: { label: "信息处理", hint: "情报预处理、摘要提纯与信号聚簇（前置 0-Token 降噪后送模）" },
+  screening: { label: "信息处理", hint: "AI筛选与提炼、摘要提纯与信号聚簇（前置 0-Token 降噪后送模）" },
   reading: { label: "精读伴读", hint: "全屏双栏伴读、追问、资料简报与有据问答" },
   writing: { label: "工坊写作", hint: "多文档融合创作、专题深挖与认知画像提炼" },
 };
@@ -152,7 +152,7 @@ function mergeAppConfigs(raw?: Record<string, AppRouteConfig>): Record<AppRouteK
 
 const promptFields = [
   { key: "source_discovery", label: "来源推荐与搜索", hint: "决定要查找的权威来源类型和公开检索词风格。" },
-  { key: "digest_filter", label: "情报预处理降噪", hint: "用于判断领域相关性和核心指标/证据提纯标准。" },
+  { key: "digest_filter", label: "AI筛选与提炼降噪口径", hint: "用于判断领域相关性和核心指标/证据提纯标准。" },
   { key: "deep_intel", label: "专题主动深挖", hint: "针对专题核心问题或待补证缺口追索增量证据的严苛口径。" },
   { key: "studio_coauthor", label: "创作台协作", hint: "用于多文档融合、讨论与改稿的人设和风格准则。" },
   { key: "audit_rubric", label: "成稿独立审计", hint: "用于隔离审计核对结论、适用条件和反例边界的准则。" },
@@ -200,6 +200,7 @@ export function SettingsView({
   backHref,
   domains,
   onChanged,
+  openTaste,
 }: {
   tab: SettingsTab;
   discoveryTab: DiscoverySettingsTab;
@@ -207,6 +208,7 @@ export function SettingsView({
   backHref?: string;
   domains: string[];
   onChanged: () => void;
+  openTaste?: () => void;
 }) {
   const [modelTab, setModelTab] = useState<(typeof modelTabs)[number]["id"]>("add");
   const [studioTab, setStudioTab] = useState<(typeof studioTabs)[number]["id"]>("ppt");
@@ -709,6 +711,7 @@ export function SettingsView({
             selectTab("models");
           }}
           openPrompts={() => selectTab("prompts")}
+          openTaste={openTaste}
         />
       )}
       {tab === "studio" && (

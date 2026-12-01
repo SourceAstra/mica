@@ -163,6 +163,7 @@ class MicaMCPService:
             release_id=entry["revision_id"],
             action="mcp_fetched",
             actor=f"mcp:{client[:40]}",
+            visibility=entry.get("visibility", "local_only"),
         )
         return {
             "entry": entry,
@@ -181,6 +182,7 @@ class MicaMCPService:
             release_id=item["revision_id"],
             action="mcp_fetched",
             actor=f"mcp:{client[:40]}",
+            visibility=item.get("visibility", "local_only"),
         )
         return {
             "evidence_id": item["id"],

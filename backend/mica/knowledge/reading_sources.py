@@ -118,7 +118,7 @@ class ReadingSources:
             raise WorkspaceError("伴读目标类型无效", 422)
         source, source_hash = self._item_source(db, target_type, target_id)
         # 已捕获网页沿既有 source 映射复用；PDF 以真实原件哈希跨发现/智库复用。
-        row = db.execute("SELECT metadata FROM items WHERE id=?", (target_id,)).fetchone() if target_type == "item" else None
+        row = WorkspaceStore._item(db, target_id) if target_type == "item" else None
         if target_type == "knowledge_page":
             entry = KnowledgeStore._entry(KnowledgeStore._current(db, target_id))
             row = db.execute("SELECT metadata FROM item_revisions WHERE item_id=? AND revision_id=?",

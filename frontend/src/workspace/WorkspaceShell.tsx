@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import type { WorkspaceRoute } from "./routes";
+import type { SleepChangeLog } from "./types";
 import { MicaLogoMark } from "./ui";
 import "./shell.css";
 
@@ -47,6 +48,7 @@ export function WorkspaceShell({
   light,
   inboxCount,
   tasteRevision,
+  unseenSleepUpdate,
   openSearch,
   openTaste,
   openSettings,
@@ -57,6 +59,7 @@ export function WorkspaceShell({
   light: boolean;
   inboxCount: number;
   tasteRevision?: number;
+  unseenSleepUpdate?: SleepChangeLog | null;
   openSearch: () => void;
   openTaste: () => void;
   openSettings: () => void;
@@ -133,6 +136,9 @@ export function WorkspaceShell({
   const sidebarLabel = collapsed ? "展开侧栏" : "收起侧栏";
   const themeLabel = light ? "切换深色主题" : "切换浅色主题";
   const searchKey = /Mac/i.test(navigator.platform) ? "⌘K" : "Ctrl K";
+  const tasteTitle = unseenSleepUpdate
+    ? `昨夜睡梦更新了画像（v${unseenSleepUpdate.from_revision ?? "?"} → v${unseenSleepUpdate.to_revision ?? tasteRevision ?? "?"}）`
+    : `认知画像${tasteRevision ? `（v${tasteRevision}）` : ""} · 查看与校准 AI 偏好`;
 
   return (
     <div className="workspace-shell" data-sidebar-collapsed={collapsed} data-drawer-open={drawerOpen}>
@@ -189,10 +195,11 @@ export function WorkspaceShell({
             className="workspace-side-item"
             onClick={() => launch(openTaste)}
             aria-label="AI 认知画像"
-            title={`认知画像${tasteRevision ? `（v${tasteRevision}）` : ""} · 查看与校准 AI 偏好`}
+            title={tasteTitle}
           >
             <Sparkles size={19} aria-hidden="true" />
             <span className="workspace-side-label">认知画像</span>
+            {unseenSleepUpdate && <span className="v5-taste-dot" aria-hidden="true" />}
           </button>
           <a href="#inbox" className="workspace-side-item" onClick={() => setDrawerOpen(false)}
             aria-current={route === "inbox" ? "page" : undefined}
@@ -254,9 +261,10 @@ export function WorkspaceShell({
                 className="v5-topbar-icon"
                 onClick={openTaste}
                 aria-label="认知画像"
-                title={`认知画像${tasteRevision ? `（v${tasteRevision}）` : ""} · 查看与校准 AI 偏好`}
+                title={tasteTitle}
               >
                 <Sparkles size={16} aria-hidden="true" />
+                {unseenSleepUpdate && <span className="v5-taste-dot" aria-hidden="true" />}
               </button>
               <a
                 href="#inbox"
@@ -308,10 +316,11 @@ export function WorkspaceShell({
               type="button"
               className="workspace-icon"
               aria-label="认知画像"
-              title={`认知画像${tasteRevision ? `（v${tasteRevision}）` : ""}`}
+              title={tasteTitle}
               onClick={openTaste}
             >
               <Sparkles size={19} aria-hidden="true" />
+              {unseenSleepUpdate && <span className="v5-taste-dot" aria-hidden="true" />}
             </button>
             <button type="button" className="workspace-icon" aria-label="全局检索" onClick={openSearch}>
               <Search size={20} aria-hidden="true" />

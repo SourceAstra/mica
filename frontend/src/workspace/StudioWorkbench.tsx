@@ -12,6 +12,8 @@ import {
   Download,
   ExternalLink,
   FileUp,
+  GitCompare,
+  History,
   ImagePlus,
   MoreHorizontal,
   PencilLine,
@@ -80,6 +82,31 @@ const STARTER_PROMPTS = [
   "检查事实依据与结论边界是否清晰",
   "精简冗余表达，输出节奏更紧凑的版本",
 ];
+
+type ReviseCardMeta = {
+  from_rev: string;
+  to_rev: string;
+  from_ver: string;
+  to_ver: string;
+  added: number;
+  removed: number;
+  scope: "local" | "full";
+};
+
+function parseReviseCard(content: string): ReviseCardMeta | null {
+  const marker = "<!--mica-revise:";
+  const start = content.indexOf(marker);
+  if (start < 0) return null;
+  const end = content.indexOf("-->", start + marker.length);
+  if (end < 0) return null;
+  try {
+    const meta = JSON.parse(content.slice(start + marker.length, end)) as ReviseCardMeta;
+    if (!meta || !meta.from_rev || !meta.to_rev) return null;
+    return meta;
+  } catch {
+    return null;
+  }
+}
 
 function extractClipboardImages(dt: DataTransfer | null): File[] {
   if (!dt) return [];
@@ -191,7 +218,6 @@ export function StudioWorkbench({
   const [selectedModelUid, setSelectedModelUid] = useState("");
   const [chatMsgs, setChatMsgs] = useState<StudioChatMessage[]>([]);
   const [chatInput, setChatInput] = useState("");
-  const [chatMode, setChatMode] = useState<"discuss" | "revise">("discuss");
   const [chatBusy, setChatBusy] = useState(false);
   const [selectedExcerpt, setSelectedExcerpt] = useState("");
   const [dockMode, setDockMode] = useState<"ai" | "evidence" | "figures">("ai");
@@ -1054,14 +1080,15 @@ export function StudioWorkbench({
 
   const sendChat = async (
     overrideText?: string,
-    forceMode?: "discuss" | "revise",
+    mode: "discuss" | "revise" = "discuss",
     autoContinuePipeline = false,
+    overrideExcerpt?: string,
   ) => {
     const text = (overrideText ?? chatInput).trim();
-    const mode = forceMode ?? chatMode;
+    const excerpt = overrideExcerpt !== undefined ? overrideExcerpt : selectedExcerpt;
     if (!text || chatBusy) return;
     if (dirty && mode === "revise") {
-      setError("一键改稿前请先保存当前手工修改，以免版本冲突。");
+      setError("改稿前请先保存当前手工修改，以免版本冲突。");
       return;
     }
     setChatBusy(true);
@@ -1080,7 +1107,7 @@ export function StudioWorkbench({
             message: text,
             model_uid: selectedModelUid,
             mode,
-            selected_excerpt: selectedExcerpt,
+            selected_excerpt: excerpt,
             pinned_refs: pinnedRefs.map((p) => ({ target_type: p.target_type, id: p.id })),
           }),
         },
@@ -1099,7 +1126,14 @@ export function StudioWorkbench({
         setRecord(data.updated.output);
         setBody(data.updated.body);
         setDirty(false);
-        setNotice(`AI 一键改稿已生成新版本（${data.model_uid}）。`);
+        setAnchorEndLine(null);
+        setSelectedExcerpt("");
+        const meta = data.revise_meta as ReviseCardMeta | undefined;
+        setNotice(
+          meta
+            ? `${meta.scope === "local" ? "局部锚定改稿" : "全文改稿"}已生成 ${meta.to_ver}（+${meta.added} / -${meta.removed} 行）。`
+            : `AI 改稿已生成新版本（${data.model_uid}）。`,
+        );
         const loaded = await loadOutputBundle();
         setActionsRefreshTick((t) => t + 1);
         updated();
@@ -1117,6 +1151,45 @@ export function StudioWorkbench({
     } finally {
       window.clearTimeout(timer);
       setChatBusy(false);
+    }
+  };
+
+  const rollbackRevise = async (fromRevId: string) => {
+    if (chatBusy || busy) return;
+    if (dirty) {
+      setError("回退版本前请先保存或放弃当前未保存修改。");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const prev = await api<{ body: string }>(
+        `/outputs/${encodeURIComponent(outputId)}/revisions/${encodeURIComponent(fromRevId)}`,
+      );
+      const saved = await api<{ output: Output; body: string }>(
+        `/outputs/${encodeURIComponent(record.id)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            revision_id: record.revision_id,
+            title: record.title,
+            body: prev.body,
+          }),
+        },
+      );
+      setRecord(saved.output);
+      setBody(saved.body);
+      setDirty(false);
+      setAnchorEndLine(null);
+      setSelectedExcerpt("");
+      setNotice("已回退至改稿前正文并保存为新版本。");
+      await loadOutputBundle();
+      setActionsRefreshTick((t) => t + 1);
+      updated();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -1893,7 +1966,7 @@ export function StudioWorkbench({
                   onReviseFromAudit={(instruction) => {
                     setDockMode("ai");
                     setMobilePane("dock");
-                    void sendChat(instruction, "revise", isAiLocked);
+                    void sendChat(instruction, "revise", isAiLocked, "");
                   }}
                   onHuntGap={(gapQuery) => {
                     setDockMode("evidence");
@@ -2469,30 +2542,16 @@ export function StudioWorkbench({
                 </div>
               </div>
             )}
-            <div className="workspace-actions" style={{ padding: "6px 12px 0" }}>
-              <button
-                type="button"
-                className={chatMode === "discuss" ? "workspace-primary" : "workspace-btn"}
-                onClick={() => setChatMode("discuss")}
-              >
-                讨论
-              </button>
-              <button
-                type="button"
-                className={chatMode === "revise" ? "workspace-primary" : "workspace-btn"}
-                onClick={() => setChatMode("revise")}
-              >
-                一键改稿
-              </button>
-            </div>
-
             {selectedExcerpt && (
               <div className="studio-excerpt">
-                <span>已锚定段落：{selectedExcerpt.slice(0, 72)}…</span>
+                <span>已锚定段落（改稿将仅重写本段）：{selectedExcerpt.slice(0, 60)}…</span>
                 <button
                   type="button"
                   className="workspace-btn"
-                  onClick={() => setSelectedExcerpt("")}
+                  onClick={() => {
+                    setAnchorEndLine(null);
+                    setSelectedExcerpt("");
+                  }}
                 >
                   清除
                 </button>
@@ -2503,71 +2562,113 @@ export function StudioWorkbench({
               {chatMsgs.length === 0 ? (
                 <div className="workspace-stack">
                   <p className="workspace-note">
-                    选择快捷指令或输入修改需求；切换「一键改稿」将直接生成并保存新版本供 DIFF 比对。
+                    输入框默认用于对话讨论（不改动正文）；需要落地时点气泡下的「按此建议改稿」，或用底部「{selectedExcerpt.trim() ? "局部改稿" : "改稿出新版"}」直接生成新版本（点击左侧段落可锚定局部改写）。
                   </p>
                   {STARTER_PROMPTS.map((sp) => (
                     <button
                       key={sp}
                       type="button"
                       className="workspace-btn"
-                      onClick={() => sendChat(sp)}
+                      onClick={() => sendChat(sp, "discuss")}
                     >
                       {sp}
                     </button>
                   ))}
                 </div>
               ) : (
-                chatMsgs.map((m) => (
-                  <div key={m.id} className={`studio-bubble ${m.role}`}>
-                    <div className="studio-bubblemeta">
-                      <span>{m.role === "user" ? "我" : m.model || "助手"}</span>
-                      {m.duration_ms > 0 && <small>{m.duration_ms}ms</small>}
-                    </div>
-                    {m.role === "user" ? (
-                      <MarkdownView content={m.content} compact allowRemoteImages={false} />
-                    ) : (
-                      <MarkdownView content={m.content} compact />
-                    )}
-                    {m.role === "assistant" && (
-                      <div className="workspace-actions">
-                        <button
-                          type="button"
-                          className="workspace-btn"
-                          disabled={chatBusy}
-                          onClick={() =>
-                            void sendChat(
-                              `请严格采纳以下共创方案，改写当前文稿并生成新版本：\n\n${m.content}`,
-                              "revise",
-                            )
-                          }
-                        >
-                          <Wand2 size={12} /> 按此建议改稿出新版
-                        </button>
-                        <button
-                          type="button"
-                          className="workspace-btn"
-                          onClick={() => {
-                            insertAtCursor(`\n${m.content}\n`);
-                            setNotice("已插入到当前文稿光标处。");
-                          }}
-                        >
-                          插入正文
-                        </button>
-                        <button
-                          type="button"
-                          className="workspace-btn"
-                          onClick={() => {
-                            setBody(m.content);
-                            setDirty(true);
-                            setCanvasView("edit");
-                          }}
-                        >
-                          设为草稿
-                        </button>
+                chatMsgs.map((m) => {
+                  const meta = m.role === "assistant" ? parseReviseCard(m.content) : null;
+                  if (meta) {
+                    const canRollback = meta.to_rev === record.revision_id && !dirty;
+                    return (
+                      <div key={m.id} className="studio-bubble studio-revise-card">
+                        <div className="studio-bubblemeta">
+                          <span>
+                            <Wand2 size={11} style={{ verticalAlign: "-1px", marginRight: 4 }} />
+                            {meta.scope === "local" ? "局部锚定改稿" : "全文改稿"} · {meta.from_ver} → {meta.to_ver}
+                          </span>
+                          <small className="v5-tabular">
+                            +{meta.added} / -{meta.removed} 行{m.duration_ms > 0 ? ` · ${m.duration_ms}ms` : ""}
+                          </small>
+                        </div>
+                        <div className="workspace-actions">
+                          <button
+                            type="button"
+                            className="workspace-btn"
+                            onClick={() => {
+                              setFromRev(meta.from_rev);
+                              setToRev(meta.to_rev);
+                              setCanvasView("diff");
+                            }}
+                          >
+                            <GitCompare size={12} /> 查看 Diff
+                          </button>
+                          {canRollback && (
+                            <button
+                              type="button"
+                              className="workspace-btn"
+                              disabled={busy || chatBusy}
+                              onClick={() => void rollbackRevise(meta.from_rev)}
+                            >
+                              <History size={12} /> 撤销本次改稿
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    )}
-                  </div>
-                ))
+                    );
+                  }
+                  return (
+                    <div key={m.id} className={`studio-bubble ${m.role}`}>
+                      <div className="studio-bubblemeta">
+                        <span>{m.role === "user" ? "我" : m.model || "助手"}</span>
+                        {m.duration_ms > 0 && <small>{m.duration_ms}ms</small>}
+                      </div>
+                      {m.role === "user" ? (
+                        <MarkdownView content={m.content} compact allowRemoteImages={false} />
+                      ) : (
+                        <MarkdownView content={m.content} compact />
+                      )}
+                      {m.role === "assistant" && (
+                        <div className="workspace-actions">
+                          <button
+                            type="button"
+                            className="workspace-btn"
+                            disabled={chatBusy}
+                            onClick={() =>
+                              void sendChat(
+                                `请严格采纳以下共创方案进行修改：\n\n${m.content}`,
+                                "revise",
+                              )
+                            }
+                          >
+                            <Wand2 size={12} /> {selectedExcerpt.trim() ? "按此建议局部改稿" : "按此建议改稿出新版"}
+                          </button>
+                          <button
+                            type="button"
+                            className="workspace-btn"
+                            onClick={() => {
+                              insertAtCursor(`\n${m.content}\n`);
+                              setNotice("已插入到当前文稿光标处。");
+                            }}
+                          >
+                            插入正文
+                          </button>
+                          <button
+                            type="button"
+                            className="workspace-btn"
+                            onClick={() => {
+                              setBody(m.content);
+                              setDirty(true);
+                              setCanvasView("edit");
+                            }}
+                          >
+                            设为草稿
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
               )}
               <div ref={chatBottomRef} />
             </div>
@@ -2580,12 +2681,12 @@ export function StudioWorkbench({
                 onKeyDown={(e) => {
                   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                     e.preventDefault();
-                    sendChat();
+                    void sendChat(undefined, "discuss");
                   }
                 }}
                 placeholder={
-                  chatMode === "revise"
-                    ? "输入改稿要求（Ctrl+Enter 发送并生成新版本）..."
+                  selectedExcerpt.trim()
+                    ? "围绕已锚定段落与 AI 讨论（Ctrl+Enter 发送）；点「局部改稿」仅重写该段..."
                     : "与 AI 讨论观点、结构或润色段落（Ctrl+Enter 发送）..."
                 }
               />
@@ -2595,7 +2696,7 @@ export function StudioWorkbench({
                   value={selectedModelUid}
                   onChange={(e) => setSelectedModelUid(e.target.value)}
                   aria-label="选择共创模型"
-                  title="选择本次创作讨论使用的模型"
+                  title="选择本次创作协作使用的模型"
                 >
                   {poolModels.length === 0 ? (
                     <option value="">尚未启用模型（请前往设置配置）</option>
@@ -2611,11 +2712,25 @@ export function StudioWorkbench({
                   type="button"
                   className="workspace-primary"
                   disabled={chatBusy || !chatInput.trim()}
-                  onClick={() => sendChat()}
-                  aria-label={chatBusy ? "生成中" : chatMode === "revise" ? "生成修订版" : "发送讨论"}
-                  title={chatBusy ? "生成中…" : chatMode === "revise" ? "生成修订版" : "发送讨论"}
+                  onClick={() => void sendChat(undefined, "discuss")}
+                  aria-label={chatBusy ? "生成中" : "发送讨论"}
+                  title={chatBusy ? "生成中…" : "发送讨论（不改动正文）"}
                 >
-                  <Send size={14} aria-hidden="true" />
+                  <Send size={13} aria-hidden="true" /> 讨论
+                </button>
+                <button
+                  type="button"
+                  className="workspace-btn"
+                  disabled={chatBusy || !chatInput.trim()}
+                  onClick={() => void sendChat(undefined, "revise")}
+                  aria-label={selectedExcerpt.trim() ? "局部改稿" : "改稿出新版"}
+                  title={
+                    selectedExcerpt.trim()
+                      ? "按指令仅修订已锚定段落并保存为新版本"
+                      : "按指令修订全文并保存为新版本"
+                  }
+                >
+                  <Wand2 size={13} aria-hidden="true" /> {selectedExcerpt.trim() ? "局部改稿" : "改稿出新版"}
                 </button>
                 {chatMsgs.length > 0 && (
                   <button

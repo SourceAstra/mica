@@ -23,6 +23,7 @@ import type {
   KnowledgeEntry,
   Output,
   OutputLanguageSettingsRecord,
+  ReadingEvaluation,
   UnifiedVaultDoc,
   UserNote,
   VaultTopicCluster,
@@ -33,7 +34,9 @@ import { CreateOutputModal, type CreateOutputPreset, type CreationRefItem } from
 import { MaterialProcessing } from "./MaterialProcessing";
 import { MarkdownView } from "./MarkdownView";
 import { DocumentReaderDock } from "./DocumentReaderDock";
+import { EvaluationBadge } from "./EvaluationBadge";
 import { RelatedDocsPanel } from "./RelatedDocsPanel";
+import { SilentEvaluationBadge } from "./TechnicalReading";
 import { TopicTagsModal } from "./TopicTagsModal";
 import { libraryLocation, libraryTabs } from "./routes";
 import type { LibraryTab } from "./routes";
@@ -806,7 +809,24 @@ export function LibraryView({
                             {doc.summary || "点击打开详情与 AI 伴读"} · {doc.domain} · {date(doc.updated_at)}
                           </small>
                         </button>
-                        <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
+                          <EvaluationBadge
+                            targetType={doc.target_type}
+                            targetId={doc.id}
+                            visibility={doc.visibility}
+                            evaluation={doc.evaluation ?? null}
+                            size="sm"
+                            align="right"
+                            onEvaluated={(res) =>
+                              setVaultDocs((prev) =>
+                                prev.map((d) =>
+                                  d.target_type === doc.target_type && d.id === doc.id
+                                    ? { ...d, evaluation: res.evaluation }
+                                    : d,
+                                ),
+                              )
+                            }
+                          />
                           <span className={`v5-badge ${isL3 ? "solid-mica" : isL2 ? "mica" : "neutral"}`}>
                             {isL3 ? "L3 权威核验" : isL2 ? "L2 自动锚定" : "智库沉淀"}
                           </span>
@@ -1110,6 +1130,7 @@ export function KnowledgeDetailView({
     markdown: string;
     verification: VerificationResult | null;
     usage?: { total: number; output_count: number; answer_count: number; mcp_count: number };
+    evaluation?: ReadingEvaluation | null;
   } | null>(null);
   const [sideTab, setSideTab] = useState<"reader" | "related" | "evidence">("reader");
   const [sideCollapsed, setSideCollapsed] = useState(false);
@@ -1206,8 +1227,56 @@ export function KnowledgeDetailView({
     }
   };
 
+  const verifyKnowledgeToL3 = async () => {
+    if (!data || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/knowledge/${encodeURIComponent(pageId)}/verify`, {
+        method: "POST",
+        body: JSON.stringify({ revision_id: data.entry.revision_id }),
+      });
+      onChanged();
+      load();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
-    <WorkspaceDetail title={data?.entry.title || "知识详情"} backLabel="已发布知识" backHref={libraryLocation("knowledge")}>
+    <WorkspaceDetail
+      title={data?.entry.title || "知识详情"}
+      backLabel="已发布知识"
+      backHref={libraryLocation("knowledge")}
+      actions={
+        data && (
+          <>
+            <SilentEvaluationBadge
+              targetType="knowledge_page"
+              targetId={pageId}
+              visibility={data.entry.visibility}
+              initialEvaluation={data.evaluation ?? null}
+              onEvaluated={(ev) => setData((cur) => (cur ? { ...cur, evaluation: ev } : cur))}
+            />
+            {data.entry.visibility === "public_source" &&
+              data.evaluation?.rating === "high_value" &&
+              data.entry.trust_tier !== "human_verified" &&
+              data.entry.status !== "retracted" && (
+                <button
+                  type="button"
+                  className="v5-btn soft"
+                  disabled={busy}
+                  onClick={() => void verifyKnowledgeToL3()}
+                >
+                  <ShieldCheck size={15} aria-hidden="true" /> 升格 L3 权威
+                </button>
+              )}
+          </>
+        )
+      }
+    >
       {error && (
         <div className="workspace-error" role="alert">
           {error}

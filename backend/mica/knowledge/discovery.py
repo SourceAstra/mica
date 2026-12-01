@@ -121,9 +121,29 @@ class DiscoveryService:
             for name, declaration in (("attempts", "INTEGER NOT NULL DEFAULT 0"), ("next_attempt_at", "TEXT")):
                 if name not in job_cols:
                     db.execute(f"ALTER TABLE discovery_jobs ADD COLUMN {name} {declaration}")
+            # 进程重启后旧任务必然已死，但其租约可能仍未到期，会阻塞同 stage 新任务直到自然过期（最长一个 JOB_LEASE）。
+            self._release_orphan_leases(db, _now())
         self.excerpts.open()
         if self.sleep_review is not None:
             self.sleep_review.open()
+
+    @staticmethod
+    def _release_orphan_leases(db: Any, now: str) -> int:
+        """把上一个进程遗留的未结束任务标记为中断并释放租约，让调度器下一拍即可接续。"""
+        released = 0
+        for row in db.execute(
+            "SELECT stage,token FROM discovery_jobs WHERE finished_at IS NULL AND lease_until IS NOT NULL AND lease_until>?",
+            (now,),
+        ).fetchall():
+            cur = db.execute(
+                """UPDATE discovery_jobs SET lease_until=NULL,finished_at=?,error='interrupted'
+                   WHERE stage=? AND token=? AND finished_at IS NULL""",
+                (now, row["stage"], row["token"]),
+            )
+            released += cur.rowcount
+        if released:
+            runlog.log("BOOT", "discovery", "lease_recovered", jobs=released)
+        return released
 
     @staticmethod
     def _read(db: Any) -> dict[str, Any]:
@@ -207,7 +227,7 @@ class DiscoveryService:
                 raise WorkspaceError("发现设置已更新，请重新加载后保存", 409)
             model_pool = db.execute("SELECT value FROM workspace_settings WHERE key='model_pool'").fetchone()
             enabled = {m["uid"] for m in json.loads(model_pool["value"])["models"] if m.get("enabled")}
-            for name, label in (("collection", "主动采集"), ("screening", "情报预处理")):
+            for name, label in (("collection", "主动采集"), ("screening", "AI筛选与提炼")):
                 stage = body.get(name)
                 if not isinstance(stage, dict) or type(stage.get("enabled")) is not bool:
                     raise WorkspaceError(f"{label}开关无效", 422)
@@ -251,16 +271,18 @@ class DiscoveryService:
         return self.overview()
 
     def collect_due(self) -> None:
+        """定时入口：只在每日定时点采集一轮，未配置定时时间则完全不自动采集；手动采集走 collect_now。"""
         policy = self._policy()["value"]
         stage = policy["collection"]
-        if not stage["enabled"]:
+        if not stage["enabled"] or not stage["time"]:
             return
-        slot = _daily_slot(stage["time"], policy["timezone"]) if stage["time"] else None
-        if slot or not stage["time"]:
-            self.sources.run_due(limit=stage["round_limit"], daily_slot=slot)
-            if self.sleep_review is not None and policy["sleep"]["enabled"]:
-                day = datetime.now(ZoneInfo(policy["timezone"])).date().isoformat()
-                self.sleep_review.collect_due(day)
+        slot = _daily_slot(stage["time"], policy["timezone"])
+        if not slot:
+            return
+        self.sources.run_due(limit=stage["round_limit"], daily_slot=slot)
+        if self.sleep_review is not None and policy["sleep"]["enabled"]:
+            day = datetime.now(ZoneInfo(policy["timezone"])).date().isoformat()
+            self.sleep_review.collect_due(day)
 
     def sleep_due(self) -> None:
         policy = self._policy()["value"]
@@ -305,12 +327,20 @@ class DiscoveryService:
         return {"sources": len(results), "imported_count": new_total,
                 "failed_sources": failed, "results": results}
 
+    def _source_signals(self) -> dict[str, Any] | None:
+        if not self.taste_provider:
+            return None
+        ctx = self.taste_provider()
+        signals = ctx.get("source_signals") if isinstance(ctx, dict) else None
+        return signals if isinstance(signals, dict) else None
+
     def recommend(self, profile: dict[str, Any]) -> dict[str, Any]:
         policy = self._policy()["value"]
         existing = {s["url"] for s in self.sources.list()}
         return recommend_sources_for_profile(
             self.models, profile, existing_urls=existing,
             model_uid=policy["collection"]["model_uid"], review_focus=self._review_focus(policy),
+            source_signals=self._source_signals(),
         )
 
     def _review_focus(self, policy: dict[str, Any]) -> list[dict[str, Any]]:
@@ -338,56 +368,26 @@ class DiscoveryService:
                     existing_urls={s["url"] for s in self.sources.list()},
                     model_uid=stage.get("model_uid", ""),
                     review_focus=self._review_focus(config["value"]),
+                    source_signals=self._source_signals(),
                 )
                 return {**result, "generated_at": started_at}
 
             self._run("recommend", slot, config["revision_id"], recommend)
 
-    def _latest_pending_slot(self, stage: dict[str, Any]) -> str | None:
-        with self.workspace.connection() as db:
-            language = read_output_language(db)["language"]
-            pending_seen = db.execute(
-                f"""SELECT MAX(c.seen_at)
-                    FROM feed_candidates c
-                    JOIN feed_sources s ON s.id=c.source_id
-                    LEFT JOIN discovery_screenings f
-                      ON f.candidate_id=c.id AND f.material_revision=c.material_revision
-                    WHERE s.status<>'paused' AND c.excerpt<>'' AND {SCREENING_PENDING_SQL}""",
-                {"language": language},
-            ).fetchone()[0]
-            excerpt_seen = None
-            if stage.get("excerpt_limit", 0) > 0:
-                excerpt_seen = db.execute(
-                    """SELECT MAX(c.seen_at)
-                       FROM feed_candidates c
-                       JOIN feed_sources s ON s.id=c.source_id
-                       LEFT JOIN discovery_excerpt_attempts a ON a.candidate_id=c.id
-                       LEFT JOIN discovery_screenings f
-                         ON f.candidate_id=c.id AND f.material_revision=c.material_revision
-                       WHERE (f.decision IS NULL OR f.decision<>'filtered')
-                         AND c.excerpt=''
-                         AND s.status<>'paused'
-                         AND COALESCE(a.attempts,0)<:max_attempts
-                         AND (a.next_attempt_at IS NULL OR a.next_attempt_at<=:now)""",
-                    {"max_attempts": stage["excerpt_attempts"], "now": _now()},
-                ).fetchone()[0]
-        candidates = [s for s in (pending_seen, excerpt_seen) if s]
-        return max(candidates) if candidates else None
-
     def screen_due(self) -> None:
+        """定时入口：只在每日定时点触发一轮，不再因新候选到达而自动启动。
+        定时任务自己留下的续跑计划（未跑完的积压）仍按 next_attempt_at 接续，手动触发不受此限制。"""
         config = self._policy()
         stage = config["value"]["screening"]
         if not stage["enabled"]:
             return
         daily_slot = _daily_slot(stage["time"], config["value"]["timezone"])
-        pending_slot = self._latest_pending_slot(stage)
-        slots = [s for s in (daily_slot, pending_slot) if s]
-        if slots:
-            slot = max(slots)
-            self._run(
-                "screening", slot, config["revision_id"],
-                lambda token, started_at: self._process(stage, token, started_at),
-            )
+        if not daily_slot:
+            return
+        self._run(
+            "screening", daily_slot, config["revision_id"],
+            lambda token, started_at: self._process(stage, token, started_at),
+        )
 
     def process_now(self) -> dict[str, Any]:
         config = self._policy()
@@ -419,15 +419,22 @@ class DiscoveryService:
                     if any(previous.get(key) != value for key, value in scope.items()):
                         old = None
             same_day = bool(old and old["started_at"][:10] == started[:10])
-            attempts = old["attempts"] if same_day else 0
-            deferred = (
-                old and old["next_attempt_at"] and old["next_attempt_at"] > started
-                and (not manual or old["error"])
+            attempts = 0 if manual else (old["attempts"] if same_day else 0)
+            deferred = bool(
+                not manual
+                and old
+                and old["next_attempt_at"]
+                and old["next_attempt_at"] > started
             )
-            if old and (attempts >= limits["job_attempts"] or deferred):
+            # 手动发起的任务留下的续跑/重试计划，只允许再次手动点击接续；定时调度不得自动接走。
+            manual_owned = bool(old and json.loads(old["result_json"]).get("manual"))
+            if not manual and old and manual_owned and (old["next_attempt_at"] or attempts):
+                return {"started": False, "running": False, "reason": "manual_owned", "processed": 0}
+            if not manual and old and (attempts >= limits["job_attempts"] or deferred):
                 return {"started": False, "running": False, "retry_at": old["next_attempt_at"], "reason": "retry_limit" if attempts >= limits["job_attempts"] else "backoff", "processed": 0}
             if old and not manual and old["slot_at"] >= slot and old["finished_at"] and not old["next_attempt_at"]:
                 return {"started": False, "running": False, "processed": 0}
+            scope["manual"] = manual
             db.execute("""INSERT INTO discovery_jobs(stage,slot_at,token,started_at,lease_until,attempts,result_json)
                 VALUES(?,?,?,?,?,?,?) ON CONFLICT(stage) DO UPDATE SET slot_at=excluded.slot_at,
                 token=excluded.token,started_at=excluded.started_at,lease_until=excluded.lease_until,
@@ -545,7 +552,8 @@ class DiscoveryService:
         limit = stage["round_limit"] if limit is None else limit
         prompt = self.models.get_domain_prompts()["value"]
         search_focus = [focus for focus in self._review_focus(self._policy()["value"]) if focus.get("query")]
-        batch_size = stage["model_batch_size"] if model_uid else limit
+        use_model = bool(stage.get("use_default_model", True) or stage.get("model_uid"))
+        batch_size = stage["model_batch_size"] if use_model else limit
         processed = generated = filtered = evaluated = 0
         invalid_briefs = False
         interrupted = False
@@ -711,7 +719,7 @@ class DiscoveryService:
                         filtered += int(entry.decision == "filtered")
                         generated += int(entry.decision != "filtered")
             processed += written
-            evaluated += len(rows) if model_uid else written
+            evaluated += len(rows) if use_model else written
             cursor = (rows[-1]["previous_attempt"], rows[-1]["seen_at"], rows[-1]["id"])
         if generated > 0 or filtered > 0:
             for hook in self._after_screen_hooks:
@@ -737,6 +745,35 @@ class DiscoveryService:
                 else ""
             )
             unscored_cond = "OR score_json IS NULL" if include_unscored else ""
+            if has_clusters:
+                stale_candidates = [
+                    r[0]
+                    for r in db.execute(
+                        f"""SELECT candidate_id FROM discovery_screenings
+                            WHERE (screened_at>=? {unscored_cond}) {kept_clause}""",
+                        (cutoff,),
+                    ).fetchall()
+                ]
+                if stale_candidates:
+                    ph = ",".join("?" for _ in stale_candidates)
+                    has_feedback = bool(
+                        db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='feedback_records'").fetchone()
+                    )
+                    fb_guard = (
+                        "AND NOT EXISTS (SELECT 1 FROM feedback_records fr WHERE fr.target_type='signal_cluster' AND fr.target_id=sc.id)"
+                        if has_feedback
+                        else ""
+                    )
+                    db.execute(
+                        f"""DELETE FROM signal_clusters
+                            WHERE id IN (
+                                SELECT sc.id FROM signal_clusters sc
+                                JOIN signal_cluster_members m ON m.cluster_id=sc.id
+                                WHERE m.is_primary=1 AND m.candidate_id IN ({ph})
+                                  AND sc.kept_item_id IS NULL AND sc.dismissed=0 {fb_guard}
+                            )""",
+                        stale_candidates,
+                    )
             cleared = db.execute(
                 f"""DELETE FROM discovery_screenings
                     WHERE (screened_at>=? {unscored_cond})

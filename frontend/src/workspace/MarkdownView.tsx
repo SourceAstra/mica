@@ -1,6 +1,128 @@
 import type { ReactNode } from "react";
+import { renderToString } from "katex";
+import "katex/dist/katex.min.css";
 
 const HEADING = /^(#{1,6})\s+(.+)$/;
+
+function renderKatexHtml(expr: string, displayMode: boolean): string | null {
+  const trimmed = expr.trim();
+  if (!trimmed) return null;
+  try {
+    return renderToString(trimmed, {
+      displayMode,
+      throwOnError: false,
+      strict: false,
+      output: "htmlAndMathml",
+    });
+  } catch {
+    return null;
+  }
+}
+
+function consumeMathBlock(
+  lines: string[],
+  startIndex: number,
+): { endLine: number; expr: string } | null {
+  const trimmed = lines[startIndex].trim();
+  if (trimmed.startsWith("$$")) {
+    if (trimmed.length > 4 && trimmed.endsWith("$$") && !trimmed.endsWith("\\$$")) {
+      return { endLine: startIndex + 1, expr: trimmed.slice(2, -2) };
+    }
+    const rest = trimmed.slice(2);
+    for (let j = startIndex + 1; j < lines.length; j++) {
+      const jt = lines[j].trim();
+      if (jt.endsWith("$$") && !jt.endsWith("\\$$")) {
+        const inner = [rest, ...lines.slice(startIndex + 1, j), jt.slice(0, -2)].join("\n");
+        return { endLine: j + 1, expr: inner };
+      }
+    }
+    return null;
+  }
+  if (trimmed.startsWith("\\[")) {
+    if (trimmed.length > 4 && trimmed.endsWith("\\]") && !trimmed.endsWith("\\\\]")) {
+      return { endLine: startIndex + 1, expr: trimmed.slice(2, -2) };
+    }
+    const rest = trimmed.slice(2);
+    for (let j = startIndex + 1; j < lines.length; j++) {
+      const jt = lines[j].trim();
+      if (jt.endsWith("\\]") && !jt.endsWith("\\\\]")) {
+        const inner = [rest, ...lines.slice(startIndex + 1, j), jt.slice(0, -2)].join("\n");
+        return { endLine: j + 1, expr: inner };
+      }
+    }
+    return null;
+  }
+  return null;
+}
+
+function matchInlineMath(
+  text: string,
+  pos: number,
+): { end: number; expr: string; displayMode: boolean } | null {
+  if (pos > 0 && text[pos - 1] === "\\") return null;
+
+  if (text.startsWith("$$", pos)) {
+    let i = pos + 2;
+    while (i < text.length - 1) {
+      if (text[i] === "\\" && i + 1 < text.length) {
+        i += 2;
+        continue;
+      }
+      if (text[i] === "$" && text[i + 1] === "$") {
+        const expr = text.slice(pos + 2, i);
+        if (expr.trim()) return { end: i + 2, expr, displayMode: false };
+        return null;
+      }
+      i++;
+    }
+    return null;
+  }
+
+  if (text.startsWith("\\(", pos)) {
+    let i = pos + 2;
+    while (i < text.length - 1) {
+      if (text[i] === "\\" && text[i + 1] === ")") {
+        const expr = text.slice(pos + 2, i);
+        if (expr.trim()) return { end: i + 2, expr, displayMode: false };
+        return null;
+      }
+      i++;
+    }
+    return null;
+  }
+
+  if (text[pos] === "$") {
+    const next = text[pos + 1];
+    if (!next || /\s/.test(next)) return null;
+    let i = pos + 1;
+    while (i < text.length) {
+      if (text[i] === "\n") return null;
+      if (text[i] === "\\" && i + 1 < text.length) {
+        i += 2;
+        continue;
+      }
+      if (text[i] === "$") {
+        if (text[i + 1] === "$") return null;
+        if (/\s/.test(text[i - 1])) return null;
+        const after = text[i + 1];
+        if (after && /\d/.test(after)) return null;
+        const expr = text.slice(pos + 1, i);
+        if (!expr) return null;
+        // 避免将同一行内的多个货币数字（如 "$100，公式"）误识别为行内公式
+        if (
+          /^\d/.test(expr) &&
+          /[\s，。；：、]/.test(expr) &&
+          !/[\\^_=+\-*/<>|{}]/.test(expr)
+        ) {
+          return null;
+        }
+        return { end: i + 1, expr, displayMode: false };
+      }
+      i++;
+    }
+  }
+  return null;
+}
 
 export interface MarkdownBlock {
   id: string;
@@ -49,6 +171,19 @@ export function splitMarkdownBlocks(content: string): MarkdownBlock[] {
       i++;
       while (i < lines.length && !lines[i].trim().startsWith("```")) i++;
       if (i < lines.length) i++;
+      out.push({
+        id: `blk-${startLine}`,
+        startLine,
+        endLine: i,
+        text: lines.slice(startLine, i).join("\n"),
+        isImage: false,
+      });
+      continue;
+    }
+
+    const mathBlk = consumeMathBlock(lines, i);
+    if (mathBlk) {
+      i = mathBlk.endLine;
       out.push({
         id: `blk-${startLine}`,
         startLine,
@@ -152,6 +287,7 @@ export function splitMarkdownBlocks(content: string): MarkdownBlock[] {
       !HEADING.test(lines[i].trim()) &&
       !lines[i].trim().startsWith(">") &&
       !lines[i].trim().startsWith("```") &&
+      !consumeMathBlock(lines, i) &&
       !/^(-{3,}|\*{3,}|_{3,})$/.test(lines[i].trim()) &&
       !/^([-*+]|\d+\.)\s+/.test(lines[i].trim()) &&
       !/^!\[[^\]]*\]\([^)]+\)$/.test(lines[i].trim())
@@ -176,82 +312,134 @@ function renderInline(
   onPassageClick?: (passageId: string) => void,
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
-  const pattern =
-    /(`[^`]+`|\*\*(.+?)\*\*|~~(.+?)~~|\*([^*\n]+)\*|\[([^\]]+)\]\(([^)]+)\)|\[(p\d+(?:\s*[,，、]\s*p\d+)*)\])/g;
-  let last = 0;
+  const stickyMd =
+    /(\*\*(.+?)\*\*|~~(.+?)~~|\*([^*\n]+)\*|\[([^\]]+)\]\(([^)]+)\)|\[(p\d+(?:\s*[,，、]\s*p\d+)*)\])/y;
+  let pos = 0;
+  let plainStart = 0;
   let idx = 0;
-  let m: RegExpExecArray | null;
 
-  while ((m = pattern.exec(text)) !== null) {
-    if (m.index > last) nodes.push(text.slice(last, m.index));
-    const tok = m[0];
-    const key = `in-${idx++}`;
-    if (tok.startsWith("`")) {
-      nodes.push(
-        <code key={key} className="md-code">
-          {tok.slice(1, -1)}
-        </code>,
-      );
-    } else if (m[2] !== undefined) {
-      nodes.push(
-        <strong key={key}>
-          {depth < 4 ? renderInline(m[2], depth + 1, onPassageClick) : m[2]}
-        </strong>,
-      );
-    } else if (m[3] !== undefined) {
-      nodes.push(
-        <del key={key}>
-          {depth < 4 ? renderInline(m[3], depth + 1, onPassageClick) : m[3]}
-        </del>,
-      );
-    } else if (m[4] !== undefined) {
-      nodes.push(
-        <em key={key}>
-          {depth < 4 ? renderInline(m[4], depth + 1, onPassageClick) : m[4]}
-        </em>,
-      );
-    } else if (m[5] !== undefined && m[6] !== undefined) {
-      const href = safeHref(m[6]);
-      nodes.push(
-        href ? (
-          <a
-            key={key}
-            href={href}
-            target="_blank"
-            rel="noreferrer"
-            className="md-link"
-          >
-            {m[5]}
-          </a>
-        ) : (
-          <span key={key} className="md-link">
-            {m[5]}
-          </span>
-        ),
-      );
-    } else if (m[7] !== undefined && onPassageClick) {
-      const ids = m[7].split(/\s*[,，、]\s*/).filter(Boolean);
-      nodes.push(
-        <span key={key} className="md-passage-refs">
-          {ids.map((pid, pi) => (
-            <button
-              key={`${pid}-${pi}`}
-              type="button"
-              className="md-passage-ref"
-              title={`定位原文 ${pid} 段`}
-              onClick={() => onPassageClick(pid)}
-            >
-              {pid}
-            </button>
-          ))}
-        </span>,
-      );
-    } else {
-      nodes.push(tok);
+  const flushPlain = (end: number) => {
+    if (end > plainStart) nodes.push(text.slice(plainStart, end));
+  };
+
+  while (pos < text.length) {
+    const ch = text[pos];
+
+    if (ch === "\\" && text[pos + 1] === "$") {
+      flushPlain(pos);
+      nodes.push("$");
+      pos += 2;
+      plainStart = pos;
+      continue;
     }
-    last = pattern.lastIndex;
+
+    if (ch === "`") {
+      const closeTick = text.indexOf("`", pos + 1);
+      if (closeTick > pos + 1 && !text.slice(pos + 1, closeTick).includes("\n")) {
+        flushPlain(pos);
+        nodes.push(
+          <code key={`in-${idx++}`} className="md-code">
+            {text.slice(pos + 1, closeTick)}
+          </code>,
+        );
+        pos = closeTick + 1;
+        plainStart = pos;
+        continue;
+      }
+    }
+
+    if (ch === "$" || (ch === "\\" && text[pos + 1] === "(")) {
+      const math = matchInlineMath(text, pos);
+      if (math) {
+        const html = renderKatexHtml(math.expr, math.displayMode);
+        if (html) {
+          flushPlain(pos);
+          nodes.push(
+            <span
+              key={`in-${idx++}`}
+              className="md-math-inline"
+              dangerouslySetInnerHTML={{ __html: html }}
+            />,
+          );
+          pos = math.end;
+          plainStart = pos;
+          continue;
+        }
+      }
+    }
+
+    if (ch === "*" || ch === "~" || ch === "[") {
+      stickyMd.lastIndex = pos;
+      const m = stickyMd.exec(text);
+      if (m) {
+        flushPlain(pos);
+        const key = `in-${idx++}`;
+        if (m[2] !== undefined) {
+          nodes.push(
+            <strong key={key}>
+              {depth < 4 ? renderInline(m[2], depth + 1, onPassageClick) : m[2]}
+            </strong>,
+          );
+        } else if (m[3] !== undefined) {
+          nodes.push(
+            <del key={key}>
+              {depth < 4 ? renderInline(m[3], depth + 1, onPassageClick) : m[3]}
+            </del>,
+          );
+        } else if (m[4] !== undefined) {
+          nodes.push(
+            <em key={key}>
+              {depth < 4 ? renderInline(m[4], depth + 1, onPassageClick) : m[4]}
+            </em>,
+          );
+        } else if (m[5] !== undefined && m[6] !== undefined) {
+          const href = safeHref(m[6]);
+          nodes.push(
+            href ? (
+              <a
+                key={key}
+                href={href}
+                target="_blank"
+                rel="noreferrer"
+                className="md-link"
+              >
+                {depth < 4 ? renderInline(m[5], depth + 1, onPassageClick) : m[5]}
+              </a>
+            ) : (
+              <span key={key} className="md-link">
+                {depth < 4 ? renderInline(m[5], depth + 1, onPassageClick) : m[5]}
+              </span>
+            ),
+          );
+        } else if (m[7] !== undefined && onPassageClick) {
+          const ids = m[7].split(/\s*[,，、]\s*/).filter(Boolean);
+          nodes.push(
+            <span key={key} className="md-passage-refs">
+              {ids.map((pid, pi) => (
+                <button
+                  key={`${pid}-${pi}`}
+                  type="button"
+                  className="md-passage-ref"
+                  title={`定位原文 ${pid} 段`}
+                  onClick={() => onPassageClick(pid)}
+                >
+                  {pid}
+                </button>
+              ))}
+            </span>,
+          );
+        } else {
+          nodes.push(m[0]);
+        }
+        pos = stickyMd.lastIndex;
+        plainStart = pos;
+        continue;
+      }
+    }
+
+    pos++;
   }
-  if (last < text.length) nodes.push(text.slice(last));
+  flushPlain(text.length);
   return nodes;
 }
 
@@ -294,6 +482,28 @@ export function MarkdownView({
           <code>{codeLines.join("\n")}</code>
         </pre>,
       );
+      continue;
+    }
+
+    const mathBlk = consumeMathBlock(lines, i);
+    if (mathBlk) {
+      const html = renderKatexHtml(mathBlk.expr, true);
+      if (html) {
+        blocks.push(
+          <div
+            key={`b-${bKey++}`}
+            className="md-math-block"
+            dangerouslySetInnerHTML={{ __html: html }}
+          />,
+        );
+      } else {
+        blocks.push(
+          <pre key={`b-${bKey++}`} className="md-pre">
+            <code>{mathBlk.expr.trim()}</code>
+          </pre>,
+        );
+      }
+      i = mathBlk.endLine;
       continue;
     }
 
@@ -429,6 +639,7 @@ export function MarkdownView({
       !HEADING.test(lines[i].trim()) &&
       !lines[i].trim().startsWith(">") &&
       !lines[i].trim().startsWith("```") &&
+      !consumeMathBlock(lines, i) &&
       !/^(-{3,}|\*{3,}|_{3,})$/.test(lines[i].trim()) &&
       !/^([-*+]|\d+\.)\s+/.test(lines[i].trim()) &&
       !/^!\[[^\]]*\]\([^)]+\)$/.test(lines[i].trim())

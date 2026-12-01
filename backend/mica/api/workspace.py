@@ -335,6 +335,7 @@ def _activate_and_configure_sources(
         if exclude_keywords is not None:
             update_body["exclude_keywords"] = exclude_keywords
         request.app.state.settings.update_domain_prompts(update_body)
+    request.app.state.taste.sync_static_profile()
     snap["configured_sources"] = configured
     snap["skipped_sources"] = skipped
     snap["existing_sources"] = sources_store.list()
@@ -499,13 +500,17 @@ async def import_library(request: Request) -> JSONResponse:
 
 
 async def library_item(request: Request) -> JSONResponse:
+    item_id = request.path_params["item_id"]
     if request.method == "DELETE":
         result = await run_in_threadpool(
-            _store(request).delete_item, request.path_params["item_id"]
+            _store(request).delete_item, item_id
         )
         return JSONResponse(result)
     result = await run_in_threadpool(
-        _store(request).get_item, request.path_params["item_id"]
+        _store(request).get_item, item_id
+    )
+    result["evaluation"] = await run_in_threadpool(
+        request.app.state.usage.get_reading_evaluation, "item", item_id
     )
     return JSONResponse(result)
 

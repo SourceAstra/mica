@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { api, date, message } from "./api";
 import { DocumentReaderDock } from "./DocumentReaderDock";
+import { EvaluationBadge } from "./EvaluationBadge";
 import { MarkdownView } from "./MarkdownView";
 import { RelatedDocsPanel, type ThemeSynthesisPayload } from "./RelatedDocsPanel";
 import { TopicTagsModal } from "./TopicTagsModal";
@@ -946,6 +947,25 @@ export function ColumnWorkbench({
                                 />
                               )}
                               <span className={`v5-badge ${badge.tone}`}>{badge.label}</span>
+                              {entry.entryType !== "note" && (
+                                <EvaluationBadge
+                                  targetType={entry.entryType}
+                                  targetId={entry.id}
+                                  visibility={entry.visibility}
+                                  evaluation={entry.doc?.evaluation ?? null}
+                                  size="sm"
+                                  align="left"
+                                  onEvaluated={(res) =>
+                                    setDocs((prev) =>
+                                      prev.map((d) =>
+                                        d.target_type === entry.entryType && d.id === entry.id
+                                          ? { ...d, evaluation: res.evaluation }
+                                          : d,
+                                      ),
+                                    )
+                                  }
+                                />
+                              )}
                               {entry.topics.length > 1 && (
                                 <span className="v5-badge neutral" title={entry.topics.join(" / ")}>
                                   +{entry.topics.length - 1} 专题
@@ -1059,6 +1079,25 @@ export function ColumnWorkbench({
                     )}
                     {selectedEntry.status === "disputed" && (
                       <span className="v5-badge warn">冲突</span>
+                    )}
+                    {selectedEntry.entryType !== "note" && (
+                      <EvaluationBadge
+                        targetType={selectedEntry.entryType}
+                        targetId={selectedEntry.id}
+                        visibility={selectedEntry.visibility}
+                        evaluation={selectedEntry.doc?.evaluation ?? null}
+                        size="md"
+                        align="left"
+                        onEvaluated={(res) =>
+                          setDocs((prev) =>
+                            prev.map((d) =>
+                              d.target_type === selectedEntry.entryType && d.id === selectedEntry.id
+                                ? { ...d, evaluation: res.evaluation }
+                                : d,
+                            ),
+                          )
+                        }
+                      />
                     )}
                   </div>
                   <h3>{selectedEntry.title}</h3>

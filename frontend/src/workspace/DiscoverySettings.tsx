@@ -8,9 +8,31 @@ import { discoveryDate } from "./discoveryDisplay";
 import { modelChoiceLabel } from "./modelPool";
 import { discoverySettingsTabs } from "./routes";
 import type { DiscoverySettingsTab } from "./routes";
-import type { DiscoveryLimitField, DiscoveryOverview, DiscoveryPolicy, DiscoveryProcessingResult, DiscoveryStage, ModelPoolResponse } from "./types";
+import type { DiscoveryLimitField, DiscoveryOverview, DiscoveryPolicy, DiscoveryProcessingResult, DiscoveryStage, ModelPoolResponse, SleepChangeLog } from "./types";
 import { Tabs } from "./ui";
+import { compactTokenCount } from "./ModelTokenUsage";
 import "./discovery.css";
+
+const SLEEP_RATING_LABELS: Record<string, string> = {
+  high_value: "高价值",
+  medium_value: "一般价值",
+  no_value: "无价值",
+};
+
+function hasSleepChangeLog(log?: SleepChangeLog | null): log is SleepChangeLog {
+  if (!log) return false;
+  return Boolean(
+    log.reviewed_articles?.length
+      || log.concepts_added_prefer?.length
+      || log.concepts_added_suppress?.length
+      || log.depth_changes?.length
+      || log.rules_added?.length
+      || log.rules_removed?.length
+      || log.searches_spawned?.length
+      || log.hosts_promoted?.length
+      || log.hosts_demoted?.length,
+  );
+}
 
 export function DiscoverySettings({
   tab,
@@ -19,6 +41,7 @@ export function DiscoverySettings({
   onChanged,
   openModels,
   openPrompts,
+  openTaste,
 }: {
   tab: DiscoverySettingsTab;
   onTabChange: (tab: DiscoverySettingsTab) => void;
@@ -26,12 +49,13 @@ export function DiscoverySettings({
   onChanged: () => void;
   openModels: () => void;
   openPrompts: () => void;
+  openTaste?: () => void;
 }) {
   return (
     <>
       <Tabs id="discovery-settings" className="workspace-tabs-line discovery-settings-tabs" label="发现设置" active={tab} items={discoverySettingsTabs} onChange={onTabChange} />
       <div id="discovery-settings-panel" role="tabpanel" aria-labelledby={`discovery-settings-${tab}`}>
-        {tab === "automation" && <DiscoverySchedule onChanged={onChanged} openModels={openModels} openPrompts={openPrompts} />}
+        {tab === "automation" && <DiscoverySchedule onChanged={onChanged} openModels={openModels} openPrompts={openPrompts} openTaste={openTaste} />}
         {tab === "sources" && <DiscoverySourceSettings domains={domains} onChanged={onChanged} />}
         {tab === "connections" && <DiscoveryConnections domains={domains} onChanged={onChanged} />}
         {tab === "packs" && <DiscoveryPacks domains={domains} onChanged={onChanged} />}
@@ -40,10 +64,11 @@ export function DiscoverySettings({
   );
 }
 
-function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
+function DiscoverySchedule({ onChanged, openModels, openPrompts, openTaste }: {
   onChanged: () => void;
   openModels: () => void;
   openPrompts: () => void;
+  openTaste?: () => void;
 }) {
   const [saved, setSaved] = useState<DiscoveryOverview | null>(null);
   const [draft, setDraft] = useState<DiscoveryPolicy | null>(null);
@@ -54,6 +79,7 @@ function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
   const [reload, setReload] = useState(0);
   const [processing, setProcessing] = useState(false);
   const [runResult, setRunResult] = useState<DiscoveryProcessingResult | null>(null);
+  const [sleepLogOpen, setSleepLogOpen] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -231,13 +257,13 @@ function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
         </ScheduleStage>
 
         <ScheduleStage
-          title="情报预处理" icon={<Filter size={19} aria-hidden="true" />} stage={draft.screening}
+          title="AI筛选与提炼" icon={<Filter size={19} aria-hidden="true" />} stage={draft.screening}
           description="无论选择哪种模式，都会先执行 0-Token 本地降噪（GitHub 发布噪声、近期标题去重、排除词、认知画像抑制词与泛源门控），仅把通过降噪的高潜候选送入 AI。"
           onChange={(fields) => patch("screening", fields)}
         >
           <label>每日处理时间
             <input type="time" required value={draft.screening.time} onChange={(e) => patch("screening", { time: e.target.value })} />
-            <small>处理开始时已入库的待预处理线索。</small>
+            <small>每日到点自动筛选与提炼一次已入库线索；其余时间只在你点击「立即萃取」时处理。</small>
           </label>
           <label>处理模式
             <select
@@ -253,18 +279,18 @@ function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
             onChange={(fields) => patch("screening", fields)} />
           <div className="material-processing-actions">
             <button type="button" className="workspace-btn" disabled={processing || screening?.running || busy || dirty} onClick={() => { void processNow(); }}>
-              {processing || screening?.running ? "正在整理情报…" : "现在处理"}
+              {processing || screening?.running ? "AI 萃取中…" : "立即萃取"}
             </button>
             {dirty && <small>保存设置后可立即处理。</small>}
           </div>
-          {screening?.running && <p className="workspace-note">正在编制情报…</p>}
+          {screening?.running && <p className="workspace-note">AI 筛选与提炼进行中…</p>}
           {result && <p className="workspace-note" role="status">
             已处理 {result.processed ?? 0} 条 · 生成 {result.generated ?? 0} · 过滤 {result.filtered ?? 0} · 补齐短摘 {result.supplemented ?? 0} · 缺短摘 {result.missing_excerpt ?? 0} · 失败 {result.failed ?? 0}
           </p>}
-          {result?.budget_exhausted && <p className="workspace-note" role="status">今日模型预算已用尽，线索保持待处理；调整预算后可立即重试，也会自动检查剩余额度。</p>}
-          {result?.waiting_for_model && <p className="workspace-note" role="status">仍有线索需要可用的预处理模型生成标题和摘要。</p>}
+          {result?.budget_exhausted && <p className="workspace-note" role="status">今日模型预算已用尽，线索保持待筛选；调整预算后可再次点击「立即萃取」重试。</p>}
+          {result?.waiting_for_model && <p className="workspace-note" role="status">仍有线索需要可用的筛选模型生成标题和摘要。</p>}
           {retryAt && <p className="workspace-note">下次尝试 {discoveryDate(retryAt, saved.value.timezone)}</p>}
-          {screening?.error && <p className="workspace-note">最近预处理失败 · {screening.error}</p>}
+          {screening?.error && <p className="workspace-note">最近 AI 筛选与提炼失败 · {screening.error}</p>}
           {!screening?.running && !screening?.error && screening?.finished_at && (
             <p className="workspace-note">
               最近处理 {discoveryDate(screening.finished_at, saved.value.timezone)} · 已处理 {screening.result.processed ?? 0} 条
@@ -289,9 +315,9 @@ function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
           {sleepRun?.error && <p className="workspace-note">{sleepRun.day} · {sleepRun.error}</p>}
           {sleepRun?.status === "no_evidence" && <p className="workspace-note">{sleepRun.day} · 暂无可分析的新反馈 · 0 Token</p>}
           {sleepRun?.status === "reviewed" && <p className="workspace-note" role="status">
-            {sleepRun.day} · 分析 {sleepRun.articles ?? 0} 篇 · 有价值 {sleepRun.valuable} · 高价值 {sleepRun.high} · 低价值 {sleepRun.low} · 待深挖 {sleepRun.deeper}
+            {sleepRun.day} · 分析 {sleepRun.articles ?? 0} 篇 · 高价值 {sleepRun.high_value ?? sleepRun.high} · 一般价值 {sleepRun.medium_value ?? sleepRun.valuable} · 无价值 {sleepRun.no_value ?? sleepRun.low} · 待深挖 {sleepRun.deeper}
             {sleepRun.input_tokens != null && sleepRun.output_tokens != null
-              ? ` · ${sleepRun.input_tokens + sleepRun.output_tokens} Token` : " · 供应商用量待报"}
+              ? ` · ${compactTokenCount(sleepRun.input_tokens + sleepRun.output_tokens)} Token` : " · 供应商用量待报"}
           </p>}
           {sleepRun?.searches.map((search) => <p className="workspace-note" key={search.id}>
             {search.query} · {search.status === "collected" || search.status === "already_collected"
@@ -300,6 +326,128 @@ function DiscoverySchedule({ onChanged, openModels, openPrompts }: {
                 : search.status === "failed" ? "待重试"
                   : search.status === "inactive" ? "已停止" : "待采集"}
           </p>)}
+          {(hasSleepChangeLog(sleepRun?.change_log) || Boolean(sleepRun?.taste_revision)) && (
+            <div className="discovery-source-actions" style={{ marginTop: 4 }}>
+              {hasSleepChangeLog(sleepRun?.change_log) && (
+                <button
+                  type="button"
+                  className="workspace-btn"
+                  aria-expanded={sleepLogOpen}
+                  onClick={() => setSleepLogOpen((v) => !v)}
+                >
+                  {sleepLogOpen ? "收起本次更新明细" : "查看本次更新明细"}
+                </button>
+              )}
+              {openTaste && (
+                <button type="button" className="workspace-btn" onClick={openTaste}>
+                  打开认知画像{sleepRun?.taste_revision ? `（v${sleepRun.taste_revision}）` : ""}
+                </button>
+              )}
+            </div>
+          )}
+          {sleepLogOpen && sleepRun?.change_log && (
+            <div className="v5-sleep-card" style={{ marginTop: 6 }}>
+              {(sleepRun.change_log.from_revision != null || sleepRun.taste_revision != null) && (
+                <div className="v5-sleep-card-head">
+                  <span className="v5-sleep-card-title">
+                    画像演进：{sleepRun.change_log.from_revision != null
+                      ? `v${sleepRun.change_log.from_revision} → v${sleepRun.change_log.to_revision ?? sleepRun.taste_revision ?? "?"}`
+                      : `v${sleepRun.taste_revision}`}
+                  </span>
+                </div>
+              )}
+              {Boolean(sleepRun.change_log.reviewed_articles?.length) && (
+                <div className="v5-sleep-section">
+                  <span className="v5-sleep-section-label">复盘文章（{sleepRun.change_log.reviewed_articles?.length}）</span>
+                  {sleepRun.change_log.reviewed_articles?.map((a, idx) => (
+                    <div key={`${a.title}-${idx}`} className="v5-sleep-row">
+                      <span>{a.title}</span>
+                      {(a.rating || a.verdict) && (
+                        <span className="v5-badge neutral">
+                          {SLEEP_RATING_LABELS[a.rating || ""] || a.rating || a.verdict}
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {(Boolean(sleepRun.change_log.concepts_added_prefer?.length) || Boolean(sleepRun.change_log.concepts_added_suppress?.length)) && (
+                <div className="v5-sleep-section">
+                  <span className="v5-sleep-section-label">概念权重调整</span>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {sleepRun.change_log.concepts_added_prefer?.map((term) => (
+                      <span key={`p-${term}`} className="v5-badge mica">+偏好 {term}</span>
+                    ))}
+                    {sleepRun.change_log.concepts_added_suppress?.map((term) => (
+                      <span key={`s-${term}`} className="v5-badge danger">+降噪 {term}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {Boolean(sleepRun.change_log.depth_changes?.length) && (
+                <div className="v5-sleep-section">
+                  <span className="v5-sleep-section-label">主题深度变更</span>
+                  {sleepRun.change_log.depth_changes?.map((d, idx) => (
+                    <div key={`${d.topic}-${idx}`} className="v5-sleep-row">
+                      <span>
+                        <strong>{d.topic}</strong> L{d.before} → L{d.after}
+                        {d.reason ? `（${d.reason}）` : ""}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {(Boolean(sleepRun.change_log.rules_added?.length) || Boolean(sleepRun.change_log.rules_removed?.length)) && (
+                <div className="v5-sleep-section">
+                  <span className="v5-sleep-section-label">筛选条款变动</span>
+                  {sleepRun.change_log.rules_added?.map((r) => (
+                    <div key={r.id} className="v5-sleep-row">
+                      <span>
+                        <span className={`v5-badge ${r.polarity === "prefer" ? "mica" : "danger"}`} style={{ marginRight: 6 }}>
+                          {r.polarity === "prefer" ? "新增保留" : "新增降噪"}
+                        </span>
+                        {r.text}
+                      </span>
+                    </div>
+                  ))}
+                  {sleepRun.change_log.rules_removed?.map((r) => (
+                    <div key={r.id} className="v5-sleep-row">
+                      <span>
+                        <span className="v5-badge neutral" style={{ marginRight: 6 }}>已移除</span>
+                        {r.text}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {Boolean(sleepRun.change_log.searches_spawned?.length) && (
+                <div className="v5-sleep-section">
+                  <span className="v5-sleep-section-label">派生检索</span>
+                  {sleepRun.change_log.searches_spawned?.map((s, idx) => (
+                    <div key={`${s.query}-${idx}`} className="v5-sleep-row">
+                      <span>
+                        <code>{s.query}</code>
+                        {s.reason ? ` · ${s.reason}` : ""}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {(Boolean(sleepRun.change_log.hosts_promoted?.length) || Boolean(sleepRun.change_log.hosts_demoted?.length)) && (
+                <div className="v5-sleep-section">
+                  <span className="v5-sleep-section-label">信源域名画像</span>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {sleepRun.change_log.hosts_promoted?.map((h) => (
+                      <span key={`hp-${h}`} className="v5-badge mica">提升 {h}</span>
+                    ))}
+                    {sleepRun.change_log.hosts_demoted?.map((h) => (
+                      <span key={`hd-${h}`} className="v5-badge danger">降权 {h}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </ScheduleStage>
       )}
 
@@ -370,7 +518,7 @@ function StageLimits({ kind, stage, fields, onChange }: {
     <div className="workspace-form">
       <p className="workspace-note">{kind === "collection"
         ? "每轮按顺序采集。并发上限同时约束手动和自动采集。arXiv URL 显式指定的返回条数优先。"
-        : "补摘前后的预处理共用每轮条数，发布噪声规则清理另计。"}</p>
+        : "补摘前后的筛选与提炼共用每轮条数，发布噪声规则清理另计。"}</p>
       {fields.map(({ key, label, default: fallback, min, max }) => {
         const value = stage[key] ?? fallback;
         return <label key={key}>{label}

@@ -36,6 +36,58 @@ export type ItemCuration = {
   batch_id: string;
 };
 
+export type ReadingRating = "high_value" | "medium_value" | "no_value";
+
+export type ReadingEvaluation = {
+  article_key: string;
+  target_type: string;
+  target_id: string;
+  visibility: "public_source" | "local_only";
+  rating: ReadingRating;
+  reason: string;
+  concepts: string[];
+  domain: string;
+  topic_branch: string;
+  taste_applied: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type EvaluationSummary = Pick<ReadingEvaluation, "rating" | "reason"> &
+  Partial<ReadingEvaluation>;
+
+export type SleepChangeLog = {
+  sleep_day?: string;
+  from_revision?: number;
+  to_revision?: number;
+  rolled_back_to?: number;
+  reviewed_articles?: Array<{ title: string; rating?: string; verdict?: string }>;
+  concepts_added_prefer?: string[];
+  concepts_added_suppress?: string[];
+  depth_changes?: Array<{ topic: string; before: number; after: number; reason?: string }>;
+  rules_added?: Array<{ id: string; polarity: "prefer" | "suppress"; text: string; evidence?: string }>;
+  rules_removed?: Array<{ id: string; text: string }>;
+  searches_spawned?: Array<{ query: string; reason?: string }>;
+  hosts_promoted?: string[];
+  hosts_demoted?: string[];
+};
+
+export type TasteModelSource =
+  | "bootstrap"
+  | "realtime_feedback"
+  | "sleep_consolidation"
+  | "manual_edit"
+  | "rollback";
+
+export type TasteHistoryEntry = {
+  revision: number;
+  source: TasteModelSource | string;
+  created_at: string;
+  signal_count_30d: number;
+  change_log?: SleepChangeLog;
+  acknowledged_at?: string | null;
+};
+
 export type Item = {
   id: string;
   revision_id: string;
@@ -62,6 +114,7 @@ export type Item = {
   start_line: number | null;
   end_line: number | null;
   curation?: ItemCuration;
+  evaluation?: ReadingEvaluation | null;
 };
 
 export type OutputKind =
@@ -344,6 +397,7 @@ export type DiscoveryCandidate = SourceCandidate & {
   brief: IntelligenceBrief | null;
   analysis?: CandidateAnalysis;
   signal?: CandidateSignalLink | null;
+  evaluation?: EvaluationSummary | null;
   paper?: DiscoveryPaper | null;
   excerpt_processing?: {
     attempts: number; next_attempt_at: string | null; last_attempt_at: string | null;
@@ -434,6 +488,11 @@ export type DiscoveryOverview = {
     high: number;
     low: number;
     deeper: number;
+    high_value?: number;
+    medium_value?: number;
+    no_value?: number;
+    taste_revision?: number | null;
+    change_log?: SleepChangeLog;
     searches: Array<{ id: string; query: string; status: string; imported: number; useful: number; high_value: number }>;
   } | null;
 };
@@ -826,7 +885,16 @@ export type SignalCluster = {
   conflict_summary: string;
   kept_item_id: string | null;
   paper?: DiscoveryPaper | null;
-  user_verdict: "useful" | "known" | "too_shallow" | "irrelevant" | null;
+  evaluation?: EvaluationSummary | null;
+  user_verdict:
+    | "high_value"
+    | "medium_value"
+    | "no_value"
+    | "useful"
+    | "known"
+    | "too_shallow"
+    | "irrelevant"
+    | null;
   members: SignalClusterMember[];
   created_at: string;
   updated_at: string;
@@ -885,6 +953,10 @@ export type TasteTopic = {
   depth_label: string;
   trend: "up" | "down" | "flat";
   known_count?: number;
+  parent_domain?: string;
+  hidden?: boolean;
+  pinned?: boolean;
+  manual_depth?: boolean;
 };
 
 export type EditorialRule = {
@@ -913,6 +985,11 @@ export type TasteModel = {
   editorial_rules: EditorialRule[];
   active_anchors: string[];
   recent_deltas: TasteDelta[];
+  source?: TasteModelSource | string;
+  change_log?: SleepChangeLog;
+  acknowledged_at?: string | null;
+  unseen_sleep_update?: SleepChangeLog | null;
+  source_signals?: { proven_hosts?: string[]; noisy_hosts?: string[] };
 };
 
 export type SourceHealthItem = {
@@ -1019,6 +1096,7 @@ export type UnifiedVaultDoc = {
   };
   updated_at: string;
   curation?: ItemCuration;
+  evaluation?: EvaluationSummary | null;
 };
 
 export type RelatedDoc = {

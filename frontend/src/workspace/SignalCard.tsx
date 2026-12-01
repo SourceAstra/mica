@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { TouchEvent as ReactTouchEvent } from "react";
 import {
   ArrowRight,
@@ -10,6 +10,11 @@ import {
   Trash2,
 } from "lucide-react";
 import { api, message } from "./api";
+import {
+  EvaluationBadge,
+  evaluationToSignalVerdict,
+  ratingMeta,
+} from "./EvaluationBadge";
 import { TechnicalReadingAction } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
 import { formatShortDayChip } from "./discoveryDisplay";
@@ -43,15 +48,24 @@ export function SignalCard({
   const [breakdownOpen, setBreakdownOpen] = useState(false);
   const [busy, setBusy] = useState<"" | "keep" | "fb">("");
   const [verdict, setVerdict] = useState(signal.user_verdict);
+  const [evalState, setEvalState] = useState(signal.evaluation ?? null);
   const [kept, setKept] = useState<{ itemId: string; pageId?: string } | null>(null);
   const [localError, setLocalError] = useState("");
   const [dragX, setDragX] = useState(0);
   const [dragging, setDragging] = useState(false);
   const breakdownId = useId();
   const paper = signal.paper;
-  const primarySource = signal.members.find((member) => member.is_primary === 1);
+  const primarySource = signal.members.find((member) => member.is_primary === 1) || signal.members[0];
   const keptItemId = signal.kept_item_id || kept?.itemId;
   const canSwipeKeep = !paper && !keptItemId;
+
+  useEffect(() => {
+    setEvalState(signal.evaluation ?? null);
+  }, [signal.evaluation, signal.id]);
+
+  useEffect(() => {
+    setVerdict(signal.user_verdict);
+  }, [signal.user_verdict, signal.id]);
 
   const touchRef = useRef<{
     startX: number;
@@ -82,15 +96,25 @@ export function SignalCard({
     setBusy("fb");
     setLocalError("");
     try {
-      const res = await api<{ taste_revision: number; effect: string; dismissed?: boolean }>(
+      const res = await api<{
+        taste_revision: number;
+        effect: string;
+        dismissed?: boolean;
+        evaluation?: SignalCluster["evaluation"];
+      }>(
         `/signals/${encodeURIComponent(signal.id)}/feedback`,
         { method: "POST", body: JSON.stringify({ verdict: next }) },
       );
       setVerdict(next);
+      if (res.evaluation) {
+        setEvalState(res.evaluation);
+      }
       if (next === "irrelevant" && onDismissed) {
         onDismissed(signal, res.effect, res.taste_revision);
       } else {
-        onFeedback(next, res.effect, res.taste_revision);
+        const fbLabel =
+          next === "known" ? "已知" : next === "too_shallow" ? "太浅" : next === "useful" ? "高价值" : next;
+        onFeedback(fbLabel, res.effect, res.taste_revision);
       }
     } catch (e) {
       setLocalError(message(e));
@@ -166,7 +190,7 @@ export function SignalCard({
             </div>
           ) : (
             <div className="v5-swipe-bg-drop" style={{ width: "100%", height: "100%", justifyContent: "flex-end" }}>
-              {dragX <= -SWIPE_THRESHOLD ? "松手剔除低价值" : "左滑剔除"}
+              {dragX <= -SWIPE_THRESHOLD ? "松手剔除（无价值）" : "左滑剔除"}
               <Trash2 size={18} />
             </div>
           )}
@@ -179,20 +203,43 @@ export function SignalCard({
       >
         <header className="v5-signal-head">
           <h2>{signal.title}</h2>
-          {hasBreakdown ? (
-            <button
-              type="button"
-              className="v5-score-btn v5-tabular"
-              onClick={() => setBreakdownOpen((v) => !v)}
-              aria-expanded={breakdownOpen}
-              aria-controls={breakdownId}
-              title="查看价值评分明细"
-            >
-              价值分 <strong>{signal.score.toFixed(1)}</strong> <ChevronDown size={13} aria-hidden="true" />
-            </button>
-          ) : (
-            <span className="v5-score-pill v5-tabular">价值分 <strong>{signal.score.toFixed(1)}</strong></span>
-          )}
+          <div className="v5-signal-score-wrap">
+            <EvaluationBadge
+              targetType={primarySource ? "candidate" : "signal_cluster"}
+              targetId={primarySource?.candidate_id || signal.id}
+              visibility="public_source"
+              evaluation={evalState}
+              size="sm"
+              align="right"
+              onEvaluated={(res) => {
+                setEvalState(res.evaluation);
+                setVerdict(evaluationToSignalVerdict(res.evaluation.rating, res.evaluation.reason));
+                if (res.evaluation.rating === "no_value" && onDismissed) {
+                  onDismissed(signal, res.effect, res.taste_revision ?? undefined);
+                } else {
+                  onFeedback(
+                    ratingMeta(res.evaluation.rating).shortLabel,
+                    res.effect,
+                    res.taste_revision ?? undefined,
+                  );
+                }
+              }}
+            />
+            {hasBreakdown ? (
+              <button
+                type="button"
+                className="v5-score-btn v5-tabular"
+                onClick={() => setBreakdownOpen((v) => !v)}
+                aria-expanded={breakdownOpen}
+                aria-controls={breakdownId}
+                title="查看价值评分明细"
+              >
+                价值分 <strong>{signal.score.toFixed(1)}</strong> <ChevronDown size={13} aria-hidden="true" />
+              </button>
+            ) : (
+              <span className="v5-score-pill v5-tabular">价值分 <strong>{signal.score.toFixed(1)}</strong></span>
+            )}
+          </div>
           <div className="v5-signal-meta">
             {paper && <span className="v5-signal-meta-accent">论文</span>}
             <span>{signal.domain}</span>

@@ -786,11 +786,22 @@ class KnowledgeStore:
                         "source_item_id": e["source_item_id"],
                         "start_line": e["start_line"],
                         "end_line": e["end_line"],
+                        "visibility": e.get("visibility", "local_only"),
                     }
                     for e in top
                 ]
                 + item_citations
             )[:5]
+            if usage is not None:
+                for entry in top:
+                    usage.record_event(
+                        target_type="knowledge_page",
+                        target_id=entry["id"],
+                        release_id=entry["revision_id"],
+                        action="cited_in_answer",
+                        actor="user",
+                        visibility=entry.get("visibility", "local_only"),
+                    )
             answer_lines = [
                 phrases[0].format(count=len(citations)) + "\n"
             ]

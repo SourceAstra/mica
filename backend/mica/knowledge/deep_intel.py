@@ -572,7 +572,7 @@ class DeepIntelService:
             media_type="text/plain",
             data=text.encode("utf-8"),
             text=text,
-            origin="deep_intel",
+            origin="signal_snapshot",
             origin_url=finding["url"],
             visibility="public_source",
         )
@@ -582,10 +582,22 @@ class DeepIntelService:
 
     def dismiss_finding(self, finding_id: str) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:
-            changed = db.execute(
+            row = db.execute(
+                "SELECT id, domain, title, summary, target_title, url FROM deep_intel_findings WHERE id=?",
+                (finding_id,),
+            ).fetchone()
+            if row is None:
+                raise WorkspaceError("深挖条目不存在", 404)
+            db.execute(
                 "UPDATE deep_intel_findings SET status='dismissed' WHERE id=?",
                 (finding_id,),
-            ).rowcount
-            if not changed:
-                raise WorkspaceError("深挖条目不存在", 404)
-        return {"finding_id": finding_id, "status": "dismissed"}
+            )
+        return {
+            "finding_id": finding_id,
+            "status": "dismissed",
+            "domain": row["domain"],
+            "title": row["title"],
+            "summary": row["summary"],
+            "target_title": row["target_title"],
+            "url": row["url"],
+        }

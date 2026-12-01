@@ -28,18 +28,42 @@ class DiscoveryModels(Protocol):
     ) -> dict[str, Any]: ...
 
 
+def _repair_json_text(text: str) -> str:
+    cleaned = re.sub(r",(\s*[}\]])", r"\1", text)
+    return re.sub(
+        r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})?',
+        lambda m: m.group(0) if m.group(1) else r"\\\\",
+        cleaned,
+    )
+
+
 def parse_json_block(raw: str) -> Any:
     text = (raw or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z0-9_-]*\n?", "", text)
-        text = re.sub(r"\n?```$", "", text).strip()
-    try:
-        return json.loads(text)
-    except ValueError:
-        m = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", text)
-        if not m:
-            raise
-        return json.loads(m.group(1))
+    fence = re.search(r"```(?:[a-zA-Z0-9_-]+)?\s*\n?([\s\S]*?)\n?```", text)
+    if fence:
+        text = fence.group(1).strip()
+    candidates = [text]
+    m = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", text)
+    if m and m.group(1) != text:
+        candidates.append(m.group(1))
+    last_exc: ValueError | None = None
+    decoder = json.JSONDecoder()
+    for cand in candidates:
+        for variant in (cand, _repair_json_text(cand)):
+            try:
+                return json.loads(variant)
+            except ValueError as exc:
+                last_exc = exc
+        for start_ch in ("{", "["):
+            pos = cand.find(start_ch)
+            if pos >= 0:
+                for variant in (cand[pos:], _repair_json_text(cand[pos:])):
+                    try:
+                        obj, _ = decoder.raw_decode(variant)
+                        return obj
+                    except ValueError as exc:
+                        last_exc = exc
+    raise last_exc or ValueError("empty JSON response")
 
 
 def recommend_sources_for_profile(
@@ -49,6 +73,7 @@ def recommend_sources_for_profile(
     existing_urls: set[str] | None = None,
     model_uid: str = "",
     review_focus: list[dict[str, Any]] | None = None,
+    source_signals: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """根据公开人物画像维度（剥离 private_constraints）由大模型推荐公开权威知识发现源。"""
     domains = profile.get("domains") or []
@@ -67,6 +92,21 @@ def recommend_sources_for_profile(
     }
     if review_focus:
         public_persona["review_focus"] = [focus for focus in review_focus if focus["domain"] in domains]
+    proven_hosts = [
+        str(h).strip().lower()
+        for h in ((source_signals or {}).get("proven_hosts") or [])
+        if str(h).strip()
+    ]
+    noisy_hosts = [
+        str(h).strip().lower()
+        for h in ((source_signals or {}).get("noisy_hosts") or [])
+        if str(h).strip()
+    ]
+    if proven_hosts or noisy_hosts:
+        public_persona["source_signals"] = {
+            "proven_hosts": proven_hosts,
+            "noisy_hosts": noisy_hosts,
+        }
     dp_val = settings.get_domain_prompts()["value"]
     discovery_hint = (dp_val.get("prompts") or {}).get("source_discovery", "").strip()
     high_kw = dp_val.get("high_keywords") or []
@@ -91,6 +131,13 @@ def recommend_sources_for_profile(
         system += f"\n建议重点覆盖以下高权重领域关键词：{', '.join(high_kw[:20])}"
     if public_persona.get("review_focus"):
         system += "\n针对 review_focus 优先推荐持续产出可核对数据、实现或边界证据的公开来源，有多个独立反馈支持的方向优先。"
+    if proven_hosts or noisy_hosts:
+        signal_hints: list[str] = []
+        if proven_hosts:
+            signal_hints.append(f"优先参考 proven_hosts 高价值域名：{', '.join(proven_hosts)}")
+        if noisy_hosts:
+            signal_hints.append(f"严禁推荐 noisy_hosts 低质/噪音域名：{', '.join(noisy_hosts)}")
+        system += "\n" + "；".join(signal_hints) + "。"
     res = settings.invoke_pool_model(
         app="collection",
         model_uid=model_uid,
@@ -126,12 +173,30 @@ def recommend_sources_for_profile(
     )
     if existing_urls:
         recommended = [s for s in recommended if s["url"] not in existing_urls]
+    if noisy_hosts:
+        recommended = [
+            s
+            for s in recommended
+            if not any(
+                (host := (urlsplit(s["url"]).hostname or "").lower()) == noisy or host.endswith("." + noisy)
+                for noisy in noisy_hosts
+            )
+        ]
     proven = [focus for focus in (public_persona.get("review_focus") or []) if focus.get("origin_host")]
-    if proven:
-        def recent_hits(source: dict[str, Any]) -> int:
-            host = urlsplit(source["url"]).hostname or ""
-            return max((focus["useful_articles"] for focus in proven if focus["domain"] == source["domain"]
-                        and (host == focus["origin_host"] or host.endswith("." + focus["origin_host"]))), default=0)
+    if proven or proven_hosts:
+        def recent_hits(source: dict[str, Any]) -> tuple[int, int]:
+            host = (urlsplit(source["url"]).hostname or "").lower()
+            proven_hit = int(any(host == ph or host.endswith("." + ph) for ph in proven_hosts))
+            focus_hits = max(
+                (
+                    focus["useful_articles"]
+                    for focus in proven
+                    if focus["domain"] == source["domain"]
+                    and (host == focus["origin_host"] or host.endswith("." + focus["origin_host"]))
+                ),
+                default=0,
+            )
+            return (proven_hit, focus_hits)
 
         recommended.sort(key=recent_hits, reverse=True)
     return {
