@@ -10,6 +10,9 @@ from starlette.routing import Route
 
 from mica.api.workspace import WORKSPACE_API, _field, _object_body
 from mica.knowledge import worker_settings
+from mica.knowledge.domain_policy import domain_key, domain_override, policy_for
+from mica.knowledge.notebooklm_cli import run_notebooklm
+from mica.knowledge.settings import DEFAULT_DOMAIN_PROMPTS
 from mica.knowledge.wechat_mp import WeChatMPClient
 from mica.knowledge.workspace import WorkspaceError
 
@@ -196,20 +199,58 @@ async def query_tavily_endpoint(request: Request) -> JSONResponse:
     return JSONResponse(res)
 
 
+def _policy_domain(request: Request) -> str:
+    domain = request.query_params.get("domain", "").strip()
+    if len(domain) > 500:
+        raise WorkspaceError("领域名称过长", 422)
+    return domain
+
+
+def _confirmed_domain(domain: str, profile: dict) -> str:
+    key = domain_key(domain)
+    for value in profile.get("domains") or []:
+        if isinstance(value, str) and domain_key(value) == key:
+            return value
+    raise WorkspaceError("请从已确认的人物画像领域中选择", 422)
+
+
+def _policy_response(record: dict, domain: str) -> dict:
+    return {
+        "key": record["key"],
+        "revision_id": record["revision_id"],
+        "updated_at": record["updated_at"],
+        "value": policy_for(record, domain),
+        "fallback": record["value"] if domain else DEFAULT_DOMAIN_PROMPTS,
+        "has_overrides": bool(domain_override(record, domain)),
+    }
+
+
 async def domain_prompts_setting(request: Request) -> JSONResponse:
-    """读取或保存领域提示词与核心/排除关键词配置。"""
     store = request.app.state.settings
+    domain = _policy_domain(request)
     if request.method == "GET":
-        return JSONResponse(await run_in_threadpool(store.get_domain_prompts))
+        return JSONResponse(_policy_response(await run_in_threadpool(store.get_domain_prompts), domain))
     body = await _object_body(request)
-    return JSONResponse(await run_in_threadpool(store.update_domain_prompts, body))
+
+    def _save() -> dict:
+        active = request.app.state.profiles.current() if domain else None
+        selected = _confirmed_domain(domain, (active or {}).get("profile") or {}) if domain else ""
+        return _policy_response(store.update_domain_prompts(body, selected), selected)
+
+    return JSONResponse(await run_in_threadpool(_save))
 
 
 async def generate_domain_prompts_endpoint(request: Request) -> JSONResponse:
     """根据人物画像（P01 剥离私有约束）自动生成跨领域提示词与关键词策略。"""
     body = await _object_body(request)
+    domain = _policy_domain(request)
 
     def _run() -> dict:
+        if domain:
+            active = request.app.state.profiles.current() or {}
+            profile = active.get("profile") or {}
+            selected = _confirmed_domain(domain, profile)
+            return request.app.state.settings.generate_domain_prompts({**profile, "domains": [selected]})
         prof = body.get("profile")
         if not isinstance(prof, dict) or not prof.get("domains"):
             snap = request.app.state.profiles.snapshot()
@@ -324,7 +365,7 @@ async def notebooklm_connection(request: Request) -> JSONResponse:
             _steps()
             return out
         try:
-            ver = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=15)
+            ver = run_notebooklm(cli, ["--version"], timeout=15)
             out["cli_version"] = (ver.stdout or ver.stderr or "").strip()[:60]
         except (OSError, subprocess.SubprocessError):
             pass
@@ -348,9 +389,7 @@ async def notebooklm_connection(request: Request) -> JSONResponse:
             out["browser_ready"] = False
             out["browser_hint"] = "浏览器依赖检测失败，请手动执行第 ② 步"
         try:
-            proc = subprocess.run(
-                [cli, "auth", "check", "--json"], capture_output=True, text=True, timeout=60
-            )
+            proc = run_notebooklm(cli, ["auth", "check", "--json"], timeout=60)
         except subprocess.TimeoutExpired:
             out["status"] = "timeout"
             out["hint"] = "检测超时，请稍后重试"

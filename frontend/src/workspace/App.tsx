@@ -19,7 +19,7 @@ import { TasteModelDrawer } from "./TasteModelDrawer";
 import { TodayView } from "./TodayView";
 import { Modal, WorkspaceDetail } from "./ui";
 import { libraryLocation, outputLocation, readWorkspaceLocation, settingsLocation } from "./routes";
-import type { DiscoverySettingsTab, SettingsTab, WorkspaceRoute } from "./routes";
+import type { SettingsSubtab, SettingsTab, WorkspaceRoute } from "./routes";
 import { WorkspaceShell } from "./WorkspaceShell";
 import "./styles.css";
 import "./v5.css";
@@ -186,8 +186,8 @@ export function WorkspaceApp({
     editorHint.current = item;
     navigate(outputLocation(item.id));
   };
-  const openSettings = (tab: SettingsTab, subtab?: DiscoverySettingsTab) => {
-    navigate(settingsLocation(tab, subtab));
+  const openSettings = (tab: SettingsTab, subtab?: SettingsSubtab, app?: string) => {
+    navigate(settingsLocation(tab, subtab, app));
   };
   const updateEditorDirty = useCallback((id: string, dirty: boolean) => {
     if (dirty) dirtyEditor.current = id;
@@ -349,8 +349,10 @@ export function WorkspaceApp({
             onDirtyChange={updateEditorDirty} settingsVersion={settingsVersion} />
         </div>}
         {screen.page === "settings" && <SettingsView tab={screen.tab} discoveryTab={screen.discoveryTab}
+          modelTab={screen.modelTab} modelApp={screen.modelApp} settingsVersion={settingsVersion}
           onTabChange={openSettings} backHref={settingsBackId ? outputLocation(settingsBackId) : undefined}
-          domains={domains} onChanged={() => { refresh(); setSettingsVersion((value) => value + 1); }}
+          domains={domains} profileDomains={profile.domains} onChanged={() => { refresh(); setSettingsVersion((value) => value + 1); }}
+          openProfile={openProfile}
           openTaste={() => setTasteOpen(true)} />}
         {route === "inbox" && <InboxView navigate={(target, entry) => {
           if (entry.category === "pending_review_item") navigate(libraryLocation("materials", entry.target_id));
@@ -417,6 +419,8 @@ function ImportModal({
   done: (i: Item) => void;
 }) {
   const [file, setFile] = useState<File | null>(null),
+    [mode, setMode] = useState<"file" | "url">("file"),
+    [url, setUrl] = useState(""),
     [title, setTitle] = useState(""),
     [domain, setDomain] = useState(initialDomain),
     [busy, setBusy] = useState(false),
@@ -424,32 +428,41 @@ function ImportModal({
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!file) return;
-    if (!/\.(md|txt|rst|adoc|pdf)$/i.test(file.name)) {
-      setError("请选择 .md、.txt、.rst、.adoc 或 .pdf 文件");
-      return;
-    }
-    const isPDF = /\.pdf$/i.test(file.name);
-    const maxBytes = (isPDF ? 20 : 2) * 1024 * 1024;
-    if (file.size > maxBytes) {
-      setError(isPDF ? "PDF 文件超过 20 MiB" : "UTF-8 文本文件超过 2 MiB");
-      return;
+    if (mode === "file") {
+      if (!file) return;
+      if (!/\.(md|txt|rst|adoc|pdf|docx|html?)$/i.test(file.name)) {
+        setError("请选择网页、Markdown、TXT、RST、AsciiDoc、PDF 或 Word .docx 文件");
+        return;
+      }
+      const binary = /\.(pdf|docx|html?)$/i.test(file.name);
+      if (file.size > (binary ? 20 : 2) * 1024 * 1024) {
+        setError(binary ? "网页、PDF 或 Word 文件超过 20 MiB" : "UTF-8 文本文件超过 2 MiB");
+        return;
+      }
+    } else {
+      try {
+        if (new URL(url).protocol !== "https:") throw new Error();
+      } catch {
+        setError("请输入有效的 HTTPS 网页或文档地址");
+        return;
+      }
     }
     setBusy(true);
     setError("");
-    const form = new FormData();
-    form.append("file", file);
-    form.append("title", title);
-    form.append("domain", domain);
     try {
-      done(
-        (
-          await api<{ item: Item }>("/library/import", {
-            method: "POST",
-            body: form,
-          })
-        ).item,
-      );
+      let item: Item;
+      if (mode === "file") {
+        const form = new FormData();
+        form.append("file", file!);
+        form.append("title", title);
+        form.append("domain", domain);
+        item = (await api<{ item: Item }>("/library/import", { method: "POST", body: form })).item;
+      } else {
+        item = (await api<{ item: Item }>("/library/import-url", {
+          method: "POST", body: JSON.stringify({ url, title, domain }),
+        })).item;
+      }
+      done(item);
     } catch (e) {
       setError(message(e));
     } finally {
@@ -459,22 +472,34 @@ function ImportModal({
 
   return (
     <Modal
-      title="导入本地资料"
+      title="导入资料"
       close={() => {
         if (!busy) close();
       }}
     >
       <form onSubmit={submit} className="workspace-form">
-        <label>
-          原文件
-          <input
-            type="file"
-            accept=".md,.txt,.rst,.adoc,.pdf"
-            required
-            onChange={(e) => setFile(e.target.files?.[0] || null)}
-          />
-        </label>
-        <small>UTF-8 文本最大 2 MiB · PDF 最大 20 MiB · 仅本地保存</small>
+        <div className="workspace-inline" role="group" aria-label="资料来源方式">
+          <button type="button" className={mode === "file" ? "workspace-primary" : "workspace-btn"} onClick={() => setMode("file")}>本地文件</button>
+          <button type="button" className={mode === "url" ? "workspace-primary" : "workspace-btn"} onClick={() => setMode("url")}>网页或外部文档</button>
+        </div>
+        {mode === "file" ? (
+          <>
+            <label>
+              选择文件
+              <input type="file" accept=".md,.txt,.rst,.adoc,.pdf,.docx,.html,.htm" required
+                onChange={(e) => setFile(e.target.files?.[0] || null)} />
+            </label>
+            <small>支持 Markdown、TXT、RST、AsciiDoc、网页 HTML、PDF 和 Word .docx。文本最大 2 MiB，其他文件最大 20 MiB。</small>
+          </>
+        ) : (
+          <>
+            <label>
+              HTTPS 网页或文档地址
+              <input type="url" required value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://example.com/article 或文件地址" />
+            </label>
+            <small>支持网页、Markdown、PDF 和 Word .docx；外部资料会保留原地址与原文件副本。</small>
+          </>
+        )}
         <label>
           标题（可选）
           <input
@@ -496,7 +521,7 @@ function ImportModal({
             {error}
           </p>
         )}
-        <button className="workspace-primary" disabled={busy || !file}>
+        <button className="workspace-primary" disabled={busy || (mode === "file" ? !file : !url.trim())}>
           {busy ? "正在导入…" : "导入资料"}
         </button>
       </form>

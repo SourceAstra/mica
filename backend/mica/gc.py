@@ -9,7 +9,7 @@ from pathlib import Path
 from mica.knowledge.storage import StorageService
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore
 
-DEFAULT_DATA = Path(__file__).resolve().parents[2] / "workspace-data"
+DEFAULT_DATA = Path(__file__).resolve().parents[2] / ".data"
 
 
 def main() -> int:

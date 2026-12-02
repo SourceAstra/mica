@@ -14,7 +14,7 @@ from .discovery_papers import _ARXIV_VERSION, arxiv_id, paper_state
 from .intelligence import BRIEF_READY_SQL
 from .output_language import read_value as read_output_language
 from .usage import UsageStore, canonical_article_key
-from .workspace import WorkspaceError
+from .workspace import WorkspaceError, WorkspaceStore
 
 _TRACKING_PARAMS = frozenset({"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid", "ref", "spm"})
 
@@ -378,6 +378,7 @@ def read_intelligence_feed(
         for row in page_rows
     }
     eval_map = UsageStore.fetch_evaluation_map(db, list(eval_keys.values()))
+    kept_items = WorkspaceStore.anchored_items_by_url(db, [row["url"] for row in page_rows])
 
     candidates = []
     for row in page_rows:
@@ -395,6 +396,7 @@ def read_intelligence_feed(
         entry["evaluation"] = eval_map.get(eval_keys.get(entry["id"], ""))
         paper_hash = entry.pop("paper_hash")
         paper_item_id = entry.pop("paper_item_id")
+        entry["kept_item_id"] = paper_item_id or kept_items.get(entry["url"])
         entry["paper"] = paper_state(entry["id"], paper_hash, paper_item_id) if arxiv_id(entry["url"]) else None
         attempts = entry.pop("excerpt_attempts")
         attempt = {

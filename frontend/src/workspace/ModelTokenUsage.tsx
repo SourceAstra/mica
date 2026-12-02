@@ -14,22 +14,12 @@ type TokenUsage = TokenCounts & {
   start_day: string;
   end_day: string;
   models: (TokenCounts & { model_id: string; protocol: string })[];
-  apps: (TokenCounts & { app: string })[];
+  apps: (TokenCounts & { app: string; label?: string })[];
 };
 
 const periods = [[1, "今天"], [7, "近 7 天"], [30, "近 30 天"]] as const;
 const number = new Intl.NumberFormat("zh-CN");
 const protocolLabels: Record<string, string> = { openai: "OpenAI 兼容", anthropic: "Anthropic 兼容", ollama: "Ollama" };
-// 应用维度：睡梦复盘走 screening 模型池但单独记到 sleep；'' 为历史未标注数据。
-const appLabels: Record<string, string> = {
-  sleep: "睡梦巩固",
-  screening: "AI筛选与提炼",
-  reading: "精读伴读",
-  writing: "工坊写作",
-  collection: "信息采集",
-  default: "全局默认",
-  "": "未标注",
-};
 
 // Token 消耗数用 K/M/B 紧凑显示（1 万以内保持精确），避免长数字难以一眼比较。
 const trimZeros = (text: string) =>
@@ -54,7 +44,8 @@ export const compactTokenCount = (value: number) => {
 const tokenValue = (value: number, reports: number) => (reports ? compactTokenCount(value) : "—");
 const tokenExact = (value: number, reports: number) => (reports ? number.format(value) : undefined);
 
-export function ModelTokenUsage({ refreshKey }: { refreshKey: number }) {  const [days, setDays] = useState<(typeof periods)[number][0]>(1);
+export function ModelTokenUsage({ refreshKey }: { refreshKey: number }) {
+  const [days, setDays] = useState<(typeof periods)[number][0]>(1);
   const [reload, setReload] = useState(0);
   const [read, setRead] = useState<{ key: string; result: TokenUsage | null; error: string } | null>(null);
   const key = `${days}:${refreshKey}:${reload}`;
@@ -117,7 +108,7 @@ export function ModelTokenUsage({ refreshKey }: { refreshKey: number }) {  const
                 <tbody>
                   {usage.apps.map((app) => (
                     <tr key={app.app || "unlabeled"}>
-                      <th scope="row">{appLabels[app.app] || app.app}</th>
+                      <th scope="row">{app.label || app.app || "历史未归因"}</th>
                       <td title={tokenExact(app.input_tokens, app.input_reports)}>{tokenValue(app.input_tokens, app.input_reports)}</td>
                       <td title={tokenExact(app.output_tokens, app.output_reports)}>{tokenValue(app.output_tokens, app.output_reports)}</td>
                       <td>{number.format(app.requests)}</td>
@@ -126,6 +117,9 @@ export function ModelTokenUsage({ refreshKey }: { refreshKey: number }) {  const
                 </tbody>
               </table>
             </div>
+            {usage.apps.some((app) => !app.app) && (
+              <p className="workspace-note">历史未归因的请求计入用量合计。原记录缺少业务类别。</p>
+            )}
           </details>
         )}
         {usage.models.length > 0 && (

@@ -29,6 +29,7 @@ export function RadarCollection({
   onAnalyzeNow,
   onCollectNow,
   collecting,
+  onOpenSources,
 }: {
   today?: DiscoveryCollectionToday;
   funnel?: DiscoveryFunnel | null;
@@ -45,6 +46,7 @@ export function RadarCollection({
   onAnalyzeNow: () => void;
   onCollectNow: () => void;
   collecting: boolean;
+  onOpenSources: () => void;
 }) {
   const dateInputRef = useRef<HTMLInputElement>(null);
 
@@ -188,10 +190,12 @@ export function RadarCollection({
         </div>
 
         <div className="radar-top-right">
-          <span
+          <button
+            type="button"
             className={`radar-heartbeat ${heartbeatTone}`}
-            title="源健康状态：成功/启用源数"
-            aria-label="源健康状态"
+            title="打开信源与信噪比治理表"
+            aria-label="打开信源与信噪比页面"
+            onClick={onOpenSources}
           >
             <span className="radar-heartbeat-dot" aria-hidden="true" />
             <Radio size={14} aria-hidden="true" />
@@ -206,7 +210,7 @@ export function RadarCollection({
             ) : (
               <span className="radar-heartbeat-text">{loading ? "读取引擎状态…" : "状态暂不可用"}</span>
             )}
-          </span>
+          </button>
         </div>
       </div>
 

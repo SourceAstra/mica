@@ -8,6 +8,7 @@ config/secrets.env
 data/
 /data-*/
 /workspace-data/
+/.data/
 library-exports/
 *.sqlite
 *.sqlite-shm
@@ -36,3 +37,10 @@ frontend/.deploy-build.*/
 
 # ---- 旧构建快照 ----
 frontend/build.prev-*/
+
+# ---- 跨平台安装包构建产物 ----
+/dist/
+*.spec
+
+# ---- 本地个人资料，不入库 ----
+/*.pptx

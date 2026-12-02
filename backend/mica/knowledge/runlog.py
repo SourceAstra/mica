@@ -6,7 +6,6 @@
 """
 from __future__ import annotations
 
-import contextvars
 import logging
 import re
 import threading
@@ -73,6 +72,17 @@ APP_NAMES: dict[str, str] = {
     "writing": "Writing",
     "collection": "Collect",
     "default": "Default",
+    "chat": "Workspace Chat",
+    "studio_chat": "Studio Chat",
+    "briefing": "Briefing",
+    "research": "Deep Research",
+    "audit": "Draft Audit",
+    "visual": "Visual Diagnosis",
+    "sleep": "Sleep Review",
+    "profile": "Profile",
+    "domain_policy": "Domain Policy",
+    "connection_test": "Connection Test",
+    "other": "Other Model Calls",
 }
 
 
@@ -93,44 +103,11 @@ def _event_name(stage: str, event: str) -> str:
     return event.lower() if event.isupper() else event
 
 
-# 当前模型调用所属的应用名。invoke_pool_model 入口设置，供协议层（无 app 参数）打 TOKENS 行时标注任务。
-_current_app: contextvars.ContextVar[str] = contextvars.ContextVar("runlog_app", default="")
-
-
-def bind_app(app: str) -> contextvars.Token[str]:
-    """绑定当前线程/协程的模型应用名；返回 token 供 reset。"""
-    return _current_app.set(app or "")
-
-
-def unbind_app(token: contextvars.Token[str]) -> None:
-    _current_app.reset(token)
-
-
-# 当前模型调用的计费归属应用名。默认跟随日志应用名，个别调用可用 bind_usage_app 单独标注
-# （如睡梦复盘走 screening 模型池但计费记到 sleep）。
-_current_usage_app: contextvars.ContextVar[str] = contextvars.ContextVar("runlog_usage_app", default="")
-
-
-def bind_usage_app(app: str) -> contextvars.Token[str]:
-    return _current_usage_app.set(app or "")
-
-
-def unbind_usage_app(token: contextvars.Token[str]) -> None:
-    _current_usage_app.reset(token)
-
-
-def usage_app() -> str:
-    """模型 Token 用量统计的归属应用名；未单独标注时回退到日志应用名。"""
-    return _current_usage_app.get() or _current_app.get()
-
-
 def log(stage: str, event: str, status: str = "", **kv: Any) -> None:
     """记一条结构化运行事件；kv 中值为 None 的键会被省略。"""
     label = event
     if stage == "LLM":
-        # 应用名进方括号；event 本身是应用名时改显示调用类型，TOKENS 这类固定事件借用上下文应用名。
-        is_app_event = event in APP_NAMES or event.endswith("~stream")
-        task = task_name("LLM", (event if is_app_event else _current_app.get()) or "default")
+        task = task_name("LLM", str(kv.get("app") or "default") if event == "TOKENS" else event)
         label = _event_name("LLM", event)
     else:
         task = task_name(stage, event)

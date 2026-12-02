@@ -10,7 +10,6 @@ import {
   GitCompare,
   Layers,
   ListTree,
-  MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
   Search,
@@ -20,10 +19,11 @@ import {
   X,
 } from "lucide-react";
 import { api, date, message } from "./api";
-import { DocumentReaderDock } from "./DocumentReaderDock";
 import { EvaluationBadge } from "./EvaluationBadge";
+import type { EvaluateResponse } from "./EvaluationBadge";
 import { MarkdownView } from "./MarkdownView";
 import { RelatedDocsPanel, type ThemeSynthesisPayload } from "./RelatedDocsPanel";
+import { TechnicalReadingAction } from "./TechnicalReading";
 import { TopicTagsModal } from "./TopicTagsModal";
 import { Modal } from "./ui";
 import type {
@@ -129,13 +129,11 @@ export function ColumnWorkbench({
   const [selectedKey, setSelectedKey] = useState<string>("");
   const [checkedKeys, setCheckedKeys] = useState<string[]>([]);
   const [readMode, setReadMode] = useState<"rich" | "raw" | "pdf_embed">("rich");
-  const [rightDock, setRightDock] = useState<"none" | "related" | "reader">(() =>
+  const [rightDock, setRightDock] = useState<"none" | "related">(() =>
     typeof window !== "undefined" && window.innerWidth >= 1220 ? "related" : "none",
   );
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [mobileReaderOpen, setMobileReaderOpen] = useState(false);
-  // 伴读模式自动收起左边栏时记录来源；手动展开/收起后清掉，避免切回时误恢复。
-  const autoHiddenLeftRef = useRef(false);
 
   const [docCache, setDocCache] = useState<Record<string, CachedDetail>>({});
   const [loadingKey, setLoadingKey] = useState("");
@@ -157,19 +155,6 @@ export function ColumnWorkbench({
     setCheckedKeys([]);
     setMobileReaderOpen(false);
   }, [domain]);
-
-  // 伴读模式时左边栏自动隐藏（阅读器+伴读双栏时腾出正文宽度）；切回关联/关闭时自动恢复。
-  useEffect(() => {
-    if (rightDock === "reader") {
-      setLeftCollapsed((cur) => {
-        if (!cur) autoHiddenLeftRef.current = true;
-        return true;
-      });
-    } else if (autoHiddenLeftRef.current) {
-      autoHiddenLeftRef.current = false;
-      setLeftCollapsed(false);
-    }
-  }, [rightDock]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -303,6 +288,15 @@ export function ColumnWorkbench({
     () => allEntries.find((e) => e.key === selectedKey) || null,
     [allEntries, selectedKey],
   );
+
+  const updateSelectedEvaluation = ({ evaluation }: EvaluateResponse) => {
+    if (!selectedEntry) return;
+    setDocs((current) => current.map((doc) =>
+      doc.id === selectedEntry.id && doc.target_type === selectedEntry.entryType
+        ? { ...doc, evaluation }
+        : doc
+    ));
+  };
 
   useEffect(() => {
     if (!selectedEntry || selectedEntry.entryType === "note") return;
@@ -736,10 +730,7 @@ export function ColumnWorkbench({
               className="v5-colwb-railexpand"
               aria-label="展开资料目录"
               title="展开资料目录"
-              onClick={() => {
-                autoHiddenLeftRef.current = false;
-                setLeftCollapsed(false);
-              }}
+              onClick={() => setLeftCollapsed(false)}
             >
               <PanelLeftOpen size={16} aria-hidden="true" />
             </button>
@@ -756,11 +747,8 @@ export function ColumnWorkbench({
                 type="button"
                 className="v5-colwb-sidecollapse"
                 aria-label="收起资料目录"
-                title="收起资料目录（伴读模式会自动收起）"
-                onClick={() => {
-                  autoHiddenLeftRef.current = false;
-                  setLeftCollapsed(true);
-                }}
+                title="收起资料目录"
+                onClick={() => setLeftCollapsed(true)}
               >
                 <PanelLeftClose size={15} aria-hidden="true" />
               </button>
@@ -1088,15 +1076,7 @@ export function ColumnWorkbench({
                         evaluation={selectedEntry.doc?.evaluation ?? null}
                         size="md"
                         align="left"
-                        onEvaluated={(res) =>
-                          setDocs((prev) =>
-                            prev.map((d) =>
-                              d.target_type === selectedEntry.entryType && d.id === selectedEntry.id
-                                ? { ...d, evaluation: res.evaluation }
-                                : d,
-                            ),
-                          )
-                        }
+                        onEvaluated={updateSelectedEvaluation}
                       />
                     )}
                   </div>
@@ -1198,15 +1178,13 @@ export function ColumnWorkbench({
                       >
                         <Layers size={13} aria-hidden="true" /> 关联文章
                       </button>
-                      <button
-                        type="button"
-                        className={`v5-btn${rightDock === "reader" ? " soft" : ""}`}
-                        onClick={() =>
-                          setRightDock((cur) => (cur === "reader" ? "none" : "reader"))
-                        }
-                      >
-                        <MessageSquare size={13} aria-hidden="true" /> AI 伴读
-                      </button>
+                      <TechnicalReadingAction
+                        key={selectedEntry.key}
+                        targetType={selectedEntry.entryType}
+                        targetId={selectedEntry.id}
+                        onSavedNote={onChanged}
+                        onEvaluated={updateSelectedEvaluation}
+                      />
                     </>
                   )}
 
@@ -1318,15 +1296,6 @@ export function ColumnWorkbench({
                     <button
                       type="button"
                       className="v5-colwb-railexpand"
-                      aria-label="展开 AI 伴读"
-                      title="展开 AI 伴读"
-                      onClick={() => setRightDock("reader")}
-                    >
-                      <MessageSquare size={16} aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      className="v5-colwb-railexpand"
                       aria-label="展开关联文章"
                       title="展开关联文章"
                       onClick={() => setRightDock("related")}
@@ -1336,32 +1305,13 @@ export function ColumnWorkbench({
                   </aside>
                 )}
 
-                {rightDock !== "none" && selectedEntry.entryType !== "note" && (
+                {rightDock === "related" && selectedEntry.entryType !== "note" && (
                   <aside
                     className="v5-colwb-aidock"
-                    aria-label={rightDock === "related" ? "跨专栏关联文章" : "AI 伴读助手"}
+                    aria-label="跨专栏关联文章"
                   >
                     <div className="v5-colwb-docktabs">
-                      <div className="v5-segmented" role="tablist" aria-label="右侧辅助栏">
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={rightDock === "related"}
-                          className={rightDock === "related" ? "active" : ""}
-                          onClick={() => setRightDock("related")}
-                        >
-                          <Layers size={12} aria-hidden="true" /> 关联文章
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={rightDock === "reader"}
-                          className={rightDock === "reader" ? "active" : ""}
-                          onClick={() => setRightDock("reader")}
-                        >
-                          <MessageSquare size={12} aria-hidden="true" /> AI 伴读
-                        </button>
-                      </div>
+                      <strong>关联文章</strong>
                       <button
                         type="button"
                         className="workspace-icon"
@@ -1372,32 +1322,18 @@ export function ColumnWorkbench({
                       </button>
                     </div>
                     <div className="v5-colwb-dockbody">
-                      {rightDock === "related" ? (
-                        <RelatedDocsPanel
-                          key={selectedEntry.key}
-                          compact
-                          limit={40}
-                          targetType={selectedEntry.entryType}
-                          targetId={selectedEntry.id}
-                          docTitle={selectedEntry.title}
-                          openItemId={onOpenItemId}
-                          openKnowledge={onOpenKnowledge}
-                          onSynthesizeWithTheme={onSynthesizeWithTheme}
-                          onChanged={onChanged}
-                        />
-                      ) : (
-                        <div className="v5-colwb-dockscroll">
-                          <DocumentReaderDock
-                            key={selectedEntry.key}
-                            targetType={selectedEntry.entryType}
-                            targetId={selectedEntry.id}
-                            docTitle={selectedEntry.title}
-                            docDomain={domain}
-                            visibility={selectedEntry.visibility}
-                            onSavedNote={onChanged}
-                          />
-                        </div>
-                      )}
+                      <RelatedDocsPanel
+                        key={selectedEntry.key}
+                        compact
+                        limit={40}
+                        targetType={selectedEntry.entryType}
+                        targetId={selectedEntry.id}
+                        docTitle={selectedEntry.title}
+                        openItemId={onOpenItemId}
+                        openKnowledge={onOpenKnowledge}
+                        onSynthesizeWithTheme={onSynthesizeWithTheme}
+                        onChanged={onChanged}
+                      />
                     </div>
                   </aside>
                 )}

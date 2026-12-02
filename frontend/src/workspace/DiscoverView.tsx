@@ -3,7 +3,7 @@ import { Plus, Search, Sparkles, X } from "lucide-react";
 import { api, message } from "./api";
 import { DiscoveryFeed } from "./DiscoveryFeed";
 import { DiscoveryFocus } from "./DiscoveryFocus";
-import { adapterLabels, discoveryDate, formatRelativeDay, SourceStatus } from "./discoveryDisplay";
+import { adapterLabels, discoveryDate, formatRelativeDay, SourceStatus, SourceValueBadge } from "./discoveryDisplay";
 import { RadarCollection } from "./RadarCollection";
 import type { RadarPipelineStage } from "./RadarCollection";
 import { SignalCard } from "./SignalCard";
@@ -31,10 +31,10 @@ type RadarRead = {
 };
 
 const recLabels: Record<SourceHealthItem["recommendation"], { label: string; tone: "mica" | "info" | "warn" | "danger" }> = {
-  core: { label: "核心高价值源", tone: "mica" },
-  healthy: { label: "健康运行", tone: "mica" },
-  protected: { label: "锁定 / 低频保护", tone: "info" },
-  throttle: { label: "建议暂停降噪", tone: "danger" },
+  core: { label: "核心供给", tone: "mica" },
+  healthy: { label: "运行稳定", tone: "mica" },
+  protected: { label: "受保护", tone: "info" },
+  throttle: { label: "低信噪", tone: "danger" },
 };
 
 export function DiscoverView({
@@ -329,12 +329,35 @@ export function DiscoverView({
         }
       />
 
+      {overview?.jobs.recommend && (
+        overview.jobs.recommend.running
+        || Boolean(overview.jobs.recommend.error)
+        || Boolean(overview.jobs.recommend.result.budget_exhausted)
+        || (overview.jobs.recommend.result.sources?.length ?? 0) > 0
+      ) && (
+        <div className="workspace-banner discovery-recommendation-notice" role="status">
+          <span>
+            {overview.jobs.recommend.running
+              ? "正在自动寻找可补充的知识源。"
+              : overview.jobs.recommend.error
+                ? `最近一次自动推荐失败：${overview.jobs.recommend.error}`
+                : overview.jobs.recommend.result.budget_exhausted
+                  ? "自动推荐等待模型预算恢复。"
+                  : `自动推荐${overview.jobs.recommend.finished_at ? ` · ${discoveryDate(overview.jobs.recommend.finished_at, overview.value.timezone)}` : ""} · ${overview.jobs.recommend.result.sources?.length ?? 0} 个待确认来源。`}
+            {" "}推荐只生成候选，不会自动登记或启用。
+          </span>
+          <button type="button" className="workspace-btn" onClick={() => openSettings("sources")}>
+            查看并更新来源
+          </button>
+        </div>
+      )}
+
       {tab === "stream" && (
         <RadarCollection
           today={overview?.collection_today}
           funnel={funnel}
           loading={overviewLoading}
-          automatic={overview?.value.collection.enabled}
+          automatic={overview ? Boolean(overview.value.collection.enabled && overview.value.collection.time) : undefined}
           analyzing={analyzing}
           screeningRunning={overview?.jobs.screening?.running}
           dateRange={dateRange}
@@ -343,6 +366,7 @@ export function DiscoverView({
           onSelectRange={selectDateRange}
           onSelectDay={setCollectionDay}
           onSelectStage={setStage}
+          onOpenSources={() => setTab("sources")}
           onAnalyzeNow={() => void runAnalyzeNow()}
           onCollectNow={() => void collectAllNow()}
           collecting={collectAllBusy}
@@ -590,6 +614,7 @@ export function DiscoverView({
                     <tr key={src.id}>
                       <td>
                         <strong>{src.title}</strong>
+                        <div style={{ marginTop: 4 }}><SourceValueBadge health={h} /></div>
                         <div style={{ fontSize: 11, color: "var(--v5-muted)" }}>
                           {src.domain} · {adapterLabels[src.adapter]} · 每 {src.interval_hours}h
                         </div>

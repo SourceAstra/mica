@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 from starlette.applications import Starlette
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
@@ -23,7 +24,7 @@ from mica.api.questions import (
     archive as api_question_archive,
     insufficient as api_question_insufficient,
 )
-from mica.api.reading_reports import evaluate_reading as api_evaluate_reading
+from mica.api.reading_reports import evaluate_reading as api_evaluate_reading, reading_prepare
 from mica.api.sources import (
     dismiss_deep_intel as api_dismiss_deep_intel,
     keep_deep_intel as api_keep_deep_intel,
@@ -210,7 +211,6 @@ def _make_test_client(env: SimpleNamespace) -> TestClient:
     for k, v in vars(env).items():
         setattr(app.state, k, v)
 
-    @app.middleware("http")
     async def _attach_profile(request: Any, call_next: Any) -> Any:
         request.state.active_profile = env.profiles.current() or {
             "revision_id": "test-profile",
@@ -227,6 +227,7 @@ def _make_test_client(env: SimpleNamespace) -> TestClient:
         }
         return await call_next(request)
 
+    app.add_middleware(BaseHTTPMiddleware, dispatch=_attach_profile)
     return TestClient(app)
 
 
@@ -932,7 +933,8 @@ def test_07_sleep_review_rules_protection_changelog_and_ack(tmp_path: Path) -> N
         for row in payload["rows"]:
             key, _sec, vote, _eng, _title, _claim, _exc = row
             if vote == "high_value":
-                high_key = high_key or key
+                if "448G SerDes PAM4" in _title:
+                    high_key = key
                 reviews.append([key, "high_value", True])
             elif vote in ("no_value", "irrelevant"):
                 reviews.append([key, "no_value", False])
@@ -1386,7 +1388,13 @@ def test_09_roi_cooldown_multichannel_and_no_llm_graceful_degradation(tmp_path: 
         confirm=True,
     )
     env.mcp.get_knowledge(id=pub_page["id"], client="test-mcp")
-    env.mcp.search_knowledge(query="photonic-waveguide-gap", domain="光互连")
+    private_query = "photonic-waveguide-gap"
+    env.mcp.search_knowledge(query=private_query, domain="光互连")
+    assert any(row["query"] == private_query for row in env.usage.top_misses())
+    assert all(row["query"] != private_query for row in env.usage.top_misses(public_only=True))
+    env.usage.record_miss(
+        origin="mcp_miss", query="public-optical-switch-gap", domain="光互连", visibility="public_source",
+    )
 
     evolved = env.taste.evolve_if_due(force=True, use_model=False)
     assert any("缺口：" in a for a in evolved["active_anchors"])
@@ -1457,15 +1465,18 @@ def test_10_whitebox_preferences_and_409_optimistic_lock(tmp_path: Path) -> None
     _activate_profile(env, domains=["AI算力", "光互连"], depth="expert")
 
     # 先沉淀一次信号形态权重 + 睡梦变更（含新增概念、新增条款、深度变更）
-    env.taste.apply_signal_feedback(
-        domain="AI算力",
-        topic="AI算力",
+    source = env.sources.add(
+        title="AI Infra", domain="AI算力", url="https://example-infra.org/rss", adapter="rss",
+    )
+    cluster_id, _ = _seed_cluster(
+        env, source_id=source["id"], domain="AI算力",
         title="AI Infra Overview",
-        verdict="too_shallow",
+        url="https://example-infra.org/overview",
+        excerpt="Overview of tensor parallelism in inference infrastructure.",
         signal_type="trend",
         concepts=["tensor-parallel"],
-        visibility="public_source",
     )
+    env.briefing.submit_feedback(cluster_id, verdict="too_shallow")
     sleep_state = env.taste.consolidate_from_sleep(
         sleep_day="2026-12-01",
         reviewed_articles=[],
@@ -1709,3 +1720,109 @@ def test_12_exploration_quota_and_no_llm_concept_fallback(tmp_path: Path) -> Non
     assert entries[0].brief.concepts == expected_concepts
     assert len(entries[0].brief.concepts) >= 2
     assert normalize_concept("448G-SerDes") == "448g-serdes"
+
+
+def test_briefing_synthesis_excludes_local_explanations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _make_env(tmp_path)
+    calls: list[dict[str, Any]] = []
+
+    def capture(**kwargs: Any) -> dict[str, str]:
+        calls.append(kwargs)
+        return {"reply": '{"synthesis":"综合公开变化","ideas":[]}', "model_uid": "test"}
+
+    monkeypatch.setattr(env.settings, "get_model_pool", lambda: {
+        "models": [{"uid": "test", "enabled": True, "api_key_configured": True}],
+        "active_model_uid": "test",
+    })
+    monkeypatch.setattr(env.settings, "invoke_pool_model", capture)
+    cluster = {
+        "id": "cluster", "domain": "AI算力", "title": "公开动态",
+        "summary": "公开原文摘要", "why_you": "命中探针：本地私有标记", "score": 9.0,
+    }
+    env.briefing._synthesize_briefing([cluster], total_top=1, raw_candidates=1, filtered_count=0, lang="zh-CN")
+    digest = json.loads(calls[0]["messages"][0]["content"])[0]
+    assert digest["summary"] == cluster["summary"]
+    assert "本地私有标记" not in str(calls[0])
+
+
+def test_mcp_historical_revision_binds_body_and_verification(tmp_path: Path) -> None:
+    env = _make_env(tmp_path)
+    revisions = []
+    for phase in ("Alpha", "Beta"):
+        evidence = f"Dynamic batching results for {phase}."
+        item = env.workspace.import_item(
+            filename=f"{phase}.txt", title=phase, domain="AI算力", media_type="text/plain",
+            data=evidence.encode(), text=evidence,
+        )
+        reviewed = env.workspace.review_item(item["id"], revision_id=item["revision_id"], excerpt=evidence)
+        previous = revisions[-1] if revisions else None
+        revisions.append(env.knowledge.publish(
+            item_id=item["id"], item_revision_id=reviewed["revision_id"], conditions=f"Conditions for {phase}",
+            title=phase, request_id=phase, confirm=True, page_id=previous["id"] if previous else None,
+            base_revision_id=previous["revision_id"] if previous else None,
+        ))
+
+    old, current = revisions
+    result = env.mcp.get_knowledge(id=old["id"], version=old["revision_id"])
+    assert result["entry"]["revision_id"] == old["revision_id"]
+    assert "Dynamic batching results for Alpha." in result["markdown"]
+    assert "Dynamic batching results for Beta." not in result["markdown"]
+    assert result["verification"]["id"] == old["verification_id"]
+    assert env.mcp.get_knowledge(id=old["id"])["entry"]["revision_id"] == current["revision_id"]
+    with pytest.raises(WorkspaceError) as exc:
+        env.mcp.get_knowledge(id=old["id"], version="missing")
+    assert exc.value.status == 404
+
+
+def test_candidate_prepare_upgrades_excerpt_and_preserves_old_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    env = _make_env(tmp_path)
+    src = env.sources.add(title="Public feed", domain="AI算力", url="https://example.org/rss", adapter="rss")
+    cid = _seed_candidate(
+        env, source_id=src["id"], title="Dynamic batching evidence",
+        url="https://example.org/article", excerpt="Batching improves goodput.",
+        domain="AI算力",
+    )
+    app = Starlette(routes=[Route("/reader/{target_type}/{target_id}/prepare", reading_prepare, methods=["POST"])])
+    for name, value in vars(env).items():
+        setattr(app.state, name, value)
+    app.state.upload_slot = asyncio.Semaphore(1)
+    url = f"/reader/candidate/{cid}/prepare"
+    calls = []
+    def web_text(candidate: Any) -> str:
+        calls.append(candidate.id)
+        return "" if len(calls) == 1 else "The full technical article contains this result and its methodology."
+
+    monkeypatch.setattr("mica.api.reading_reports._web_text", web_text)
+    with TestClient(app) as client:
+        excerpt = client.post(url, json={"mode": "excerpt_only"}).raise_for_status().json()["source"]
+        assert client.post(url, json={"mode": "full"}).raise_for_status().json()["source"] == excerpt
+        full = client.post(url, json={"mode": "full"}).raise_for_status().json()["source"]
+        assert client.post(url, json={"mode": "full"}).raise_for_status().json()["source"] == full
+    assert calls == [cid, cid]
+    assert excerpt["coverage"] == "excerpt"
+    assert full["coverage"] == "full_text" and full["id"] != excerpt["id"]
+    with env.workspace.connection() as db:
+        assert db.execute("SELECT 1 FROM reading_source_revisions WHERE id=?", (excerpt["id"],)).fetchone()
+
+
+def test_signal_depth_feedback_preserves_value_before_and_after_replay(tmp_path: Path) -> None:
+    env = _make_env(tmp_path)
+    _activate_profile(env, domains=["AI算力"], depth="overview")
+    source = env.sources.add(title="Benchmarks", domain="AI算力", url="https://example.org/rss", adapter="rss")
+    cluster_id, _ = _seed_cluster(
+        env, source_id=source["id"], domain="AI算力", title="KV Cache Benchmark",
+        url="https://example.org/benchmark", excerpt="KV cache evaluated across four request mixes.",
+        signal_type="benchmark", concepts=["kv-cache"],
+    )
+    env.briefing.submit_feedback(cluster_id, verdict="high_value")
+    env.briefing.submit_feedback(cluster_id, verdict="too_shallow")
+    env.briefing.submit_feedback(cluster_id, verdict="too_shallow")
+    assert env.usage.get_reading_evaluation("signal_cluster", cluster_id)["rating"] == "high_value"
+    for state in (env.taste.current(), env.taste.evolve_if_due(force=True, use_model=False)):
+        assert state["concept_weights"]["kv-cache"]["pos"] == pytest.approx(1.5)
+        assert state["signal_type_weights"]["benchmark"]["neg"] == pytest.approx(0.4)
+        assert state["topics"][0]["depth_floor"] == pytest.approx(1.5)
+    env.briefing.submit_feedback(cluster_id, verdict="medium_value")
+    assert env.taste.evolve_if_due(force=True, use_model=False)["topics"][0]["depth_floor"] == pytest.approx(1.5)

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { BookmarkPlus, HelpCircle, Layers, Lock, Radar, Trash2, Unlock, X } from "lucide-react";
 import { api, message } from "./api";
+import { KeepTopicsModal } from "./TopicTagsModal";
 import type { DeepIntelFinding, DomainBranch, Item, QuestionProbe, WatchTarget } from "./types";
 import { Card, Empty, StatusPill } from "./ui";
 
@@ -23,6 +24,7 @@ export function DiscoveryFocus({
   const [branches, setBranches] = useState<DomainBranch[]>([]);
   const [watches, setWatches] = useState<WatchTarget[]>([]);
   const [deepFindings, setDeepFindings] = useState<DeepIntelFinding[]>([]);
+  const [keepTarget, setKeepTarget] = useState<DeepIntelFinding | null>(null);
   const [huntingTarget, setHuntingTarget] = useState("");
   const [questions, setQuestions] = useState<QuestionProbe[]>([]);
   const [focusReview, setFocusReview] = useState<FocusReview | null>(null);
@@ -74,6 +76,17 @@ export function DiscoveryFocus({
     loadAll(controller.signal);
     return () => controller.abort();
   }, [tab, refreshKey]);
+
+  const keepFinding = async (finding: DeepIntelFinding, topics: string[]) => {
+    await api(`/deep-intel/${encodeURIComponent(finding.id)}/keep`, {
+      method: "POST",
+      body: JSON.stringify({ topics }),
+    });
+    setKeepTarget(null);
+    setNotice(`已将「${finding.title}」存入智库。`);
+    loadAll();
+    onChanged();
+  };
 
   const createBaseline = async (e: FormEvent) => {
     e.preventDefault();
@@ -355,16 +368,7 @@ export function DiscoveryFocus({
                           <button
                             type="button"
                             className="workspace-primary"
-                            onClick={async () => {
-                              try {
-                                await api(`/deep-intel/${encodeURIComponent(f.id)}/keep`, { method: "POST", body: JSON.stringify({}) });
-                                setNotice(`已将「${f.title}」存入智库。`);
-                                loadAll();
-                                onChanged();
-                              } catch (e) {
-                                setError(message(e));
-                              }
-                            }}
+                            onClick={() => setKeepTarget(f)}
                           >
                             <BookmarkPlus size={14} /> 存入智库
                           </button>
@@ -384,6 +388,14 @@ export function DiscoveryFocus({
                     </div>
                   ))}
               </div>
+            )}
+            {keepTarget && (
+              <KeepTopicsModal
+                title={keepTarget.title}
+                suggestedTopic={keepTarget.domain}
+                onClose={() => setKeepTarget(null)}
+                onConfirm={(topics) => keepFinding(keepTarget, topics)}
+              />
             )}
           </Card>
           <Card title="监视目标" className="discovery-focus-card">

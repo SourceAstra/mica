@@ -1,0 +1,61 @@
+"""Mica 跨平台统一启动入口（`python -m mica` 或独立可执行包）。"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from pathlib import Path
+
+
+def _open_browser_when_ready(url: str) -> None:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    health_url = f"{url}/api/v1/health"
+    for _ in range(40):
+        try:
+            with opener.open(health_url, timeout=1.0) as resp:
+                if resp.status == 200:
+                    webbrowser.open(f"{url}/")
+                    return
+        except (OSError, urllib.error.URLError):
+            time.sleep(0.5)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="启动 Mica 本地 AI 智库服务")
+    parser.add_argument("--host", default="127.0.0.1", help="监听主机（默认 127.0.0.1）")
+    parser.add_argument("--port", type=int, default=8961, help="监听端口（默认 8961）")
+    parser.add_argument("--data-dir", default="", help="工作区数据目录（覆盖默认 .data）")
+    parser.add_argument("--frontend-dir", default="", help="前端静态产物目录（覆盖默认 frontend/build）")
+    parser.add_argument("--open", action="store_true", help="服务就绪后自动在默认浏览器打开")
+    args = parser.parse_args(argv)
+
+    if args.data_dir:
+        os.environ["MICA_DATA_DIR"] = str(Path(args.data_dir).expanduser().resolve())
+    if args.frontend_dir:
+        os.environ["MICA_FRONTEND_DIR"] = str(Path(args.frontend_dir).expanduser().resolve())
+
+    if args.open:
+        browser_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
+        url = f"http://{browser_host}:{args.port}"
+        threading.Thread(target=_open_browser_when_ready, args=(url,), daemon=True).start()
+
+    import uvicorn
+    from mica.main import create_app
+
+    uvicorn.run(
+        create_app(),
+        host=args.host,
+        port=args.port,
+        proxy_headers=False,
+        access_log=False,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

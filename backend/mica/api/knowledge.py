@@ -11,6 +11,7 @@ from mica.api.reading_reports import (
     reading_external_report,
     reading_prepare,
     reading_report,
+    reading_snapshot,
     reading_stream,
     reading_workspace,
 )
@@ -409,6 +410,11 @@ async def library_clusters_endpoint(request: Request) -> JSONResponse:
     return JSONResponse({"clusters": clusters})
 
 
+async def library_topics(request: Request) -> JSONResponse:
+    topics = await run_in_threadpool(request.app.state.workspace.list_library_topics)
+    return JSONResponse({"topics": topics})
+
+
 def knowledge_routes() -> list[Route]:
     prefix = "/api/v1/knowledge"
     return [
@@ -442,7 +448,9 @@ def knowledge_routes() -> list[Route]:
         ),
         Route("/api/v1/library/related", related_documents_endpoint, methods=["GET"]),
         Route("/api/v1/library/clusters", library_clusters_endpoint, methods=["GET"]),
+        Route("/api/v1/library/topics", library_topics, methods=["GET"]),
         Route("/api/v1/reader/{target_type}/{target_id}/workspace", reading_workspace, methods=["GET"]),
+        Route("/api/v1/reader/{target_type}/{target_id}/snapshot", reading_snapshot, methods=["GET"]),
         Route("/api/v1/reader/{target_type}/{target_id}/prepare", reading_prepare, methods=["POST"]),
         Route("/api/v1/reader/{target_type}/{target_id}/stream", reading_stream, methods=["POST"]),
         Route("/api/v1/reader/{target_type}/{target_id}/chat", reader_chat, methods=["GET", "POST", "DELETE"]),

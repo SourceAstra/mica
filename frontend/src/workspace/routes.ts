@@ -8,16 +8,16 @@ export const libraryTabs = [
 ] as const;
 
 export const settingsTabs = [
-  { id: "models", label: "模型与预算" },
-  { id: "studio", label: "创作台" },
-  { id: "language", label: "输出语言" },
-  { id: "discovery", label: "发现" },
-  { id: "prompts", label: "领域策略" },
-  { id: "delivery", label: "送达" },
-  { id: "autonomy", label: "自治" },
-  { id: "workers", label: "后台任务" },
-  { id: "mcp", label: "MCP" },
-  { id: "storage", label: "存储与备份" },
+  { id: "discovery", label: "发现", group: "日常设置" },
+  { id: "models", label: "模型与预算", group: "日常设置" },
+  { id: "studio", label: "创作台", group: "日常设置" },
+  { id: "language", label: "输出语言", group: "日常设置" },
+  { id: "prompts", label: "领域策略", group: "规则与送达" },
+  { id: "delivery", label: "送达", group: "规则与送达" },
+  { id: "autonomy", label: "自治", group: "规则与送达" },
+  { id: "workers", label: "后台任务", group: "系统管理" },
+  { id: "mcp", label: "MCP", group: "系统管理" },
+  { id: "storage", label: "存储与备份", group: "系统管理" },
 ] as const;
 
 export const discoverySettingsTabs = [
@@ -27,22 +27,41 @@ export const discoverySettingsTabs = [
   { id: "packs", label: "配置包" },
 ] as const;
 
+export const modelSettingsTabs = [
+  { id: "routes", label: "应用路由" },
+  { id: "pool", label: "模型池" },
+  { id: "usage", label: "用量统计" },
+  { id: "budget", label: "每日预算" },
+  { id: "search", label: "搜索服务" },
+] as const;
+
 export type LibraryTab = (typeof libraryTabs)[number]["id"];
 export type SettingsTab = (typeof settingsTabs)[number]["id"];
 export type DiscoverySettingsTab = (typeof discoverySettingsTabs)[number]["id"];
+export type ModelSettingsTab = (typeof modelSettingsTabs)[number]["id"] | "add";
+export type SettingsSubtab = DiscoverySettingsTab | ModelSettingsTab;
 
 type OverviewPage = "today" | "discover" | "inbox" | "search";
 export type WorkspaceLocation =
   | { page: OverviewPage }
   | { page: "library"; tab: LibraryTab; id?: string }
   | { page: "outputs"; id?: string }
-  | { page: "settings"; tab: SettingsTab; discoveryTab: DiscoverySettingsTab };
+  | { page: "settings"; tab: SettingsTab; discoveryTab: DiscoverySettingsTab; modelTab: ModelSettingsTab; modelApp?: string };
 export type WorkspaceRoute = WorkspaceLocation["page"];
 
 const resourceId = (value?: string) => value && /^[a-zA-Z0-9_-]{1,128}$/.test(value) ? value : undefined;
 
+function appKey(value?: string) {
+  if (!value) return undefined;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return undefined;
+  }
+}
+
 export function readWorkspaceLocation(): WorkspaceLocation {
-  const [page, view, detail] = window.location.hash.slice(1).split("/");
+  const [page, view, detail, selection] = window.location.hash.slice(1).split("/");
   switch (page) {
     case "library": {
       const matched = libraryTabs.find((entry) => entry.id === view)?.id ?? "columns";
@@ -52,12 +71,16 @@ export function readWorkspaceLocation(): WorkspaceLocation {
     }
     case "outputs":
       return { page, id: resourceId(view) };
-    case "settings":
+    case "settings": {
+      const modelTab = detail === "add" ? detail : modelSettingsTabs.find((entry) => entry.id === detail)?.id ?? "routes";
       return {
         page,
         tab: settingsTabs.find((entry) => entry.id === view)?.id ?? "models",
         discoveryTab: discoverySettingsTabs.find((entry) => entry.id === detail)?.id ?? "automation",
+        modelTab,
+        modelApp: view === "models" && modelTab === "routes" ? appKey(selection) : undefined,
       };
+    }
     case "discover":
     case "inbox":
     case "search":
@@ -71,8 +94,12 @@ export function libraryLocation(tab: LibraryTab, id?: string): string {
   return `#library/${tab}${id ? `/${encodeURIComponent(id)}` : ""}`;
 }
 
-export function settingsLocation(tab: SettingsTab, discoveryTab?: DiscoverySettingsTab): string {
-  return `#settings/${tab}${tab === "discovery" && discoveryTab ? `/${discoveryTab}` : ""}`;
+export function settingsLocation(tab: SettingsTab, subtab?: SettingsSubtab, app?: string): string {
+  const path = `#settings/${tab}`;
+  if (tab === "models" && subtab) {
+    return `${path}/${subtab}${subtab === "routes" && app ? `/${encodeURIComponent(app)}` : ""}`;
+  }
+  return tab === "discovery" && subtab ? `${path}/${subtab}` : path;
 }
 
 export function outputLocation(id: string): string {

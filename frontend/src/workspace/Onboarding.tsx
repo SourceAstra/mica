@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
+import { DiscoveryProfileEditor } from "./DiscoveryProfileEditor";
+import type { DiscoveryDirection } from "./DiscoveryProfileEditor";
 import { api, itemStatusLabels, kinds, message, parseApiKey } from "./api";
 import { adapterLabels } from "./discoveryDisplay";
 import { findPoolModel, importPoolModels, modelChoiceLabel, modelConnection, modelKeyStatusLabel } from "./modelPool";
+import { settingsLocation } from "./routes";
 import type {
   CatalogDomain,
+  DiscoveryQuerySuggestion,
   ModelPoolEntry,
   ModelPoolResponse,
   ModelTestResult,
@@ -24,7 +28,11 @@ export type Persona = {
   task_title: string;
   task_question: string;
   private_constraints: string;
+  calibration_context?: string;
+  calibration_question?: string;
+  calibration_answer?: string;
   output_kind: Output["kind"];
+  discovery_directions?: DiscoveryDirection[];
 };
 export type ActiveProfile = {
   revision_id: string;
@@ -33,7 +41,7 @@ export type ActiveProfile = {
 };
 export type WorkspaceEntryState = {
   configuration: ActiveProfile;
-  openProfile: () => void;
+  openProfile: (suggestion?: DiscoveryQuerySuggestion) => void;
   light: boolean;
   toggleTheme: () => void;
 };
@@ -74,7 +82,8 @@ type Snapshot = {
   recommended_sources?: CandidateSource[];
   interpret_meta?: { mode: string; model_uid?: string; reason?: string };
   suggest_meta?: { model_uid?: string; raw_count?: number; accepted_count?: number };
-  configured_sources?: unknown[];
+  configured_sources?: { id: string; title: string; status: string }[];
+  skipped_sources?: { url: string; reason: string }[];
 };
 const blank: Persona = {
   description: "",
@@ -90,6 +99,8 @@ const blank: Persona = {
 };
 const labels = ["配置大模型", "描述人物画像", "确认人物画像", "知识源与资料", "确认启用"];
 const statuses: Record<string, string> = itemStatusLabels;
+
+const readDomains = (text: string) => [...new Set(text.split(/[、，,\n]/).map((item) => item.trim()).filter(Boolean))];
 
 async function llmPost<T>(path: string, body: unknown): Promise<T> {
   const controller = new AbortController();
@@ -124,6 +135,7 @@ export function WorkspaceEntry({
 }) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [editing, setEditing] = useState(false);
+  const [querySuggestion, setQuerySuggestion] = useState<DiscoveryQuerySuggestion>();
   const [step, setStep] = useState(0);
   const [profile, setProfile] = useState<Persona>(blank);
   const [domainText, setDomainText] = useState("");
@@ -161,6 +173,7 @@ export function WorkspaceEntry({
   const [presetKeywords, setPresetKeywords] = useState<string[]>([]);
   const [selectedKeywords, setSelectedKeywords] = useState<string[]>([]);
   const [excludeKeywords, setExcludeKeywords] = useState<string[]>([]);
+  const [keywordsEdited, setKeywordsEdited] = useState(false);
   const [newKwInput, setNewKwInput] = useState("");
   const [srcTitle, setSrcTitle] = useState("");
   const [srcUrl, setSrcUrl] = useState("");
@@ -216,7 +229,15 @@ export function WorkspaceEntry({
     setBusy(true);
     setError("");
     try {
-      const [onb] = await Promise.all([api<Snapshot>("/onboarding"), loadEnvAndPool()]);
+      const [onb, prompts] = await Promise.all([
+        api<Snapshot>("/onboarding"),
+        api<{ value: { high_keywords: string[] } }>("/settings/prompts"),
+        loadEnvAndPool(),
+      ]);
+      const keywords = onb.active ? prompts.value.high_keywords : [];
+      setPresetKeywords(keywords);
+      setSelectedKeywords(keywords);
+      setKeywordsEdited(false);
       adopt(onb);
     } catch (e) {
       setError(message(e));
@@ -371,9 +392,11 @@ export function WorkspaceEntry({
           body: JSON.stringify({ domains: targetDomains }),
         });
         const kws = res.preset_keywords || [];
-        setPresetKeywords(kws);
-        setSelectedKeywords((prev) => (prev.length ? prev : kws));
-        setExcludeKeywords(res.exclude_keywords || []);
+        setPresetKeywords([...new Set([...selectedKeywords, ...kws])]);
+        if (!snapshot?.active) {
+          setSelectedKeywords((prev) => (prev.length || keywordsEdited ? prev : kws));
+          setExcludeKeywords(res.exclude_keywords || []);
+        }
         setCandidateSources((prev) => {
           const seen = new Set(prev.map((x) => x.url));
           const merged = [...prev];
@@ -394,7 +417,7 @@ export function WorkspaceEntry({
         setError(message(e));
       }
     },
-    [profile.domains],
+    [keywordsEdited, profile.domains, selectedKeywords, snapshot?.active],
   );
 
   const suggestSources = useCallback(async () => {
@@ -470,6 +493,36 @@ export function WorkspaceEntry({
     setError("");
   };
 
+  async function interpretProfile(editing: boolean) {
+    const domains = readDomains(domainText);
+    const data = await llmPost<Snapshot>("/onboarding/interpret", {
+      description: profile.description,
+      calibration_context: profile.calibration_context || "",
+      calibration_question: profile.calibration_question || "",
+      calibration_answer: profile.calibration_answer || "",
+      revision_id: revision,
+      ...(editing ? { profile: {
+        ...profile, domains,
+        discovery_directions: (profile.discovery_directions || []).filter((direction) =>
+          direction.name.trim() && domains.includes(direction.domain)),
+      } } : {}),
+    });
+    adopt(data);
+    setNotice(data.interpret_meta?.mode === "llm"
+      ? "已结合输入整理发现方向，请核对建议和依据。"
+      : data.interpret_meta?.reason || "已按本地规则整理，请补充希望跟踪的方向。");
+  }
+
+  const calibrationContext = (
+    <label className="onb-question">
+      代表性材料摘录或摘要（选填）
+      <textarea rows={3} maxLength={6000} value={profile.calibration_context || ""}
+        placeholder="贴一段能说明你想追踪什么的文章或项目复盘"
+        onChange={(event) => update("calibration_context", event.target.value)} />
+      <span className="onb-muted">材料保存在本机，只交给已配置为私有边界的模型解析。</span>
+    </label>
+  );
+
   const submit = (e: FormEvent) => {
     e.preventDefault();
     void run(async () => {
@@ -482,33 +535,19 @@ export function WorkspaceEntry({
         return;
       }
       if (step === 1) {
-        const data = await llmPost<Snapshot>("/onboarding/interpret", {
-          description: profile.description,
-          revision_id: revision,
-        });
-        adopt(data);
-        if (data.interpret_meta?.mode === "llm") {
-          setNotice(`已通过大模型（${data.interpret_meta.model_uid}）解析人物画像建议，请核对细节。`);
-        } else {
-          setNotice(data.interpret_meta?.reason || "已按本地规则整理人物画像建议，请核对细节。");
-        }
+        await interpretProfile(false);
         return;
       }
       if (step === 2) {
+        const domains = readDomains(domainText);
         adopt(
           await api<Snapshot>("/onboarding/draft", {
             method: "PUT",
             body: JSON.stringify({
               profile: {
                 ...profile,
-                domains: [
-                  ...new Set(
-                    domainText
-                      .split(/[、，,\n]/)
-                      .map((s) => s.trim())
-                      .filter(Boolean),
-                  ),
-                ],
+                domains,
+                discovery_directions: (profile.discovery_directions || []).filter((direction) => domains.includes(direction.domain)),
               },
               revision_id: revision,
             }),
@@ -533,8 +572,8 @@ export function WorkspaceEntry({
           method: "POST",
           body: JSON.stringify({
             revision_id: revision,
-            high_keywords: selectedKeywords,
-            exclude_keywords: excludeKeywords,
+            ...(!snapshot?.active || keywordsEdited ? { high_keywords: selectedKeywords } : {}),
+            ...(!snapshot?.active ? { exclude_keywords: excludeKeywords } : {}),
           }),
         });
         await api("/autonomy", {
@@ -542,7 +581,8 @@ export function WorkspaceEntry({
           body: JSON.stringify({ mode: autonomyMode }),
         }).catch(() => null);
         adopt(activated, { keepStep: true });
-        setEditing(false);
+        setEditing(Boolean(activated.configured_sources?.some((source) => source.status !== "active")
+          || activated.skipped_sources?.length));
       }
     });
   };
@@ -559,13 +599,13 @@ export function WorkspaceEntry({
       setError("请选择需要导入的文件。");
       return;
     }
-    if (!/\.(pdf|md|txt|rst|adoc)$/i.test(file.name)) {
-      setError("请选择 PDF、Markdown、TXT、RST 或 AsciiDoc 文件。");
+    if (!/\.(pdf|md|txt|rst|adoc|docx|html?)$/i.test(file.name)) {
+      setError("请选择网页 HTML、Markdown、TXT、RST、AsciiDoc、PDF 或 Word .docx 文件。");
       return;
     }
-    const pdf = file.name.toLowerCase().endsWith(".pdf");
-    if (file.size > (pdf ? 20 : 2) * 1024 * 1024) {
-      setError(pdf ? "PDF 不能超过 20 MiB。" : "UTF-8 文本不能超过 2 MiB。");
+    const binary = /\.(pdf|docx|html?)$/i.test(file.name);
+    if (file.size > (binary ? 20 : 2) * 1024 * 1024) {
+      setError(binary ? "网页、PDF 或 Word 文件不能超过 20 MiB。" : "UTF-8 文本不能超过 2 MiB。");
       return;
     }
     void run(async () => {
@@ -584,14 +624,20 @@ export function WorkspaceEntry({
           configuration: snapshot.active,
           light,
           toggleTheme,
-          openProfile: () => {
+          openProfile: (suggestion) => {
             autoCatalogRef.current = "";
+            setQuerySuggestion(suggestion);
             setEditing(true);
-            void load();
+            void load().then(() => {
+              if (suggestion) setStep(2);
+            });
           },
         })}
       </>
     );
+
+  const registered = snapshot?.configured_sources?.filter((source) => source.status !== "active") || [];
+  const skipped = snapshot?.skipped_sources || [];
 
   return (
     <div className="mica-onboarding">
@@ -659,7 +705,42 @@ export function WorkspaceEntry({
               {notice}
             </p>
           )}
-          {!snapshot ? (
+          {registered.length > 0 || skipped.length > 0 ? (
+            <div className="onb-discovery-preview">
+              <h2>画像已生效</h2>
+              {registered.length > 0 && (
+                <>
+                  <p>以下来源已登记。可在知识源管理完成试采和启用。</p>
+                  <ul>{registered.map((source) => <li key={source.id}>{source.title}</li>)}</ul>
+                </>
+              )}
+              {skipped.length > 0 && (
+                <>
+                  <p>以下来源暂未登记。</p>
+                  <ul>
+                    {skipped.map((source) => <li key={source.url}>{source.url} · {source.reason}</li>)}
+                  </ul>
+                </>
+              )}
+              <div className="onb-actions">
+                {skipped.length > 0 && (
+                  <button type="button" disabled={busy} onClick={() => void run(async () => {
+                    const result = await api<Snapshot>("/onboarding/activate", {
+                      method: "POST",
+                      body: JSON.stringify({ revision_id: snapshot?.active?.revision_id }),
+                    });
+                    adopt(result, { keepStep: true });
+                    if (!result.configured_sources?.some((source) => source.status !== "active")
+                        && !result.skipped_sources?.length) setEditing(false);
+                  })}>重试登记</button>
+                )}
+                <button className="onb-primary" type="button" disabled={busy} onClick={() => {
+                  window.location.hash = settingsLocation("discovery", "sources");
+                  setEditing(false);
+                }}>前往知识源管理</button>
+              </div>
+            </div>
+          ) : !snapshot ? (
             <div className="onb-loading" role="status">
               {busy ? "正在读取本机配置…" : "尚未读取到配置，请重新载入。"}
             </div>
@@ -702,7 +783,7 @@ export function WorkspaceEntry({
 
                   {presetKeywords.length > 0 && (
                     <div className="onb-sourceitem" style={{ marginBottom: 14 }}>
-                      <strong>预设关注关键词（点击多选，用于采集过滤与搜索聚焦）</strong>
+                      <strong>关注关键词（用于筛选、排序与寻源建议）</strong>
                       <div className="onb-chiprow" style={{ marginTop: 8, marginBottom: 8 }}>
                         {presetKeywords.map((kw) => {
                           const picked = selectedKeywords.includes(kw);
@@ -711,13 +792,14 @@ export function WorkspaceEntry({
                               key={kw}
                               type="button"
                               className={picked ? "onb-chip active" : "onb-chip"}
-                              onClick={() =>
+                              onClick={() => {
+                                setKeywordsEdited(true);
                                 setSelectedKeywords((prev) =>
                                   prev.includes(kw)
                                     ? prev.filter((x) => x !== kw)
                                     : [...prev, kw],
-                                )
-                              }
+                                );
+                              }}
                             >
                               {picked ? "✓ " : "+ "}
                               {kw}
@@ -739,8 +821,10 @@ export function WorkspaceEntry({
                             if (!kw) return;
                             if (!presetKeywords.includes(kw))
                               setPresetKeywords((prev) => [...prev, kw]);
-                            if (!selectedKeywords.includes(kw))
+                            if (!selectedKeywords.includes(kw)) {
+                              setKeywordsEdited(true);
                               setSelectedKeywords((prev) => [...prev, kw]);
+                            }
                             setNewKwInput("");
                           }}
                         >
@@ -927,7 +1011,7 @@ export function WorkspaceEntry({
                   <hr className="onb-divider" />
                   <h2>2. 导入已有本机资料（可选）</h2>
                   <p className="onb-muted">
-                    导入的 PDF/Markdown/TXT 会直接进入本机库供后续核对摘录。
+                    导入网页、Markdown、PDF、Word 等资料，原文件保留在本机库供后续核对。
                   </p>
                   <form onSubmit={importFile} className="onb-fields">
                     <fieldset disabled={busy}>
@@ -937,7 +1021,7 @@ export function WorkspaceEntry({
                           required
                           name="file"
                           type="file"
-                          accept=".pdf,.md,.txt,.rst,.adoc"
+                          accept=".pdf,.md,.txt,.rst,.adoc,.docx,.html,.htm"
                         />
                       </label>
                       <div className="onb-grid">
@@ -1116,10 +1200,11 @@ export function WorkspaceEntry({
                           placeholder="例如：我是算力网络与光互连工程师，长期关注 1.6T CPO、LPO 与超以太网 UEC，希望系统跟踪一手技术论文与厂商进展，当前正在研究 CPO 与传统可插拔光模块的演进对比。"
                         />
                       </label>
+                      {calibrationContext}
                       <p className="onb-muted">
                         {activeModel
-                          ? `下一步由 ${modelChoiceLabel(activeModel, enabledModels)} 提取人物画像字段。私有约束在下一屏填写。`
-                          : "当前未配置启用大模型，下一步将仅使用本地规则提取句子片段。"}
+                          ? "下一步整理画像方向，并在需要时追问会影响采集的偏好。"
+                          : "当前未启用模型，可先用自述整理画像，再手动补充发现方向。"}
                       </p>
                     </>
                   )}
@@ -1240,6 +1325,24 @@ export function WorkspaceEntry({
                           ))}
                         </div>
                       </div>
+                      <div className="onb-discovery-preview">
+                        {calibrationContext}
+                        <label className="onb-question">
+                          {profile.calibration_question || "你目前最想解决什么？（选填）"}
+                          <textarea rows={2} maxLength={2000} value={profile.calibration_answer || ""}
+                            onChange={(event) => update("calibration_answer", event.target.value)} />
+                        </label>
+                        <div className="onb-discovery-profile-header">
+                          <button type="button" className="workspace-btn" disabled={busy || !profile.description.trim()}
+                            onClick={() => void run(() => interpretProfile(true))}>根据补充信息更新方向建议</button>
+                        </div>
+                      </div>
+                      {querySuggestion && querySuggestion.profileRevision !== snapshot.active?.revision_id && (
+                        <p className="onb-muted">画像已更新，请以最新睡梦建议为准。</p>
+                      )}
+                      <DiscoveryProfileEditor profile={profile} domains={readDomains(domainText)}
+                        querySuggestion={querySuggestion?.profileRevision === snapshot.active?.revision_id ? querySuggestion : undefined}
+                        onChange={(directions) => update("discovery_directions", directions)} />
                       <label>
                         当前推进任务标题
                         <input
@@ -1311,6 +1414,10 @@ export function WorkspaceEntry({
                               }[profile.depth]
                             }
                           </dd>
+                        </div>
+                        <div>
+                          <dt>分方向偏好</dt>
+                          <dd>{(profile.discovery_directions || []).map((direction) => direction.name).join("、") || "沿用领域与全局深度"}</dd>
                         </div>
                         <div>
                           <dt>推理大模型</dt>
@@ -1414,7 +1521,7 @@ export function WorkspaceEntry({
                             enabledModels.length > 0 ? "用大模型整理人物画像" : "提取人物画像建议",
                             "保存人物画像，继续",
                             `确认以上 ${selectedSources.length} 个知识源，下一步`,
-                            "确认并启用人物画像与知识源",
+                            "启用画像并登记所选来源",
                           ][step]}
                     </button>
                   </div>

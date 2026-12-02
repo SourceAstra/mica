@@ -104,6 +104,11 @@ export function modelKeyStatusLabel(model: ModelPoolEntry): string {
   return "未配密钥";
 }
 
+export function defaultPoolModel(models: ModelPoolEntry[], preferredUid: string) {
+  return models.find((model) => model.enabled && model.uid === preferredUid)
+    ?? models.find((model) => model.enabled);
+}
+
 export function modelChoiceLabel(model: ModelPoolEntry, models: ModelPoolEntry[]): string {
   const base = (model.label || "").trim() || model.model_id;
   const duplicates = models.filter((other) => ((other.label || "").trim() || other.model_id) === base);

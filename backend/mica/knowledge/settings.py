@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import json
 import logging
@@ -17,7 +16,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -27,6 +26,8 @@ from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json,
 
 from . import budgets, model_usage
 from . import runlog
+from .domain_policy import domain_key, policy_difference, policy_for
+from ..platform_compat import file_lock
 from .output_language import DEFAULT as DEFAULT_OUTPUT_LANGUAGE, OPTIONS as OUTPUT_LANGUAGES, instruction as language_instruction, read_value as read_language_value, template_words
 
 LOGGER = logging.getLogger(__name__)
@@ -394,27 +395,6 @@ def _extract_env_name(raw: str) -> str:
 
 
 
-def _bind_runlog_app(func):
-    """把 invoke/stream_pool_model 的 app 参数绑定到运行日志上下文，协议层打 TOKENS 行时能标出任务名。"""
-    code = func.__code__
-    # app 是 keyword-only 参数，只可能经 kwargs 传入。
-    names = code.co_varnames[code.co_argcount: code.co_argcount + code.co_kwonlyargcount]
-    assert "app" in names, func.__name__
-
-    def wrapped(self, *args, **kwargs):
-        app = str(kwargs.get("app") or "")
-        log_token = runlog.bind_app(app)
-        # 计费归属默认跟随应用；调用方可用 usage_app 单独标注（如睡梦复盘走 screening 池但记到 sleep）。
-        usage_token = runlog.bind_usage_app(str(kwargs.get("usage_app") or "") or app)
-        try:
-            return func(self, *args, **kwargs)
-        finally:
-            runlog.unbind_usage_app(usage_token)
-            runlog.unbind_app(log_token)
-
-    return wrapped
-
-
 def _build_http_client(timeout: float, *, target_url: str = "") -> httpx.Client:
     """统一构造安全客户端：禁止跟随重定向，仅透传 HTTP(S) 代理（本地环回地址免代理）。"""
     host = (urlsplit(target_url).hostname or "").lower() if target_url else ""
@@ -574,8 +554,9 @@ class SettingsStore:
             }
         return configs
 
-    def __init__(self, workspace: WorkspaceStore):
+    def __init__(self, workspace: WorkspaceStore, *, profile_provider: Callable[[], dict[str, Any] | None] | None = None):
         self.workspace = workspace
+        self.profile_provider = profile_provider
         self.secrets_path = workspace.root / ".secrets.json"
         self.env_file = workspace.root.parent / "config" / "secrets.env"
         self._pool_lock = threading.Lock()
@@ -733,29 +714,28 @@ class SettingsStore:
     def _write_secrets(self, changes: dict[str, str]) -> None:
         if not changes:
             return
-        lock = os.open(self.secrets_path.with_suffix(".lock"), os.O_WRONLY | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with file_lock(self.secrets_path.with_suffix(".lock"), exclusive=True, blocking=True):
             secrets = self._read_secrets()
             for name, value in changes.items():
                 if value:
                     secrets[name] = value
                 else:
                     secrets.pop(name, None)
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self.secrets_path.parent, prefix=".secrets-", delete=False,
-            ) as stream:
-                staged = Path(stream.name)
-                try:
+            staged: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=self.secrets_path.parent, prefix=".secrets-", delete=False,
+                ) as stream:
+                    staged = Path(stream.name)
                     json.dump(secrets, stream, ensure_ascii=False, indent=2)
                     stream.flush()
                     os.fsync(stream.fileno())
-                    os.replace(staged, self.secrets_path)
-                    self.workspace._sync_dir(self.secrets_path.parent)
-                finally:
+                # 先关闭临时文件句柄再替换，避免 Windows 上因文件仍被打开导致 PermissionError。
+                os.replace(staged, self.secrets_path)
+                self.workspace._sync_dir(self.secrets_path.parent)
+            finally:
+                if staged is not None:
                     staged.unlink(missing_ok=True)
-        finally:
-            os.close(lock)
 
     def get_setting(self, key: str) -> dict[str, Any]:
         with self.workspace.connection() as db:
@@ -1114,6 +1094,7 @@ class SettingsStore:
                 api_key=key,
                 system="You are a connectivity test.",
                 messages=[{"role": "user", "content": "Reply OK only."}],
+                usage_app="connection_test",
                 max_tokens=128,
                 timeout=30,
             )
@@ -1202,7 +1183,7 @@ class SettingsStore:
         msg = choice.get("message") or {}
         return str(msg.get("content") or "").strip()
 
-    def _record_usage_safe(self, *, day: str, model_id: str, protocol: str, usage: Any) -> None:
+    def _record_usage_safe(self, *, day: str, model_id: str, protocol: str, usage: Any, usage_app: str) -> None:
         if isinstance(usage, dict):
             try:
                 used_in, used_out = model_usage._tokens(protocol, usage)
@@ -1210,7 +1191,7 @@ class SettingsStore:
                 used_in = used_out = None
             runlog.log("LLM", "TOKENS", "", model=model_id,
                        tokens=f"{used_in if used_in is not None else '?'}/{used_out if used_out is not None else '?'}",
-                       app=runlog.usage_app() or None)
+                       app=usage_app)
         try:
             model_usage.record(
                 self.workspace,
@@ -1218,7 +1199,7 @@ class SettingsStore:
                 model_id=model_id,
                 protocol=protocol,
                 usage=usage if isinstance(usage, dict) else None,
-                app=runlog.usage_app(),
+                app=usage_app,
             )
         except sqlite3.Error as exc:
             LOGGER.warning("模型 Token 用量写入失败（%s）", type(exc).__name__)
@@ -1232,6 +1213,7 @@ class SettingsStore:
         api_key: str,
         system: str,
         messages: list[dict[str, str]],
+        usage_app: str,
         max_tokens: int = 4096,
         timeout: int = 120,
         thinking: str = "default",
@@ -1278,6 +1260,7 @@ class SettingsStore:
                 model_id=model_id,
                 protocol=protocol,
                 usage=data.get("usage") if isinstance(data, dict) else None,
+                usage_app=usage_app,
             )
         return self._extract_nonstream_reply(protocol, data)
 
@@ -1290,6 +1273,7 @@ class SettingsStore:
         api_key: str,
         system: str,
         messages: list[dict[str, str]],
+        usage_app: str,
         max_tokens: int = 4096,
         timeout: int = 120,
         thinking: str = "default",
@@ -1383,6 +1367,7 @@ class SettingsStore:
                 model_id=model_id,
                 protocol=protocol,
                 usage=usage_acc or None,
+                usage_app=usage_app,
             )
 
     def _app_pool(self, pool: dict[str, Any], app: str, enabled: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1472,8 +1457,6 @@ class SettingsStore:
             raise WorkspaceError("睡梦复盘输入超过封装字节预算", 422)
         self.consume_budget("model", 1)
         result: dict[str, Any] = {"model_uid": chosen["uid"], "input_tokens": None, "output_tokens": None}
-        # 睡梦复盘走 screening 模型池，但 Token 用量单独记到 sleep，供按应用统计。
-        usage_token = runlog.bind_usage_app("sleep")
         with self._pool_lock:
             self._pool_inflight[chosen["uid"]] = self._pool_inflight.get(chosen["uid"], 0) + 1
         try:
@@ -1482,15 +1465,13 @@ class SettingsStore:
                 model_id=chosen["model_id"], api_key=key, system=system, messages=messages,
                 max_tokens=max_output_tokens,
                 timeout=int(app_cfg.get("timeout_seconds") or 0) or chosen["timeout_seconds"],
-                thinking="off", usage_result=result, max_payload_bytes=max_input_tokens,
+                thinking="off", usage_result=result, max_payload_bytes=max_input_tokens, usage_app="sleep",
             )
         finally:
-            runlog.unbind_usage_app(usage_token)
             with self._pool_lock:
                 self._pool_inflight[chosen["uid"]] = max(0, self._pool_inflight.get(chosen["uid"], 1) - 1)
         return result
 
-    @_bind_runlog_app
     def invoke_pool_model(
         self,
         *,
@@ -1541,6 +1522,7 @@ class SettingsStore:
                         api_key=key,
                         system=system,
                         messages=messages,
+                        usage_app=usage_app or app or "other",
                         max_tokens=max_tokens,
                         timeout=timeout,
                         thinking=thinking,
@@ -1576,7 +1558,6 @@ class SettingsStore:
                 }
         raise WorkspaceError(last_error, 502)
 
-    @_bind_runlog_app
     def stream_pool_model(
         self,
         *,
@@ -1633,6 +1614,7 @@ class SettingsStore:
                         api_key=key,
                         system=system,
                         messages=messages,
+                        usage_app=usage_app or app or "other",
                         max_tokens=max_tokens,
                         timeout=timeout,
                         thinking=thinking,
@@ -2001,7 +1983,7 @@ class SettingsStore:
                         "url": str(r.get("url") or "").strip(),
                         "content": str(r.get("content") or "")[:900],
                         "score": r.get("score") or 0,
-                        "published_date": str(r.get("published_date") or "")[:10],
+                        "published_date": str(r.get("published_date") or "")[:40],
                     }
                     for r in (data.get("results") or [])
                     if isinstance(r, dict)
@@ -2082,85 +2064,98 @@ class SettingsStore:
                 break
         return items
 
+    @staticmethod
+    def _domain_prompt_record(row: sqlite3.Row | None) -> dict[str, Any]:
+        raw = json.loads(row["value"]) if row else {}
+        merged_prompts = dict(DEFAULT_DOMAIN_PROMPTS["prompts"])
+        if isinstance(raw.get("prompts"), dict):
+            for key in merged_prompts:
+                value = raw["prompts"].get(key)
+                if isinstance(value, str) and value.strip():
+                    merged_prompts[key] = value.strip()[:4000]
+        overrides = raw.get("overrides")
+        return {
+            "key": "domain_prompts",
+            "value": {
+                "high_keywords": SettingsStore._clean_kw_list(raw.get("high_keywords")),
+                "exclude_keywords": SettingsStore._clean_kw_list(raw.get("exclude_keywords")),
+                "generated_for_domains": [
+                    str(value)[:120] for value in (raw.get("generated_for_domains") or []) if str(value).strip()
+                ][:30],
+                "prompts": merged_prompts,
+                "policy": _normalize_domain_policy(raw.get("policy")),
+            },
+            "overrides": overrides if isinstance(overrides, dict) else {},
+            "revision_id": row["revision_id"] if row else "",
+            "updated_at": row["updated_at"] if row else _now(),
+        }
+
     def get_domain_prompts(self) -> dict[str, Any]:
         with self.workspace.connection() as db:
             row = db.execute(
                 "SELECT value, revision_id, updated_at FROM workspace_settings WHERE key='domain_prompts'"
             ).fetchone()
-        raw = json.loads(row["value"]) if row else {}
-        merged_prompts = dict(DEFAULT_DOMAIN_PROMPTS["prompts"])
-        if isinstance(raw.get("prompts"), dict):
-            for k in merged_prompts:
-                v = raw["prompts"].get(k)
-                if isinstance(v, str) and v.strip():
-                    merged_prompts[k] = v.strip()[:4000]
+        record = self._domain_prompt_record(row)
+        active = self.profile_provider() if self.profile_provider else None
+        domains = ((active or {}).get("profile") or {}).get("domains") or []
+        record["confirmed_domains"] = {domain_key(domain) for domain in domains}
+        return record
+
+    def _patch_domain_prompts(
+        self, current: dict[str, Any], body: dict[str, Any], fallback: dict[str, Any],
+    ) -> dict[str, Any]:
+        if body.get("reset_default") is True:
+            return fallback
+        raw_prompts = body.get("prompts")
+        if raw_prompts is None:
+            raw_prompts = {}
+        if not isinstance(raw_prompts, dict):
+            raise WorkspaceError("领域提示词 prompts 必须为对象", 422)
+        prompts = dict(current["prompts"])
+        for key in prompts.keys() & raw_prompts.keys():
+            value = raw_prompts[key]
+            if not isinstance(value, str) or len(value) > 4000:
+                raise WorkspaceError(f"提示词 {key} 须为不超过 4000 字符的文本", 422)
+            prompts[key] = value.strip() or fallback["prompts"][key]
+        policy = dict(current["policy"])
+        if isinstance(body.get("policy"), dict):
+            policy.update(body["policy"])
+        generated = body.get("generated_for_domains")
         return {
-            "key": "domain_prompts",
-            "value": {
-                "high_keywords": self._clean_kw_list(raw.get("high_keywords")),
-                "exclude_keywords": self._clean_kw_list(raw.get("exclude_keywords")),
-                "generated_for_domains": [
-                    str(x)[:120] for x in (raw.get("generated_for_domains") or []) if str(x).strip()
-                ][:30],
-                "prompts": merged_prompts,
-                "policy": _normalize_domain_policy(raw.get("policy")),
-            },
-            "revision_id": row["revision_id"] if row else "",
-            "updated_at": row["updated_at"] if row else _now(),
+            **current,
+            **{key: self._clean_kw_list(body[key]) for key in ("high_keywords", "exclude_keywords") if key in body},
+            "generated_for_domains": (
+                [str(value)[:120] for value in generated if str(value).strip()][:30]
+                if isinstance(generated, list) else current["generated_for_domains"]
+            ),
+            "prompts": prompts,
+            "policy": _normalize_domain_policy(policy),
         }
 
-    def update_domain_prompts(self, body: dict[str, Any]) -> dict[str, Any]:
-        if body.get("reset_default") is True:
-            payload = {
-                "high_keywords": [],
-                "exclude_keywords": [],
-                "generated_for_domains": [],
-                "prompts": dict(DEFAULT_DOMAIN_PROMPTS["prompts"]),
-                "policy": _normalize_domain_policy(DEFAULT_DOMAIN_POLICY),
-            }
-        else:
-            current = self.get_domain_prompts()["value"]
-            raw_prompts = body.get("prompts")
-            if raw_prompts is not None and not isinstance(raw_prompts, dict):
-                raise WorkspaceError("领域提示词 prompts 必须为对象", 422)
-            prompts = dict(current["prompts"])
-            if isinstance(raw_prompts, dict):
-                for k in prompts:
-                    if k in raw_prompts:
-                        val = raw_prompts[k]
-                        if not isinstance(val, str) or len(val) > 4000:
-                            raise WorkspaceError(f"提示词 {k} 须为不超过 4000 字符的文本", 422)
-                        prompts[k] = val.strip() or DEFAULT_DOMAIN_PROMPTS["prompts"][k]
-            merged_policy_in = dict(current.get("policy") or DEFAULT_DOMAIN_POLICY)
-            if isinstance(body.get("policy"), dict):
-                merged_policy_in.update(body["policy"])
-            payload = {
-                "high_keywords": (
-                    self._clean_kw_list(body["high_keywords"])
-                    if "high_keywords" in body
-                    else current["high_keywords"]
-                ),
-                "exclude_keywords": (
-                    self._clean_kw_list(body["exclude_keywords"])
-                    if "exclude_keywords" in body
-                    else current["exclude_keywords"]
-                ),
-                "generated_for_domains": [
-                    str(x)[:120]
-                    for x in (
-                        body.get("generated_for_domains")
-                        if isinstance(body.get("generated_for_domains"), list)
-                        else current["generated_for_domains"]
-                    )
-                    if str(x).strip()
-                ][:30],
-                "prompts": prompts,
-                "policy": _normalize_domain_policy(merged_policy_in),
-            }
+    def update_domain_prompts(self, body: dict[str, Any], domain: str = "") -> dict[str, Any]:
+        key = domain_key(domain)
         with self.workspace.connection(write=True) as db:
+            row = db.execute(
+                "SELECT value, revision_id, updated_at FROM workspace_settings WHERE key='domain_prompts'"
+            ).fetchone()
+            record = self._domain_prompt_record(row)
+            expected = body.get("revision_id")
+            if expected is not None and expected != record["revision_id"]:
+                raise WorkspaceError("领域策略已在其他窗口修改，请重新加载", 409)
+            shared = record["value"]
+            overrides = dict(record["overrides"])
+            if key:
+                effective = self._patch_domain_prompts(policy_for(record, domain), body, shared)
+                difference = policy_difference(shared, effective)
+                if difference:
+                    overrides[key] = difference
+                else:
+                    overrides.pop(key, None)
+            else:
+                shared = self._patch_domain_prompts(shared, body, DEFAULT_DOMAIN_PROMPTS)
             db.execute(
                 "INSERT OR REPLACE INTO workspace_settings VALUES ('domain_prompts',?,?,?)",
-                (_json(payload), _id(), _now()),
+                (_json({**shared, "version": 2, "overrides": overrides}), _id(), _now()),
             )
         return self.get_domain_prompts()
 
@@ -2207,6 +2202,7 @@ class SettingsStore:
         )
         res = self.invoke_pool_model(
             app="writing",
+            usage_app="domain_policy",
             model_uid="",
             system=system,
             messages=[

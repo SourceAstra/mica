@@ -186,7 +186,10 @@ export function Modal({
     const previous = document.activeElement as HTMLElement | null;
     ref.current?.focus();
     const handler = (event: KeyboardEvent) => {
-      if (event.key === "Escape") closeRef.current();
+      if (event.key === "Escape" && !event.defaultPrevented && ref.current?.contains(document.activeElement)) {
+        event.preventDefault();
+        closeRef.current();
+      }
       if (event.key === "Tab") {
         const nodes = ref.current?.querySelectorAll<HTMLElement>(
           'button:not(:disabled),a[href],input:not(:disabled),textarea:not(:disabled),select:not(:disabled),[tabindex="0"]',

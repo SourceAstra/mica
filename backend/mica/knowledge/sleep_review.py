@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from typing import Any, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
+from .discovery_preferences import assess_candidate
 from .source_recommendations import parse_json_block
 from .taste import extract_concepts, normalize_concept
+from .usage import canonical_article_key
 from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
 
@@ -294,6 +297,183 @@ class SleepReview:
         ][:12]
         return {"proven_hosts": proven, "noisy_hosts": noisy}
 
+    def _source_diagnostics(self, cutoff: str) -> list[dict[str, Any]]:
+        since = (datetime.fromisoformat(cutoff) - timedelta(days=30)).isoformat(timespec="microseconds")
+        with self.workspace.connection() as db:
+            rows = db.execute(
+                """WITH supplemental AS (
+                    SELECT DISTINCT hit.value AS id FROM supplemental_searches s
+                    JOIN json_each(s.candidate_ids_json) hit WHERE hit.type='text'
+                ), screened AS (
+                    SELECT c.source_id,c.title,c.seen_at,f.decision,f.reason,
+                           f.decision='filtered' AND f.reason LIKE '%高度重复%' AS duplicate
+                    FROM feed_candidates c JOIN discovery_screenings f
+                      ON f.candidate_id=c.id AND f.material_revision=c.material_revision
+                    WHERE c.seen_at>=? AND c.seen_at<?
+                      AND NOT EXISTS (SELECT 1 FROM supplemental p WHERE p.id=c.id)
+                ), totals AS (
+                    SELECT source_id,SUM(NOT duplicate) AS judged,SUM(duplicate) AS duplicates,
+                           SUM(decision='filtered' AND NOT duplicate) AS filtered,
+                           SUM(decision='filtered' AND reason='持续集成或分支构建标签') AS ci
+                    FROM screened GROUP BY source_id
+                )
+                SELECT s.id,s.title,s.url,s.adapter,s.locked,t.judged,t.duplicates,t.filtered,t.ci,
+                       (SELECT json_group_array(json_object('title',substr(title,1,160),'reason',substr(reason,1,160)))
+                        FROM (SELECT title,reason FROM screened r WHERE r.source_id=s.id
+                               AND r.decision='filtered' AND NOT r.duplicate
+                               ORDER BY (r.reason='持续集成或分支构建标签') DESC,r.seen_at DESC,r.title LIMIT 2)) AS samples
+                FROM feed_sources s JOIN totals t ON s.id=t.source_id WHERE s.status='active'
+                   AND ((t.judged>=20 AND t.filtered*10>=t.judged*9)
+                        OR (s.adapter='tavily_search' AND t.judged>=20 AND t.filtered*4>=t.judged*3))
+                ORDER BY (s.adapter='git_releases' AND t.ci*10>=t.judged*9) DESC,
+                         (s.adapter='tavily_search') DESC,t.filtered DESC,s.id LIMIT 3""",
+                (since, cutoff),
+            ).fetchall()
+        diagnostics = []
+        for row in rows:
+            ci_feed = row["adapter"] == "git_releases" and row["ci"] * 10 >= row["judged"] * 9
+            is_search = row["adapter"] == "tavily_search"
+            query_params = parse_qs(urlsplit(row["url"]).query) if is_search else {}
+            query = (query_params.get("q") or query_params.get("query") or [""])[0]
+            suggestion = (
+                "该入口主要返回 CI 或分支构建，建议另试采稳定发布入口。" if ci_feed else
+                "建议检查查询是否混入多个问题，拆成单一方向分别试采。" if is_search else
+                "建议核对筛除原因及该入口是否仍提供独有证据。"
+            )
+            diagnostics.append({
+                "source_id": row["id"], "title": row["title"], "locked": bool(row["locked"]),
+                "judged": row["judged"], "filtered": row["filtered"], "duplicates": row["duplicates"],
+                "ci": row["ci"], "query": query, "suggestion": suggestion,
+                "samples": json.loads(row["samples"] or "[]"),
+            })
+        return diagnostics
+
+    def _direction_diagnostics(self, cutoff: str) -> dict[str, Any]:
+        end = datetime.fromisoformat(cutoff)
+        since, split = ((end - timedelta(days=days)).isoformat(timespec="microseconds") for days in (14, 7))
+        with self.workspace.connection() as db:
+            active = db.execute("""SELECT c.revision_id,c.payload FROM profile_active a
+                JOIN profile_configs c USING(revision_id) WHERE a.id=1""").fetchone()
+            profile = json.loads(active["payload"]).get("profile", {}) if active else {}
+            directions = profile.get("discovery_directions", [])
+            if not directions:
+                return {"profile_revision": active["revision_id"] if active else None, "items": []}
+            sources = defaultdict(list)
+            for source in db.execute("SELECT id,domain,url,status,last_error FROM feed_sources WHERE adapter='tavily_search'"):
+                params = parse_qs(urlsplit(source["url"]).query)
+                if params.get("topic") == ["general"] and not params.get("days"):
+                    query = (params.get("q") or params.get("query") or [""])[0].strip()
+                    sources[source["domain"], query].append(source)
+            owners = Counter((d["domain"], d["query"]) for d in directions if d["public_search"])
+            last = db.execute("""SELECT json_extract(result_json,'$.direction_diagnostics.items')
+                FROM sleep_review_runs WHERE finished_at IS NOT NULL
+                  AND json_type(result_json,'$.direction_diagnostics.items')='array'
+                ORDER BY day DESC LIMIT 1""").fetchone()
+            previous = {item["direction_id"]: item for item in json.loads(last[0])} if last else {}
+            items = []
+            for direction in directions:
+                key = direction["domain"], direction["query"]
+                matches = sources[key]
+                criteria = {name: direction[name] for name in ("domain", "terms", "avoid_terms", "depth", "evidence", "examples")}
+                if criteria["depth"] == "inherit":
+                    criteria["depth"] = profile["depth"]
+                item = {"direction_id": direction["id"], "name": direction["name"], "domain": key[0],
+                        "query": key[1] if direction["public_search"] else "", "windows": [], "samples": [],
+                        "criteria": hashlib.sha256(_json(criteria).encode()).hexdigest()}
+                items.append(item)
+                if not direction["public_search"]:
+                    item.update(status="unbound", suggestion="设置并授权此方向的公开检索词，才能测量其产出。")
+                elif owners[key] > 1 or len(matches) > 1:
+                    item.update(status="ambiguous", suggestion="多个方向或来源共用同一检索词，请拆开后再比较产出。")
+                elif not matches or matches[0]["status"] != "active":
+                    item.update(status="inactive", suggestion="登记该定向来源，完成正式试采并启用。")
+                else:
+                    self._measure_direction(db, item, matches[0], direction, profile["depth"], since, split, cutoff)
+                old = previous.get(direction["id"], {})
+                if item["query"] and old.get("criteria") == item["criteria"]:
+                    if old.get("query") and old.get("windows") and old["query"] != item["query"]:
+                        item["previous"] = {"query": old["query"], "windows": old["windows"]}
+                    elif old.get("query") == item["query"] and old.get("previous"):
+                        item["previous"] = old["previous"]
+        return {"profile_revision": active["revision_id"], "items": items}
+
+    @staticmethod
+    def _measure_direction(db: Any, item: dict[str, Any], source: Any, direction: dict[str, Any],
+                           depth: str, since: str, split: str, cutoff: str) -> None:
+        windows = [
+            {"start": start, "end": end, "judged": 0, "qualified": 0, "pending": 0,
+             "duplicates": 0, "positive": 0, "negative": 0}
+            for start, end in ((since, split), (split, cutoff))
+        ]
+        item.update(source_id=source["id"], windows=windows)
+        reasons: Counter[str] = Counter()
+        seen = set()
+        rows = db.execute("""WITH supplemental AS (
+                SELECT DISTINCT hit.value AS id FROM supplemental_searches ss, json_each(ss.candidate_ids_json) hit
+            )
+            SELECT c.id,c.url,c.title,c.excerpt,c.seen_at,c.material_revision,s.domain,
+                f.decision,f.brief_json,f.reason
+            FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id
+            LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
+                AND f.screened_at<?
+            LEFT JOIN supplemental p ON p.id=c.id
+            WHERE c.source_id=? AND c.seen_at>=? AND c.seen_at<? AND p.id IS NULL
+            ORDER BY c.seen_at,c.id""", (cutoff, source["id"], since, cutoff))
+        focus = {"discovery_directions": [direction], "depth": depth}
+        for row in rows:
+            week = windows[int(row["seen_at"] >= split)]
+            key = canonical_article_key(url=row["url"], target_type="candidate", target_id=row["id"])
+            if key in seen or (row["decision"] == "filtered" and "高度重复" in row["reason"]):
+                week["duplicates"] += 1
+                continue
+            seen.add(key)
+            if not row["decision"] or (row["decision"] == "selected" and not row["brief_json"]):
+                week["pending"] += 1
+                continue
+            week["judged"] += 1
+            feedback = db.execute("""SELECT verdict,revoked_at FROM feedback_records
+                WHERE article_key=? AND actor='user' AND visibility='public_source' AND at<?
+                  AND json_extract(evidence_json,'$.candidate_id')=?
+                  AND json_extract(evidence_json,'$.material_revision')=?
+                ORDER BY at DESC,id DESC LIMIT 1""", (key, cutoff, row["id"], row["material_revision"])).fetchone()
+            vote = feedback["verdict"] if feedback and (not feedback["revoked_at"] or feedback["revoked_at"] >= cutoff) else ""
+            positive = vote in ("high_value", "medium_value", "useful")
+            negative = vote in ("irrelevant", "no_value", "too_shallow", "known")
+            week["positive"] += int(positive)
+            week["negative"] += int(negative)
+            fit = assess_candidate(row, focus, json.loads(row["brief_json"] or "{}"))
+            if row["decision"] == "selected" and fit.status == "priority" and not negative:
+                week["qualified"] += 1
+                continue
+            reason = (f"用户反馈：{dict(irrelevant='方向无关', no_value='无价值', too_shallow='太浅', known='已知').get(vote)}"
+                      if negative else row["reason"] if row["decision"] == "filtered"
+                      else fit.reason or "未命中此方向")
+            reasons[reason] += 1
+            if row["seen_at"] >= split and len(item["samples"]) < 2:
+                item["samples"].append({"title": row["title"][:160], "reason": reason[:160]})
+        if any(week["judged"] < 5 or week["pending"] > max(2, week["judged"] // 3) for week in windows):
+            item.update(status="insufficient", suggestion="每周需至少 5 条已判断的新材料。先检查采集是否成功和候选是否积压。")
+            if source["last_error"]:
+                item["source_error"] = source["last_error"][:180]
+            return
+        if not all(week["qualified"] * 5 <= week["judged"] for week in windows):
+            item.update(status="observed", suggestion="当前已有两周数据，可继续观察精选产出。")
+            return
+        reason = reasons.most_common(1)[0][0] if reasons else ""
+        evidence_terms = {
+            "any": ("case study", "engineering report"),
+            "primary": ("implementation", "source code"),
+            "measurement": ("benchmark baseline", "reproduction"),
+            "mechanism": ("technical design", "implementation details"),
+        }
+        cues = direction["terms"] if reason == "未命中此方向" else ()
+        query = direction["query"].strip()
+        item.update(status="shortfall", suggestion=f"连续两周达标率至多 20%。主要原因：{reason}。建议修改检索词并试采。")
+        cue = next((term for term in (*cues, *evidence_terms[direction["evidence"]])
+                    if term.casefold() not in query.casefold() and len(query) + len(term) < 300), "")
+        if cue:
+            item["proposed_query"] = f"{query} {cue}"
+
     def run(self, *, day: str, start: str, cutoff: str) -> None:
         started = _now()
         with self.workspace.connection(write=True) as db:
@@ -412,6 +592,15 @@ class SleepReview:
 
         if newly_cooled:
             result["cooled_terms"] = newly_cooled
+        try:
+            result["source_diagnostics"] = self._source_diagnostics(cutoff)
+        except Exception:
+            LOGGER.exception("睡梦来源诊断失败 day=%s", day)
+        try:
+            result["direction_diagnostics"] = self._direction_diagnostics(cutoff)
+        except Exception:
+            LOGGER.exception("睡梦方向诊断失败 day=%s", day)
+            result["direction_diagnostics_error"] = "本次未能核对方向产出，将在下次睡梦重试。"
 
         with self.workspace.connection(write=True) as db:
             if not db.execute("""UPDATE sleep_review_runs SET finished_at=?,cursor_at=?,cursor_id=?,result_json=?

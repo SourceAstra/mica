@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { Filter, Plus, Radio, Sparkles } from "lucide-react";
+import { ChevronDown, Filter, Plus, Radio, Search, Sparkles } from "lucide-react";
 import { api, message } from "./api";
-import { adapterLabels, discoveryDate, SourceStatus } from "./discoveryDisplay";
-import type { DiscoveryOverview, FeedSource, SourceSuggestion } from "./types";
+import { adapterLabels, discoveryDate, SourceStatus, SourceValueBadge } from "./discoveryDisplay";
+import type { DiscoveryOverview, FeedSource, SourceHealthItem, SourceSuggestion } from "./types";
 import { Card, Empty } from "./ui";
 
 type SourceDraft = {
@@ -21,6 +21,10 @@ const newSource = (domains: string[]): SourceDraft => ({
 
 export function DiscoverySourceSettings({ domains, onChanged }: { domains: string[]; onChanged: () => void }) {
   const [sources, setSources] = useState<FeedSource[]>([]);
+  const [sourceHealth, setSourceHealth] = useState<SourceHealthItem[]>([]);
+  const [selectedSourceIds, setSelectedSourceIds] = useState<string[]>([]);
+  const [sourceQuery, setSourceQuery] = useState("");
+  const [sourceFilter, setSourceFilter] = useState<"all" | "active" | "pending" | "ready" | "paused" | "error">("all");
   const [loaded, setLoaded] = useState(false);
   const [scheduled, setScheduled] = useState<DiscoveryOverview["jobs"]["recommend"]>();
   const [showScheduled, setShowScheduled] = useState(true);
@@ -40,9 +44,13 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
   }, [editorOpen, editing?.id]);
 
   const load = async (signal?: AbortSignal) => {
-    const result = await api<{ sources: FeedSource[] }>("/sources", { signal });
+    const [result, health] = await Promise.all([
+      api<{ sources: FeedSource[] }>("/sources", { signal }),
+      api<{ sources: SourceHealthItem[] }>("/sources/health", { signal }).catch(() => ({ sources: [] })),
+    ]);
     if (!signal?.aborted) {
       setSources(result.sources);
+      setSourceHealth(health.sources);
       setLoaded(true);
     }
   };
@@ -52,7 +60,12 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
     const { signal } = controller;
     void load(signal).catch((e) => { if (!signal.aborted) setError(message(e)); });
     void api<DiscoveryOverview>("/settings/discovery", { signal })
-      .then(({ jobs }) => { if (!signal.aborted) setScheduled(jobs.recommend); })
+      .then(({ jobs }) => {
+        if (signal.aborted) return;
+        setScheduled(jobs.recommend);
+        const sources = jobs.recommend?.result.sources || [];
+        setUnselected((current) => [...new Set([...current, ...sources.filter((source) => !source.selected).map((source) => source.url)])]);
+      })
       .catch((e) => { if (!signal.aborted) setError(message(e)); });
     return () => controller.abort();
   }, []);
@@ -114,6 +127,54 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
       onChanged();
     });
 
+  const visibleSources = sources.filter((source) => {
+    const query = sourceQuery.trim().toLocaleLowerCase();
+    const matchesQuery = !query || [source.title, source.domain, source.url, source.adapter].some((value) => value.toLocaleLowerCase().includes(query));
+    const matchesFilter = sourceFilter === "all" || (sourceFilter === "error" ? Boolean(source.last_error) : source.status === sourceFilter);
+    return matchesQuery && matchesFilter;
+  });
+  const sourceHealthById = new Map(sourceHealth.map((item) => [item.source_id, item]));
+  const selectedSources = visibleSources.filter((source) => selectedSourceIds.includes(source.id));
+  const allVisibleSelected = visibleSources.length > 0 && selectedSources.length === visibleSources.length;
+  const startableSelected = selectedSources.filter((source) => Boolean(source.sampled_at) && !source.last_error && source.status !== "active");
+  const activeSelected = selectedSources.filter((source) => source.status === "active");
+  const deletableSelected = selectedSources.filter((source) => !source.locked);
+  const runBulkAction = (action: "sample" | "enable" | "pause" | "delete") => {
+    if (!selectedSources.length) return;
+    if (action === "delete" && !window.confirm(`永久删除所选 ${deletableSelected.length} 个未锁定来源及其候选线索？${selectedSources.length - deletableSelected.length ? `另有 ${selectedSources.length - deletableSelected.length} 个锁定来源将跳过。` : ""}`)) return;
+    void run(`bulk-${action}`, async () => {
+      const succeeded: string[] = [];
+      const failed: string[] = [];
+      const targets = action === "sample" ? selectedSources
+        : action === "enable" ? startableSelected
+          : action === "pause" ? activeSelected : deletableSelected;
+      for (const source of targets) {
+        try {
+          if (action === "delete") {
+            await api(`/sources/${source.id}?revision_id=${encodeURIComponent(source.revision_id)}`, { method: "DELETE" });
+          } else {
+            const result = await api<{ source: FeedSource; imported_count?: number }>(`/sources/${source.id}/${action}`, {
+              method: "POST",
+              body: JSON.stringify({ revision_id: source.revision_id }),
+            });
+            if (action === "sample" && result.source.last_error) {
+              failed.push(`${source.title}：${result.source.last_error}`);
+              continue;
+            }
+          }
+          succeeded.push(source.title);
+        } catch (e) {
+          failed.push(`${source.title}：${message(e)}`);
+        }
+      }
+      const skipped = selectedSources.length - targets.length;
+      const actionName = { sample: "试采", enable: "启用", pause: "停用", delete: "删除" }[action];
+      setNotice(`${actionName}完成：成功 ${succeeded.length} 个${failed.length ? `，失败 ${failed.length} 个` : ""}${skipped ? `，跳过 ${skipped} 个不符合操作条件的来源` : ""}${failed.length ? `。${failed.join("；")}` : "。"}`);
+      await load();
+      onChanged();
+    });
+  };
+
   const findSources = (catalog: boolean) =>
     run(catalog ? "catalog" : "recommend", async () => {
       const result = await api<{ sources: SourceSuggestion[]; preset_keywords?: string[]; model_uid?: string }>(
@@ -149,6 +210,21 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
     .filter((source) => !existing.has(source.url));
   const picked = visible.filter((source) => !unselected.includes(source.url));
 
+  const discardUnusedRecommendations = async (keepUrls: string[]) => {
+    if (!suggestions && scheduled?.result.sources?.length) {
+      await api<{ dismissed: number; retained: number }>("/sources/recommend/dismiss", {
+        method: "POST", body: JSON.stringify({ keep_urls: keepUrls }),
+      });
+      setScheduled((current) => current ? {
+        ...current,
+        result: { ...current.result, sources: current.result.sources?.filter((source) => keepUrls.includes(source.url)) },
+      } : current);
+    }
+    if (suggestions) setSuggestions((current) => current?.filter((source) => keepUrls.includes(source.url)) ?? null);
+    setKeywords([]);
+    setUnselected([]);
+  };
+
   const register = () => run("register", async () => {
     let saved = 0;
     try {
@@ -162,13 +238,20 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
             adapter: source.adapter,
             interval_hours: source.interval_hours,
             keywords: source.keywords,
+            profile_query: source.id.startsWith("focus-"),
           }),
         });
         saved++;
       }
     } finally {
       if (saved) {
-        setNotice(`已登记 ${saved} 个来源，可以逐个试采集。`);
+        let cleanupFailed = false;
+        try {
+          await discardUnusedRecommendations(picked.map((source) => source.url));
+        } catch {
+          cleanupFailed = true;
+        }
+        setNotice(`已登记 ${saved} 个来源；${cleanupFailed ? "未选推荐清理失败，请手动放弃或稍后重试。" : "未选中的推荐已放弃。"}`);
         await load();
         onChanged();
       }
@@ -184,13 +267,9 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
         </div>
       )}
       {notice && <p className="workspace-banner" role="status">{notice}</p>}
-      <Card title="知识源" icon={Radio} className="discovery-source-list"
+      <Card title="知识源" icon={Radio} className="discovery-source-list discovery-source-settings"
         action={
           <div className="discovery-source-actions">
-            <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void rescreenRecent()}>
-              <Filter size={15} aria-hidden="true" /> {busy === "rescreen" ? "重筛中…" : "高级降噪重筛"}
-            </button>
-            <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void findSources(true)}>匹配精选来源</button>
             <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void findSources(false)}>
               <Sparkles size={15} aria-hidden="true" /> {busy === "recommend" ? "推荐中…" : "AI 推荐"}
             </button>
@@ -200,6 +279,81 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
           </div>
         }
       >
+        <div className="discovery-source-controls">
+          <div className="discovery-source-toolbar">
+          {sources.length > 0 && (
+            <div className="discovery-source-filters">
+              <label className="discovery-source-search">
+                <Search size={15} aria-hidden="true" />
+                <input value={sourceQuery} onChange={(event) => {
+                  setSourceQuery(event.target.value);
+                  setSelectedSourceIds([]);
+                }} placeholder="搜索名称、领域或地址" aria-label="搜索知识源" />
+              </label>
+              <label className="discovery-source-filter">
+                <Filter size={14} aria-hidden="true" />
+                <select aria-label="按来源状态筛选" value={sourceFilter} onChange={(event) => {
+                  setSourceFilter(event.target.value as typeof sourceFilter);
+                  setSelectedSourceIds([]);
+                }}>
+                  <option value="all">全部状态</option>
+                  <option value="active">启用中</option>
+                  <option value="pending">待测试</option>
+                  <option value="ready">已试采</option>
+                  <option value="paused">已停用</option>
+                  <option value="error">采集异常</option>
+                </select>
+              </label>
+            </div>
+          )}
+            <details className="settings-disclosure discovery-source-more">
+              <summary>更多操作 <ChevronDown size={15} aria-hidden="true" /></summary>
+              <div className="discovery-source-actions">
+                <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void findSources(true)}>
+                  {busy === "catalog" ? "匹配中…" : "匹配精选来源"}
+                </button>
+                <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void rescreenRecent()}>
+                  {busy === "rescreen" ? "重筛中…" : "高级降噪重筛"}
+                </button>
+              </div>
+            </details>
+          </div>
+          {sources.length > 0 && (
+            <div className={selectedSources.length ? "discovery-source-bulk has-selection" : "discovery-source-bulk"}
+              role="group" aria-label="批量操作知识源">
+              <label className="workspace-inlinecheck">
+                <input type="checkbox" checked={allVisibleSelected} disabled={Boolean(busy) || visibleSources.length === 0}
+                  ref={(input) => { if (input) input.indeterminate = selectedSources.length > 0 && !allVisibleSelected; }}
+                  onChange={(event) => setSelectedSourceIds((current) => event.target.checked
+                    ? [...new Set([...current, ...visibleSources.map((source) => source.id)])]
+                    : current.filter((id) => !visibleSources.some((source) => source.id === id)))} />
+                <span>选择当前列表</span>
+              </label>
+              <span className="workspace-note" role="status">
+                {selectedSources.length ? `已选 ${selectedSources.length} 个来源` : `显示 ${visibleSources.length} / ${sources.length} 个来源`}
+              </span>
+              {selectedSources.length > 0 && (
+                <div className="discovery-source-actions">
+                  <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void runBulkAction("sample")}>
+                    {busy === "bulk-sample" ? "试采中…" : `试采（${selectedSources.length}）`}
+                  </button>
+                  <button type="button" className="workspace-primary" disabled={Boolean(busy) || startableSelected.length === 0}
+                    title="只启用已通过试采且当前无采集错误的来源" onClick={() => void runBulkAction("enable")}>
+                    {busy === "bulk-enable" ? "启用中…" : `启用（${startableSelected.length}）`}
+                  </button>
+                  <button type="button" className="workspace-btn" disabled={Boolean(busy) || activeSelected.length === 0}
+                    onClick={() => void runBulkAction("pause")}>
+                    {busy === "bulk-pause" ? "停用中…" : `停用（${activeSelected.length}）`}
+                  </button>
+                  <button type="button" className="workspace-btn" disabled={Boolean(busy) || deletableSelected.length === 0}
+                    title="锁定的来源不会被删除" onClick={() => runBulkAction("delete")}>
+                    {busy === "bulk-delete" ? "删除中…" : `删除（${deletableSelected.length}）`}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
         {draft && (
           <form className="workspace-form discovery-source-form" onSubmit={submit}>
             <h3>{editing ? "编辑来源" : "添加公开来源"}</h3>
@@ -246,6 +400,14 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
                 <button type="button" className="workspace-primary" disabled={Boolean(busy) || picked.length === 0} onClick={() => void register()}>
                   登记已选 ({picked.length})
                 </button>
+                <button type="button" className="workspace-btn" disabled={Boolean(busy) || picked.length === visible.length}
+                  onClick={() => void run("dismiss-recommendations", async () => {
+                    const keepUrls = picked.map((source) => source.url);
+                    await discardUnusedRecommendations(keepUrls);
+                    setNotice(`已放弃 ${visible.length - keepUrls.length} 个未选推荐。`);
+                  })}>
+                  放弃未选 ({visible.length - picked.length})
+                </button>
                 <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => {
                   setSuggestions(null);
                   setKeywords([]);
@@ -283,10 +445,18 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
         )}
         {!loaded && !error && <p className="workspace-note" role="status">正在加载知识源…</p>}
         {loaded && sources.length === 0 && <Empty>尚无知识源。可手动添加，也可从推荐中登记。</Empty>}
-        {sources.map((source) => (
+        {loaded && sources.length > 0 && visibleSources.length === 0 && <Empty>没有符合当前搜索和筛选条件的知识源。</Empty>}
+        {visibleSources.map((source) => (
           <article key={source.id} className="discovery-source discovery-source-manage">
             <div>
+              <label className="discovery-source-select">
+                <input type="checkbox" checked={selectedSourceIds.includes(source.id)} disabled={Boolean(busy)}
+                  onChange={(event) => setSelectedSourceIds((current) => event.target.checked
+                    ? [...current, source.id] : current.filter((id) => id !== source.id))} />
+                <span>选择</span>
+              </label>
               <h3>{source.title}</h3>
+              <div style={{ margin: "3px 0 5px" }}><SourceValueBadge health={sourceHealthById.get(source.id)} /></div>
               <p>{source.domain} · {adapterLabels[source.adapter]} · 间隔 {source.interval_hours} 小时 · {source.entry_count} 条线索</p>
               <p>{source.url}</p>
               {source.keywords?.length ? <p>来源关键词　{source.keywords.join("、")}</p> : null}
@@ -298,10 +468,10 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
               <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void sourceAction(source, "sample")}>
                 试采集
               </button>
-              {source.status !== "pending" && (
+              {(source.status === "active" || (source.sampled_at && !source.last_error)) && (
                 <button type="button" className="workspace-btn" disabled={Boolean(busy)}
                   onClick={() => void sourceAction(source, source.status === "active" ? "pause" : "enable")}>
-                  {source.status === "active" ? "暂停" : "启用"}
+                  {source.status === "active" ? "暂停" : "启动"}
                 </button>
               )}
               <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void sourceAction(source, "lock")}>

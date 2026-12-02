@@ -1,0 +1,639 @@
+.workspace-settings-page > .workspace-pagehead {
+  margin-bottom: 20px;
+  padding-bottom: 14px;
+}
+
+.workspace-settings-page .workspace-primary {
+  border-color: var(--v5-mica);
+  background: var(--v5-mica);
+  color: var(--v5-canvas) !important;
+}
+
+.workspace-settings-page .workspace-primary:hover:not(:disabled) {
+  border-color: var(--v5-mica-strong);
+  background: var(--v5-mica-strong);
+}
+
+.settings-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+.settings-content {
+  min-width: 0;
+  container: settings / inline-size;
+}
+
+.settings-navigation {
+  display: none;
+}
+
+.settings-category {
+  display: grid;
+  grid-template-columns: auto minmax(0, 280px);
+  align-items: center;
+  gap: 12px;
+  color: var(--muted);
+}
+
+.settings-category select {
+  width: 100%;
+  min-width: 0;
+}
+
+@media (min-width: 1000px) {
+  .settings-layout {
+    grid-template-columns: 178px minmax(0, 1fr);
+    column-gap: clamp(24px, 3vw, 44px);
+    align-items: start;
+  }
+
+  .settings-navigation {
+    position: sticky;
+    top: 76px;
+    display: grid;
+    gap: 14px;
+    padding-inline-end: 12px;
+    border-inline-end: 1px solid var(--line);
+  }
+
+  .settings-navigation-group {
+    display: grid;
+    gap: 2px;
+  }
+
+  .settings-navigation-group p {
+    margin: 0;
+    padding: 4px 10px;
+    color: var(--muted);
+    font-size: .78rem;
+  }
+
+  .settings-navigation-group a {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 40px;
+    padding: 6px 10px;
+    border-radius: 7px;
+  }
+
+  .settings-navigation-group a:hover {
+    background: var(--field);
+  }
+
+  .settings-navigation-group a[aria-current="page"] {
+    background: var(--soft);
+    color: var(--strong);
+    font-weight: 650;
+  }
+
+  .settings-category {
+    display: none;
+  }
+}
+
+.workspace-app .settings-section-tabs {
+  flex-wrap: nowrap;
+  gap: 2px 6px;
+  max-width: 100%;
+  margin-block: 0 12px;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: thin;
+}
+
+.workspace-app .settings-section-tabs > button {
+  flex: 0 0 auto;
+  min-height: 42px;
+  padding-inline: 10px;
+  margin-bottom: 0;
+}
+
+.workspace-settings-page .settings-block-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 20px;
+  min-width: 0;
+}
+
+.settings-block-heading :is(h2, .workspace-note) {
+  margin: 0;
+}
+
+.settings-block-heading h2 {
+  color: var(--text);
+  font-size: 1.16rem;
+}
+
+.settings-block-heading > label {
+  flex: 0 1 236px;
+}
+
+.workspace-settings-page .settings-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr));
+  align-items: start;
+  gap: 12px 14px;
+  min-width: 0;
+}
+
+.settings-content :is(.settings-fields, .settings-block-heading, .settings-default-model, .settings-connect) label {
+  min-width: 0;
+  font-size: .86rem;
+}
+
+.settings-content :is(.settings-fields, .settings-block-heading, .settings-default-model, .settings-connect) label > :is(input, select) {
+  min-width: 0;
+  width: 100%;
+  min-height: 42px;
+  padding-block: 8px;
+}
+
+.settings-content input:is([inputmode="numeric"], [type="time"]) {
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-fields label > small {
+  font-weight: 400;
+  line-height: 1.35;
+}
+
+.settings-link-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+
+.settings-content .settings-link-row .workspace-text,
+.settings-content .settings-block-heading .workspace-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 40px;
+}
+
+.workspace-settings-page label.settings-check {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  width: fit-content;
+  font-size: .86rem;
+}
+
+.workspace-settings-page label.settings-check input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--green);
+}
+
+.settings-disclosure {
+  min-width: 0;
+  border-top: 1px solid var(--line);
+}
+
+.settings-disclosure > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 42px;
+  padding-block: 5px;
+  list-style: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.settings-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.settings-disclosure > summary:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+.settings-disclosure > summary:hover {
+  color: var(--text);
+}
+
+.settings-disclosure > summary svg {
+  flex: none;
+}
+
+.settings-disclosure[open] > summary svg:last-child {
+  transform: rotate(180deg);
+}
+
+.settings-disclosure > :is(.settings-fields, .workspace-form) {
+  padding-block: 6px 12px;
+}
+
+.settings-savebar {
+  position: sticky;
+  bottom: 12px;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  min-width: 0;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--v5-shadow);
+}
+
+.settings-savebar-message {
+  flex: 1 1 140px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: .82rem;
+  overflow-wrap: anywhere;
+}
+
+.settings-savebar p,
+.settings-content .settings-savebar-error {
+  margin: 0;
+}
+
+.settings-content .settings-savebar-error {
+  color: var(--v5-danger);
+  overflow-wrap: anywhere;
+}
+
+.settings-savebar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 7px;
+  margin-inline-start: auto;
+}
+
+.settings-savebar-actions :is(.workspace-btn, .workspace-primary) {
+  min-height: 40px;
+}
+
+.settings-route-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.settings-route-models,
+.settings-route-fields {
+  display: grid;
+  align-content: start;
+  gap: 11px;
+  min-width: 0;
+}
+
+.settings-route-layout h3 {
+  margin: 0;
+  font-size: .92rem;
+}
+
+.settings-route-models {
+  padding: 14px;
+  border-radius: 8px;
+  background: var(--field);
+}
+
+.settings-route-models p {
+  margin: 0;
+}
+
+.settings-current-model {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: .78rem;
+  overflow-wrap: anywhere;
+}
+
+.settings-current-model strong {
+  color: var(--strong);
+  font-size: .93rem;
+  font-weight: 650;
+}
+
+.settings-route-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.settings-route-chips li {
+  display: flex;
+  align-items: center;
+  max-width: 100%;
+  gap: 4px;
+  padding-inline-start: 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  font-size: .81rem;
+}
+
+.settings-route-chips li span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-route-chips button {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 34px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+}
+
+.settings-route-chips button:hover {
+  background: var(--soft);
+}
+
+.settings-route-add {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 7px;
+}
+
+.settings-route-add select {
+  min-width: 0;
+  min-height: 40px;
+  padding-block: 7px;
+}
+
+.settings-route-add .workspace-btn {
+  min-height: 40px;
+}
+
+.settings-default-model,
+.discovery-stage-model {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--field);
+}
+
+.settings-default-model label {
+  flex: 0 1 300px;
+}
+
+.settings-default-model p {
+  flex: 1 1 150px;
+  margin: 0;
+}
+
+.settings-model-entry > summary {
+  flex-wrap: wrap;
+  padding: 7px 2px;
+  min-height: 48px;
+}
+
+.settings-model-entry > summary > strong {
+  flex: 1 1 132px;
+  min-width: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.settings-model-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-inline-start: auto;
+}
+
+.settings-model-detail :is(p, .workspace-note) {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-content .settings-remove {
+  color: var(--v5-danger);
+}
+
+.settings-connect > label {
+  max-width: 360px;
+}
+
+.settings-connect .model-keybox > input {
+  min-width: 0;
+}
+
+.settings-connect > .workspace-btn {
+  align-self: flex-start;
+}
+
+.settings-connect .settings-manual-id {
+  flex: 1 1 180px;
+}
+
+.settings-connect .model-discoverbox .settings-block-heading > input {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.settings-connect .model-chip {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.discovery-schedule-fields,
+.domain-policy-fields {
+  display: grid;
+  gap: 12px;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.domain-policy-form .settings-section-tabs {
+  margin-block-end: 0;
+}
+
+.discovery-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 12px 20px;
+}
+
+.discovery-stage-heading {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.discovery-stage-heading h3 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 650;
+}
+
+.discovery-stage-heading h3 svg {
+  flex: none;
+  color: var(--green);
+}
+
+.discovery-stage :is(.workspace-note, .settings-savebar-error) {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.discovery-stage-option {
+  display: grid;
+  gap: 4px;
+}
+
+.discovery-stage-model {
+  padding-block: 4px;
+  padding-inline-start: 11px;
+  border-inline-start: 2px solid var(--v5-mica-border);
+}
+
+.discovery-stage-model .settings-current-model {
+  flex: 1 1 160px;
+}
+
+.discovery-run-detail > summary {
+  font-size: .85rem;
+}
+
+.discovery-run-detail :is(li, code) {
+  overflow-wrap: anywhere;
+}
+
+.discovery-source-toolbar {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 7px 12px;
+}
+
+.discovery-source-toolbar .discovery-source-filters {
+  flex: 1 1 360px;
+  min-width: 0;
+}
+
+.discovery-source-toolbar .discovery-source-more {
+  margin-inline-start: auto;
+  border: 0;
+}
+
+.discovery-source-more[open] {
+  flex-basis: 100%;
+}
+
+.discovery-source-more > summary {
+  width: fit-content;
+  margin-inline-start: auto;
+}
+
+.discovery-source-more > .discovery-source-actions {
+  justify-content: flex-end;
+  padding-bottom: 7px;
+}
+
+.discovery-source-settings .discovery-source-bulk:not(.has-selection) {
+  padding: 4px 0 8px;
+  border: 0;
+  background: transparent;
+}
+
+.discovery-source-settings .discovery-source-bulk.has-selection {
+  border-color: var(--v5-mica-border);
+}
+
+.discovery-source-settings .discovery-source-bulk .workspace-note {
+  margin: 0;
+}
+
+@container settings (min-width: 690px) {
+  .discovery-stage {
+    grid-template-columns: minmax(156px, .85fr) minmax(0, 2.8fr);
+  }
+
+  .discovery-stage-heading {
+    padding-inline-end: 12px;
+  }
+
+  .discovery-stage-body {
+    padding-inline-start: 20px;
+    border-inline-start: 1px solid var(--line);
+  }
+}
+
+@container settings (min-width: 730px) {
+  .settings-route-layout {
+    grid-template-columns: minmax(230px, .92fr) minmax(0, 1.7fr);
+    gap: 22px;
+  }
+}
+
+@container settings (min-width: 320px) {
+  .discovery-quantity-fields.settings-fields {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  .workspace-settings-page > .workspace-pagehead .workspace-page-context {
+    display: none;
+  }
+
+  .settings-savebar {
+    bottom: calc(58px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+@media (max-width: 440px) {
+  .workspace-app .settings-section-tabs {
+    flex-wrap: wrap;
+    overflow: visible;
+  }
+
+  .settings-content :is(.settings-fields, .settings-block-heading, .settings-default-model, .settings-connect) label > :is(input, select),
+  .settings-category select {
+    font-size: 16px;
+  }
+
+  .settings-block-heading > label {
+    flex-basis: 100%;
+  }
+
+  .settings-savebar {
+    padding: 7px 9px;
+    gap: 5px;
+  }
+}

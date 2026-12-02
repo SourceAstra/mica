@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from urllib.parse import quote
 
+from .domain_policy import policy_for
 from .source_recommendations import parse_json_block
 from .sources import ArxivAdapter, _https_get, public_url
 from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
@@ -206,6 +207,8 @@ class DeepIntelService:
             out_row = db.execute("SELECT * FROM outputs WHERE id=?", (target_id,)).fetchone()
             if out_row is None:
                 raise WorkspaceError("目标文稿不存在", 404)
+            metadata = json.loads(self.workspace._output(db, target_id)["metadata"])
+            domain = self.workspace.output_policy_domain(db, metadata)
             brief_raw = out_row["brief_json"] if "brief_json" in out_row.keys() else "{}"
             try:
                 brief = json.loads(brief_raw or "{}")
@@ -231,9 +234,9 @@ class DeepIntelService:
             return {
                 "target_type": "output",
                 "target_id": target_id,
-                "title": out_row["title"],
-                "domain": out_row["domain"],
-                "question": str(brief.get("question") or out_row["title"]),
+                "title": metadata["title"],
+                "domain": domain,
+                "question": str(brief.get("question") or metadata["title"]),
                 "gaps": gaps,
                 "existing_urls": existing_urls,
             }
@@ -248,7 +251,7 @@ class DeepIntelService:
     ) -> dict[str, Any]:
         ctx = self._target_context(target_type, target_id, extra_gaps)
         q_search, arxiv_url = _build_public_queries(ctx["title"], ctx["domain"], ctx["gaps"])
-        dp = self.settings.get_domain_prompts().get("value") or {}
+        dp = policy_for(self.settings.get_domain_prompts(), ctx["domain"])
         policy = dp.get("policy") if isinstance(dp.get("policy"), dict) else {}
         deep_rubric = str((dp.get("prompts") or {}).get("deep_intel") or "").strip()
         engines = _resolve_academic_engines(str(policy.get("academic_engine") or "auto"), ctx["domain"], ctx["title"])
@@ -351,6 +354,7 @@ class DeepIntelService:
                 rubric_block = f"\n本领域深挖口径：{deep_rubric}" if deep_rubric else ""
                 reply = self.settings.invoke_pool_model(
                     app="writing",
+                    usage_app="research",
                     model_uid=chosen_uid,
                     strict_model=False,
                     system=(
@@ -544,7 +548,7 @@ class DeepIntelService:
             rows = db.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
-    def keep_finding(self, finding_id: str) -> dict[str, Any]:
+    def keep_finding(self, finding_id: str, *, topics: list[str] | None = None) -> dict[str, Any]:
         with self.workspace.connection() as db:
             row = db.execute("SELECT * FROM deep_intel_findings WHERE id=?", (finding_id,)).fetchone()
             if row is None:
@@ -565,6 +569,10 @@ class DeepIntelService:
                 ("建议动作：" + finding["suggested_action"]) if finding["suggested_action"] else "",
             )
         ).strip()
+
+        def mark_kept(db, _item):
+            db.execute("UPDATE deep_intel_findings SET status='kept' WHERE id=?", (finding_id,))
+
         item = self.workspace.import_item(
             filename=f"deep-intel-{finding_id}.txt",
             title=finding["title"],
@@ -575,10 +583,10 @@ class DeepIntelService:
             origin="signal_snapshot",
             origin_url=finding["url"],
             visibility="public_source",
+            topics=topics,
+            on_imported=mark_kept,
         )
-        with self.workspace.connection(write=True) as db:
-            db.execute("UPDATE deep_intel_findings SET status='kept' WHERE id=?", (finding_id,))
-        return {"item": item, "finding_id": finding_id, "status": "kept"}
+        return {"item": item, "finding_id": finding_id, "status": "kept", "domain": finding["domain"]}
 
     def dismiss_finding(self, finding_id: str) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:

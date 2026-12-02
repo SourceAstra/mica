@@ -144,13 +144,8 @@ class MicaMCPService:
     def get_knowledge(
         self, *, id: str, version: str | None = None, client: str = "agent"
     ) -> dict[str, Any]:
-        detail = self.knowledge.get(id)
+        detail = self.knowledge.get(id, revision_id=version)
         entry = detail["entry"]
-        if version:
-            match = next((h for h in detail["history"] if h["revision_id"] == version), None)
-            if match is None:
-                raise WorkspaceError("指定知识版本不存在", 404)
-            entry = match
         if entry.get("status") == "retracted" or entry.get("evidence_status") == "unavailable":
             return {
                 "id": id,
@@ -379,7 +374,7 @@ class MicaMCPService:
 
 
 def main() -> int:
-    data_root = Path(__file__).resolve().parents[2] / "workspace-data"
+    data_root = Path(__file__).resolve().parents[2] / ".data"
     ws = WorkspaceStore(data_root)
     ws.open()
     kn = KnowledgeStore(ws)

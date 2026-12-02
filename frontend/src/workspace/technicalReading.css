@@ -96,6 +96,40 @@
   flex-wrap: wrap;
 }
 
+.tr-source-count {
+  color: var(--v5-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tr-article-picker {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--v5-line);
+  background: var(--v5-surface);
+  color: var(--v5-muted);
+  font-size: 12px;
+}
+
+.tr-article-picker > span {
+  flex: none;
+}
+
+.tr-article-picker select {
+  width: min(100%, 620px);
+  min-width: 0;
+  min-height: 34px;
+  padding: 4px 8px;
+  border: 1px solid var(--v5-line);
+  border-radius: 7px;
+  background: var(--v5-field);
+  color: var(--v5-text);
+  font: inherit;
+  text-overflow: ellipsis;
+}
+
 .tr-icon-btn {
   display: inline-grid;
   place-items: center;
@@ -150,7 +184,17 @@
   background: var(--v5-field);
   color: var(--v5-muted);
   font-size: 12.5px;
-  max-width: 210px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tr-model-select span {
+  flex: none;
+}
+
+.tr-model-select:focus-within {
+  outline: 2px solid var(--v5-mica);
+  outline-offset: 2px;
 }
 
 .workspace-app .tr-model-select select {
@@ -158,7 +202,7 @@
   background: transparent;
   padding: 0;
   min-width: 0;
-  max-width: 170px;
+  max-width: 280px;
   font-size: 12.5px;
   color: var(--v5-text);
   outline: none;
@@ -289,7 +333,8 @@
   gap: 8px;
 }
 
-.tr-sublink {
+.tr-sublink,
+.tr-sublink-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -298,12 +343,34 @@
   font-weight: 600;
 }
 
+.tr-sublink-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--v5-line);
+  background: var(--v5-field);
+  cursor: pointer;
+}
+
+.tr-sublink-btn:hover:not(:disabled) {
+  border-color: var(--v5-mica-border);
+  background: var(--v5-mica-soft);
+}
+
+.tr-sublink-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .tr-pdf-frame {
   flex: 1;
   width: 100%;
   min-height: 0;
   border: 0;
   background: var(--v5-field);
+}
+
+.tr-web-frame {
+  background: var(--v5-surface);
 }
 
 .tr-source-scroll {
@@ -501,6 +568,12 @@
   font-size: 11px;
   font-weight: 600;
   color: var(--v5-muted);
+}
+
+.tr-bubble .tr-followup-save {
+  display: flex;
+  width: fit-content;
+  margin: 8px 0 0 auto;
 }
 
 .tr-ai-footer {
@@ -797,40 +870,34 @@
   color: var(--v5-danger);
 }
 
-/* Embedded Dock Entry（智库 / 专栏右侧栏） */
-.tr-dock-entry {
-  min-width: 0;
-  padding: 10px 12px;
-  border-radius: 12px;
-  border: 1px solid var(--v5-line);
+/* Stage 1: 伴读顶栏下方常驻三档价值评价带与智库静默价值徽章 */
+.tr-eval-ribbon-wrap {
+  flex: none;
+}
+
+.tr-eval-ribbon {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--v5-line);
   background: var(--v5-field);
+  transition: background 0.15s ease, border-color 0.15s ease;
 }
 
-.tr-dock-entry .tr-guide,
-.tr-dock-entry .tr-gate {
-  gap: 10px;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
+.tr-eval-ribbon.required {
+  border-bottom-color: var(--v5-warn-border);
+  background: var(--v5-warn-bg);
 }
 
-.tr-dock-entry .tr-guide h3,
-.tr-dock-entry .tr-gate h3 {
-  font-size: 14px;
+.tr-eval-ribbon-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
 }
 
-.tr-dock-entry .tr-gate p {
-  font-size: 12.5px;
-}
-
-.tr-dock-entry .tr-reading-option {
-  padding: 10px 12px;
-  background: var(--v5-surface);
-}
-
-/* Stage 1: 伴读三档价值评价栏、退出提醒条与智库静默价值徽章 */
 .tr-eval-bar {
   display: flex;
   flex-direction: column;
@@ -844,21 +911,52 @@
 .tr-eval-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 6px 12px;
+  gap: 6px 10px;
+}
+
+.tr-eval-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  flex: 1 1 auto;
+  justify-content: flex-end;
+  min-width: 0;
 }
 
 .tr-eval-title {
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--v5-text);
+  white-space: nowrap;
+}
+
+.tr-eval-pending {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--v5-muted);
+  padding: 1px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--v5-line);
+  background: var(--v5-surface);
+  white-space: nowrap;
+}
+
+.tr-eval-required-msg {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--v5-warn);
 }
 
 .tr-eval-status {
   font-size: 12px;
   font-weight: 600;
   color: var(--v5-mica-strong);
+  white-space: nowrap;
 }
 
 .tr-eval-privacy {
@@ -927,13 +1025,16 @@
 .tr-eval-reason-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  flex: 1 1 200px;
+  max-width: 340px;
+  min-width: 160px;
 }
 
 .workspace-app .tr-eval-reason-input {
   flex: 1;
   min-width: 0;
-  height: 34px;
+  height: 32px;
   padding: 0 10px;
   border-radius: 8px;
   border: 1px solid var(--v5-line);
@@ -971,35 +1072,11 @@
   color: var(--v5-muted);
 }
 
-.tr-eval-close-banner {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-  padding: 9px 14px;
-  border-bottom: 1px solid var(--v5-warn-border);
-  background: var(--v5-warn-bg);
-  color: var(--v5-text);
-}
-
-.tr-eval-close-text {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--v5-warn);
-}
-
-.tr-eval-close-actions {
+.tr-eval-error-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
-}
-
-.tr-eval-close-dismiss {
-  width: 28px;
-  height: 28px;
+  gap: 8px;
 }
 
 /* 智库详情顶栏静默价值徽章 */
@@ -1094,8 +1171,16 @@
 }
 
 @media (max-width: 960px) {
-  .tr-eval-close-banner {
+  .tr-eval-ribbon {
     padding: 8px 12px;
+  }
+
+  .tr-eval-controls {
+    justify-content: flex-start;
+  }
+
+  .tr-eval-reason-row {
+    max-width: none;
   }
 
   .tr-silent-popover {
@@ -1111,8 +1196,22 @@
     border: 0;
   }
 
+  .tr-article-picker {
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 6px 12px;
+  }
+
+  .tr-article-picker select {
+    width: 100%;
+    font-size: 16px;
+  }
+
+  .workspace-app .tr-model-select select {
+    font-size: 16px;
+  }
+
   .tr-desktop-only,
-  .tr-model-select,
   .tr-topbar-right .v5-btn span {
     display: none;
   }

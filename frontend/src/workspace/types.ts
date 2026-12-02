@@ -292,6 +292,7 @@ export type FeedSource = {
   last_error: string | null;
   last_run_at: string | null;
   next_run_at: string | null;
+  sampled_at: string | null;
   entry_count: number;
   usage?: {
     recent_candidates_8w: number;
@@ -397,6 +398,7 @@ export type DiscoveryCandidate = SourceCandidate & {
   brief: IntelligenceBrief | null;
   analysis?: CandidateAnalysis;
   signal?: CandidateSignalLink | null;
+  kept_item_id?: string | null;
   evaluation?: EvaluationSummary | null;
   paper?: DiscoveryPaper | null;
   excerpt_processing?: {
@@ -493,8 +495,55 @@ export type DiscoveryOverview = {
     no_value?: number;
     taste_revision?: number | null;
     change_log?: SleepChangeLog;
+    direction_diagnostics_error?: string;
+    direction_diagnostics?: {
+      profile_revision: string | null;
+      items: Array<{
+        direction_id: string;
+        name: string;
+        domain: string;
+        query: string;
+        status: "unbound" | "ambiguous" | "inactive" | "insufficient" | "observed" | "shortfall";
+        suggestion: string;
+        proposed_query?: string;
+        source_error?: string;
+        windows: DirectionYieldWindow[];
+        previous?: { query: string; windows: DirectionYieldWindow[] };
+        samples: Array<{ title: string; reason: string }>;
+      }>;
+    };
+    source_diagnostics?: Array<{
+      source_id: string;
+      title: string;
+      locked: boolean;
+      judged: number;
+      filtered: number;
+      duplicates: number;
+      ci: number;
+      query: string;
+      suggestion: string;
+      samples: Array<{ title: string; reason: string }>;
+    }>;
     searches: Array<{ id: string; query: string; status: string; imported: number; useful: number; high_value: number }>;
   } | null;
+};
+
+export type DirectionYieldWindow = {
+  start: string;
+  end: string;
+  judged: number;
+  qualified: number;
+  pending: number;
+  duplicates: number;
+  positive: number;
+  negative: number;
+};
+
+export type DiscoveryQuerySuggestion = {
+  profileRevision: string;
+  directionId: string;
+  currentQuery: string;
+  proposedQuery: string;
 };
 
 export type DomainBranch = {
@@ -1158,6 +1207,7 @@ export type OutputDocType = string;
 export type OutputBrief = {
   output_id: string;
   doc_type: OutputDocType;
+  doc_types?: DomainDocTypeConfig[];
   question: string;
   audience: string;
   falsifier_and_gaps: string;

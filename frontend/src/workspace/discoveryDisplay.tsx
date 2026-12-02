@@ -1,4 +1,4 @@
-import type { FeedSource } from "./types";
+import type { FeedSource, SourceHealthItem } from "./types";
 import { StatusPill } from "./ui";
 
 export const adapterLabels: Record<FeedSource["adapter"], string> = {
@@ -22,6 +22,32 @@ export function SourceStatus({ source }: { source: FeedSource }) {
       {source.last_error ? `${sourceLabels[source.status]} · 采集异常` : sourceLabels[source.status]}
     </StatusPill>
   );
+}
+
+export function SourceValueBadge({ health }: { health?: SourceHealthItem }) {
+  if (!health) return <span className="workspace-pill">价值待评估</span>;
+  const evidence = `近30日捕获 ${health.captured_30d} 条 · AI精选 ${health.selected_30d} 条 · 用户采纳 ${health.adopted_30d} 次 · 低价值反馈 ${health.shallow_30d} 次`;
+  let label = "样本不足";
+  let tone = "";
+  let rationale = "近30日暂无足够样本，暂不判断来源价值。";
+  if (health.recommendation === "core") {
+    label = "高价值";
+    tone = "workspace-pill-ok";
+    rationale = "高价值依据：30日信噪比达到75%，或用户采纳达到3次。";
+  } else if (health.recommendation === "throttle") {
+    label = health.shallow_30d > 0 ? "低信噪 · 有负反馈" : "低信噪待复核";
+    tone = health.shallow_30d > 0 ? "workspace-pill-danger" : "workspace-pill-warn";
+    rationale = "治理候选依据：30日捕获至少20条、信噪比低于25%且没有用户采纳；建议结合来源用途复核后再停用。";
+  } else if (health.recommendation === "protected") {
+    label = health.locked ? "锁定保护 · 价值单独评估" : "低频保护 · 样本有限";
+    rationale = health.locked ? "该来源已锁定保护，价值徽标不改变锁定状态。" : "近8周低频来源受保护，不能仅凭低产量判定无价值。";
+  } else if (health.captured_30d >= 20) {
+    label = "一般价值";
+    rationale = "样本量达到常规评估范围，当前未触发高价值或低信噪治理条件。";
+  } else if (health.captured_30d > 0) {
+    label = "观察中 · 样本有限";
+  }
+  return <span className={`workspace-pill ${tone}`} title={`${rationale} ${evidence}`}>{label}</span>;
 }
 
 export function discoveryDate(value: string, timezone?: string) {
@@ -78,4 +104,34 @@ export function formatShortDayChip(day: string, today?: string): string {
   const base = parseIsoDayUtc(today || localTodayIso());
   const short = `${target.month}月${target.date}日`;
   return base && target.year !== base.year ? `${target.year}年${short}` : short;
+}
+
+export function formatPublishedDate(
+  value: string | null | undefined,
+  timezone?: string,
+): { label: string; iso: string; raw: string } | null {
+  const raw = (value || "").trim();
+  if (!raw) return null;
+  const pureDay = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+  if (pureDay) {
+    const month = Number(pureDay[2]);
+    const day = Number(pureDay[3]);
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+    return { label: raw, iso: raw, raw };
+  }
+  const stamp = new Date(raw);
+  if (Number.isNaN(stamp.getTime())) return null;
+  let dayStr: string;
+  try {
+    dayStr = new Intl.DateTimeFormat("en-CA", {
+      timeZone: timezone || undefined,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(stamp);
+  } catch (e) {
+    if (!(e instanceof RangeError)) throw e;
+    dayStr = stamp.toISOString().slice(0, 10);
+  }
+  return { label: dayStr, iso: stamp.toISOString(), raw };
 }

@@ -7,7 +7,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from mica.api.workspace import _field, _object_body
+from mica.api.workspace import _field, _object_body, _optional_topics
 from mica.knowledge.workspace import WorkspaceError
 
 
@@ -60,6 +60,7 @@ async def signal_keep(request: Request) -> JSONResponse:
         request.app.state.briefing.keep_signal,
         cluster_id,
         request_id=_field(body, "request_id"),
+        topics=_optional_topics(body),
     )
     await run_in_threadpool(
         request.app.state.reading_sources.link_kept_item, "signal_cluster", cluster_id, res["item"]

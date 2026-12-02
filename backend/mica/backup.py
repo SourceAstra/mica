@@ -18,7 +18,9 @@ import zipfile
 from contextlib import closing
 from pathlib import Path
 
-DEFAULT_DATA = Path(__file__).resolve().parents[2] / "workspace-data"
+from .platform_compat import fsync_file, sync_dir
+
+DEFAULT_DATA = Path(__file__).resolve().parents[2] / ".data"
 FORMAT = "mica.workspace-backup/1"
 MAX_FILES = 100_000
 MAX_BYTES = 20 * 1024**3
@@ -161,19 +163,14 @@ def create(archive: Path, data_dir: Path = DEFAULT_DATA) -> dict:
                 bundle.write(path, name)
         os.chmod(staged, 0o600)
         _validate(staged, temp / "verification")
-        with staged.open("rb") as stream:
-            os.fsync(stream.fileno())
+        fsync_file(staged)
         os.link(staged, archive)  # 排他发布，拒绝覆盖既有归档。
         _sync(archive.parent)
     return {"archive": str(archive), "files": len(files), "bytes": total}
 
 
 def _sync(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+    sync_dir(path)
 
 
 def _validate(archive: Path, stage: Path) -> dict:

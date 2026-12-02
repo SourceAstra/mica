@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { Download, PanelRightClose, PanelRightOpen, Tag, Trash2 } from "lucide-react";
+import { Download, ExternalLink, Tag, Trash2 } from "lucide-react";
 import { api, itemStatusLabels, message } from "./api";
-import { DocumentReaderDock } from "./DocumentReaderDock";
+import { DocumentReadingToolbar, type DocumentSidePanel } from "./DocumentReadingToolbar";
 import { MarkdownView } from "./MarkdownView";
 import { RelatedDocsPanel } from "./RelatedDocsPanel";
 import { libraryLocation, settingsLocation } from "./routes";
@@ -11,7 +11,6 @@ import { SilentEvaluationBadge } from "./TechnicalReading";
 import { TopicTagsModal } from "./TopicTagsModal";
 import type { Item, ReadingEvaluation } from "./types";
 import { Empty, Modal, WorkspaceDetail } from "./ui";
-import "./pages.css";
 
 export function ItemDetailView({
   itemId,
@@ -49,7 +48,7 @@ export function ItemDetailView({
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
     [retry, setRetry] = useState(0),
-    [sideTab, setSideTab] = useState<"reader" | "related" | "review">("reader"),
+    [sideTab, setSideTab] = useState<DocumentSidePanel>("details"),
     [sideCollapsed, setSideCollapsed] = useState(false),
     [showSource, setShowSource] = useState(false),
     [topicsOpen, setTopicsOpen] = useState(false),
@@ -58,6 +57,16 @@ export function ItemDetailView({
   const itemPath = `/library/${encodeURIComponent(itemId)}`;
   const isMarkdown = item?.media_type === "text/markdown" || /\.(md|markdown)$/i.test(item?.filename ?? "");
   const localized = item?.material?.language_mode === "model";
+  const hasRelated = Boolean(openItemId && openKnowledge && onSynthesizeWithTheme);
+  const panelId = `material-preparation-${itemId}`;
+  const onEvaluated = (evaluation: ReadingEvaluation) =>
+    setData((current) => current && { ...current, evaluation });
+
+  const openReview = () => {
+    setSideTab("details");
+    setSideCollapsed(false);
+    requestAnimationFrame(() => document.getElementById(panelId)?.scrollIntoView({ block: "start" }));
+  };
 
   const refreshItem = () => {
     setRetry((value) => value + 1);
@@ -210,7 +219,7 @@ export function ItemDetailView({
           targetId={itemId}
           visibility={item.visibility}
           initialEvaluation={data?.evaluation ?? null}
-          onEvaluated={(ev) => setData((cur) => (cur ? { ...cur, evaluation: ev } : cur))}
+          onEvaluated={onEvaluated}
         />
         <a
           className="workspace-btn"
@@ -218,6 +227,11 @@ export function ItemDetailView({
         >
           <Download size={16} /> 下载原文件
         </a>
+        {item.origin_url && (
+          <a className="workspace-btn" href={item.origin_url} target="_blank" rel="noopener noreferrer">
+            <ExternalLink size={15} /> 打开外部原文
+          </a>
+        )}
         <button
           className="workspace-btn"
           disabled={busy}
@@ -295,18 +309,31 @@ export function ItemDetailView({
       {!data && !error && <p role="status">正在读取原文…</p>}
       {data && (
         <div className={`workspace-document-layout${sideCollapsed ? " side-collapsed" : ""}`}>
+          <DocumentReadingToolbar
+            targetType="item"
+            targetId={itemId}
+            panelId={panelId}
+            panel={sideTab}
+            detailsLabel="提要与核对"
+            hasRelated={hasRelated}
+            collapsed={sideCollapsed}
+            onPanelChange={setSideTab}
+            onToggleSidebar={() => setSideCollapsed((current) => !current)}
+            onSavedNote={updated}
+            onEvaluated={onEvaluated}
+          />
           <article className="workspace-reading-panel">
             <div className="workspace-toolbar workspace-reading-tools">
               <h2 className="workspace-fill">
                 {data.item.text_extraction?.method === "offline_ocr" ? "OCR 提取文本"
+                  : data.item.media_type === "text/html" ? "网页正文提取文本"
                   : data.item.media_type === "application/pdf" ? "PDF 抽取文本" : "原文"}
               </h2>
               {isMarkdown && data.text && <button type="button" className="workspace-btn"
                 aria-pressed={showSource} onClick={() => setShowSource((value) => !value)}>
                 {showSource ? "阅读排版" : "查看 Markdown 原文"}
               </button>}
-              <button className="workspace-btn workspace-reading-jump" type="button"
-                onClick={() => document.getElementById("material-preparation")?.scrollIntoView({ block: "start" })}>提要与核对</button>
+              <button className="workspace-btn workspace-reading-jump" type="button" onClick={openReview}>提要与核对</button>
             </div>
             {data.text ? (isMarkdown && !showSource
               ? <MarkdownView content={data.text} allowRemoteImages={data.item.visibility === "public_source"} />
@@ -318,66 +345,8 @@ export function ItemDetailView({
               {data.item.start_line !== null && <> · 摘录第 {data.item.start_line}–{data.item.end_line} 行</>}
             </div>
           </article>
-          {sideCollapsed ? (
-            <aside className="workspace-doc-siderail" aria-label="右侧辅助栏已收起">
-              <button
-                type="button"
-                className="workspace-railexpand"
-                aria-label="展开右侧栏"
-                title="展开 AI 伴读 / 关联 / 核对"
-                onClick={() => setSideCollapsed(false)}
-              >
-                <PanelRightOpen size={16} aria-hidden="true" />
-              </button>
-              <span className="workspace-railtext">伴读与关联</span>
-            </aside>
-          ) : (
-          <aside id="material-preparation" className="workspace-document-sidebar workspace-stack" aria-label="AI 伴读、关联与核对">
-          <div style={{ display: "flex", gap: 6 }}>
-            <button
-              type="button"
-              className={sideTab === "reader" ? "workspace-primary" : "workspace-btn"}
-              style={{ flex: 1 }}
-              onClick={() => setSideTab("reader")}
-            >
-              AI 伴读
-            </button>
-            <button
-              type="button"
-              className={sideTab === "related" ? "workspace-primary" : "workspace-btn"}
-              style={{ flex: 1 }}
-              onClick={() => setSideTab("related")}
-            >
-              关联文章
-            </button>
-            <button
-              type="button"
-              className={sideTab === "review" ? "workspace-primary" : "workspace-btn"}
-              style={{ flex: 1 }}
-              onClick={() => setSideTab("review")}
-            >
-              提要与核对
-            </button>
-            <button
-              type="button"
-              className="workspace-sidecollapse"
-              aria-label="收起右侧栏"
-              title="收起右侧栏（AI 伴读 / 关联 / 核对）"
-              onClick={() => setSideCollapsed(true)}
-            >
-              <PanelRightClose size={15} aria-hidden="true" />
-            </button>
-          </div>
-          {sideTab === "reader" && (
-            <DocumentReaderDock
-              targetType="item"
-              targetId={itemId}
-              docTitle={data.item.title}
-              docDomain={data.item.domain || ""}
-              visibility={data.item.visibility}
-              onSavedNote={updated}
-            />
-          )}
+          {!sideCollapsed && (
+          <aside id={panelId} className="workspace-document-sidebar workspace-stack" aria-label="关联文章与核对">
           {sideTab === "related" && openItemId && openKnowledge && onSynthesizeWithTheme && (
             <RelatedDocsPanel
               targetType="item"
@@ -389,7 +358,7 @@ export function ItemDetailView({
               onSynthesizeWithTheme={onSynthesizeWithTheme}
             />
           )}
-          {sideTab === "review" && (
+          {(sideTab === "details" || !hasRelated) && (
             <>
           {data.item.material && data.item.status !== "withdrawn" && (
             <section className="material-brief" aria-label="本地提要与摘录建议">

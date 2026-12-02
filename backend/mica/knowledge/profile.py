@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from .discovery_preferences import MAX_DIRECTIONS, normalize_directions, public_queries
 from .sources import ADAPTERS, public_url
 from .workspace import KINDS, WorkspaceError
 
@@ -56,6 +57,9 @@ def _profile(value: Any, *, complete: bool) -> dict[str, Any]:
             ("task_title", 500),
             ("task_question", 4000),
             ("private_constraints", 8000),
+            ("calibration_context", 6000),
+            ("calibration_answer", 2000),
+            ("calibration_question", 300),
         )
     }
     for key, default, allowed in (
@@ -81,6 +85,10 @@ def _profile(value: Any, *, complete: bool) -> dict[str, Any]:
     ):
         raise WorkspaceError("请补齐原始需求、目标与至少一个领域", 422)
     profile["task_title"] = profile["task_title"] or profile["goal"][:500]
+    profile["discovery_directions"] = normalize_directions(
+        value.get("discovery_directions", []), profile["domains"],
+        "\n".join(profile[key] for key in ("description", "calibration_context", "calibration_answer")),
+    )
     return profile
 
 
@@ -354,6 +362,18 @@ class ProfileStore:
                 if preserve_sources and prev_draft and "sources_json" in prev_draft.keys()
                 else "[]"
             )
+            if prev_draft and prev_sources:
+                old_queries = {query["id"]: query for query in public_queries(json.loads(prev_draft["profile"]))}
+                new_queries = {query["id"]: query for query in public_queries(profile)}
+                changed_domains = {
+                    query["domain"] for queries, other in ((old_queries, new_queries), (new_queries, old_queries))
+                    for ident, query in queries.items() if query != other.get(ident)
+                }
+                if changed_domains:
+                    prev_sources = _json([
+                        source for source in json.loads(prev_sources)
+                        if source.get("origin") != "ai_recommended" or source.get("domain") not in changed_domains
+                    ])
             db.execute(
                 "INSERT OR REPLACE INTO profile_draft VALUES (1,?,?,?,?,NULL,?)",
                 (
@@ -372,16 +392,46 @@ class ProfileStore:
         description: str,
         revision_id: str | None = None,
         parsed_profile: dict[str, Any] | None = None,
+        calibration: dict[str, str] | None = None,
+        editing_profile: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         description = _text(description, "原始需求", 8000)
         if not description:
             raise WorkspaceError("请填写人物描述与关注问题", 422)
-        if parsed_profile is not None:
-            merged = {**parsed_profile, "description": description}
-            prof = _profile(merged, complete=False)
-        else:
-            prof = _interpret(description)
-        return self._save(prof, revision_id, "profile")
+        snapshot = self.snapshot()
+        previous = (snapshot["draft"] or snapshot["active"] or {}).get("profile", {})
+        baseline = editing_profile if editing_profile is not None else previous
+        fields = {**_interpret(description), **(parsed_profile or {})}
+        suggestions = fields.pop("discovery_directions", [])
+        suggested_domains = fields.pop("suggested_domains", [])
+        if not fields["domains"]:
+            fields["domains"] = suggested_domains
+        if editing_profile is not None:
+            fields = dict(editing_profile)
+        fields.update(description=description, private_constraints=baseline.get("private_constraints", ""))
+        for key in ("calibration_context", "calibration_answer", "calibration_question"):
+            fields[key] = calibration[key] if calibration is not None else baseline.get(key, "")
+        fields["discovery_directions"] = []
+        prof = _profile(fields, complete=False)
+        known = {}
+        for direction in baseline.get("discovery_directions", []):
+            if direction["domain"] in prof["domains"]:
+                known[direction["domain"], direction["name"].casefold()] = direction
+        evidence = "\n".join(prof[key] for key in ("description", "calibration_context", "calibration_answer"))
+        for suggestion in suggestions[:6] if isinstance(suggestions, list) else ():
+            try:
+                for direction in normalize_directions([suggestion], prof["domains"], evidence, inferred=True):
+                    key = direction["domain"], direction["name"].casefold()
+                    existing = known.get(key)
+                    if existing is None:
+                        known[key] = direction
+                    elif (editing_profile is not None and existing["origin"] == "inferred"
+                          and not existing["public_search"] and not existing["examples"]):
+                        known[key] = {**direction, "id": existing["id"]}
+            except WorkspaceError:
+                continue
+        prof["discovery_directions"] = list(known.values())[:MAX_DIRECTIONS]
+        return self._save(_profile(prof, complete=False), revision_id, "profile")
 
     def save(self, *, profile: dict, revision_id: str | None = None) -> dict[str, Any]:
         return self._save(_profile(profile, complete=True), revision_id, "materials")
@@ -450,7 +500,7 @@ class ProfileStore:
             active = self._active(db)
             if active and active["revision_id"] == revision_id:
                 snap = self._snapshot(db)
-                snap["approved_sources"] = []
+                snap["approved_sources"] = active.get("approved_sources", [])
                 return snap
             draft = self._expected(db, revision_id)
             if draft is None or draft["stage"] != "review" or not draft["review"]:

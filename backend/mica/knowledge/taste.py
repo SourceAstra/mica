@@ -10,6 +10,7 @@ from typing import Any
 
 from mica.knowledge.profile import ProfileStore
 from mica.knowledge.questions import QuestionStore
+from mica.knowledge.discovery_preferences import is_confirmed_domain, learning_topic
 from mica.knowledge.source_recommendations import parse_json_block
 from mica.knowledge.usage import UsageStore
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
@@ -662,8 +663,9 @@ class TasteModelService:
         topic: str,
         topic_branch: str,
         base_floor: float,
+        local_topic: str = "",
     ) -> dict[str, Any]:
-        branch_clean = (topic_branch or "").strip()[:80]
+        branch_clean = (local_topic or topic_branch or "").strip()[:80]
         topic_clean = (topic or "").strip()[:80]
         domain_clean = (domain or "").strip()[:80]
         if branch_clean:
@@ -680,6 +682,8 @@ class TasteModelService:
                     "neg_streak": 0,
                 }
                 topics.append(matched)
+            if local_topic:
+                matched["local_only"] = True
             return matched
 
         target_name = topic_clean or domain_clean or "未分类"
@@ -717,6 +721,7 @@ class TasteModelService:
         ts_now: str = "",
         forgotten_concepts: dict[str, str] | None = None,
         forgotten_types: dict[str, str] | None = None,
+        protect_affinity: bool = False,
     ) -> None:
         """单一真源对称权重步进原语（direction=+1 施加，direction=-1 对称撤销）。"""
         spec = _VERDICT_WEIGHTS.get(verdict)
@@ -776,7 +781,7 @@ class TasteModelService:
         if direction > 0:
             if spec["streak_aff"]:
                 matched["neg_streak"] = int(matched.get("neg_streak", 0)) + 1
-                if matched["neg_streak"] >= 2:
+                if matched["neg_streak"] >= 2 and not protect_affinity:
                     matched["affinity"] = max(0.1, round(old_aff + float(spec["aff"]) * decay, 2))
                     matched["trend"] = "down"
             elif spec["aff"] > 0:
@@ -787,7 +792,7 @@ class TasteModelService:
             if spec["streak_aff"]:
                 old_streak = int(matched.get("neg_streak", 0))
                 matched["neg_streak"] = max(0, old_streak - 1)
-                if old_streak >= 2:
+                if old_streak >= 2 and not protect_affinity:
                     matched["affinity"] = min(1.0, round(old_aff - float(spec["aff"]) * decay, 2))
             elif spec["aff"] > 0:
                 matched["affinity"] = max(0.1, round(old_aff - float(spec["aff"]) * decay, 2))
@@ -844,8 +849,10 @@ class TasteModelService:
         prof = (self.profiles.current() or {}).get("profile") or {}
         base_floor = self._depth_floor_from_profile(str(prof.get("depth") or "practical"))
         matched = self._match_or_create_topic(
-            topics, domain=domain, topic=topic, topic_branch=topic_branch, base_floor=base_floor,
+            topics, domain=domain, topic=topic,
+            topic_branch=topic_branch, base_floor=base_floor, local_topic=learning_topic(prof, domain, title, summary),
         )
+        protect_affinity = matched["name"] == domain and is_confirmed_domain(prof, domain)
         terms = _normalize_terms(concepts, fallback_text=f"{title} {summary[:160]}", limit=6)
         protected = self._protected_concepts()
         ts_now = _now()
@@ -863,6 +870,7 @@ class TasteModelService:
                 protected=protected,
                 direction=-1,
                 ts_now=ts_now,
+                protect_affinity=protect_affinity,
             )
 
         self._apply_verdict_delta(
@@ -877,6 +885,7 @@ class TasteModelService:
             protected=protected,
             direction=1,
             ts_now=ts_now,
+            protect_affinity=protect_affinity,
         )
 
         if len(concept_weights) > 80:
@@ -960,7 +969,8 @@ class TasteModelService:
         prof = (self.profiles.current() or {}).get("profile") or {}
         base_floor = self._depth_floor_from_profile(str(prof.get("depth") or "practical"))
         matched = self._match_or_create_topic(
-            topics, domain=domain, topic=topic, topic_branch=topic_branch, base_floor=base_floor,
+            topics, domain=domain, topic=topic,
+            topic_branch=topic_branch, base_floor=base_floor, local_topic=learning_topic(prof, domain, title, summary),
         )
         terms = _normalize_terms(concepts, fallback_text=f"{title} {summary[:160]}", limit=6)
         protected = self._protected_concepts()
@@ -977,6 +987,7 @@ class TasteModelService:
             protected=protected,
             direction=-1,
             ts_now=ts_now,
+            protect_affinity=matched["name"] == domain and is_confirmed_domain(prof, domain),
         )
 
         effect = f"已对称回滚「{verdict}」对「{matched['name']}」及概念的权重影响"
@@ -1133,12 +1144,14 @@ class TasteModelService:
         eval_by_key = {e["article_key"]: e for e in evaluations if e.get("article_key")}
         eval_targets: set[str] = {e["target_id"] for e in evaluations if e.get("target_id")}
         current_votes: dict[str, str] = {}
+        depth_keys: set[str] = set()
         for fb in feedbacks:
             if fb.get("article_key") in eval_by_key:
-                if fb.get("actor") == "user" and fb["verdict"] in (
-                    "high_value", "medium_value", "no_value", "useful", "irrelevant", "known", "too_shallow"
-                ):
-                    current_votes.setdefault(fb["article_key"], fb["verdict"])
+                if fb.get("actor") == "user":
+                    if fb["verdict"] in ("high_value", "medium_value", "no_value", "useful", "irrelevant"):
+                        current_votes.setdefault(fb["article_key"], fb["verdict"])
+                    elif fb["verdict"] in ("known", "too_shallow"):
+                        depth_keys.add(fb["article_key"])
                 ev = fb.get("evidence") or {}
                 for tid in (fb.get("target_id"), ev.get("candidate_id"), ev.get("item_id")):
                     if tid:
@@ -1147,7 +1160,8 @@ class TasteModelService:
         ledger_items: list[dict[str, Any]] = []
         for ev in evaluations:
             vote = current_votes.get(ev["article_key"])
-            if vote in ("known", "too_shallow"):
+            # 旧版为「已知／太浅」附写的一般价值行仅作深度反馈回放。
+            if vote is None and ev["rating"] == "medium_value" and ev["article_key"] in depth_keys:
                 continue
             ledger_items.append(
                 {
@@ -1256,6 +1270,7 @@ class TasteModelService:
                 topic=item["topic"],
                 topic_branch=item["topic_branch"],
                 base_floor=base_floor,
+                local_topic=learning_topic(prof, item["domain"], item["title"], item["summary"]),
             )
             touched_topics.add(matched["name"].casefold())
             terms = _normalize_terms(
@@ -1277,6 +1292,7 @@ class TasteModelService:
                 ts_now=ts_str,
                 forgotten_concepts=forgotten_concepts,
                 forgotten_types=forgotten_types,
+                protect_affinity=matched["name"] == item["domain"] and is_confirmed_domain(prof, item["domain"]),
             )
 
         # 3. 睡梦深度校准与 LLM 提纯概念增量
@@ -1467,7 +1483,8 @@ class TasteModelService:
             if model_uid and (feedbacks or evaluations or behavior["misses"]):
                 try:
                     digest_input = {
-                        "topics": [{"name": t["name"], "affinity": t["affinity"], "depth": t["depth_label"]} for t in topics[:10]],
+                        "topics": [{"name": t["name"], "affinity": t["affinity"], "depth": t["depth_label"]}
+                                   for t in topics if not t.get("local_only")][:10],
                         "feedback_verdicts": [
                             {"verdict": f["verdict"], "reason": f["reason"][:120]}
                             for f in feedbacks[:20]
@@ -2103,7 +2120,7 @@ class TasteModelService:
             }
             for r in branch_rows
         ]
-        visible_topics = [t for t in (state.get("topics") or []) if not t.get("hidden")]
+        visible_topics = [t for t in (state.get("topics") or []) if not t.get("hidden") and not t.get("local_only")]
         return {
             "revision": state["revision"],
             "topics": [

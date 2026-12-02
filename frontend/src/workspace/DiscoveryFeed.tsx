@@ -3,6 +3,7 @@ import { Filter, Search, X } from "lucide-react";
 import { api, message } from "./api";
 import { formatRelativeDay } from "./discoveryDisplay";
 import { IntelligenceCard } from "./IntelligenceCard";
+import { KeepTopicsModal } from "./TopicTagsModal";
 import type { DiscoveryCandidate, DiscoveryDateRange, FeedSource, IntelligenceView, Item, KnowledgeEntry } from "./types";
 import { Empty } from "./ui";
 import "./intelligence.css";
@@ -61,6 +62,7 @@ export function DiscoveryFeed({
   const [nextOffset, setNextOffset] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState("");
+  const [keepTarget, setKeepTarget] = useState<DiscoveryCandidate | null>(null);
   const [keptMap, setKeptMap] = useState<Record<string, { itemId: string; pageId?: string }>>({});
   const [error, setError] = useState("");
   const request = useRef<AbortController | null>(null);
@@ -111,21 +113,21 @@ export function DiscoveryFeed({
     return () => request.current?.abort();
   }, [domain, day, dateRange, query, sourceId, effectiveStatus, refreshKey]);
 
-  const keep = async (entry: DiscoveryCandidate) => {
+  const markKept = (candidateId: string, itemId: string, pageId?: string) => {
+    setKeptMap((prev) => ({ ...prev, [candidateId]: { itemId, pageId } }));
+  };
+
+  const keep = async (entry: DiscoveryCandidate, topics: string[]) => {
     setError("");
     setSaving(entry.id);
     try {
       const res = await api<{ item: Item; knowledge_page?: KnowledgeEntry | null }>(
-        `/sources/${entry.source_id}/candidates/${entry.id}/keep`,
-        { method: "POST", body: JSON.stringify({ mode: "anchored", request_id: crypto.randomUUID() }) },
+        `/sources/${encodeURIComponent(entry.source_id)}/candidates/${encodeURIComponent(entry.id)}/keep`,
+        { method: "POST", body: JSON.stringify({ mode: "anchored", scope: "article", topics }) },
       );
-      setKeptMap((prev) => ({
-        ...prev,
-        [entry.id]: { itemId: res.item.id, pageId: res.knowledge_page?.id },
-      }));
+      markKept(entry.id, res.item.id, res.knowledge_page?.id);
+      setKeepTarget(null);
       onKept(entry, "snapshot");
-    } catch (e) {
-      setError(message(e));
     } finally {
       setSaving("");
     }
@@ -253,9 +255,10 @@ export function DiscoveryFeed({
                   showDomain={groupBy !== "domain"}
                   saving={saving === entry.id}
                   busy={Boolean(saving)}
-                  isKept={Boolean(kept)}
+                  keptItemId={kept?.itemId || entry.kept_item_id}
                   keptPageId={kept?.pageId}
-                  onKeep={() => void keep(entry)}
+                  onKeep={() => setKeepTarget(entry)}
+                  onReadingKept={(itemId) => markKept(entry.id, itemId)}
                   onPaperKept={() => onKept(entry, "paper")}
                   onOpenKnowledge={onOpenKnowledge}
                   onOpenSignals={onOpenSignals}
@@ -297,6 +300,14 @@ export function DiscoveryFeed({
         <button type="button" className="workspace-btn intelligence-more" onClick={() => load(nextOffset)} disabled={loading}>
           加载更多
         </button>
+      )}
+      {keepTarget && (
+        <KeepTopicsModal
+          title={keepTarget.brief?.title || keepTarget.title}
+          suggestedTopic={keepTarget.domain}
+          onClose={() => setKeepTarget(null)}
+          onConfirm={(topics) => keep(keepTarget, topics)}
+        />
       )}
     </section>
   );

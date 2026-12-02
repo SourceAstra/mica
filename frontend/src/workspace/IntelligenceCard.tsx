@@ -3,7 +3,8 @@ import { ArrowUpRight, Bookmark, Check, ChevronDown, FilterX, Sparkles } from "l
 import { EvaluationBadge } from "./EvaluationBadge";
 import { TechnicalReadingAction } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
-import { adapterLabels, discoveryDate } from "./discoveryDisplay";
+import { adapterLabels, discoveryDate, formatPublishedDate } from "./discoveryDisplay";
+import { libraryLocation } from "./routes";
 import type { DiscoveryCandidate } from "./types";
 
 const evidenceLabels: Record<string, string> = {
@@ -17,9 +18,10 @@ export function IntelligenceCard({
   showDomain,
   saving,
   busy,
-  isKept,
+  keptItemId,
   keptPageId,
   onKeep,
+  onReadingKept,
   onPaperKept,
   onOpenKnowledge,
   onOpenSignals,
@@ -29,9 +31,10 @@ export function IntelligenceCard({
   showDomain: boolean;
   saving: boolean;
   busy: boolean;
-  isKept?: boolean;
+  keptItemId?: string | null;
   keptPageId?: string;
   onKeep: () => void;
+  onReadingKept: (itemId: string) => void;
   onPaperKept: () => void;
   onOpenKnowledge?: (id: string) => void;
   onOpenSignals?: () => void;
@@ -62,7 +65,7 @@ export function IntelligenceCard({
   const evidenceLevel = entry.analysis?.evidence_level || brief?.evidence_level || "";
   const topicBranch = entry.analysis?.topic_branch || brief?.topic_branch || "";
   const signal = entry.signal;
-  const alreadyKept = Boolean(isKept || signal?.kept_item_id);
+  const published = formatPublishedDate(entry.published_at, timezone);
   const [evalState, setEvalState] = useState(entry.evaluation ?? null);
 
   useEffect(() => {
@@ -130,6 +133,11 @@ export function IntelligenceCard({
           <span>{entry.source_title}</span>
           <span>{adapterLabels[entry.adapter]}</span>
           {showDomain && <span>{entry.domain}</span>}
+          {published && (
+            <time dateTime={published.iso} title={`原文发表时间：${published.raw}`}>
+              发表 {published.label}
+            </time>
+          )}
           <time dateTime={entry.seen_at}>收录 {entry.collected_day}</time>
         </div>
       </div>
@@ -213,14 +221,26 @@ export function IntelligenceCard({
       )}
 
       <footer className="intelligence-article-actions">
-        <TechnicalReadingAction targetType="candidate" targetId={entry.id} />
+        <TechnicalReadingAction
+          targetType="candidate"
+          targetId={entry.id}
+          onEvaluated={(res) => setEvalState(res.evaluation)}
+          onKept={onReadingKept}
+        />
         <a href={entry.url} target="_blank" rel="noreferrer" className="intelligence-link">
           阅读原文 <ArrowUpRight size={15} aria-hidden="true" />
         </a>
 
         {entry.paper ? (
-          <DiscoveryPaperActions key={entry.paper.candidate_id} paper={entry.paper} onSaved={onPaperKept} disabled={busy} />
-        ) : alreadyKept ? (
+          <DiscoveryPaperActions
+            key={entry.paper.candidate_id}
+            paper={entry.paper}
+            title={entry.title}
+            suggestedTopic={entry.domain}
+            onSaved={onPaperKept}
+            disabled={busy}
+          />
+        ) : keptItemId ? (
           keptPageId && onOpenKnowledge ? (
             <button
               type="button"
@@ -231,9 +251,9 @@ export function IntelligenceCard({
               <Check size={13} aria-hidden="true" /> 已收入智库 (L2)
             </button>
           ) : (
-            <span className="v5-badge solid-mica">
+            <a href={libraryLocation("materials", keptItemId)} className="v5-badge solid-mica">
               <Check size={13} aria-hidden="true" /> 已收入智库 (L2)
-            </span>
+            </a>
           )
         ) : (
           <button type="button" className="v5-btn soft" disabled={busy} onClick={onKeep}>

@@ -8,7 +8,12 @@ dependencies = [
   "uvicorn",
   "python-multipart",
   "httpx",
+  "tzdata; sys_platform == 'win32'",
+  "pywebview; sys_platform != 'linux'",
 ]
+
+[project.scripts]
+mica = "mica.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

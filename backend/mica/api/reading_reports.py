@@ -4,35 +4,114 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import sys
 import threading
+from contextlib import suppress
 from typing import Any, Callable, Iterator
 
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
-from starlette.responses import JSONResponse, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from mica.api.workspace import _field, _object_body, _source_text
 from mica.knowledge.discovery_papers import DiscoveryPapers, arxiv_id
 from mica.knowledge.reading_reports import ReadingSource, all_passages
 from mica.knowledge.reading_sources import ReadingCandidate
 from mica.knowledge.releases import KnowledgeStore
-from mica.knowledge.source_excerpt import candidate_article_text
+from mica.knowledge.source_excerpt import build_article_snapshot_html, candidate_article_text
 from mica.knowledge.sources import _https_get
-from mica.knowledge.workspace import WorkspaceError, WorkspaceStore
+from mica.knowledge.workspace import MAX_SOURCE_BYTES, MAX_TEXT_BYTES, WorkspaceError, WorkspaceStore
 
 
-def _web_text(candidate: ReadingCandidate) -> str:
+def _reading_fetch_error(exc: Exception) -> str:
+    msg = str(exc)
+    if any(token in msg for token in ("人机验证", "反爬保护", "HTTP 403")):
+        return (
+            "目标网站启用了人机验证或访问限制（HTTP 403），无法自动下载原文。"
+            "可点击「在内置浏览器中打开」完成验证并一键导入正文，或直接使用「Chrome Gemini 伴读」。"
+        )
+    return f"未能拉取网页原文：{msg}"
+
+
+async def _browser_capture_candidate(state: Any, candidate: ReadingCandidate) -> tuple[str, str]:
+    if not candidate.url.lower().startswith(("http://", "https://")):
+        raise WorkspaceError("仅支持在内置浏览器打开 http/https 网页", 422)
+    profile_dir = str(state.workspace.root / ".webview-profile")
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "mica.web_capture",
+        candidate.url,
+        candidate.title[:120],
+        profile_dir,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+    )
+    try:
+        async with asyncio.timeout(300):
+            stdout_b, stderr_b = await process.communicate()
+    except BaseException:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.communicate()
+        raise
+    if process.returncode == 2:
+        raise WorkspaceError("已关闭内置浏览器窗口，未导入正文", 409)
+    if process.returncode != 0:
+        err_msg = stderr_b.decode("utf-8", errors="replace").strip()
+        raise WorkspaceError(err_msg or "无法打开内置浏览器窗口，请使用 Chrome Gemini 伴读", 422)
+
+    try:
+        payload = json.loads(stdout_b.decode("utf-8"))
+    except ValueError as exc:
+        raise WorkspaceError("未能解析内置浏览器返回的页面内容", 422) from exc
+
+    final_url = str(payload.get("url") or candidate.url)
+    html = str(payload.get("html") or "")
+    rendered_text = str(payload.get("text") or "")
+    text = ""
+    snapshot_html = ""
+    if html:
+        try:
+            text = candidate_article_text(html, candidate.title, candidate.url, final_url)
+        except ValueError:
+            text = ""
+        snapshot_html = build_article_snapshot_html(html, final_url, candidate.title)
+    clean = (text or rendered_text).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(clean.encode("utf-8")) > MAX_TEXT_BYTES:
+        clean = clean.encode("utf-8")[:MAX_TEXT_BYTES].decode("utf-8", errors="ignore").strip()
+    if len(clean) < 40:
+        raise WorkspaceError("页面正文过短（不足 40 字），请等待页面完全加载后再点击导入", 422)
+    return clean, snapshot_html
+
+
+def _fetch_web_article(candidate: ReadingCandidate) -> tuple[str, str]:
     body, final_url = _https_get(candidate.url, "text/html, application/xhtml+xml", deadline_seconds=20, check_dns=True)
     if body.startswith(b"%PDF-") or b"\x00" in body[:2048]:
-        return ""
-    return candidate_article_text(body.decode("utf-8", errors="replace"), candidate.title, candidate.url, final_url)
+        return "", ""
+    html = body.decode("utf-8", errors="replace")
+    text = candidate_article_text(html, candidate.title, candidate.url, final_url)
+    snapshot_html = build_article_snapshot_html(html, final_url, candidate.title)
+    return text, snapshot_html
 
 
-async def _prepare_candidate(request: Request, candidate_id: str) -> ReadingSource:
+def _default_web_text(candidate: ReadingCandidate) -> str:
+    return _fetch_web_article(candidate)[0]
+
+
+_web_text = _default_web_text
+
+
+async def _prepare_candidate(
+    request: Request, candidate_id: str, *, upgrade_excerpt: bool = False, strict: bool = False, force: bool = False
+) -> ReadingSource:
     state = request.app.state
     async with state.upload_slot:
         existing = await run_in_threadpool(state.reading_sources.captured_candidate, candidate_id)
-        if existing:
+        if existing and not force and (existing.coverage == "full_text" or not upgrade_excerpt):
             return existing
         candidate = await run_in_threadpool(state.reading_sources.candidate, candidate_id)
         text = original_hash = ""
@@ -45,12 +124,37 @@ async def _prepare_candidate(request: Request, candidate_id: str) -> ReadingSour
                 text = await run_in_threadpool(state.reading_sources.extracted_pdf_text, original_hash)
                 if text is None:
                     text = await _source_text(paper.data, ".pdf")
+            elif candidate.url.lower().split("?", 1)[0].endswith(".pdf"):
+                data, _ = await run_in_threadpool(
+                    _https_get,
+                    candidate.url,
+                    "application/pdf",
+                    deadline_seconds=30,
+                    check_dns=True,
+                    max_bytes=MAX_SOURCE_BYTES,
+                )
+                if not data.startswith(b"%PDF-"):
+                    raise WorkspaceError("目标链接未返回有效的 PDF 原件", 422)
+                original_hash = await run_in_threadpool(state.workspace.write_object, data)
+                text = await _source_text(data, ".pdf")
+            elif _web_text is _default_web_text:
+                text, snapshot_html = await run_in_threadpool(_fetch_web_article, candidate)
+                if snapshot_html:
+                    snap_bytes = snapshot_html.encode("utf-8")
+                    if len(snap_bytes) <= MAX_SOURCE_BYTES:
+                        original_hash = await run_in_threadpool(state.workspace.write_object, snap_bytes)
             else:
                 text = await run_in_threadpool(_web_text, candidate)
         except (WorkspaceError, ValueError) as exc:
+            if strict:
+                raise WorkspaceError(_reading_fetch_error(exc), 422) from exc
             if not candidate.excerpt:
                 raise WorkspaceError(f"未取得可精读的原文：{exc}", 422) from exc
-        return await run_in_threadpool(state.reading_sources.capture, candidate, text, original_hash=original_hash)
+        if strict and not text.strip():
+            raise WorkspaceError("未能从目标网页提取到足够的正文内容", 422)
+        return await run_in_threadpool(
+            state.reading_sources.capture, candidate, text, original_hash=original_hash, force=force
+        )
 
 
 async def reading_report(request: Request) -> JSONResponse:
@@ -118,7 +222,7 @@ def _build_workspace_payload(state: Any, target_type: str, target_id: str) -> di
             cluster_row = None
             if {"signal_cluster_members", "signal_clusters"} <= tables:
                 cluster_row = db.execute(
-                    """SELECT sc.id AS cluster_id, sc.kept_item_id
+                    """SELECT sc.id AS cluster_id
                        FROM signal_cluster_members m
                        JOIN signal_clusters sc ON sc.id=m.cluster_id
                        WHERE m.candidate_id=?
@@ -126,12 +230,13 @@ def _build_workspace_payload(state: Any, target_type: str, target_id: str) -> di
                        LIMIT 1""",
                     (target_id,),
                 ).fetchone()
+            anchored_id = WorkspaceStore.anchored_items_by_url(db, [cand.url]).get(cand.url)
         domain = row["domain"] if row else ""
         source_id = row["source_id"] if row else ""
         source_hash = row["source_hash"] if row else None
         item_id = row["item_id"] if row else None
         cluster_id = cluster_row["cluster_id"] if cluster_row else None
-        kept_item_id = (cluster_row["kept_item_id"] if cluster_row and cluster_row["kept_item_id"] else None) or item_id
+        kept_item_id = item_id or anchored_id
         is_arxiv = bool(arxiv_id(cand.url))
         downloaded = bool(source_hash)
         pdf_url = ""
@@ -144,12 +249,15 @@ def _build_workspace_payload(state: Any, target_type: str, target_id: str) -> di
                 pdf_url = f"/api/v1/discovery/papers/{target_id}/pdf?inline=1"
                 download_url = f"/api/v1/discovery/papers/{target_id}/pdf"
         captured = state.reading_sources.captured_candidate(target_id)
+        snapshot_url = ""
         if captured is not None:
             raw_text = state.workspace.read_object(captured.text_hash).decode("utf-8", errors="replace")
             passages = all_passages(raw_text)
             report_view = state.reading_reports.get(captured)
             source_info = report_view["source"]
             prepared = True
+            if not is_arxiv and state.reading_sources.has_html_snapshot(captured):
+                snapshot_url = f"/api/v1/reader/{target_type}/{target_id}/snapshot?v={captured.id[:12]}"
         else:
             passages = all_passages(cand.excerpt) if cand.excerpt else []
             report_view = {
@@ -178,6 +286,7 @@ def _build_workspace_payload(state: Any, target_type: str, target_id: str) -> di
             "url": cand.url,
             "visibility": "public_source",
             "prepared": prepared,
+            "snapshot_url": snapshot_url,
             "evaluation": evaluation,
             "attachment": {
                 "has_attachment": is_arxiv,
@@ -212,6 +321,11 @@ def _build_workspace_payload(state: Any, target_type: str, target_id: str) -> di
     raw_text = state.workspace.read_object(source.text_hash).decode("utf-8", errors="replace")
     passages = all_passages(raw_text)
     report_view = state.reading_reports.get(source)
+    snapshot_url = (
+        f"/api/v1/reader/{target_type}/{target_id}/snapshot?v={source.id[:12]}"
+        if not is_pdf and state.reading_sources.has_html_snapshot(source)
+        else ""
+    )
     return {
         "target_type": target_type,
         "target_id": target_id,
@@ -220,6 +334,7 @@ def _build_workspace_payload(state: Any, target_type: str, target_id: str) -> di
         "url": source.url,
         "visibility": source.visibility,
         "prepared": True,
+        "snapshot_url": snapshot_url,
         "evaluation": evaluation,
         "attachment": {
             "has_attachment": is_pdf,
@@ -384,6 +499,7 @@ async def evaluate_reading(request: Request) -> JSONResponse:
             concepts=cached_concepts,
         )
         ident = saved["identity"]
+        dismissed = False
         if target_type in ("candidate", "signal_cluster") and rating == "no_value":
             with state.workspace.connection(write=True) as db:
                 tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -391,19 +507,12 @@ async def evaluate_reading(request: Request) -> JSONResponse:
                     cids = list(ident.get("cluster_ids") or [])
                     if target_type == "signal_cluster" and target_id not in cids:
                         cids.append(target_id)
-                    if target_type == "candidate" and "signal_cluster_members" in tables:
-                        for mr in db.execute(
-                            "SELECT cluster_id FROM signal_cluster_members WHERE candidate_id=?",
-                            (target_id,),
-                        ).fetchall():
-                            if mr["cluster_id"] not in cids:
-                                cids.append(mr["cluster_id"])
                     if cids:
                         ph = ",".join("?" for _ in cids)
-                        db.execute(
+                        dismissed = bool(db.execute(
                             f"UPDATE signal_clusters SET dismissed=1, updated_at=? WHERE id IN ({ph})",
                             (saved["evaluation"]["updated_at"], *cids),
-                        )
+                        ).rowcount)
         visibility = ident["visibility"]
         if visibility != "public_source":
             return {
@@ -434,7 +543,7 @@ async def evaluate_reading(request: Request) -> JSONResponse:
             "evaluation": evaluation,
             "taste_revision": taste_res["revision"],
             "effect": taste_res.get("last_effect", ""),
-            "dismissed": target_type in ("candidate", "signal_cluster") and rating == "no_value",
+            "dismissed": dismissed,
         }
 
     return JSONResponse(await run_in_threadpool(_run))
@@ -446,17 +555,56 @@ async def reading_prepare(request: Request) -> JSONResponse:
     target_id = request.path_params["target_id"]
     body = await _object_body(request)
     mode = _field(body, "mode") or "full"
+    strict = body.get("strict") is True
+    force = body.get("force") is True
     if target_type == "candidate":
-        if mode == "excerpt_only":
+        if mode == "browser":
+            candidate = await run_in_threadpool(state.reading_sources.candidate, target_id)
+            captured_text, snapshot_html = await _browser_capture_candidate(state, candidate)
+            original_hash = ""
+            if snapshot_html:
+                snap_bytes = snapshot_html.encode("utf-8")
+                if len(snap_bytes) <= MAX_SOURCE_BYTES:
+                    original_hash = await run_in_threadpool(state.workspace.write_object, snap_bytes)
+            async with state.upload_slot:
+                await run_in_threadpool(
+                    state.reading_sources.capture,
+                    candidate,
+                    captured_text,
+                    original_hash=original_hash,
+                    force=True,
+                )
+        elif mode == "excerpt_only":
             async with state.upload_slot:
                 existing = await run_in_threadpool(state.reading_sources.captured_candidate, target_id)
                 if existing is None:
                     candidate = await run_in_threadpool(state.reading_sources.candidate, target_id)
                     await run_in_threadpool(state.reading_sources.capture, candidate, "")
         else:
-            await _prepare_candidate(request, target_id)
+            await _prepare_candidate(request, target_id, upgrade_excerpt=True, strict=strict, force=force)
     payload = await run_in_threadpool(_build_workspace_payload, state, target_type, target_id)
     return JSONResponse(payload)
+
+
+async def reading_snapshot(request: Request) -> Response:
+    """同源返回安全清洗后的网页原件快照（禁止脚本执行，仅限本应用 iframe 渲染）。"""
+    state = request.app.state
+    target_type = request.path_params["target_type"]
+    target_id = request.path_params["target_id"]
+    data = await run_in_threadpool(state.reading_sources.read_html_snapshot, target_type, target_id)
+    if data is None:
+        raise WorkspaceError("该条目暂无网页原件快照", 404)
+    return Response(
+        content=data,
+        media_type="text/html; charset=utf-8",
+        headers={
+            "Content-Security-Policy": (
+                "default-src 'none'; img-src https: http: data:; media-src https: http:; "
+                "style-src 'unsafe-inline'; font-src https: http: data:; frame-ancestors 'self';"
+            ),
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 async def reading_stream(request: Request) -> StreamingResponse:

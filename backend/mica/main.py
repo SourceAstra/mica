@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import sys
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -62,6 +64,21 @@ from mica.mcp_server import MicaMCPService
 
 ROOT = Path(__file__).resolve().parents[2]
 LOGGER = logging.getLogger(__name__)
+
+
+def _resolve_roots() -> tuple[Path, Path]:
+    is_frozen = bool(getattr(sys, "frozen", False))
+    frozen_root = Path(getattr(sys, "_MEIPASS", ROOT))
+    exe_dir = Path(sys.executable).resolve().parent if is_frozen else ROOT
+    data_env = os.environ.get("MICA_DATA_DIR", "").strip()
+    frontend_env = os.environ.get("MICA_FRONTEND_DIR", "").strip()
+    data_root = Path(data_env).expanduser().resolve() if data_env else (exe_dir / ".data")
+    frontend_dir = (
+        Path(frontend_env).expanduser().resolve()
+        if frontend_env
+        else ((frozen_root if is_frozen else ROOT) / "frontend" / "build")
+    )
+    return data_root, frontend_dir
 
 
 class LocalWorkspaceAccess(BaseHTTPMiddleware):
@@ -226,7 +243,7 @@ async def _scheduler_loop(
 
 
 def create_app() -> Starlette:
-    data_root = ROOT / "workspace-data"
+    data_root, frontend_dir = _resolve_roots()
     if data_root.is_symlink():
         raise RuntimeError("工作区数据目录必须是独立目录")
 
@@ -241,7 +258,7 @@ def create_app() -> Starlette:
         await run_in_threadpool(gate.open)
         usage = UsageStore(store)
         await run_in_threadpool(usage.open)
-        settings = SettingsStore(store)
+        settings = SettingsStore(store, profile_provider=profiles.current)
         await run_in_threadpool(settings.open)
         knowledge = KnowledgeStore(store, gate)
         await run_in_threadpool(knowledge.open)
@@ -258,6 +275,7 @@ def create_app() -> Starlette:
         sleep_review = SleepReview(store, usage, settings, sources, reading_sources, taste=taste)
         discovery = DiscoveryService(
             store, sources, settings, taste_provider=taste.public_prompt_context, sleep_review=sleep_review,
+            profile_provider=profiles.current,
         )
         await run_in_threadpool(discovery.open)
         branches = DomainBranchStore(store)
@@ -365,9 +383,8 @@ def create_app() -> Starlette:
         *storage_routes(),
         *mcp_routes(),
     ]
-    frontend = ROOT / "frontend" / "build"
-    if (frontend / "index.html").is_file():
-        routes.append(Mount("/", StaticFiles(directory=frontend, html=True)))
+    if (frontend_dir / "index.html").is_file():
+        routes.append(Mount("/", StaticFiles(directory=frontend_dir, html=True)))
     else:
         routes.append(Route("/", frontend_unavailable, methods=["GET"]))
 

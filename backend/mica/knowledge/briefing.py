@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from mica.knowledge.discovery_papers import arxiv_id, paper_state
+from mica.knowledge.discovery_preferences import assess_candidate
+from mica.knowledge.domain_policy import policy_for
 from mica.knowledge.intelligence import BRIEF_READY_SQL
 from mica.knowledge.intelligence_feed import (
     canonical_signal_url,
@@ -191,6 +193,8 @@ class BriefingService:
                     generated_at TEXT NOT NULL
                 )"""
             )
+            if "profile_revision_id" not in {r[1] for r in db.execute("PRAGMA table_info(daily_briefings)")}:
+                db.execute("ALTER TABLE daily_briefings ADD COLUMN profile_revision_id TEXT")
             self._sync_cluster_states(db)
 
     @staticmethod
@@ -273,9 +277,12 @@ class BriefingService:
 
     def build_due(self, *, force: bool = False, day: str | None = None) -> dict[str, Any]:
         target_day = day or self._local_day()
+        active_profile = self.taste.profiles.current() or {}
+        profile_revision = active_profile.get("revision_id")
+        prof = active_profile.get("profile") or {}
         with self.workspace.connection() as db:
             existing = db.execute("SELECT * FROM daily_briefings WHERE day=?", (target_day,)).fetchone()
-            if existing and not force:
+            if existing and not force and existing["profile_revision_id"] == profile_revision:
                 return {"day": target_day, "cached": True}
 
         config = get_worker_settings(self.workspace)["value"]
@@ -295,7 +302,6 @@ class BriefingService:
             q for q in self.questions.list_questions().get("questions", [])
             if q.get("demand_state") in ("active", "open")
         ]
-        prof = (self.taste.profiles.current() or {}).get("profile") or {}
         focus_concepts = set(
             extract_concepts(
                 f"{prof.get('task_title', '')} {prof.get('task_question', '')}",
@@ -312,7 +318,7 @@ class BriefingService:
                 "SELECT COUNT(*) FROM feed_sources WHERE status='active'"
             ).fetchone()[0]
             rows = db.execute(
-                """SELECT c.id, c.source_id, c.title AS raw_title, c.url, c.excerpt, c.seen_at,
+                """SELECT c.id, c.source_id, c.title AS raw_title, c.url, c.excerpt, c.seen_at, c.material_revision,
                           s.title AS source_title, s.domain, s.adapter,
                           f.brief_json, f.score_json, f.cluster_key, f.screened_at
                    FROM feed_candidates c
@@ -327,7 +333,7 @@ class BriefingService:
             if not rows:
                 effective_cutoff = fallback_cutoff
                 rows = db.execute(
-                    """SELECT c.id, c.source_id, c.title AS raw_title, c.url, c.excerpt, c.seen_at,
+                    """SELECT c.id, c.source_id, c.title AS raw_title, c.url, c.excerpt, c.seen_at, c.material_revision,
                               s.title AS source_title, s.domain, s.adapter,
                               f.brief_json, f.score_json, f.cluster_key, f.screened_at
                        FROM feed_candidates c
@@ -432,15 +438,17 @@ class BriefingService:
             )
 
         # Stage 2：按 cluster_key + Jaccard 轻量化跨源聚簇
-        prompts_cfg = self.models.get_domain_prompts().get("value") or {}
-        high_kws = [str(kw).strip().lower() for kw in (prompts_cfg.get("high_keywords") or []) if str(kw).strip()]
-        exclude_kws = [str(kw).strip().lower() for kw in (prompts_cfg.get("exclude_keywords") or []) if str(kw).strip()]
+        policy_record = self.models.get_domain_prompts()
+        domain_configs = {name: policy_for(policy_record, name) for name in {row["domain"] for row in rows}}
         now_utc = datetime.now(timezone.utc)
 
         groups: list[dict[str, Any]] = []
         by_key: dict[str, dict[str, Any]] = {}
         by_url: dict[str, dict[str, Any]] = {}
         for r in rows:
+            prompts_cfg = domain_configs[r["domain"]]
+            high_kws = [word.casefold() for word in prompts_cfg.get("high_keywords", [])]
+            exclude_kws = [word.casefold() for word in prompts_cfg.get("exclude_keywords", [])]
             brief = json.loads(r["brief_json"]) if r["brief_json"] else {}
             score_meta = json.loads(r["score_json"]) if r["score_json"] else {}
             title = brief.get("title") or r["raw_title"]
@@ -512,6 +520,12 @@ class BriefingService:
                     seen_concepts.add(nc)
                     norm_concepts.append(nc)
 
+            direction_fit = assess_candidate(
+                {"id": r["id"], "material_revision": r["material_revision"], "title": r["raw_title"],
+                 "excerpt": r["excerpt"], "domain": r["domain"], "url": r["url"]}, prof, brief,
+            )
+            if direction_fit.status == "excluded":
+                continue
             item = {
                 "candidate_id": r["id"],
                 "source_id": r["source_id"],
@@ -541,6 +555,7 @@ class BriefingService:
                 "tokens": _title_tokens(title),
                 "cluster_key": ck,
                 "canon_url": canonical_signal_url(r["url"]),
+                "direction_fit": direction_fit,
             }
             canon_url = item["canon_url"]
             if canon_url and canon_url in by_url:
@@ -576,7 +591,9 @@ class BriefingService:
         built_clusters: list[dict[str, Any]] = []
         for grp in groups:
             members = grp["members"]
-            primary = max(members, key=lambda m: (m["depth"], len(m["metrics"]), len(m["excerpt"]), m["relevance"]))
+            primary = max(members, key=lambda m: (m["direction_fit"].weight, m["depth"], len(m["metrics"]), len(m["excerpt"]), m["relevance"]))
+            members = [primary, *(member for member in members if member is not primary)]
+            fit = primary["direction_fit"]
             unique_sources = {m["source_id"] for m in members}
             avg_snr = sum(
                 float((health_map.get(sid) or {}).get("snr_pct") or 65)
@@ -634,7 +651,10 @@ class BriefingService:
             st_score = float((type_weights.get(primary["signal_type"]) or {}).get("score", 0.0))
             st_adj = max(-0.5, min(0.6, st_score * 0.8))
             domain_adj = max(-0.3, min(0.5, (affinity - 0.5) * 1.0))
-            taste_score = round(max(-2.5, min(3.2, concept_adj + kw_adj + st_adj + domain_adj)), 2)
+            learned_score = concept_adj + st_adj + domain_adj
+            if fit.status == "priority":
+                learned_score = max(0.0, learned_score)
+            taste_score = round(max(-2.5, min(3.2, learned_score + kw_adj + fit.weight)), 2)
 
             # Stage 3 + 因子 3：智库关联度（冲突加权 / 延伸甜点区 / 重复疲劳惩罚）
             hay = f"{primary['title']} {primary['summary']} {primary['excerpt']}".casefold()
@@ -737,6 +757,8 @@ class BriefingService:
                 why_you = f"与智库《{conflict_summary[5:35]}》存在边界冲突"
             elif matched_probes:
                 why_you = f"命中探针：{matched_probes[0]['text'][:32]}"
+            elif fit.direction_id:
+                why_you = f"{fit.name} · {fit.reason}"
             elif matched_concepts:
                 why_you = f"贴合你的偏好概念：{'、'.join(matched_concepts[:3])}"
             elif shared_vault and vault_score > 0:
@@ -790,6 +812,7 @@ class BriefingService:
                     "score": score,
                     "score_breakdown": breakdown,
                     "quality_score": quality_score,
+                    "needs_direction_review": fit.status == "review",
                     "tokens": grp["tokens"],
                     "tier": tier,
                     "is_exploration": 0,
@@ -818,15 +841,18 @@ class BriefingService:
             src_penalty = 0.45 * max(0, same_src - 2)
             return cand["score"] - 0.9 * max_sim - dom_penalty - src_penalty
 
-        eligible_head = [c for c in active_pool if c["score"] >= 5.6][:config["briefing_head_candidate_limit"]]
+        eligible_head = [c for c in active_pool if c["score"] >= 5.6 and not c["needs_direction_review"]][:config["briefing_head_candidate_limit"]]
         selected_head: list[dict[str, Any]] = []
         remaining = list(eligible_head)
         source_pick_counts: dict[str, int] = {}
-        source_head_limit = (prompts_cfg.get("policy") or {}).get(
-            "max_per_source_in_briefing", DEFAULT_DOMAIN_POLICY["max_per_source_in_briefing"],
-        )
+        def source_head_limit(cluster: dict[str, Any]) -> int:
+            domain = cluster["members"][0]["domain"]
+            return (domain_configs[domain].get("policy") or {}).get(
+                "max_per_source_in_briefing", DEFAULT_DOMAIN_POLICY["max_per_source_in_briefing"],
+            )
+
         while remaining and len(selected_head) < config["briefing_head_limit"]:
-            capped = [c for c in remaining if source_pick_counts.get(c["members"][0]["source_id"], 0) < source_head_limit]
+            capped = [c for c in remaining if source_pick_counts.get(c["members"][0]["source_id"], 0) < source_head_limit(c)]
             if not capped:
                 if len(selected_head) < config["briefing_min_head_count"]:
                     capped = remaining
@@ -860,7 +886,7 @@ class BriefingService:
             lead_domains = {c["domain"] for c in selected_head[:5]}
             exploration_pool = [
                 c for c in built_clusters
-                if not c["dismissed"] and c["id"] not in selected_ids and c["quality_score"] >= 2.2
+                if not c["dismissed"] and not c["needs_direction_review"] and c["id"] not in selected_ids and c["quality_score"] >= 2.2
             ]
             cross_domain = [c for c in exploration_pool if c["domain"] not in lead_domains]
             same_domain = [c for c in exploration_pool if c["domain"] in lead_domains]
@@ -892,6 +918,9 @@ class BriefingService:
         )
 
         with self.workspace.connection(write=True) as db:
+            current = db.execute("SELECT revision_id FROM profile_active WHERE id=1").fetchone()
+            if (current[0] if current else None) != profile_revision:
+                return {"day": target_day, "interrupted": True}
             db.execute(
                 "DELETE FROM signal_clusters WHERE day=? AND kept_item_id IS NULL AND dismissed=0",
                 (target_day,),
@@ -929,13 +958,14 @@ class BriefingService:
             db.execute(
                 """INSERT INTO daily_briefings
                    (day,scanned_sources,raw_candidates,filtered_count,top_cluster_ids_json,
-                    synthesis_text,ideas_json,taste_revision,model_uid,generated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)
+                    synthesis_text,ideas_json,taste_revision,model_uid,generated_at,profile_revision_id)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(day) DO UPDATE SET
                     scanned_sources=excluded.scanned_sources,raw_candidates=excluded.raw_candidates,
                     filtered_count=excluded.filtered_count,top_cluster_ids_json=excluded.top_cluster_ids_json,
                     synthesis_text=excluded.synthesis_text,ideas_json=excluded.ideas_json,
-                    taste_revision=excluded.taste_revision,model_uid=excluded.model_uid,generated_at=excluded.generated_at""",
+                    taste_revision=excluded.taste_revision,model_uid=excluded.model_uid,generated_at=excluded.generated_at,
+                    profile_revision_id=excluded.profile_revision_id""",
                 (
                     target_day,
                     scanned_sources,
@@ -947,6 +977,7 @@ class BriefingService:
                     taste_state["revision"],
                     used_model,
                     ts,
+                    profile_revision,
                 ),
             )
         return {"day": target_day, "clusters": len(built_clusters), "top": len(top_clusters)}
@@ -979,7 +1010,6 @@ class BriefingService:
                         "domain": c["domain"],
                         "title": c["title"],
                         "summary": c["summary"],
-                        "why_you": c["why_you"],
                         "score": c["score"],
                     }
                     for c in top_clusters
@@ -991,6 +1021,7 @@ class BriefingService:
                 )
                 reply = self.models.invoke_pool_model(
                     app="screening",
+                    usage_app="briefing",
                     model_uid=model_uid,
                     strict_model=False,
                     system=(
@@ -1347,18 +1378,20 @@ class BriefingService:
         bd = json.loads(row["score_breakdown_json"] or "{}") if "score_breakdown_json" in row.keys() else {}
         rating, eval_reason = evaluation_from_feedback(verdict, reason)
         raw_concepts = bd.get("concepts") if isinstance(bd.get("concepts"), list) else None
-        saved = self.usage.save_reading_evaluation(
-            target_type="signal_cluster",
-            target_id=cluster_id,
-            rating=rating,
-            reason=eval_reason,
-            concepts=raw_concepts,
-            feedback_verdict=verdict,
-            release_id=row["day"],
-        )
+        is_depth = verdict in ("known", "too_shallow")
+        if is_depth:
+            saved = self.usage.save_depth_feedback(
+                cluster_id, verdict=verdict, reason=eval_reason, release_id=row["day"],
+            )
+        else:
+            saved = self.usage.save_reading_evaluation(
+                target_type="signal_cluster", target_id=cluster_id, rating=rating,
+                reason=eval_reason, concepts=raw_concepts, feedback_verdict=verdict, release_id=row["day"],
+            )
         identity = saved["identity"]
+        evaluation = saved["evaluation"]
         topic_branch = identity.get("topic_branch") or str(bd.get("topic_branch") or "").strip()
-        concepts = saved["evaluation"]["concepts"] or identity.get("concepts") or raw_concepts or None
+        concepts = (evaluation or {}).get("concepts") or identity.get("concepts") or raw_concepts or None
         replace_verdict = saved.get("previous_verdict") or ("kept_to_vault" if saved.get("had_unrated_keep") else None)
         replace_reason = saved.get("previous_reason") or ""
         taste_res = self.taste.apply_signal_feedback(
@@ -1376,8 +1409,9 @@ class BriefingService:
             replace_verdict=replace_verdict,
             replace_reason=replace_reason,
         )
-        self.usage.mark_evaluation_taste_applied(saved["evaluation"]["article_key"])
-        evaluation = {**saved["evaluation"], "taste_applied": True}
+        if not is_depth:
+            self.usage.mark_evaluation_taste_applied(evaluation["article_key"])
+            evaluation = {**evaluation, "taste_applied": True}
         return {
             "cluster_id": cluster_id,
             "verdict": verdict,
@@ -1479,6 +1513,7 @@ class BriefingService:
         conflict_page_id: str | None,
         conflict_summary: str,
         request_id: str,
+        topics: list[str] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         fetched_text = ""
         if url:
@@ -1528,6 +1563,7 @@ class BriefingService:
             excerpt=chosen_excerpt,
             origin_url=url or None,
             anchor_confidence=confidence,
+            topics=topics,
         )
         conditions = why_you or f"适用于 {domain}（AI 自动锚定于 {day}）"
         page = self.knowledge.publish(
@@ -1549,26 +1585,34 @@ class BriefingService:
         )
         return item, page
 
-    def keep_signal(self, cluster_id: str, *, request_id: str = "") -> dict[str, Any]:
+    def _kept_l2_result(
+        self, item_id: str, *, cluster_id: str | None, topics: list[str] | None,
+    ) -> dict[str, Any]:
+        if topics is not None:
+            self.workspace.update_item_topics(item_id, topics=topics)
+        with self.workspace.connection() as db:
+            item = json.loads(WorkspaceStore._item(db, item_id)["metadata"])
+            page = db.execute(
+                """SELECT kr.metadata FROM knowledge_pages kp
+                   JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id
+                   WHERE json_extract(kr.metadata,'$.source_item_id')=? LIMIT 1""",
+                (item_id,),
+            ).fetchone()
+        return {
+            "cluster_id": cluster_id,
+            "item": item,
+            "knowledge_page": json.loads(page["metadata"]) if page else None,
+            "already_kept": True,
+        }
+
+    def keep_signal(
+        self, cluster_id: str, *, request_id: str = "", topics: list[str] | None = None,
+    ) -> dict[str, Any]:
         """一键 L2 沉淀：自动抓文、自动定位精确摘录行号并发布为 ai_anchored 知识页。"""
         with self.workspace.connection() as db:
             row = db.execute("SELECT * FROM signal_clusters WHERE id=?", (cluster_id,)).fetchone()
             if row is None:
                 raise WorkspaceError("信号簇不存在", 404)
-            if row["kept_item_id"]:
-                item = json.loads(WorkspaceStore._item(db, row["kept_item_id"])["metadata"])
-                page_row = db.execute(
-                    """SELECT kr.metadata FROM knowledge_pages kp
-                       JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id
-                       WHERE json_extract(kr.metadata,'$.source_item_id')=? LIMIT 1""",
-                    (row["kept_item_id"],),
-                ).fetchone()
-                return {
-                    "cluster_id": cluster_id,
-                    "item": item,
-                    "knowledge_page": json.loads(page_row["metadata"]) if page_row else None,
-                    "already_kept": True,
-                }
             primary = db.execute(
                 """SELECT c.*, f.brief_json, f.score_json FROM signal_cluster_members m
                    JOIN feed_candidates c ON c.id=m.candidate_id
@@ -1577,6 +1621,8 @@ class BriefingService:
                 (cluster_id,),
             ).fetchone()
 
+        if row["kept_item_id"]:
+            return self._kept_l2_result(row["kept_item_id"], cluster_id=cluster_id, topics=topics)
         url = primary["url"] if primary else ""
         brief = json.loads(primary["brief_json"]) if primary and primary["brief_json"] else {}
         score_meta = json.loads(primary["score_json"]) if primary and primary["score_json"] else {}
@@ -1606,6 +1652,7 @@ class BriefingService:
             conflict_page_id=row["conflict_page_id"],
             conflict_summary=row["conflict_summary"],
             request_id=request_id or f"keep-signal:{cluster_id}",
+            topics=topics,
         )
         with self.workspace.connection(write=True) as db:
             sibling_ids = self._sibling_cluster_ids(db, cluster_id)
@@ -1651,21 +1698,13 @@ class BriefingService:
             "reading_material_revision": primary["material_revision"] if primary else None,
         }
 
-    def keep_candidate_l2(self, source_id: str, candidate_id: str, *, request_id: str = "") -> dict[str, Any]:
-        """从原始采集流水对称收入智库（L2 自动锚定）；若已聚簇则复用 keep_signal。"""
+    def keep_candidate_l2(
+        self, source_id: str, candidate_id: str, *, request_id: str = "",
+        topics: list[str] | None = None, article_only: bool = False,
+    ) -> dict[str, Any]:
+        """将采集条目收入智库。旧调用可沿用信号簇，文章收藏绑定当前条目。"""
+        filename = f"candidate-{candidate_id}.txt"
         with self.workspace.connection() as db:
-            cluster_row = db.execute(
-                """SELECT sc.id AS cluster_id
-                   FROM signal_cluster_members m
-                   JOIN signal_clusters sc ON sc.id=m.cluster_id
-                   WHERE m.candidate_id=? AND sc.dismissed=0
-                   ORDER BY sc.day DESC, sc.updated_at DESC LIMIT 1""",
-                (candidate_id,),
-            ).fetchone()
-            if cluster_row:
-                cluster_id = cluster_row["cluster_id"]
-                return self.keep_signal(cluster_id, request_id=request_id)
-
             row = db.execute(
                 """SELECT c.*, s.title AS source_title, s.domain,
                           f.brief_json, f.score_json
@@ -1679,27 +1718,29 @@ class BriefingService:
             if row is None:
                 raise WorkspaceError("候选条目不存在", 404)
 
-            filename = f"candidate-{candidate_id}.txt"
+            cluster_row = None
+            if not article_only:
+                cluster_row = db.execute(
+                    """SELECT sc.id AS cluster_id FROM signal_cluster_members m
+                       JOIN signal_clusters sc ON sc.id=m.cluster_id
+                       WHERE m.candidate_id=? AND sc.dismissed=0
+                       ORDER BY sc.day DESC, sc.updated_at DESC LIMIT 1""",
+                    (candidate_id,),
+                ).fetchone()
             existing_item_row = db.execute(
-                """SELECT r.metadata FROM items i
+                """SELECT i.id FROM items i
                    JOIN item_revisions r ON r.revision_id=i.revision_id
                    WHERE json_extract(r.metadata,'$.filename')=? LIMIT 1""",
                 (filename,),
             ).fetchone()
-            if existing_item_row:
-                existing_item = json.loads(existing_item_row["metadata"])
-                page_row = db.execute(
-                    """SELECT kr.metadata FROM knowledge_pages kp
-                       JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id
-                       WHERE json_extract(kr.metadata,'$.source_item_id')=? LIMIT 1""",
-                    (existing_item["id"],),
-                ).fetchone()
-                return {
-                    "cluster_id": None,
-                    "item": existing_item,
-                    "knowledge_page": json.loads(page_row["metadata"]) if page_row else None,
-                    "already_kept": True,
-                }
+            existing_item_id = existing_item_row["id"] if existing_item_row else None
+            if article_only and not existing_item_id:
+                existing_item_id = self.workspace.anchored_items_by_url(db, [row["url"]]).get(row["url"])
+
+        if cluster_row:
+            return self.keep_signal(cluster_row["cluster_id"], request_id=request_id, topics=topics)
+        if existing_item_id:
+            return self._kept_l2_result(existing_item_id, cluster_id=None, topics=topics)
 
         brief = json.loads(row["brief_json"]) if row["brief_json"] else {}
         score_meta = json.loads(row["score_json"]) if row["score_json"] else {}
@@ -1735,6 +1776,7 @@ class BriefingService:
             conflict_page_id=None,
             conflict_summary="",
             request_id=request_id or f"keep-candidate:{candidate_id}",
+            topics=topics,
         )
         self.usage.record_event(
             target_type="candidate",

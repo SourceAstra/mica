@@ -4,7 +4,7 @@ import type { ModelPoolEntry, ModelPoolResponse, ReaderChatMessage } from "./typ
 
 export type ReaderPresetId = "plain_language" | "formulas_metrics" | "engineering_tradeoffs";
 
-/** 智库 dock 与发现/今日伴读工作台共用的追问预设。 */
+/** 伴读工作台的追问预设。 */
 export const READER_FOLLOWUP_PRESETS: { id: ReaderPresetId; label: string }[] = [
   { id: "plain_language", label: "大白话讲透" },
   { id: "formulas_metrics", label: "拆解参数与细节" },
@@ -13,8 +13,7 @@ export const READER_FOLLOWUP_PRESETS: { id: ReaderPresetId; label: string }[] = 
 
 /**
  * 共享伴读对话内核：同一后端 `/reader/{type}/{id}`（历史 + 清空 + SSE 流式追问）。
- * 发现/今日的 TechnicalReading 工作台与智库 DocumentReaderDock 都用它，
- * 保证两处伴读的模型选择、预设、流式体验完全一致。
+ * 负责伴读工作台的模型选择与追问。
  */
 export function useReaderChat({
   targetType,

@@ -34,7 +34,7 @@
 
 .radar-day-chip-clear:hover { opacity: 1; background: var(--v5-surface); }
 
-.radar-heartbeat { display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 5px 12px; border: 1px solid var(--v5-line); border-radius: 999px; background: var(--v5-field); color: var(--v5-muted); font-size: 12.5px; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.radar-heartbeat { display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 5px 12px; border: 1px solid var(--v5-line); border-radius: 999px; background: var(--v5-field); color: var(--v5-muted); font: inherit; font-size: 12.5px; text-align: left; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
 
 .radar-heartbeat:hover { border-color: var(--v5-mica-border); color: var(--v5-text); }
 
@@ -163,15 +163,13 @@
   .radar-stream-search { max-width: none; flex-basis: 100%; }
 }
 
-.discovery-source-actions, .discovery-suggestions-head, .discovery-schedule-head, .discovery-schedule-footer { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.discovery-source-actions, .discovery-suggestions-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 .discovery-access-grid { display: grid; grid-template-columns: repeat(2, minmax(0px, 1fr)); align-items: start; gap: 14px; overflow-wrap: anywhere; }
 
 .discovery-focus-card .workspace-toolbar > :is(input, select), .discovery-access-grid .workspace-form .workspace-two > label { min-width: 0px; }
 
 .discovery-run-status, .discovery-source-list { overflow-wrap: anywhere; }
-
-.discovery-stage-title svg { flex: 0 0 auto; color: var(--green); }
 
 .discovery-run-status dl, .discovery-run-status dd { margin: 0px; }
 
@@ -203,9 +201,31 @@
 
 .discovery-source-list .workspace-cardhead { flex-wrap: wrap; gap: 8px; padding-bottom: 4px; }
 
+.discovery-source-controls { display: grid; gap: 8px; padding: 10px 0 4px; }
+
+.discovery-source-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+
+.discovery-source-search, .discovery-source-filter { display: inline-flex; align-items: center; gap: 7px; min-height: 38px; padding: 0 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--field); color: var(--muted); }
+
+.discovery-source-search { flex: 1 1 250px; min-width: 0; }
+
+.discovery-source-search input, .discovery-source-filter select { min-width: 0; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; }
+
+.discovery-source-search input { flex: 1; }
+
+.discovery-source-filter select { min-height: 34px; }
+
+.discovery-source-bulk { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--field); }
+
+.discovery-source-select { display: inline-flex; align-items: center; gap: 6px; margin-bottom: 4px; color: var(--muted); font-size: 12px; }
+
+.discovery-source-select input, .discovery-source-bulk input { accent-color: var(--strong); }
+
+.discovery-source-bulk .discovery-source-actions { justify-content: flex-end; }
+
 .discovery-source { display: grid; grid-template-columns: minmax(0px, 1fr) auto auto; align-items: start; gap: 8px 16px; padding: 15px 0px; border-top: 1px solid var(--line); }
 
-.discovery-source h3, .discovery-source-form h3, .discovery-suggestions h3, .discovery-schedule-head h3, .discovery-stage h4 { margin: 0px 0px 3px; font-size: 17px; font-weight: 600; }
+.discovery-source h3, .discovery-source-form h3, .discovery-suggestions h3 { margin: 0px 0px 3px; font-size: 17px; font-weight: 600; }
 
 .discovery-source p, .discovery-suggestion small { margin: 0px; color: var(--muted); font-size: 12.5px; }
 
@@ -213,7 +233,7 @@
 
 .discovery-source-form, .discovery-suggestions { background: var(--field); border: 1px solid var(--line); border-radius: 12px; padding: clamp(13px, 2vw, 20px); margin: 0px 0px 18px; }
 
-.discovery-suggestions-head, .discovery-schedule-head, .discovery-schedule-footer { justify-content: space-between; }
+.discovery-suggestions-head { justify-content: space-between; }
 
 .discovery-suggestion { display: flex; gap: 9px; align-items: flex-start; border-top: 1px solid var(--line); padding: 10px 0px; margin-top: 6px; overflow-wrap: anywhere; }
 
@@ -221,41 +241,7 @@
 
 .discovery-suggestion small { display: block; }
 
-.workspace-app .workspace-tabs-line.discovery-settings-tabs { gap: 4px 6px; margin-bottom: 18px; padding-bottom: 5px; }
-
-.workspace-app .workspace-tabs-line.discovery-settings-tabs button { border-radius: 8px; border-bottom: 0px; padding-inline: 12px; min-height: 40px; }
-
-.workspace-app .workspace-tabs-line.discovery-settings-tabs button.active { background: var(--soft); }
-
-.discovery-schedule-head > div { min-width: 0px; }
-
-.discovery-schedule-head label { flex: 0 1 200px; }
-
-.discovery-schedule-head input, .discovery-stage label > :is(input:not([type="checkbox"]), select), .discovery-source-form label > :is(input, select), .discovery-source-form .workspace-two > label { width: 100%; min-width: 0px; }
-
-.discovery-stages { display: grid; grid-template-columns: minmax(0px, 1fr) minmax(0px, 1fr); align-items: stretch; gap: 12px; }
-
-.discovery-stage { display: flex; flex-direction: column; gap: 11px; min-width: 0px; padding: clamp(14px, 2.2vw, 22px); border-right-color: ; border-right-style: ; border-right-width: ; border-bottom-color: ; border-bottom-style: ; border-bottom-width: ; border-left-color: ; border-left-style: ; border-left-width: ; border-image-source: ; border-image-slice: ; border-image-width: ; border-image-outset: ; border-image-repeat: ; border-top: 2px solid var(--green); border-radius: 12px; background: var(--field); }
-
-.discovery-stage-head, .discovery-stage-title { display: flex; align-items: center; gap: 8px; }
-
-.discovery-stage-head { justify-content: space-between; flex-wrap: wrap; }
-
-.discovery-stage h4 { margin: 0px; }
-
-.discovery-stage .discovery-enable { display: flex; flex-direction: row; align-items: center; gap: 6px; white-space: nowrap; color: var(--muted); font-size: 12.5px; min-height: 36px; }
-
-.discovery-enable input { accent-color: var(--strong); }
-
-.discovery-stage p, .discovery-schedule-head p { margin: 0px; overflow-wrap: anywhere; }
-
-.discovery-route-summary { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--v5-line); background: var(--v5-field); font-size: 12.5px; color: var(--v5-muted); }
-
-.discovery-route-summary-items { display: flex; flex-direction: column; gap: 3px; min-width: 0px; }
-
-.discovery-route-summary strong { color: var(--v5-text); font-weight: 600; }
-
-.discovery-schedule-footer { border-top: 1px solid var(--line); padding-top: 12px; }
+.discovery-source-form label > :is(input, select), .discovery-source-form .workspace-two > label { width: 100%; min-width: 0px; }
 
 @media (max-width: 850px) {
   .discovery-access-grid { grid-template-columns: minmax(0px, 1fr); }
@@ -264,13 +250,12 @@
 }
 
 @media (max-width: 620px) {
+  .discovery-source-filters, .discovery-source-filters > *, .discovery-source-bulk .discovery-source-actions { width: 100%; }
+  .discovery-source-bulk .discovery-source-actions > button { flex: 1 1 calc(50% - 8px); }
   .discovery-probe-form { grid-template-columns: repeat(2, minmax(0px, 1fr)); }
   .discovery-source-actions .workspace-btn, .discovery-source-actions .workspace-primary { min-height: 40px; }
   .discovery-focus-card .workspace-toolbar > :is(input, select) { width: 100%; }
   .discovery-source { grid-template-columns: minmax(0px, 1fr); justify-items: start; }
-  .discovery-stages { grid-template-columns: minmax(0px, 1fr); }
-  .discovery-schedule-head label { flex-basis: 100%; }
-  .discovery-schedule-footer > .workspace-primary { flex: 1 1 100%; justify-content: center; min-height: 42px; }
 }
 
 @media (max-width: 430px) {

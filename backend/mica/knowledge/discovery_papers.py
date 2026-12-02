@@ -138,7 +138,7 @@ class DiscoveryPapers:
             data=self.workspace.read_object(row["source_hash"]),
         )
 
-    def keep(self, paper: DownloadedPaper, text: str, *,
+    def keep(self, paper: DownloadedPaper, text: str, *, topics: list[str] | None = None,
              on_imported: Callable[[sqlite3.Connection, dict[str, Any]], None] | None = None) -> dict[str, Any]:
         def link_item(db: sqlite3.Connection, item: dict[str, Any]) -> None:
             if item["media_type"] != "application/pdf":
@@ -164,6 +164,7 @@ class DiscoveryPapers:
                 origin="external_readonly",
                 origin_url=paper.origin_url,
                 visibility="public_source",
+                topics=topics,
                 on_imported=link_item,
             )
         runlog.log("PAPER", "KEEP", "ok", arxiv=arxiv_id(paper.origin_url) or paper.origin_url[:40],

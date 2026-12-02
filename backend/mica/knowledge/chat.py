@@ -480,6 +480,7 @@ class ResearchChatService:
         try:
             res = self.settings.invoke_pool_model(
                 app="reading",
+                usage_app="chat",
                 model_uid=model_uid,
                 system=system_prompt,
                 messages=messages,

@@ -6,8 +6,6 @@ import {
   Download,
   GitCompare,
   MessageSquare,
-  PanelRightClose,
-  PanelRightOpen,
   Plus,
   Search,
   ShieldCheck,
@@ -33,7 +31,7 @@ import { ColumnWorkbench } from "./ColumnWorkbench";
 import { CreateOutputModal, type CreateOutputPreset, type CreationRefItem } from "./CreateOutputModal";
 import { MaterialProcessing } from "./MaterialProcessing";
 import { MarkdownView } from "./MarkdownView";
-import { DocumentReaderDock } from "./DocumentReaderDock";
+import { DocumentReadingToolbar, type DocumentSidePanel } from "./DocumentReadingToolbar";
 import { EvaluationBadge } from "./EvaluationBadge";
 import { RelatedDocsPanel } from "./RelatedDocsPanel";
 import { SilentEvaluationBadge } from "./TechnicalReading";
@@ -537,7 +535,7 @@ export function LibraryView({
           <>
             <MaterialProcessing refreshKey={refreshKey} onChanged={onChanged} />
             <button type="button" className="workspace-primary" onClick={importFile}>
-              <Plus size={16} aria-hidden="true" /> 导入本地资料
+              <Plus size={16} aria-hidden="true" /> 导入资料
             </button>
           </>
         }
@@ -863,7 +861,7 @@ export function LibraryView({
                                   : openItemId(doc.id)
                               }
                             >
-                              AI 伴读 / 关联
+                              查看详情
                             </button>
                           )}
                         </div>
@@ -1132,7 +1130,7 @@ export function KnowledgeDetailView({
     usage?: { total: number; output_count: number; answer_count: number; mcp_count: number };
     evaluation?: ReadingEvaluation | null;
   } | null>(null);
-  const [sideTab, setSideTab] = useState<"reader" | "related" | "evidence">("reader");
+  const [sideTab, setSideTab] = useState<DocumentSidePanel>("details");
   const [sideCollapsed, setSideCollapsed] = useState(false);
   const [diff, setDiff] = useState<KnowledgeDiff | null>(null);
   const [retractReason, setRetractReason] = useState("");
@@ -1143,6 +1141,10 @@ export function KnowledgeDetailView({
   const [deleteSourceToo, setDeleteSourceToo] = useState(true);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const hasRelated = Boolean(openItemId && openKnowledge && onSynthesizeWithTheme);
+  const panelId = `knowledge-assist-${pageId}`;
+  const onEvaluated = (evaluation: ReadingEvaluation) =>
+    setData((current) => current && { ...current, evaluation });
 
   const load = () => {
     setError("");
@@ -1258,7 +1260,7 @@ export function KnowledgeDetailView({
               targetId={pageId}
               visibility={data.entry.visibility}
               initialEvaluation={data.evaluation ?? null}
-              onEvaluated={(ev) => setData((cur) => (cur ? { ...cur, evaluation: ev } : cur))}
+              onEvaluated={onEvaluated}
             />
             {data.entry.visibility === "public_source" &&
               data.evaluation?.rating === "high_value" &&
@@ -1285,70 +1287,24 @@ export function KnowledgeDetailView({
       {!data && !error && <p role="status">正在读取知识发布记录…</p>}
       {data && (
         <div className={`workspace-document-layout${sideCollapsed ? " side-collapsed" : ""}`}>
+          <DocumentReadingToolbar
+            targetType="knowledge_page"
+            targetId={pageId}
+            panelId={panelId}
+            panel={sideTab}
+            detailsLabel="证据与分享"
+            hasRelated={hasRelated}
+            collapsed={sideCollapsed}
+            onPanelChange={setSideTab}
+            onToggleSidebar={() => setSideCollapsed((current) => !current)}
+            onSavedNote={onChanged}
+            onEvaluated={onEvaluated}
+          />
           <article className="workspace-reading-panel">
             <MarkdownView content={data.markdown} allowRemoteImages={data.entry.visibility === "public_source"} />
           </article>
-          {sideCollapsed ? (
-            <aside className="workspace-doc-siderail" aria-label="右侧辅助栏已收起">
-              <button
-                type="button"
-                className="workspace-railexpand"
-                aria-label="展开右侧栏"
-                title="展开 AI 伴读 / 关联 / 证据"
-                onClick={() => setSideCollapsed(false)}
-              >
-                <PanelRightOpen size={16} aria-hidden="true" />
-              </button>
-              <span className="workspace-railtext">伴读与关联</span>
-            </aside>
-          ) : (
-          <aside className="settings-panel workspace-form" aria-label="AI 伴读、关联与知识证据">
-          <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
-            <button
-              type="button"
-              className={sideTab === "reader" ? "workspace-primary" : "workspace-btn"}
-              style={{ flex: 1 }}
-              onClick={() => setSideTab("reader")}
-            >
-              AI 伴读
-            </button>
-            <button
-              type="button"
-              className={sideTab === "related" ? "workspace-primary" : "workspace-btn"}
-              style={{ flex: 1 }}
-              onClick={() => setSideTab("related")}
-            >
-              关联文章
-            </button>
-            <button
-              type="button"
-              className={sideTab === "evidence" ? "workspace-primary" : "workspace-btn"}
-              style={{ flex: 1 }}
-              onClick={() => setSideTab("evidence")}
-            >
-              证据与分享
-            </button>
-            <button
-              type="button"
-              className="workspace-sidecollapse"
-              aria-label="收起右侧栏"
-              title="收起右侧栏（AI 伴读 / 关联 / 证据）"
-              onClick={() => setSideCollapsed(true)}
-            >
-              <PanelRightClose size={15} aria-hidden="true" />
-            </button>
-          </div>
-
-          {sideTab === "reader" && (
-            <DocumentReaderDock
-              targetType="knowledge_page"
-              targetId={pageId}
-              docTitle={data.entry.title}
-              docDomain={data.entry.domain}
-              visibility={data.entry.visibility}
-              onSavedNote={onChanged}
-            />
-          )}
+          {!sideCollapsed && (
+          <aside id={panelId} className="workspace-document-sidebar settings-panel workspace-form" aria-label="关联文章与知识证据">
 
           {sideTab === "related" && openItemId && openKnowledge && onSynthesizeWithTheme && (
             <RelatedDocsPanel
@@ -1362,7 +1318,7 @@ export function KnowledgeDetailView({
             />
           )}
 
-          {sideTab === "evidence" && (
+          {(sideTab === "details" || !hasRelated) && (
             <>
           <div className="workspace-detailmeta">
             {(data.entry.topics?.length ? data.entry.topics : [data.entry.domain]).map((t, idx) => (

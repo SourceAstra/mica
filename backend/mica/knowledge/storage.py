@@ -394,7 +394,7 @@ class StorageService:
                 if it["key"] not in only_keys:
                     continue
                 p = Path(it["path"])
-                # 安全：路径必须落在 backups/ 或 workspace-data/migrations/ 下
+                # 安全：路径必须落在 backups/ 或 .data/migrations/ 下
                 allowed = p.is_file() and not p.is_symlink() and (
                     self.backup_dir in p.parents
                     or (self.workspace.root / "migrations") in p.parents
@@ -617,7 +617,7 @@ class StorageService:
     _LEGACY_DIRS = ("migrations",)
 
     def _scan_backups(self) -> list[dict[str, Any]]:
-        """历史备份与迁移遗留：backups/ 下所有归档 + workspace-data/migrations/。"""
+        """历史备份与迁移遗留：backups/ 下所有归档 + .data/migrations/。"""
         out: list[dict[str, Any]] = []
         if self.backup_dir.is_dir():
             for p in sorted(self.backup_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):

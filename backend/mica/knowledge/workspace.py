@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import difflib
-import fcntl
 import hashlib
 import json
 import os
@@ -17,10 +16,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from .domain_policy import single_policy_domain
 from .output_language import read_value as read_output_language, workspace_words, template_words, PROFILE_LABELS
 from .material_briefs import BRIEF_COLUMNS, ITEMS as MATERIAL_ITEMS, MATERIAL_TABLE, item_view
 from . import material_catalog as catalog
 from . import versiondiff
+from ..platform_compat import file_lock, sync_dir
 
 
 class WorkspaceError(Exception):
@@ -34,6 +35,7 @@ PREVIEW_SIZE = 100_000
 MAX_SOURCE_BYTES = 20 * 1024 * 1024
 MAX_TEXT_BYTES = 2 * 1024 * 1024
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024
+FIGURE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif")
 KINDS = {
     "research_memo": (
         "调研备忘",
@@ -88,27 +90,15 @@ class WorkspaceStore:
 
     @staticmethod
     def _sync_dir(path: Path) -> None:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        sync_dir(path)
 
     @contextmanager
     def object_maintenance(self, *, exclusive: bool) -> Iterator[None]:
-        fd = os.open(self.root / ".gc-maintenance.lock", os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-            try:
-                fcntl.flock(fd, mode | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise WorkspaceError("对象存储正在读写或维护，请稍后重试", 409) from exc
-            try:
+            with file_lock(self.root / ".gc-maintenance.lock", exclusive=exclusive, blocking=False):
                 yield
-            finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        except BlockingIOError as exc:
+            raise WorkspaceError("对象存储正在读写或维护，请稍后重试", 409) from exc
 
     def _mkdir(self, path: Path) -> None:
         if path.exists():
@@ -411,10 +401,13 @@ class WorkspaceStore:
         visibility: str = "local_only",
         license_status: str = "unknown",
         legacy: dict[str, Any] | None = None,
+        topics: list[str] | None = None,
         on_imported: Callable[[sqlite3.Connection, dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
+        selected = self.clean_topics(topics) if topics is not None else []
         filename = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
         title, domain = title.strip(), domain.strip()
+        domain = selected[0] if selected else domain
         if (
             not filename
             or not title
@@ -470,6 +463,8 @@ class WorkspaceStore:
             start_line=None,
             end_line=None,
         )
+        if selected:
+            item["topics"] = selected
         if legacy is not None:
             item.update(legacy=dict(legacy, migrated_at=ts),
                         created_at=legacy["created_at"], updated_at=legacy["updated_at"])
@@ -480,7 +475,7 @@ class WorkspaceStore:
                 (source_hash, domain),
             ).fetchone()
             if existing:
-                item = json.loads(self._item(db, existing[0])["metadata"])
+                item = self._imported_item(db, existing[0], selected)
             else:
                 db.execute(
                     "INSERT INTO items(id,revision_id,source_hash,domain,updated_at,trust_tier,anchor_confidence) VALUES (?,?,?,?,?,?,?)",
@@ -492,8 +487,9 @@ class WorkspaceStore:
                 )
                 db.execute(
                     "INSERT INTO item_search(item_id,content) VALUES (?,?)",
-                    (item["id"], "\n".join((title, filename, domain, text))),
+                    (item["id"], "\n".join((title, filename, " ".join(selected) or domain, text))),
                 )
+                self._write_topic_rows(db, item["id"], selected, ts)
             if on_imported is not None:
                 on_imported(db, item)
         return item
@@ -547,9 +543,12 @@ class WorkspaceStore:
         excerpt: str,
         origin_url: str | None = None,
         anchor_confidence: str = "exact",
+        topics: list[str] | None = None,
     ) -> dict[str, Any]:
         """一键 L2 沉淀：写入原文快照并自动计算精确摘录起止行号（免除人工复制摘录）。"""
+        selected = self.clean_topics(topics) if topics is not None else []
         filename, title, domain = filename.strip(), title.strip(), domain.strip()
+        domain = selected[0] if selected else domain
         if not filename or not title or not domain:
             raise WorkspaceError("文件名、标题与领域不能为空", 422)
         if anchor_confidence not in ("exact", "fuzzy"):
@@ -588,13 +587,15 @@ class WorkspaceStore:
             start_line=start_line,
             end_line=end_line,
         )
+        if selected:
+            item["topics"] = selected
         with self.connection(write=True) as db:
             existing = db.execute(
                 "SELECT id FROM items WHERE source_hash=? AND domain=?",
                 (source_hash, domain[:500]),
             ).fetchone()
             if existing:
-                return json.loads(self._item(db, existing[0])["metadata"])
+                return self._imported_item(db, existing[0], selected)
             db.execute(
                 "INSERT INTO items(id,revision_id,source_hash,domain,updated_at,trust_tier,anchor_confidence) VALUES (?,?,?,?,?,?,?)",
                 (
@@ -613,8 +614,9 @@ class WorkspaceStore:
             )
             db.execute(
                 "INSERT INTO item_search(item_id,content) VALUES (?,?)",
-                (item["id"], "\n".join((title, filename, domain, text))),
+                (item["id"], "\n".join((title, filename, " ".join(selected) or domain, text))),
             )
+            self._write_topic_rows(db, item["id"], selected, ts)
         return item
 
     @staticmethod
@@ -679,92 +681,91 @@ class WorkspaceStore:
 
     def update_item_topics(self, item_id: str, *, topics: list[str]) -> dict[str, Any]:
         clean = self.clean_topics(topics)
-        primary = clean[0]
-        ts = _now()
         with self.connection(write=True) as db:
-            row = self._item(db, item_id)
-            item_row = db.execute(
-                "SELECT source_hash, domain, revision_id FROM items WHERE id=?",
-                (item_id,),
+            return self._imported_item(db, item_id, clean)
+
+    @staticmethod
+    def _write_topic_rows(db: sqlite3.Connection, item_id: str, topics: list[str], ts: str) -> None:
+        db.executemany(
+            "INSERT INTO item_topics(item_id,topic,is_primary,created_at) VALUES (?,?,?,?)",
+            ((item_id, topic, int(index == 0), ts) for index, topic in enumerate(topics)),
+        )
+
+    def _imported_item(self, db: sqlite3.Connection, item_id: str, topics: list[str]) -> dict[str, Any]:
+        row = self._item(db, item_id)
+        meta = json.loads(row["metadata"])
+        if not topics or meta.get("topics") == topics:
+            return meta
+        primary, ts = topics[0], _now()
+        if primary != meta["domain"]:
+            conflict = db.execute(
+                "SELECT id FROM items WHERE source_hash=? AND domain=? AND id<>?",
+                (meta["source_sha256"], primary, item_id),
             ).fetchone()
-            if item_row is None:
-                raise WorkspaceError("资料不存在", 404)
-            if primary != item_row["domain"]:
-                conflict = db.execute(
-                    "SELECT id FROM items WHERE source_hash=? AND domain=? AND id<>?",
-                    (item_row["source_hash"], primary, item_id),
-                ).fetchone()
-                if conflict is not None:
-                    raise WorkspaceError(f"专题「{primary}」下已存在相同原文资料", 409)
-
-            meta = json.loads(row["metadata"])
-            meta["domain"] = primary
-            meta["topics"] = clean
-            meta["updated_at"] = ts
-
-            db.execute(
-                "UPDATE items SET domain=?, updated_at=? WHERE id=?",
-                (primary, ts, item_id),
+            if conflict is not None:
+                raise WorkspaceError(f"专题「{primary}」下已存在相同原文资料", 409)
+        meta.update(domain=primary, topics=topics, updated_at=ts)
+        db.execute("UPDATE items SET domain=?, updated_at=? WHERE id=?", (primary, ts, item_id))
+        db.execute("UPDATE item_revisions SET metadata=? WHERE revision_id=?", (_json(meta), meta["revision_id"]))
+        db.execute("DELETE FROM item_topics WHERE item_id=?", (item_id,))
+        self._write_topic_rows(db, item_id, topics, ts)
+        try:
+            text = self.read_object(row["text_hash"]).decode("utf-8", errors="ignore")
+        except WorkspaceError:
+            text = ""
+        db.execute("DELETE FROM item_search WHERE item_id=?", (item_id,))
+        db.execute(
+            "INSERT INTO item_search(item_id,content) VALUES (?,?)",
+            (item_id, "\n".join((meta.get("title") or "", meta.get("filename") or "", " ".join(topics), text))),
+        )
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if {"knowledge_pages", "knowledge_revisions"} <= tables:
+            linked = db.execute(
+                """SELECT kp.id, kp.revision_id, kr.metadata
+                   FROM knowledge_pages kp
+                   JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id
+                   WHERE json_extract(kr.metadata,'$.source_item_id')=?""",
+                (item_id,),
             )
-            db.execute(
-                "UPDATE item_revisions SET metadata=? WHERE revision_id=?",
-                (_json(meta), item_row["revision_id"]),
-            )
-            db.execute("DELETE FROM item_topics WHERE item_id=?", (item_id,))
-            for idx, topic in enumerate(clean):
-                db.execute(
-                    "INSERT INTO item_topics(item_id,topic,is_primary,created_at) VALUES (?,?,?,?)",
-                    (item_id, topic, 1 if idx == 0 else 0, ts),
-                )
-
-            try:
-                text = self.read_object(row["text_hash"]).decode("utf-8", errors="ignore")
-            except WorkspaceError:
-                text = ""
-            db.execute("DELETE FROM item_search WHERE item_id=?", (item_id,))
-            db.execute(
-                "INSERT INTO item_search(item_id,content) VALUES (?,?)",
-                (
-                    item_id,
-                    "\n".join(
-                        (
-                            meta.get("title") or "",
-                            meta.get("filename") or "",
-                            " ".join(clean),
-                            text,
-                        )
-                    ),
-                ),
-            )
-
-            tables = {
-                r[0]
-                for r in db.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-            if {"knowledge_pages", "knowledge_revisions"} <= tables:
-                linked = db.execute(
-                    """SELECT kp.id, kp.revision_id, kr.metadata
-                       FROM knowledge_pages kp
-                       JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id
-                       WHERE json_extract(kr.metadata,'$.source_item_id')=?""",
-                    (item_id,),
-                ).fetchall()
-                for lp in linked:
-                    pmeta = json.loads(lp["metadata"])
-                    pmeta["domain"] = primary
-                    pmeta["topics"] = clean
-                    pmeta["updated_at"] = ts
-                    db.execute(
-                        "UPDATE knowledge_pages SET domain=? WHERE id=?",
-                        (primary, lp["id"]),
-                    )
-                    db.execute(
-                        "UPDATE knowledge_revisions SET metadata=? WHERE revision_id=?",
-                        (_json(pmeta), lp["revision_id"]),
-                    )
+            for page in linked:
+                page_meta = json.loads(page["metadata"])
+                page_meta.update(domain=primary, topics=topics, updated_at=ts)
+                db.execute("UPDATE knowledge_pages SET domain=? WHERE id=?", (primary, page["id"]))
+                db.execute("UPDATE knowledge_revisions SET metadata=? WHERE revision_id=?",
+                           (_json(page_meta), page["revision_id"]))
         return meta
+
+    def list_library_topics(self) -> list[str]:
+        with self.connection() as db:
+            rows = db.execute(
+                f"""SELECT TRIM(i.domain) AS topic FROM items i {catalog.JOIN}
+                    WHERE {catalog.SCOPES['active']}
+                    UNION
+                    SELECT TRIM(it.topic) FROM item_topics it JOIN items i ON i.id=it.item_id {catalog.JOIN}
+                    WHERE {catalog.SCOPES['active']}"""
+            )
+            return sorted((r["topic"] for r in rows if r["topic"] not in ("", "未分类")), key=str.casefold)
+
+    @staticmethod
+    def anchored_items_by_url(db: sqlite3.Connection, urls: list[str]) -> dict[str, str]:
+        urls = list(dict.fromkeys(url for url in urls if url))
+        if not urls:
+            return {}
+        placeholders = ",".join("?" for _ in urls)
+        matches = db.execute(
+            f"""SELECT i.id, json_extract(r.metadata,'$.origin_url') AS url
+                FROM items i JOIN item_revisions r ON r.revision_id=i.revision_id
+                WHERE json_extract(r.metadata,'$.origin')='signal_snapshot'
+                  AND (json_extract(r.metadata,'$.filename') GLOB 'signal-*.txt'
+                       OR json_extract(r.metadata,'$.filename') GLOB 'candidate-*.txt')
+                  AND json_extract(r.metadata,'$.origin_url') IN ({placeholders})
+                ORDER BY i.updated_at DESC, i.id""",
+            urls,
+        )
+        items: dict[str, str] = {}
+        for row in matches:
+            items.setdefault(row["url"], row["id"])
+        return items
 
     # ---- 智库资料分组与改名（专栏资料目录管理）----
     def list_item_groups(self) -> list[dict[str, Any]]:
@@ -1129,7 +1130,11 @@ class WorkspaceStore:
             row = self._output(db, output_id)
             res = self._output_response(row)
             res["bound_references"] = self._resolve_bound_references(db, res["output"])
+            res["policy_domain"] = single_policy_domain(ref.get("domain") for ref in res["bound_references"])
         return res
+
+    def output_policy_domain(self, db: sqlite3.Connection, metadata: dict[str, Any]) -> str:
+        return single_policy_domain(ref.get("domain") for ref in self._resolve_bound_references(db, metadata))
 
     def _output_response(self, row: sqlite3.Row) -> dict[str, Any]:
         meta = json.loads(row["metadata"])
@@ -1810,11 +1815,12 @@ class WorkspaceStore:
                 shutil.rmtree(fig_dir, ignore_errors=True)
         return {"deleted": output_id}
 
-    def _figure_dir(self, output_id: str) -> Path:
+    def _figure_dir(self, output_id: str, *, create: bool = True) -> Path:
         if not re.fullmatch(r"[0-9a-f]{32}", output_id):
             raise WorkspaceError("产物标识无效", 422)
         d = self.root / "figures" / output_id
-        d.mkdir(parents=True, exist_ok=True)
+        if create:
+            d.mkdir(parents=True, exist_ok=True)
         return d
 
     def list_figures(self, output_id: str) -> list[dict[str, Any]]:
@@ -1823,7 +1829,7 @@ class WorkspaceStore:
         d = self._figure_dir(output_id)
         out = []
         for p in sorted(d.iterdir()):
-            if p.is_file() and not p.is_symlink():
+            if p.suffix.lower() in FIGURE_EXTENSIONS and p.is_file() and not p.is_symlink():
                 out.append(
                     {
                         "name": p.name,
@@ -1842,7 +1848,7 @@ class WorkspaceStore:
             raise WorkspaceError("配图文件为空或超过 20 MiB 限制", 413)
         raw_name = Path(filename.replace("\\", "/")).name
         ext = Path(raw_name).suffix.lower()
-        if ext not in (".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif"):
+        if ext not in FIGURE_EXTENSIONS:
             raise WorkspaceError("仅支持 png/jpg/webp/svg/gif 图片格式", 422)
         stem = Path(raw_name).stem
         if not stem or stem.lower() in ("image", "blob", "pasted", "screenshot", "clipboard"):

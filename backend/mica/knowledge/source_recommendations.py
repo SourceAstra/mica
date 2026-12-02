@@ -7,6 +7,8 @@ import re
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
+from .discovery_preferences import public_queries, query_sources
+from .domain_policy import domain_override, policy_for
 from .profile import _normalize_sources
 from .workspace import WorkspaceError
 
@@ -90,6 +92,12 @@ def recommend_sources_for_profile(
         "task_title": profile.get("task_title", ""),
         "task_question": profile.get("task_question", ""),
     }
+    confirmed = public_queries(profile)
+    direction_domains = {direction["id"]: direction["domain"] for direction in confirmed}
+    focused_domains = set(direction_domains.values())
+    if confirmed:
+        public_persona["discovery_directions"] = confirmed
+    direct_sources = query_sources(profile, existing_urls or set())
     if review_focus:
         public_persona["review_focus"] = [focus for focus in review_focus if focus["domain"] in domains]
     proven_hosts = [
@@ -107,7 +115,8 @@ def recommend_sources_for_profile(
             "proven_hosts": proven_hosts,
             "noisy_hosts": noisy_hosts,
         }
-    dp_val = settings.get_domain_prompts()["value"]
+    policy_record = settings.get_domain_prompts()
+    dp_val = policy_record["value"]
     discovery_hint = (dp_val.get("prompts") or {}).get("source_discovery", "").strip()
     high_kw = dp_val.get("high_keywords") or []
 
@@ -119,7 +128,7 @@ def recommend_sources_for_profile(
         "domain（必须从人物画像 domains 中取值）、adapter（仅允许 rss | tavily_search | academic_arxiv | git_releases | web）、"
         "interval_hours（整数 6-72）、reason（匹配人物画像的理由）；\n"
         "3. 协议适配铁律（按学科自动匹配，严禁对非计算机领域强行推 arXiv/GitHub）：\n"
-        "   - tavily_search（强烈推荐！每个关注领域至少推荐 1 条）：适用于任意学科的最新权威报道/指南/论文检索，url 必须严格写作 https://api.tavily.com/search?q=<URL编码后的精确英文或中文检索词>&topic=news （不同源用不同 q 参数）；\n"
+        "   - tavily_search：仅在缺少合适的一手固定入口时推荐，使用 https://api.tavily.com/search?q=<URL编码后的单方向检索词>&topic=general ；\n"
         "   - rss：直接填写能返回 RSS/Atom XML 的权威源 URL（例如医学领域用 PubMed 检索 RSS https://pubmed.ncbi.nlm.nih.gov/rss/search/... 或 NEJM/Lancet/Nature Medicine 官方 RSS，不要填仅 HTML 首页）；\n"
         "   - academic_arxiv：仅当领域确属数学/物理/计算机/定量生物等 arXiv 收录学科时使用，url 写作 https://export.arxiv.org/api/query?search_query=...；\n"
         "   - git_releases：仅当领域关注开源软件/框架版本发布时使用（https://github.com/owner/repo/releases.atom）；\n"
@@ -129,14 +138,35 @@ def recommend_sources_for_profile(
         system += f"\n\n用户微调后的领域搜索策略补充要求：\n{discovery_hint}"
     if high_kw:
         system += f"\n建议重点覆盖以下高权重领域关键词：{', '.join(high_kw[:20])}"
+    scoped = {}
+    for domain in domains:
+        if domain_override(policy_record, domain):
+            value = policy_for(policy_record, domain)
+            scoped[domain] = {
+                "寻源策略": value["prompts"].get("source_discovery", ""),
+                "关注词": value["high_keywords"][:20],
+                "排除词": value["exclude_keywords"][:20],
+            }
+    if scoped:
+        system += "\n按每条候选的 domain 使用对应专属口径。未列出专属口径的领域使用通用策略。\n"
+        system += json.dumps(scoped, ensure_ascii=False)
     if public_persona.get("review_focus"):
         system += "\n针对 review_focus 优先推荐持续产出可核对数据、实现或边界证据的公开来源，有多个独立反馈支持的方向优先。"
+    if confirmed:
+        system += (
+            "\n有 discovery_directions 的领域已经配有定向检索，勿再次生成 tavily_search。"
+            "只为这些领域推荐对应方向的一手源码、规范、研究或工程复盘的更新入口。"
+            "每条填写对应的 direction_id（复制 discovery_directions 中的 id），没有合适入口就省略。"
+        )
     if proven_hosts or noisy_hosts:
         signal_hints: list[str] = []
         if proven_hosts:
             signal_hints.append(f"优先参考 proven_hosts 高价值域名：{', '.join(proven_hosts)}")
         if noisy_hosts:
-            signal_hints.append(f"严禁推荐 noisy_hosts 低质/噪音域名：{', '.join(noisy_hosts)}")
+            if confirmed:
+                signal_hints.append(f"这些域名的部分结果曾被判噪音，须按已确认方向验证具体集合或项目：{', '.join(noisy_hosts)}")
+            else:
+                signal_hints.append(f"严禁推荐 noisy_hosts 低质/噪音域名：{', '.join(noisy_hosts)}")
         system += "\n" + "；".join(signal_hints) + "。"
     res = settings.invoke_pool_model(
         app="collection",
@@ -166,14 +196,19 @@ def recommend_sources_for_profile(
         [
             {**it, "selected": True, "origin": "ai_recommended"}
             for it in raw_items
-            if isinstance(it, dict)
+            if isinstance(it, dict) and str(it.get("domain", "")).strip() in domains and (
+                str(it.get("domain", "")).strip() not in focused_domains or (
+                    str(it.get("adapter", "")).strip() != "tavily_search"
+                    and direction_domains.get(str(it.get("direction_id", ""))) == str(it.get("domain", "")).strip()
+                )
+            )
         ],
         domains,
         strict=False,
     )
-    if existing_urls:
-        recommended = [s for s in recommended if s["url"] not in existing_urls]
-    if noisy_hosts:
+    seen = (existing_urls or set()) | {source["url"] for source in direct_sources}
+    recommended = [s for s in recommended if s["url"] not in seen]
+    if noisy_hosts and not confirmed:
         recommended = [
             s
             for s in recommended
@@ -199,6 +234,7 @@ def recommend_sources_for_profile(
             return (proven_hit, focus_hits)
 
         recommended.sort(key=recent_hits, reverse=True)
+    recommended = [*direct_sources, *recommended]
     return {
         "sources": recommended,
         "model_uid": res["model_uid"],

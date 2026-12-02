@@ -92,7 +92,7 @@ flowchart LR
 
 | Zero Heavy Dependencies | Physical Privacy Boundary (P01) | Task-Routed Pool · < $0.01/day |
 | :--- | :--- | :--- |
-| Powered by local **SQLite WAL + SHA-256 object store**. **No Docker, no external vector DB, no Redis.** Runs deterministically even without an LLM key. | Internal docs, benchmarks, and private constraints are tagged `local_only`, stay inside `workspace-data/`, and never reach public LLMs or search APIs. | After 0-Token pre-gating, 20 sources/day run at **under $0.01/day**. Route screening, reading, and Studio to cloud or local Ollama models with daily budget caps. |
+| Powered by local **SQLite WAL + SHA-256 object store**. **No Docker, no external vector DB, no Redis.** Runs deterministically even without an LLM key. | Internal docs, benchmarks, and private constraints are tagged `local_only`, stay inside `.data/`, and never reach public LLMs or search APIs. | After 0-Token pre-gating, 20 sources/day run at **under $0.01/day**. Route screening, reading, and Studio to cloud or local Ollama models with daily budget caps. |
 
 > **Who is Mica for?** If you just want a cloud notebook or trending news feed, Mica isn't for you. If you are an **engineer, researcher, or technical builder** tired of drowning in papers and losing verified evidence when making real decisions, Mica was built for you.
 

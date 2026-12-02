@@ -5,7 +5,6 @@ import argparse
 from collections import Counter
 from datetime import datetime, timezone
 import hashlib
-import fcntl
 import io
 import json
 import mimetypes
@@ -22,6 +21,7 @@ import zipfile
 from .knowledge.source_excerpt import page_text
 from .knowledge.sources import DomainBranchStore
 from .knowledge.workspace import MAX_TEXT_BYTES, WorkspaceStore
+from .platform_compat import file_lock
 
 
 def timestamp(value):
@@ -229,15 +229,8 @@ def main():
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--archive", type=Path, required=True)
     args = parser.parse_args()
-    fd = os.open(args.workspace / ".gc-maintenance.lock", os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            run_locked(args)
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+    with file_lock(args.workspace / ".gc-maintenance.lock", exclusive=True, blocking=True):
+        run_locked(args)
 
 
 if __name__ == "__main__":

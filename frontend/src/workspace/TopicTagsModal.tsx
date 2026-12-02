@@ -1,4 +1,6 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import type { ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Check, Plus, Search, Star, X } from "lucide-react";
 import { api, message } from "./api";
 import { Modal } from "./ui";
@@ -20,16 +22,104 @@ export function TopicTagsModal({
   onClose: () => void;
   onSaved: (topics: string[]) => void;
 }) {
-  const initialTopics = useMemo(() => {
-    const out: string[] = [];
-    for (const raw of currentTopics) {
-      const t = raw.trim();
-      if (t && !out.includes(t)) out.push(t);
-    }
-    return out;
-  }, [currentTopics]);
+  const save = async (topics: string[]) => {
+    const endpoint =
+      targetType === "knowledge_page"
+        ? `/knowledge/${encodeURIComponent(targetId)}/topics`
+        : `/library/${encodeURIComponent(targetId)}/topics`;
+    await api(endpoint, { method: "PUT", body: JSON.stringify({ topics }) });
+    onSaved(topics);
+  };
+  return (
+    <TopicSelectionModal
+      title={title}
+      dialogTitle="管理文章所属专题"
+      saveLabel="保存专题"
+      currentTopics={currentTopics}
+      availableDomains={availableDomains}
+      onClose={onClose}
+      onConfirm={save}
+    />
+  );
+}
 
-  const [selected, setSelected] = useState<string[]>(initialTopics);
+export function KeepTopicsModal({
+  title,
+  suggestedTopic,
+  onClose,
+  onConfirm,
+}: {
+  title: string;
+  suggestedTopic?: string;
+  onClose: () => void;
+  onConfirm: (topics: string[]) => Promise<void>;
+}) {
+  const [topics, setTopics] = useState<string[] | null>(null);
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void api<{ topics: string[] }>("/library/topics", { signal: controller.signal })
+      .then((result) => {
+        if (!controller.signal.aborted) setTopics(result.topics);
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setError(message(e));
+      });
+    return () => controller.abort();
+  }, [attempt]);
+
+  const suggestions = suggestedTopic && topics?.includes(suggestedTopic)
+    ? [suggestedTopic, ...topics.filter((topic) => topic !== suggestedTopic)]
+    : topics ?? [];
+  const catalogStatus = error ? (
+    <div className="v5-topic-catalog-status" role="alert">
+      <span>{error}</span>
+      <button type="button" className="v5-link" onClick={() => {
+        setError("");
+        setAttempt((value) => value + 1);
+      }}>重新读取</button>
+    </div>
+  ) : topics === null ? (
+    <span className="workspace-note" role="status">正在读取智库专题…</span>
+  ) : null;
+
+  return createPortal(
+    <TopicSelectionModal
+      title={title}
+      dialogTitle="收入智库"
+      saveLabel="确认入库"
+      currentTopics={[]}
+      availableDomains={suggestions}
+      catalogStatus={catalogStatus}
+      onClose={onClose}
+      onConfirm={onConfirm}
+    />,
+    document.querySelector(".workspace-app") || document.body,
+  );
+}
+
+function TopicSelectionModal({
+  title,
+  dialogTitle,
+  saveLabel,
+  currentTopics,
+  availableDomains,
+  catalogStatus,
+  onClose,
+  onConfirm,
+}: {
+  title: string;
+  dialogTitle: string;
+  saveLabel: string;
+  currentTopics: string[];
+  availableDomains: string[];
+  catalogStatus?: ReactNode;
+  onClose: () => void;
+  onConfirm: (topics: string[]) => Promise<void>;
+}) {
+  const [selected, setSelected] = useState(() => [...new Set(currentTopics.map((topic) => topic.trim()).filter(Boolean))]);
   const [filterQuery, setFilterQuery] = useState("");
   const [newTopic, setNewTopic] = useState("");
   const [showArchive, setShowArchive] = useState(false);
@@ -71,20 +161,13 @@ export function TopicTagsModal({
 
   const toggleTopic = (topic: string) => {
     setError("");
-    setSelected((prev) => {
-      if (prev.includes(topic)) {
-        if (prev.length <= 1) {
-          setError("请至少保留一个专题标签。");
-          return prev;
-        }
-        return prev.filter((x) => x !== topic);
-      }
-      if (prev.length >= 12) {
-        setError("单篇文章最多标注 12 个专题。");
-        return prev;
-      }
-      return [...prev, topic];
-    });
+    if (selected.includes(topic)) {
+      setSelected(selected.filter((value) => value !== topic));
+    } else if (selected.length >= 12) {
+      setError("单篇文章最多标注 12 个专题。");
+    } else {
+      setSelected([...selected, topic]);
+    }
   };
 
   const makePrimary = (topic: string) => {
@@ -94,15 +177,18 @@ export function TopicTagsModal({
   const addCustomTopic = () => {
     const t = newTopic.trim().slice(0, 80);
     if (!t) return;
+    if (t === "未分类") {
+      setError("请输入具体的专题名称。");
+      return;
+    }
     setError("");
-    setSelected((prev) => {
-      if (prev.includes(t)) return prev;
-      if (prev.length >= 12) {
+    if (!selected.includes(t)) {
+      if (selected.length >= 12) {
         setError("单篇文章最多标注 12 个专题。");
-        return prev;
+        return;
       }
-      return [...prev, t];
-    });
+      setSelected([...selected, t]);
+    }
     setNewTopic("");
   };
 
@@ -111,15 +197,7 @@ export function TopicTagsModal({
     setSaving(true);
     setError("");
     try {
-      const endpoint =
-        targetType === "knowledge_page"
-          ? `/knowledge/${encodeURIComponent(targetId)}/topics`
-          : `/library/${encodeURIComponent(targetId)}/topics`;
-      await api(endpoint, {
-        method: "PUT",
-        body: JSON.stringify({ topics: selected }),
-      });
-      onSaved(selected);
+      await onConfirm(selected);
     } catch (e) {
       setError(message(e));
     } finally {
@@ -128,13 +206,10 @@ export function TopicTagsModal({
   };
 
   return (
-    <Modal title="管理文章所属专题" close={() => !saving && onClose()}>
+    <Modal title={dialogTitle} className="v5-topic-dialog" close={() => !saving && onClose()}>
       <div className="v5-topic-picker">
-        <p className="workspace-note" style={{ margin: 0 }}>
-          文章：<strong>{title}</strong>
-          <br />
-          一篇文章可同时属于多个专业专题；首位为<strong>主专题</strong>，保存后将在所有关联专栏同步显示与推荐。
-        </p>
+        <p className="v5-topic-title">{title}</p>
+        <p className="workspace-note">选一个或多个专题。资料会显示在每个已选专栏，排在首位的是主专题。</p>
 
         {error && (
           <div className="workspace-error" role="alert">
@@ -145,6 +220,7 @@ export function TopicTagsModal({
         <div>
           <div className="v5-topic-seclabel">已标注专题（{selected.length}）</div>
           <div className="v5-topic-selected">
+            {!selected.length && <span className="workspace-note">请选择至少一个专题</span>}
             {selected.map((topic, idx) => (
               <span
                 key={topic}
@@ -156,6 +232,7 @@ export function TopicTagsModal({
                   <button
                     type="button"
                     className="v5-topic-star"
+                    disabled={saving}
                     title="设为主专题"
                     onClick={() => makePrimary(topic)}
                   >
@@ -163,16 +240,15 @@ export function TopicTagsModal({
                   </button>
                 )}
                 <span>{topic}</span>
-                {selected.length > 1 && (
-                  <button
+                <button
                     type="button"
                     className="v5-topic-remove"
+                    disabled={saving}
                     aria-label={`移除专题 ${topic}`}
                     onClick={() => toggleTopic(topic)}
                   >
                     <X size={12} aria-hidden="true" />
-                  </button>
-                )}
+                </button>
               </span>
             ))}
           </div>
@@ -181,7 +257,7 @@ export function TopicTagsModal({
         <div>
           <div className="v5-topic-headrow">
             <span className="v5-topic-seclabel">点选已有专题</span>
-            <label className="v5-colwb-search" style={{ width: 200, height: 30 }}>
+            <label className="v5-colwb-search v5-topic-filter">
               <Search size={12} aria-hidden="true" />
               <input
                 aria-label="筛选专题"
@@ -191,6 +267,7 @@ export function TopicTagsModal({
               />
             </label>
           </div>
+          {catalogStatus}
           <div className="v5-topic-options">
             {coreDomains.map((dom) => {
               const active = selected.includes(dom);
@@ -199,6 +276,8 @@ export function TopicTagsModal({
                   key={dom}
                   type="button"
                   className={`v5-chip${active ? " active" : ""}`}
+                  aria-pressed={active}
+                  disabled={saving}
                   onClick={() => toggleTopic(dom)}
                 >
                   {active && <Check size={11} aria-hidden="true" style={{ marginRight: 3 }} />}
@@ -206,7 +285,7 @@ export function TopicTagsModal({
                 </button>
               );
             })}
-            {!coreDomains.length && (
+            {!coreDomains.length && !catalogStatus && (
               <span className="workspace-note" style={{ fontSize: 12.5 }}>
                 暂无匹配的核心专题
               </span>
@@ -231,6 +310,8 @@ export function TopicTagsModal({
                         key={dom}
                         type="button"
                         className={`v5-chip${active ? " active" : ""}`}
+                        aria-pressed={active}
+                        disabled={saving}
                         onClick={() => toggleTopic(dom)}
                       >
                         {active && <Check size={11} aria-hidden="true" style={{ marginRight: 3 }} />}
@@ -247,7 +328,8 @@ export function TopicTagsModal({
         <div className="v5-topic-addrow">
           <input
             aria-label="新建专题标签"
-            placeholder="输入新专题名称后点击添加…"
+            placeholder="输入新专题名称"
+            disabled={saving}
             value={newTopic}
             onChange={(e) => setNewTopic(e.target.value)}
             onKeyDown={(e) => {
@@ -257,7 +339,7 @@ export function TopicTagsModal({
               }
             }}
           />
-          <button type="button" className="v5-btn" onClick={addCustomTopic}>
+          <button type="button" className="v5-btn" onClick={addCustomTopic} disabled={saving || !newTopic.trim()}>
             <Plus size={13} aria-hidden="true" /> 添加专题
           </button>
         </div>
@@ -269,7 +351,7 @@ export function TopicTagsModal({
             disabled={saving || !selected.length}
             onClick={() => void handleSave()}
           >
-            {saving ? "保存中…" : `保存专题标注 (${selected.length})`}
+            {saving ? "保存中…" : saveLabel}
           </button>
           <button
             type="button"

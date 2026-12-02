@@ -12,6 +12,7 @@ from .discovery_papers import arxiv_id
 from . import runlog
 from .reading_reports import ReadingSource
 from .releases import KnowledgeStore
+from .source_excerpt import is_valid_snapshot_html
 from .sources import public_url
 from .workspace import MAX_TEXT_BYTES, WorkspaceError, WorkspaceStore, _json, _now
 
@@ -161,7 +162,38 @@ class ReadingSources:
         with self.workspace.connection() as db:
             return self._captured(db, self._candidate(db, candidate_id))
 
-    def capture(self, candidate: ReadingCandidate, text: str, *, original_hash: str = "") -> ReadingSource:
+    def _source_html_bytes(self, db: sqlite3.Connection, source: ReadingSource) -> bytes | None:
+        row = db.execute(
+            "SELECT source_hash,text_hash FROM reading_source_revisions WHERE id=?",
+            (source.id,),
+        ).fetchone()
+        if row is None or not row["source_hash"] or row["source_hash"] == row["text_hash"]:
+            return None
+        try:
+            data = self.workspace.read_object(row["source_hash"])
+        except WorkspaceError:
+            return None
+        return data if is_valid_snapshot_html(data) else None
+
+    def has_html_snapshot(self, source: ReadingSource) -> bool:
+        with self.workspace.connection() as db:
+            return self._source_html_bytes(db, source) is not None
+
+    def read_html_snapshot(self, target_type: str, target_id: str) -> bytes | None:
+        with self.workspace.connection() as db:
+            if target_type == "candidate":
+                source = self._captured(db, self._candidate(db, target_id))
+                if source is None:
+                    return None
+            elif target_type in ("item", "knowledge_page"):
+                source, _ = self._item_source(db, target_type, target_id)
+            else:
+                raise WorkspaceError("伴读目标类型无效", 422)
+            return self._source_html_bytes(db, source)
+
+    def capture(
+        self, candidate: ReadingCandidate, text: str, *, original_hash: str = "", force: bool = False
+    ) -> ReadingSource:
         # 保留 PDF 中的分页符和精确原文行，以便报告可定位。
         coverage = "full_text" if text.strip() else "excerpt"
         encoded = (text if coverage == "full_text" else candidate.excerpt).encode("utf-8")
@@ -174,7 +206,7 @@ class ReadingSources:
             if current.url != candidate.url or (coverage == "excerpt" and current.excerpt != candidate.excerpt):
                 raise WorkspaceError("来源内容已更新，请刷新后再精读", 409)
             existing = self._captured(db, current)
-            if existing and (existing.coverage == "full_text" or coverage == "excerpt"):
+            if not force and existing and (existing.coverage == "full_text" or coverage == "excerpt"):
                 return existing
             if original_hash:
                 self.workspace.read_object(original_hash)
@@ -209,7 +241,10 @@ class ReadingSources:
                 if row is None:
                     return
                 candidate_id = row["candidate_id"]
-            captured = self._captured(db, self._candidate(db, candidate_id))
+            candidate = self._candidate(db, candidate_id)
+            if not candidate.url or candidate.url != item.get("origin_url"):
+                return
+            captured = self._captured(db, candidate)
             if captured:
                 self.link_item(db, item, captured)
                 runlog.log("KEEP", target_type, "ok", target=target_id[:12], item=item["id"][:12],

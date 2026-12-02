@@ -24,6 +24,7 @@ import httpx
 
 from .budgets import BudgetExhausted, FEED_BUDGET_TABLE, reserve_feed, usage as budget_usage
 from .discovery_limits import read_stage_limits
+from .discovery_preferences import query_sources
 from . import runlog
 from .search_providers import source_search_enabled
 from .source_excerpt import MAX_EXCERPT_CHARS, page_text, source_text, specific_excerpt
@@ -824,6 +825,7 @@ class SourceStore:
                 "last_error",
                 "last_run_at",
                 "next_run_at",
+                "sampled_at",
             )
         }
         keys = set(row.keys())
@@ -858,6 +860,7 @@ class SourceStore:
         adapter: str = "rss",
         locked: bool = False,
         keywords: Any = None,
+        profile_query: bool = False,
     ) -> dict[str, Any]:
         if (
             not isinstance(title, str)
@@ -874,6 +877,8 @@ class SourceStore:
         url = public_url(url)
         cleaned_kws = self._clean_keywords(keywords)
         with self.workspace.connection(write=True) as db:
+            if profile_query and (adapter != "tavily_search" or url not in self._approved_profile_query_urls(db)):
+                raise WorkspaceError("该定向检索词已变更或未获当前画像授权", 409)
             existing = db.execute("SELECT * FROM feed_sources WHERE url=?", (url,)).fetchone()
             if existing:
                 return self._view(db, existing)
@@ -881,18 +886,50 @@ class SourceStore:
             if db.execute("SELECT COUNT(*) FROM feed_sources").fetchone()[0] >= max_sources:
                 raise WorkspaceError(f"知识源数量已达上限（{max_sources} 个）", 422)
             source_id = _id()
-            cfg_json = _json({"keywords": cleaned_kws}) if cleaned_kws else "{}"
+            cfg = {"keywords": cleaned_kws} if cleaned_kws else {}
+            if profile_query:
+                cfg["profile_query"] = True
             db.execute(
                 """INSERT INTO feed_sources(
                     id,revision_id,title,url,domain,status,interval_hours,adapter,locked,config_json
                 ) VALUES(?,?,?,?,?,'pending',?,?,?,?)""",
-                (source_id, _id(), title.strip(), url, domain.strip(), interval_hours, adapter, int(bool(locked)), cfg_json),
+                (source_id, _id(), title.strip(), url, domain.strip(), interval_hours, adapter, int(bool(locked)), _json(cfg)),
             )
             return self._view(db, self._row(db, source_id))
+
+    @staticmethod
+    def _approved_profile_query_urls(db: Any) -> set[str]:
+        row = db.execute(
+            "SELECT c.payload FROM profile_active a JOIN profile_configs c USING(revision_id) WHERE a.id=1"
+        ).fetchone()
+        profile = json.loads(row[0]).get("profile", {}) if row else {}
+        return {public_url(source["url"]) for source in query_sources(profile, set())}
+
+    def pause_revoked_profile_queries(self) -> None:
+        with self.workspace.connection(write=True) as db:
+            rows = db.execute(
+                """SELECT id, url FROM feed_sources WHERE status<>'paused'
+                   AND json_valid(config_json) AND json_extract(config_json,'$.profile_query')=1"""
+            ).fetchall()
+            if not rows:
+                return
+            allowed = self._approved_profile_query_urls(db)
+            db.executemany(
+                """UPDATE feed_sources SET revision_id=?, status='paused', next_run_at=NULL,
+                   lease_token=NULL, lease_until=NULL, last_error='人物画像已撤回该查询授权' WHERE id=?""",
+                [(_id(), row["id"]) for row in rows if row["url"] not in allowed],
+            )
+
+    def _check_profile_query(self, db: Any, row: Any) -> None:
+        cfg = json.loads(row["config_json"] or "{}")
+        if isinstance(cfg, dict) and cfg.get("profile_query") and row["url"] not in self._approved_profile_query_urls(db):
+            raise WorkspaceError("该查询未获当前人物画像授权", 409)
 
     def set_status(self, source_id: str, *, revision_id: str, active: bool) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:
             row = self._row(db, source_id, revision_id)
+            if active:
+                self._check_profile_query(db, row)
             if active and not row["sampled_at"]:
                 raise WorkspaceError("启用前须成功试采并确认", 409)
             db.execute(
@@ -1140,6 +1177,7 @@ class SourceStore:
                 return {"source": self._view(db, row), "imported_count": 0}
             if not sample and row["status"] != "active":
                 raise WorkspaceError("请先确认启用来源后再采集", 409)
+            self._check_profile_query(db, row)
             if row["lease_until"] and row["lease_until"] > ts:
                 raise WorkspaceError("来源正在采集中", 409)
             limits = read_stage_limits(db, "collection")
@@ -1297,7 +1335,7 @@ class SourceStore:
                 )
             ]
 
-    def keep(self, source_id: str, candidate_id: str) -> dict[str, Any]:
+    def keep(self, source_id: str, candidate_id: str, *, topics: list[str] | None = None) -> dict[str, Any]:
         with self.workspace.connection() as db:
             source = self._row(db, source_id)
             row = db.execute(
@@ -1326,6 +1364,7 @@ class SourceStore:
             origin="feed_metadata",
             origin_url=row["url"],
             visibility="public_source",
+            topics=topics,
         )
 
 

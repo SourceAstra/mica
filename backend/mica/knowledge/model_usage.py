@@ -8,6 +8,26 @@ from typing import Any
 
 from .workspace import WorkspaceStore
 
+APP_LABELS = {
+    "": "历史未归因",
+    "other": "其他模型调用",
+    "default": "默认模型调用",
+    "chat": "工作区对话",
+    "reading": "精读伴读",
+    "studio_chat": "工坊对话",
+    "writing": "工坊写作",
+    "collection": "来源推荐",
+    "screening": "AI 筛选与提炼",
+    "briefing": "每日简报",
+    "research": "专题深挖",
+    "audit": "成稿审计",
+    "visual": "配图诊断",
+    "sleep": "睡梦复盘",
+    "profile": "人物画像分析",
+    "domain_policy": "领域策略生成",
+    "connection_test": "模型连通测试",
+}
+
 SCHEMA = """CREATE TABLE IF NOT EXISTS model_token_usage_daily (
     day TEXT NOT NULL,
     model_id TEXT NOT NULL,
@@ -71,7 +91,7 @@ def record(workspace: WorkspaceStore, *, day: str, model_id: str, protocol: str,
                    output_tokens=model_token_usage_daily.output_tokens+excluded.output_tokens,
                    input_reports=model_token_usage_daily.input_reports+excluded.input_reports,
                    output_reports=model_token_usage_daily.output_reports+excluded.output_reports""",
-            (day, model_id, protocol, app, input_tokens or 0, output_tokens or 0,
+            (day, model_id, protocol, app or "other", input_tokens or 0, output_tokens or 0,
              int(input_tokens is not None), int(output_tokens is not None)),
         )
 
@@ -93,7 +113,7 @@ def summary(db: sqlite3.Connection, days: int) -> dict[str, Any]:
         )
     ]
     apps = [
-        dict(row)
+        {**dict(row), "label": APP_LABELS.get(row["app"], row["app"])}
         for row in db.execute(
             """SELECT app, SUM(requests) AS requests,
                       SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,

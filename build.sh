@@ -1,0 +1,691 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MICA_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+FRONTEND_DIR="$MICA_ROOT/frontend"
+FRONTEND_DIST="$FRONTEND_DIR/build"
+BACKEND_DIR="$MICA_ROOT/backend"
+DIST_DIR="$MICA_ROOT/dist"
+
+TARGET="all"
+SKIP_FRONTEND=false
+OFFLINE=false
+NATIVE=false
+
+usage() {
+    cat <<'EOF'
+用法: ./build.sh [all|linux|win32|macos] [--skip-frontend] [--offline] [--native]
+
+参数说明:
+  all              生成 linux / win32 / macos 三个平台的安装包（默认）
+  linux            仅生成 Linux 安装包 (.tar.gz)
+  win32            仅生成 Windows 安装包 (.zip，含 .bat 安装器，目标机需 Python 3.12+)
+  macos            仅生成 macOS 安装包 (.tar.gz，含 Mica.app)
+  --skip-frontend  跳过前端构建，直接复用现有的 frontend/build
+  --offline        不尝试联网预下载 Python wheels（纯离线打包代码与前端产物）
+  --native         若当前环境已安装 PyInstaller，额外构建当前宿主 OS 原生免 Python 应用
+                   （PyInstaller 不支持交叉编译：Windows .exe 必须在 Windows 上
+                    用 Git Bash 运行 ./build.sh --native 构建）
+  -h, --help       显示本帮助信息
+EOF
+}
+
+for arg in "$@"; do
+    case "$arg" in
+        all|linux|win32|macos) TARGET="$arg" ;;
+        --skip-frontend) SKIP_FRONTEND=true ;;
+        --offline) OFFLINE=true ;;
+        --native) NATIVE=true ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf '未知参数: %s\n' "$arg" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+PYTHON_BIN="$(command -v python3 || command -v python || true)"
+if [[ -z "$PYTHON_BIN" ]]; then
+    printf '错误: 未找到 python3 / python。\n' >&2
+    exit 1
+fi
+
+VERSION="$("$PYTHON_BIN" -c '
+import re, pathlib
+text = pathlib.Path("'"$BACKEND_DIR/mica/__init__.py"'").read_text("utf-8")
+m = re.search(r"""__version__\s*=\s*["\x27]([^"\x27]+)["\x27]""", text)
+print(m.group(1) if m else "0.1.0")
+')"
+
+build_frontend() {
+    if [[ "$SKIP_FRONTEND" == true ]]; then
+        if [[ ! -s "$FRONTEND_DIST/index.html" ]]; then
+            printf '错误: 指定了 --skip-frontend，但找不到 %s\n' "$FRONTEND_DIST/index.html" >&2
+            exit 1
+        fi
+        printf '==> 跳过前端构建，复用 %s\n' "$FRONTEND_DIST"
+        return
+    fi
+    if ! command -v npm >/dev/null 2>&1; then
+        printf '错误: 构建前端需要 npm（Node.js 20+），或使用 --skip-frontend 复用已有产物。\n' >&2
+        exit 1
+    fi
+    printf '==> 构建前端静态资源...\n'
+    (
+        cd "$FRONTEND_DIR"
+        if [[ ! -d node_modules ]]; then
+            npm ci
+        fi
+        npm run build
+    )
+    if [[ ! -s "$FRONTEND_DIST/index.html" ]]; then
+        printf '错误: 前端构建未生成 %s\n' "$FRONTEND_DIST/index.html" >&2
+        exit 1
+    fi
+}
+
+copy_app_payload() {
+    local dest="$1"
+    mkdir -p "$dest/app/backend" "$dest/app/frontend"
+    "$PYTHON_BIN" - "$BACKEND_DIR" "$dest/app/backend" <<'PY'
+import shutil, sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+ignore = shutil.ignore_patterns(
+    "__pycache__", "*.pyc", "*.pyo", ".pytest_cache", "*.egg-info", "tests", ".venv"
+)
+shutil.copytree(src, dst, ignore=ignore, dirs_exist_ok=True)
+PY
+    cp -R "$FRONTEND_DIST" "$dest/app/frontend/build"
+    [[ -f "$MICA_ROOT/LICENSE" ]] && cp "$MICA_ROOT/LICENSE" "$dest/LICENSE"
+    [[ -f "$MICA_ROOT/README.md" ]] && cp "$MICA_ROOT/README.md" "$dest/README.md"
+}
+
+download_wheels() {
+    local platform_key="$1"
+    local wheel_dir="$2"
+    if [[ "$OFFLINE" == true ]]; then
+        return
+    fi
+    if ! "$PYTHON_BIN" -m pip --version >/dev/null 2>&1; then
+        printf '  [提示] 当前 Python 无 pip 模块，跳过预下载 %s wheels（安装脚本将在线安装）。\n' "$platform_key"
+        return
+    fi
+    mkdir -p "$wheel_dir"
+    local -a pkgs=("starlette" "uvicorn" "python-multipart" "httpx")
+    local -a plat_args=()
+    case "$platform_key" in
+        win32)
+            pkgs+=("tzdata")
+            plat_args=(--platform win_amd64 --python-version 3.12 --only-binary=:all:)
+            ;;
+        linux)
+            plat_args=(--platform manylinux2014_x86_64 --python-version 3.12 --only-binary=:all:)
+            ;;
+        macos)
+            plat_args=(--platform macosx_11_0_arm64 --python-version 3.12 --only-binary=:all:)
+            ;;
+    esac
+    printf '  -> 尝试预下载 %s wheels（失败将自动降级为目标机在线安装）...\n' "$platform_key"
+    if ! "$PYTHON_BIN" -m pip download --quiet --dest "$wheel_dir" "${plat_args[@]}" "${pkgs[@]}" 2>/dev/null; then
+        rm -rf "$wheel_dir"
+        printf '  [提示] %s 预下载未完全成功，已转为安装时联网获取依赖。\n' "$platform_key"
+    fi
+}
+
+# Windows cmd 按系统 OEM 代码页（简体中文系统为 GBK/cp936）解码批处理文件，
+# UTF-8 中文必然乱码：bat/说明文件统一转 CRLF 后按 GBK 落盘。
+to_windows_text() {
+    local file="$1"
+    "$PYTHON_BIN" - "$file" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text("utf-8").replace("\r\n", "\n").replace("\n", "\r\n")
+p.write_bytes(text.encode("gbk"))
+PY
+}
+
+write_win32_scripts() {
+    local stage="$1"
+
+    cat >"$stage/install.bat" <<'BAT'
+@echo off
+setlocal EnableExtensions EnableDelayedExpansion
+
+set "SRC_DIR=%~dp0"
+if "%SRC_DIR:~-1%"=="\" set "SRC_DIR=%SRC_DIR:~0,-1%"
+set "INSTALL_DIR=%~1"
+if "%INSTALL_DIR%"=="" set "INSTALL_DIR=%LOCALAPPDATA%\Mica"
+
+echo ==================================================
+echo   Mica 个人 AI 智库 - Windows 安装程序
+echo ==================================================
+echo 安装目录: "%INSTALL_DIR%"
+
+set "PY_CMD="
+where py >nul 2>nul
+if not errorlevel 1 (
+    py -3.12 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" >nul 2>nul
+    if not errorlevel 1 set "PY_CMD=py -3.12"
+)
+if "%PY_CMD%"=="" (
+    where python >nul 2>nul
+    if not errorlevel 1 (
+        python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" >nul 2>nul
+        if not errorlevel 1 set "PY_CMD=python"
+    )
+)
+if "%PY_CMD%"=="" (
+    echo [错误] 未检测到 Python 3.12 及以上版本。请先从 https://www.python.org/downloads/ 安装 Python 3.12+ 并勾选 Add to PATH。
+    pause
+    exit /b 1
+)
+
+if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
+if not exist "%INSTALL_DIR%\.data" mkdir "%INSTALL_DIR%\.data"
+if not exist "%INSTALL_DIR%\logs" mkdir "%INSTALL_DIR%\logs"
+
+echo [1/4] 复制应用程序文件（保留已有 .data）...
+if exist "%INSTALL_DIR%\app" rmdir /s /q "%INSTALL_DIR%\app"
+xcopy "%SRC_DIR%\app" "%INSTALL_DIR%\app\" /E /I /Y /Q >nul
+if exist "%SRC_DIR%\LICENSE" copy /Y "%SRC_DIR%\LICENSE" "%INSTALL_DIR%\LICENSE" >nul
+if exist "%SRC_DIR%\README.md" copy /Y "%SRC_DIR%\README.md" "%INSTALL_DIR%\README.md" >nul
+copy /Y "%SRC_DIR%\Mica.bat" "%INSTALL_DIR%\Mica.bat" >nul
+copy /Y "%SRC_DIR%\Stop-Mica.bat" "%INSTALL_DIR%\Stop-Mica.bat" >nul
+copy /Y "%SRC_DIR%\Uninstall-Mica.bat" "%INSTALL_DIR%\Uninstall-Mica.bat" >nul
+
+echo [2/4] 准备 Python 独立虚拟环境...
+if not exist "%INSTALL_DIR%\.venv\Scripts\python.exe" (
+    %PY_CMD% -m venv "%INSTALL_DIR%\.venv"
+    if errorlevel 1 (
+        echo [错误] 创建虚拟环境失败。
+        pause
+        exit /b 1
+    )
+)
+
+set "VENV_PY=%INSTALL_DIR%\.venv\Scripts\python.exe"
+echo [3/4] 安装后端运行依赖...
+"%VENV_PY%" -m pip install --upgrade pip >nul 2>nul
+if exist "%SRC_DIR%\wheels" (
+    "%VENV_PY%" -m pip install --no-index --find-links "%SRC_DIR%\wheels" "%INSTALL_DIR%\app\backend"
+    if errorlevel 1 (
+        echo [提示] 离线 wheel 不完整，回退在线安装...
+        "%VENV_PY%" -m pip install "%INSTALL_DIR%\app\backend"
+    )
+) else (
+    "%VENV_PY%" -m pip install "%INSTALL_DIR%\app\backend"
+)
+if errorlevel 1 (
+    echo [错误] 后端依赖安装失败，请检查网络连接或 Python 环境。
+    pause
+    exit /b 1
+)
+
+echo [4/4] 创建桌面与开始菜单快捷方式...
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$s = New-Object -ComObject WScript.Shell; " ^
+  "$lnk1 = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Mica.lnk'; " ^
+  "$sc1 = $s.CreateShortcut($lnk1); $sc1.TargetPath = '%INSTALL_DIR%\Mica.bat'; $sc1.WorkingDirectory = '%INSTALL_DIR%'; $sc1.Save(); " ^
+  "$sm = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Mica'; " ^
+  "New-Item -ItemType Directory -Force -Path $sm | Out-Null; " ^
+  "$sc2 = $s.CreateShortcut((Join-Path $sm 'Mica.lnk')); $sc2.TargetPath = '%INSTALL_DIR%\Mica.bat'; $sc2.WorkingDirectory = '%INSTALL_DIR%'; $sc2.Save();"
+
+echo.
+echo 安装完成！可双击桌面「Mica」快捷方式启动，或直接运行：
+echo   "%INSTALL_DIR%\Mica.bat"
+pause
+BAT
+
+    cat >"$stage/Mica.bat" <<'BAT'
+@echo off
+setlocal EnableExtensions
+
+set "APP_DIR=%~dp0"
+if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"
+set "PORT=%~1"
+if "%PORT%"=="" set "PORT=8961"
+
+set "VENV_PY=%APP_DIR%\.venv\Scripts\python.exe"
+if not exist "%VENV_PY%" (
+    echo [错误] 未找到虚拟环境，请先运行 install.bat 完成安装。
+    pause
+    exit /b 1
+)
+
+set "MICA_DATA_DIR=%APP_DIR%\.data"
+set "MICA_FRONTEND_DIR=%APP_DIR%\app\frontend\build"
+if not exist "%MICA_DATA_DIR%" mkdir "%MICA_DATA_DIR%"
+if not exist "%APP_DIR%\logs" mkdir "%APP_DIR%\logs"
+
+"%VENV_PY%" -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:%PORT%/api/v1/health', timeout=1).read()" >nul 2>nul
+if not errorlevel 1 (
+    start "" "http://127.0.0.1:%PORT%/"
+    exit /b 0
+)
+
+start "Mica Server" /B cmd /c ""%VENV_PY%" -m mica --port %PORT% --open > "%APP_DIR%\logs\mica.log" 2>&1"
+echo Mica 正在后台启动 (http://127.0.0.1:%PORT%/)，日志: "%APP_DIR%\logs\mica.log"
+BAT
+
+    cat >"$stage/Stop-Mica.bat" <<'BAT'
+@echo off
+setlocal EnableExtensions
+set "PORT=%~1"
+if "%PORT%"=="" set "PORT=8961"
+
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'mica(\.__main__|\.main)' -and ($_.CommandLine -match '--port\s+%PORT%' -or '%PORT%' -eq '8961') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+echo 已尝试停止端口 %PORT% 的 Mica 服务。
+BAT
+
+    cat >"$stage/Uninstall-Mica.bat" <<'BAT'
+@echo off
+setlocal EnableExtensions
+
+set "APP_DIR=%~dp0"
+if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"
+
+call "%APP_DIR%\Stop-Mica.bat" >nul 2>nul
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$d = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Mica.lnk'; if (Test-Path $d) { Remove-Item -Force $d }; " ^
+  "$sm = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Mica'; if (Test-Path $sm) { Remove-Item -Recurse -Force $sm }"
+
+if exist "%APP_DIR%\app" rmdir /s /q "%APP_DIR%\app"
+if exist "%APP_DIR%\.venv" rmdir /s /q "%APP_DIR%\.venv"
+echo 已卸载 Mica 程序文件与快捷方式。你的智库数据保留在: "%APP_DIR%\.data"
+pause
+BAT
+
+    cat >"$stage/说明.txt" <<'TXT'
+Mica Windows 安装包
+==================
+
+安装：双击 install.bat（需要目标机已安装 Python 3.12+，安装时勾选 Add to PATH）。
+安装完成后桌面会出现「Mica」快捷方式，双击即可启动并打开浏览器。
+
+本包不含免 Python 的 .exe。如需单文件原生程序，请在 Windows 上安装
+Git Bash 与 PyInstaller 后，于源码目录执行：
+    ./build.sh win32 --native
+PyInstaller 不支持交叉编译，Windows .exe 只能在 Windows 上构建。
+
+卸载：运行 Uninstall-Mica.bat；你的智库数据保留在安装目录的 .data 下。
+TXT
+
+    for f in install.bat Mica.bat Stop-Mica.bat Uninstall-Mica.bat; do
+        to_windows_text "$stage/$f"
+    done
+    to_windows_text "$stage/说明.txt"
+}
+
+write_posix_ctl() {
+    local target_file="$1"
+    local default_data_expr="$2"
+    cat >"$target_file" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_HOME="\${MICA_HOME:-\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd -P)}"
+DATA_DIR="\${MICA_DATA_DIR:-$default_data_expr}"
+FRONTEND_DIR="\${MICA_FRONTEND_DIR:-\$APP_HOME/app/frontend/build}"
+LOG_DIR="\$DATA_DIR/logs"
+PID_FILE="\$LOG_DIR/mica.pid"
+LOG_FILE="\$LOG_DIR/mica.log"
+PORT="\${MICA_PORT:-8961}"
+ACTION="\${1:-start}"
+
+if [[ "\${2:-}" =~ ^[1-9][0-9]{0,4}$ ]]; then
+    PORT="\$2"
+fi
+
+VENV_PY="\$APP_HOME/.venv/bin/python"
+if [[ ! -x "\$VENV_PY" ]]; then
+    VENV_PY="\$(command -v python3 || command -v python)"
+fi
+
+URL="http://127.0.0.1:\${PORT}"
+
+is_healthy() {
+    curl --noproxy '*' --max-time 2 -fsS "\$URL/api/v1/health" 2>/dev/null | grep -q '"app":"mica"'
+}
+
+open_browser() {
+    if command -v open >/dev/null 2>&1; then
+        open "\$URL/" >/dev/null 2>&1 || true
+    elif command -v xdg-open >/dev/null 2>&1; then
+        xdg-open "\$URL/" >/dev/null 2>&1 || true
+    fi
+}
+
+stop_mica() {
+    if [[ -f "\$PID_FILE" ]]; then
+        local pid
+        pid="\$(cat "\$PID_FILE" 2>/dev/null || true)"
+        if [[ -n "\$pid" ]] && kill -0 "\$pid" 2>/dev/null; then
+            kill "\$pid" 2>/dev/null || true
+            for _ in \$(seq 1 15); do
+                kill -0 "\$pid" 2>/dev/null || break
+                sleep 1
+            done
+        fi
+        rm -f "\$PID_FILE"
+    fi
+}
+
+case "\$ACTION" in
+    status)
+        if is_healthy; then
+            curl --noproxy '*' --max-time 2 -fsS "\$URL/api/v1/health" && printf '\n'
+            exit 0
+        fi
+        printf 'Mica 未运行 (%s)\n' "\$URL" >&2
+        exit 1
+        ;;
+    stop)
+        stop_mica
+        printf 'Mica 已停止。\n'
+        ;;
+    open)
+        if is_healthy; then
+            open_browser
+            exit 0
+        fi
+        ;&
+    start)
+        if is_healthy; then
+            printf 'Mica 已在运行: %s/\n' "\$URL"
+            open_browser
+            exit 0
+        fi
+        mkdir -p "\$DATA_DIR" "\$LOG_DIR"
+        export MICA_DATA_DIR="\$DATA_DIR"
+        export MICA_FRONTEND_DIR="\$FRONTEND_DIR"
+        export PYTHONPATH="\$APP_HOME/app/backend\${PYTHONPATH:+:\$PYTHONPATH}"
+        nohup "\$VENV_PY" -m mica --host 127.0.0.1 --port "\$PORT" --open >"\$LOG_FILE" 2>&1 &
+        echo \$! >"\$PID_FILE"
+        for _ in \$(seq 1 20); do
+            if is_healthy; then
+                printf 'Mica 已启动: %s/\n数据目录: %s\n日志文件: %s\n' "\$URL" "\$DATA_DIR" "\$LOG_FILE"
+                exit 0
+            fi
+            sleep 1
+        done
+        printf 'Mica 启动超时，请检查日志: %s\n' "\$LOG_FILE" >&2
+        tail -n 20 "\$LOG_FILE" >&2 || true
+        exit 1
+        ;;
+    *)
+        printf '用法: %s [start|stop|status|open] [PORT]\n' "\$0" >&2
+        exit 1
+        ;;
+esac
+EOF
+    chmod +x "$target_file"
+}
+
+write_linux_installer() {
+    local stage="$1"
+    write_posix_ctl "$stage/mica.sh" '$APP_HOME/.data'
+
+    cat >"$stage/install.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+
+SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+PREFIX="${HOME}/.local/share/mica"
+BIN_DIR="${HOME}/.local/bin"
+
+for arg in "$@"; do
+    case "$arg" in
+        --prefix=*) PREFIX="${arg#*=}" ;;
+        --bin-dir=*) BIN_DIR="${arg#*=}" ;;
+        -h|--help)
+            printf '用法: ./install.sh [--prefix=DIR] [--bin-dir=DIR]\n'
+            exit 0
+            ;;
+    esac
+done
+
+PY="$(command -v python3 || command -v python || true)"
+if [[ -z "$PY" ]] || ! "$PY" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)'; then
+    printf '错误: 需要 Python 3.12 及以上版本。\n' >&2
+    exit 1
+fi
+
+mkdir -p "$PREFIX" "$PREFIX/.data" "$BIN_DIR"
+rm -rf "$PREFIX/app"
+cp -R "$SRC_DIR/app" "$PREFIX/app"
+cp "$SRC_DIR/mica.sh" "$PREFIX/mica.sh"
+chmod +x "$PREFIX/mica.sh"
+[[ -f "$SRC_DIR/LICENSE" ]] && cp "$SRC_DIR/LICENSE" "$PREFIX/LICENSE"
+[[ -f "$SRC_DIR/README.md" ]] && cp "$SRC_DIR/README.md" "$PREFIX/README.md"
+
+if [[ ! -x "$PREFIX/.venv/bin/python" ]]; then
+    "$PY" -m venv "$PREFIX/.venv"
+fi
+
+if [[ -d "$SRC_DIR/wheels" ]]; then
+    "$PREFIX/.venv/bin/pip" install --no-index --find-links "$SRC_DIR/wheels" "$PREFIX/app/backend" || \
+        "$PREFIX/.venv/bin/pip" install "$PREFIX/app/backend"
+else
+    "$PREFIX/.venv/bin/pip" install "$PREFIX/app/backend"
+fi
+
+cat >"$BIN_DIR/mica" <<EOF
+#!/usr/bin/env bash
+export MICA_HOME="$PREFIX"
+exec "$PREFIX/mica.sh" "\$@"
+EOF
+chmod +x "$BIN_DIR/mica"
+
+APP_MENU_DIR="${HOME}/.local/share/applications"
+mkdir -p "$APP_MENU_DIR"
+cat >"$APP_MENU_DIR/mica.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Mica
+Comment=Personal AI Knowledge Workspace
+Exec=$BIN_DIR/mica open
+Terminal=false
+Categories=Utility;Office;
+EOF
+
+printf 'Linux 安装完成！\n启动命令: %s/mica start\n数据目录: %s/.data\n' "$BIN_DIR" "$PREFIX"
+SH
+    chmod +x "$stage/install.sh"
+}
+
+write_macos_installer() {
+    local stage="$1"
+    write_posix_ctl "$stage/mica.sh" '${HOME}/Library/Application Support/Mica/.data'
+
+    cat >"$stage/install.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+
+SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+APP_BUNDLE="${HOME}/Applications/Mica.app"
+RESOURCES_DIR="$APP_BUNDLE/Contents/Resources"
+MACOS_DIR="$APP_BUNDLE/Contents/MacOS"
+DATA_DIR="${HOME}/Library/Application Support/Mica/.data"
+
+PY="$(command -v python3 || command -v python || true)"
+if [[ -z "$PY" ]] || ! "$PY" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)'; then
+    printf '错误: 需要 Python 3.12 及以上版本（推荐 brew install python@3.12）。\n' >&2
+    exit 1
+fi
+
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$DATA_DIR"
+rm -rf "$RESOURCES_DIR/app"
+cp -R "$SRC_DIR/app" "$RESOURCES_DIR/app"
+cp "$SRC_DIR/mica.sh" "$RESOURCES_DIR/mica.sh"
+chmod +x "$RESOURCES_DIR/mica.sh"
+[[ -f "$SRC_DIR/LICENSE" ]] && cp "$SRC_DIR/LICENSE" "$RESOURCES_DIR/LICENSE"
+[[ -f "$SRC_DIR/README.md" ]] && cp "$SRC_DIR/README.md" "$RESOURCES_DIR/README.md"
+
+if [[ ! -x "$RESOURCES_DIR/.venv/bin/python" ]]; then
+    "$PY" -m venv "$RESOURCES_DIR/.venv"
+fi
+
+if [[ -d "$SRC_DIR/wheels" ]]; then
+    "$RESOURCES_DIR/.venv/bin/pip" install --no-index --find-links "$SRC_DIR/wheels" "$RESOURCES_DIR/app/backend" || \
+        "$RESOURCES_DIR/.venv/bin/pip" install "$RESOURCES_DIR/app/backend"
+else
+    "$RESOURCES_DIR/.venv/bin/pip" install "$RESOURCES_DIR/app/backend"
+fi
+
+cat >"$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>Mica</string>
+  <key>CFBundleDisplayName</key>
+  <string>Mica</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.sourceastra.mica</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleExecutable</key>
+  <string>Mica</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>12.0</string>
+</dict>
+</plist>
+PLIST
+
+cat >"$MACOS_DIR/Mica" <<EOF
+#!/usr/bin/env bash
+export MICA_HOME="$RESOURCES_DIR"
+export MICA_DATA_DIR="$DATA_DIR"
+exec "$RESOURCES_DIR/mica.sh" open
+EOF
+chmod +x "$MACOS_DIR/Mica"
+
+cat >"$MACOS_DIR/mica-ctl" <<EOF
+#!/usr/bin/env bash
+export MICA_HOME="$RESOURCES_DIR"
+export MICA_DATA_DIR="$DATA_DIR"
+exec "$RESOURCES_DIR/mica.sh" "\$@"
+EOF
+chmod +x "$MACOS_DIR/mica-ctl"
+
+printf 'macOS 应用安装完成！\n可在访达打开: %s\n数据目录: %s\n' "$APP_BUNDLE" "$DATA_DIR"
+SH
+    chmod +x "$stage/install.sh"
+}
+
+package_platform() {
+    local platform_key="$1"
+    local pkg_name="mica-${VERSION}-${platform_key}"
+    local stage_root
+    stage_root="$(mktemp -d "$DIST_DIR/.stage-${platform_key}.XXXXXX")"
+    local stage="$stage_root/$pkg_name"
+    mkdir -p "$stage"
+
+    printf '==> 打包 %s (%s)...\n' "$platform_key" "$pkg_name"
+    copy_app_payload "$stage"
+    download_wheels "$platform_key" "$stage/wheels"
+
+    case "$platform_key" in
+        win32)
+            write_win32_scripts "$stage"
+            local out_zip="$DIST_DIR/${pkg_name}.zip"
+            rm -f "$out_zip"
+            "$PYTHON_BIN" - "$stage_root" "$pkg_name" "$out_zip" <<'PY'
+import pathlib, sys, zipfile
+root = pathlib.Path(sys.argv[1])
+pkg = pathlib.Path(sys.argv[2])
+out = pathlib.Path(sys.argv[3])
+base = root / pkg
+with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for item in sorted(base.rglob("*")):
+        if item.is_file():
+            zf.write(item, str(pathlib.Path(pkg) / item.relative_to(base)))
+PY
+            printf '  -> 已生成 %s\n' "$out_zip"
+            ;;
+        linux)
+            write_linux_installer "$stage"
+            local out_tar="$DIST_DIR/${pkg_name}.tar.gz"
+            rm -f "$out_tar"
+            tar -C "$stage_root" -czf "$out_tar" "$pkg_name"
+            printf '  -> 已生成 %s\n' "$out_tar"
+            ;;
+        macos)
+            write_macos_installer "$stage"
+            local out_tar="$DIST_DIR/${pkg_name}.tar.gz"
+            rm -f "$out_tar"
+            tar -C "$stage_root" -czf "$out_tar" "$pkg_name"
+            printf '  -> 已生成 %s\n' "$out_tar"
+            ;;
+    esac
+
+    rm -rf "$stage_root"
+}
+
+build_native() {
+    if ! "$PYTHON_BIN" -m PyInstaller --version >/dev/null 2>&1; then
+        printf '[提示] 当前环境未安装 PyInstaller，跳过 --native 原生二进制打包（可执行 pip install pyinstaller 后重试）。\n'
+        return
+    fi
+    local host_os
+    host_os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+    case "$host_os" in
+        mingw*|msys*|cygwin*) host_os="win32" ;;
+        darwin*) host_os="macos" ;;
+        linux*) host_os="linux" ;;
+    esac
+    local native_dir="$DIST_DIR/native"
+    local work_dir="$native_dir/.work"
+    mkdir -p "$native_dir" "$work_dir"
+    local sep=":"
+    [[ "$host_os" == "win32" ]] && sep=";"
+
+    printf '==> 使用 PyInstaller 构建当前宿主 (%s) 原生可执行包...\n' "$host_os"
+    "$PYTHON_BIN" -m PyInstaller \
+        --noconfirm \
+        --clean \
+        --name "mica-${VERSION}-${host_os}" \
+        --distpath "$native_dir" \
+        --workpath "$work_dir" \
+        --specpath "$work_dir" \
+        --paths "$BACKEND_DIR" \
+        --add-data "${FRONTEND_DIST}${sep}frontend/build" \
+        --collect-data tzdata \
+        --hidden-import uvicorn.logging \
+        --hidden-import uvicorn.loops.auto \
+        --hidden-import uvicorn.protocols.http.auto \
+        "$BACKEND_DIR/mica/__main__.py"
+    rm -rf "$work_dir"
+    printf '  -> 已生成原生目录应用: %s/mica-%s-%s\n' "$native_dir" "$VERSION" "$host_os"
+}
+
+mkdir -p "$DIST_DIR"
+build_frontend
+
+case "$TARGET" in
+    all)
+        package_platform linux
+        package_platform win32
+        package_platform macos
+        ;;
+    linux|win32|macos)
+        package_platform "$TARGET"
+        ;;
+esac
+
+if [[ "$NATIVE" == true ]]; then
+    build_native
+fi
+
+printf '构建完成，产物位于 %s\n' "$DIST_DIR"

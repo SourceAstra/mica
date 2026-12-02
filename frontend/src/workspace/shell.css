@@ -416,6 +416,10 @@
     gap: 6px;
   }
 
+  .workspace-page-actions {
+    max-width: 100%;
+  }
+
   .workspace-app .workspace-tabs-line button {
     min-height: 40px;
     padding-inline: 6px;

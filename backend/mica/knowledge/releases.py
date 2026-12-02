@@ -408,6 +408,8 @@ class KnowledgeStore:
             verification_scope="structured_excerpt_with_gate",
             trust_tier=trust_tier,
         )
+        if item.get("topics"):
+            entry["topics"] = item["topics"]
 
         same = (
             previous is not None
@@ -1065,24 +1067,32 @@ class KnowledgeStore:
             next_after=rows[-1]["seq"] if rows else after,
         )
 
-    def get(self, page_id: str) -> dict[str, Any]:
+    def get(self, page_id: str, *, revision_id: str | None = None) -> dict[str, Any]:
         with self.workspace.connection() as db:
             db.execute("BEGIN")
-            row = self._current(db, page_id)
-            history = [
-                self._read_entry(r)
-                for r in db.execute(
-                    "SELECT * FROM knowledge_revisions WHERE page_id=? ORDER BY seq DESC",
-                    (page_id,),
-                )
-            ]
+            rows = db.execute(
+                "SELECT * FROM knowledge_revisions WHERE page_id=? ORDER BY seq DESC",
+                (page_id,),
+            ).fetchall()
+            row = (
+                next((r for r in rows if r["revision_id"] == revision_id), None)
+                if revision_id
+                else self._current(db, page_id)
+            )
+            if row is None:
+                raise WorkspaceError("指定知识版本不存在", 404)
             entry = self._read_entry(row)
-            sid = entry.get("source_item_id") or ""
-            topics_map = catalog.load_item_topics_map(db, [sid]) if sid else {}
-        entry["topics"] = catalog.merge_topics(
-            entry.get("domain") or "",
-            [*(entry.get("topics") or []), *(topics_map.get(sid) or [])],
-        )
+            history = [
+                dict(entry) if r["revision_id"] == row["revision_id"] else self._read_entry(r)
+                for r in rows
+            ]
+            if not revision_id:
+                sid = entry.get("source_item_id") or ""
+                topics_map = catalog.load_item_topics_map(db, [sid]) if sid else {}
+                entry["topics"] = catalog.merge_topics(
+                    entry.get("domain") or "",
+                    [*(entry.get("topics") or []), *(topics_map.get(sid) or [])],
+                )
         markdown = (
             "来源已撤回或证据失效，原文已停止提供。"
             if entry.get("evidence_status") == "unavailable"

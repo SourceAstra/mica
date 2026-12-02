@@ -15,9 +15,11 @@ import {
   evaluationToSignalVerdict,
   ratingMeta,
 } from "./EvaluationBadge";
+import type { EvaluateResponse } from "./EvaluationBadge";
 import { TechnicalReadingAction } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
-import { formatShortDayChip } from "./discoveryDisplay";
+import { KeepTopicsModal } from "./TopicTagsModal";
+import { formatPublishedDate, formatShortDayChip } from "./discoveryDisplay";
 import { libraryLocation } from "./routes";
 import type { SignalCluster } from "./types";
 
@@ -50,12 +52,14 @@ export function SignalCard({
   const [verdict, setVerdict] = useState(signal.user_verdict);
   const [evalState, setEvalState] = useState(signal.evaluation ?? null);
   const [kept, setKept] = useState<{ itemId: string; pageId?: string } | null>(null);
+  const [pickingTopics, setPickingTopics] = useState(false);
   const [localError, setLocalError] = useState("");
   const [dragX, setDragX] = useState(0);
   const [dragging, setDragging] = useState(false);
   const breakdownId = useId();
   const paper = signal.paper;
   const primarySource = signal.members.find((member) => member.is_primary === 1) || signal.members[0];
+  const paperSource = paper && signal.members.find((member) => member.candidate_id === paper.candidate_id);
   const keptItemId = signal.kept_item_id || kept?.itemId;
   const canSwipeKeep = !paper && !keptItemId;
 
@@ -73,19 +77,22 @@ export function SignalCard({
     locked: "x" | "y" | null;
   } | null>(null);
 
-  const handleKeep = async () => {
+  const openKeep = () => {
     if (busy || !canSwipeKeep) return;
+    setPickingTopics(true);
+  };
+
+  const handleKeep = async (topics: string[]) => {
     setBusy("keep");
     setLocalError("");
     try {
       const res = await api<{ item: { id: string }; knowledge_page?: { id: string } }>(
         `/signals/${encodeURIComponent(signal.id)}/keep`,
-        { method: "POST", body: JSON.stringify({ request_id: crypto.randomUUID() }) },
+        { method: "POST", body: JSON.stringify({ topics }) },
       );
       setKept({ itemId: res.item.id, pageId: res.knowledge_page?.id });
+      setPickingTopics(false);
       onKept("snapshot");
-    } catch (e) {
-      setLocalError(message(e));
     } finally {
       setBusy("");
     }
@@ -158,7 +165,7 @@ export function SignalCard({
     setDragX(0);
     if (t?.locked !== "x") return;
     if (dragX >= SWIPE_THRESHOLD) {
-      void handleKeep();
+      openKeep();
     } else if (dragX <= -SWIPE_THRESHOLD) {
       void handleFeedback("irrelevant");
     }
@@ -168,6 +175,25 @@ export function SignalCard({
   const breakdown = signal.score_breakdown;
   const hasBreakdown = typeof breakdown?.quality === "number";
   const collectedDay = signal.latest_seen_day && signal.is_today_new === false ? signal.latest_seen_day : null;
+  const rawPublishedAt =
+    primarySource?.published_at ||
+    signal.members.find((member) => member.published_at)?.published_at ||
+    null;
+  const published = formatPublishedDate(rawPublishedAt);
+
+  const handleEvaluated = (res: EvaluateResponse) => {
+    setEvalState(res.evaluation);
+    setVerdict(evaluationToSignalVerdict(res.evaluation.rating, res.evaluation.reason));
+    if (res.dismissed && onDismissed) {
+      onDismissed(signal, res.effect, res.taste_revision ?? undefined);
+    } else {
+      onFeedback(
+        ratingMeta(res.evaluation.rating).shortLabel,
+        res.effect,
+        res.taste_revision ?? undefined,
+      );
+    }
+  };
 
   return (
     <div
@@ -186,7 +212,7 @@ export function SignalCard({
           {dragX > 0 ? (
             <div className="v5-swipe-bg-keep" style={{ width: "100%", height: "100%" }}>
               <Check size={18} />
-              {dragX >= SWIPE_THRESHOLD ? "松手收入智库（L2）" : "右滑收入智库"}
+              {dragX >= SWIPE_THRESHOLD ? "松手选择专题" : "右滑收入智库"}
             </div>
           ) : (
             <div className="v5-swipe-bg-drop" style={{ width: "100%", height: "100%", justifyContent: "flex-end" }}>
@@ -211,19 +237,7 @@ export function SignalCard({
               evaluation={evalState}
               size="sm"
               align="right"
-              onEvaluated={(res) => {
-                setEvalState(res.evaluation);
-                setVerdict(evaluationToSignalVerdict(res.evaluation.rating, res.evaluation.reason));
-                if (res.evaluation.rating === "no_value" && onDismissed) {
-                  onDismissed(signal, res.effect, res.taste_revision ?? undefined);
-                } else {
-                  onFeedback(
-                    ratingMeta(res.evaluation.rating).shortLabel,
-                    res.effect,
-                    res.taste_revision ?? undefined,
-                  );
-                }
-              }}
+              onEvaluated={handleEvaluated}
             />
             {hasBreakdown ? (
               <button
@@ -249,6 +263,11 @@ export function SignalCard({
             {signal.knowledge_delta === "data_update" && <span>数据更新</span>}
             {signal.is_exploration && <span>跨界探索</span>}
             {signal.topic_branch && <span>{signal.topic_branch}</span>}
+            {published && (
+              <time className="v5-tabular" dateTime={published.iso} title={`原文发表时间：${published.raw}`}>
+                发表于 {published.label}
+              </time>
+            )}
             {collectedDay && <time dateTime={collectedDay}>收录于 {formatShortDayChip(collectedDay)}</time>}
             {signal.members.map((member) => (
               <a key={member.candidate_id} href={member.url} target="_blank" rel="noreferrer" className="v5-signal-source" title="打开来源原文">
@@ -293,15 +312,32 @@ export function SignalCard({
 
         <footer className="v5-signal-foot">
           <div className="v5-actions-left">
-            {primarySource && <TechnicalReadingAction targetType="candidate" targetId={primarySource.candidate_id} />}
+            {primarySource && (
+              <TechnicalReadingAction
+                targetType="candidate"
+                targetId={primarySource.candidate_id}
+                articles={signal.members.map((member) => ({
+                  id: member.candidate_id,
+                  title: member.title,
+                }))}
+                onEvaluated={handleEvaluated}
+              />
+            )}
             {paper ? (
-              <DiscoveryPaperActions key={paper.candidate_id} paper={paper} disabled={Boolean(busy)} onSaved={() => onKept("paper")} />
+              <DiscoveryPaperActions
+                key={paper.candidate_id}
+                paper={paper}
+                title={paperSource?.title || signal.title}
+                suggestedTopic={signal.domain}
+                disabled={Boolean(busy)}
+                onSaved={() => onKept("paper")}
+              />
             ) : keptItemId ? (
               <a className="v5-btn soft" href={kept?.pageId ? libraryLocation("knowledge", kept.pageId) : libraryLocation("materials", keptItemId)}>
                 <Check size={14} aria-hidden="true" /> 已收入智库
               </a>
             ) : (
-              <button type="button" className="v5-btn" disabled={busy !== ""} onClick={handleKeep}>
+              <button type="button" className="v5-btn" disabled={busy !== ""} onClick={openKeep}>
                 <Bookmark size={14} aria-hidden="true" />
                 {busy === "keep" ? "正在锚定入库…" : "收入智库"}
               </button>
@@ -346,6 +382,14 @@ export function SignalCard({
           </div>
         </footer>
       </article>
+      {pickingTopics && (
+        <KeepTopicsModal
+          title={signal.title}
+          suggestedTopic={signal.domain}
+          onClose={() => setPickingTopics(false)}
+          onConfirm={handleKeep}
+        />
+      )}
     </div>
   );
 }

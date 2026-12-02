@@ -593,7 +593,7 @@ class UsageStore:
                     cids.extend(
                         r[0]
                         for r in db.execute(
-                            "SELECT DISTINCT cluster_id FROM signal_cluster_members WHERE candidate_id=?",
+                            "SELECT DISTINCT cluster_id FROM signal_cluster_members WHERE candidate_id=? AND is_primary=1",
                             (cand_id,),
                         ).fetchall()
                     )
@@ -661,16 +661,7 @@ class UsageStore:
                 signal_type = str(score.get("signal_type") or brief.get("signal_type") or "").strip()
                 concepts = [str(x).strip() for x in (brief.get("concepts") or []) if str(x).strip()]
                 cluster_ids = _find_clusters_for_candidate(candidate_id, url)
-                if not item_id and cluster_ids and "signal_clusters" in tables:
-                    ph = ",".join("?" for _ in cluster_ids)
-                    sc_kept = db.execute(
-                        f"SELECT kept_item_id FROM signal_clusters WHERE id IN ({ph}) AND kept_item_id IS NOT NULL LIMIT 1",
-                        cluster_ids,
-                    ).fetchone()
-                    if sc_kept:
-                        item_id = str(sc_kept["kept_item_id"])
-                if not item_id:
-                    item_id = _find_item_for_candidate(candidate_id, url)
+                item_id = _find_item_for_candidate(candidate_id, url)
 
             elif target_type == "signal_cluster":
                 if "signal_clusters" not in tables:
@@ -876,14 +867,19 @@ class UsageStore:
                 """SELECT verdict, reason FROM feedback_records
                    WHERE article_key=? AND actor='user' AND revoked_at IS NULL
                      AND verdict IN ('high_value','medium_value','no_value','useful','irrelevant','known','too_shallow')
-                   ORDER BY at DESC, id DESC LIMIT 1""",
+                   ORDER BY verdict IN ('known','too_shallow'), at DESC, id DESC LIMIT 1""",
                 (article_key,),
             ).fetchone()
-            previous_verdict = (prev_fb["verdict"] if prev_fb else None) or previous_rating
+            if prev_fb and prev_fb["verdict"] in ("known", "too_shallow"):
+                # 旧版曾用一般价值行承载深度反馈，实时画像并未加过一般价值权重。
+                if previous_rating == "medium_value":
+                    previous_rating = None
+                prev_fb = None
+            previous_verdict = prev_fb["verdict"] if prev_fb else previous_rating
             previous_fb_reason = (prev_fb["reason"] if prev_fb else "") or previous_reason
 
             had_unrated_keep = False
-            if previous_rating is None and visibility == "public_source":
+            if existing is None and visibility == "public_source":
                 rel_ids = [
                     x
                     for x in dict.fromkeys(
@@ -949,7 +945,7 @@ class UsageStore:
             db.execute(
                 """UPDATE feedback_records SET revoked_at=?, updated_at=?
                    WHERE article_key=? AND actor='user'
-                     AND verdict IN ('high_value','medium_value','no_value','useful','irrelevant','known','too_shallow')
+                     AND verdict IN ('high_value','medium_value','no_value','useful','irrelevant')
                      AND revoked_at IS NULL""",
                 (ts, ts, article_key),
             )
@@ -1011,6 +1007,42 @@ class UsageStore:
                 "identity": identity,
             }
 
+    def save_depth_feedback(self, cluster_id: str, *, verdict: str, reason: str, release_id: str) -> dict[str, Any]:
+        with self.workspace.connection(write=True) as db:
+            identity = self.resolve_article_identity("signal_cluster", cluster_id, connection=db)
+            article_key = identity["article_key"]
+            previous = db.execute(
+                """SELECT verdict, reason FROM feedback_records
+                   WHERE article_key=? AND actor='user' AND revoked_at IS NULL
+                     AND verdict IN ('known','too_shallow') ORDER BY at DESC, id DESC LIMIT 1""",
+                (article_key,),
+            ).fetchone()
+            ts = _now()
+            db.execute(
+                """UPDATE feedback_records SET revoked_at=?, updated_at=?
+                   WHERE article_key=? AND actor='user' AND revoked_at IS NULL
+                     AND verdict IN ('known','too_shallow')""",
+                (ts, ts, article_key),
+            )
+            evidence = self.feedback_evidence(db, "signal_cluster", cluster_id)
+            if evidence:
+                evidence.update(
+                    signal_type=identity["signal_type"],
+                    topic_branch=identity["topic_branch"],
+                    concepts=identity["concepts"],
+                )
+            self.record_feedback(
+                target_type="signal_cluster", target_id=cluster_id, verdict=verdict, reason=reason,
+                release_id=release_id, evidence=evidence, visibility=identity["visibility"],
+                article_key=article_key, connection=db,
+            )
+            return {
+                "identity": identity,
+                "evaluation": self._reading_evaluation(db, article_key),
+                "previous_verdict": previous["verdict"] if previous else None,
+                "previous_reason": previous["reason"] if previous else "",
+            }
+
     def mark_evaluation_taste_applied(self, article_key: str) -> None:
         with self.workspace.connection(write=True) as db:
             db.execute(
@@ -1061,14 +1093,15 @@ class UsageStore:
         try:
             with self.workspace.connection() as db:
                 identity = self.resolve_article_identity(target_type, target_id, connection=db)
-                row = db.execute(
-                    "SELECT * FROM reading_evaluations WHERE article_key=?",
-                    (identity["article_key"],),
-                ).fetchone()
+                return self._reading_evaluation(db, identity["article_key"])
         except WorkspaceError as exc:
             if exc.status == 404:
                 return None
             raise
+
+    @staticmethod
+    def _reading_evaluation(db: Any, article_key: str) -> dict[str, Any] | None:
+        row = db.execute("SELECT * FROM reading_evaluations WHERE article_key=?", (article_key,)).fetchone()
         if row is None:
             return None
         return {

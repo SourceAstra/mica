@@ -11,7 +11,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { api, date, kinds, message } from "./api";
-import { formatRelativeDay } from "./discoveryDisplay";
+import { formatPublishedDate, formatRelativeDay } from "./discoveryDisplay";
 import { SignalCard } from "./SignalCard";
 import type {
   ColumnSubtopic,
@@ -200,13 +200,20 @@ export function TodayView({
       briefing.synthesis,
       "",
       "## 高价值信息",
-      ...signals.flatMap((s, idx) => [
-        `### ${idx + 1}. ${s.title}（价值分 ${s.score}）`,
-        `- **Why You**：${s.why_you}`,
-        `- **核心增量**：${s.summary}`,
-        ...s.members.map((m) => `- 一手来源：[${m.source_title}](${m.url})`),
-        "",
-      ]),
+      ...signals.flatMap((s, idx) => {
+        const primary = s.members.find((m) => m.is_primary === 1) || s.members[0];
+        const pub = formatPublishedDate(
+          primary?.published_at || s.members.find((m) => m.published_at)?.published_at,
+        );
+        return [
+          `### ${idx + 1}. ${s.title}（价值分 ${s.score}）`,
+          ...(pub ? [`- **发表日期**：${pub.label}`] : []),
+          `- **Why You**：${s.why_you}`,
+          `- **核心增量**：${s.summary}`,
+          ...s.members.map((m) => `- 一手来源：[${m.source_title}](${m.url})`),
+          "",
+        ];
+      }),
     ];
     const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
     const url = URL.createObjectURL(blob);

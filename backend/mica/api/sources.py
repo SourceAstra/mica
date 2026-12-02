@@ -7,7 +7,7 @@ from starlette.routing import Route
 from mica.knowledge.catalog import list_catalog_domains, match_catalog_for_domains
 from mica.knowledge.discovery_papers import DiscoveryPapers, paper_state
 from mica.knowledge.workspace import WorkspaceError
-from .workspace import _field, _object_body, _offset, _source_text
+from .workspace import _field, _object_body, _offset, _optional_topics, _source_text
 
 
 async def catalog_domains(_request: Request) -> JSONResponse:
@@ -42,6 +42,15 @@ async def recommend_sources(request: Request) -> JSONResponse:
     return JSONResponse(await run_in_threadpool(
         request.app.state.discovery.recommend, request.state.active_profile["profile"]
     ))
+
+
+async def dismiss_source_recommendations(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    keep_urls = body.get("keep_urls", [])
+    if not isinstance(keep_urls, list) or any(not isinstance(url, str) for url in keep_urls):
+        raise WorkspaceError("保留来源列表无效", 422)
+    result = await run_in_threadpool(request.app.state.discovery.dismiss_recommendations, keep_urls)
+    return JSONResponse(result)
 
 
 async def discovery_candidates(request: Request) -> JSONResponse:
@@ -82,11 +91,13 @@ async def discovery_paper_pdf(request: Request) -> Response:
 
 
 async def keep_discovery_paper(request: Request) -> JSONResponse:
-    await _object_body(request)
+    topics = _optional_topics(await _object_body(request))
     papers = DiscoveryPapers(request.app.state.workspace)
     async with request.app.state.upload_slot:
         paper = await run_in_threadpool(papers.read_download, request.path_params["candidate_id"])
         if paper.item_id:
+            if topics is not None:
+                await run_in_threadpool(papers.workspace.update_item_topics, paper.item_id, topics=topics)
             return JSONResponse(paper_state(paper.candidate_id, paper.source_hash, paper.item_id))
         sources = request.app.state.reading_sources
         candidate = await run_in_threadpool(sources.candidate, paper.candidate_id)
@@ -101,7 +112,7 @@ async def keep_discovery_paper(request: Request) -> JSONResponse:
             if source:
                 sources.link_item(db, item, source)
 
-        result = await run_in_threadpool(papers.keep, paper, text, on_imported=link_reading)
+        result = await run_in_threadpool(papers.keep, paper, text, topics=topics, on_imported=link_reading)
         await run_in_threadpool(request.app.state.usage.record_candidate_kept, paper.candidate_id,
                                 material_revision=candidate.material_revision)
         return JSONResponse(result)
@@ -182,13 +193,13 @@ async def run_deep_intel(request: Request) -> JSONResponse:
 
 
 async def keep_deep_intel(request: Request) -> JSONResponse:
-    await _object_body(request)
+    topics = _optional_topics(await _object_body(request))
     finding_id = request.path_params["finding_id"]
     res = await run_in_threadpool(
-        request.app.state.deep_intel.keep_finding, finding_id
+        request.app.state.deep_intel.keep_finding, finding_id, topics=topics
     )
     item = res.get("item") or {}
-    domain = str(item.get("domain") or "")
+    domain = str(res.get("domain") or "")
     title = str(item.get("title") or "")
     summary = str(item.get("excerpt") or item.get("summary") or "")
     await run_in_threadpool(
@@ -284,6 +295,7 @@ async def sources(request: Request) -> JSONResponse:
         adapter=_field(body, "adapter") or "rss",
         locked=body.get("locked") is True,
         keywords=body.get("keywords"),
+        profile_query=body.get("profile_query") is True,
     )
     return JSONResponse({"source": source})
 
@@ -366,6 +378,7 @@ async def candidates(request: Request) -> JSONResponse:
 
 async def keep_candidate(request: Request) -> JSONResponse:
     body = await _object_body(request)
+    topics = _optional_topics(body)
     source_id = request.path_params["source_id"]
     candidate_id = request.path_params["candidate_id"]
     candidate = await run_in_threadpool(request.app.state.reading_sources.candidate, candidate_id)
@@ -375,17 +388,20 @@ async def keep_candidate(request: Request) -> JSONResponse:
             source_id,
             candidate_id,
             request_id=_field(body, "request_id"),
+            topics=topics,
+            article_only=_field(body, "scope") == "article",
         )
     else:
         item = await run_in_threadpool(
             request.app.state.sources.keep,
             source_id,
             candidate_id,
+            topics=topics,
         )
         result = {"item": item}
-    await run_in_threadpool(
-        request.app.state.reading_sources.link_kept_item, "candidate", candidate_id, result["item"]
-    )
+    link_type = "signal_cluster" if result.get("cluster_id") else "candidate"
+    await run_in_threadpool(request.app.state.reading_sources.link_kept_item, link_type,
+                            result.get("cluster_id") or candidate_id, result["item"])
     reading_id = result.pop("reading_candidate_id", candidate_id)
     reading_revision = result.pop("reading_material_revision", candidate.material_revision)
     if not result.get("already_kept") and reading_id:
@@ -480,6 +496,7 @@ def source_routes() -> list[Route]:
         Route(f"{prefix}/health", sources_health, methods=["GET"]),
         Route(prefix, sources, methods=["GET", "POST"]),
         Route(f"{prefix}/recommend", recommend_sources, methods=["POST"]),
+        Route(f"{prefix}/recommend/dismiss", dismiss_source_recommendations, methods=["POST"]),
         Route(f"{prefix}/{{source_id}}", source_item, methods=["PATCH", "DELETE"]),
     ]
     for action in ("sample", "enable", "pause", "collect", "lock"):
