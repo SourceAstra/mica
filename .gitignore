@@ -48,3 +48,16 @@ frontend/build.prev-*/
 # 原始宣传视频源片（仅本机保存，仓库只放压缩 web 版）
 docs/screenshots/mica-promo-zh.mp4
 docs/screenshots/mica-promo-en.mp4
+
+# 本地工作截图（未引用不入库；引用时按需移出并提交）
+docs/screenshots/05-onboarding-persona.png
+docs/screenshots/06-auto-sources.png
+docs/screenshots/07-collection-sources.png
+docs/screenshots/08-signal-triage.png
+docs/screenshots/09-knowledge-vault.png
+docs/screenshots/10-studio-448g-create.png
+docs/screenshots/11-studio-448g-figures.png
+docs/screenshots/12-studio-448g-ppt.png
+docs/screenshots/13-studio-448g-publish.png
+docs/screenshots/14-mcp-and-privacy.png
+docs/screenshots/15-model-routing-budget.png
