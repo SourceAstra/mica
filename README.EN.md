@@ -15,6 +15,9 @@
   <a href="#connect-to-cursor--claude-mcp">MCP Setup</a>
 </p>
 
+> **"Known ≠ Not Interested" · "AI Summaries Without Line Numbers Are Just New Noise" · "Your Private Docs Shouldn't Train Cloud Chats"**  
+> A 100% local-first Personal AI Think Tank — zero Docker, single-machine SQLite, and **< $0.01/day** in LLM screening costs.
+
 ---
 
 ## Why Not RSS + Obsidian + ChatGPT?
@@ -28,10 +31,11 @@ If you are an engineer, researcher, or technical writer, your current workflow p
 | Saved articles rot in folders; when writing an RFC, you still hunt for primary sources from scratch | One-click ingestion fetches full text and **anchors exact start/end line numbers** for every citation |
 | Generic AI forgets your context—and you can't leak internal specs or private benchmarks to cloud chats | **Runs locally on SQLite; `local_only` files never leave your machine**, exposed via native MCP to Cursor & Claude |
 
+<!-- Tip: Replace with a 15-second silent looping MP4 (drag-and-drop into GitHub) for maximum Star conversion -->
 <p align="center">
   <img src="docs/screenshots/01-today.png" alt="Mica Daily Briefing: cross-source synthesis, 5-factor score breakdown, knowledge conflict alert, and question probes" width="100%" />
   <br />
-  <sub>Daily Briefing (live dual-domain demo): 148 raw updates distilled into 3 high-signal cards—with cross-source synthesis, explainable 5-factor score breakdown, vault conflict diff, and active question probes.</sub>
+  <sub>148 overnight updates → 3 high-signal cards by morning: Card #2 flags a new paper contradicting your saved vault note (rev.02) and immediately alerts the affected draft in Studio.</sub>
 </p>
 
 ---
@@ -86,9 +90,11 @@ flowchart LR
 
 ## Minimalist Local-First Stack: Zero Docker, Zero Lock-In, Zero Data Leaks
 
-| Zero Heavy Dependencies | Physical Privacy Boundary (P01) | Task-Routed Model Pool |
+| Zero Heavy Dependencies | Physical Privacy Boundary (P01) | Task-Routed Pool · < $0.01/day |
 | :--- | :--- | :--- |
-| Powered by local **SQLite WAL + SHA-256 object store**. **No Docker, no external vector DB, no Redis.** Runs deterministically even without an LLM key. | Internal docs, benchmarks, and private constraints are tagged `local_only`, stay inside `workspace-data/`, and never reach public LLMs or search APIs. | Route screening to fast models and reading/Studio to flagship or local Ollama models, with daily budget caps and transparent token ledgers. |
+| Powered by local **SQLite WAL + SHA-256 object store**. **No Docker, no external vector DB, no Redis.** Runs deterministically even without an LLM key. | Internal docs, benchmarks, and private constraints are tagged `local_only`, stay inside `workspace-data/`, and never reach public LLMs or search APIs. | After 0-Token pre-gating, 20 sources/day run at **under $0.01/day**. Route screening, reading, and Studio to cloud or local Ollama models with daily budget caps. |
+
+> **Who is Mica for?** If you just want a cloud notebook or trending news feed, Mica isn't for you. If you are an **engineer, researcher, or technical builder** tired of drowning in papers and losing verified evidence when making real decisions, Mica was built for you.
 
 ---
 
@@ -108,11 +114,7 @@ pip install -e backend
 ./deploy.sh
 ```
 
-Open **`http://127.0.0.1:8961`** (loopback-only by default). On first launch, describe your role, domains, and target depth in one sentence to initialize your personal cognitive profile in under 60 seconds:
-
-<p align="center">
-  <img src="docs/assets/02-onboarding.png" alt="Mica First-Launch Onboarding: Initialize Your Cognitive Profile in One Sentence" width="100%" />
-</p>
+Open **`http://127.0.0.1:8961`** (loopback-only by default), describe your role, domains, and target depth in one sentence, and you're live in 60 seconds.
 
 ```bash
 ./deploy.sh status          # Check server status
