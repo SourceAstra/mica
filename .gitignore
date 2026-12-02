@@ -44,3 +44,7 @@ frontend/build.prev-*/
 
 # ---- 本地个人资料，不入库 ----
 /*.pptx
+
+# 原始宣传视频源片（仅本机保存，仓库只放压缩 web 版）
+docs/screenshots/mica-promo-zh.mp4
+docs/screenshots/mica-promo-en.mp4

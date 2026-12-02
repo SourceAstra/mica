@@ -12,11 +12,22 @@
   <a href="#why-not-rss--obsidian--chatgpt">Why Mica</a> ·
   <a href="#four-core-capabilities-turn-raw-feeds-into-compounding-assets">Capabilities</a> ·
   <a href="#up-and-running-in-3-steps">3-Step Setup</a> ·
-  <a href="#connect-to-cursor--claude-mcp">MCP Setup</a>
+  <a href="#connect-to-cursor--claude-mcp">MCP Setup</a> ·
+  <a href="#demo-video">Demo</a>
 </p>
 
 > **"Known ≠ Not Interested" · "AI Summaries Without Line Numbers Are Just New Noise" · "Your Private Docs Shouldn't Train Cloud Chats"**  
 > A 100% local-first Personal AI Think Tank — zero Docker, single-machine SQLite, and **< $0.01/day** in LLM screening costs.
+
+---
+
+## Demo Video
+
+<p align="center">
+  <video src="docs/screenshots/mica-promo-en-web.mp4" controls playsinline width="880"></video>
+  <br />
+  <sub>90-second hands-on demo (with narration). If your client doesn't render inline video, <a href="docs/screenshots/mica-promo-en-web.mp4">watch it directly</a> · <a href="README.md">中文演示</a></sub>
+</p>
 
 ---
 

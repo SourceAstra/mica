@@ -12,11 +12,22 @@
   <a href="#为什么不用-rss--obsidian--chatgpt">痛点对比</a> ·
   <a href="#四大核心能力把输入变成你的核心资产">四大能力</a> ·
   <a href="#3-步本地跑起来">3 步跑起来</a> ·
-  <a href="#接入-cursor--claudemcp">MCP 接入</a>
+  <a href="#接入-cursor--claudemcp">MCP 接入</a> ·
+  <a href="#演示视频">演示视频</a>
 </p>
 
 > **「已知 ≠ 不感兴趣」·「没有原文行号的 AI 总结只是新垃圾」·「私有文档不该为云端模型打工」**  
 > Mica 是一台装在你自己电脑上的个人 AI 智库：0 Docker、单机 SQLite、日均模型成本 **< ¥0.05**。
+
+---
+
+## 演示视频
+
+<p align="center">
+  <video src="docs/screenshots/mica-promo-zh-web.mp4" controls playsinline width="880"></video>
+  <br />
+  <sub>60 秒实机演示（有声）。若你的客户端不内嵌播放，<a href="docs/screenshots/mica-promo-zh-web.mp4">点这里直接观看</a> · <a href="README.EN.md">English demo</a></sub>
+</p>
 
 ---
 
