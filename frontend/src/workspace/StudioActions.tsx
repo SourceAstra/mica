@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, date, message } from "./api";
 import { MarkdownView } from "./MarkdownView";
 import type { AuditIssue, MissingEvidence, Output, VerificationCheck } from "./types";
-import { StatusPill } from "./ui";
+import { StatusPill, Tabs } from "./ui";
 
 type Audit = {
   id: string;
@@ -21,11 +21,13 @@ type Audit = {
     depth?: number;
     clarity?: number;
   } | null;
-  pass_score?: number;
+  pass_score?: number | null;
   summary?: string;
   issues?: AuditIssue[];
   missing_evidence?: MissingEvidence[];
   scope?: string;
+  mode?: string;
+  ai_error?: string;
   model_uid?: string;
   findings: { message: string; severity: string }[];
   verification_checks?: VerificationCheck[];
@@ -40,45 +42,89 @@ type Release = {
   saved_time_band?: string;
   title: string;
 };
-type Revision = Output & { body_sha256: string };
-type Preview = { output: Output; body: string; body_sha256: string };
+type PillTone = "ok" | "warn" | "danger" | "neutral";
+type AuditMode = "ai" | "human";
+
+const OUTLET_LABELS: Record<string, string> = { internal: "内部资料", external: "对外发布" };
+const SAVED_TIME_LABELS: Record<string, string> = {
+  "<1h": "1 小时内",
+  "1-4h": "1–4 小时",
+  ">4h": "半天以上",
+  uncertain: "不确定",
+};
+const CHECK_LABELS: Record<string, string> = {
+  integrity: "完整性",
+  attribution: "原文定位",
+  entailment: "原文依据",
+  applicability: "适用边界",
+  independence: "来源独立性",
+  currency: "时效性",
+  contradiction: "一致性",
+};
+const CHECK_STATUS_LABELS: Record<string, string> = {
+  PASS: "通过",
+  FAIL: "未通过",
+  UNKNOWN: "待确认",
+  CONFLICT: "有冲突",
+  NOT_APPLICABLE: "不适用",
+};
+
+// scope：ai_isolated = AI 评审；human_review = 人工结论；local_structural = 只做了基础检查（不算评审过）
+function describeAudit(audit: Audit | null): { tone: PillTone; text: string } {
+  if (!audit) return { tone: "neutral", text: "尚未审计" };
+  const score = audit.overall_score != null ? ` · ${audit.overall_score.toFixed(1)}/10` : "";
+  if (audit.scope === "human_review") {
+    return audit.status === "pass"
+      ? { tone: "ok", text: "人工审计：通过" }
+      : { tone: "warn", text: "人工审计：需修订" };
+  }
+  if (audit.scope === "ai_isolated") {
+    if (audit.status === "pass") return { tone: "ok", text: `AI 审计：通过${score}` };
+    if (audit.status === "revise") return { tone: "warn", text: `AI 审计：需修订${score}` };
+    return { tone: "danger", text: `AI 审计：未通过${score}` };
+  }
+  return { tone: "neutral", text: "仅基础检查 · 未评审" };
+}
 
 export function StudioActions({
   record,
+  section,
   disabled,
   pinnedContext = "",
   modelUid = "",
-  section = "both",
+  outlet = "internal",
   isAiLocked = false,
   refreshTrigger = 0,
   onReviseFromAudit,
   onHuntGap,
   onActionDone,
   onGoToAudit,
+  onGoToPublish,
+  onGoToCompare,
 }: {
   record: Output;
+  section: "audit" | "finalize";
   disabled: boolean;
   pinnedContext?: string;
   modelUid?: string;
-  section?: "audit" | "finalize" | "both";
+  outlet?: "internal" | "external";
   isAiLocked?: boolean;
   refreshTrigger?: number;
   onReviseFromAudit?: (instruction: string) => void;
   onHuntGap?: (gapQuery: string) => void;
   onActionDone?: () => void;
   onGoToAudit?: () => void;
+  onGoToPublish?: () => void;
+  onGoToCompare?: () => void;
 }) {
   const [audit, setAudit] = useState<Audit | null>(null);
   const [releases, setReleases] = useState<Release[]>([]);
-  const [revisions, setRevisions] = useState<Revision[]>([]);
-  const [preview, setPreview] = useState<Preview | null>(null);
-  const [previewError, setPreviewError] = useState("");
-  const [selected, setSelected] = useState("");
-  const [confirmed, setConfirmed] = useState(false);
-  const [outlet, setOutlet] = useState<"internal" | "external">("internal");
-  const [savedTimeBand, setSavedTimeBand] = useState("");
   const [appendixText, setAppendixText] = useState("");
   const [shareText, setShareText] = useState("");
+  const [auditMode, setAuditMode] = useState<AuditMode>("ai");
+  const [humanVerdict, setHumanVerdict] = useState<"pass" | "revise" | "">("");
+  const [humanNote, setHumanNote] = useState("");
+  const [savedTimeBand, setSavedTimeBand] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -91,20 +137,23 @@ export function StudioActions({
     const controller = new AbortController();
     setAudit(null);
     setReleases([]);
-    setRevisions([]);
-    setConfirmed(false);
     setLoading(true);
     setError("");
     Promise.all([
       api<{ audit: Audit | null }>(`${base}/audit`, { signal: controller.signal }),
       api<{ releases: Release[] }>(`${base}/releases`, { signal: controller.signal }),
-      api<{ revisions: Revision[] }>(`${base}/revisions`, { signal: controller.signal }),
     ])
-      .then(([a, r, v]) => {
+      .then(([a, r]) => {
         if (controller.signal.aborted) return;
-        setAudit(a.audit?.revision_id === record.revision_id ? a.audit : null);
+        const current = a.audit?.revision_id === record.revision_id ? a.audit : null;
+        setAudit(current);
         setReleases(r.releases);
-        setRevisions(v.revisions);
+        // 已有人工结论时默认停在人工页签，并把上次结论带回表单
+        if (current?.scope === "human_review") {
+          setAuditMode("human");
+          setHumanVerdict(current.status === "pass" ? "pass" : "revise");
+          setHumanNote(current.summary || "");
+        }
       })
       .catch((e) => {
         if (!controller.signal.aborted) setError(message(e));
@@ -116,49 +165,18 @@ export function StudioActions({
   }, [base, record.revision_id, refresh, refreshTrigger]);
 
   useEffect(() => {
-    setSelected("");
-    setPreview(null);
     setNotice("");
     setAppendixText("");
     setShareText("");
     setBusy("");
+    setHumanVerdict("");
+    setHumanNote("");
     return () => mutation.current?.abort();
   }, [base, record.revision_id]);
 
-  useEffect(() => {
-    if (!selected) {
-      setPreview(null);
-      return;
-    }
-    const controller = new AbortController();
-    setPreview(null);
-    setPreviewError("");
-    api<Preview>(`${base}/revisions/${encodeURIComponent(selected)}`, {
-      signal: controller.signal,
-    })
-      .then((value) => {
-        if (!controller.signal.aborted) setPreview(value);
-      })
-      .catch((e) => {
-        if (!controller.signal.aborted) setPreviewError(message(e));
-      });
-    return () => controller.abort();
-  }, [base, selected]);
-
-  const perform = async (
-    action: "audit" | "finalize" | "finalize_skip",
-    mode: "ai" | "structural" = "ai",
-  ) => {
-    const canFinalizeDirectly = !isAiLocked;
-    if (
-      disabled ||
-      busy ||
-      loading ||
-      (action === "finalize" && !confirmed) ||
-      (action === "finalize" && !canFinalizeDirectly && audit?.status !== "pass")
-    )
-      return;
-    const useSkip = action === "finalize_skip" || (action === "finalize" && audit?.status !== "pass");
+  const perform = async (action: "audit" | "human_audit" | "finalize") => {
+    if (disabled || busy || loading) return;
+    if (action === "finalize" && !canFinalizeNow) return;
     const controller = new AbortController();
     mutation.current?.abort();
     mutation.current = controller;
@@ -166,59 +184,66 @@ export function StudioActions({
     setError("");
     setNotice("");
     try {
-      if (action === "audit") {
+      if (action === "audit" || action === "human_audit") {
         await api(`${base}/audit`, {
           method: "POST",
           signal: controller.signal,
           timeoutMs: 120000,
-          body: JSON.stringify({
-            revision_id: record.revision_id,
-            outlet,
-            mode,
-            pinned_context: pinnedContext,
-            model_uid: modelUid,
-          }),
+          body: JSON.stringify(
+            action === "audit"
+              ? {
+                  revision_id: record.revision_id,
+                  outlet,
+                  mode: "ai",
+                  pinned_context: pinnedContext,
+                  model_uid: modelUid,
+                }
+              : {
+                  revision_id: record.revision_id,
+                  outlet,
+                  mode: "human",
+                  verdict: humanVerdict,
+                  note: humanNote,
+                },
+          ),
         });
+        if (controller.signal.aborted) return;
+        if (action === "human_audit") setNotice("已保存人工审计结论。");
       } else {
+        // 当前修订有「评审过且通过」的审计就带上；否则走直接定稿（人工撰稿 / 已定稿过的 AI 稿）
+        const withAudit = reviewed && audit?.status === "pass" ? audit : null;
         await api(`${base}/finalize`, {
           method: "POST",
           signal: controller.signal,
           timeoutMs: 30000,
           body: JSON.stringify(
-            useSkip
+            withAudit
               ? {
                   revision_id: record.revision_id,
-                  audit_id: "",
-                  skip_audit: true,
+                  audit_id: withAudit.id,
                   confirm: true,
                   outlet,
                   saved_time_band: savedTimeBand,
                 }
               : {
                   revision_id: record.revision_id,
-                  audit_id: audit!.id,
+                  audit_id: "",
+                  skip_audit: true,
                   confirm: true,
                   outlet,
                   saved_time_band: savedTimeBand,
                 },
           ),
         });
+        if (controller.signal.aborted) return;
+        setNotice(`已定稿（${OUTLET_LABELS[outlet] ?? outlet}）。`);
       }
-      if (controller.signal.aborted) return;
-      setNotice(
-        action === "audit"
-          ? mode === "ai"
-            ? "独立隔离 AI 多维审计与门禁检查已完成。"
-            : "本地结构与隐私边界快检已完成。"
-          : `已定稿（${outlet === "internal" ? "内部工作产物" : "可派生对外母稿"}），并写入双锚点活文档索引。`,
-      );
       setRefresh((value) => value + 1);
       onActionDone?.();
     } catch (e) {
       if (!controller.signal.aborted) {
         setError(message(e));
-        if (action === "audit") setAudit(null);
-        setConfirmed(false);
+        if (action !== "finalize") setAudit(null);
       }
     } finally {
       if (!controller.signal.aborted) setBusy("");
@@ -260,98 +285,66 @@ export function StudioActions({
   };
 
   const blocked = disabled || loading || Boolean(busy);
-  const showAudit = section === "audit" || section === "both";
-  const showFinalize = section === "finalize" || section === "both";
-  const canFinalizeNow = !isAiLocked || audit?.status === "pass";
+  // 经 AI 或人工评审过（仅基础检查不算）；AI 撰稿首次定稿必须满足
+  const reviewed = Boolean(audit && audit.scope !== "local_structural");
+  const canFinalizeNow = !isAiLocked || (audit?.status === "pass" && reviewed);
+  const pill = describeAudit(audit);
+  const latestRelease = releases[0];
+  const currentReleased = latestRelease?.revision_id === record.revision_id;
+  const humanBlocks =
+    audit?.scope === "human_review" ? audit.findings.filter((f) => f.severity === "block") : [];
 
-  return (
-    <section
-      aria-label={section === "audit" ? "独立审计" : section === "finalize" ? "定稿确认" : "审计与定稿"}
-      className="workspace-form"
-    >
-      {showAudit && (
-        <>
-          <h3>独立隔离审计与质量评分</h3>
-          <p className="workspace-description">
-            {isAiLocked
-              ? "AI 撰稿模式要求通过独立隔离多维审计（达到后台设定及格线）后才可定稿与发布；改稿后自动重新核查。"
-              : "按需触发隔离评审：给出四维质量评分、改进意见与待补证缺口；人工撰稿模式无需等待审计即可定稿或直接发布。"}
-          </p>
-        </>
-      )}
-      {!showAudit && showFinalize && (
-        <>
-          <h3>定稿与不可变版本归档</h3>
-          <p className="workspace-description">
-            {isAiLocked
-              ? "AI 撰稿模式须先在「3.审计」通过独立评审，方可在此生成不可变定稿（Release）并进入发布环节。"
-              : "当前处于定稿流程，可直接生成不可变定稿（Release）并导出 Markdown/HTML 或进入「5.发布」推送平台。"}
-          </p>
-        </>
-      )}
-      {disabled && <p role="status">请先保存当前修改，再执行审计、定稿或导出。</p>}
+  const statusLines = (
+    <>
+      {disabled && <p role="status">请先保存当前修改，再执行审计或定稿。</p>}
       {error && (
         <div className="workspace-error" role="alert">
           {error}
         </div>
       )}
       {notice && <p className="workspace-banner" role="status">{notice}</p>}
-      {loading && <p role="status">正在读取审计与版本历史…</p>}
+      {loading && <p role="status">正在读取…</p>}
+    </>
+  );
 
-      {showAudit && (
-        <>
-          <div className="workspace-actions">
-            <select
-              value={outlet}
-              disabled={blocked}
-              onChange={(e) => setOutlet(e.target.value as "internal" | "external")}
-            >
-              <option value="internal">内部工作产物（技术文档 / RFC / 论文精读）</option>
-              <option value="external">对外创作母稿（须满足公开合规）</option>
-            </select>
-            <button
-              type="button"
-              className="workspace-primary"
-              disabled={blocked}
-              onClick={() => perform("audit", "ai")}
-            >
-              {busy === "audit" ? "正在独立审计…" : "AI 独立隔离审计（推荐）"}
-            </button>
-            <button
-              type="button"
-              className="workspace-btn"
-              disabled={blocked}
-              onClick={() => perform("audit", "structural")}
-            >
-              仅结构快检
-            </button>
-            <StatusPill
-              tone={
-                audit
-                  ? audit.status === "pass"
-                    ? "ok"
-                    : audit.status === "revise"
-                      ? "warn"
-                      : "danger"
-                  : "neutral"
-              }
-            >
-              {audit
-                ? audit.status === "pass"
-                  ? `审计通过${audit.overall_score != null ? ` · ${audit.overall_score.toFixed(1)}/10` : ""}`
-                  : audit.status === "revise"
-                    ? `待修订（${audit.overall_score != null ? `${audit.overall_score.toFixed(1)}/10` : "需改稿"}）`
-                    : `存在阻断项${audit.overall_score != null ? ` · ${audit.overall_score.toFixed(1)}/10` : ""}`
-                : "当前修订尚未审计"}
-            </StatusPill>
-          </div>
+  if (section === "audit") {
+    return (
+      <section aria-label="审计" className="workspace-form">
+        <h3>审计</h3>
+        <p className="workspace-description">
+          {isAiLocked
+            ? "AI 撰稿须先通过审计才能定稿；AI 审计和人工审计任选其一。"
+            : "可选。审一遍当前版本，发现问题可以直接让 AI 修订。"}
+        </p>
+        <div className="studio-audithead">
+          <Tabs<AuditMode>
+            className="v5-segmented"
+            label="审计方式"
+            active={auditMode}
+            onChange={setAuditMode}
+            items={[
+              { id: "ai", label: "AI 审计" },
+              { id: "human", label: "人工审计" },
+            ]}
+          />
+          <StatusPill tone={pill.tone}>{pill.text}</StatusPill>
+        </div>
+        {statusLines}
 
-          {audit && (
+        {auditMode === "ai" &&
+          (audit?.scope === "ai_isolated" ? (
             <div className="workspace-stack">
-              <p className="workspace-description">
-                审计于 {date(audit.created_at)} · 修订 {audit.revision_id.slice(0, 8)} ·{" "}
-                {audit.scope === "ai_isolated" ? "独立隔离 AI 评审" : "仅结构快检"}
-              </p>
+              <div className="workspace-actions" style={{ margin: 0 }}>
+                <small className="workspace-fill">审计于 {date(audit.created_at)}</small>
+                <button
+                  type="button"
+                  className="workspace-btn"
+                  disabled={blocked}
+                  onClick={() => void perform("audit")}
+                >
+                  {busy === "audit" ? "正在审计…" : "重新审计"}
+                </button>
+              </div>
 
               {audit.four_dim_scores && (() => {
                 const w = audit.audit_weights || { accuracy: 30, rigor: 25, depth: 25, clarity: 20 };
@@ -377,7 +370,7 @@ export function StudioActions({
               {audit.issues && audit.issues.length > 0 && (
                 <div className="workspace-card" style={{ padding: "10px 12px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-                    <strong>审核发现的问题与修改建议 ({audit.issues.length})</strong>
+                    <strong>需要修改 ({audit.issues.length})</strong>
                     {onReviseFromAudit && (
                       <button
                         type="button"
@@ -400,7 +393,7 @@ export function StudioActions({
                       <span className="workspace-fill">
                         <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 2 }}>
                           <StatusPill tone={it.severity === "block" ? "danger" : "warn"}>
-                            {it.severity === "block" ? "阻断必改" : "建议修订"}
+                            {it.severity === "block" ? "必须改" : "建议改"}
                           </StatusPill>
                           <b>{it.section}</b>
                         </div>
@@ -418,7 +411,7 @@ export function StudioActions({
                             )
                           }
                         >
-                          AI 定向修订
+                          AI 修订
                         </button>
                       )}
                     </div>
@@ -429,7 +422,7 @@ export function StudioActions({
               {audit.missing_evidence && audit.missing_evidence.length > 0 && (
                 <div className="workspace-card" style={{ padding: "10px 12px" }}>
                   <strong style={{ display: "block", marginBottom: 6 }}>
-                    待补证缺口 ({audit.missing_evidence.length})
+                    待补证 ({audit.missing_evidence.length})
                   </strong>
                   {audit.missing_evidence.map((me, idx) => (
                     <div key={idx} className="workspace-row">
@@ -451,204 +444,248 @@ export function StudioActions({
                 </div>
               )}
 
-              <ul>
-                {audit.findings.map((finding, i) => (
-                  <li key={i}>
-                    {finding.severity === "block"
-                      ? "阻断"
-                      : finding.severity === "warning"
-                        ? "提醒"
-                        : "范围说明"}
-                    ：{finding.message}
-                  </li>
-                ))}
-              </ul>
-              {audit.verification_checks && (
-                <div className="workspace-checks">
-                  {audit.verification_checks.map((c) => (
-                    <div key={c.dimension} className="workspace-checkrow">
-                      <StatusPill
-                        tone={
-                          c.status === "PASS"
-                            ? "ok"
-                            : c.status === "FAIL"
-                              ? "danger"
-                              : c.status === "UNKNOWN" || c.status === "CONFLICT"
-                                ? "warn"
-                                : "neutral"
-                        }
-                      >
-                        {c.dimension}: {c.status}
-                      </StatusPill>
-                      <small>{c.reason}</small>
-                    </div>
+              <details className="v5-fold-panel">
+                <summary>基础检查明细</summary>
+                <div className="v5-fold-body workspace-stack">
+                  {audit.findings.map((finding, i) => (
+                    <p key={i} className="workspace-note" style={{ margin: 0 }}>
+                      {finding.severity === "block" ? "阻断" : finding.severity === "warning" ? "提醒" : "说明"}
+                      ：{finding.message}
+                    </p>
                   ))}
+                  {audit.verification_checks && audit.verification_checks.length > 0 && (
+                    <div className="workspace-checks">
+                      {audit.verification_checks.map((c) => (
+                        <div key={c.dimension} className="workspace-checkrow">
+                          <StatusPill
+                            tone={
+                              c.status === "PASS"
+                                ? "ok"
+                                : c.status === "FAIL"
+                                  ? "danger"
+                                  : c.status === "UNKNOWN" || c.status === "CONFLICT"
+                                    ? "warn"
+                                    : "neutral"
+                            }
+                          >
+                            {CHECK_LABELS[c.dimension] ?? c.dimension}：{CHECK_STATUS_LABELS[c.status] ?? c.status}
+                          </StatusPill>
+                          <small>{c.reason}</small>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
+              </details>
+            </div>
+          ) : (
+            <div className="workspace-stack">
+              <div className="workspace-actions" style={{ margin: 0 }}>
+                <button
+                  type="button"
+                  className="workspace-primary"
+                  disabled={blocked}
+                  onClick={() => void perform("audit")}
+                >
+                  {busy === "audit" ? "正在审计…" : "开始 AI 审计"}
+                </button>
+              </div>
+              {audit?.scope === "local_structural" && (
+                <p className="workspace-note" style={{ margin: 0 }}>
+                  {audit.ai_error
+                    ? `上次 AI 审计没能完成（${audit.ai_error}）。可以重试，或改用人工审计直接给结论。`
+                    : "上次只完成了基础检查，还没有做 AI 评审。可以现在审计，或改用人工审计直接给结论。"}
+                </p>
+              )}
+              {audit?.scope === "human_review" && (
+                <p className="workspace-note" style={{ margin: 0 }}>
+                  当前版本已有人工结论（{audit.status === "pass" ? "通过" : "需修订"}），同一版本只保留最新一条审计，
+                  运行 AI 审计会覆盖它。
+                </p>
               )}
             </div>
+          ))}
+
+        {auditMode === "human" && (
+          <div className="workspace-stack">
+            <p className="workspace-description">由你直接给出结论，备注可选。</p>
+            <div className="workspace-actions" style={{ margin: 0 }} role="group" aria-label="人工审计结论">
+              {([["pass", "通过"], ["revise", "需修订"]] as const).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  className={humanVerdict === value ? "workspace-primary" : "workspace-btn"}
+                  aria-pressed={humanVerdict === value}
+                  disabled={blocked}
+                  onClick={() => setHumanVerdict(value)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <label>
+              备注（可选）
+              <textarea
+                rows={2}
+                value={humanNote}
+                maxLength={500}
+                disabled={blocked}
+                onChange={(e) => setHumanNote(e.target.value)}
+                placeholder="一句话说明结论依据，或指出要改的地方"
+              />
+            </label>
+            <div className="workspace-actions" style={{ margin: 0 }}>
+              <button
+                type="button"
+                className="workspace-primary"
+                disabled={blocked || !humanVerdict}
+                onClick={() => void perform("human_audit")}
+              >
+                {busy === "human_audit" ? "正在保存…" : "保存结论"}
+              </button>
+              {audit?.scope === "human_review" && <small>已保存 · {date(audit.created_at)}</small>}
+            </div>
+            {humanBlocks.length > 0 && (
+              <p className="workspace-error" role="alert">
+                正文还有未完成的地方，定稿前需要处理：{humanBlocks.map((f) => f.message).join("；")}
+              </p>
+            )}
+          </div>
+        )}
+      </section>
+    );
+  }
+
+  return (
+    <section aria-label="定稿" className="workspace-form">
+      <h3>定稿</h3>
+      <p className="workspace-description">
+        给当前版本留一份不可变快照，之后可以导出、派生渠道稿，并跟踪新证据对它的影响。
+      </p>
+      {statusLines}
+
+      {isAiLocked && !canFinalizeNow && (
+        <div className="v5-focus-banner" style={{ marginBottom: 8 }}>
+          <span>AI 撰稿须先经「3.审计」通过（AI 审计或人工审计均可）。</span>
+          {onGoToAudit && (
+            <button type="button" className="workspace-primary" onClick={onGoToAudit}>
+              前往审计
+            </button>
           )}
-        </>
+        </div>
       )}
 
-      {showFinalize && (
-        <>
-          {isAiLocked && audit?.status !== "pass" && (
-            <div className="v5-focus-banner" style={{ marginBottom: 8 }}>
-              <span>
-                AI 撰稿模式须先完成「3.审计」且通过评分门禁后才可定稿。
-              </span>
-              {onGoToAudit && (
-                <button type="button" className="workspace-primary" onClick={onGoToAudit}>
-                  前往 3.审计
-                </button>
-              )}
-            </div>
+      {currentReleased && latestRelease ? (
+        <div className="workspace-actions" style={{ margin: 0 }}>
+          <StatusPill tone="ok">当前版本已定稿 · {date(latestRelease.created_at)}</StatusPill>
+          {onGoToPublish && (
+            <button type="button" className="workspace-primary" onClick={onGoToPublish}>
+              去发布
+            </button>
           )}
-
-          <div className="workspace-two">
-            <label>
-              定稿用途出口
-              <select
-                value={outlet}
-                disabled={blocked}
-                onChange={(e) => setOutlet(e.target.value as "internal" | "external")}
-              >
-                <option value="internal">内部工作产物（技术文档 / RFC / 论文精读）</option>
-                <option value="external">对外创作母稿（须满足公开合规）</option>
-              </select>
-            </label>
-            <label>
-              本次产出节省时间（可选，自主记录）
-              <select
-                value={savedTimeBand}
-                disabled={blocked}
-                onChange={(e) => setSavedTimeBand(e.target.value)}
-              >
-                <option value="">未填写</option>
-                <option value="<1h">&lt; 1 小时</option>
-                <option value="1-4h">1–4 小时</option>
-                <option value=">4h">半天以上</option>
-                <option value="uncertain">不确定</option>
-              </select>
-            </label>
-          </div>
-
-          <label className="workspace-inlinecheck">
-            <input
-              type="checkbox"
-              checked={confirmed}
-              disabled={blocked || !canFinalizeNow}
-              onChange={(e) => setConfirmed(e.target.checked)}
-            />
-            我已复核本修订，确认执行不可变定稿。
-          </label>
-
-          <div className="workspace-actions">
+        </div>
+      ) : (
+        <>
+          <div className="workspace-actions" style={{ margin: 0 }}>
             <button
               type="button"
               className="workspace-primary"
-              disabled={blocked || !confirmed || !canFinalizeNow}
-              onClick={() => perform("finalize")}
+              disabled={blocked || !canFinalizeNow}
+              onClick={() => void perform("finalize")}
             >
-              {busy === "finalize" ? "正在定稿…" : "确认定稿（生成不可变 Release）"}
+              {busy === "finalize" ? "正在定稿…" : releases.length ? "重新定稿" : "定稿"}
             </button>
-            {record.kind === "comparison" && (
-              <button type="button" className="workspace-btn" onClick={loadShareCard}>
-                生成公开对比分享卡
-              </button>
-            )}
           </div>
-
-          {shareText && (
-            <div>
-              <h4>公开分享卡</h4>
-              <MarkdownView content={shareText} compact allowRemoteImages={false} />
-            </div>
-          )}
-
-          <h4>定稿历史</h4>
-          {!loading && releases.length === 0 && <p>尚无定稿。</p>}
-          {releases.map((release) => (
-            <article key={release.id} className="workspace-noteitem">
-              <strong>{release.title}</strong>
-              <p className="workspace-description">
-                {date(release.created_at)} · {release.scope} 定稿 · 修订{" "}
-                {release.revision_id.slice(0, 8)}
-                {release.saved_time_band ? ` · 节省 ${release.saved_time_band}` : ""}
-              </p>
-              <div className="workspace-actions" style={{ margin: "6px 0 0" }}>
-                {(["markdown", "html"] as const).map((format) => (
-                  <a
-                    key={format}
-                    className="workspace-btn"
-                    aria-disabled={blocked}
-                    href={
-                      blocked
-                        ? undefined
-                        : `/api/v1${base}/releases/${encodeURIComponent(release.id)}/export?format=${format}`
-                    }
-                    download
-                    onClick={(e) => {
-                      if (blocked) e.preventDefault();
-                    }}
-                  >
-                    {format === "markdown" ? "下载 Markdown" : "下载安全 HTML"}
-                  </a>
-                ))}
-                <button
-                  type="button"
-                  className="workspace-btn"
-                  onClick={() => loadAppendix(release.id)}
+          <details className="v5-fold-panel">
+            <summary>补充信息（可选）</summary>
+            <div className="v5-fold-body">
+              <label>
+                本次产出节省时间
+                <select
+                  value={savedTimeBand}
+                  disabled={blocked}
+                  onChange={(e) => setSavedTimeBand(e.target.value)}
                 >
-                  生成可核验证据附录
-                </button>
-              </div>
-            </article>
-          ))}
-
-          {appendixText && (
-            <div>
-              <h4>可核验证据附录</h4>
-              <MarkdownView content={appendixText} compact allowRemoteImages={false} />
+                  <option value="">未填写</option>
+                  <option value="<1h">&lt; 1 小时</option>
+                  <option value="1-4h">1–4 小时</option>
+                  <option value=">4h">半天以上</option>
+                  <option value="uncertain">不确定</option>
+                </select>
+              </label>
             </div>
-          )}
-
-          <h4>草稿修订历史（只读）</h4>
-          <label>
-            查看已保存修订
-            <select
-              value={selected}
-              onChange={(e) => setSelected(e.target.value)}
-              disabled={loading || Boolean(busy)}
-            >
-              <option value="">选择修订</option>
-              {revisions.map((revision) => (
-                <option key={revision.revision_id} value={revision.revision_id}>
-                  {date(revision.updated_at)} · {revision.title} ·{" "}
-                  {revision.revision_id === record.revision_id
-                    ? "当前"
-                    : revision.revision_id.slice(0, 8)}
-                </option>
-              ))}
-            </select>
-          </label>
-          {previewError && (
-            <p className="workspace-error" role="alert">
-              {previewError}
-            </p>
-          )}
-          {selected && !preview && !previewError && (
-            <p role="status">正在读取修订…</p>
-          )}
-          {preview && (
-            <div>
-              <p className="workspace-description">
-                正文 SHA-256：{preview.body_sha256}
-              </p>
-              <MarkdownView content={preview.body} allowRemoteImages={false} />
-            </div>
-          )}
+          </details>
         </>
+      )}
+
+      <h4>定稿记录</h4>
+      {!loading && releases.length === 0 && <p>还没有定稿记录。</p>}
+      {releases.map((release) => (
+        <article key={release.id} className="workspace-noteitem" title={`修订 ${release.revision_id.slice(0, 8)}`}>
+          <strong>{release.title}</strong>
+          <p className="workspace-description">
+            {date(release.created_at)} · {OUTLET_LABELS[release.scope] ?? release.scope}
+            {release.saved_time_band ? ` · 节省 ${SAVED_TIME_LABELS[release.saved_time_band] ?? release.saved_time_band}` : ""}
+            {release.revision_id === record.revision_id ? " · 当前版本" : ""}
+          </p>
+          <div className="workspace-actions" style={{ margin: "6px 0 0" }}>
+            {(["markdown", "html"] as const).map((format) => (
+              <a
+                key={format}
+                className="workspace-btn"
+                aria-disabled={blocked}
+                href={
+                  blocked
+                    ? undefined
+                    : `/api/v1${base}/releases/${encodeURIComponent(release.id)}/export?format=${format}`
+                }
+                download
+                onClick={(e) => {
+                  if (blocked) e.preventDefault();
+                }}
+              >
+                {format === "markdown" ? "下载 Markdown" : "下载安全 HTML"}
+              </a>
+            ))}
+            <button
+              type="button"
+              className="workspace-btn"
+              onClick={() => void loadAppendix(release.id)}
+            >
+              证据附录
+            </button>
+          </div>
+        </article>
+      ))}
+
+      {appendixText && (
+        <div>
+          <h4>证据附录</h4>
+          <MarkdownView content={appendixText} compact allowRemoteImages={false} />
+        </div>
+      )}
+
+      {record.kind === "comparison" && (
+        <div className="workspace-actions" style={{ margin: 0 }}>
+          <button type="button" className="workspace-btn" onClick={() => void loadShareCard()}>
+            生成公开对比分享卡
+          </button>
+        </div>
+      )}
+      {shareText && (
+        <div>
+          <h4>公开分享卡</h4>
+          <MarkdownView content={shareText} compact allowRemoteImages={false} />
+        </div>
+      )}
+
+      {onGoToCompare && (
+        <p className="workspace-note" style={{ margin: 0 }}>
+          想看各版本之间的差异？{" "}
+          <button type="button" className="workspace-btn" onClick={onGoToCompare}>
+            打开版本对比
+          </button>
+        </p>
       )}
     </section>
   );

@@ -839,81 +839,6 @@ body.mica-workspace-body.theme-light {
   align-items: center;
   gap: 10px;
 }
-.settings-app-routes {
-  margin-top: 18px;
-  padding-top: 14px;
-  border-top: 1px dashed var(--line);
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.settings-app-route {
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 10px 12px;
-  background: var(--field);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.settings-app-route-head {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 8px 12px;
-}
-.settings-route-pool-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.settings-route-pool-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: var(--surface);
-}
-.settings-route-idx {
-  width: 20px;
-  text-align: center;
-  color: var(--muted);
-  font-size: 12.5px;
-  font-variant-numeric: tabular-nums;
-}
-.settings-route-name {
-  flex: 1;
-  min-width: 0;
-  font-size: 12.5px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.settings-route-addbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.settings-route-addbar select {
-  flex: 1 1 260px;
-  min-width: 0;
-}
-.settings-route-params {
-  margin-top: 4px;
-}
-.settings-route-params > summary {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px 12px;
-}
-
 /* 创作台全功能工作区 */
 .studio-page {
   height: calc(100dvh - 42px);
@@ -1056,6 +981,83 @@ body.mica-workspace-body.theme-light {
 .studio-moremenu .workspace-btn:hover:not(:disabled) {
   background: var(--soft);
 }
+
+/* 画布「演讲 PPT」页签：撑满画布区，工具条固定在上、预览 iframe 占余下高度 */
+.studio-ppt {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+}
+.studio-ppt-toolbar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px 16px;
+  margin-bottom: 12px;
+}
+.studio-ppt-name {
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.studio-ppt-toolbar select {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--field);
+  color: var(--text);
+  font: inherit;
+  text-overflow: ellipsis;
+}
+.studio-ppt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.studio-ppt-frame,
+.studio-ppt-preview-state {
+  display: block;
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--field);
+}
+.studio-ppt-frame {
+  flex: 1;
+  min-height: 420px;
+}
+.studio-ppt-preview-state {
+  padding: 24px 14px;
+  color: var(--muted);
+  text-align: center;
+}
+@media (max-width: 640px) {
+  .studio-ppt-toolbar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .studio-ppt-toolbar select {
+    font-size: 16px;
+  }
+  .studio-ppt-frame {
+    min-height: 60dvh;
+  }
+}
+
+/* 审计页头部：方式切换 + 当前结论 */
+.studio-audithead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.studio-audithead .workspace-tabs {
+  margin-bottom: 0;
+}
+
 /* 第二行：五阶段流水线 + 状态 + 阶段操作 */
 .studio-flowrow {
   padding-top: 2px;

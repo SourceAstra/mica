@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 from mica.knowledge import material_catalog as catalog
 from mica.knowledge import runlog
+from mica.knowledge.domain_policy import policy_for
 from mica.knowledge.gate import VerificationGate
 from mica.knowledge.settings import DEFAULT_DOMAIN_POLICY, DEFAULT_DOMAIN_PROMPTS
 from mica.knowledge.source_recommendations import parse_json_block
@@ -219,10 +220,10 @@ class StudioStore:
             _json({key: snapshot[key] for key in ("revision", "source", "live")}).encode()
         ).hexdigest()
 
-    def _studio_policy(self) -> tuple[dict[str, str], dict[str, Any]]:
+    def _studio_policy(self, domain: str = "") -> tuple[dict[str, str], dict[str, Any]]:
         if self.settings is not None:
             try:
-                val = self.settings.get_domain_prompts().get("value") or {}
+                val = policy_for(self.settings.get_domain_prompts(), domain)
                 prompts = val.get("prompts") if isinstance(val.get("prompts"), dict) else DEFAULT_DOMAIN_PROMPTS["prompts"]
                 policy = val.get("policy") if isinstance(val.get("policy"), dict) else DEFAULT_DOMAIN_POLICY
                 return prompts, policy
@@ -231,12 +232,15 @@ class StudioStore:
         return DEFAULT_DOMAIN_PROMPTS["prompts"], DEFAULT_DOMAIN_POLICY
 
     def get_brief(self, output_id: str) -> dict[str, Any]:
-        _, policy = self._studio_policy()
-        valid_ids = {d["id"] for d in (policy.get("doc_types") or DEFAULT_DOMAIN_POLICY["doc_types"])}
         with self.workspace.connection() as db:
             row = db.execute("SELECT * FROM outputs WHERE id=?", (output_id,)).fetchone()
             if row is None:
                 raise WorkspaceError("工作区文稿不存在", 404)
+            metadata = json.loads(self.workspace._output(db, output_id)["metadata"])
+            domain = self.workspace.output_policy_domain(db, metadata)
+            _, policy = self._studio_policy(domain)
+            doc_types = policy.get("doc_types") or DEFAULT_DOMAIN_POLICY["doc_types"]
+            valid_ids = {item["id"] for item in doc_types}
             raw = row["brief_json"] if "brief_json" in row.keys() else "{}"
             try:
                 parsed = json.loads(raw or "{}")
@@ -248,6 +252,7 @@ class StudioStore:
             return {
                 "output_id": output_id,
                 "doc_type": doc_type,
+                "doc_types": doc_types,
                 "question": str(parsed.get("question") or ""),
                 "audience": str(parsed.get("audience") or ""),
                 "falsifier_and_gaps": str(parsed.get("falsifier_and_gaps") or ""),
@@ -261,8 +266,6 @@ class StudioStore:
             }
 
     def update_brief(self, output_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        _, policy = self._studio_policy()
-        valid_ids = {d["id"] for d in (policy.get("doc_types") or DEFAULT_DOMAIN_POLICY["doc_types"])}
         with self.workspace.connection() as db:
             row = db.execute("SELECT brief_json FROM outputs WHERE id=?", (output_id,)).fetchone()
             if row is None:
@@ -272,7 +275,7 @@ class StudioStore:
             except ValueError:
                 existing = {}
         doc_type = str(body.get("doc_type") or existing.get("doc_type") or "tech_doc").strip()
-        if doc_type not in valid_ids and not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", doc_type):
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", doc_type):
             raise WorkspaceError("文档类型无效", 422)
         payload = {
             "doc_type": doc_type,
@@ -420,6 +423,27 @@ class StudioStore:
             ).fetchone()
         return json.loads(self.workspace.read_object(row[0])) if row else None
 
+    def _store_audit(self, output_id: str, revision_id: str, baseline: str, audit: dict[str, Any]) -> None:
+        with self.workspace.connection() as db:
+            existing = db.execute(
+                "SELECT id FROM studio_audits WHERE output_id=? AND revision_id=? AND baseline_hash=?",
+                (output_id, revision_id, baseline),
+            ).fetchone()
+        if existing:
+            # 同一修订重新审计时沿用原 id，否则引用它的定稿记录会因外键失效而写入失败
+            audit["id"] = existing["id"]
+        digest = self.workspace.write_object(_json(audit).encode())
+        with self.workspace.connection(write=True) as db:
+            latest = self._snapshot(db, output_id)
+            if latest["current_revision_id"] != revision_id or self._baseline(latest) != baseline:
+                raise WorkspaceError("稿件或证据版本已变更，请重新审计", 409)
+            db.execute(
+                """INSERT INTO studio_audits VALUES (?,?,?,?,?)
+                   ON CONFLICT(output_id,revision_id,baseline_hash) DO UPDATE SET
+                   id=excluded.id, object_hash=excluded.object_hash""",
+                (audit["id"], output_id, revision_id, baseline, digest),
+            )
+
     def audit(
         self,
         output_id: str,
@@ -429,14 +453,49 @@ class StudioStore:
         mode: str = "ai",
         pinned_context: str = "",
         model_uid: str = "",
+        verdict: str = "",
+        note: str = "",
     ) -> dict[str, Any]:
         with self.workspace.connection() as db:
             db.execute("BEGIN")
             snapshot = self._snapshot(db, output_id, revision_id)
+            domain = self.workspace.output_policy_domain(db, json.loads(snapshot["revision"]["metadata"]))
         if snapshot["current_revision_id"] != revision_id:
             raise WorkspaceError("修订已更新，请对当前修订执行审计", 409)
         baseline = self._baseline(snapshot)
         body, findings, evidence = self._inspect(snapshot, output_id=output_id)
+        if mode == "human":
+            # 人工审计：只记录人的结论与备注；本地查出的客观阻断项（占位符、缺图、资料撤回）原样挂出提示
+            if verdict not in ("pass", "revise"):
+                raise WorkspaceError("人工审计结论只能为 pass 或 revise", 422)
+            human = dict(
+                id=_id(),
+                revision_id=revision_id,
+                revision_sha256=hashlib.sha256(_json(snapshot["revision"]).encode()).hexdigest(),
+                body_sha256=snapshot["revision"]["body_hash"],
+                baseline_sha256=baseline,
+                status=verdict,
+                overall_score=None,
+                four_dim_scores=None,
+                audit_weights=None,
+                pass_score=None,
+                summary=note.strip()[:500],
+                issues=[],
+                missing_evidence=[],
+                findings=[f for f in findings if f["severity"] == "block"],
+                evidence_baseline=evidence,
+                verification_id="",
+                verification_checks=[],
+                outlet=outlet,
+                mode="human",
+                ai_error="",
+                rule_version=RULE_VERSION,
+                created_at=_now(),
+                scope="human_review",
+                model_uid="",
+            )
+            self._store_audit(output_id, revision_id, baseline, human)
+            return human
         has_blocks = any(f["severity"] == "block" for f in findings)
         gate_policy = "studio_publication" if outlet == "external" else "work_output"
         gate_result = self.gate.evaluate(
@@ -462,7 +521,7 @@ class StudioStore:
             },
         )
         brief = self.get_brief(output_id)
-        prompts_cfg, policy_cfg = self._studio_policy()
+        prompts_cfg, policy_cfg = self._studio_policy(domain)
         raw_weights = policy_cfg.get("audit_weights") or DEFAULT_DOMAIN_POLICY["audit_weights"]
         weights = {k: max(0, int(raw_weights.get(k, 25))) for k in ("accuracy", "rigor", "depth", "clarity")}
         w_sum = sum(weights.values()) or 100
@@ -475,6 +534,7 @@ class StudioStore:
         ai_result: dict[str, Any] | None = None
         audit_scope = "local_structural"
         used_model = ""
+        ai_error = ""
         if mode == "ai" and self.settings is not None:
             pool = self.settings.get_model_pool()
             enabled = {
@@ -491,6 +551,7 @@ class StudioStore:
                 try:
                     reply = self.settings.invoke_pool_model(
                         app="writing",
+                        usage_app="audit",
                         model_uid=chosen_uid,
                         strict_model=False,
                         has_local_only=has_local,
@@ -576,17 +637,26 @@ class StudioStore:
                         }
                         audit_scope = "ai_isolated"
                         used_model = str(reply.get("model_uid") or chosen_uid)
-                except Exception:
+                except Exception as exc:
                     ai_result = None
+                    ai_error = f"{type(exc).__name__}: {exc}"[:300]
+        if mode == "ai" and ai_result is None and not ai_error:
+            ai_error = "未配置可用的对话模型"
 
         if ai_result is None:
+            # 请求了 AI 审计却没拿到结果时不能判通过，否则 AI 撰稿会绕过独立审计门禁
+            incomplete = mode == "ai"
             findings.append(
                 dict(
-                    message="未启用隔离 AI 复核，仅完成本地结构与隐私边界快检（请勿当作深度内容背书）",
-                    severity="info",
+                    message=(
+                        f"AI 审计未能完成，仅完成本地结构与隐私边界快检：{ai_error}"
+                        if incomplete
+                        else "未启用隔离 AI 复核，仅完成本地结构与隐私边界快检（请勿当作深度内容背书）"
+                    ),
+                    severity="warning" if incomplete else "info",
                 )
             )
-            final_status = "block" if has_blocks else "pass"
+            final_status = "block" if has_blocks else ("revise" if incomplete else "pass")
             overall_score = None
             four_dim = None
             ai_summary = ""
@@ -625,22 +695,14 @@ class StudioStore:
             verification_id=gate_result["id"],
             verification_checks=gate_result["checks"],
             outlet=outlet,
+            mode=mode,
+            ai_error=ai_error,
             rule_version=RULE_VERSION,
             created_at=_now(),
             scope=audit_scope,
             model_uid=used_model,
         )
-        digest = self.workspace.write_object(_json(audit).encode())
-        with self.workspace.connection(write=True) as db:
-            latest = self._snapshot(db, output_id)
-            if latest["current_revision_id"] != revision_id or self._baseline(latest) != baseline:
-                raise WorkspaceError("稿件或证据版本已变更，请重新审计", 409)
-            db.execute(
-                """INSERT INTO studio_audits VALUES (?,?,?,?,?)
-                   ON CONFLICT(output_id,revision_id,baseline_hash) DO UPDATE SET
-                   id=excluded.id, object_hash=excluded.object_hash""",
-                (audit["id"], output_id, revision_id, baseline, digest),
-            )
+        self._store_audit(output_id, revision_id, baseline, audit)
         return audit
 
     def finalize(
@@ -744,6 +806,13 @@ class StudioStore:
             or snapshot["current_revision_id"] != revision_id
         ):
             raise WorkspaceError("审计未通过或已失效，请重新审计当前修订", 409)
+        if (
+            (meta_check.get("author_mode") or "manual") == "ai"
+            and not has_existing_release
+            and audit.get("scope") not in ("ai_isolated", "human_review")
+        ):
+            # AI 撰稿的首次定稿只认 AI 审计或人工审计；仅结构快检不算通过
+            raise WorkspaceError("AI 撰稿须经 AI 审计或人工审计通过后才可定稿", 409)
         _, findings, evidence = self._inspect(snapshot, output_id=output_id)
         if any(f["severity"] == "block" for f in findings):
             raise WorkspaceError("证据检查阻断定稿", 409)

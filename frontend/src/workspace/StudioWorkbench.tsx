@@ -39,7 +39,6 @@ import type {
   ChannelVariant,
   DeepIntelFinding,
   DomainDocTypeConfig,
-  DomainPromptsConfig,
   FigureItem,
   ModelPoolEntry,
   ModelPoolResponse,
@@ -54,6 +53,8 @@ import type {
 } from "./types";
 import { SharedFigureLibrary } from "./SharedFigureLibrary";
 import { StudioActions } from "./StudioActions";
+import { StudioPptPreview } from "./StudioPptPreview";
+import type { PresentationStatus } from "./StudioPptPreview";
 import { VersionCompareView } from "./VersionCompareView";
 import { Empty, Modal, StatusPill } from "./ui";
 
@@ -61,6 +62,7 @@ type CanvasView =
   | "read"
   | "edit"
   | "diff"
+  | "ppt"
   | "stage_audit"
   | "stage_finalize"
   | "stage_publish";
@@ -236,25 +238,48 @@ export function StudioWorkbench({
   const [deepFindings, setDeepFindings] = useState<DeepIntelFinding[]>([]);
   const [deepHunting, setDeepHunting] = useState(false);
 
-  // 演讲 PPT（NotebookLM，按需手动触发）
-  const [pptEnabled, setPptEnabled] = useState(false);
+  const [pptStatus, setPptStatus] = useState<PresentationStatus | null>(null);
   const [pptBusy, setPptBusy] = useState(false);
+  const pptEndpoint = `/outputs/${encodeURIComponent(output.id)}/ppt`;
 
   useEffect(() => {
-    void api<{ ppt: { enabled: boolean } }>("/settings/studio-channels")
-      .then((c) => setPptEnabled(Boolean(c.ppt?.enabled)))
-      .catch(() => setPptEnabled(false));
-  }, []);
+    if (!active) return;
+    const controller = new AbortController();
+    void api<PresentationStatus>(pptEndpoint, { signal: controller.signal })
+      .then((status) => {
+        if (!controller.signal.aborted) setPptStatus(status);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [active, pptEndpoint, settingsVersion]);
 
-  const generatePpt = async () => {
+  // 已有成品时切到画布的「演讲 PPT」页签阅读，不弹窗
+  const showPpt = () => {
+    setCanvasView("ppt");
+    setMobilePane("canvas");
+  };
+
+  const openPpt = async () => {
+    if (pptBusy) return;
+    if (pptStatus?.decks.length) {
+      showPpt();
+      return;
+    }
     setPptBusy(true);
     setNotice("");
     setError("");
     try {
-      const res = await api<{ message: string; download_url?: string }>(
-        `/outputs/${encodeURIComponent(outputId)}/ppt`,
-        { method: "POST", body: "{}", timeoutMs: 900000 },
+      if (!pptStatus) {
+        const status = await api<PresentationStatus>(pptEndpoint);
+        setPptStatus(status);
+        if (status.decks.length > 0) showPpt();
+        return;
+      }
+      const res = await api<{ message: string; decks: PresentationStatus["decks"] }>(
+        pptEndpoint, { method: "POST", body: "{}", timeoutMs: 1800000 },
       );
+      setPptStatus({ ...pptStatus, decks: res.decks });
+      showPpt();
       setNotice(res.message);
     } catch (e) {
       const msg = message(e);
@@ -314,6 +339,14 @@ export function StudioWorkbench({
   const titleDirty = title.trim() !== (record.title || "").trim();
   const isAiStreaming = aiPhase === "drafting";
   const isAiBusy = aiPhase === "drafting" || aiPhase === "auditing" || aiPhase === "finalizing";
+  const hasPpt = Boolean(pptStatus?.decks.length);
+  const showPptAction = !pptStatus || hasPpt || pptStatus.generation_enabled;
+  const pptActionDisabled = pptBusy || (!hasPpt && Boolean(pptStatus) && (isAiLocked || isAiBusy));
+  const pptActionLabel = hasPpt ? "查看 PPT" : pptStatus
+    ? (pptBusy ? "PPT 生成中…" : "生成 PPT")
+    : "检查演讲 PPT";
+  // 审计严格度与定稿范围按文档用途自动判定，与 AI 流水线同一条规则（公众号类 = 对外）
+  const outlet = brief?.doc_type === "wechat_article" ? "external" : "internal";
 
   const refreshModels = useCallback(async () => {
     try {
@@ -333,7 +366,7 @@ export function StudioWorkbench({
   const loadOutputBundle = useCallback(async () => {
     setError("");
     try {
-      const [doc, revRes, relRes, figRes, chatRes, auditRes, poolRes, briefRes, deepRes, promptRes, varRes] =
+      const [doc, revRes, relRes, figRes, chatRes, auditRes, poolRes, briefRes, deepRes, varRes] =
         await Promise.all([
           api<{ output: Output; body: string; bound_references?: OutputReference[] }>(
             `/outputs/${encodeURIComponent(outputId)}`,
@@ -356,7 +389,6 @@ export function StudioWorkbench({
           api<ModelPoolResponse>("/models/pool"),
           api<{ brief: OutputBrief }>(`/outputs/${encodeURIComponent(outputId)}/brief`).catch(() => ({ brief: null })),
           api<{ findings: DeepIntelFinding[] }>(`/deep-intel?target_type=output&target_id=${encodeURIComponent(outputId)}`).catch(() => ({ findings: [] })),
-          api<{ value: DomainPromptsConfig }>("/settings/prompts").catch(() => ({ value: null })),
           api<{ variants: ChannelVariant[] }>("/studio/variants").catch(() => ({ variants: [] })),
         ]);
       setRecord(doc.output);
@@ -366,8 +398,8 @@ export function StudioWorkbench({
       const nextBoundRefs = doc.bound_references ?? doc.output.references ?? [];
       setBoundRefs(nextBoundRefs);
       if (briefRes.brief) setBrief(briefRes.brief);
-      if (promptRes.value?.policy?.doc_types?.length) {
-        setDocTypes(promptRes.value.policy.doc_types);
+      if (briefRes.brief?.doc_types?.length) {
+        setDocTypes(briefRes.brief.doc_types);
       }
       setDeepFindings(deepRes.findings || []);
       const revs = revRes.revisions || [];
@@ -423,7 +455,12 @@ export function StudioWorkbench({
       setNotice("AI 撰稿已完成，正在自动推进至「3.审计」执行独立隔离审计…");
       try {
         const auditRes = await api<{
-          audit: { id: string; status: "pass" | "revise" | "block"; overall_score?: number | null };
+          audit: {
+            id: string;
+            status: "pass" | "revise" | "block";
+            overall_score?: number | null;
+            scope?: string;
+          };
         }>(`/outputs/${encodeURIComponent(outputId)}/audit`, {
           method: "POST",
           timeoutMs: 120000,
@@ -440,7 +477,7 @@ export function StudioWorkbench({
         setAuditStatus(aud.status);
         setActionsRefreshTick((t) => t + 1);
 
-        if (aud.status === "pass") {
+        if (aud.status === "pass" && aud.scope !== "local_structural") {
           setAiPhase("finalizing");
           setNotice(
             `独立审计通过（${aud.overall_score?.toFixed(1) ?? "达标"}/10），正在自动推进至「4.定稿」…`,
@@ -469,9 +506,11 @@ export function StudioWorkbench({
           setAiPhase("idle");
           setCanvasView("stage_audit");
           setNotice(
-            `独立审计结论：${aud.status === "revise" ? "待修订" : "存在阻断项"}${
-              aud.overall_score != null ? `（${aud.overall_score.toFixed(1)}/10）` : ""
-            }。请查看下方改进意见，点击「一键修复全部问题」后重新审计即可定稿。`,
+            aud.scope === "local_structural"
+              ? "AI 审计没能完成（模型未配置或调用失败）。可以重试，或在「人工审计」里直接给出结论。"
+              : `审计结论：${aud.status === "revise" ? "需修订" : "未通过"}${
+                  aud.overall_score != null ? `（${aud.overall_score.toFixed(1)}/10）` : ""
+                }。可点击「一键修复全部问题」后重新审计，或改用人工审计给出结论。`,
           );
         }
       } catch (e) {
@@ -711,10 +750,15 @@ export function StudioWorkbench({
 
 
   useEffect(() => {
-    if (active && settingsVersion > 0) {
-      void refreshModels();
-    }
-  }, [active, settingsVersion, refreshModels]);
+    if (!active || settingsVersion <= 0) return;
+    const controller = new AbortController();
+    void refreshModels();
+    void api<{ brief: OutputBrief }>(`/outputs/${encodeURIComponent(outputId)}/brief`, { signal: controller.signal })
+      .then(({ brief }) => {
+        if (!controller.signal.aborted && brief.doc_types?.length) setDocTypes(brief.doc_types);
+      }).catch(() => undefined);
+    return () => controller.abort();
+  }, [active, outputId, settingsVersion, refreshModels]);
 
   useEffect(() => {
     if (active && chatMsgs.length) chatBottomRef.current?.scrollIntoView({ block: "nearest" });
@@ -1300,8 +1344,8 @@ export function StudioWorkbench({
       active: canvasView === "stage_audit",
       locked: false,
       hint: isAiLocked
-        ? "AI 撰稿必经独立质量审计"
-        : "可选：获取四维审计评分与改进意见",
+        ? "AI 撰稿须先通过审计（AI 审计或人工审计）"
+        : "可选：AI 审计评分，或人工直接给出结论",
       onClick: () => setCanvasView("stage_audit"),
     },
     {
@@ -1443,12 +1487,12 @@ export function StudioWorkbench({
                       title={isAiLocked ? "AI 撰稿须先完成「撰稿 → 审计 → 定稿」后才可推送公众号" : "一键排版并推送到微信公众号草稿箱"}>
                       <Send size={14} /> 公众号
                     </button>
-                    {pptEnabled && (
+                    {showPptAction && (
                       <button type="button" role="menuitem" className="workspace-btn"
-                        disabled={pptBusy || isAiLocked || isAiBusy}
-                        onClick={() => { setMoreOpen(false); void generatePpt(); }}
-                        title={isAiLocked ? "AI 撰稿须先完成「撰稿 → 审计 → 定稿」后才可生成 PPT" : "按需手动触发 NotebookLM 生成演讲 PPT（不改写正文）"}>
-                        <Presentation size={14} /> {pptBusy ? "PPT 生成中…" : "生成PPT"}
+                        disabled={pptActionDisabled}
+                        onClick={() => { setMoreOpen(false); void openPpt(); }}
+                        title={!hasPpt && isAiLocked ? "定稿后可生成演讲 PPT" : undefined}>
+                        <Presentation size={14} /> {pptActionLabel}
                       </button>
                     )}
                   </div>
@@ -1647,8 +1691,10 @@ export function StudioWorkbench({
                   ["read", "排版阅读"],
                   ["edit", "编辑正文"],
                   ["diff", "版本对比"],
-                ] as ["read" | "edit" | "diff", string][]
-              ).map(([id, label]) => (
+                  ["ppt", "演讲 PPT"],
+                ] as ["read" | "edit" | "diff" | "ppt", string][]
+              ).filter(([id]) => id !== "ppt" || hasPpt)
+              .map(([id, label]) => (
                 <button
                   key={id}
                   type="button"
@@ -1944,12 +1990,17 @@ export function StudioWorkbench({
                 />
               )}
 
+              {canvasView === "ppt" && pptStatus?.decks.length ? (
+                <StudioPptPreview decks={pptStatus.decks} />
+              ) : null}
+
               {(canvasView === "stage_audit" || canvasView === "stage_finalize") && (
                 <StudioActions
                   record={record}
-                  disabled={dirty || busy || isAiBusy}
                   section={canvasView === "stage_audit" ? "audit" : "finalize"}
+                  disabled={dirty || busy || isAiBusy}
                   isAiLocked={isAiLocked}
+                  outlet={outlet}
                   refreshTrigger={actionsRefreshTick}
                   pinnedContext={[
                     ...pinnedRefs.map((p) => `[${p.title}] ${p.summary}`),
@@ -1959,6 +2010,8 @@ export function StudioWorkbench({
                   ].join("\n")}
                   modelUid={selectedModelUid}
                   onGoToAudit={() => setCanvasView("stage_audit")}
+                  onGoToPublish={() => setCanvasView("stage_publish")}
+                  onGoToCompare={() => setCanvasView("diff")}
                   onActionDone={() => {
                     void loadOutputBundle();
                     updated();
@@ -2037,28 +2090,14 @@ export function StudioWorkbench({
                           <button type="button" className="workspace-btn" onClick={downloadMarkdown}>
                             <Download size={14} /> 导出 Markdown (.md)
                           </button>
-                          {pptEnabled && (
+                          {showPptAction && (
                             <button
                               type="button"
                               className="workspace-btn"
-                              disabled={pptBusy}
-                              onClick={async () => {
-                                setPptBusy(true);
-                                setError("");
-                                try {
-                                  const res = await api<{ message: string }>(
-                                    `/outputs/${encodeURIComponent(outputId)}/ppt`,
-                                    { method: "POST", body: "{}", timeoutMs: 900000 },
-                                  );
-                                  setNotice(res.message);
-                                } catch (e) {
-                                  setError(message(e));
-                                } finally {
-                                  setPptBusy(false);
-                                }
-                              }}
+                              disabled={pptActionDisabled}
+                              onClick={() => void openPpt()}
                             >
-                              <Presentation size={14} /> {pptBusy ? "PPT 生成中…" : "生成演讲 PPT"}
+                              <Presentation size={14} /> {pptActionLabel}
                             </button>
                           )}
                         </div>

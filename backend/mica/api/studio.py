@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import re
+from urllib.parse import quote
 
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -17,8 +18,12 @@ from mica.api.workspace import (
     _offset,
     _upload_form,
 )
+from mica.knowledge import runlog
+from mica.knowledge.domain_policy import policy_for, single_policy_domain
+from mica.knowledge.notebooklm_cli import run_notebooklm
 from mica.knowledge.source_recommendations import parse_json_block
 from mica.knowledge.studio import StudioStore
+from mica.knowledge.studio_ppt import can_preview, find_slide_decks, is_slide_deck, preview_slide_deck
 from mica.knowledge.wechat_mp import WeChatMPClient, markdown_to_share_html
 from mica.knowledge.workspace import (
     KINDS,
@@ -29,6 +34,7 @@ from mica.knowledge.workspace import (
     _json,
     _now,
 )
+from mica.platform_compat import file_lock
 
 
 def _store(request: Request) -> StudioStore:
@@ -49,6 +55,8 @@ async def audit_output(request: Request) -> JSONResponse:
             mode=_field(body, "mode") or "ai",
             pinned_context=_field(body, "pinned_context"),
             model_uid=_field(body, "model_uid"),
+            verdict=_field(body, "verdict"),
+            note=_field(body, "note"),
         )
     return JSONResponse({"audit": audit})
 
@@ -89,10 +97,11 @@ async def diagnose_visuals(request: Request) -> JSONResponse:
             raise WorkspaceError("请先在设置中配置并启用至少一个对话模型后再使用 AI 视觉结构诊断", 409)
 
         has_local_only = output.get("visibility") == "local_only" or ("local_only" in text.lower())
-        dp_val = settings.get_domain_prompts().get("value") or {}
+        dp_val = policy_for(settings.get_domain_prompts(), doc.get("policy_domain"))
         vis_rubric = str((dp_val.get("prompts") or {}).get("visual_director") or "").strip()
         reply = settings.invoke_pool_model(
             app="writing",
+            usage_app="visual",
             model_uid=chosen_uid,
             strict_model=False,
             has_local_only=has_local_only,
@@ -561,6 +570,7 @@ def _run_studio_chat(
     # 加载用户在创作台钉选的核心智库参考文档（支持 knowledge_page 与 item 混合钉选）
     pinned_blocks: list[str] = []
     pinned_is_local = False
+    policy_domains = [ref.get("domain") for ref in doc.get("bound_references", [])]
     for ref in (pinned_refs or [])[:6]:
         if not isinstance(ref, dict):
             continue
@@ -572,6 +582,7 @@ def _run_studio_chat(
             if r_type == "knowledge_page":
                 detail = knowledge.get(r_id)
                 entry = detail["entry"]
+                policy_domains.append(entry.get("domain"))
                 if entry.get("visibility") != "public_source":
                     pinned_is_local = True
                 raw_extra = ""
@@ -599,6 +610,7 @@ def _run_studio_chat(
             elif r_type == "item":
                 idoc = ws.get_item(r_id)
                 it = idoc["item"]
+                policy_domains.append(it.get("domain"))
                 if it.get("visibility") != "public_source":
                     pinned_is_local = True
                 txt = (idoc.get("text") or it.get("summary") or it.get("excerpt") or "").strip()
@@ -616,7 +628,7 @@ def _run_studio_chat(
     creator = studio.get_creator_profile()
     figures = ws.list_figures(output_id)
     kind_label = KINDS.get(out.get("kind", ""), ("创作台",))[0]
-    domain_prompts = settings.get_domain_prompts()["value"]
+    domain_prompts = policy_for(settings.get_domain_prompts(), single_policy_domain(policy_domains))
     coauthor_prompt = (domain_prompts.get("prompts") or {}).get("studio_coauthor", "").strip()
     audit_rubric = (domain_prompts.get("prompts") or {}).get("audit_rubric", "").strip()
 
@@ -693,6 +705,7 @@ def _run_studio_chat(
 
     res = settings.invoke_pool_model(
         app="writing",
+        usage_app="studio_chat",
         model_uid=model_uid,
         system="\n\n".join(sys_parts),
         messages=prompt_msgs,
@@ -1039,21 +1052,6 @@ def _prepare_synthesis_context(
     knowledge = request.app.state.knowledge
     settings = request.app.state.settings
 
-    dp_val = settings.get_domain_prompts().get("value") or {}
-    policy_docs = {
-        d["id"]: d
-        for d in ((dp_val.get("policy") or {}).get("doc_types") or [])
-        if isinstance(d, dict) and d.get("id")
-    }
-    kind, type_label, type_prompt = _DOC_TYPE_SPECS.get(
-        doc_type,
-        ("research_memo", doc_type, "请基于所选资料严谨融合撰写完整专业文档，所有关键数据须可溯源。"),
-    )
-    if doc_type in policy_docs:
-        type_label = str(policy_docs[doc_type].get("label") or type_label)
-        if policy_docs[doc_type].get("rubric"):
-            type_prompt = f"{type_prompt}\n附加评审侧重点：{policy_docs[doc_type]['rubric']}"
-
     primary_blocks: list[str] = []
     other_blocks: list[str] = []
     titles: list[str] = []
@@ -1061,6 +1059,7 @@ def _prepare_synthesis_context(
     primary_source_id: str | None = source_id
     has_local_only = False
     cited_pages: list[dict] = []
+    policy_domains: list[str | None] = []
 
     def _is_primary(rid: str) -> bool:
         if primary_ref_id:
@@ -1073,6 +1072,7 @@ def _prepare_synthesis_context(
         except WorkspaceError:
             continue
         entry = detail["entry"]
+        policy_domains.append(entry.get("domain"))
         is_prim = use_primary_as_draft and _is_primary(pid)
         if is_prim:
             primary_title = entry["title"]
@@ -1113,6 +1113,7 @@ def _prepare_synthesis_context(
         except WorkspaceError:
             continue
         item = doc["item"]
+        policy_domains.append(item.get("domain"))
         is_prim = use_primary_as_draft and _is_primary(iid)
         if is_prim:
             primary_title = item["title"]
@@ -1135,6 +1136,7 @@ def _prepare_synthesis_context(
             for nid in note_ids:
                 row = db.execute("SELECT * FROM user_notes WHERE id=?", (nid,)).fetchone()
                 if row:
+                    policy_domains.append(row["domain"])
                     is_prim = use_primary_as_draft and _is_primary(nid)
                     if is_prim:
                         primary_title = row["title"]
@@ -1146,6 +1148,17 @@ def _prepare_synthesis_context(
                     (primary_blocks if is_prim else other_blocks).append(
                         f"### {tag} {row['title']}\n{str(row['body'])[:note_limit]}"
                     )
+
+    dp_val = policy_for(settings.get_domain_prompts(), single_policy_domain(policy_domains))
+    policy_docs = {item["id"]: item for item in (dp_val.get("policy") or {}).get("doc_types", [])}
+    kind, type_label, type_prompt = _DOC_TYPE_SPECS.get(
+        doc_type,
+        ("research_memo", doc_type, "请基于所选资料严谨融合撰写完整专业文档，所有关键数据须可溯源。"),
+    )
+    spec = policy_docs.get(doc_type) or {}
+    type_label = spec.get("label") or type_label
+    if spec.get("rubric"):
+        type_prompt = f"{type_prompt}\n附加评审侧重点：{spec['rubric']}"
 
     corpus_blocks = [*primary_blocks, *other_blocks]
     joined_corpus = "\n\n---\n\n".join(corpus_blocks)[:28000]
@@ -1601,6 +1614,51 @@ async def push_variant_wechat_draft(request: Request) -> JSONResponse:
     return JSONResponse(await run_in_threadpool(_run))
 
 
+def _ppt_file_info(output_id: str, deck: Path) -> dict:
+    base = f"{WORKSPACE_API}/outputs/{output_id}"
+    name = quote(deck.name, safe="")
+    return {
+        "name": deck.name,
+        "format": deck.suffix[1:].lower(),
+        "download_url": f"{base}/figures/{name}",
+        "preview_url": f"{base}/ppt/preview?name={name}" if can_preview(deck) else None,
+    }
+
+
+async def output_ppt_status(request: Request) -> JSONResponse:
+    output_id = request.path_params["output_id"]
+    state = request.app.state
+
+    def _read() -> dict:
+        decks = find_slide_decks(state.workspace, output_id)
+        return {
+            "decks": [_ppt_file_info(output_id, deck) for deck in decks],
+            "generation_enabled": bool(state.settings.get_studio_channels()["ppt"]["enabled"]),
+        }
+
+    return JSONResponse(await run_in_threadpool(_read))
+
+
+async def output_ppt_preview(request: Request) -> FileResponse:
+    output_id = request.path_params["output_id"]
+    name = request.query_params.get("name", "")
+
+    def _preview() -> tuple[Path, str]:
+        deck = next((p for p in find_slide_decks(_ws(request), output_id) if p.name == name), None)
+        if deck is None:
+            raise WorkspaceError("演示文稿不存在", 404)
+        try:
+            return preview_slide_deck(deck), f"{deck.stem}.pdf"
+        except FileNotFoundError as exc:
+            raise WorkspaceError("演示文稿不存在", 404) from exc
+
+    path, filename = await run_in_threadpool(_preview)
+    return FileResponse(
+        path, media_type="application/pdf", filename=filename, content_disposition_type="inline",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
 async def generate_output_ppt(request: Request) -> JSONResponse:
     """按需经 NotebookLM（notebooklm-py CLI）把定稿正文生成演讲 PPT；不改写正文。
 
@@ -1610,7 +1668,7 @@ async def generate_output_ppt(request: Request) -> JSONResponse:
     output_id = request.path_params["output_id"]
     state = request.app.state
 
-    def _run() -> dict:
+    def _generate() -> Path:
         import shutil
         import subprocess
         import tempfile
@@ -1634,9 +1692,12 @@ async def generate_output_ppt(request: Request) -> JSONResponse:
         style = ppt_cfg.get("style", "detailed")
 
         def run_cli(args: list[str], timeout: int) -> str:
-            proc = subprocess.run(
-                [cli, *args], capture_output=True, text=True, timeout=timeout
-            )
+            try:
+                proc = run_notebooklm(cli, args, timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                raise WorkspaceError("NotebookLM 命令执行超时，请稍后重试", 504) from exc
+            except OSError as exc:
+                raise WorkspaceError("NotebookLM 命令无法启动，请检查 CLI 路径", 502) from exc
             if proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout or "").strip()[:300]
                 raise WorkspaceError(f"NotebookLM 命令失败：{detail or proc.returncode}", 502)
@@ -1647,7 +1708,8 @@ async def generate_output_ppt(request: Request) -> JSONResponse:
             lang = read_output_language(db)["language"]
         nb_lang = {"zh-CN": "zh_Hans", "zh-TW": "zh_Hant", "en": "en", "ja": "ja", "ko": "ko", "fr": "fr", "de": "de", "es": "es"}.get(lang, "")
 
-        with tempfile.TemporaryDirectory(prefix="mica-ppt-") as tmp:
+        out_dir = state.workspace._figure_dir(output_id)
+        with tempfile.TemporaryDirectory(prefix=".ppt-", dir=out_dir) as tmp:
             src = Path(tmp) / "draft.md"
             src.write_text(f"# {title}\n\n{body}", encoding="utf-8")
             nb_out = run_cli(["create", title[:80], "--json"], 120)
@@ -1695,28 +1757,54 @@ async def generate_output_ppt(request: Request) -> JSONResponse:
             if nb_lang:
                 gen_args += ["--language", nb_lang]
             run_cli(gen_args, 900)
-            out_dir = state.workspace.root / "figures" / output_id
-            out_dir.mkdir(parents=True, exist_ok=True)
             safe_title = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", title)[:40] or "slides"
             out_path = out_dir / f"{safe_title}.{fmt}"
+            pending = Path(tmp) / out_path.name
             run_cli(
-                ["download", "slide-deck", str(out_path), "--format", fmt, "--force", "-n", notebook_id],
+                ["download", "slide-deck", str(pending), "--format", fmt, "-n", notebook_id],
                 300,
             )
+            if not is_slide_deck(pending):
+                raise WorkspaceError("NotebookLM 未返回有效的演示文稿", 502)
+            with state.workspace.connection(write=True) as db:
+                state.workspace._output(db, output_id)
+                pending.replace(out_path)
             if ppt_cfg.get("auto_delete_notebook"):
                 try:
                     run_cli(["delete", "-n", notebook_id, "--yes"], 60)
                 except WorkspaceError:
                     pass
-            from . import runlog
             runlog.log("STUDIO", "PPT", "ok", title=title[:40], fmt=fmt, notebook=notebook_id[:12])
-            return {
-                "ok": True,
-                "path": str(out_path),
-                "format": fmt,
-                "download_url": f"/api/v1/outputs/{output_id}/figures/{out_path.name}",
-                "message": f"演讲 PPT 已生成：{out_path.name}",
-            }
+            return out_path
+
+    def _result(decks: list[Path], *, reused: bool) -> dict:
+        files = [_ppt_file_info(output_id, deck) for deck in decks]
+        return {
+            "ok": True,
+            "path": str(decks[0]),
+            "format": files[0]["format"],
+            "download_url": files[0]["download_url"],
+            "decks": files,
+            "reused": reused,
+            "message": "已打开已有演示文稿" if reused else f"演讲 PPT 已生成：{decks[0].name}",
+        }
+
+    def _run() -> dict:
+        existing = find_slide_decks(state.workspace, output_id)
+        if existing:
+            return _result(existing, reused=True)
+        lock = state.workspace.root / ".ppt-locks" / f"{output_id}.lock"
+        try:
+            with file_lock(lock, blocking=False):
+                existing = find_slide_decks(state.workspace, output_id)
+                if existing:
+                    return _result(existing, reused=True)
+                return _result([_generate()], reused=False)
+        except BlockingIOError as exc:
+            existing = find_slide_decks(state.workspace, output_id)
+            if existing:
+                return _result(existing, reused=True)
+            raise WorkspaceError("此文稿的演讲 PPT 正在生成，请稍后查看", 409) from exc
 
     return JSONResponse(await run_in_threadpool(_run))
 
@@ -1729,7 +1817,9 @@ def studio_routes() -> list[Route]:
         Route(f"{prefix}/draft/stream", stream_output_draft, methods=["POST"]),
         Route(f"{prefix}/diagnose-visuals", diagnose_visuals, methods=["POST"]),
         Route(f"{prefix}/finalize", finalize_output, methods=["POST"]),
+        Route(f"{prefix}/ppt", output_ppt_status, methods=["GET"]),
         Route(f"{prefix}/ppt", generate_output_ppt, methods=["POST"]),
+        Route(f"{prefix}/ppt/preview", output_ppt_preview, methods=["GET"]),
         Route(f"{prefix}/releases", releases, methods=["GET"]),
         Route(f"{prefix}/revisions", revisions, methods=["GET"]),
         Route(f"{prefix}/revisions/delete", delete_revisions, methods=["POST"]),
