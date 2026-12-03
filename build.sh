@@ -172,8 +172,10 @@ build_win_installer() {
 Unicode true
 !include "MUI2.nsh"
 
-Icon "$icon"
-UninstallIcon "$icon"
+; 图标必须用 MUI_ICON/MUI_UNICON 定义：裸 Icon 指令会在 MUI_LANGUAGE 插入时
+; 被 MUI2 的默认图标（MUI_ICON 未定义时回退 modern-install.ico）覆盖。
+!define MUI_ICON "$icon"
+!define MUI_UNICON "$icon"
 Name "Mica"
 OutFile "$out_exe"
 InstallDir "\$LOCALAPPDATA\\Mica"
@@ -229,6 +231,8 @@ NSI
     printf '  -> 生成 Windows 安装器（NSIS/LZMA，约 1-3 分钟）...\n'
     if makensis "$nsi" >"$stage_root/makensis.log" 2>&1; then
         printf '  -> 已生成 %s\n' "$out_exe"
+        sha256sum "$out_exe" >"$out_exe.sha256"   # 发行校验和（同 HopMio release 惯例）
+        printf '  -> SHA256 已写入 %s.sha256\n' "$(basename "$out_exe")"
     else
         printf '  [警告] makensis 失败，仅产出 zip 便携版；日志：\n' >&2
         tail -20 "$stage_root/makensis.log" >&2
@@ -836,6 +840,7 @@ with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.write(item, str(pathlib.Path(pkg) / item.relative_to(base)))
 PY
             printf '  -> 已生成 %s\n' "$out_zip"
+            sha256sum "$out_zip" >"$out_zip.sha256"
             build_win_installer "$stage_root" "$pkg_name"
             ;;
         linux)
