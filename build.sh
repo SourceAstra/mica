@@ -19,7 +19,8 @@ usage() {
 参数说明:
   all              生成 linux / win32 / macos 三个平台的安装包（默认）
   linux            仅生成 Linux 安装包 (.tar.gz)
-  win32            仅生成 Windows 安装包 (.zip，含 .bat 安装器，目标机需 Python 3.12+)
+  win32            仅生成 Windows 安装包 (.zip 便携版 + Setup.exe 安装器，需本机有 makensis；
+                   内嵌 Python 运行时免装免网，无 makensis 时自动跳过安装器)
   macos            仅生成 macOS 安装包 (.tar.gz，含 Mica.app)
   --skip-frontend  跳过前端构建，直接复用现有的 frontend/build
   --offline        不尝试联网预下载 Python wheels（纯离线打包代码与前端产物）
@@ -155,6 +156,83 @@ PY_EMBED_VERSION="3.12.10"
 
 # 内嵌 Windows Python 运行时：下载 embeddable 包并预装全部依赖，
 # 让 win32 包免装系统 Python、安装与运行全程免联网。
+# Windows NSIS 安装器（makensis 在 Linux 上即可交叉编译，无需 Windows 机器）：
+# 向导式安装到 %LOCALAPPDATA%\Mica（免 UAC）、开始菜单/桌面快捷方式、卸载器保留 .data。
+# 与 zip 便携版并存；无签名证书，SmartScreen 会提示「仍要运行」，与 HopMio 等未签名安装器一致。
+build_win_installer() {
+    local stage_root="$1" pkg_name="$2"
+    command -v makensis >/dev/null 2>&1 || {
+        printf '  [提示] 未安装 makensis（apt install nsis），跳过 Setup.exe，仅产出 zip 便携版。\n'
+        return 0
+    }
+    local out_exe="$DIST_DIR/Mica-Setup-${VERSION}-x64.exe"
+    local nsi="$stage_root/mica-setup.nsi"
+    cat >"$nsi" <<NSI
+Unicode true
+!include "MUI2.nsh"
+
+Name "Mica"
+OutFile "$out_exe"
+InstallDir "\$LOCALAPPDATA\\Mica"
+InstallDirRegKey HKCU "Software\\Mica" "InstallDir"
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+ManifestDPIAware true
+SpaceTexts none
+ShowInstDetails show
+
+!define MUI_FINISHPAGE_RUN "\$INSTDIR\\Mica.bat"
+!define MUI_FINISHPAGE_RUN_TEXT "安装完成后立即启动 Mica"
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "SimpChinese"
+
+Function .onInit
+  ReadRegStr \$R0 HKCU "Software\\Mica" "InstallDir"
+  StrCmp \$R0 "" +2 0
+    StrCpy \$INSTDIR \$R0
+FunctionEnd
+
+Section "Mica"
+  SetOutPath "\$INSTDIR"
+  ; 升级=原地覆盖（File /r 只增改不删旧），绝不整目录清空——保 .data 万无一失
+  !cd "$stage_root/$pkg_name"
+  File /r *
+  !cd "$stage_root"
+  WriteRegStr HKCU "Software\\Mica" "InstallDir" "\$INSTDIR"
+  WriteUninstaller "\$INSTDIR\\Uninstall Mica.exe"
+  SetOutPath "\$INSTDIR"
+  CreateDirectory "\$SMPROGRAMS\\Mica"
+  CreateShortCut "\$SMPROGRAMS\\Mica\\Mica.lnk" "\$INSTDIR\\Mica.bat"
+  CreateShortCut "\$SMPROGRAMS\\Mica\\卸载 Mica.lnk" "\$INSTDIR\\Uninstall Mica.exe"
+  CreateShortCut "\$DESKTOP\\Mica.lnk" "\$INSTDIR\\Mica.bat"
+SectionEnd
+
+Section "Uninstall"
+  ; 保留用户数据：.data 与密钥移到 %LOCALAPPDATA%\Mica_data_backup
+  IfFileExists "\$INSTDIR\\.data" 0 skip_un_data
+    Rename "\$INSTDIR\\.data" "\$LOCALAPPDATA\\Mica_data_backup"
+  skip_un_data:
+  Delete "\$DESKTOP\\Mica.lnk"
+  RMDir /r "\$SMPROGRAMS\\Mica"
+  RMDir /r "\$INSTDIR"
+  DeleteRegKey HKCU "Software\\Mica"
+SectionEnd
+NSI
+    printf '  -> 生成 Windows 安装器（NSIS/LZMA，约 1-3 分钟）...\n'
+    if makensis "$nsi" >"$stage_root/makensis.log" 2>&1; then
+        printf '  -> 已生成 %s\n' "$out_exe"
+    else
+        printf '  [警告] makensis 失败，仅产出 zip 便携版；日志：\n' >&2
+        tail -20 "$stage_root/makensis.log" >&2
+        return 0
+    fi
+}
+
 prepare_win_runtime() {
     local stage="$1"
     local runtime_root="$stage/runtime/python"
@@ -248,7 +326,6 @@ PY
 
 write_win32_scripts() {
     local stage="$1"
-
     cat >"$stage/install.bat" <<'BAT'
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
@@ -755,6 +832,7 @@ with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.write(item, str(pathlib.Path(pkg) / item.relative_to(base)))
 PY
             printf '  -> 已生成 %s\n' "$out_zip"
+            build_win_installer "$stage_root" "$pkg_name"
             ;;
         linux)
             write_linux_installer "$stage"
