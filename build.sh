@@ -122,7 +122,7 @@ download_wheels() {
     local -a plat_args=()
     case "$platform_key" in
         win32)
-            pkgs+=("tzdata")
+            pkgs+=("tzdata" "pywebview" "PyMuPDF")
             plat_args=(--platform win_amd64 --python-version 3.12 --only-binary=:all:)
             ;;
         linux)
@@ -151,6 +151,101 @@ p.write_bytes(text.encode("gbk"))
 PY
 }
 
+PY_EMBED_VERSION="3.12.10"
+
+# 内嵌 Windows Python 运行时：下载 embeddable 包并预装全部依赖，
+# 让 win32 包免装系统 Python、安装与运行全程免联网。
+prepare_win_runtime() {
+    local stage="$1"
+    local runtime_root="$stage/runtime/python"
+    local cache_dir="$DIST_DIR/.cache"
+    mkdir -p "$cache_dir"
+    local zip_cache="$cache_dir/python-$PY_EMBED_VERSION-embed-amd64.zip"
+    if [[ ! -s "$zip_cache" ]] || ! "$PYTHON_BIN" - "$zip_cache" <<'PY'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+assert "python.exe" in z.namelist()
+PY
+    then
+        # 代理网络偶发返回损坏/截断内容：校验失败就重下，最多 3 次
+        local attempt
+        for attempt in 1 2 3; do
+            printf '  -> 下载 Windows 内嵌 Python %s（第 %d 次）...\n' "$PY_EMBED_VERSION" "$attempt"
+            # 代理慢（~34KB/s）且易断：断点续传 + 单次 900s + curl 自身重试
+            if curl -fsSL --retry 3 --retry-all-errors --retry-delay 3 -C - -m 900 -o "$zip_cache" \
+                "https://www.python.org/ftp/python/$PY_EMBED_VERSION/python-$PY_EMBED_VERSION-embed-amd64.zip" \
+                && "$PYTHON_BIN" - "$zip_cache" <<'PY'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+assert "python.exe" in z.namelist()
+PY
+            then
+                break
+            fi
+            # 断点续传对"内容损坏的完整文件"无效：整体删掉重来
+            rm -f "$zip_cache"
+            sleep 3
+        done
+    fi
+    if [[ ! -s "$zip_cache" ]]; then
+        printf '  [提示] 内嵌 Python 下载失败，本包回退为「目标机需 Python 3.12+」模式。\n'
+        return 1
+    fi
+    rm -rf "$stage/runtime"
+    mkdir -p "$runtime_root"
+    if ! "$PYTHON_BIN" - "$zip_cache" "$runtime_root" <<'PY'
+import sys, traceback, zipfile
+try:
+    zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])
+except Exception:
+    traceback.print_exc()
+    sys.exit(1)
+PY
+    then
+        rm -f "$zip_cache"
+        rm -rf "$stage/runtime"
+        printf '  [提示] 内嵌 Python 解压失败，回退为「目标机需 Python 3.12+」模式。\n'
+        return 1
+    fi
+    if [[ ! -f "$runtime_root/python.exe" ]]; then
+        ls -la "$runtime_root" 2>/dev/null | head -5 >&2
+        rm -rf "$stage/runtime"
+        printf '  [提示] 内嵌 Python 解压失败（缺 python.exe），回退为「目标机需 Python 3.12+」模式。\n'
+        return 1
+    fi
+    # ._pth 生效时 PYTHONPATH 被忽略：启用 site 并挂上 site-packages，
+    # 安装时再把 app/backend 写进 site-packages 的 .pth。
+    # 注意 embed 包内文件为 CRLF 行尾，sed 的 $ 锚点会失配，改用字节级替换。
+    "$PYTHON_BIN" - "$runtime_root/python312._pth" <<'PY'
+import sys
+path = sys.argv[1]
+data = open(path, "rb").read()
+patched = data.replace(b"#import site", b"import site")
+if b"Lib/site-packages" not in patched:
+    patched = patched.rstrip(b"\r\n") + b"\r\nLib/site-packages\r\n"
+open(path, "wb").write(patched)
+PY
+    printf '  -> 预装依赖到内嵌运行时（win_amd64 wheels，约 30MB）...\n'
+    local ok=false
+    for attempt in 1 2 3; do
+        if "$PYTHON_BIN" -m pip install --target "$runtime_root/Lib/site-packages" \
+            --timeout 60 --retries 5 \
+            --platform win_amd64 --python-version 3.12 --only-binary=:all: \
+            starlette uvicorn python-multipart httpx tzdata pywebview PyMuPDF; then
+            ok=true
+            break
+        fi
+        printf '  [提示] 依赖预装第 %d 次失败，重试...\n' "$attempt"
+        sleep 3
+    done
+    if [[ "$ok" != true ]]; then
+        rm -rf "$stage/runtime"
+        printf '  [提示] 依赖预装失败，本包回退为「目标机需 Python 3.12+」模式。\n'
+        return 1
+    fi
+    printf '  -> 内嵌运行时就绪：目标机免装 Python、安装免联网。\n'
+}
+
 write_win32_scripts() {
     local stage="$1"
 
@@ -167,6 +262,42 @@ echo ==================================================
 echo   Mica 个人 AI 智库 - Windows 安装程序
 echo ==================================================
 echo 安装目录: "%INSTALL_DIR%"
+
+if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
+if not exist "%INSTALL_DIR%\.data" mkdir "%INSTALL_DIR%\.data"
+if not exist "%INSTALL_DIR%\logs" mkdir "%INSTALL_DIR%\logs"
+
+if not exist "%SRC_DIR%\runtime\python\python.exe" goto legacy_install
+
+echo [1/3] 复制应用程序文件（保留已有 .data）...
+if exist "%INSTALL_DIR%\app" rmdir /s /q "%INSTALL_DIR%\app"
+xcopy "%SRC_DIR%\app" "%INSTALL_DIR%\app\" /E /I /Y /Q >nul
+if exist "%SRC_DIR%\LICENSE" copy /Y "%SRC_DIR%\LICENSE" "%INSTALL_DIR%\LICENSE" >nul
+if exist "%SRC_DIR%\README.md" copy /Y "%SRC_DIR%\README.md" "%INSTALL_DIR%\README.md" >nul
+copy /Y "%SRC_DIR%\Mica.bat" "%INSTALL_DIR%\Mica.bat" >nul
+copy /Y "%SRC_DIR%\Stop-Mica.bat" "%INSTALL_DIR%\Stop-Mica.bat" >nul
+copy /Y "%SRC_DIR%\Uninstall-Mica.bat" "%INSTALL_DIR%\Uninstall-Mica.bat" >nul
+
+echo [2/3] 复制内置 Python 运行时（目标机无需安装 Python）...
+if exist "%INSTALL_DIR%\runtime" rmdir /s /q "%INSTALL_DIR%\runtime"
+xcopy "%SRC_DIR%\runtime" "%INSTALL_DIR%\runtime\" /E /I /Y /Q >nul
+> "%INSTALL_DIR%\runtime\python\Lib\site-packages\_mica_app.pth" echo %INSTALL_DIR%\app\backend
+
+echo [3/3] 创建桌面与开始菜单快捷方式...
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$s = New-Object -ComObject WScript.Shell; " ^
+  "$lnk1 = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Mica.lnk'; " ^
+  "$sc1 = $s.CreateShortcut($lnk1); $sc1.TargetPath = '%INSTALL_DIR%\Mica.bat'; $sc1.WorkingDirectory = '%INSTALL_DIR%'; $sc1.Save(); " ^
+  "$sm = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Mica'; " ^
+  "New-Item -ItemType Directory -Force -Path $sm | Out-Null; " ^
+  "$sc2 = $s.CreateShortcut((Join-Path $sm 'Mica.lnk')); $sc2.TargetPath = '%INSTALL_DIR%\Mica.bat'; $sc2.WorkingDirectory = '%INSTALL_DIR%'; $sc2.Save();"
+
+echo.
+echo 安装完成！可双击桌面「Mica」快捷方式启动，或直接运行：
+goto finish
+
+:legacy_install
+echo [提示] 本包未内置 Python 运行时，将使用系统 Python（需 3.12+，安装过程需联网）。
 
 set "PY_CMD="
 where py >nul 2>nul
@@ -186,10 +317,6 @@ if "%PY_CMD%"=="" (
     pause
     exit /b 1
 )
-
-if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
-if not exist "%INSTALL_DIR%\.data" mkdir "%INSTALL_DIR%\.data"
-if not exist "%INSTALL_DIR%\logs" mkdir "%INSTALL_DIR%\logs"
 
 echo [1/4] 复制应用程序文件（保留已有 .data）...
 if exist "%INSTALL_DIR%\app" rmdir /s /q "%INSTALL_DIR%\app"
@@ -239,6 +366,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
 
 echo.
 echo 安装完成！可双击桌面「Mica」快捷方式启动，或直接运行：
+
+:finish
 echo   "%INSTALL_DIR%\Mica.bat"
 pause
 BAT
@@ -253,8 +382,9 @@ set "PORT=%~1"
 if "%PORT%"=="" set "PORT=8961"
 
 set "VENV_PY=%APP_DIR%\.venv\Scripts\python.exe"
+if exist "%APP_DIR%\runtime\python\python.exe" set "VENV_PY=%APP_DIR%\runtime\python\python.exe"
 if not exist "%VENV_PY%" (
-    echo [错误] 未找到虚拟环境，请先运行 install.bat 完成安装。
+    echo [错误] 未找到 Python 运行环境，请先运行 install.bat 完成安装。
     pause
     exit /b 1
 )
@@ -298,6 +428,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$sm = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Mica'; if (Test-Path $sm) { Remove-Item -Recurse -Force $sm }"
 
 if exist "%APP_DIR%\app" rmdir /s /q "%APP_DIR%\app"
+if exist "%APP_DIR%\runtime" rmdir /s /q "%APP_DIR%\runtime"
 if exist "%APP_DIR%\.venv" rmdir /s /q "%APP_DIR%\.venv"
 echo 已卸载 Mica 程序文件与快捷方式。你的智库数据保留在: "%APP_DIR%\.data"
 pause
@@ -307,13 +438,17 @@ BAT
 Mica Windows 安装包
 ==================
 
-安装：双击 install.bat（需要目标机已安装 Python 3.12+，安装时勾选 Add to PATH）。
-安装完成后桌面会出现「Mica」快捷方式，双击即可启动并打开浏览器。
+安装：解压到任意目录后双击 install.bat。
+内置 Python 运行时（runtime 目录）时：目标机无需安装 Python，全程免联网。
+若无 runtime 目录：需要目标机已安装 Python 3.12+ 并联网安装依赖。
 
-本包不含免 Python 的 .exe。如需单文件原生程序，请在 Windows 上安装
+安装完成后桌面会出现「Mica」快捷方式，双击即可启动并打开浏览器。
+数据保存在安装目录的 .data 下，重复安装或升级不会丢数据。
+
+本包不含免 Python 的单文件 .exe。如需原生程序，请在 Windows 上安装
 Git Bash 与 PyInstaller 后，于源码目录执行：
     ./build.sh win32 --native
-PyInstaller 不支持交叉编译，Windows .exe 只能在 Windows 上构建。
+（PyInstaller 不支持交叉编译，Windows .exe 只能在 Windows 上构建。）
 
 卸载：运行 Uninstall-Mica.bat；你的智库数据保留在安装目录的 .data 下。
 TXT
@@ -594,10 +729,17 @@ package_platform() {
 
     printf '==> 打包 %s (%s)...\n' "$platform_key" "$pkg_name"
     copy_app_payload "$stage"
-    download_wheels "$platform_key" "$stage/wheels"
 
     case "$platform_key" in
         win32)
+            if [[ "$OFFLINE" == true ]]; then
+                printf '  [提示] --offline 模式不构建内嵌运行时，包回退为「目标机需 Python 3.12+」模式。\n'
+                download_wheels "$platform_key" "$stage/wheels"
+            elif prepare_win_runtime "$stage"; then
+                : # 内嵌运行时已预装全部依赖，无需 wheels 目录
+            else
+                download_wheels "$platform_key" "$stage/wheels"
+            fi
             write_win32_scripts "$stage"
             local out_zip="$DIST_DIR/${pkg_name}.zip"
             rm -f "$out_zip"
@@ -652,6 +794,9 @@ build_native() {
     [[ "$host_os" == "win32" ]] && sep=";"
 
     printf '==> 使用 PyInstaller 构建当前宿主 (%s) 原生可执行包...\n' "$host_os"
+    if [[ "$host_os" != "win32" ]]; then
+        printf '  [提示] PyInstaller 不支持交叉编译，Windows .exe 请在 Windows 上用 Git Bash 运行 ./build.sh --native 构建。\n'
+    fi
     "$PYTHON_BIN" -m PyInstaller \
         --noconfirm \
         --clean \
