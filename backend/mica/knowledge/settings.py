@@ -1724,6 +1724,22 @@ class SettingsStore:
         from .search_providers import SearchProviders
         return SearchProviders(self).query(query, **options)
 
+    def search_key_configured(self, provider: str) -> bool:
+        """目录源按 provider 名引用密钥；此处只回答是否已配置，不返回密钥值。"""
+        provider = (provider or "").strip().lower()
+        if provider == "tavily":
+            return bool(self._collect_tavily_keys())
+        from .search_providers import DEFAULTS
+        meta = DEFAULTS.get(provider) or {}
+        self._load_env_file()
+        env_name = str(meta.get("api_key_env") or f"SEARCH_{provider.upper()}_API_KEY")
+        if os.environ.get(env_name, "").strip():
+            return True
+        if provider == "searxng":
+            endpoint = str((self._raw_search_setting().get("providers") or {}).get("searxng", {}).get("endpoint") or "").strip()
+            return bool(endpoint)
+        return bool(self._read_secrets().get(f"search_{provider}_api_key", "").strip())
+
     def _collect_tavily_keys(self) -> list[dict[str, str]]:
         """汇总工作区多Key/单Key及 config/secrets.env 环境变量中的 Tavily 资源池（保序去重）。"""
         self._load_env_file()

@@ -1,556 +1,429 @@
-"""内置跨学科权威知识源、领域预设关键词与零成本匹配目录。
+"""内置知识源目录：数据层（catalog.d/*.toml）+ 加载器。
 
-在确立人物画像后零 Token 成本即可展开对应领域的权威知识源与关注关键词，
+在确立人物画像后零 Token 成本即可展开对应领域的公开知识源与关注关键词，
 无需每次强制消耗大模型；大模型推荐作为按需增强通道保留。
+
+目录数据不在本模块硬编码：
+- 内置层：backend/mica/knowledge/catalog.d/*.toml（随包分发，CI 强校验）
+- 用户层：<工作区根>/catalog.d/*.toml（加领域/补源/覆盖/停用，坏文件跳过）
+合并语义见 docs/mica_catalog_config_design.md §6；密钥只允许按 provider 名引用
+（key_provider），密钥值永不进入目录数据，实际读取走 SettingsStore。
 """
 
 from __future__ import annotations
 
-from typing import Any
+import logging
+import re
+import tomllib
+import unicodedata
+from pathlib import Path
+from typing import Any, Callable
 from urllib.parse import quote
 
-DOMAIN_CATALOG: list[dict[str, Any]] = [
-    {
-        "id": "switch_network",
-        "name": "交换芯片与算力网络",
-        "aliases": [
-            "交换芯片技术",
-            "交换芯片",
-            "算力网络",
-            "网络互连",
-            "光互连",
-            "SerDes",
-            "CPO",
-        ],
-        "keywords": [
-            "SerDes",
-            "224G",
-            "448G",
-            "CPO",
-            "LPO",
-            "Tomahawk",
-            "UALink",
-            "UEC",
-            "RoCE",
-            "NVLink",
-        ],
-        "exclude_keywords": ["游戏显卡", "娱乐八卦", "股价涨跌", "促销活动"],
-        "sources": [
-            {
-                "title": "arXiv 计算机架构/网络交换论文流",
-                "url": "https://export.arxiv.org/api/query?search_query=(cat:cs.AR+OR+cat:cs.NI)+AND+all:%22switch+architecture%22&sortBy=submittedDate&sortOrder=descending",
-                "adapter": "academic_arxiv",
-                "interval_hours": 24,
-                "keywords": ["switch", "CPO", "interconnect", "RDMA", "congestion"],
-                "reason": "跟踪芯片微架构与数据中心网络交换最新学术论文",
-            },
-            {
-                "title": "OCP 官方公告邮件列表",
-                "url": "https://ocp-all.groups.io/g/main/rss",
-                "adapter": "rss",
-                "interval_hours": 24,
-                "reason": "订阅 OCP 基金会公开邮件列表，保留公告原文链接",
-            },
-            {
-                "title": "The Next Platform (HPC与AI互连基础设施)",
-                "url": "https://www.nextplatform.com/feed/",
-                "adapter": "rss",
-                "interval_hours": 24,
-                "keywords": ["switch", "SerDes", "Ethernet", "InfiniBand", "CPO", "AI cluster"],
-                "reason": "覆盖高速交换芯片、超节点互连与大规模 AI 集群一线工程报道",
-            },
-            {
-                "title": "Cisco Data Center 官方技术博客",
-                "url": "https://blogs.cisco.com/tag/data-center/feed",
-                "adapter": "rss",
-                "interval_hours": 24,
-                "keywords": ["Silicon One", "Ethernet", "AI", "optics", "fabric"],
-                "reason": "交换芯片、光互连与 AI 算力网架构原厂演进口径",
-            },
-            {
-                "title": "Tavily 算力互连与 SerDes/CPO 定向追踪",
-                "url": "https://api.tavily.com/search?q=224G+448G+SerDes+CPO+LPO+switch+ASIC+Tomahawk+UALink&topic=news",
-                "adapter": "tavily_search",
-                "interval_hours": 24,
-                "keywords": ["224G", "448G", "SerDes", "CPO", "LPO", "Tomahawk", "UALink"],
-                "reason": "全网多 Key 池直搜高速互连、OIF 标准与厂商最新实测发布",
-            },
-        ],
-    },
-    {
-        "id": "ai_engineering",
-        "name": "AI工程与大模型系统",
-        "aliases": [
-            "AI工程学",
-            "AI工程",
-            "人工智能",
-            "大模型",
-            "LLM",
-            "Agent",
-            "机器学习系统",
-        ],
-        "keywords": [
-            "vLLM",
-            "Agent",
-            "RAG",
-            "Inference",
-            "Quantization",
-            "KV Cache",
-            "Benchmark",
-            "MCP",
-            "Reasoning",
-            "Evaluation",
-        ],
-        "exclude_keywords": ["AI绘图美女", "Prompt卖课", "股票行情", "网红带货"],
-        "sources": [
-            {
-                "title": "Hugging Face 官方工程博客 RSS",
-                "url": "https://huggingface.co/blog/feed.xml",
-                "adapter": "rss",
-                "interval_hours": 24,
-                "keywords": ["inference", "transformers", "agent", "benchmark", "eval"],
-                "reason": "开源大模型推理、量化、评测与微调一线实践",
-            },
-            {
-                "title": "arXiv 人工智能与计算语言论文流",
-                "url": "https://export.arxiv.org/api/query?search_query=cat:cs.CL+OR+cat:cs.AI&sortBy=submittedDate&sortOrder=descending",
-                "adapter": "academic_arxiv",
-                "interval_hours": 24,
-                "keywords": ["agent", "reasoning", "RAG", "inference", "alignment"],
-                "reason": "同步大模型推理、Agent 与检索增强最新论文",
-            },
-            {
-                "title": "vLLM 推理引擎版本发布 (Releases)",
-                "url": "https://github.com/vllm-project/vllm/releases.atom",
-                "adapter": "git_releases",
-                "interval_hours": 24,
-                "keywords": ["FP8", "Speculative", "Attention", "CUDA", "ROCm"],
-                "reason": "精准追踪主流推理框架版本号、性能特性与架构更新",
-            },
-            {
-                "title": "Tavily AI工程与推理系统定向追踪",
-                "url": "https://api.tavily.com/search?q=LLM+inference+vLLM+agent+architecture+benchmark+engineering&topic=news",
-                "adapter": "tavily_search",
-                "interval_hours": 24,
-                "keywords": ["LLM", "inference", "vLLM", "agent", "benchmark"],
-                "reason": "跨全网实时捕获框架发布、工程踩坑与量化压测报告",
-            },
-        ],
-    },
-    {
-        "id": "semiconductor",
-        "name": "芯片半导体与先进封装",
-        "aliases": [
-            "半导体",
-            "芯片设计",
-            "先进封装",
-            "IC设计",
-            "HBM",
-            "CoWoS",
-            "Chiplet",
-        ],
-        "keywords": [
-            "HBM4",
-            "CoWoS",
-            "Chiplet",
-            "UCIe",
-            "TSMC",
-            "GAA",
-            "2nm",
-            "Foundry",
-            "Interposer",
-        ],
-        "exclude_keywords": ["股市点评", "概念股推荐", "散户", "营销广告"],
-        "sources": [
-            {
-                "title": "EE Times 电子工程与芯片媒体",
-                "url": "https://www.eetimes.com/feed/",
-                "adapter": "rss",
-                "interval_hours": 24,
-                "keywords": ["chiplet", "HBM", "TSMC", "RISC-V", "EDA", "GaN"],
-                "reason": "半导体工艺制程、Chiplet 封装与芯片供应链权威媒体",
-            },
-            {
-                "title": "ServeTheHome 硬件与数据中心深度评测",
-                "url": "https://www.servethehome.com/feed/",
-                "adapter": "rss",
-                "interval_hours": 24,
-                "keywords": ["ASIC", "GPU", "PCIe", "CXL", "HBM", "NIC"],
-                "reason": "服务器芯片、PCIe/CXL 控制器与板级硬件实测报道",
-            },
-            {
-                "title": "Tavily 先进封装与 HBM/UCIe 定向追踪",
-                "url": "https://api.tavily.com/search?q=HBM4+CoWoS+UCIe+chiplet+TSMC+GAA+packaging&topic=news",
-                "adapter": "tavily_search",
-                "interval_hours": 24,
-                "keywords": ["HBM4", "CoWoS", "UCIe", "chiplet", "TSMC"],
-                "reason": "实时汇总代工厂良率、先进封装路线与标准动态",
-            },
-        ],
-    },
-    {
-        "id": "clinical_medicine",
-        "name": "临床医学与生命科学",
-        "aliases": [
-            "医学",
-            "临床医学",
-            "肿瘤学",
-            "生物医药",
-            "循证医学",
-            "药学",
-            "生命科学",
-        ],
-        "keywords": [
-            "Phase III",
-            "RCT",
-            "OS",
-            "PFS",
-            "FDA",
-            "Guideline",
-            "NCCN",
-            "Biomarker",
-            "Immunotherapy",
-            "循证",
-        ],
-        "exclude_keywords": ["养生偏方", "保健品招商", "神医", "医疗广告"],
-        "sources": [
-            {
-                "title": "NEJM 新英格兰医学杂志目录订阅",
-                "url": "https://www.nejm.org/action/showFeed?jc=nejm&type=etoc&feed=rss",
-                "adapter": "rss",
-                "interval_hours": 24,
-                "keywords": ["trial", "therapy", "placebo", "survival", "diagnosis"],
-                "reason": "顶级临床试验、疗效与安全终点一手原始文献目录",
-            },
-            {
-                "title": "Nature Medicine 官方期刊 RSS",
-                "url": "https://www.nature.com/nm.rss",
-                "adapter": "rss",
-                "interval_hours": 24,
-                "keywords": ["clinical", "biomarker", "genomic", "therapy", "cohort"],
-                "reason": "转化医学与前沿靶向/免疫治疗突破",
-            },
-            {
-                "title": "The Lancet 柳叶刀杂志 RSS",
-                "url": "https://www.thelancet.com/rssfeed/lancet_current.xml",
-                "adapter": "rss",
-                "interval_hours": 24,
-                "keywords": ["randomized", "mortality", "guideline", "screening"],
-                "reason": "全球大型随机对照试验与临床指南更新",
-            },
-            {
-                "title": "Tavily 临床试验与指南进展定向追踪",
-                "url": "https://api.tavily.com/search?q=clinical+trial+phase+III+guideline+FDA+approval+PubMed&topic=news",
-                "adapter": "tavily_search",
-                "interval_hours": 24,
-                "keywords": ["Phase III", "FDA", "guideline", "PubMed", "approval"],
-                "reason": "全网追踪最新三期临床终点报告与 FDA/指南审批动态",
-            },
-        ],
-    },
-    {
-        "id": "finance_macro",
-        "name": "金融研究与宏观投资",
-        "aliases": [
-            "金融",
-            "宏观经济",
-            "投资研究",
-            "二级市场",
-            "量化",
-            "资产配置",
-        ],
-        "keywords": [
-            "FOMC",
-            "Yield Curve",
-            "CPI",
-            "Liquidity",
-            "Credit Spread",
-            "Valuation",
-            "Capex",
-            "ROE",
-        ],
-        "exclude_keywords": ["涨停板预测", "带单老师", "币圈喊单", "开户返佣"],
-        "sources": [
-            {
-                "title": "美联储官方政策与新闻订阅 (Fed)",
-                "url": "https://www.federalreserve.gov/feeds/press_all.xml",
-                "adapter": "rss",
-                "interval_hours": 24,
-                "keywords": ["FOMC", "monetary", "rate", "reserve", "bank"],
-                "reason": "一手央行货币政策、利率决议与金融监管文件",
-            },
-            {
-                "title": "国际清算银行 BIS 研究公告",
-                "url": "https://www.bis.org/doclist/all_pressrels.rss",
-                "adapter": "rss",
-                "interval_hours": 48,
-                "keywords": ["liquidity", "stability", "credit", "CBDC", "cross-border"],
-                "reason": "全球系统性金融稳定、流动性与央行研究报告",
-            },
-            {
-                "title": "Tavily 宏观流动性与行业资本开支追踪",
-                "url": "https://api.tavily.com/search?q=macroeconomic+monetary+policy+credit+spread+capex+earnings&topic=news",
-                "adapter": "tavily_search",
-                "interval_hours": 24,
-                "keywords": ["monetary", "capex", "credit", "CPI", "earnings"],
-                "reason": "检索一线机构宏观研报摘要、财报资本开支与信用利差信号",
-            },
-        ],
-    },
-    {
-        "id": "legal_policy",
-        "name": "法律合规与技术政策",
-        "aliases": [
-            "法律",
-            "合规",
-            "监管政策",
-            "AI治理",
-            "数据隐私",
-            "知识产权",
-        ],
-        "keywords": [
-            "GDPR",
-            "EU AI Act",
-            "Compliance",
-            "Antitrust",
-            "Privacy",
-            "NIST",
-            "Copyright",
-            "Audit",
-        ],
-        "exclude_keywords": ["法律咨询广告", "婚姻纠纷引流", "八卦花边"],
-        "sources": [
-            {
-                "title": "NIST 网络与标准合规洞察 RSS",
-                "url": "https://www.nist.gov/blogs/cybersecurity-insights/rss.xml",
-                "adapter": "rss",
-                "interval_hours": 48,
-                "keywords": ["AI", "privacy", "framework", "risk", "standard"],
-                "reason": "美国国家标准局安全合规框架与人工智能风险标准原文",
-            },
-            {
-                "title": "EFF 数字法规与版权治理追踪",
-                "url": "https://www.eff.org/rss/updates.xml",
-                "adapter": "rss",
-                "interval_hours": 48,
-                "keywords": ["privacy", "copyright", "AI", "antitrust", "regulation"],
-                "reason": "数据合规、开源许可、算法隐私与版权判例动态",
-            },
-            {
-                "title": "Tavily 全球 AI 合规与监管法案追踪",
-                "url": "https://api.tavily.com/search?q=AI+regulation+GDPR+compliance+antitrust+privacy+legislation&topic=news",
-                "adapter": "tavily_search",
-                "interval_hours": 24,
-                "keywords": ["AI Act", "GDPR", "compliance", "antitrust", "privacy"],
-                "reason": "覆盖中欧美最新监管执法案例、合规指引与立法进展",
-            },
-        ],
-    },
-    {
-        "id": "systems_cloud",
-        "name": "基础软件与云原生系统",
-        "aliases": [
-            "基础软件",
-            "云原生",
-            "分布式系统",
-            "数据库",
-            "操作系统",
-            "内核",
-            "后端架构",
-        ],
-        "keywords": [
-            "Kubernetes",
-            "Rust",
-            "eBPF",
-            "Raft",
-            "LSM",
-            "NVMe",
-            "io_uring",
-            "OLAP",
-            "Latency",
-        ],
-        "exclude_keywords": ["培训班招生", "面试八股文", "软文推广"],
-        "sources": [
-            {
-                "title": "Kubernetes 官方技术博客 RSS",
-                "url": "https://kubernetes.io/feed.xml",
-                "adapter": "rss",
-                "interval_hours": 24,
-                "keywords": ["scheduler", "networking", "CRD", "security", "GPU"],
-                "reason": "云原生编排、网络插件、GPU 调度与安全机制权威更新",
-            },
-            {
-                "title": "Rust 语言版本发布 (Releases)",
-                "url": "https://github.com/rust-lang/rust/releases.atom",
-                "adapter": "git_releases",
-                "interval_hours": 48,
-                "keywords": ["async", "const", "compiler", "memory", "target"],
-                "reason": "系统级编程语言工具链与内存安全生态演进",
-            },
-            {
-                "title": "Tavily 分布式存储与内核架构追踪",
-                "url": "https://api.tavily.com/search?q=distributed+database+storage+eBPF+Linux+kernel+io_uring&topic=news",
-                "adapter": "tavily_search",
-                "interval_hours": 24,
-                "keywords": ["database", "storage", "eBPF", "kernel", "io_uring"],
-                "reason": "全网检索分布式引擎架构演进、数据库基准与内核新特性",
-            },
-        ],
-    },
-    {
-        "id": "energy_robotics",
-        "name": "新能源与具身智能制造",
-        "aliases": [
-            "新能源",
-            "机器人",
-            "具身智能",
-            "自动驾驶",
-            "储能",
-            "电池",
-            "智能制造",
-        ],
-        "keywords": [
-            "VLA",
-            "Sim2Real",
-            "Solid-state Battery",
-            "BMS",
-            "End-to-end",
-            "Actuator",
-            "LFP",
-            "LiDAR",
-        ],
-        "exclude_keywords": ["买车优惠", "试驾软文", "股价涨停", "车展八卦"],
-        "sources": [
-            {
-                "title": "arXiv 机器人与控制论文流 (cs.RO)",
-                "url": "https://export.arxiv.org/api/query?search_query=cat:cs.RO&sortBy=submittedDate&sortOrder=descending",
-                "adapter": "academic_arxiv",
-                "interval_hours": 24,
-                "keywords": ["humanoid", "VLA", "manipulation", "navigation", "sim2real"],
-                "reason": "实时跟踪具身智能、操作策略与机器人感知规划前沿论文",
-            },
-            {
-                "title": "IEEE Spectrum 机器人与工业动态",
-                "url": "https://spectrum.ieee.org/feeds/topic/robotics.rss",
-                "adapter": "rss",
-                "interval_hours": 24,
-                "keywords": ["robot", "actuator", "battery", "autonomous", "sensor"],
-                "reason": "IEEE 官方工程视角下的机器人硬件、传感与能源突破",
-            },
-            {
-                "title": "Tavily 具身智能与固态电池定向追踪",
-                "url": "https://api.tavily.com/search?q=embodied+AI+humanoid+robotics+solid+state+battery+autonomous&topic=news",
-                "adapter": "tavily_search",
-                "interval_hours": 24,
-                "keywords": ["embodied AI", "humanoid", "solid state battery", "autonomous"],
-                "reason": "汇聚国内外机器人量产进展、电池能量密度与自动驾驶里程碑",
-            },
-        ],
-    },
+from .discovery_limits import read_stage_limits
+
+MAX_SOURCE_CANDIDATES = 30
+
+log = logging.getLogger("mica.catalog")
+
+BUILTIN_DIR = Path(__file__).parent / "catalog.d"
+
+# 展示大类：顺序即前端分组顺序；领域通过 parent 字段归入大类。
+CATEGORIES: list[dict[str, str]] = [
+    {"id": "cs_ai", "label": "计算机与人工智能"},
+    {"id": "hardware", "label": "电子与硬件"},
+    {"id": "natural", "label": "自然科学与数学"},
+    {"id": "life", "label": "生命科学与健康"},
+    {"id": "engineering", "label": "工程与制造"},
+    {"id": "econ", "label": "经济、金融与管理"},
+    {"id": "law", "label": "法律、政策与社会"},
+    {"id": "humanities", "label": "人文、设计与公共议题"},
 ]
+_CATEGORY_LABELS = {c["id"]: c["label"] for c in CATEGORIES}
+
+_ID_RE = re.compile(r"^[a-z0-9_]+$")
+_SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+DOMAIN_REQUIRED = ("id", "name", "aliases")
+DOMAIN_LIST_FIELDS = ("aliases", "keywords", "exclude_keywords")
+DOMAIN_SCALARS = ("name", "description", "parent")
+SOURCE_REQUIRED = ("id", "title", "url", "adapter", "interval_hours", "kind", "tier", "reason")
+KINDS = ("topic", "journal_toc", "preprint", "proceedings", "working_paper",
+         "standard", "release", "news", "blog", "search")
+TIERS = ("primary", "authority", "official", "vendor", "search")
+# 源可引用的密钥提供方；与 knowledge.search_providers.OPTIONS 保持一致（测试同步校验）。
+KEY_PROVIDERS = ("tavily", "brave", "searxng")
 
 
-def list_catalog_domains() -> list[dict[str, Any]]:
-    """返回内置领域概要（供前端快选芯片与预览使用）。"""
-    return [
-        {
-            "id": d["id"],
-            "name": d["name"],
-            "keywords": list(d["keywords"]),
-            "source_count": len(d["sources"]),
-        }
-        for d in DOMAIN_CATALOG
-    ]
+def _adapters() -> tuple[str, ...]:
+    try:
+        from .sources import ADAPTERS
+        return tuple(ADAPTERS)
+    except Exception:  # pragma: no cover - 仅在依赖缺失时降级
+        return ("rss", "web", "academic_arxiv", "git_releases", "tavily_search")
 
 
-def _match_catalog_entry(user_domain: str) -> dict[str, Any] | None:
-    target = (user_domain or "").strip().lower()
-    if not target:
+def _user_catalog_dir(root: Any) -> Path | None:
+    """工作区根 -> 用户目录层路径（root 是 runtime.sqlite 所在目录）。"""
+    try:
+        path = Path(root) if not isinstance(root, Path) else root
+        if path.suffix == ".sqlite":  # 允许直接传 db 文件
+            path = path.parent
+        return path / "catalog.d"
+    except (TypeError, ValueError):
         return None
-    best: dict[str, Any] | None = None
-    best_score = 0
-    for cat in DOMAIN_CATALOG:
-        terms = [cat["name"], *cat["aliases"], *cat["keywords"]]
-        score = 0
-        for t in terms:
-            tl = t.lower()
-            if target == tl:
-                score = max(score, 100)
-            elif tl in target or target in tl:
-                score = max(score, 40 + len(tl))
-        if score > best_score:
-            best_score = score
-            best = cat
-    return best if best_score >= 40 else None
+
+
+def _db_workspace_root(db: Any) -> Path | None:
+    try:
+        for row in db.execute("PRAGMA database_list").fetchall():
+            if row[1] == "main" and row[2]:
+                return Path(str(row[2])).parent
+    except Exception:  # noqa: BLE001 - 目录推导失败按无用户层处理
+        return None
+    return None
+
+
+def _validate_source(domain_id: str, raw: Any, errors: list[str]) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        errors.append(f"{domain_id}: 源条目必须是表")
+        return None
+    missing = [f for f in SOURCE_REQUIRED if raw.get(f) in (None, "")]
+    if missing:
+        errors.append(f"{domain_id}/{raw.get('id', '?')}: 缺少必填字段 {','.join(missing)}")
+        return None
+    sid = str(raw["id"])
+    if not _SOURCE_ID_RE.match(sid):
+        errors.append(f"{domain_id}/{sid}: 源 id 只允许小写字母、数字与连字符")
+        return None
+    url = str(raw["url"])
+    if not url.startswith(("http://", "https://")):
+        errors.append(f"{domain_id}/{sid}: url 必须是 http(s)")
+        return None
+    if str(raw["adapter"]) not in _adapters():
+        errors.append(f"{domain_id}/{sid}: 不支持的适配器 {raw['adapter']}")
+        return None
+    interval = raw["interval_hours"]
+    if type(interval) is not int or not 1 <= interval <= 720:
+        errors.append(f"{domain_id}/{sid}: interval_hours 须为 1-720 的整数")
+        return None
+    if str(raw["kind"]) not in KINDS:
+        errors.append(f"{domain_id}/{sid}: kind 必须是 {'/'.join(KINDS)}")
+        return None
+    if str(raw["tier"]) not in TIERS:
+        errors.append(f"{domain_id}/{sid}: tier 必须是 {'/'.join(TIERS)}")
+        return None
+    key_provider = str(raw.get("key_provider") or "")
+    if key_provider and key_provider not in KEY_PROVIDERS:
+        errors.append(f"{domain_id}/{sid}: key_provider 必须是 {'/'.join(KEY_PROVIDERS)}")
+        return None
+    out = {k: raw[k] for k in ("id", "title", "url", "adapter", "interval_hours", "kind", "tier", "reason")}
+    if isinstance(raw.get("keywords"), list) and raw["keywords"]:
+        out["keywords"] = [str(k) for k in raw["keywords"]]
+    if key_provider:
+        out["key_provider"] = key_provider
+    if raw.get("enabled") is False:
+        out["enabled"] = False
+    return out
+
+
+def _parse_domain(data: Any, errors: list[str], layer: str = "builtin") -> dict[str, Any] | None:
+    if not isinstance(data, dict):
+        errors.append("领域条目必须是表")
+        return None
+    did = str(data.get("id") or "")
+    if not _ID_RE.match(did):
+        errors.append(f"领域 id 非法: {data.get('id', '?')!r}")
+        return None
+    # 用户层允许「仅追加源」的稀疏片段（只给 id + sources；name/aliases 交给内置层）。
+    sparse = layer == "user" and data.get("name") in (None, "")
+    missing = [f for f in DOMAIN_REQUIRED if data.get(f) in (None, "", [])]
+    if missing and not (sparse and set(missing) <= {"name", "aliases"}):
+        errors.append(f"{did}: 缺少必填字段 {','.join(missing)}")
+        return None
+    name = str(data.get("name") or "")
+    # 别名去掉与 id/名称重复的项，避免误报别名冲突。
+    aliases: list[str] = []
+    seen_terms = {_normalize_domain(did), _normalize_domain(name)} if name else {_normalize_domain(did)}
+    for alias in data.get("aliases") or []:
+        text = str(alias)
+        norm = _normalize_domain(text)
+        if norm in seen_terms:
+            continue
+        seen_terms.add(norm)
+        aliases.append(text)
+    domain: dict[str, Any] = {"id": did, "name": name,
+                              "aliases": aliases,
+                              "keywords": [], "exclude_keywords": [],
+                              "description": str(data.get("description") or ""),
+                              "parent": str(data.get("parent") or "cs_ai"),
+                              "sources": []}
+    if sparse:
+        domain["sparse"] = True
+    for field in ("keywords", "exclude_keywords"):
+        if isinstance(data.get(field), list):
+            domain[field] = [str(k) for k in data[field]]
+    if data.get("enabled") is False:
+        domain["enabled"] = False
+    seen_ids: set[str] = set()
+    for raw in data.get("sources") or []:
+        src = _validate_source(did, raw, errors)
+        if src is None:
+            continue
+        if src["id"] in seen_ids:
+            errors.append(f"{did}: 源 id 重复 {src['id']}")
+            continue
+        seen_ids.add(src["id"])
+        domain["sources"].append(src)
+    return domain
+
+
+def _parse_file(path: Path, errors: list[str], layer: str = "builtin") -> list[dict[str, Any]]:
+    try:
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        errors.append(f"{path.name}: 解析失败 {exc}")
+        return []
+    domains: list[dict[str, Any]] = []
+    raw_domains = data.get("domain")
+    if not isinstance(raw_domains, list) or not raw_domains:
+        errors.append(f"{path.name}: 缺少 [[domain]] 表数组")
+        return domains
+    for raw in raw_domains:
+        domain = _parse_domain(raw, errors, layer=layer)
+        if domain is not None:
+            domains.append(domain)
+    return domains
+
+
+def _merge(layers: list[tuple[str, list[dict[str, Any]]]]) -> tuple[list[dict[str, Any]], list[str]]:
+    """按层顺序合并领域：同层重复 id 跳过；跨层补源、按字段覆盖、同源 id 整体替换。"""
+    problems: list[str] = []
+    order: list[str] = []
+    merged: dict[str, dict[str, Any]] = {}
+    for layer_name, domains in layers:
+        for domain in domains:
+            did = domain["id"]
+            existing = merged.get(did)
+            if existing is None:
+                if domain.get("sparse"):
+                    problems.append(f"稀疏领域片段没有可合并的既有领域: {did}，已跳过")
+                    continue
+                domain["_layer"] = layer_name
+                merged[did] = domain
+                order.append(did)
+                continue
+            if existing.get("_layer") == layer_name:
+                problems.append(f"同层领域 id 重复（{layer_name} 层）: {did}，后者被跳过")
+                continue
+            # 跨层合并：稀疏片段只并源与列表；完整条目可按字段覆盖。
+            if not domain.get("sparse"):
+                for field in DOMAIN_SCALARS:
+                    if domain.get(field):
+                        existing[field] = domain[field]
+            for field in DOMAIN_LIST_FIELDS:
+                if field in domain and domain[field]:
+                    existing[field] = domain[field]
+            if domain.get("enabled") is False:
+                existing["enabled"] = False
+            by_id = {s["id"]: s for s in existing["sources"]}
+            for src in domain["sources"]:
+                by_id[src["id"]] = src  # 同 id 整体替换，新 id 追加
+            existing["sources"] = list(by_id.values())
+            existing["_layer"] = layer_name
+    out: list[dict[str, Any]] = []
+    for did in order:
+        domain = merged[did]
+        domain.pop("_layer", None)
+        if domain.get("enabled") is False:
+            continue
+        domain["sources"] = [s for s in domain["sources"] if s.get("enabled") is not False]
+        if not domain["aliases"]:
+            continue
+        out.append(domain)
+    return out, problems
+
+
+_CACHE: dict[str, Any] = {"key": None, "domains": []}
+
+
+def _dir_signature(dirs: list[Path | None]) -> tuple:
+    sig: list[tuple[str, int]] = []
+    for d in dirs:
+        if d is None or not d.is_dir():
+            continue
+        for f in sorted(d.glob("*.toml")):
+            try:
+                sig.append((str(f), f.stat().st_mtime_ns))
+            except OSError:
+                continue
+    return tuple(sig)
+
+
+def load_catalog(user_dir: Path | None = None) -> list[dict[str, Any]]:
+    """加载并合并内置层与用户层目录（mtime 变化自动重载）。"""
+    key = _dir_signature([BUILTIN_DIR, user_dir])
+    if _CACHE["key"] == key and _CACHE.get("user_dir") == (str(user_dir) if user_dir else None):
+        return _CACHE["domains"]
+    layers: list[tuple[str, list[dict[str, Any]]]] = []
+    for layer, path in (("builtin", BUILTIN_DIR), ("user", user_dir)):
+        if path is None or not path.is_dir():
+            continue
+        domains: list[dict[str, Any]] = []
+        for f in sorted(path.glob("*.toml")):
+            errors: list[str] = []
+            parsed = _parse_file(f, errors, layer=layer)
+            if errors:
+                for e in errors:
+                    log.log(logging.ERROR if layer == "builtin" else logging.WARNING,
+                            "目录文件 %s（%s 层）被跳过: %s", f.name, layer, e)
+            domains.extend(parsed)
+        layers.append((layer, domains))
+    domains, problems = _merge(layers)
+    for p in problems:
+        log.warning("%s", p)
+    if not domains:
+        log.error("内置目录为空：catalog.d 加载失败或缺失")
+    _CACHE["key"] = key
+    _CACHE["user_dir"] = str(user_dir) if user_dir else None
+    _CACHE["domains"] = domains
+    return domains
+
+
+def list_catalog_domains(user_dir: Path | None = None) -> list[dict[str, Any]]:
+    """返回分组概要；目录候选不会自动授权或启动采集。"""
+    out: list[dict[str, Any]] = []
+    for d in load_catalog(user_dir):
+        parent = d.get("parent") or "cs_ai"
+        label = _CATEGORY_LABELS.get(parent, "其他领域")
+        sources = d["sources"]
+        out.append({"id": d["id"], "name": d["name"], "parent": parent,
+                    "parent_label": label,
+                    "group": parent, "group_label": label,  # 兼容旧字段名
+                    "description": d.get("description") or "",
+                    "aliases": list(d["aliases"]), "keywords": list(d["keywords"]),
+                    "source_count": len(sources),
+                    "public_source_count": sum(not s.get("key_provider") for s in sources),
+                    "preview_titles": [s["title"] for s in sources
+                                       if not s.get("key_provider")][:2]})
+    return out
+
+
+def _normalize_domain(value: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def _match_catalog_entry(user_domain: str, domains: list[dict[str, Any]]) -> dict[str, Any] | None:
+    target = _normalize_domain(user_domain)
+    # 只接受明确名称、ID 或别名；关键词不是领域身份，不做包含或模糊猜测。
+    return next((cat for cat in domains
+                 if target in {_normalize_domain(t) for t in [cat["id"], cat["name"], *cat["aliases"]]}), None)
 
 
 def match_catalog_for_domains(
-    domains: list[str], *, existing_urls: set[str] | None = None
+    domains: list[str], *, existing_urls: set[str] | None = None,
+    source_limit: int | None = None, existing_source_count: int | None = None,
+    user_dir: Path | None = None, key_status: Callable[[str], bool] | None = None
 ) -> dict[str, Any]:
-    """零 Token 成本：根据人物画像领域匹配内置权威知识源与预设关键词。"""
-    clean_domains = [str(d).strip() for d in domains if str(d).strip()]
-    seen_urls: set[str] = set(existing_urls or ())
-    sources: list[dict[str, Any]] = []
+    """本地匹配候选；不调用模型、搜索服务或采集器。"""
+    clean_domains = list(dict.fromkeys(str(d).strip() for d in domains if str(d).strip()))
+    catalog = load_catalog(user_dir)
+    seen_urls = set(existing_urls or ())
+    by_domain: list[list[dict[str, Any]]] = []
     preset_keywords: list[str] = []
     exclude_keywords: list[str] = []
     matched_ids: list[str] = []
-
     for user_dom in clean_domains:
-        cat = _match_catalog_entry(user_dom)
+        cat = _match_catalog_entry(user_dom, catalog)
+        candidates: list[dict[str, Any]] = []
         if cat is not None:
             if cat["id"] not in matched_ids:
                 matched_ids.append(cat["id"])
             for kw in cat["keywords"]:
                 if kw not in preset_keywords:
                     preset_keywords.append(kw)
-            for ex in cat["exclude_keywords"]:
-                if ex not in exclude_keywords:
-                    exclude_keywords.append(ex)
-            for src in cat["sources"]:
-                if src["url"] in seen_urls:
-                    continue
-                seen_urls.add(src["url"])
-                sources.append(
-                    {
-                        "id": f"cat-{cat['id']}-{len(sources) + 1}",
-                        "title": src["title"],
-                        "url": src["url"],
-                        "domain": user_dom,
-                        "adapter": src["adapter"],
-                        "interval_hours": int(src.get("interval_hours", 24)),
-                        "keywords": list(src.get("keywords") or []),
-                        "reason": src["reason"],
-                        "selected": True,
-                        "origin": "builtin_catalog",
-                    }
-                )
+            for kw in cat["exclude_keywords"]:
+                if kw not in exclude_keywords:
+                    exclude_keywords.append(kw)
+            for src in sorted(cat["sources"], key=lambda s: bool(s.get("key_provider"))):
+                needs_key = bool(src.get("key_provider"))
+                configured = key_status(src["key_provider"]) if needs_key and key_status else None
+                candidates.append({**src, "domain": user_dom,
+                    "selected": not needs_key or configured is True,
+                    "origin": "builtin_catalog",
+                    "requires_search_key": needs_key,
+                    "key_configured": configured,
+                    "kind": "topic_search" if needs_key else "publisher_feed",
+                    "source_kind": src.get("kind"), "tier": src.get("tier"),
+                    "provider": "公开出版方" if not needs_key else str(src.get("key_provider")),
+                    "reason": src["reason"] + (
+                        f"；需要 {src['key_provider']} Key" + ("（已配置）" if configured else "（未配置，勾选前请先在设置里配置）")
+                        if needs_key else "")})
         else:
-            # 未命中内置目录的自定义领域：零成本合成一条 Tavily 定向检索源
-            synth_url = (
-                f"https://api.tavily.com/search?q={quote(user_dom)}&topic=news"
-            )
-            if synth_url not in seen_urls:
-                seen_urls.add(synth_url)
-                sources.append(
-                    {
-                        "id": f"cat-custom-{len(sources) + 1}",
-                        "title": f"关键词追踪「{user_dom}」",
-                        "url": synth_url,
-                        "domain": user_dom,
-                        "adapter": "tavily_search",
-                        "interval_hours": 24,
-                        "keywords": [user_dom],
-                        "reason": "自定义领域内置自动生成的全网关键词追踪源（零模型开销）",
-                        "selected": True,
-                        "origin": "builtin_catalog",
-                    }
-                )
+            # 未知领域：arXiv 全文检索作为课题级骨干（零 Key），Google 新闻降为不勾选的补充。
+            q = quote(user_dom, safe="")
+            arxiv_url = ("https://export.arxiv.org/api/query?search_query=all:%22" + q
+                         + "%22&sortBy=submittedDate&sortOrder=descending&max_results=30")
+            candidates.append({
+                "id": "arxiv-topic", "title": f"arXiv 全文检索「{user_dom}」",
+                "url": arxiv_url, "domain": user_dom, "adapter": "academic_arxiv", "interval_hours": 24,
+                "keywords": [], "selected": True, "origin": "builtin_catalog",
+                "kind": "publisher_feed", "source_kind": "topic", "tier": "primary",
+                "provider": "arXiv", "requires_search_key": False,
+                "reason": "未知领域的课题级学术骨干源：按领域词全文检索 arXiv 论文（可在确认后修改检索词）。",
+            })
+            google_url = f"https://news.google.com/rss/search?q={quote(user_dom, safe='')}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
+            if len(google_url) <= 2048:
+                candidates.append({
+                    "title": f"Google 新闻主题检索「{user_dom}」",
+                    "url": google_url,
+                    "domain": user_dom, "adapter": "rss", "interval_hours": 24,
+                    "keywords": [], "selected": False, "origin": "builtin_catalog",
+                    "kind": "topic_search", "source_kind": "news", "tier": "search",
+                    "provider": "Google 新闻", "requires_search_key": False,
+                    "query_disclosure": f"授权采集后，检索词「{user_dom}」将发送给 Google 新闻。",
+                    "reason": "Google 新闻聚合检索（新闻密度较低，默认不勾选，作为学术源的补充）。",
+                })
             if user_dom not in preset_keywords:
                 preset_keywords.append(user_dom)
+        by_domain.append(candidates)
 
-    return {
-        "sources": sources,
-        "preset_keywords": preset_keywords,
-        "exclude_keywords": exclude_keywords,
-        "matched_catalog_ids": matched_ids,
-    }
+    # 轮询各主题候选；草案候选池与工作区登记容量分开计算。
+    sources: list[dict[str, Any]] = []
+    for index in range(max((len(items) for items in by_domain), default=0)):
+        for items in by_domain:
+            if index >= len(items):
+                continue
+            src = items[index]
+            if src["url"] in seen_urls:
+                continue
+            seen_urls.add(src["url"])
+            sources.append({"id": f"cat-candidate-{len(sources) + 1}", **src})
+    sources.sort(key=lambda source: not source["selected"])
+    candidate_limit = MAX_SOURCE_CANDIDATES
+    source_count = existing_source_count if existing_source_count is not None else len(existing_urls or ())
+    available_slots = max(0, source_limit - source_count) if source_limit is not None else None
+    capacity = min(candidate_limit, available_slots) if available_slots is not None else candidate_limit
+    return {"sources": sources[:capacity], "preset_keywords": preset_keywords,
+            "exclude_keywords": exclude_keywords, "matched_catalog_ids": matched_ids,
+            "candidate_count": len(sources), "omitted_source_count": max(0, len(sources) - capacity),
+            "candidate_limit": candidate_limit, "source_limit": source_limit,
+            "available_slots": available_slots,
+            "omitted_by_candidate_limit": max(0, len(sources) - candidate_limit),
+            "omitted_by_source_capacity": max(0, min(len(sources), candidate_limit) - capacity)}
+
+
+def match_workspace_catalog(
+    db: Any, domains: list[str], *, settings: Any = None
+) -> dict[str, Any]:
+    source_limit = read_stage_limits(db, "collection")["max_sources"]
+    urls = {row[0] for row in db.execute("SELECT url FROM feed_sources")}
+    key_status = getattr(settings, "search_key_configured", None) if settings is not None else None
+    return match_catalog_for_domains(
+        domains, existing_urls=urls, source_limit=source_limit,
+        user_dir=_user_catalog_dir(_db_workspace_root(db)), key_status=key_status)
+
+
+# 兼容导出：外部模块曾直接 import 这两个变量；指向内置层加载产物（仅作兼容，勿新增依赖）。
+DOMAIN_CATALOG: list[dict[str, Any]] = load_catalog()
+GENERAL_CATALOG: list[dict[str, Any]] = [d for d in DOMAIN_CATALOG if d.get("parent") == "humanities"]

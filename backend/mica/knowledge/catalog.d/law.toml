@@ -1,0 +1,52 @@
+# 法律、政策与社会 —— 内置领域目录（数据层）
+
+[[domain]]
+id = "law_regulation"
+name = "法律与监管"
+parent = "law"
+aliases = ["法律", "监管", "法规", "立法"]
+keywords = ["statute", "regulation", "rulemaking", "compliance"]
+exclude_keywords = ["法律咨询广告", "婚姻纠纷引流"]
+description = "法律法规原文追踪：Federal Register 官方法规 RSS（判例与欧盟来源待补）。"
+
+[[domain.sources]]
+id = "federalregister"
+title = "US Federal Register 法规与行政命令官方 RSS"
+url = "https://www.federalregister.gov/documents/rss"
+adapter = "rss"
+interval_hours = 12
+kind = "standard"
+tier = "primary"
+keywords = ["rule", "proposed rule", "executive order"]
+reason = "美国联邦法规与行政命令的官方原文流，法律研究的一手来源"
+
+[[domain]]
+id = "tech_policy_ai"
+name = "科技政策与 AI 治理"
+parent = "law"
+aliases = ["合规", "监管政策", "AI治理", "数据隐私", "科技政策"]
+keywords = ["GDPR", "EU AI Act", "Compliance", "Antitrust", "Privacy", "NIST"]
+exclude_keywords = ["八卦花边"]
+description = "科技政策、AI 治理与数字权利：EFF 与 NIST 官方视角。"
+
+[[domain.sources]]
+id = "eff-updates"
+title = "EFF 电子前哨基金会动态"
+url = "https://www.eff.org/rss/updates.xml"
+adapter = "rss"
+interval_hours = 48
+kind = "news"
+tier = "authority"
+keywords = ["privacy", "copyright", "AI", "antitrust"]
+reason = "数字权利与科技政策圈的长期必读"
+
+[[domain.sources]]
+id = "nist-blog"
+title = "NIST 网络安全洞察博客"
+url = "https://www.nist.gov/blogs/cybersecurity-insights/rss.xml"
+adapter = "rss"
+interval_hours = 48
+kind = "blog"
+tier = "official"
+keywords = ["framework", "risk", "standard"]
+reason = "美国标准机构的安全框架与 AI 风险标准口径（更新频率约月度）"

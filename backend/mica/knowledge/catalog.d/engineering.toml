@@ -1,0 +1,63 @@
+# 工程与制造 —— 内置领域目录（数据层）
+
+[[domain]]
+id = "robotics_embodied"
+name = "机器人与具身智能"
+parent = "engineering"
+aliases = ["机器人", "具身智能", "自动驾驶", "机器人学"]
+keywords = ["VLA", "Sim2Real", "manipulation", "humanoid", "LiDAR"]
+exclude_keywords = ["买车优惠", "试驾软文", "车展八卦"]
+description = "机器人学与具身智能：arXiv cs.RO 论文流与 IEEE Spectrum 工程报道。"
+
+[[domain.sources]]
+id = "arxiv-cs-ro"
+title = "arXiv cs.RO 机器人论文流"
+url = "https://export.arxiv.org/api/query?search_query=cat:cs.RO&sortBy=submittedDate&sortOrder=descending&max_results=30"
+adapter = "academic_arxiv"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = ["humanoid", "VLA", "manipulation", "sim2real"]
+reason = "机器人方向课题级一手入口"
+
+[[domain.sources]]
+id = "ieee-spectrum-robotics"
+title = "IEEE Spectrum 机器人频道"
+url = "https://spectrum.ieee.org/feeds/topic/robotics.rss"
+adapter = "rss"
+interval_hours = 24
+kind = "news"
+tier = "authority"
+keywords = ["robot", "actuator", "sensor"]
+reason = "IEEE 官方工程视角的机器人进展报道"
+
+[[domain]]
+id = "energy_storage"
+name = "新能源与储能"
+parent = "engineering"
+aliases = ["新能源", "储能", "电池", "固态电池", "光伏"]
+keywords = ["Solid-state Battery", "BMS", "LFP", "PV", "hydrogen"]
+exclude_keywords = ["股价涨停", "买车优惠"]
+description = "电池、储能与新能源：arXiv 应用物理类目论文流与 Nature Energy。"
+
+[[domain.sources]]
+id = "rss-app-ph"
+title = "arXiv physics.app-ph 应用物理论文流"
+url = "https://rss.arxiv.org/rss/physics.app-ph"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = ["battery", "photovoltaic", "fuel cell"]
+reason = "应用物理类目（含电池/光伏材料）官方论文流，课题级一手入口"
+
+[[domain.sources]]
+id = "nature-energy"
+title = "Nature Energy 期刊目录"
+url = "https://www.nature.com/nenergy.rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+keywords = []
+reason = "能源研究顶刊的一手目录"

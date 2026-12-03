@@ -1,0 +1,345 @@
+# 计算机与人工智能 —— 内置领域目录（数据层）
+# 收录原则：仅收实测可达（2026-12-03 探针 200 且条目≥3）；新闻密度低的纯新闻站不收。
+# tier: primary=一手研究 authority=圈内必读 official=官方工程信号 vendor=厂商宣传 search=定向搜索
+
+[[domain]]
+id = "ml_research"
+name = "机器学习研究"
+parent = "cs_ai"
+aliases = ["机器学习", "深度学习", "ML", "统计学习"]
+keywords = ["transformer", "diffusion", "RLHF", "scaling law", "benchmark", "dataset"]
+exclude_keywords = ["AI绘图", "卖课", "股票行情", "网红带货"]
+description = "机器学习方法与理论研究：arXiv 论文流、头部实验室研究博客与高质量解读。"
+
+[[domain.sources]]
+id = "arxiv-cs-lg"
+title = "arXiv cs.LG 机器学习论文流"
+url = "https://export.arxiv.org/api/query?search_query=cat:cs.LG&sortBy=submittedDate&sortOrder=descending&max_results=30"
+adapter = "academic_arxiv"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = ["scaling", "benchmark", "alignment", "diffusion"]
+reason = "机器学习最大类目的官方论文流，课题级一手入口"
+
+[[domain.sources]]
+id = "arxiv-stat-ml"
+title = "arXiv stat.ML 统计机器学习论文流"
+url = "https://rss.arxiv.org/rss/stat.ML"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = ["causal", "bayesian", "theory"]
+reason = "统计与理论视角的机器学习一手预印本"
+
+[[domain.sources]]
+id = "deepmind-blog"
+title = "Google DeepMind 研究博客"
+url = "https://deepmind.google/blog/rss.xml"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "official"
+keywords = ["research", "model", "science"]
+reason = "头部实验室一手研究发布口径"
+
+[[domain.sources]]
+id = "openai-news"
+title = "OpenAI 官方研究与新模型发布"
+url = "https://openai.com/news/rss.xml"
+adapter = "rss"
+interval_hours = 24
+kind = "release"
+tier = "official"
+keywords = ["model", "research", "safety"]
+reason = "前沿模型发布与研究公告的第一手来源"
+
+[[domain.sources]]
+id = "alignment-forum"
+title = "Alignment Forum 对齐研究讨论"
+url = "https://www.alignmentforum.org/feed.xml?view=full"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "authority"
+keywords = ["alignment", "safety", "interpretability"]
+reason = "对齐与安全研究圈的深度讨论社区"
+
+[[domain.sources]]
+id = "quanta"
+title = "Quanta Magazine 深度科学解读"
+url = "https://api.quantamagazine.org/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "news"
+tier = "authority"
+keywords = ["mathematics", "computer science", "physics"]
+reason = "交叉学科高质量解释性报道，覆盖 ML/数学/物理"
+
+[[domain]]
+id = "llm_systems"
+name = "大模型与推理系统"
+parent = "cs_ai"
+aliases = ["AI工程学", "AI工程", "人工智能", "大模型", "LLM", "Agent", "机器学习系统", "推理系统"]
+keywords = ["vLLM", "inference", "quantization", "KV Cache", "RAG", "evaluation"]
+exclude_keywords = ["AI绘图美女", "Prompt卖课", "股票行情", "网红带货"]
+description = "大模型推理、Agent 工程与推理框架：论文、官方工程博客与版本发布。"
+
+[[domain.sources]]
+id = "arxiv-cl-ai"
+title = "arXiv cs.CL/cs.AI 语言与 AI 论文流"
+url = "https://export.arxiv.org/api/query?search_query=(cat:cs.CL+OR+cat:cs.AI)&sortBy=submittedDate&sortOrder=descending&max_results=30"
+adapter = "academic_arxiv"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = ["agent", "reasoning", "RAG", "inference"]
+reason = "NLP 与 AI 系统方向的一手论文流"
+
+[[domain.sources]]
+id = "hf-blog"
+title = "Hugging Face 官方工程博客"
+url = "https://huggingface.co/blog/feed.xml"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "official"
+keywords = ["inference", "transformers", "quantization", "eval"]
+reason = "开源大模型推理、量化与评测一线实践"
+
+[[domain.sources]]
+id = "vllm-releases"
+title = "vLLM 推理引擎版本发布"
+url = "https://github.com/vllm-project/vllm/releases.atom"
+adapter = "git_releases"
+interval_hours = 24
+kind = "release"
+tier = "official"
+keywords = ["FP8", "speculative", "attention", "CUDA", "ROCm"]
+reason = "主流推理引擎的版本号、性能特性与架构变更"
+
+[[domain.sources]]
+id = "interconnects"
+title = "Interconnects 大模型产业分析"
+url = "https://www.interconnects.ai/feed"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "authority"
+keywords = ["open weights", "training", "inference"]
+reason = "大模型开放权重生态与产业动态的深度分析"
+
+[[domain]]
+id = "systems_cloud"
+name = "系统与云原生"
+parent = "cs_ai"
+aliases = ["基础软件", "云原生", "分布式系统", "数据库", "操作系统", "内核", "后端架构"]
+keywords = ["Kubernetes", "eBPF", "Raft", "LSM", "io_uring", "OLAP", "latency"]
+exclude_keywords = ["培训班招生", "面试八股文", "软文推广"]
+description = "分布式系统、存储、内核与云原生：论文流、内核圈必读与官方工程博客。"
+
+[[domain.sources]]
+id = "arxiv-cs-dc"
+title = "arXiv cs.DC 分布式计算论文流"
+url = "https://export.arxiv.org/api/query?search_query=cat:cs.DC&sortBy=submittedDate&sortOrder=descending&max_results=30"
+adapter = "academic_arxiv"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = ["consensus", "storage", "scheduling"]
+reason = "分布式系统方向课题级一手入口"
+
+[[domain.sources]]
+id = "lwn"
+title = "LWN.net 内核与自由软件深度报道"
+url = "https://lwn.net/headlines/rss"
+adapter = "rss"
+interval_hours = 24
+kind = "news"
+tier = "authority"
+keywords = ["kernel", "scheduler", "memory", "rust"]
+reason = "内核与系统圈公认的必读深度媒体"
+
+[[domain.sources]]
+id = "hnrss-front"
+title = "Hacker News 首页精选"
+url = "https://hnrss.org/frontpage"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+keywords = []
+reason = "工程师社区的高信号聚合器，系统与工程话题密度高"
+
+[[domain.sources]]
+id = "k8s-blog"
+title = "Kubernetes 官方技术博客"
+url = "https://kubernetes.io/feed.xml"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "official"
+keywords = ["scheduler", "networking", "CRD", "security"]
+reason = "云原生编排官方演进口径"
+
+[[domain.sources]]
+id = "rust-releases"
+title = "Rust 语言版本发布"
+url = "https://github.com/rust-lang/rust/releases.atom"
+adapter = "git_releases"
+interval_hours = 48
+kind = "release"
+tier = "official"
+keywords = ["async", "const", "compiler", "memory"]
+reason = "系统级语言工具链与内存安全生态演进"
+
+[[domain.sources]]
+id = "meta-eng"
+title = "Meta 工程博客"
+url = "https://engineering.fb.com/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "official"
+keywords = ["infrastructure", "database", "storage"]
+reason = "超大规模基础设施的官方工程复盘"
+
+[[domain.sources]]
+id = "aws-arch-blog"
+title = "AWS 架构博客"
+url = "https://aws.amazon.com/blogs/architecture/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "vendor"
+keywords = ["architecture", "resilience", "scaling"]
+reason = "云厂商架构实践（厂商口径，参考阅读）"
+
+[[domain]]
+id = "network_interconnect"
+name = "网络与互连"
+parent = "cs_ai"
+aliases = ["交换芯片技术", "交换芯片", "算力网络", "网络互连", "光互连", "SerDes", "CPO", "数据中心网络"]
+keywords = ["SerDes", "224G", "448G", "CPO", "LPO", "Tomahawk", "UALink", "UEC", "RoCE", "NVLink"]
+exclude_keywords = ["游戏显卡", "娱乐八卦", "股价涨跌", "促销活动"]
+description = "数据中心网络、高速互连与交换芯片：论文流、标准组织与产业必读。"
+
+[[domain.sources]]
+id = "arxiv-switch-interconnect"
+title = "arXiv cs.AR/cs.NI 交换与互连论文流"
+url = "https://export.arxiv.org/api/query?search_query=(cat:cs.AR+OR+cat:cs.NI)+AND+(all:switching+OR+all:interconnect+OR+all:CPO+OR+all:SerDes+OR+all:%22data+center%22)&sortBy=submittedDate&sortOrder=descending&max_results=30"
+adapter = "academic_arxiv"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = ["switch", "CPO", "interconnect", "RDMA", "congestion"]
+reason = "架构与网络类目下交换/互连主题的课题级论文流（类目+关键词检索，替代旧精确短语）"
+
+[[domain.sources]]
+id = "ietf-blog"
+title = "IETF 官方博客（标准与 RFC 动态）"
+url = "https://www.ietf.org/blog/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "official"
+keywords = ["RFC", "standard", "working group"]
+reason = "互联网标准组织的一手动态，RFC 才是网络界的一手文档"
+
+[[domain.sources]]
+id = "ocp-list"
+title = "OCP 开放计算项目公告邮件列表"
+url = "https://ocp-all.groups.io/g/main/rss"
+adapter = "rss"
+interval_hours = 24
+kind = "release"
+tier = "official"
+keywords = ["spec", "contribution", "announcement"]
+reason = "OCP 基金会开放规范与项目公告"
+
+[[domain.sources]]
+id = "nextplatform"
+title = "The Next Platform HPC 与互连深度报道"
+url = "https://www.nextplatform.com/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "news"
+tier = "authority"
+keywords = ["switch", "SerDes", "Ethernet", "InfiniBand", "CPO"]
+reason = "高性能互连与大规模集群的圈内必读媒体"
+
+[[domain.sources]]
+id = "cisco-dc"
+title = "Cisco 数据中心官方博客"
+url = "https://blogs.cisco.com/tag/data-center/feed"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "vendor"
+keywords = ["Silicon One", "Ethernet", "optics", "fabric"]
+reason = "交换芯片原厂演进口径（厂商口径，参考阅读）"
+
+[[domain]]
+id = "security"
+name = "信息安全"
+parent = "cs_ai"
+aliases = ["信息安全", "网络安全", "cybersecurity", "漏洞", "密码学应用"]
+keywords = ["CVE", "exploit", "zero-day", "RCE", "supply chain", "fuzzing"]
+exclude_keywords = ["招聘广告", "卖课推广"]
+description = "安全研究、漏洞披露与官方通告：论文流、研究者博客与官方 advisories。"
+
+[[domain.sources]]
+id = "arxiv-cs-cr"
+title = "arXiv cs.CR 密码与安全论文流"
+url = "https://export.arxiv.org/api/query?search_query=cat:cs.CR&sortBy=submittedDate&sortOrder=descending&max_results=30"
+adapter = "academic_arxiv"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = ["fuzzing", "side channel", "LLM security"]
+reason = "安全研究方向课题级一手入口"
+
+[[domain.sources]]
+id = "krebs"
+title = "Krebs on Security 调查报道"
+url = "https://krebsonsecurity.com/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "authority"
+keywords = ["breach", "ransomware", "fraud"]
+reason = "安全调查报道圈的标杆独立媒体"
+
+[[domain.sources]]
+id = "schneier"
+title = "Schneier on Security 观点博客"
+url = "https://www.schneier.com/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "authority"
+keywords = ["trust", "cryptography", "policy"]
+reason = "安全领域最具影响力的分析视角"
+
+[[domain.sources]]
+id = "cisa-advisories"
+title = "CISA 安全通告（官方 Advisories）"
+url = "https://www.cisa.gov/cybersecurity-advisories/all.xml"
+adapter = "rss"
+interval_hours = 12
+kind = "release"
+tier = "official"
+keywords = ["advisory", "ICS", "vulnerability"]
+reason = "美国官方安全通告原文，含 ICS 与漏洞预警"
+
+[[domain.sources]]
+id = "projectzero"
+title = "Google Project Zero 研究博客"
+url = "https://googleprojectzero.blogspot.com/feeds/posts/default"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "authority"
+keywords = ["0day", "exploit", "research"]
+reason = "顶级漏洞研究团队的完整技术复盘"

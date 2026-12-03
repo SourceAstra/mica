@@ -1,0 +1,145 @@
+# 自然科学与数学 —— 内置领域目录（数据层）
+
+[[domain]]
+id = "physics_astronomy"
+name = "物理与天文"
+parent = "natural"
+aliases = ["物理", "天文", "物理学", "天体物理", "量子物理"]
+keywords = ["quantum", "condensed matter", "cosmology", "particle"]
+exclude_keywords = ["星座运势", "伪科学"]
+description = "物理学与天文学：arXiv 论文流、Nature Physics 与高质量科学报道。"
+
+[[domain.sources]]
+id = "rss-astro-ph"
+title = "arXiv astro-ph 天体物理论文流"
+url = "https://rss.arxiv.org/rss/astro-ph"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = []
+reason = "天文学全类目官方论文流，课题级一手入口"
+
+[[domain.sources]]
+id = "nature-physics"
+title = "Nature Physics 期刊目录"
+url = "https://www.nature.com/nphys.rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+keywords = []
+reason = "物理学顶刊的一手目录"
+
+[[domain]]
+id = "mathematics"
+name = "数学"
+parent = "natural"
+aliases = ["数学", "纯数学", "应用数学"]
+keywords = ["proof", "algebra", "geometry", "topology"]
+exclude_keywords = ["奥数培训广告"]
+description = "数学研究：arXiv 活跃类目论文流与高质量解读（v1 精简版，顶刊目录待补）。"
+
+[[domain.sources]]
+id = "rss-math-ag"
+title = "arXiv math.AG 代数几何论文流"
+url = "https://rss.arxiv.org/rss/math.AG"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = []
+reason = "数学最活跃类目之一的官方论文流，课题级一手入口"
+
+[[domain]]
+id = "chem_materials"
+name = "化学与材料"
+parent = "natural"
+aliases = ["化学", "材料科学", "材料", "催化", "电池材料"]
+keywords = ["catalysis", "polymer", "crystal", "battery materials"]
+exclude_keywords = ["保健品微商"]
+description = "化学与材料研究：arXiv 物理化学与材料类目论文流。"
+
+[[domain.sources]]
+id = "rss-chem-ph"
+title = "arXiv physics.chem-ph 物理化学论文流"
+url = "https://rss.arxiv.org/rss/physics.chem-ph"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = []
+reason = "物理化学交叉类目官方论文流，课题级一手入口"
+
+[[domain.sources]]
+id = "rss-mtrl-sci"
+title = "arXiv cond-mat.mtrl-sci 材料科学论文流"
+url = "https://rss.arxiv.org/rss/cond-mat.mtrl-sci"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = []
+reason = "材料科学类目官方论文流，课题级一手入口"
+
+[[domain]]
+id = "earth_environment"
+name = "地球与环境科学"
+parent = "natural"
+aliases = ["地球科学", "气候科学", "环境科学", "海洋", "地质"]
+keywords = ["climate model", "carbon cycle", "remote sensing"]
+exclude_keywords = ["环保倡议众筹"]
+description = "地球与气候科学：arXiv 大气类目论文流与 Nature Climate Change。"
+
+[[domain.sources]]
+id = "rss-ao-ph"
+title = "arXiv physics.ao-ph 大气与海洋论文流"
+url = "https://rss.arxiv.org/rss/physics.ao-ph"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = []
+reason = "大气与海洋物理类目官方论文流，课题级一手入口"
+
+[[domain.sources]]
+id = "nature-climate"
+title = "Nature Climate Change 期刊目录"
+url = "https://www.nature.com/nclimate.rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+keywords = []
+reason = "气候变化顶刊的一手目录"
+
+[[domain]]
+id = "quant_computing"
+name = "量子计算"
+parent = "natural"
+aliases = ["量子计算", "量子信息", "量子处理器"]
+keywords = ["superconducting qubit", "error correction", "quantum advantage"]
+exclude_keywords = ["量子保健品"]
+description = "量子计算与量子信息：arXiv quant-ph 论文流与 Quantum 开放期刊。"
+
+[[domain.sources]]
+id = "rss-quant-ph"
+title = "arXiv quant-ph 量子物理论文流"
+url = "https://rss.arxiv.org/rss/quant-ph"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = []
+reason = "量子信息全类目官方论文流，课题级一手入口"
+
+[[domain.sources]]
+id = "quantum-journal"
+title = "Quantum 开放获取期刊目录"
+url = "https://quantum-journal.org/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+keywords = []
+reason = "量子领域知名开放期刊，全部论文开放获取"

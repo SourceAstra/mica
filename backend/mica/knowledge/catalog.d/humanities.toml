@@ -1,0 +1,136 @@
+# 人文、设计与公共议题 —— 内置领域目录（数据层）
+
+[[domain]]
+id = "product_design"
+name = "产品与设计"
+parent = "humanities"
+aliases = ["产品", "设计", "产品设计", "用户体验", "交互设计", "HCI"]
+keywords = ["usability", "UX research", "accessibility", "design system"]
+exclude_keywords = ["促销活动"]
+description = "用户体验与产品设计：arXiv cs.HC 论文流、NN/g 研究与工程实践。"
+
+[[domain.sources]]
+id = "rss-cs-hc"
+title = "arXiv cs.HC 人机交互论文流"
+url = "https://rss.arxiv.org/rss/cs.HC"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = []
+reason = "人机交互类目官方论文流，课题级一手入口"
+
+[[domain.sources]]
+id = "nngroup"
+title = "Nielsen Norman Group 用户体验研究"
+url = "https://www.nngroup.com/feed/rss/"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "authority"
+keywords = ["usability", "UX", "research"]
+reason = "UX 研究领域最受认可的研究型机构"
+
+[[domain.sources]]
+id = "smashing"
+title = "Smashing Magazine 前端与设计实践"
+url = "https://www.smashingmagazine.com/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "authority"
+keywords = ["css", "accessibility", "performance"]
+reason = "设计与前端工程实践的常青媒体"
+
+[[domain]]
+id = "humanities_society"
+name = "人文与社会"
+parent = "humanities"
+aliases = ["人文", "人文社科", "社会科学", "哲学", "历史", "社会学"]
+keywords = ["philosophy", "ethics", "society"]
+exclude_keywords = []
+description = "人文与思想：Aeon 长文（学术期刊目录待补）。"
+
+[[domain.sources]]
+id = "aeon"
+title = "Aeon 人文与思想长文"
+url = "https://aeon.co/feed.rss"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "authority"
+keywords = ["philosophy", "psychology", "science culture"]
+reason = "哲学、心理与社会文化的高质量长文（编辑出版内容）"
+
+[[domain]]
+id = "culture_public"
+name = "文化与公共事务"
+parent = "humanities"
+aliases = ["文化", "传播", "媒体", "公共政策", "国际事务", "国际关系", "新闻传播"]
+keywords = []
+exclude_keywords = []
+description = "公共事务与文化议题：联合国官方新闻与学者公共写作。"
+
+[[domain.sources]]
+id = "un-news-zh"
+title = "联合国新闻（中文）"
+url = "https://news.un.org/feed/subscribe/zh/news/all/rss.xml"
+adapter = "rss"
+interval_hours = 24
+kind = "news"
+tier = "official"
+keywords = []
+reason = "联合国官方中文国际事务与人道议题新闻"
+
+[[domain.sources]]
+id = "theconversation"
+title = "The Conversation 学者公共写作"
+url = "https://theconversation.com/global/articles.atom"
+adapter = "rss"
+interval_hours = 24
+kind = "news"
+tier = "authority"
+keywords = []
+reason = "学者面向公众的跨学科解释性写作"
+
+[[domain]]
+id = "agriculture_food"
+name = "农业与食品"
+parent = "humanities"
+aliases = ["农业", "食品", "粮食", "农业产业", "粮食安全", "农业科技"]
+keywords = ["agritech", "food system", "crop"]
+exclude_keywords = []
+description = "农业与食品系统：FAO 官方、Nature Food 与行业必读。"
+
+[[domain.sources]]
+id = "faonews"
+title = "联合国粮农组织 FAO 新闻"
+url = "https://www.fao.org/feeds/fao-newsroom-rss"
+adapter = "rss"
+interval_hours = 24
+kind = "news"
+tier = "official"
+keywords = []
+reason = "FAO 官方农业与粮食安全消息"
+
+[[domain.sources]]
+id = "nature-food"
+title = "Nature Food 期刊目录"
+url = "https://www.nature.com/natfood.rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+keywords = []
+reason = "食品系统研究顶刊的一手目录"
+
+[[domain.sources]]
+id = "agfunder"
+title = "AgFunderNews 农业食品科技"
+url = "https://agfundernews.com/feed"
+adapter = "rss"
+interval_hours = 24
+kind = "news"
+tier = "authority"
+keywords = ["agritech", "startup", "investment"]
+reason = "农业食品科技产业圈的必读媒体"

@@ -1,0 +1,54 @@
+# 电子与硬件 —— 内置领域目录（数据层）
+
+[[domain]]
+id = "chips_packaging"
+name = "芯片与先进封装"
+parent = "hardware"
+aliases = ["半导体", "芯片设计", "先进封装", "IC设计", "HBM", "CoWoS", "Chiplet", "芯片"]
+keywords = ["HBM4", "CoWoS", "UCIe", "TSMC", "GAA", "2nm", "Foundry", "Interposer"]
+exclude_keywords = ["股市点评", "概念股推荐", "散户", "营销广告"]
+description = "芯片架构、工艺与先进封装：论文流、技术媒体与官方期刊。"
+
+[[domain.sources]]
+id = "arxiv-cs-ar"
+title = "arXiv cs.AR 计算机架构论文流"
+url = "https://rss.arxiv.org/rss/cs.AR"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = ["accelerator", "NoC", "memory"]
+reason = "芯片架构方向课题级一手入口"
+
+[[domain.sources]]
+id = "nature-electronics"
+title = "Nature Electronics 期刊目录"
+url = "https://www.nature.com/natelectron.rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+keywords = ["device", "circuit", "neuromorphic"]
+reason = "电子学顶刊的一手目录"
+
+[[domain.sources]]
+id = "semiengineering"
+title = "Semiconductor Engineering 技术深度"
+url = "https://semiengineering.com/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "news"
+tier = "authority"
+keywords = ["packaging", "verification", "power", "yield"]
+reason = "半导体工艺、封装与设计实现圈的必读技术媒体"
+
+[[domain.sources]]
+id = "servethehome"
+title = "ServeTheHome 服务器硬件评测"
+url = "https://www.servethehome.com/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "news"
+tier = "vendor"
+keywords = ["ASIC", "GPU", "PCIe", "CXL", "NIC"]
+reason = "服务器平台实测（评测站口径，参考阅读）"

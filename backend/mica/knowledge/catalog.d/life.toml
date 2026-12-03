@@ -1,0 +1,127 @@
+# 生命科学与健康 —— 内置领域目录（数据层）
+
+[[domain]]
+id = "clinical_medicine"
+name = "临床医学"
+parent = "life"
+aliases = ["医学", "临床医学", "肿瘤学", "循证医学", "药学", "内科", "外科"]
+keywords = ["Phase III", "RCT", "OS", "PFS", "FDA", "Guideline", "NCCN", "Biomarker", "Immunotherapy"]
+exclude_keywords = ["养生偏方", "保健品招商", "神医", "医疗广告"]
+description = "临床研究四大刊目录：NEJM、The Lancet、JAMA、Nature Medicine。"
+
+[[domain.sources]]
+id = "nejm"
+title = "NEJM 新英格兰医学杂志目录"
+url = "https://www.nejm.org/action/showFeed?jc=nejm&type=etoc&feed=rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+keywords = ["trial", "therapy", "placebo", "survival"]
+reason = "临床医学第一刊，临床试验与疗效终点一手目录"
+
+[[domain.sources]]
+id = "lancet"
+title = "The Lancet 柳叶刀目录"
+url = "https://www.thelancet.com/rssfeed/lancet_current.xml"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+keywords = ["randomized", "mortality", "guideline"]
+reason = "全球大型随机对照试验与临床指南更新"
+
+[[domain.sources]]
+id = "jama"
+title = "JAMA 美国医学会杂志目录"
+url = "https://jamanetwork.com/rss/site_3/67.xml"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+keywords = ["cohort", "meta-analysis", "guideline"]
+reason = "美国医学会官方期刊，临床证据与卫生政策"
+
+[[domain.sources]]
+id = "nature-medicine"
+title = "Nature Medicine 期刊目录"
+url = "https://www.nature.com/nm.rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+keywords = ["biomarker", "genomic", "therapy"]
+reason = "转化医学与前沿疗法突破"
+
+[[domain]]
+id = "bio_life"
+name = "生命科学与生物医药"
+parent = "life"
+aliases = ["生物", "生物学", "生命科学", "生物医药", "基因", "细胞"]
+keywords = ["CRISPR", "single cell", "genomics", "protein structure"]
+exclude_keywords = ["养生保健品"]
+description = "基础生命科学：Nature、Science、Nature Biotechnology 一手目录。"
+
+[[domain.sources]]
+id = "nature"
+title = "Nature 期刊目录"
+url = "https://www.nature.com/nature.rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+keywords = []
+reason = "综合科学第一刊，生命科学重磅结果首选发表地"
+
+[[domain.sources]]
+id = "science-etoc"
+title = "Science 期刊目录"
+url = "https://www.science.org/action/showFeed?jc=science&type=etoc&feed=rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+keywords = []
+reason = "综合科学顶刊一期目录"
+
+[[domain.sources]]
+id = "nature-biotech"
+title = "Nature Biotechnology 期刊目录"
+url = "https://www.nature.com/nbt.rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+keywords = ["CRISPR", "bioprocess", "therapy"]
+reason = "生物技术转化研究顶刊目录"
+
+[[domain]]
+id = "neuro_cognitive"
+name = "神经与认知科学"
+parent = "life"
+aliases = ["神经科学", "脑科学", "认知科学", "心理学", "Neuroscience"]
+keywords = ["cortex", "connectome", "behavior", "cognition"]
+exclude_keywords = ["成功学鸡汤"]
+description = "神经与认知科学：arXiv q-bio.NC 论文流与 Nature Neuroscience。"
+
+[[domain.sources]]
+id = "rss-q-bio-nc"
+title = "arXiv q-bio.NC 神经科学论文流"
+url = "https://rss.arxiv.org/rss/q-bio.NC"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = []
+reason = "计算神经科学类目官方论文流，课题级一手入口"
+
+[[domain.sources]]
+id = "nature-neuro"
+title = "Nature Neuroscience 期刊目录"
+url = "https://www.nature.com/neuro.rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+keywords = []
+reason = "神经科学顶刊的一手目录"

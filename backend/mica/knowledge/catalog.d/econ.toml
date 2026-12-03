@@ -1,0 +1,63 @@
+# 经济、金融与管理 —— 内置领域目录（数据层）
+
+[[domain]]
+id = "econ_macro"
+name = "经济学与宏观研究"
+parent = "econ"
+aliases = ["宏观经济", "经济研究", "经济学", "货币政策", "央行"]
+keywords = ["FOMC", "Yield Curve", "CPI", "Liquidity", "Credit Spread", "inflation"]
+exclude_keywords = ["涨停板预测", "带单老师", "币圈喊单", "开户返佣"]
+description = "经济学研究与宏观政策：arXiv econ 论文流与央行/清算行官方发布。"
+
+[[domain.sources]]
+id = "rss-econ-gn"
+title = "arXiv econ.GN 一般经济学论文流"
+url = "https://rss.arxiv.org/rss/econ.GN"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = []
+reason = "经济学类目官方论文流，课题级一手入口"
+
+[[domain.sources]]
+id = "fed-press"
+title = "美联储官方新闻与政策声明"
+url = "https://www.federalreserve.gov/feeds/press_all.xml"
+adapter = "rss"
+interval_hours = 24
+kind = "release"
+tier = "official"
+keywords = ["FOMC", "monetary", "rate"]
+reason = "央行货币政策与利率决议的一手官方口径（新闻稿，非研究报告）"
+
+[[domain.sources]]
+id = "bis-press"
+title = "国际清算银行 BIS 官方新闻稿"
+url = "https://www.bis.org/doclist/all_pressrels.rss"
+adapter = "rss"
+interval_hours = 48
+kind = "release"
+tier = "official"
+keywords = ["liquidity", "stability", "CBDC"]
+reason = "全球金融稳定议题的官方口径（新闻稿，研究工作论文目录待补）"
+
+[[domain]]
+id = "investing_quant"
+name = "投资研究与量化金融"
+parent = "econ"
+aliases = ["金融", "投资研究", "二级市场", "量化", "资产配置", "量化金融"]
+keywords = ["Valuation", "Capex", "ROE", "portfolio", "risk management"]
+exclude_keywords = ["荐股", "带单", "开户返佣"]
+description = "量化与投资研究：arXiv q-fin 论文流（机构研报目录待补）。"
+
+[[domain.sources]]
+id = "rss-q-fin"
+title = "arXiv q-fin 量化金融论文流"
+url = "https://rss.arxiv.org/rss/q-fin"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+keywords = []
+reason = "量化金融全类目官方论文流，课题级一手入口"

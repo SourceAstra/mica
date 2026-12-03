@@ -10,6 +10,7 @@ dependencies = [
   "httpx",
   "tzdata; sys_platform == 'win32'",
   "pywebview; sys_platform != 'linux'",
+  "PyMuPDF",
 ]
 
 [project.scripts]
@@ -17,3 +18,6 @@ mica = "mica.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
+
+[tool.setuptools.package-data]
+mica = ["knowledge/catalog.d/*.toml"]
