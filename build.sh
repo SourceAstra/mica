@@ -167,10 +167,13 @@ build_win_installer() {
     }
     local out_exe="$DIST_DIR/Mica-Setup-${VERSION}-x64.exe"
     local nsi="$stage_root/mica-setup.nsi"
+    local icon="$MICA_ROOT/docs/assets/mica.ico"
     cat >"$nsi" <<NSI
 Unicode true
 !include "MUI2.nsh"
 
+Icon "$icon"
+UninstallIcon "$icon"
 Name "Mica"
 OutFile "$out_exe"
 InstallDir "\$LOCALAPPDATA\\Mica"
@@ -207,9 +210,9 @@ Section "Mica"
   WriteUninstaller "\$INSTDIR\\Uninstall Mica.exe"
   SetOutPath "\$INSTDIR"
   CreateDirectory "\$SMPROGRAMS\\Mica"
-  CreateShortCut "\$SMPROGRAMS\\Mica\\Mica.lnk" "\$INSTDIR\\Mica.bat"
-  CreateShortCut "\$SMPROGRAMS\\Mica\\卸载 Mica.lnk" "\$INSTDIR\\Uninstall Mica.exe"
-  CreateShortCut "\$DESKTOP\\Mica.lnk" "\$INSTDIR\\Mica.bat"
+  CreateShortCut "\$SMPROGRAMS\\Mica\\Mica.lnk" "\$INSTDIR\\Mica.bat" "" "\$INSTDIR\\mica.ico"
+  CreateShortCut "\$SMPROGRAMS\\Mica\\卸载 Mica.lnk" "\$INSTDIR\\Uninstall Mica.exe" "" "\$INSTDIR\\mica.ico"
+  CreateShortCut "\$DESKTOP\\Mica.lnk" "\$INSTDIR\\Mica.bat" "" "\$INSTDIR\\mica.ico"
 SectionEnd
 
 Section "Uninstall"
@@ -818,6 +821,7 @@ package_platform() {
                 download_wheels "$platform_key" "$stage/wheels"
             fi
             write_win32_scripts "$stage"
+            cp "$MICA_ROOT/docs/assets/mica.ico" "$stage/mica.ico"
             local out_zip="$DIST_DIR/${pkg_name}.zip"
             rm -f "$out_zip"
             "$PYTHON_BIN" - "$stage_root" "$pkg_name" "$out_zip" <<'PY'
