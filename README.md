@@ -24,9 +24,9 @@
 ## 演示视频
 
 <p align="center">
-  <video src="docs/screenshots/mica-promo-zh-web.mp4" controls playsinline width="880"></video>
+  <video src="https://github.com/SourceAstra/mica/releases/download/promo-demo/mica-promo-zh-web.mp4" controls playsinline width="880"></video>
   <br />
-  <sub>60 秒实机演示（有声）。若你的客户端不内嵌播放，<a href="docs/screenshots/mica-promo-zh-web.mp4">点这里直接观看</a> · <a href="README.EN.md">English demo</a></sub>
+  <sub>60 秒实机演示（有声）。若你的客户端不内嵌播放，<a href="https://github.com/SourceAstra/mica/releases/download/promo-demo/mica-promo-zh-web.mp4">点这里直接观看</a> · <a href="README.EN.md">English demo</a></sub>
 </p>
 
 ---

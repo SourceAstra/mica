@@ -24,9 +24,9 @@
 ## Demo Video
 
 <p align="center">
-  <video src="docs/screenshots/mica-promo-en-web.mp4" controls playsinline width="880"></video>
+  <video src="https://github.com/SourceAstra/mica/releases/download/promo-demo/mica-promo-en-web.mp4" controls playsinline width="880"></video>
   <br />
-  <sub>51-second narrated hands-on demo. If your client doesn't render inline video, <a href="docs/screenshots/mica-promo-en-web.mp4">watch it directly</a> · <a href="README.md">中文演示</a></sub>
+  <sub>51-second narrated hands-on demo. If your client doesn't render inline video, <a href="https://github.com/SourceAstra/mica/releases/download/promo-demo/mica-promo-en-web.mp4">watch it directly</a> · <a href="README.md">中文演示</a></sub>
 </p>
 
 ---
