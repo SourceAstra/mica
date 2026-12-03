@@ -81,11 +81,8 @@ export function DiscoveryFeed({
     const filters = new URLSearchParams({
       status: effectiveStatus, domain, day, range: dateRange, q: query, source_id: sourceId, offset: String(offset),
     });
-    if (offset === 0) {
-      setEntries([]);
-      setCounts(null);
-      setNextOffset(null);
-    }
+    // 静默刷新：不清空旧列表，加载期间保留内容 + loading 提示，成功后整体替换，
+    // 避免轮询期间页面反复塌陷（一跳一跳）。过滤条件变化的清空由 effect 处理。
     setLoading(true);
     setError("");
     void api<CandidatePage>(`/discovery/candidates?${filters}`, { signal: controller.signal })
@@ -108,9 +105,21 @@ export function DiscoveryFeed({
       });
   };
 
+  const lastFilterKey = useRef("");
+  const filterKey = `${domain}|${day}|${dateRange}|${query}|${sourceId}|${effectiveStatus}`;
   useEffect(() => {
+    // 过滤条件真正变化时先清空（旧内容与新条件无关）；轮询触发的 refreshKey
+    // 变化走静默刷新——保留旧列表直到新数据到达，防止页面反复塌陷跳动。
+    const filtersChanged = lastFilterKey.current !== filterKey;
+    lastFilterKey.current = filterKey;
+    if (filtersChanged) {
+      setEntries([]);
+      setCounts(null);
+      setNextOffset(null);
+    }
     load(0);
     return () => request.current?.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [domain, day, dateRange, query, sourceId, effectiveStatus, refreshKey]);
 
   const markKept = (candidateId: string, itemId: string, pageId?: string) => {
