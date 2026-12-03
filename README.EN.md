@@ -24,9 +24,11 @@
 ## Demo Video
 
 <p align="center">
-  <video src="https://github.com/SourceAstra/mica/releases/download/promo-demo/mica-promo-en-web.mp4" controls playsinline width="880"></video>
+  <a href="https://cdn.jsdelivr.net/gh/SourceAstra/mica@master/docs/screenshots/mica-promo-en-web.mp4">
+    <img src="docs/screenshots/promo-en-poster.jpg" alt="▶ Play: Mica 51-second narrated demo" width="880" />
+  </a>
   <br />
-  <sub>51-second narrated hands-on demo. If your client doesn't render inline video, <a href="https://github.com/SourceAstra/mica/releases/download/promo-demo/mica-promo-en-web.mp4">watch it directly</a> · <a href="README.md">中文演示</a></sub>
+  <sub>▶ <b>Click the poster to play</b> · 51-second narrated hands-on demo · <a href="https://github.com/SourceAstra/mica/releases/download/promo-demo/mica-promo-en-web.mp4">Download mp4</a> · <a href="README.md">中文演示</a></sub>
 </p>
 
 ---

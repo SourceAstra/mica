@@ -24,9 +24,11 @@
 ## 演示视频
 
 <p align="center">
-  <video src="https://github.com/SourceAstra/mica/releases/download/promo-demo/mica-promo-zh-web.mp4" controls playsinline width="880"></video>
+  <a href="https://cdn.jsdelivr.net/gh/SourceAstra/mica@master/docs/screenshots/mica-promo-zh-web.mp4">
+    <img src="docs/screenshots/promo-zh-poster.jpg" alt="▶ 播放：Mica 60 秒实机演示" width="880" />
+  </a>
   <br />
-  <sub>60 秒实机演示（有声）。若你的客户端不内嵌播放，<a href="https://github.com/SourceAstra/mica/releases/download/promo-demo/mica-promo-zh-web.mp4">点这里直接观看</a> · <a href="README.EN.md">English demo</a></sub>
+  <sub>▶ <b>点击海报播放</b> · 60 秒实机演示（有声） · <a href="https://github.com/SourceAstra/mica/releases/download/promo-demo/mica-promo-zh-web.mp4">下载 mp4</a> · <a href="README.EN.md">English demo</a></sub>
 </p>
 
 ---
