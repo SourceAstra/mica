@@ -1,6 +1,7 @@
 """模型、搜索、二元自治模式与自动处理日志接口。"""
 
 import asyncio
+import platform
 import sys
 
 from starlette.concurrency import run_in_threadpool
@@ -8,6 +9,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from mica import __version__
 from mica.api.workspace import WORKSPACE_API, _field, _object_body
 from mica.knowledge import worker_settings
 from mica.knowledge.domain_policy import domain_key, domain_override, policy_for
@@ -15,6 +17,141 @@ from mica.knowledge.notebooklm_cli import run_notebooklm
 from mica.knowledge.settings import DEFAULT_DOMAIN_PROMPTS
 from mica.knowledge.wechat_mp import WeChatMPClient
 from mica.knowledge.workspace import WorkspaceError
+
+ABOUT_META = {
+    "app": "mica",
+    "tagline": "你的个人智库",
+    "author": "何志川",
+    "wechat": "KeyholeView",
+    "project_url": "https://github.com/SourceAstra/mica",
+    "gitee_url": "https://gitee.com/chris_huo/mica",
+    "license": "AGPL-3.0",
+}
+
+# 关于页「更新说明」：与 CHANGELOG.md 的当期小节保持一致（发新版本时同步改这两处）。
+RELEASE_NOTES = {
+    "version": "0.1.2",
+    "date": "2026-12-04",
+    "sections": [
+        {
+            "title": "新增 · 与手机的连接",
+            "items": [
+                "飞书 / 个人微信扫码即连：官方长连接 + 私聊白名单，无需公网回调地址",
+                "主动推送到手机：每日简报、T0 高优信号实时推送、待审收件箱提醒，安静时段防打扰",
+                "手机卡片直达：入库 / 精读 / 原文 / 长按追问，评价反馈直通品位模型",
+                "手机远程运维：宿主机体检与程序启停重启，高危动作 60 秒验证码二次确认",
+            ],
+        },
+        {
+            "title": "关于页与更新说明",
+            "items": [
+                "新增「关于」页：版本信息、检查更新（仅提醒不自动安装）、GitHub Star 引导与本页更新说明",
+            ],
+        },
+        {
+            "title": "修复",
+            "items": [
+                "推送记录时间文案显示错误",
+            ],
+        },
+    ],
+}
+
+RELEASES_API = "https://api.github.com/repos/SourceAstra/mica/releases/latest"
+RELEASES_PAGE = "https://github.com/SourceAstra/mica/releases/latest"
+GITEE_RELEASES_PAGE = "https://gitee.com/chris_huo/mica/releases"
+GITEE_LATEST_JSON = "https://gitee.com/chris_huo/mica/raw/master/latest.json"
+_UPDATE_CACHE: dict[str, object] = {"at": 0.0, "payload": None}
+_UPDATE_TTL_SECONDS = 3600.0
+
+
+def _version_tuple(text: str) -> tuple[int, ...]:
+    cleaned = text.strip().lstrip("vV")
+    parts: list[int] = []
+    for chunk in cleaned.split(".")[:4]:
+        digits = "".join(ch for ch in chunk if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
+
+
+def _check_github_release() -> dict[str, object]:
+    """检查更新：优先 Gitee 版本清单（国内直连快），不可达再降级 GitHub API。"""
+    import httpx
+
+    try:
+        with httpx.Client(timeout=5.0, follow_redirects=True) as client:
+            resp = client.get(GITEE_LATEST_JSON, headers={"User-Agent": "mica-updates"})
+        if resp.status_code == 200:
+            data = resp.json()
+            tag = str(data.get("version") or "").strip()
+            if tag:
+                latest = tag.lstrip("vV")
+                return {
+                    "state": "ok",
+                    "latest": latest,
+                    "has_update": _version_tuple(latest) > _version_tuple(__version__),
+                    "release_url": str(data.get("download_url") or GITEE_RELEASES_PAGE),
+                    "source": "gitee",
+                }
+    except Exception:
+        pass  # Gitee 不可达：降级走 GitHub
+
+    try:
+        with httpx.Client(timeout=6.0, follow_redirects=True) as client:
+            resp = client.get(RELEASES_API, headers={"Accept": "application/vnd.github+json", "User-Agent": "mica-updates"})
+        if resp.status_code != 200:
+            return {
+                "state": "unavailable",
+                "reason": f"GitHub 返回 {resp.status_code}（仓库未公开或网络不可达）",
+            }
+        tag = str(resp.json().get("tag_name") or "").strip()
+        if not tag:
+            return {"state": "unavailable", "reason": "GitHub 响应缺少 tag_name"}
+    except Exception as exc:  # 网络超时/代理失败：静默降级为未知
+        return {"state": "unavailable", "reason": f"网络不可达：{type(exc).__name__}"}
+
+    latest = tag.lstrip("vV")
+    has_update = _version_tuple(latest) > _version_tuple(__version__)
+    return {
+        "state": "ok",
+        "latest": latest,
+        "has_update": has_update,
+        "release_url": RELEASES_PAGE,
+        "source": "github",
+    }
+
+
+async def updates_check(request: Request) -> JSONResponse:
+    import time
+
+    force = request.query_params.get("force") == "1"
+    now = time.time()
+    cached = _UPDATE_CACHE.get("payload")
+    if not force and isinstance(cached, dict) and now - float(_UPDATE_CACHE.get("at") or 0.0) < _UPDATE_TTL_SECONDS:
+        return JSONResponse({**cached, "current": __version__, "cached": True})
+
+    result = await run_in_threadpool(_check_github_release)
+    payload = {**result, "current": __version__, "checked_at": now, "cached": False}
+    if result.get("state") == "ok":
+        _UPDATE_CACHE["at"] = now
+        _UPDATE_CACHE["payload"] = result
+    return JSONResponse(payload)
+
+
+async def about(request: Request) -> JSONResponse:
+    def _load() -> dict[str, object]:
+        return {
+            **ABOUT_META,
+            "version": __version__,
+            "release_notes": RELEASE_NOTES,
+            "runtime": {
+                "python": platform.python_version(),
+                "platform": platform.platform(),
+                "data_dir": str(request.app.state.workspace.root),
+            },
+        }
+
+    return JSONResponse(await run_in_threadpool(_load))
 
 
 async def model_setting(request: Request) -> JSONResponse:
@@ -456,6 +593,8 @@ def settings_routes() -> list[Route]:
         Route(f"{WORKSPACE_API}/models/pool", model_pool, methods=["GET", "PUT"]),
         Route(f"{WORKSPACE_API}/models/discover", discover_models_endpoint, methods=["POST"]),
         Route(f"{WORKSPACE_API}/models/test", test_model_endpoint, methods=["POST"]),
+        Route(f"{WORKSPACE_API}/about", about, methods=["GET"]),
+        Route(f"{WORKSPACE_API}/updates/check", updates_check, methods=["GET"]),
         Route(f"{WORKSPACE_API}/autonomy", autonomy_setting, methods=["GET", "PUT"]),
         Route(f"{WORKSPACE_API}/autonomy/logs", autonomy_logs, methods=["GET"]),
         Route(
