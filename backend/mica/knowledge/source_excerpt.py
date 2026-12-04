@@ -7,6 +7,7 @@ import re
 
 MAX_EXCERPT_CHARS = 1200
 _BLOCKS = {"article", "blockquote", "br", "div", "h1", "h2", "h3", "li", "main", "p", "section", "td"}
+_VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 _SKIP = {"script", "style", "noscript", "template", "nav", "footer", "header"}
 _CONTENT_CONTAINER_CLASSES = frozenset({
     "prose", "article-body", "article-content", "post-content", "blog-content",

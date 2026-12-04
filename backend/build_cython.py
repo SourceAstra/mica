@@ -95,6 +95,14 @@ def _compile_in_sandbox(work_dir: Path, jobs: int) -> list[str]:
     old_cwd = Path.cwd()
     try:
         os.chdir(work_dir)
+        # docstrings 剥离是 Cython.Compiler.Options 模块选项而非编译指令，
+        # 放进 compiler_directives 会在 Cython 3 抛 ValueError: unknown compiler directive
+        try:
+            from Cython.Compiler import Options as _cy_options
+
+            _cy_options.docstrings = False
+        except (ImportError, AttributeError):
+            pass
         ext_modules = cythonize(
             extensions,
             nthreads=jobs,
@@ -104,7 +112,6 @@ def _compile_in_sandbox(work_dir: Path, jobs: int) -> list[str]:
                 "binding": True,
                 "annotation_typing": False,
                 "embedsignature": False,
-                "docstrings": False,
                 "linetrace": False,
             },
         )
