@@ -15,6 +15,9 @@ on:
 jobs:
   build-win32:
     runs-on: windows-latest
+    env:
+      # Windows 控制台默认 cp1252：中文输出会抛 UnicodeEncodeError 让成功的构建以非零退出。
+      PYTHONUTF8: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
