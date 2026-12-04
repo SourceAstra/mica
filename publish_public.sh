@@ -76,15 +76,17 @@ PY
     [[ -d "$PKG_DIR/app/backend/mica" ]] || { printf '错误: 包内找不到 app/backend/mica: %s\n' "$PKG_DIR" >&2; exit 1; }
     mkdir -p "$EXPORT_DIR/backend"
     cp -R "$PKG_DIR/app/backend/mica" "$EXPORT_DIR/backend/mica"
+    # catalog.d 随发行包分发（内置知识源目录），但不进公开仓（用户拍板）。
+    rm -rf "$EXPORT_DIR/backend/mica/knowledge/catalog.d"
     find "$EXPORT_DIR/backend/mica" -name "__pycache__" -type d -prune -exec rm -rf {} + 2>/dev/null || true
     rm -rf "$STAGE_ZIP"
 fi
 
 # ---- 4. 防呆校验：公开树里绝不允许出现的东西 ----
 FAIL=0
-STRAY_PY="$(find "$EXPORT_DIR/backend" -name '*.py' | grep -Ev '/(mica/__init__|mica/__main__)\.py$' || true)"
+STRAY_PY="$(find "$EXPORT_DIR/backend" -name '*.py' | grep -Ev '/__init__\.py$' | grep -Ev '/mica/__main__\.py$' || true)"
 if [[ -n "$STRAY_PY" ]]; then
-    printf '防呆失败: backend 下出现非白名单 .py:\n%s\n' "$STRAY_PY" >&2; FAIL=1
+    printf '防呆失败: backend 下出现非白名单 .py（仅允许各层 __init__.py 包标记与 mica/__main__.py 启动壳）:\n%s\n' "$STRAY_PY" >&2; FAIL=1
 fi
 STRAY_TOML="$(find "$EXPORT_DIR/backend/mica" -name '*.toml' 2>/dev/null || true)"
 if [[ -n "$STRAY_TOML" ]]; then
@@ -127,7 +129,8 @@ if [[ ! -d "$WORKTREE/.git" ]]; then
     git -C "$MICA_ROOT" worktree add --orphan -b "$PUBLIC_BRANCH" "$WORKTREE"
     (cd "$WORKTREE" && rm -rf -- * .gitignore 2>/dev/null || true)
 fi
-rsync -a --delete --exclude '.git/' "$EXPORT_DIR"/ "$WORKTREE"/
+# 排除不带斜杠：worktree 的 .git 是文件（指针），带斜杠的模式保护不了它。
+rsync -a --delete --exclude '.git' "$EXPORT_DIR"/ "$WORKTREE"/
 git -C "$WORKTREE" add -A
 
 if git -C "$WORKTREE" diff --cached --quiet; then
