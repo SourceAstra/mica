@@ -112,7 +112,7 @@ VERSION="$("$PYTHON_BIN" - "$BACKEND_DIR/mica/__init__.py" <<'PY'
 import pathlib, re, sys
 text = pathlib.Path(sys.argv[1]).read_text("utf-8")
 m = re.search(r"""__version__\s*=\s*["\x27]([^"\x27]+)["\x27]""", text)
-print(m.group(1) if m else "0.1.0")
+print(m.group(1) if m else "0.1.2")
 PY
 )"
 
@@ -286,11 +286,11 @@ download_wheels() {
         return
     fi
     mkdir -p "$wheel_dir"
-    local -a pkgs=("starlette" "uvicorn" "python-multipart" "httpx")
+    local -a pkgs=("starlette" "uvicorn" "python-multipart" "httpx" "beautifulsoup4[html5lib]" "soupsieve" "lark-oapi")
     local -a plat_args=()
     case "$platform_key" in
         win32)
-            pkgs+=("tzdata" "PyMuPDF")
+            pkgs+=("tzdata" "PyMuPDF<2")
             plat_args=(--platform win_amd64 --python-version 3.12 --only-binary=:all:)
             ;;
         linux)
@@ -507,16 +507,19 @@ PY
     ensure_build_pip
     local ok=false
     for attempt in 1 2 3; do
-        if "$PIP_BIN" -m pip install --target "$runtime_root/Lib/site-packages" \
+        if "$PIP_BIN" -m pip install --no-compile --target "$runtime_root/Lib/site-packages" \
             --timeout 60 --retries 5 \
             --platform win_amd64 --python-version 3.12 --only-binary=:all: \
-            starlette uvicorn python-multipart httpx tzdata PyMuPDF; then
+            starlette uvicorn python-multipart httpx tzdata "beautifulsoup4[html5lib]" soupsieve lark-oapi "PyMuPDF<2"; then
             ok=true
             break
         fi
         printf '  [提示] 依赖预装第 %d 次失败，重试...\n' "$attempt"
         sleep 3
     done
+    # 瘦身：清掉 wheels 自带的 tests/__pycache__ 与 PyMuPDF 的 C 头文件目录（运行时不需要）。
+    find "$runtime_root/Lib/site-packages" -type d \( -name "__pycache__" -o -name "tests" \) -prune -exec rm -rf {} + 2>/dev/null || true
+    rm -rf "$runtime_root/Lib/site-packages/pymupdf/mupdf-devel" "$runtime_root/Lib/site-packages/fitz/mupdf-devel" 2>/dev/null || true
     if [[ "$ok" != true ]]; then
         rm -rf "$stage/runtime"
         printf '  [提示] 依赖预装失败，本包回退为「目标机需 Python 3.12+」模式。\n'
