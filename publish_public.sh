@@ -64,6 +64,12 @@ rm -rf \
 # backend/mica 整目录先剔除（源码），只留 pyproject.toml；注入步骤再放回二进制树。
 find "$EXPORT_DIR" -name "__pycache__" -type d -prune -exec rm -rf {} + 2>/dev/null || true
 
+# 开发仓 .gitignore 忽略编译产物（*.pyd/*.so/*.c）——公开发行仓恰恰要提交这些二进制，剥掉这几条。
+if [[ -f "$EXPORT_DIR/.gitignore" ]]; then
+    grep -vE '^backend/mica/\*\*/\*\.(pyd|so|c)$' "$EXPORT_DIR/.gitignore" > "$EXPORT_DIR/.gitignore.tmp" \
+        && mv "$EXPORT_DIR/.gitignore.tmp" "$EXPORT_DIR/.gitignore"
+fi
+
 # ---- 3. 注入受保护 win32 二进制树 ----
 if [[ -n "$WIN32_ZIP" ]]; then
     [[ -s "$WIN32_ZIP" ]] || { printf '错误: win32 包不存在: %s\n' "$WIN32_ZIP" >&2; exit 1; }
@@ -125,7 +131,7 @@ if [[ "$DRY_RUN" == true ]]; then
 fi
 
 # ---- 6. 同步到 public-dist 孤儿分支工作树 ----
-if [[ ! -d "$WORKTREE/.git" ]]; then
+if [[ ! -e "$WORKTREE/.git" ]]; then   # worktree 的 .git 是文件（指针），不能用 -d 判
     git -C "$MICA_ROOT" worktree add --orphan -b "$PUBLIC_BRANCH" "$WORKTREE"
     (cd "$WORKTREE" && rm -rf -- * .gitignore 2>/dev/null || true)
 fi
@@ -136,9 +142,16 @@ git -C "$WORKTREE" add -A
 if git -C "$WORKTREE" diff --cached --quiet; then
     printf '快照与上次发布无差异，无需提交。\n'
 else
+    # 防呆：快照提交必须真的包含原生二进制（曾因继承开发仓的 *.pyd 忽略规则而全部漏交）。
+    STAGED_NATIVE="$(git -C "$WORKTREE" diff --cached --name-only | grep -cE '\.(pyd|so)$' || true)"
+    TOTAL_NATIVE="$(find "$EXPORT_DIR/backend" \( -name '*.pyd' -o -name '*.so' \) | wc -l)"
+    if [[ "$TOTAL_NATIVE" -gt 0 && "$STAGED_NATIVE" -lt "$TOTAL_NATIVE" ]]; then
+        printf '防呆失败: 暂存区只含 %s/%s 个原生二进制（多半是忽略规则又把产物挡了）\n' "$STAGED_NATIVE" "$TOTAL_NATIVE" >&2
+        exit 1
+    fi
     SNAP_MSG="dist: public snapshot of ${TAG:-$(git -C "$MICA_ROOT" describe --tags --always HEAD)}"
     git -C "$WORKTREE" commit -q -m "$SNAP_MSG"
-    printf '已提交快照: %s\n' "$SNAP_MSG"
+    printf '已提交快照: %s（含 %s 个原生二进制）\n' "$SNAP_MSG" "$TOTAL_NATIVE"
 fi
 
 if [[ "$DO_PUSH" == true ]]; then
