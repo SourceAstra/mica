@@ -220,9 +220,9 @@ export function AboutSettings() {
             </dd>
           </div>
           <div>
-            <dt>开源许可</dt>
+            <dt>许可</dt>
             <dd>
-              <a className="about-link" href="https://www.gnu.org/licenses/agpl-3.0.html" target="_blank" rel="noreferrer">
+              <a className="about-link" href="https://opensource.org/licenses/MIT" target="_blank" rel="noreferrer">
                 {info.license}
               </a>
             </dd>

@@ -83,7 +83,11 @@ docs/screenshots/wx1.jpg
 /docs/modules/
 /docs/engineering/
 /docs/prototype/
-/docs/assets/
+# /docs/assets/ 整体忽略，但 README 引用的横幅与构建用图标例外（目录须用 /* 才能反选）。
+/docs/assets/*
+!/docs/assets/mica-banner.png
+!/docs/assets/mica-banner-zh-CN.png
+!/docs/assets/mica.ico
 /docs/v5/
 /docs/Figure_Gallery.html
 /docs/Figure_Overview.jpg
