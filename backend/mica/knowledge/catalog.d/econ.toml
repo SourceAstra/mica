@@ -7,7 +7,18 @@ parent = "econ"
 aliases = ["宏观经济", "经济研究", "经济学", "货币政策", "央行"]
 keywords = ["FOMC", "Yield Curve", "CPI", "Liquidity", "Credit Spread", "inflation"]
 exclude_keywords = ["涨停板预测", "带单老师", "币圈喊单", "开户返佣"]
-description = "经济学研究与宏观政策：arXiv econ 论文流与央行/清算行官方发布。"
+description = "宏观经济、货币政策传导、金融摩擦和经济政策实证研究。"
+
+[[domain.sources]]
+id = "openalex-econ-macro"
+title = "OpenAlex 宏观经济与货币政策论文流"
+url = "https://api.openalex.org/works?search=macroeconomics+OR+monetary+policy+OR+inflation+OR+central+bank&filter=topics.field.id:fields/20,is_paratext:false&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["macroeconomics", "monetary policy", "central bank"]
+reason = "OpenAlex 经济学学科宏观与货币政策一手工作论文与期刊流"
 
 [[domain.sources]]
 id = "rss-econ-gn"
@@ -17,7 +28,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = []
+tags = []
 reason = "经济学类目官方论文流，课题级一手入口"
 
 [[domain.sources]]
@@ -28,7 +39,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "release"
 tier = "official"
-keywords = ["FOMC", "monetary", "rate"]
+tags = ["FOMC", "monetary", "rate"]
 reason = "央行货币政策与利率决议的一手官方口径（新闻稿，非研究报告）"
 
 [[domain.sources]]
@@ -39,7 +50,7 @@ adapter = "rss"
 interval_hours = 48
 kind = "release"
 tier = "official"
-keywords = ["liquidity", "stability", "CBDC"]
+tags = ["liquidity", "stability", "CBDC"]
 reason = "全球金融稳定议题的官方口径（新闻稿，研究工作论文目录待补）"
 
 [[domain]]
@@ -49,7 +60,18 @@ parent = "econ"
 aliases = ["金融", "投资研究", "二级市场", "量化", "资产配置", "量化金融"]
 keywords = ["Valuation", "Capex", "ROE", "portfolio", "risk management"]
 exclude_keywords = ["荐股", "带单", "开户返佣"]
-description = "量化与投资研究：arXiv q-fin 论文流（机构研报目录待补）。"
+description = "资产定价、公司金融、金融计量和市场微观结构。"
+
+[[domain.sources]]
+id = "openalex-finance-quant"
+title = "OpenAlex 量化金融与资产定价研究流"
+url = "https://api.openalex.org/works?search=asset+pricing+OR+quantitative+finance+OR+portfolio+optimization&filter=topics.field.id:fields/20,is_paratext:false&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["asset pricing", "quant", "portfolio"]
+reason = "OpenAlex 金融学与资产定价一手研究论文流"
 
 [[domain.sources]]
 id = "rss-q-fin"
@@ -59,5 +81,45 @@ adapter = "rss"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = []
+tags = []
 reason = "量化金融全类目官方论文流，课题级一手入口"
+
+[[domain]]
+id = "econometrics"
+name = "计量与实证经济"
+parent = "econ"
+aliases = ["计量经济学", "实证研究", "政策评估", "因果识别"]
+keywords = ["identification", "regression", "panel", "difference-in-differences", "instrumental"]
+exclude_keywords = ["卖课", "营销广告", "标题党"]
+description = "计量识别、因果推断、面板、时间序列与实证经济学。"
+
+[[domain.sources]]
+id = "arxiv-econ-em"
+title = "arXiv econ.EM 论文流"
+url = "https://rss.arxiv.org/rss/econ.EM"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+tags = ["identification", "regression", "panel"]
+reason = "计量与实证经济方向课题级一手预印本入口"
+
+[[domain]]
+id = "operations_research"
+name = "运筹与优化"
+parent = "econ"
+aliases = ["运筹学", "优化", "供应链优化", "调度", "数学规划"]
+keywords = ["optimization", "convex", "scheduling", "supply chain", "integer programming"]
+exclude_keywords = ["卖课", "营销广告", "标题党"]
+description = "数学规划、随机决策、调度、排队和组合优化。"
+
+[[domain.sources]]
+id = "arxiv-math-oc"
+title = "arXiv math.OC 论文流"
+url = "https://rss.arxiv.org/rss/math.OC"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+tags = ["optimization", "convex", "scheduling"]
+reason = "运筹与优化方向课题级一手预印本入口"

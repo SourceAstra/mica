@@ -12,11 +12,15 @@ from .discovery_papers import arxiv_id
 from . import runlog
 from .reading_reports import ReadingSource
 from .releases import KnowledgeStore
-from .source_excerpt import is_valid_snapshot_html
 from .sources import public_url
 from .workspace import MAX_TEXT_BYTES, WorkspaceError, WorkspaceStore, _json, _now
 
 _EMPTY_TEXT = hashlib.sha256(b"").hexdigest()
+
+
+class ExternalReadingBound(WorkspaceError):
+    def __init__(self) -> None:
+        super().__init__("已保留现有伴读结果绑定的原文版本", 409)
 
 
 def _public_origin(url: str) -> str:
@@ -78,6 +82,12 @@ class ReadingSources:
                 source_id TEXT NOT NULL REFERENCES reading_source_revisions(id),
                 PRIMARY KEY (item_id,item_source_hash)
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS reading_item_external_revisions (
+                item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                item_source_hash TEXT NOT NULL,
+                external_revision TEXT NOT NULL,
+                PRIMARY KEY (item_id,item_source_hash)
+            )""")
 
     @staticmethod
     def _source_from_row(row: sqlite3.Row, visibility: str) -> ReadingSource:
@@ -127,6 +137,11 @@ class ReadingSources:
         metadata = json.loads(row["metadata"]) if row else {}
         if metadata.get("media_type") == "application/pdf" or str(metadata.get("filename") or "").lower().endswith(".pdf"):
             return "original:" + source_hash
+        item_id = target_id if target_type == "item" else entry.get("source_item_id")
+        linked = db.execute("""SELECT external_revision FROM reading_item_external_revisions
+            WHERE item_id=? AND item_source_hash=?""", (item_id, metadata.get("source_sha256"))).fetchone()
+        if linked:
+            return linked["external_revision"]
         return "source:" + source.id
 
     def external_report(self, target_type: str, target_id: str) -> dict[str, Any]:
@@ -134,6 +149,19 @@ class ReadingSources:
             revision = self._external_revision(db, target_type, target_id)
             row = db.execute("SELECT markdown,updated_at FROM external_reading_reports WHERE revision=?", (revision,)).fetchone()
         return {"external_revision": revision, "external_report": dict(row) if row else None}
+
+    def read_pdf_original(self, target_type: str, target_id: str, *, revision: str) -> bytes:
+        with self.workspace.object_maintenance(exclusive=False), self.workspace.connection() as db:
+            db.execute("BEGIN")
+            current = self._external_revision(db, target_type, target_id)
+            if current != revision:
+                raise WorkspaceError("伴读的原文版本已变化，请重新打开工作台", 409)
+            if not current.startswith("original:"):
+                raise WorkspaceError("这条资料暂无可用 PDF 原件", 404)
+            data = self.workspace.read_object(current.removeprefix("original:"))
+        if not data.startswith(b"%PDF-"):
+            raise WorkspaceError("绑定的原件不是有效 PDF", 422)
+        return data
 
     def save_external_report(self, target_type: str, target_id: str, *, revision: str, markdown: str | None) -> dict[str, Any]:
         if markdown is not None and (not markdown.strip() or len(markdown.encode("utf-8")) > MAX_TEXT_BYTES):
@@ -162,37 +190,10 @@ class ReadingSources:
         with self.workspace.connection() as db:
             return self._captured(db, self._candidate(db, candidate_id))
 
-    def _source_html_bytes(self, db: sqlite3.Connection, source: ReadingSource) -> bytes | None:
-        row = db.execute(
-            "SELECT source_hash,text_hash FROM reading_source_revisions WHERE id=?",
-            (source.id,),
-        ).fetchone()
-        if row is None or not row["source_hash"] or row["source_hash"] == row["text_hash"]:
-            return None
-        try:
-            data = self.workspace.read_object(row["source_hash"])
-        except WorkspaceError:
-            return None
-        return data if is_valid_snapshot_html(data) else None
-
-    def has_html_snapshot(self, source: ReadingSource) -> bool:
-        with self.workspace.connection() as db:
-            return self._source_html_bytes(db, source) is not None
-
-    def read_html_snapshot(self, target_type: str, target_id: str) -> bytes | None:
-        with self.workspace.connection() as db:
-            if target_type == "candidate":
-                source = self._captured(db, self._candidate(db, target_id))
-                if source is None:
-                    return None
-            elif target_type in ("item", "knowledge_page"):
-                source, _ = self._item_source(db, target_type, target_id)
-            else:
-                raise WorkspaceError("伴读目标类型无效", 422)
-            return self._source_html_bytes(db, source)
-
     def capture(
-        self, candidate: ReadingCandidate, text: str, *, original_hash: str = "", force: bool = False
+        self, candidate: ReadingCandidate, text: str, *, original_hash: str = "", force: bool = False,
+        preserve_external: bool = False,
+        material_revision: int | None = None,
     ) -> ReadingSource:
         # 保留 PDF 中的分页符和精确原文行，以便报告可定位。
         coverage = "full_text" if text.strip() else "excerpt"
@@ -205,9 +206,16 @@ class ReadingSources:
             current = self._candidate(db, candidate.id)
             if current.url != candidate.url or (coverage == "excerpt" and current.excerpt != candidate.excerpt):
                 raise WorkspaceError("来源内容已更新，请刷新后再精读", 409)
+            if material_revision is not None and material_revision != current.material_revision:
+                raise WorkspaceError("原文版本已变更，请重新打开后导入正文", 409)
             existing = self._captured(db, current)
             if not force and existing and (existing.coverage == "full_text" or coverage == "excerpt"):
                 return existing
+            if preserve_external and db.execute(
+                "SELECT 1 FROM external_reading_reports WHERE revision=?",
+                (self._external_revision(db, "candidate", current.id),),
+            ).fetchone():
+                raise ExternalReadingBound()
             if original_hash:
                 self.workspace.read_object(original_hash)
             text_hash = self.workspace.write_object(encoded)
@@ -228,11 +236,14 @@ class ReadingSources:
             ON CONFLICT(item_id,item_source_hash) DO NOTHING""",
             (item["id"], item["source_sha256"], source.id))
 
-    def link_kept_item(self, target_type: str, target_id: str, item: dict[str, Any]) -> None:
-        """收藏进智库后，把发现侧已捕获的原文版本挂到新资料上，复用同一份精读。"""
-        candidate_id = target_id
+    def link_kept_item(
+        self, target_type: str, target_id: str, item: dict[str, Any], *,
+        reading_candidate_id: str | None = None, material_revision: int | None = None,
+    ) -> None:
+        """按收藏生产者版本绑定原文及已有伴读，复用同一份报告。"""
+        candidate_id = reading_candidate_id or target_id
         with self.workspace.connection(write=True) as db:
-            if target_type == "signal_cluster":
+            if target_type == "signal_cluster" and not reading_candidate_id:
                 row = db.execute(
                     """SELECT candidate_id FROM signal_cluster_members WHERE cluster_id=?
                        ORDER BY is_primary DESC, candidate_id LIMIT 1""",
@@ -242,13 +253,30 @@ class ReadingSources:
                     return
                 candidate_id = row["candidate_id"]
             candidate = self._candidate(db, candidate_id)
+            if material_revision is not None and candidate.material_revision != material_revision:
+                return
             if not candidate.url or candidate.url != item.get("origin_url"):
+                return
+            current = json.loads(WorkspaceStore._item(db, item["id"])["metadata"])
+            if (current.get("source_sha256") != item.get("source_sha256")
+                    or current.get("visibility") != "public_source"
+                    or current.get("status") == "withdrawn"
+                    or current.get("origin_url") != candidate.url):
                 return
             captured = self._captured(db, candidate)
             if captured:
                 self.link_item(db, item, captured)
                 runlog.log("KEEP", target_type, "ok", target=target_id[:12], item=item["id"][:12],
                            reading_linked=captured.id[:12], coverage=captured.coverage)
+            if reading_candidate_id and material_revision is not None:
+                revision = self._external_revision(db, "candidate", candidate_id)
+                if revision.startswith("candidate:") and db.execute(
+                    "SELECT 1 FROM external_reading_reports WHERE revision=?", (revision,),
+                ).fetchone():
+                    db.execute("""INSERT INTO reading_item_external_revisions
+                        (item_id,item_source_hash,external_revision) VALUES(?,?,?)
+                        ON CONFLICT(item_id,item_source_hash) DO NOTHING""",
+                        (item["id"], item["source_sha256"], revision))
 
     def extracted_pdf_text(self, source_hash: str) -> str | None:
         with self.workspace.connection() as db:

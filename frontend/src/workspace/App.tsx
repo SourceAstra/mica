@@ -246,6 +246,7 @@ export function WorkspaceApp({
             openOutput={openOutput}
             openInbox={() => go("inbox")}
             openProfile={openProfile}
+            openTaste={() => setTasteOpen(true)}
             openLibraryColumn={(dom) => {
               setLibraryColumn(dom);
               navigate(libraryLocation("columns"));
@@ -305,6 +306,7 @@ export function WorkspaceApp({
 
         {route === "discover" && (
           <DiscoverView
+            collected={screen.page === "discover" && screen.view === "collected"}
             domains={domains}
             items={workspace?.items || []}
             refreshKey={refreshKey + settingsVersion}

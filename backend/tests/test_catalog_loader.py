@@ -69,6 +69,7 @@ def test_user_layer_merge_semantics(tmp_path: Path) -> None:
     overlay = """
 [[domain]]
 id = "security"
+name = "覆盖安全名称"
 aliases = ["安全圈"]
 [[domain.sources]]
 id = "user-extra"
@@ -91,15 +92,15 @@ reason = "换镜像"
 
 [[domain]]
 id = "security"
-id_note = "同层重复应被跳过"
-title = "不该生效"
+aliases = ["重复条目标识"]
+title = "同文件内重复 domain.id 应被跳过"
 [[domain]]
 id = "user_domain"
 name = "用户自建领域"
 parent = "econ"
 aliases = ["自定义学"]
 [[domain.sources]]
-id = "u1"
+id = "u_1"
 title = "U1"
 url = "https://example.org/u1.xml"
 adapter = "rss"
@@ -108,17 +109,32 @@ kind = "topic"
 tier = "primary"
 reason = "r"
 """
-    user_dir = _user_dir(tmp_path, "overlay.toml", overlay)
+    user_dir = _user_dir(tmp_path, "01-overlay.toml", overlay)
+    (user_dir / "02-append.toml").write_text("""
+[[domain]]
+id = "security"
+[[domain.sources]]
+id = "second_file_src"
+title = "同层跨文件追加源"
+url = "https://example.com/second.xml"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "authority"
+reason = "跨文件并源"
+""", encoding="utf-8")
     domains = {d["id"]: d for d in load_catalog(user_dir)}
     sec = domains["security"]
     sec_ids = [s["id"] for s in sec["sources"]]
-    assert "user-extra" in sec_ids and "krebs" in sec_ids
+    assert "user-extra" in sec_ids and "krebs" in sec_ids and "second_file_src" in sec_ids
     krebs = next(s for s in sec["sources"] if s["id"] == "krebs")
     assert krebs["url"] == "https://example.com/krebs.xml", "同 id 源应被用户层整体替换"
-    assert any(s["id"] not in ("user-extra", "krebs") for s in sec["sources"]), "内置其余源应保留"
+    assert any(s["id"] not in ("user-extra", "krebs", "second_file_src") for s in sec["sources"]), "内置其余源应保留"
     assert "安全圈" in sec["aliases"], "用户层别名应并入"
+    assert "重复条目标识" not in sec["aliases"], "同文件内重复 domain.id 后者应被跳过"
     assert "自定义学" not in sec["aliases"]
     assert domains["user_domain"]["parent"] == "econ"
+    assert domains["user_domain"]["sources"][0]["id"] == "u_1"
     assert "user_domain" in {d["id"] for d in list_catalog_domains(user_dir)}
 
 
@@ -233,12 +249,25 @@ reason = "r"
 
 def test_unknown_domain_fallback_prefers_academic(tmp_path: Path) -> None:
     r = match_catalog_for_domains(["凝聚态物理"])
-    arxiv = r["sources"][0]
-    assert arxiv["adapter"] == "academic_arxiv" and arxiv["selected"] is True
-    assert arxiv["tier"] == "primary" and arxiv["source_kind"] == "topic"
+    oa = r["sources"][0]
+    assert oa["adapter"] == "openalex" and oa["selected"] is True
+    assert oa["tier"] == "primary" and oa["source_kind"] == "topic"
     google = next(s for s in r["sources"] if s["provider"] == "Google 新闻")
     assert google["selected"] is False and "query_disclosure" in google
     assert "凝聚态物理" in r["preset_keywords"]
+
+    med = match_catalog_for_domains(["肿瘤免疫"])
+    adapters = [s["adapter"] for s in med["sources"]]
+    assert "openalex" in adapters and "pubmed_eutils" in adapters
+
+
+def test_tags_not_leaked_to_collection_filter_and_vendor_unselected() -> None:
+    res = match_catalog_for_domains(["信息安全", "网络与互连"])
+    for s in res["sources"]:
+        if s["origin"] == "builtin_catalog":
+            assert s["keywords"] == [], "内置源展示标签 tags 不得泄漏进采集硬过滤 keywords"
+    cisco = next(s for s in res["sources"] if s["title"].startswith("Cisco"))
+    assert cisco["tier"] == "vendor" and cisco["selected"] is False
 
 
 def test_mtime_cache_reload(tmp_path: Path) -> None:
@@ -258,30 +287,22 @@ aliases = ["甲"]
 
 
 def test_professional_gate_report() -> None:
-    """专业性门禁（warn-only 路线图指标）：逐领域给出缺口，不阻塞加载。
-
-    课题级骨干 = kind ∈ {topic, preprint} 且 tier=primary（arXiv 类目流即课题骨干）。
-    断言冻结 v1 基线缺口集：收窄缺口后请有意更新此集合。
-    """
+    """内置主题须有两个公开发表场所，另报告课题流与解读源缺口。"""
     gaps: dict[str, list[str]] = {}
     for d in load_catalog():
-        if d["parent"] == "humanities":
-            continue
-        checks = {
-            "topic": sum(1 for s in d["sources"]
-                         if s["tier"] == "primary" and s["kind"] in ("topic", "preprint")),
-            "primary": sum(1 for s in d["sources"]
-                           if s["tier"] == "primary" and s["kind"] in ("journal_toc", "preprint", "proceedings", "working_paper")),
-            "authority": sum(1 for s in d["sources"] if s["tier"] == "authority"),
-            "non_vendor": sum(1 for s in d["sources"] if s["tier"] not in ("vendor", "search")),
+        sources = [s for s in d["sources"] if not s.get("key_provider")]
+        venue_urls = {
+            s["url"] for s in sources
+            if s["tier"] == "primary" and s["kind"] in catalog.VENUE_KINDS
         }
-        missing = [k for k, v in checks.items() if v == 0]
+        checks = {
+            "topic": any(s["tier"] == "primary" and s["kind"] in ("topic", "preprint") for s in sources),
+            "primary": len(venue_urls) >= 2,
+            "authority": any(s["tier"] == "authority" for s in sources),
+        }
+        missing = [k for k, ok in checks.items() if not ok]
         if missing:
             gaps[d["id"]] = missing
-    print(f"\n门禁缺口（v1 基线）: {gaps}")
-    assert set(gaps) == {
-        "econ_macro", "investing_quant", "energy_storage", "law_regulation",
-        "tech_policy_ai", "clinical_medicine", "bio_life", "neuro_cognitive",
-        "physics_astronomy", "mathematics", "chem_materials", "earth_environment",
-        "quant_computing",
-    }, "门禁缺口与 v1 基线不符：缺口收窄（好消息）或扩大（坏消息）都请复核此集合"
+    print(f"\n目录缺口: {gaps}")
+    missing_venues = [domain for domain, missing in gaps.items() if "primary" in missing]
+    assert not missing_venues, f"公开期刊或会议少于两处: {missing_venues}"

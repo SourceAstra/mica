@@ -16,13 +16,49 @@ import {
 } from "./modelPool";
 import { modelSettingsTabs } from "./routes";
 import type { ModelSettingsTab } from "./routes";
-import type { AppRouteConfig, ModelPoolEntry, ModelPoolResponse, ModelTestResult, ProviderPreset } from "./types";
+import type { AppRouteConfig, ModelPoolEntry, ModelPoolResponse, ModelPricing, ModelTestResult, ProviderPreset } from "./types";
 import { Empty, StatusPill, Tabs } from "./ui";
 
 type ModelNumber = "max_output_tokens" | "timeout_seconds";
 type AppNumber = ModelNumber | "workers" | "max_input_tokens" | "max_item_chars" | "retries";
+type PricingKey = "input_per_1m" | "cache_read_per_1m" | "cache_write_per_1m" | "output_per_1m";
 type NumberDraft<K extends string> = Partial<Record<K, string>>;
 type NumberField<K extends string> = { key: K; label: string; min: number; max: number; inherit?: boolean; hint?: string };
+
+type PricingCurrency = "CNY" | "USD";
+const USD_TO_CNY = 7.25;
+
+const pricingFields: { key: PricingKey; label: string }[] = [
+  { key: "input_per_1m", label: "常规输入" },
+  { key: "cache_read_per_1m", label: "缓存命中" },
+  { key: "cache_write_per_1m", label: "缓存写入" },
+  { key: "output_per_1m", label: "输出" },
+];
+const pricingSourceLabel: Record<NonNullable<ModelPricing["source"]>, string> = {
+  custom: "自定义单价",
+  builtin: "内置参考价",
+  local_free: "本机免费",
+  unpriced: "未配置单价",
+};
+
+const trimDecimal = (value: number, maxDigits = 4) =>
+  Number(value.toFixed(maxDigits)).toString();
+
+const convertPriceValue = (value: number, to: PricingCurrency) =>
+  to === "USD" ? value / USD_TO_CNY : value;
+
+const formatShortPrice = (value: number) => trimDecimal(value, 2);
+
+const modelSummaryPriceText = (model: ModelPoolEntry) => {
+  const active = model.pricing
+    ? { ...model.pricing, source: "custom" as const }
+    : model.resolved_pricing;
+  if (!active || active.source === "unpriced") return { text: "未定价", tone: "unpriced" as const, title: "未匹配到内置参考价，点击展开可填写单价" };
+  if (active.source === "local_free") return { text: "本机免费", tone: "free" as const, title: "Ollama 本地推理免费（¥0 / 1M）" };
+  const text = `¥${formatShortPrice(active.input_per_1m)}/¥${formatShortPrice(active.output_per_1m)}`;
+  const title = `${active.source === "custom" ? "自定义单价" : "内置参考价"}（¥/1M）：常规输入 ¥${active.input_per_1m} · 缓存命中 ¥${active.cache_read_per_1m} · 缓存写入 ¥${active.cache_write_per_1m} · 输出 ¥${active.output_per_1m}`;
+  return { text, tone: active.source === "custom" ? ("custom" as const) : ("builtin" as const), title };
+};
 
 const modelNumbers: NumberField<ModelNumber>[] = [
   { key: "max_output_tokens", label: "默认输出上限（Token）", min: 256, max: 65536 },
@@ -46,6 +82,7 @@ type PoolDraft = {
   configs: Record<string, AppRouteConfig>;
   modelValues: Record<string, NumberDraft<ModelNumber>>;
   appValues: Record<string, NumberDraft<AppNumber>>;
+  pricingValues: Record<string, NumberDraft<PricingKey>>;
 };
 type PatchPool = (change: (draft: PoolDraft) => Partial<PoolDraft>) => void;
 
@@ -57,6 +94,52 @@ function draftFrom(record: ModelPoolResponse): PoolDraft {
     configs: record.app_configs ?? {},
     modelValues: {},
     appValues: {},
+    pricingValues: {},
+  };
+}
+
+function parseModelPricing(
+  model: ModelPoolEntry,
+  drafts: NumberDraft<PricingKey> | undefined,
+  scope: string,
+  currency: PricingCurrency = "CNY",
+): ModelPoolEntry["pricing"] {
+  if (!drafts && !model.pricing) return null;
+  const displayValue = (key: PricingKey) => {
+    if (drafts && drafts[key] !== undefined) return drafts[key] ?? "";
+    if (!model.pricing) return "";
+    return trimDecimal(convertPriceValue(model.pricing[key], currency), 4);
+  };
+  const rawValues: Record<PricingKey, string> = {
+    input_per_1m: displayValue("input_per_1m"),
+    cache_read_per_1m: displayValue("cache_read_per_1m"),
+    cache_write_per_1m: displayValue("cache_write_per_1m"),
+    output_per_1m: displayValue("output_per_1m"),
+  };
+  const trimmed = Object.fromEntries(
+    (Object.entries(rawValues) as [PricingKey, string][]).map(([k, v]) => [k, v.trim()]),
+  ) as Record<PricingKey, string>;
+  if (Object.values(trimmed).every((v) => v === "")) return null;
+  if (!trimmed.input_per_1m && !trimmed.output_per_1m) {
+    throw new Error(`${scope}的自定义单价请至少填写「常规输入」或「输出」单价。`);
+  }
+  const factor = currency === "USD" ? USD_TO_CNY : 1;
+  const parsePrice = (raw: string, label: string) => {
+    const val = Number(raw);
+    if (!/^\d+(?:\.\d{1,6})?$/.test(raw) || !Number.isFinite(val) || val < 0 || val * factor > 100000) {
+      throw new Error(`${scope}的「${label}」须为有效非负数字（折算人民币不超过 100000 元/百万 Token）。`);
+    }
+    return Number((val * factor).toFixed(4));
+  };
+  const inputPrice = trimmed.input_per_1m ? parsePrice(trimmed.input_per_1m, "常规输入") : 0;
+  const outputPrice = trimmed.output_per_1m ? parsePrice(trimmed.output_per_1m, "输出") : 0;
+  const cacheRead = trimmed.cache_read_per_1m ? parsePrice(trimmed.cache_read_per_1m, "缓存命中") : inputPrice;
+  const cacheWrite = trimmed.cache_write_per_1m ? parsePrice(trimmed.cache_write_per_1m, "缓存写入") : inputPrice;
+  return {
+    input_per_1m: inputPrice,
+    output_per_1m: outputPrice,
+    cache_read_per_1m: cacheRead,
+    cache_write_per_1m: cacheWrite,
   };
 }
 
@@ -119,6 +202,8 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
   const [testingUid, setTestingUid] = useState("");
   const [testResults, setTestResults] = useState<Record<string, ModelTestResult>>({});
   const [usageKey, setUsageKey] = useState(0);
+  const [focusModelKey, setFocusModelKey] = useState("");
+  const [currencyByUid, setCurrencyByUid] = useState<Record<string, PricingCurrency>>({});
   const [budget, setBudget] = useState<Record<"model" | "search" | "feed", { used: number; cap: number }> | null>(null);
   const editsModels = tab === "routes" || tab === "pool" || tab === "add";
   const loaded = editor !== null;
@@ -168,10 +253,14 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
     setSaving(true);
     setSaveError("");
     try {
-      const models = draft.models.map((model) => ({
-        ...model,
-        ...parseNumbers(modelNumbers, draft.modelValues[model.uid], modelChoiceLabel(model, draft.models)),
-      }));
+      const models = draft.models.map((model) => {
+        const scope = modelChoiceLabel(model, draft.models);
+        return {
+          ...model,
+          ...parseNumbers(modelNumbers, draft.modelValues[model.uid], scope),
+          pricing: parseModelPricing(model, draft.pricingValues[model.uid], scope, currencyByUid[model.uid] ?? "CNY"),
+        };
+      });
       const duplicate = findDuplicateModelAlias(models);
       if (duplicate) throw new Error(`模型名称「${duplicate}」重复，请在模型池修改名称。`);
       const configs = Object.fromEntries(Object.entries(draft.configs).map(([key, config]) => [
@@ -188,6 +277,7 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
         }),
       });
       setEditor({ saved: next, draft: draftFrom(next) });
+      setCurrencyByUid({});
       setNotice("模型设置已保存。");
       onChanged();
     } catch (error) {
@@ -235,7 +325,31 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
         ) : <div className="settings-panel"><Empty>当前没有可配置的应用路由。</Empty></div>)}
         {draft && tab === "pool" && (
           <ModelInventory draft={draft} patch={patch} busy={saving} add={() => onTabChange("add")}
-            testingUid={testingUid} results={testResults} test={(model) => { void test(model); }} />
+            testingUid={testingUid} results={testResults} test={(model) => { void test(model); }}
+            focusModelKey={focusModelKey} onClearFocus={() => setFocusModelKey("")}
+            currencyByUid={currencyByUid}
+            onCurrencyChange={(uid, nextCur) => {
+              const prevCur = currencyByUid[uid] ?? "CNY";
+              if (prevCur === nextCur) return;
+              setCurrencyByUid((current) => ({ ...current, [uid]: nextCur }));
+              const existingDraft = draft.pricingValues[uid];
+              if (existingDraft) {
+                const ratio = nextCur === "USD" ? 1 / USD_TO_CNY : USD_TO_CNY;
+                const converted: NumberDraft<PricingKey> = {};
+                for (const { key } of pricingFields) {
+                  const raw = (existingDraft[key] ?? "").trim();
+                  if (!raw) {
+                    if (existingDraft[key] !== undefined) converted[key] = "";
+                    continue;
+                  }
+                  const num = Number(raw);
+                  converted[key] = Number.isFinite(num) ? trimDecimal(num * ratio, 4) : raw;
+                }
+                patch((current) => ({
+                  pricingValues: { ...current.pricingValues, [uid]: converted },
+                }));
+              }
+            }} />
         )}
         {editor && <ConnectModel active={tab === "add"} presets={editor.saved.presets} models={editor.draft.models}
           busy={saving} back={() => onTabChange("pool")} onImport={(connection, ids) => {
@@ -250,6 +364,7 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
             onSave={() => { void save(); }}
             onReset={() => {
               setEditor({ ...editor, draft: draftFrom(editor.saved) });
+              setCurrencyByUid({});
               setSaveError("");
               setNotice("");
             }} />
@@ -266,7 +381,15 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
               ))}
             </dl>
           )}
-          <ModelTokenUsage refreshKey={usageKey} />
+          <ModelTokenUsage
+            refreshKey={usageKey}
+            onOpenBudget={() => onTabChange("budget")}
+            onOpenPool={() => onTabChange("pool")}
+            onEditModelPricing={(modelId, protocol) => {
+              setFocusModelKey(`${protocol}:${modelId}`);
+              onTabChange("pool");
+            }}
+          />
         </>}
         {tab === "budget" && <BudgetSettings onSaved={onChanged} />}
         {tab === "search" && <SearchProviderSettings onSaved={onChanged} />}
@@ -311,7 +434,10 @@ function ModelRoutes({ app, labels, draft, patch, busy, onSelectApp, onTabChange
   return (
     <section className="settings-panel workspace-form">
       <header className="settings-block-heading">
-        <h2>应用路由</h2>
+        <div>
+          <h2>应用路由</h2>
+          <p className="workspace-note">按业务场景指定模型与推理参数，未指定时自动跟随全局默认。</p>
+        </div>
         <label>配置应用
           <select value={app} onChange={(event) => onSelectApp(event.target.value)}>
             {Object.entries(labels).map(([key, label]) => <option key={key} value={key}>{appLabel(label)}</option>)}
@@ -393,7 +519,19 @@ function ModelRoutes({ app, labels, draft, patch, busy, onSelectApp, onTabChange
   );
 }
 
-function ModelInventory({ draft, patch, busy, add, testingUid, results, test }: {
+function ModelInventory({
+  draft,
+  patch,
+  busy,
+  add,
+  testingUid,
+  results,
+  test,
+  focusModelKey,
+  onClearFocus,
+  currencyByUid,
+  onCurrencyChange,
+}: {
   draft: PoolDraft;
   patch: PatchPool;
   busy: boolean;
@@ -401,6 +539,10 @@ function ModelInventory({ draft, patch, busy, add, testingUid, results, test }: 
   testingUid: string;
   results: Record<string, ModelTestResult>;
   test: (model: ModelPoolEntry) => void;
+  focusModelKey: string;
+  onClearFocus: () => void;
+  currencyByUid: Record<string, PricingCurrency>;
+  onCurrencyChange: (uid: string, currency: PricingCurrency) => void;
 }) {
   const models = draft.models;
   const enabled = models.filter((model) => model.enabled);
@@ -439,11 +581,34 @@ function ModelInventory({ draft, patch, busy, add, testingUid, results, test }: 
           {models.map((model) => {
             const result = results[model.uid];
             const title = modelChoiceLabel(model, models);
+            const cur = currencyByUid[model.uid] ?? "CNY";
+            const summaryPrice = modelSummaryPriceText(model);
+            const isFocused = Boolean(
+              focusModelKey &&
+              (focusModelKey === `${model.protocol}:${model.model_id}` || focusModelKey === model.model_id),
+            );
+            const pricingSrc: NonNullable<ModelPricing["source"]> =
+              model.pricing || draft.pricingValues[model.uid]
+                ? "custom"
+                : (model.resolved_pricing?.source ?? "unpriced");
+            const canFillRef = Boolean(
+              model.resolved_pricing &&
+              model.resolved_pricing.source === "builtin" &&
+              !model.pricing &&
+              !draft.pricingValues[model.uid],
+            );
             return (
-              <details key={model.uid} className="settings-disclosure settings-model-entry">
-                <summary>
+              <details
+                key={model.uid}
+                open={isFocused || undefined}
+                className={`settings-disclosure settings-model-entry${isFocused ? " is-focused" : ""}`}
+              >
+                <summary onClick={() => { if (isFocused) onClearFocus(); }}>
                   <strong>{title}</strong>
                   <span className="settings-model-status">
+                    <span className={`model-price-pill tone-${summaryPrice.tone}`} title={summaryPrice.title}>
+                      {summaryPrice.text}
+                    </span>
                     {defaultModel?.uid === model.uid && <StatusPill tone="ok">全局默认</StatusPill>}
                     <StatusPill>{model.enabled ? "已启用" : "已停用"}</StatusPill>
                     <ChevronDown size={16} aria-hidden="true" />
@@ -461,6 +626,106 @@ function ModelInventory({ draft, patch, busy, add, testingUid, results, test }: 
                       onChange={(key, value) => patch((current) => ({
                         modelValues: { ...current.modelValues, [model.uid]: { ...current.modelValues[model.uid], [key]: value } },
                       }))} />
+                  </div>
+                  <div className="model-pricing-card">
+                    <div className="model-pricing-head">
+                      <div className="model-pricing-title">
+                        <strong>计费单价</strong>
+                        <span className={`model-price-pill tone-${pricingSrc === "custom" ? "custom" : pricingSrc === "local_free" ? "free" : pricingSrc === "unpriced" ? "unpriced" : "builtin"}`}>
+                          {pricingSourceLabel[pricingSrc]}
+                        </span>
+                      </div>
+                      <div className="model-pricing-actions">
+                        <div className="pricing-currency-toggle" role="group" aria-label="输入币种">
+                          <button type="button" aria-pressed={cur === "CNY"} disabled={busy}
+                            onClick={() => onCurrencyChange(model.uid, "CNY")}>¥ 人民币</button>
+                          <button type="button" aria-pressed={cur === "USD"} disabled={busy}
+                            onClick={() => onCurrencyChange(model.uid, "USD")}>$ 美元</button>
+                        </div>
+                        {canFillRef && (
+                          <button
+                            type="button"
+                            className="workspace-text"
+                            disabled={busy}
+                            onClick={() => {
+                              const ref = model.resolved_pricing;
+                              if (!ref) return;
+                              patch((current) => ({
+                                pricingValues: {
+                                  ...current.pricingValues,
+                                  [model.uid]: {
+                                    input_per_1m: trimDecimal(convertPriceValue(ref.input_per_1m, cur), 4),
+                                    cache_read_per_1m: trimDecimal(convertPriceValue(ref.cache_read_per_1m, cur), 4),
+                                    cache_write_per_1m: trimDecimal(convertPriceValue(ref.cache_write_per_1m, cur), 4),
+                                    output_per_1m: trimDecimal(convertPriceValue(ref.output_per_1m, cur), 4),
+                                  },
+                                },
+                              }));
+                            }}
+                          >
+                            填入参考价
+                          </button>
+                        )}
+                        {(model.pricing || draft.pricingValues[model.uid]) && (
+                          <button
+                            type="button"
+                            className="workspace-text"
+                            disabled={busy}
+                            onClick={() => patch((current) => {
+                              const nextPricingValues = { ...current.pricingValues };
+                              delete nextPricingValues[model.uid];
+                              return {
+                                models: current.models.map((item) => item.uid === model.uid ? { ...item, pricing: null } : item),
+                                pricingValues: nextPricingValues,
+                              };
+                            })}
+                          >
+                            恢复参考价
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="settings-fields model-pricing-grid">
+                      {pricingFields.map(({ key, label }) => {
+                        const draftVal = draft.pricingValues[model.uid]?.[key];
+                        const savedVal = model.pricing
+                          ? trimDecimal(convertPriceValue(model.pricing[key], cur), 4)
+                          : "";
+                        const refVal = model.resolved_pricing?.[key];
+                        const refText = refVal !== undefined
+                          ? trimDecimal(convertPriceValue(refVal, cur), 4)
+                          : "";
+                        const unitPrefix = cur === "USD" ? "$" : "¥";
+                        const placeholder = model.protocol === "ollama"
+                          ? "本机免费 0"
+                          : refVal !== undefined && model.resolved_pricing?.source !== "unpriced"
+                            ? `参考 ${unitPrefix}${refText}`
+                            : "未定价";
+                        return (
+                          <label key={key}>
+                            {label} ({unitPrefix}/1M)
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              disabled={busy}
+                              placeholder={placeholder}
+                              value={draftVal ?? savedVal}
+                              onChange={(event) => patch((current) => ({
+                                pricingValues: {
+                                  ...current.pricingValues,
+                                  [model.uid]: { ...current.pricingValues[model.uid], [key]: event.target.value },
+                                },
+                              }))}
+                            />
+                          </label>
+                        );
+                      })}
+                    </div>
+                    <p className="workspace-note">
+                      {cur === "USD"
+                        ? `当前按美元输入（保存时自动按 1 USD = ¥${USD_TO_CNY} 折算为人民币存储；留空则使用内置参考价）。`
+                        : "单位：人民币元 / 百万 Token（厂商调价时填写并保存即覆盖内置参考价；留空则跟随内置参考价）。"}
+                    </p>
                   </div>
                   <div className="settings-link-row">
                     <label className="settings-check"><input type="checkbox" checked={model.enabled} disabled={busy}

@@ -7,7 +7,18 @@ parent = "law"
 aliases = ["法律", "监管", "法规", "立法"]
 keywords = ["statute", "regulation", "rulemaking", "compliance"]
 exclude_keywords = ["法律咨询广告", "婚姻纠纷引流"]
-description = "法律法规原文追踪：Federal Register 官方法规 RSS（判例与欧盟来源待补）。"
+description = "法律法规原文与法学研究：Federal Register 官方法规 RSS 与 OpenAlex 监管法学论文流。"
+
+[[domain.sources]]
+id = "openalex-law-reg"
+title = "OpenAlex 法律与监管研究论文流"
+url = "https://api.openalex.org/works?search=regulation+OR+administrative+law+OR+constitutional+OR+antitrust&filter=topics.field.id:fields/33,is_paratext:false&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["law", "regulation", "antitrust"]
+reason = "OpenAlex 法学与公共监管研究课题级一手论文流"
 
 [[domain.sources]]
 id = "federalregister"
@@ -17,7 +28,7 @@ adapter = "rss"
 interval_hours = 12
 kind = "standard"
 tier = "primary"
-keywords = ["rule", "proposed rule", "executive order"]
+tags = ["rule", "proposed rule", "executive order"]
 reason = "美国联邦法规与行政命令的官方原文流，法律研究的一手来源"
 
 [[domain]]
@@ -30,6 +41,17 @@ exclude_keywords = ["八卦花边"]
 description = "科技政策、AI 治理与数字权利：EFF 与 NIST 官方视角。"
 
 [[domain.sources]]
+id = "openalex-ai-governance"
+title = "OpenAlex AI 治理与科技政策研究流"
+url = "https://api.openalex.org/works?search=AI+governance+OR+AI+regulation+OR+data+privacy+OR+algorithmic+accountability&filter=is_paratext:false&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["AI governance", "privacy", "regulation"]
+reason = "OpenAlex AI 治理、数字隐私与科技政策跨学科一手研究流"
+
+[[domain.sources]]
 id = "eff-updates"
 title = "EFF 电子前哨基金会动态"
 url = "https://www.eff.org/rss/updates.xml"
@@ -37,7 +59,7 @@ adapter = "rss"
 interval_hours = 48
 kind = "news"
 tier = "authority"
-keywords = ["privacy", "copyright", "AI", "antitrust"]
+tags = ["privacy", "copyright", "AI", "antitrust"]
 reason = "数字权利与科技政策圈的长期必读"
 
 [[domain.sources]]
@@ -48,5 +70,5 @@ adapter = "rss"
 interval_hours = 48
 kind = "blog"
 tier = "official"
-keywords = ["framework", "risk", "standard"]
+tags = ["framework", "risk", "standard"]
 reason = "美国标准机构的安全框架与 AI 风险标准口径（更新频率约月度）"

@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState } from "react";
-import { Plus, Search, Sparkles, X } from "lucide-react";
+import { ChevronDown, Plus, Search, Sparkles, X } from "lucide-react";
 import { api, message } from "./api";
 import { DiscoveryFeed } from "./DiscoveryFeed";
 import { DiscoveryFocus } from "./DiscoveryFocus";
 import { adapterLabels, discoveryDate, formatRelativeDay, SourceStatus, SourceValueBadge } from "./discoveryDisplay";
-import { RadarCollection } from "./RadarCollection";
+import { RadarCollection, RadarHeartbeat, RadarTimeControls } from "./RadarCollection";
 import type { RadarPipelineStage } from "./RadarCollection";
+import { ScreeningStatus } from "./ScreeningStatus";
 import { SignalCard } from "./SignalCard";
 import type {
   DiscoveryDateRange,
   DiscoveryFunnel,
   DiscoveryOverview,
-  DiscoveryProcessingResult,
   FeedSource,
   Item,
   Output,
@@ -20,6 +20,7 @@ import type {
   SourceHealthItem,
 } from "./types";
 import { Card, Empty, Tabs, WorkspacePageHeader } from "./ui";
+import { useScreeningStatus } from "./useScreeningStatus";
 import "./discovery.css";
 
 type DiscoverTab = "stream" | "sources" | "domains" | "probes";
@@ -36,8 +37,17 @@ const recLabels: Record<SourceHealthItem["recommendation"], { label: string; ton
   protected: { label: "受保护", tone: "info" },
   throttle: { label: "低信噪", tone: "danger" },
 };
+const startupLabels: Record<NonNullable<FeedSource["startup_status"]>, string> = {
+  queued: "已排队",
+  running: "试采中",
+  retry: "等待重试",
+  complete: "试采完成",
+  failed: "试采失败",
+  cancelled: "已取消",
+};
 
 export function DiscoverView({
+  collected = false,
   domains,
   items,
   refreshKey,
@@ -46,6 +56,7 @@ export function DiscoverView({
   onChanged,
   onTasteRevision,
 }: {
+  collected?: boolean;
   domains: string[];
   items: Item[];
   refreshKey: number;
@@ -57,7 +68,7 @@ export function DiscoverView({
   onTasteRevision?: (rev: number) => void;
 }) {
   const [tab, setTab] = useState<DiscoverTab>("stream");
-  const [stage, setStage] = useState<RadarPipelineStage>("signals");
+  const [stage, setStage] = useState<RadarPipelineStage>(collected ? "raw_all" : "signals");
   const [dateRange, setDateRange] = useState<DiscoveryDateRange>("7d");
   const [collectionDay, setCollectionDay] = useState("");
   const [sourceId, setSourceId] = useState("");
@@ -71,17 +82,31 @@ export function DiscoverView({
   const [radarQuery, setRadarQuery] = useState("");
   const [overview, setOverview] = useState<DiscoveryOverview | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(true);
-  const [analyzing, setAnalyzing] = useState(false);
   const [readError, setReadError] = useState("");
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
-  const [undoItem, setUndoItem] = useState<SignalCluster | null>(null);
+  const [undoItem, setUndoItem] = useState<
+    | { kind: "signal"; id: string; title: string }
+    | { kind: "candidate"; id: string; title: string }
+    | null
+  >(null);
   const [collecting, setCollecting] = useState("");
   const [collectAllBusy, setCollectAllBusy] = useState(false);
   const [reload, setReload] = useState(0);
+  const [pollTick, setPollTick] = useState(0);
   const undoTimer = useRef<number | null>(null);
+  const stageChosen = useRef(false);
+  const [startupOpen, setStartupOpen] = useState(false);
+  const startupPolls = useRef(0);
+  const chooseStage = (value: RadarPipelineStage) => {
+    stageChosen.current = true;
+    setStage(value);
+  };
   const version = refreshKey + reload;
   const refresh = () => setReload((value) => value + 1);
+  const screening = useScreeningStatus({ active: tab === "stream", refreshKey });
+  const screeningCompletion = screening.completion;
+  const canContinueScreening = Boolean(screening.status?.screening?.result.has_more);
 
   const radarQueryString = new URLSearchParams({
     scope: radarScope,
@@ -91,8 +116,7 @@ export function DiscoverView({
     source_id: sourceId,
     q: radarQuery,
   }).toString();
-  const radarKey = `${version}:${radarQueryString}`;
-  const visibleRadar = radarRead?.key === radarKey ? radarRead : null;
+  const visibleRadar = radarRead?.key === radarQueryString ? radarRead : null;
   const clusters = visibleRadar?.result?.clusters ?? [];
 
   const selectDateRange = (range: DiscoveryDateRange) => {
@@ -103,21 +127,21 @@ export function DiscoverView({
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    setReadError("");
     void Promise.all([
       api<{ sources: FeedSource[] }>("/sources", { signal }),
-      api<{ sources: SourceHealthItem[] }>("/sources/health", { signal }).catch(() => ({ sources: [] })),
+      api<{ sources: SourceHealthItem[] }>("/sources/health", { signal }).catch(() => null),
     ])
       .then(([srcRes, healthRes]) => {
         if (signal.aborted) return;
         setSources(srcRes.sources);
-        setHealth(healthRes.sources);
+        setReadError("");
+        if (healthRes) setHealth(healthRes.sources);
       })
       .catch((e) => {
         if (!signal.aborted) setReadError(message(e));
       });
     return () => controller.abort();
-  }, [version]);
+  }, [version, pollTick]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -130,22 +154,41 @@ export function DiscoverView({
     ])
       .then(([overviewData, funnelData]) => {
         if (signal.aborted) return;
-        setOverview(overviewData);
-        setFunnel(funnelData);
+        if (overviewData) setOverview(overviewData);
+        if (funnelData) setFunnel(funnelData);
       })
       .finally(() => {
         if (!signal.aborted) setOverviewLoading(false);
       });
     return () => controller.abort();
-  }, [version, dateRange, collectionDay]);
+  }, [version, pollTick, dateRange, collectionDay, screeningCompletion]);
 
   useEffect(() => {
-    if (!overview?.jobs.screening?.running) return;
+    if (collected) {
+      setTab("stream");
+      setStage("raw_all");
+    }
+  }, [collected]);
+
+  const startupSources = sources.filter((source) => source.startup_status);
+  const startupPending = startupSources.some((source) => ["queued", "running", "retry"].includes(source.startup_status || ""));
+  const startupNeedsAttention = startupSources.some((source) => source.status !== "active" &&
+    (source.startup_status === "failed" || source.startup_status === "cancelled" ||
+      (source.startup_status === "retry" && source.startup_error)));
+  const pollStartups = startupPending && startupPolls.current < 24;
+  const completedStartups = startupSources.filter((source) => source.startup_status === "complete")
+    .map((source) => source.id).sort().join(",");
+  const feedRevision = `${completedStartups}:${screeningCompletion}`;
+
+  useEffect(() => {
+    if (overviewLoading || !pollStartups) return;
     const timer = window.setInterval(() => {
-      refresh();
-    }, 5000);
+      if (document.hidden) return;
+      startupPolls.current += 1;
+      setPollTick((value) => value + 1);
+    }, 10000);
     return () => window.clearInterval(timer);
-  }, [overview?.jobs.screening?.running]);
+  }, [overviewLoading, pollStartups]);
 
   useEffect(() => {
     if (tab !== "stream" || stage !== "signals") return;
@@ -153,13 +196,14 @@ export function DiscoverView({
     const { signal } = controller;
     void api<RadarClustersResponse>(`/radar/clusters?${radarQueryString}`, { signal })
       .then((result) => {
-        if (!signal.aborted) setRadarRead({ key: radarKey, result, error: "" });
+        if (!signal.aborted) setRadarRead({ key: radarQueryString, result, error: "" });
       })
       .catch((e) => {
-        if (!signal.aborted) setRadarRead({ key: radarKey, result: null, error: message(e) });
+        if (!signal.aborted) setRadarRead((current) => current?.key === radarQueryString && current.result
+          ? current : { key: radarQueryString, result: null, error: message(e) });
       });
     return () => controller.abort();
-  }, [tab, stage, radarKey, radarQueryString]);
+  }, [tab, stage, radarQueryString, version, feedRevision]);
 
   useEffect(() => {
     return () => {
@@ -180,7 +224,7 @@ export function DiscoverView({
       setNotice(
         `采集完成：${result.sources} 个信源共新增 ${result.imported_count} 条动态` +
           (result.failed_sources > 0 ? `（${result.failed_sources} 个信源失败，详见信源健康）` : "") +
-          "。可在「② 待 AI 筛选」执行 AI 立即筛选。",
+          "。采集到的内容可在「原始采集」阅读。",
       );
     } catch (e) {
       setActionError(message(e));
@@ -192,41 +236,10 @@ export function DiscoverView({
   };
 
   const runAnalyzeNow = async () => {
-    if (analyzing) return;
-    setAnalyzing(true);
+    if (screening.busy) return;
     setActionError("");
     setNotice("");
-    try {
-      const result = await api<DiscoveryProcessingResult>("/discovery/process", {
-        method: "POST",
-        body: "{}",
-        timeoutMs: 1200000,
-      });
-      await api("/briefing/refresh", { method: "POST", body: "{}" }).catch(() => null);
-      if (result.error) {
-        setActionError(result.error);
-      } else if (result.waiting_for_model) {
-        setNotice("尚未配置或启用可用的筛选模型，仅完成了本地规则整理；请在「设置 → 模型与预算」配置模型。");
-      } else if (!result.started && result.running) {
-        setNotice("后台 AI 筛选任务正在运行中，请稍候片刻查看最新结果。");
-      } else if (!result.started) {
-        setNotice(
-          result.reason === "retry_limit"
-            ? "今日后台筛选重试已达上限，请检查模型配置后重试。"
-            : "后台筛选处于退避等待中，请稍后再试。",
-        );
-      } else {
-        setNotice(
-          `AI 筛选完成：共处理 ${result.processed ?? 0} 条，通过 ${result.generated ?? 0} 条，过滤 ${result.filtered ?? 0} 条，已刷新信号流。`,
-        );
-      }
-      refresh();
-      onChanged();
-    } catch (e) {
-      setActionError(message(e));
-    } finally {
-      setAnalyzing(false);
-    }
+    await screening.start();
   };
 
   const collect = async (source: FeedSource) => {
@@ -266,16 +279,24 @@ export function DiscoverView({
     }
   };
 
-  const handleDismissed = (cluster: SignalCluster, effect: string, tasteRevision?: number) => {
+  const pushUndo = (next: { kind: "signal" | "candidate"; id: string; title: string }, effect: string, tasteRevision?: number) => {
     if (tasteRevision) onTasteRevision?.(tasteRevision);
+    setNotice(effect);
+    setUndoItem(next);
+    if (undoTimer.current) window.clearTimeout(undoTimer.current);
+    undoTimer.current = window.setTimeout(() => setUndoItem(null), 4500);
+  };
+
+  const handleDismissed = (cluster: SignalCluster, effect: string, tasteRevision?: number) => {
     setRadarRead((current) => current?.result ? {
       ...current,
       result: { ...current.result, clusters: current.result.clusters.filter((c) => c.id !== cluster.id) },
     } : current);
-    setNotice(effect);
-    setUndoItem(cluster);
-    if (undoTimer.current) window.clearTimeout(undoTimer.current);
-    undoTimer.current = window.setTimeout(() => setUndoItem(null), 4500);
+    pushUndo({ kind: "signal", id: cluster.id, title: cluster.title }, effect, tasteRevision);
+  };
+
+  const handleCandidateDismissed = (entry: { id: string; title: string; brief?: { title?: string } | null }, effect: string, tasteRevision?: number) => {
+    pushUndo({ kind: "candidate", id: entry.id, title: entry.brief?.title || entry.title }, effect, tasteRevision);
   };
 
   const handleUndo = async () => {
@@ -283,7 +304,10 @@ export function DiscoverView({
     const target = undoItem;
     setUndoItem(null);
     try {
-      const res = await api<{ taste_revision?: number }>(`/signals/${encodeURIComponent(target.id)}/restore`, { method: "POST", body: "{}" });
+      const path = target.kind === "signal"
+        ? `/signals/${encodeURIComponent(target.id)}/restore`
+        : `/reader/candidate/${encodeURIComponent(target.id)}/restore`;
+      const res = await api<{ taste_revision?: number }>(path, { method: "POST", body: "{}" });
       if (res.taste_revision) onTasteRevision?.(res.taste_revision);
       setNotice(`已恢复《${target.title}》。`);
       refresh();
@@ -318,59 +342,137 @@ export function DiscoverView({
   return (
     <section className="discovery">
       <WorkspacePageHeader
+        compact
         title="发现"
         navigation={<Tabs id="discovery" className="workspace-tabs-line" label="发现视图" active={tab} onChange={setTab} items={tabs} />}
         actions={
-          <>
+          <div className="discovery-header-actions">
+            {tab === "stream" && (
+              <RadarTimeControls
+                dateRange={dateRange}
+                day={collectionDay}
+                maxDay={funnel?.today || overview?.collection_today?.day}
+                onSelectRange={selectDateRange}
+                onSelectDay={setCollectionDay}
+              />
+            )}
+            {tab === "stream" && (
+              <RadarHeartbeat
+                today={overview?.collection_today}
+                loading={overviewLoading && !overview}
+                automatic={overview ? Boolean(overview.value.collection.enabled && overview.value.collection.time) : undefined}
+                onOpenSources={() => setTab("sources")}
+              />
+            )}
             <button type="button" className="workspace-primary" onClick={() => openSettings("sources")}>
               <Plus size={15} aria-hidden="true" /> 新增信源
             </button>
-          </>
+          </div>
         }
       />
 
-      {overview?.jobs.recommend && (
-        overview.jobs.recommend.running
-        || Boolean(overview.jobs.recommend.error)
-        || Boolean(overview.jobs.recommend.result.budget_exhausted)
-        || (overview.jobs.recommend.result.sources?.length ?? 0) > 0
-      ) && (
-        <div className="workspace-banner discovery-recommendation-notice" role="status">
-          <span>
-            {overview.jobs.recommend.running
-              ? "正在自动寻找可补充的知识源。"
-              : overview.jobs.recommend.error
-                ? `最近一次自动推荐失败：${overview.jobs.recommend.error}`
-                : overview.jobs.recommend.result.budget_exhausted
-                  ? "自动推荐等待模型预算恢复。"
-                  : `自动推荐${overview.jobs.recommend.finished_at ? ` · ${discoveryDate(overview.jobs.recommend.finished_at, overview.value.timezone)}` : ""} · ${overview.jobs.recommend.result.sources?.length ?? 0} 个待确认来源。`}
-            {" "}推荐只生成候选，不会自动登记或启用。
-          </span>
-          <button type="button" className="workspace-btn" onClick={() => openSettings("sources")}>
-            查看并更新来源
-          </button>
-        </div>
+      {tab === "stream" && stage === "raw_all" && (startupPending || startupNeedsAttention || (collected && startupSources.length > 0)) && (
+        <Card title="信源首次试采">
+          {(() => {
+            const startupActive = startupSources.filter((s) => s.status === "active").length;
+            const startupRetry = startupSources.filter((s) => s.startup_status === "retry" || s.startup_status === "failed").length;
+            const summary = [
+              startupActive > 0 ? `${startupActive} 已启用` : "",
+              startupPending ? "后台试采进行中" : "",
+              startupRetry > 0 ? `${startupRetry} 个来源待处理` : "",
+            ].filter(Boolean).join(" · ");
+            return (
+              <>
+                <button
+                  type="button"
+                  className={`workspace-note startup-fold${startupNeedsAttention ? " warn" : ""}`}
+                  aria-expanded={startupOpen}
+                  onClick={() => setStartupOpen((open) => !open)}
+                >
+                  <span>{summary || "来源首次试采状态"}</span>
+                  <ChevronDown size={14} className={startupOpen ? "startup-fold-icon open" : "startup-fold-icon"} aria-hidden="true" />
+                </button>
+                {startupOpen && (
+                  <div className="startup-fold-body">
+                    <p className="workspace-note" role="status">
+                      {startupPending ? "后台试采取得有效条目后会启用来源。" : "已启用来源的更新可直接阅读和收藏。"}
+                      {startupPending && startupPolls.current >= 24 ? " 自动刷新已暂停，可点击下方按钮继续检查。" : ""}
+                    </p>
+                    {startupSources.map((source) => (
+                      <p className="workspace-note" key={source.id}>
+                        <strong>{source.title}</strong> · {source.status === "active" ? "已启用"
+                          : source.status === "paused" ? "已停用" : source.startup_status && startupLabels[source.startup_status]}
+                        {source.status !== "active" && source.startup_error ? ` · ${source.startup_error}` : ""}
+                        {source.startup_next_attempt_at && source.startup_status === "retry"
+                          ? ` · 下次尝试 ${discoveryDate(source.startup_next_attempt_at, overview?.value.timezone)}` : ""}
+                      </p>
+                    ))}
+                    {((startupPending && startupPolls.current >= 24) || startupNeedsAttention) && (
+                      <div className="workspace-actions" style={{ marginBottom: 0 }}>
+                        {startupPending && startupPolls.current >= 24 && (
+                          <button type="button" className="workspace-btn" onClick={() => { startupPolls.current = 0; refresh(); }}>
+                            继续检查状态
+                          </button>
+                        )}
+                        {startupNeedsAttention && (
+                          <button type="button" className="workspace-btn" onClick={() => openSettings("sources")}>管理待试采来源</button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            );
+          })()}
+        </Card>
       )}
+
+      {(() => {
+        const recommend = overview?.jobs.recommend;
+        const pendingSourceCount = overview?.source_suggestions?.length ?? recommend?.result.sources?.length ?? 0;
+        const showRecommendBanner = Boolean(
+          overview && (
+            recommend?.running
+            || recommend?.error
+            || recommend?.result.budget_exhausted
+            || pendingSourceCount > 0
+          ),
+        );
+        if (!showRecommendBanner || !overview) return null;
+        return (
+          <div className="workspace-banner discovery-recommendation-notice" role="status">
+            <span>
+              {recommend?.running
+                ? "正在自动寻找可补充的知识源。"
+                : recommend?.error
+                  ? `最近一次自动推荐失败：${recommend.error}`
+                  : recommend?.result.budget_exhausted
+                    ? "自动推荐等待模型预算恢复。"
+                    : recommend?.finished_at
+                      ? `自动推荐 · ${discoveryDate(recommend.finished_at, overview.value.timezone)} · ${pendingSourceCount} 个待确认来源。`
+                      : `当前有 ${pendingSourceCount} 个待确认来源。`}
+              {" "}推荐只生成候选，不会自动登记或启用。
+            </span>
+            <button type="button" className="workspace-btn" onClick={() => openSettings("sources")}>
+              查看并更新来源
+            </button>
+          </div>
+        );
+      })()}
 
       {tab === "stream" && (
         <RadarCollection
-          today={overview?.collection_today}
           funnel={funnel}
-          loading={overviewLoading}
-          automatic={overview ? Boolean(overview.value.collection.enabled && overview.value.collection.time) : undefined}
-          analyzing={analyzing}
-          screeningRunning={overview?.jobs.screening?.running}
-          dateRange={dateRange}
-          day={collectionDay}
+          analyzing={screening.busy}
+          canContinueScreening={canContinueScreening}
           activeStage={stage}
-          onSelectRange={selectDateRange}
-          onSelectDay={setCollectionDay}
-          onSelectStage={setStage}
-          onOpenSources={() => setTab("sources")}
+          onSelectStage={chooseStage}
           onAnalyzeNow={() => void runAnalyzeNow()}
           onCollectNow={() => void collectAllNow()}
           collecting={collectAllBusy}
-        />
+        >
+          <ScreeningStatus {...screening} />
+        </RadarCollection>
       )}
 
       {(actionError || readError) && <p className="workspace-error" role="alert">{actionError || readError}</p>}
@@ -465,7 +567,7 @@ export function DiscoverView({
                   共 <strong>{clusters.length}</strong> 条
                   {radarScope === "discover" ? "候补与探索信号（已排除今日简报头条）" : "AI 精选信号（含头条）"}
                 </span>
-                <span className="v5-swipe-hint">左滑剔除</span>
+                <span className="v5-swipe-hint">左滑没兴趣</span>
               </div>
               <div className="radar-timeline">
                 {sortedDayGroups.map(([dayKey, group]) => (
@@ -508,8 +610,8 @@ export function DiscoverView({
               </Empty>
               <div className="workspace-actions" style={{ marginTop: 10 }}>
                 {(funnel?.unprocessed ?? 0) > 0 && (
-                  <button type="button" className="workspace-primary" disabled={analyzing} onClick={() => void runAnalyzeNow()}>
-                    <Sparkles size={14} aria-hidden="true" /> {analyzing ? "AI 筛选中…" : `AI 立即筛选 (${funnel?.unprocessed})`}
+                  <button type="button" className="workspace-primary" disabled={screening.busy} onClick={() => void runAnalyzeNow()}>
+                    <Sparkles size={14} aria-hidden="true" /> {screening.busy ? "AI 萃取中…" : "AI 萃取"}
                   </button>
                 )}
                 {radarScope === "discover" && (
@@ -531,7 +633,7 @@ export function DiscoverView({
                     清除筛选条件
                   </button>
                 )}
-                <button type="button" className="workspace-btn" onClick={() => setStage("raw_all")}>
+                <button type="button" className="workspace-btn" onClick={() => chooseStage("raw_all")}>
                   查看原始采集记录
                 </button>
               </div>
@@ -545,16 +647,17 @@ export function DiscoverView({
           {stage === "unprocessed" && (funnel?.unprocessed ?? 0) > 0 && (
             <div className="radar-unprocessed-banner">
               <span>
-                以下 <strong>{funnel?.unprocessed}</strong> 条为从知识源同步回来的原始动态，尚未经 AI 筛选与提炼（每日定时处理一次，或点击右侧按钮立即萃取）。
+                以下 <strong>{funnel?.unprocessed}</strong> 条为可直接阅读的原文动态。
+                {overview?.value.screening.enabled ? "已开启定时 AI 筛选。" : "可以按需使用 AI 筛选。"}
               </span>
               <button
                 type="button"
                 className="workspace-primary"
-                disabled={analyzing || Boolean(overview?.jobs.screening?.running)}
+                disabled={screening.busy}
                 onClick={() => void runAnalyzeNow()}
               >
                 <Sparkles size={14} aria-hidden="true" />
-                {analyzing || overview?.jobs.screening?.running ? "AI 筛选中…" : "AI 立即筛选"}
+                {screening.busy ? "AI 萃取中…" : "AI 萃取"}
               </button>
             </div>
           )}
@@ -568,18 +671,24 @@ export function DiscoverView({
             day={collectionDay}
             today={todayIso}
             stage={stage}
-            onChangeStage={setStage}
+            onChangeStage={chooseStage}
             refreshKey={version}
+            feedRevision={feedRevision}
             manageSources={() => openSettings("sources")}
             onKept={(entry, kind) => {
               const title = entry.brief?.title || entry.title;
               setNotice(kind === "paper" ? `已收藏《${title}》的 PDF 原件。` : `已将《${title}》自动锚定并收入智库。`);
               onChanged();
             }}
+            onDismissed={handleCandidateDismissed}
+            onFeedback={(_v, effect, tasteRevision) => {
+              if (tasteRevision) onTasteRevision?.(tasteRevision);
+              setNotice(effect);
+            }}
             onOpenKnowledge={openKnowledge}
             onOpenSignals={() => {
               setRadarScope("all");
-              setStage("signals");
+              chooseStage("signals");
             }}
           />
         </div>
@@ -680,7 +789,7 @@ export function DiscoverView({
                             style={{ padding: "4px 9px", fontSize: 12.5 }}
                             onClick={() => {
                               setSourceId(src.id);
-                              setStage("raw_all");
+                              chooseStage("raw_all");
                               selectDateRange("all");
                               setTab("stream");
                             }}
@@ -711,7 +820,7 @@ export function DiscoverView({
 
       {undoItem && (
         <div className="v5-undo-toast" role="status">
-          <span>已剔除《{undoItem.title}》</span>
+          <span>已标记没兴趣并移出《{undoItem.title}》</span>
           <button type="button" onClick={() => void handleUndo()}>
             撤销
           </button>

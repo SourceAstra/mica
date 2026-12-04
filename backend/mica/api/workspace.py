@@ -26,9 +26,16 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Route
 
-from mica.knowledge.discovery_preferences import assess_candidate, query_sources, reference_sample
+from mica.knowledge.catalog import MAX_SOURCE_CANDIDATES, match_workspace_catalog
+from mica.knowledge.discovery_lineage import query_version, record_batch, search_route, version_of
+from mica.knowledge.intelligence import preprocess_batch
+from mica.knowledge.usage import UsageStore, canonical_article_key
+from mica.knowledge.discovery_preferences import (
+    academic_direction_sources, assess_candidate, is_profile_query_source, profile_query_sources, query_sources, reference_sample,
+)
 from mica.knowledge.profile import ProfileStore, _normalize_sources, _profile
 from mica.knowledge.source_excerpt import page_text, source_text
+from mica.knowledge.source_probe import discover_sources_from_feedback, probe_candidates_batch
 from mica.knowledge.sources import _https_get, public_url
 from mica.knowledge.source_recommendations import parse_json_block, recommend_sources_for_profile
 from mica.knowledge.workspace import (
@@ -38,6 +45,7 @@ from mica.knowledge.workspace import (
     MAX_TEXT_BYTES,
     WorkspaceStore,
     WorkspaceError,
+    _id, _now,
 )
 
 WORKSPACE_API = "/api/v1"
@@ -306,15 +314,132 @@ def _revision(body: dict[str, Any]) -> str | None:
     return _field(body, "revision_id") if body.get("revision_id") is not None else None
 
 
-def _with_direction_sources(request: Request, snapshot: dict[str, Any]) -> dict[str, Any]:
+def _with_source_plan(request: Request, snapshot: dict[str, Any]) -> dict[str, Any]:
     draft = snapshot.get("draft")
-    if draft and draft["stage"] == "materials":
-        allowed = {source["url"] for source in query_sources(draft["profile"], set())}
-        recommended = [source for source in snapshot["recommended_sources"]
-                       if not source["id"].startswith("focus-") or source["url"] in allowed]
-        seen = {source["url"] for source in [*recommended, *request.app.state.sources.list()]}
-        snapshot["recommended_sources"] = [*recommended, *query_sources(draft["profile"], seen)]
+    if not draft or draft["stage"] == "profile":
+        return snapshot
+    profile = draft["profile"]
+    with _store(request).connection() as db:
+        db.execute("BEGIN")
+        plan = match_workspace_catalog(db, profile["domains"], settings=request.app.state.settings)
+        rows = db.execute("SELECT url,domain FROM feed_sources").fetchall()
+    existing = {row["url"] for row in rows}
+    plan["existing_count"] = sum(row["domain"] in profile["domains"] for row in rows)
+    catalog_sources = plan.pop("sources")
+    if draft["stage"] == "materials":
+        direction_sources = query_sources(profile, existing)
+        academic_sources = academic_direction_sources(profile, existing | {s["url"] for s in direction_sources})
+        allowed = {source["url"] for source in profile_query_sources(profile)}
+        choices = {}
+        for source in [*snapshot["recommended_sources"], *academic_sources, *direction_sources, *catalog_sources]:
+            url = source["url"]
+            if url in existing or source["domain"] not in profile["domains"]:
+                continue
+            if is_profile_query_source(source) and url not in allowed:
+                continue
+            choices.setdefault(url, source)
+        plan["omitted_source_count"] += max(0, len(choices) - MAX_SOURCE_CANDIDATES)
+        snapshot["recommended_sources"] = list(choices.values())[:MAX_SOURCE_CANDIDATES]
+    snapshot["source_plan"] = plan
     return snapshot
+
+
+def _compare_discovery_queries(request: Request, current: dict[str, Any], draft: dict[str, Any],
+                               direction: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    settings = request.app.state.settings
+    store = _store(request)
+    active = current.get("profile", {})
+    previous = next((old for old in active.get("discovery_directions", []) if old["id"] == direction["id"]
+                     and old["domain"] == direction["domain"] and old["public_search"]), None)
+    ident, now = _id(), _now()
+    depth = draft["depth"]
+    context = request.app.state.taste.screening_context()
+    direction_depths = context.get("direction_depths") or {}
+    focus = {"depth": depth, "discovery_directions": [direction]}
+    policy = settings.get_domain_prompts()
+    criteria = version_of({k: direction[k] for k in ("terms", "avoid_terms", "examples", "depth", "evidence")},
+                          depth, direction_depths.get(direction["id"]), policy.get("revision_id"))
+    with store.connection() as db:
+        route = search_route(db)
+        registered = db.execute(
+            "SELECT id,url FROM feed_sources WHERE adapter='tavily_search' AND domain=? AND status='active'",
+            (direction["domain"],),
+        ).fetchall()
+    baseline_sources = {s["url"] for s in query_sources({"discovery_directions": [previous]}, set())} if previous else set()
+    source_id = next((row["id"] for row in registered if row["url"] in baseline_sources), None)
+
+    groups, arms = {}, []
+    targets = [("A", previous)] if previous and previous["query"] != direction["query"] else []
+    targets.append(("B", direction))
+    for label, target in targets:
+        query = target["query"]
+        response: dict[str, Any] = {}
+        error = ""
+        try:
+            response = settings.search_query(query, max_results=5, topic="general", days=route["days"],
+                                             legacy_source=True, purpose="source")
+        except WorkspaceError as exc:
+            error = str(exc)[:180]
+        hits = {}
+        for raw in response.get("results") or []:
+            try:
+                row = reference_sample({
+                    "url": raw.get("url", ""), "title": source_text(raw.get("title"), 500),
+                    "excerpt": source_text(raw.get("content"), 1200),
+                })
+            except WorkspaceError:
+                continue
+            key = canonical_article_key(url=row["url"], target_type="candidate", target_id=row["id"])
+            hits.setdefault(key, {**row, "domain": direction["domain"], "source_title": f"试采 {label}",
+                                  "adapter": "tavily_search", "article_key": key})
+        groups[label] = hits
+        provider = response.get("provider") or (route["provider"] if not error else "")
+        arm = {"label": label, "query": query, "batch_id": f"{ident}:{label}", "provider": provider,
+               "independent": len(hits), "judged": 0, "qualified": 0, "pending": 0, "unique": 0,
+               "assessed_at": _now(), "error": error, "query_version": query_version(
+                   direction["id"], direction["domain"], route["version"] if provider == route["provider"] else provider, query,
+               )}
+        decisions = preprocess_batch(settings, list(hits.values()), policy["value"], "", "source",
+                                     context, use_model=False, discovery_profile=focus, policy_record=policy)
+        for row, decision in zip(hits.values(), decisions, strict=True):
+            brief = asdict(decision.brief) if decision.brief else {}
+            fit = assess_candidate(row, focus, brief, direction_depths=direction_depths)
+            if decision.decision == "filtered" or (brief and (fit.status == "priority" or
+                    fit.reason not in ("当前材料尚未确认所需证据", "未达到方向的阅读深度"))):
+                arm["judged"] += 1
+                arm["qualified"] += int(decision.decision == "selected" and fit.status == "priority")
+            else:
+                arm["pending"] += 1
+            row["trial_result"] = {"status": fit.status, "reason": decision.reason or fit.reason}
+        arms.append(arm)
+
+    comparable = len(arms) == 2 and arms[0]["provider"] == arms[1]["provider"] and not any(a["error"] for a in arms)
+    baseline_failed = bool(len(arms) == 2 and arms[0]["error"] and not arms[1]["error"])
+    with store.connection(write=True) as db:
+        latest = ProfileStore._active(db) or {}
+        current_revision = current.get("revision_id")
+        if (latest.get("revision_id") != current_revision or search_route(db) != route
+            or any(a["provider"] and a["provider"] != route["provider"] for a in arms)):
+            raise WorkspaceError("试采期间生效画像或搜索设置已变化，请重新试采", 409)
+        votes = UsageStore.fetch_evaluation_map(db, list({key for group in groups.values() for key in group}))
+        for arm in arms:
+            label = arm["label"]
+            hits = groups[label]
+            arm["unique"] = len(set(hits) - set(groups.get("A" if label == "B" else "B", {})))
+            arm["rated"] = {vote: sum((votes.get(key) or {}).get("verdict") == vote for key in hits)
+                            for vote in ("high_value", "useful", "too_shallow", "known", "irrelevant")}
+            arm["adopted"] = len(UsageStore.adopted_article_keys(db, list(hits)))
+            arm["qualified_rate"] = round(arm["qualified"] / arm["judged"], 3) if arm["judged"] else None
+            record_batch(
+                db, batch_id=arm["batch_id"], kind="query_trial", source_id=source_id if label == "A" else None,
+                provider=arm["provider"], direction_id=direction["id"], domain=direction["domain"], query=arm["query"],
+                query_id=arm["query_version"], profile_revision=current_revision, collected_at=now, hits=list(hits.values()),
+                result={**arm, "role": label, "pair_id": ident, "comparable": comparable,
+                        "baseline_failed": baseline_failed}, criteria_version=criteria,
+            )
+    answer = {"id": ident, "direction_id": direction["id"], "comparable": comparable, "arms": arms,
+              "criteria_version": criteria, "material_window_days": route["days"], "started_at": now}
+    return answer, {row["id"]: row for group in groups.values() for row in group.values()}
 
 
 async def preview_discovery_profile(request: Request) -> JSONResponse:
@@ -342,27 +467,24 @@ async def preview_discovery_profile(request: Request) -> JSONResponse:
                     })
 
         trial_id = _field(body, "trial_direction_id")
+        comparison = None
         if trial_id:
             direction = next((d for d in draft["discovery_directions"] if d["id"] == trial_id), None)
             if not direction or not direction["public_search"]:
                 raise WorkspaceError("请先授权此方向的公开检索词", 422)
-            result = request.app.state.settings.search_query(
-                direction["query"], max_results=5, topic="general", legacy_source=True, purpose="source",
-            )
-            hits = {}
-            for item in result.get("results", []):
-                try:
-                    sample = reference_sample({
-                        "url": item.get("url", ""),
-                        "title": source_text(item.get("title"), 500),
-                        "excerpt": source_text(item.get("content"), 300),
-                    })
-                except WorkspaceError:
-                    continue
-                hits[sample["id"]] = {**sample, "domain": direction["domain"], "source_title": "公开试采"}
-            if not hits:
-                raise WorkspaceError("试采未返回可用样本，可调整检索词后重试", 422)
-            reference_rows = {**hits, **reference_rows}
+            comparison, hits = _compare_discovery_queries(request, current, draft, direction)
+            reference_rows = {**hits, **{key: value for key, value in reference_rows.items() if key not in hits}}
+
+        direction_depths = request.app.state.taste.screening_context().get("direction_depths") or {}
+        active_by_id = {d["id"]: d for d in active.get("discovery_directions", [])}
+        draft_depths = {
+            d["id"]: direction_depths[d["id"]]
+            for d in draft["discovery_directions"]
+            if d["id"] in direction_depths
+            and (old := active_by_id.get(d["id"])) is not None
+            and (d["depth"] if d["depth"] != "inherit" else draft["depth"])
+                == (old["depth"] if old["depth"] != "inherit" else active.get("depth"))
+        }
 
         def cue(row: Any, *, reference: bool = False) -> dict[str, Any]:
             brief = {} if reference else json.loads(row["brief_json"] or "{}") or {}
@@ -373,9 +495,10 @@ async def preview_discovery_profile(request: Request) -> JSONResponse:
                              if isinstance(value, str) and 2 <= len(value) <= 80][:4],
                 "excerpt": (row["excerpt"] or "")[:300], "classified": bool(brief),
                 "screening_decision": None if reference else row["decision"],
-                "before": asdict(assess_candidate(row, active, brief)),
-                "after": asdict(assess_candidate(row, draft, brief)),
+                "before": asdict(assess_candidate(row, active, brief, direction_depths=direction_depths)),
+                "after": asdict(assess_candidate(row, draft, brief, direction_depths=draft_depths)),
                 "reference": reference,
+                "trial_result": row.get("trial_result") if isinstance(row, dict) else None,
             }
 
         samples = [cue(row, reference=True) for row in list(reference_rows.values())[:12]]
@@ -413,18 +536,19 @@ async def preview_discovery_profile(request: Request) -> JSONResponse:
                 samples.extend([*picked, *(cue for cue in cues if cue["id"] not in picked_ids)][:3])
             existing = {row[0] for row in db.execute("SELECT url FROM feed_sources")}
         return {"profile_revision": current.get("revision_id"), "samples": samples,
-                "sources": query_sources(draft, existing)}
+                "sources": query_sources(draft, existing), "comparison": comparison}
 
     return JSONResponse(await run_in_threadpool(preview))
 
 
 def _interpret_with_optional_llm(
     request: Request, *, description: str, revision_id: str | None,
-    editing_profile: dict[str, Any] | None, calibration: dict[str, str],
+    editing_profile: dict[str, Any] | None, calibration: dict[str, str], use_model: bool,
+    merge_suggested_domains: bool = False,
 ) -> dict[str, Any]:
     settings = request.app.state.settings
-    pool = settings.get_model_pool()
-    enabled = [m for m in pool["models"] if m.get("enabled")]
+    pool = settings.get_model_pool() if use_model else {}
+    enabled = [m for m in pool.get("models", []) if m.get("enabled") and m.get("api_key_configured")]
     private = bool(calibration["calibration_context"] or calibration["calibration_answer"])
     private_model = next((m for m in enabled if m.get("is_private_boundary")), None) if private else None
     parsed_profile: dict[str, Any] | None = None
@@ -438,7 +562,7 @@ def _interpret_with_optional_llm(
             "字段要求：\n"
             '- "occupation": 职业/身份角色字符串（不超过100字）\n'
             '- "goal": 核心学习/研究/产出目标\n'
-            '- "domains": 字符串数组，1至5个核心知识领域（例如 ["光互连", "AI算力集群"]）\n'
+            '- "domains": 字符串数组，1至5个核心知识领域（如 ["光互连", "AI算力集群"]）。命中用户已选主题时，沿用其原名。\n'
             '- "depth": "overview" | "practical" | "expert" 三选一\n'
             '- "languages": ["zh"] 或 ["en"] 或 ["zh","en"]\n'
             '- "task_title": 当前要解决的核心任务标题\n'
@@ -448,7 +572,7 @@ def _interpret_with_optional_llm(
             'terms（2–6 个适合在原文匹配的中英术语）、avoid_terms（仅用户明确排斥的词）、'
             'depth（inherit | overview | practical | expert）、evidence（any | primary | measurement | mechanism）、'
             'quote（支持这个方向的连续原话，无对应原话则留空）、query（适合试采的通用公开检索词，不含内部信息）。'
-            '一个领域可含多个方向。没有依据时使用 inherit、any 或留空，不按职业臆造关注方向。'
+            '一个领域可含多个方向。domain 必须与已有或建议领域的名称完全一致。没有依据时使用 inherit、any 或留空，不按职业臆造关注方向。'
             '\n- "follow_up": 只有在两种理解会导致采集或筛选明显不同时，给出一个结合输入、有明确取舍的追问。'
             '已回答的问题不重复提问，没有实质歧义时留空。'
         )
@@ -504,6 +628,8 @@ def _interpret_with_optional_llm(
                 meta = {"mode": "llm", "model_uid": res["model_uid"]}
         except Exception as exc:
             meta["reason"] = "私有画像解析未完成，材料已保存在草案。" if private else str(exc)[:180]
+    elif not use_model:
+        meta["reason"] = "已用本地规则提取。"
     elif private:
         meta["reason"] = "没有启用私有边界模型，材料已保存在草案，可手动填写发现方向。"
     else:
@@ -514,6 +640,7 @@ def _interpret_with_optional_llm(
     snap = _profiles(request).interpret(
         description=description, revision_id=revision_id, parsed_profile=parsed_profile,
         calibration=calibration, editing_profile=editing_profile,
+        merge_suggested_domains=merge_suggested_domains,
     )
     meta["output_language"] = settings.get_output_language()["value"]["language"]
     meta["language_mode"] = "model" if meta.get("mode") == "llm" else "source"
@@ -522,7 +649,7 @@ def _interpret_with_optional_llm(
 
 
 def _suggest_sources_with_llm(
-    request: Request, *, revision_id: str | None
+    request: Request, *, revision_id: str | None, source_choices: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     profiles = _profiles(request)
     snap = profiles.snapshot()
@@ -531,34 +658,51 @@ def _suggest_sources_with_llm(
     prof = (draft or active or {}).get("profile")
     if not isinstance(prof, dict) or not prof.get("domains"):
         raise WorkspaceError("请先确认人物画像及关注领域，再推荐主动发现知识源", 409)
+    chosen = _normalize_sources(source_choices, prof["domains"], strict=True) if source_choices is not None else snap["recommended_sources"]
 
+    sources_store = request.app.state.sources
     existing_urls = {
         str(s.get("url") or "")
-        for s in request.app.state.sources.list()
+        for s in sources_store.list()
         if isinstance(s, dict)
     }
-    rec = recommend_sources_for_profile(
-        request.app.state.settings, prof, existing_urls=existing_urls
+    adapters = sources_store.get_adapters() if getattr(sources_store, "custom_adapter", None) is None else None
+    probe_fn = (
+        (lambda cands: probe_candidates_batch(cands, adapters=adapters, profile=prof))
+        if adapters is not None
+        else None
     )
-    directed_urls = {source["url"] for source in query_sources(prof, set())}
-    existing_manual = [
+    with _store(request).connection() as db:
+        feedback_sources = discover_sources_from_feedback(
+            db, [str(d) for d in prof.get("domains", [])], existing_urls, adapters=adapters,
+        )
+    rec = recommend_sources_for_profile(
+        request.app.state.settings,
+        prof,
+        existing_urls=existing_urls,
+        probe_fn=probe_fn,
+        feedback_sources=feedback_sources,
+    )
+    directed_urls = {source["url"] for source in profile_query_sources(prof)}
+    preserved = [
         s
-        for s in snap.get("recommended_sources", [])
-        if isinstance(s, dict) and s.get("origin") == "manual"
-        and (not s["id"].startswith("focus-") or s["url"] in directed_urls)
+        for s in chosen
+        if not is_profile_query_source(s) or s["url"] in directed_urls
     ]
     merged = _normalize_sources(
-        [*existing_manual, *rec["sources"]], prof.get("domains", []), strict=False
+        [*preserved, *rec["sources"]], prof.get("domains", []), strict=False
     )
     rev = revision_id if revision_id is not None else (draft["revision_id"] if draft else None)
     updated_snap = profiles.save_sources(sources=merged, revision_id=rev, strict=False)
-    updated_snap["existing_sources"] = request.app.state.sources.list()
+    updated_snap["existing_sources"] = sources_store.list()
     updated_snap["suggest_meta"] = {
         "model_uid": rec["model_uid"],
         "raw_count": rec["raw_count"],
         "accepted_count": rec["accepted_count"],
+        "verified_count": rec.get("verified_count", rec["accepted_count"]),
+        "dropped_unverified_count": rec.get("dropped_unverified_count", 0),
     }
-    return updated_snap
+    return _with_source_plan(request, updated_snap)
 
 
 def _activate_and_configure_sources(
@@ -567,13 +711,19 @@ def _activate_and_configure_sources(
     revision_id: str,
     high_keywords: Any = None,
     exclude_keywords: Any = None,
+    local_collection_time: str | None = None,
+    start_sources: bool | None = None,
 ) -> dict[str, Any]:
-    snap = _profiles(request).activate(revision_id=revision_id)
+    snap = _profiles(request).activate(
+        revision_id=revision_id, local_collection_time=local_collection_time, start_sources=start_sources,
+    )
     approved = snap.get("approved_sources") or []
     sources_store = request.app.state.sources
     sources_store.pause_revoked_profile_queries()
     profile = (snap.get("active") or {}).get("profile", {})
-    approved_query_urls = {source["url"] for source in query_sources(profile, set())}
+    approved_query_urls = {(source["adapter"], source["domain"], public_url(source["url"]))
+                           for source in profile_query_sources(profile)}
+    startups = sources_store.startup_states(revision_id)
     configured: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     for src in approved:
@@ -581,7 +731,10 @@ def _activate_and_configure_sources(
             continue
         try:
             url = str(src.get("url") or "")
-            if str(src.get("id") or "").startswith("focus-") and url not in approved_query_urls:
+            if startups and startups.get(url) not in ("queued", "retry"):
+                continue
+            key = str(src.get("adapter") or "rss"), str(src.get("domain") or ""), public_url(url)
+            if is_profile_query_source(src) and key not in approved_query_urls:
                 raise WorkspaceError("该定向检索词已变更或未获授权", 409)
             added = sources_store.add(
                 title=str(src.get("title") or ""),
@@ -590,7 +743,12 @@ def _activate_and_configure_sources(
                 interval_hours=int(src.get("interval_hours") or 24),
                 adapter=str(src.get("adapter") or "rss"),
                 keywords=src.get("keywords"),
-                profile_query=url in approved_query_urls,
+                profile_query=key in approved_query_urls,
+                startup_revision=revision_id if startups else None,
+                tier=str(src.get("tier") or ""),
+                source_kind=str(src.get("source_kind") or ""),
+                origin=str(src.get("origin") or ""),
+                web_list=src.get("web_list"),
             )
             configured.append(added)
         except Exception as exc:
@@ -606,6 +764,8 @@ def _activate_and_configure_sources(
     snap["configured_sources"] = configured
     snap["skipped_sources"] = skipped
     snap["existing_sources"] = sources_store.list()
+    snap["local_collection_started"] = bool(startups)
+    snap["source_startups"] = sources_store.startup_progress(revision_id) if startups else []
     return snap
 
 
@@ -613,13 +773,18 @@ async def onboarding(request: Request) -> JSONResponse:
     def _load() -> dict[str, Any]:
         snap = _profiles(request).snapshot()
         snap["existing_sources"] = request.app.state.sources.list()
-        return _with_direction_sources(request, snap)
+        snap["collection_schedule"] = request.app.state.discovery.collection_schedule()
+        return _with_source_plan(request, snap)
 
     return JSONResponse(await run_in_threadpool(_load))
 
 
 async def interpret_profile(request: Request) -> JSONResponse:
     body = await _object_body(request)
+    use_model = body.get("use_model", True)
+    merge_suggested_domains = body.get("merge_suggested_domains", False)
+    if type(use_model) is not bool or type(merge_suggested_domains) is not bool:
+        raise WorkspaceError("画像解读方式无效", 422)
     editing_profile = _profile(body["profile"], complete=False) if "profile" in body else None
     inputs = _profile(body, complete=False)
     result = await run_in_threadpool(
@@ -629,6 +794,8 @@ async def interpret_profile(request: Request) -> JSONResponse:
         revision_id=_revision(body),
         editing_profile=editing_profile,
         calibration={key: inputs[key] for key in ("calibration_context", "calibration_question", "calibration_answer")},
+        use_model=use_model,
+        merge_suggested_domains=merge_suggested_domains,
     )
     return JSONResponse(result)
 
@@ -640,7 +807,7 @@ async def save_profile(request: Request) -> JSONResponse:
         raise WorkspaceError("人物画像应为对象", 400)
     def save() -> dict[str, Any]:
         snapshot = _profiles(request).save(profile=profile, revision_id=_revision(body))
-        return _with_direction_sources(request, snapshot)
+        return _with_source_plan(request, snapshot)
 
     result = await run_in_threadpool(save)
     return JSONResponse(result)
@@ -652,6 +819,7 @@ async def suggest_onboarding_sources(request: Request) -> JSONResponse:
         _suggest_sources_with_llm,
         request,
         revision_id=_revision(body),
+        source_choices=body.get("sources"),
     )
     return JSONResponse(result)
 
@@ -674,11 +842,11 @@ async def review_profile(request: Request) -> JSONResponse:
     body = await _object_body(request)
     raw_sources = body.get("sources")
     sources = raw_sources if isinstance(raw_sources, list) else None
-    result = await run_in_threadpool(
-        _profiles(request).review,
-        revision_id=_field(body, "revision_id"),
-        sources=sources,
-    )
+    def review() -> dict[str, Any]:
+        snapshot = _profiles(request).review(revision_id=_field(body, "revision_id"), sources=sources)
+        return _with_source_plan(request, snapshot)
+
+    result = await run_in_threadpool(review)
     return JSONResponse(result)
 
 
@@ -688,10 +856,20 @@ async def activate_profile(request: Request) -> JSONResponse:
         _activate_and_configure_sources,
         request,
         revision_id=_field(body, "revision_id"),
+        local_collection_time=body.get("local_collection_time"),
+        start_sources=body.get("start_sources"),
         high_keywords=body.get("high_keywords") if "high_keywords" in body else None,
         exclude_keywords=body.get("exclude_keywords") if "exclude_keywords" in body else None,
     )
     return JSONResponse(result)
+
+
+async def onboarding_source_startups(request: Request) -> JSONResponse:
+    active = await run_in_threadpool(_profiles(request).current)
+    if active is None or active["revision_id"] != request.query_params.get("revision_id"):
+        raise WorkspaceError("当前画像已变更，请重新打开工作区", 409)
+    startups = await run_in_threadpool(request.app.state.sources.startup_progress, active["revision_id"])
+    return JSONResponse({"source_startups": startups})
 
 
 async def workspace(request: Request) -> JSONResponse:
@@ -896,12 +1074,22 @@ async def notes_collection(request: Request) -> JSONResponse:
         )
         return JSONResponse(result)
     body = await _object_body(request)
+    raw_citations = body.get("citations") if isinstance(body.get("citations"), list) else []
+    # 伴读笔记把来源目标身份随 citations 持久化（免改表），供智库笔记卡回链原文与重开双栏伴读。
+    target_type = body.get("reading_target_type")
+    target_id = body.get("reading_target_id")
+    if target_type in ("candidate", "item", "knowledge_page") and isinstance(target_id, str) and target_id:
+        raw_citations = [
+            {**c, "reading_target_type": target_type, "reading_target_id": target_id}
+            if isinstance(c, dict) else c
+            for c in raw_citations
+        ] or [{"reading_target_type": target_type, "reading_target_id": target_id, "title": _field(body, "title")}]
     note = await run_in_threadpool(
         _store(request).create_note,
         title=_field(body, "title"),
         body=_field(body, "body"),
         domain=_field(body, "domain"),
-        citations=body.get("citations") if isinstance(body.get("citations"), list) else [],
+        citations=raw_citations,
         bookmarked=body.get("bookmarked") is True,
     )
     candidate_id = body.get("reading_candidate_id")
@@ -1156,6 +1344,7 @@ def workspace_routes() -> list[Route]:
     prefix = WORKSPACE_API
     return [
         Route(f"{prefix}/onboarding", onboarding, methods=["GET"]),
+        Route(f"{prefix}/onboarding/source-startups", onboarding_source_startups, methods=["GET"]),
         Route(f"{prefix}/onboarding/interpret", interpret_profile, methods=["POST"]),
         Route(f"{prefix}/onboarding/discovery-preview", preview_discovery_profile, methods=["POST"]),
         Route(f"{prefix}/onboarding/draft", save_profile, methods=["PUT"]),

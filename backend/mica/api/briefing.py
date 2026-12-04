@@ -62,11 +62,13 @@ async def signal_keep(request: Request) -> JSONResponse:
         request_id=_field(body, "request_id"),
         topics=_optional_topics(body),
     )
-    await run_in_threadpool(
-        request.app.state.reading_sources.link_kept_item, "signal_cluster", cluster_id, res["item"]
-    )
     candidate_id = res.pop("reading_candidate_id", None)
     material_revision = res.pop("reading_material_revision", None)
+    if not res.get("already_kept") or candidate_id:
+        await run_in_threadpool(
+            request.app.state.reading_sources.link_kept_item, "signal_cluster", cluster_id, res["item"],
+            reading_candidate_id=candidate_id, material_revision=material_revision,
+        )
     if not res.get("already_kept") and candidate_id:
         await run_in_threadpool(request.app.state.usage.record_candidate_kept, candidate_id,
                                 material_revision=material_revision)
@@ -109,6 +111,10 @@ async def usage_cite(request: Request) -> JSONResponse:
 async def taste_model(request: Request) -> JSONResponse:
     data = await run_in_threadpool(request.app.state.taste.current)
     return JSONResponse({"taste": data, "unseen_sleep_update": data.get("unseen_sleep_update")})
+
+
+async def taste_public_context(request: Request) -> JSONResponse:
+    return JSONResponse({"context": await run_in_threadpool(request.app.state.taste.public_prompt_context)})
 
 
 async def acknowledge_taste_sleep(request: Request) -> JSONResponse:
@@ -194,7 +200,7 @@ async def update_taste_rules(request: Request) -> JSONResponse:
 
 async def evolve_taste(request: Request) -> JSONResponse:
     await _object_body(request)
-    data = await run_in_threadpool(request.app.state.taste.evolve_if_due, force=True)
+    data = await run_in_threadpool(request.app.state.taste.recompute_local)
     return JSONResponse({"taste": data})
 
 
@@ -212,6 +218,15 @@ async def forget_taste_concept(request: Request) -> JSONResponse:
     return JSONResponse({"taste": data})
 
 
+async def update_sleep_action(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    review = request.app.state.discovery.sleep_review
+    if review is None:
+        raise WorkspaceError("每日睡梦尚未启用", 409)
+    data = await run_in_threadpool(review.set_action, request.path_params["action_id"], body.get("decision"))
+    return JSONResponse(data)
+
+
 def briefing_routes() -> list[Route]:
     return [
         Route("/api/v1/briefing/today", today_briefing, methods=["GET"]),
@@ -223,8 +238,10 @@ def briefing_routes() -> list[Route]:
         Route("/api/v1/signals/{cluster_id}/draft", signal_draft, methods=["POST"]),
         Route("/api/v1/usage/cite", usage_cite, methods=["POST"]),
         Route("/api/v1/taste-model", taste_model, methods=["GET"]),
+        Route("/api/v1/taste-model/public-context", taste_public_context, methods=["GET"]),
         Route("/api/v1/taste-model/acknowledge", acknowledge_taste_sleep, methods=["POST"]),
         Route("/api/v1/taste-model/sleep-log", taste_sleep_log, methods=["GET"]),
+        Route("/api/v1/taste-model/sleep-actions/{action_id}", update_sleep_action, methods=["POST"]),
         Route("/api/v1/taste-model/preferences", update_taste_preferences, methods=["PATCH"]),
         Route("/api/v1/taste-model/history", taste_history, methods=["GET"]),
         Route("/api/v1/taste-model/rollback", rollback_taste, methods=["POST"]),

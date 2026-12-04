@@ -43,7 +43,9 @@ export function DocumentReadingToolbar({
         targetType={targetType}
         targetId={targetId}
         onSavedNote={onSavedNote}
-        onEvaluated={({ evaluation }) => onEvaluated(evaluation)}
+        onEvaluated={({ evaluation }) => {
+          if (evaluation) onEvaluated(evaluation);
+        }}
       />
       {!collapsed && (
         <div className="workspace-document-views" role="group" aria-label="资料辅助视图">

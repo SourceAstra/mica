@@ -12,22 +12,28 @@ import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, runtime_checkable
 from urllib.parse import parse_qs, parse_qsl, urlencode, quote, urljoin, urlsplit, urlunsplit
 
 import httpx
 
 from .budgets import BudgetExhausted, FEED_BUDGET_TABLE, reserve_feed, usage as budget_usage
 from .discovery_limits import read_stage_limits
-from .discovery_preferences import query_sources
+from .discovery_preferences import is_profile_query_source, profile_query_sources, query_sources
+from .discovery_lineage import (
+    approved_search_scope, collected_material, open_lineage, profile_query as source_query,
+    query_version, record_batch, search_route, set_source_decision, source_direction, version_of,
+)
 from . import runlog
+from .licensed_sources import Credentials, LicensedAdapter, PROVIDERS, is_licensed_api_url, provider_for
 from .search_providers import source_search_enabled
 from .source_excerpt import MAX_EXCERPT_CHARS, page_text, source_text, specific_excerpt
+from .web_list import extract_web_list, normalize_web_list
 from .workspace import WorkspaceError, WorkspaceStore, _json
 
 MAX_FEED_BYTES = 2 * 1024 * 1024
@@ -35,12 +41,16 @@ MAX_ENTRIES = 100
 FETCH_SECONDS = 20
 MAX_REDIRECTS = 3
 COLLECTION_LEASE_SECONDS = 60
-ADAPTERS = ("rss", "web", "academic_arxiv", "git_releases", "tavily_search")
+ADAPTERS = ("rss", "web", "academic_arxiv", "openalex", "pubmed_eutils", "git_releases", "tavily_search", *PROVIDERS)
 RSS_READER_USER_AGENT = "Mica/0.1 (public RSS reader)"
 LOGGER = logging.getLogger(__name__)
 _RESOLVER = ThreadPoolExecutor(max_workers=2, thread_name_prefix="feed-dns")
 _DNS_SLOTS = threading.BoundedSemaphore(2)
 _COLLECTION_OPTIONS = ContextVar("collection_options", default=None)
+_AUTHENTICATED_FEED_REQUEST = ContextVar("authenticated_feed_request", default=False)
+# IEEE Xplore requires its key in the outbound query. Keep HTTPX from logging that URL.
+logging.getLogger("httpx").addFilter(lambda _: not _AUTHENTICATED_FEED_REQUEST.get())
+_UNCHANGED = object()
 
 
 def _now() -> str:
@@ -162,6 +172,8 @@ def _https_get(
     check_dns: bool = False,
     max_bytes: int = MAX_FEED_BYTES,
     allow_url: Callable[[str], bool] | None = None,
+    auth_headers: dict[str, str] | None = None,
+    auth_params: dict[str, str] | None = None,
 ) -> tuple[bytes, str]:
     options = _COLLECTION_OPTIONS.get() or {}
     timeout_seconds = options.get("http_timeout_seconds", FETCH_SECONDS)
@@ -174,12 +186,16 @@ def _https_get(
             raise WorkspaceError("公开材料读取超过总时间上限", 422)
 
     current = public_url(url)
+    authenticated = bool(auth_headers or auth_params)
+    if authenticated and allow_url is None:
+        raise WorkspaceError("认证请求必须限定供应商地址", 422)
     proxy = _configured_http_proxy()
     headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Accept": accept,
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         "Accept-Encoding": "gzip, identity",
+        **(auth_headers or {}),
     }
     client = httpx.Client(
         proxy=proxy,
@@ -187,10 +203,13 @@ def _https_get(
         timeout=float(timeout_seconds),
         follow_redirects=False,
     )
+    auth_log_token = _AUTHENTICATED_FEED_REQUEST.set(authenticated)
     try:
         for _ in range(MAX_REDIRECTS + 1):
             check_deadline()
             current = public_url(current)
+            if not authenticated and is_licensed_api_url(current):
+                raise WorkspaceError("授权数据库请在专用入口登记并试采", 422)
             if allow_url is not None and not allow_url(current):
                 raise WorkspaceError("下载地址超出原文件来源范围", 422)
             target = urlsplit(current)
@@ -209,7 +228,11 @@ def _https_get(
             ):
                 request_headers = {**headers, "User-Agent": RSS_READER_USER_AGENT}
             try:
-                with client.stream("GET", current, headers=request_headers, timeout=request_timeout) as resp:
+                request_url = current
+                if auth_params:
+                    query = urlencode([*parse_qsl(target.query, keep_blank_values=True), *auth_params.items()])
+                    request_url = urlunsplit(target._replace(query=query))
+                with client.stream("GET", request_url, headers=request_headers, timeout=request_timeout) as resp:
                     status = resp.status_code
                     challenge_error = WorkspaceError(
                         f"目标网站启用了人机验证/反爬保护（HTTP {status}），无法直接抓取网页。建议改用其官方 RSS/Atom 地址，或新建「网页搜索」源（检索词填 site:{host}）追踪",
@@ -218,6 +241,8 @@ def _https_get(
                     if (resp.headers.get("cf-mitigated") or "").strip().lower() == "challenge":
                         raise challenge_error
                     if status in (301, 302, 303, 307, 308):
+                        if authenticated:
+                            raise WorkspaceError("专业数据库重定向，请核对供应商 API 接口", 422)
                         loc = (resp.headers.get("location") or "").strip()
                         if not loc:
                             raise WorkspaceError(
@@ -266,12 +291,29 @@ def _https_get(
                     f"公开来源连接或 TLS 读取失败 ({type(exc).__name__})", 422
                 ) from exc
     finally:
+        _AUTHENTICATED_FEED_REQUEST.reset(auth_log_token)
         client.close()
     raise WorkspaceError(f"来源跳转超过 {MAX_REDIRECTS} 次，已拒绝", 422)
 
 
 class FeedAdapter(Protocol):
     def fetch(self, url: str) -> list[dict[str, str | None]]: ...
+
+
+@runtime_checkable
+class WebListAdapter(Protocol):
+    def fetch_list(self, url: str, rules: dict[str, str]) -> list[dict[str, str | None]]: ...
+
+
+def fetch_source(
+    adapter: FeedAdapter, url: str, *, adapter_name: str, web_list: Any = None,
+) -> list[dict[str, str | None]]:
+    rules = normalize_web_list(web_list, adapter_name)
+    if rules is None:
+        return adapter.fetch(url)
+    if not isinstance(adapter, WebListAdapter):
+        raise WorkspaceError("当前采集器不支持 web_list 列表规则", 422)
+    return adapter.fetch_list(url, rules)
 
 
 class _BoundedTree(ET.TreeBuilder):
@@ -552,6 +594,7 @@ class PublicFeedAdapter:
                     "published_at": fields.get("published")
                     or fields.get("pubDate")
                     or fields.get("updated")
+                    or entry.findtext("{http://purl.org/dc/elements/1.1/}date", "").strip()[:1000]
                     or None,
                     "version_tag": None,
                     "excerpt": next(
@@ -571,6 +614,13 @@ class PublicFeedAdapter:
 
 class PublicWebAdapter:
     """三级智能网站采集：1) 自动嗅探官网 RSS → 2) 提取网页文章列表 → 3) 单页内容指纹兜底。"""
+
+    def fetch_list(self, url: str, rules: dict[str, str]) -> list[dict[str, str | None]]:
+        body, canonical = _https_get(url, "text/html, application/xhtml+xml")
+        return extract_web_list(
+            body, source_url=url, page_url=canonical, rules=rules,
+            canonicalize_url=public_url, limit=MAX_ENTRIES,
+        )
 
     def fetch(self, url: str) -> list[dict[str, str | None]]:
         body, canonical = _https_get(
@@ -659,6 +709,190 @@ class GitReleasesAdapter:
         return items
 
 
+def _reconstruct_openalex_abstract(inverted_index: Any) -> str:
+    """将 OpenAlex abstract_inverted_index 还原为连续摘要文本。"""
+    if not isinstance(inverted_index, dict) or not inverted_index:
+        return ""
+    tokens: list[tuple[int, str]] = []
+    for word, positions in inverted_index.items():
+        if not isinstance(word, str) or not isinstance(positions, list):
+            continue
+        for pos in positions:
+            if isinstance(pos, int) and pos >= 0:
+                tokens.append((pos, word))
+    if not tokens:
+        return ""
+    tokens.sort(key=lambda pair: pair[0])
+    return _academic_excerpt(" ".join(word for _, word in tokens))
+
+
+class OpenAlexAdapter:
+    """OpenAlex 官方免费 REST API 适配器（支持课题/顶刊/顶会/作者/机构全学科追踪）。"""
+
+    @staticmethod
+    def _normalize_query_url(url: str, per_page: int) -> str:
+        raw = (url or "").strip()
+        if "api.openalex.org/works" not in raw:
+            return (
+                "https://api.openalex.org/works?"
+                + urlencode({
+                    "search": raw,
+                    "filter": "is_paratext:false",
+                    "sort": "publication_date:desc",
+                    "per-page": str(per_page),
+                })
+            )
+        parts = urlsplit(raw)
+        query = parse_qsl(parts.query, keep_blank_values=True)
+        has_per_page = any(k == "per-page" for k, _ in query)
+        has_sort = any(k == "sort" for k, _ in query)
+        updated: list[tuple[str, str]] = []
+        saw_filter = False
+        for k, v in query:
+            if k == "filter":
+                saw_filter = True
+                if "is_paratext:" not in v:
+                    v = f"{v},is_paratext:false" if v else "is_paratext:false"
+            updated.append((k, v))
+        if not saw_filter:
+            updated.append(("filter", "is_paratext:false"))
+        if not has_sort:
+            updated.append(("sort", "publication_date:desc"))
+        if not has_per_page:
+            updated.append(("per-page", str(per_page)))
+        return urlunsplit(parts._replace(query=urlencode(updated)))
+
+    def fetch(self, url: str) -> list[dict[str, str | None]]:
+        per_page = min(30, max(5, int((_COLLECTION_OPTIONS.get() or {}).get("arxiv_results", 20))))
+        query_url = self._normalize_query_url(url, per_page)
+        body, _ = _https_get(query_url, "application/json")
+        try:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+        except ValueError as exc:
+            raise WorkspaceError("OpenAlex 返回了无效的 JSON 响应", 422) from exc
+        out: list[dict[str, str | None]] = []
+        for item in (data.get("results") or [])[:MAX_ENTRIES]:
+            if not isinstance(item, dict):
+                continue
+            title = source_text(item.get("display_name") or item.get("title"), 500)
+            if not title:
+                continue
+            primary_loc = item.get("primary_location") or {}
+            landing = primary_loc.get("landing_page_url") if isinstance(primary_loc, dict) else ""
+            raw_link = str(landing or item.get("doi") or item.get("id") or "").strip()
+            if not raw_link:
+                continue
+            try:
+                link = public_url(raw_link)
+            except WorkspaceError:
+                fallback = str(item.get("doi") or item.get("id") or "").strip()
+                try:
+                    link = public_url(fallback)
+                except WorkspaceError:
+                    continue
+            src_obj = primary_loc.get("source") if isinstance(primary_loc, dict) else None
+            venue = str(src_obj.get("display_name") or "").strip() if isinstance(src_obj, dict) else ""
+            cited = item.get("cited_by_count")
+            pub_date = item.get("publication_date") or (
+                str(item.get("publication_year")) if item.get("publication_year") else None
+            )
+            abstract = _reconstruct_openalex_abstract(item.get("abstract_inverted_index"))
+            meta_parts: list[str] = []
+            if venue:
+                meta_parts.append(f"场所：{venue[:60]}")
+            if isinstance(cited, int) and cited > 0:
+                meta_parts.append(f"引用：{cited}")
+            meta_prefix = "｜".join(meta_parts)
+            combined_excerpt = f"{meta_prefix}。{abstract}" if (meta_prefix and abstract) else (abstract or meta_prefix)
+            doi = str(item.get("doi") or "").strip()
+            oid = str(item.get("id") or "").strip()
+            version_tag = doi.replace("https://doi.org/", "") if doi else (oid.rsplit("/", 1)[-1] if oid else None)
+            out.append(
+                {
+                    "title": title,
+                    "url": link,
+                    "published_at": str(pub_date) if pub_date else None,
+                    "version_tag": version_tag or None,
+                    "excerpt": specific_excerpt(combined_excerpt, title),
+                    "excerpt_kind": "academic",
+                }
+            )
+        if not out:
+            raise WorkspaceError("OpenAlex 未取得可保存的公开文献条目", 422)
+        return out
+
+
+def fetch_pubmed_eutils(query: str, max_results: int = 12) -> list[dict[str, str | None]]:
+    """通过官方 NCBI E-utilities 检索 PubMed 生物医学一手文献（复用安全 HTTPS 边界）。"""
+    q = (query or "").strip()
+    if not q:
+        return []
+    limit = max(1, min(int(max_results), 25))
+    search_url = (
+        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?"
+        + urlencode({"db": "pubmed", "retmode": "json", "sort": "pub+date", "retmax": str(limit), "term": q})
+    )
+    body, _ = _https_get(search_url, "application/json", deadline_seconds=12, check_dns=True)
+    data = json.loads(body.decode("utf-8", errors="replace"))
+    idlist = [str(x).strip() for x in ((data.get("esearchresult") or {}).get("idlist") or []) if str(x).strip()]
+    if not idlist:
+        return []
+    summary_url = (
+        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?"
+        + urlencode({"db": "pubmed", "retmode": "json", "id": ",".join(idlist[:limit])})
+    )
+    sum_body, _ = _https_get(summary_url, "application/json", deadline_seconds=12, check_dns=True)
+    sum_data = json.loads(sum_body.decode("utf-8", errors="replace")).get("result") or {}
+    out: list[dict[str, str | None]] = []
+    for pmid in idlist[:limit]:
+        item = sum_data.get(pmid)
+        if not isinstance(item, dict):
+            continue
+        title = source_text(str(item.get("title") or "").strip().rstrip("."), 500)
+        if not title:
+            continue
+        journal = str(item.get("fulljournalname") or item.get("source") or "PubMed").strip()
+        pubdate = str(item.get("pubdate") or "").strip() or None
+        authors = ", ".join(
+            str(a.get("name") or "") for a in (item.get("authors") or [])[:4] if isinstance(a, dict) and a.get("name")
+        )
+        link = public_url(f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/")
+        excerpt = f"期刊：{journal}｜作者：{authors or '未列明'}｜PMID：{pmid}"
+        out.append(
+            {
+                "title": title,
+                "url": link,
+                "published_at": pubdate,
+                "version_tag": f"PMID:{pmid}",
+                "excerpt": excerpt[:MAX_EXCERPT_CHARS],
+                "excerpt_kind": "academic",
+                "source": f"PubMed · {journal[:30]}",
+            }
+        )
+    return out
+
+
+class PubMedEutilsAdapter:
+    """PubMed NCBI E-utilities 官方 API 适配器（绕过网页 Cloudflare 拦截）。"""
+
+    def fetch(self, url: str) -> list[dict[str, str | None]]:
+        raw = (url or "").strip()
+        if "eutils.ncbi.nlm.nih.gov" in raw:
+            qs = parse_qs(urlsplit(raw).query)
+            q = (qs.get("term") or qs.get("q") or [""])[0].strip()
+            raw_limit = (qs.get("retmax") or [""])[0].strip()
+            max_results = int(raw_limit) if raw_limit.isdigit() else 15
+        else:
+            q = raw
+            max_results = 15
+        if not q:
+            raise WorkspaceError("PubMed 检索源缺少 term 检索词参数", 422)
+        items = fetch_pubmed_eutils(q, max_results=max_results)
+        if not items:
+            raise WorkspaceError("PubMed 未检索到匹配文献", 422)
+        return items
+
+
 class TavilySearchAdapter:
     """旧搜索来源标识保持兼容；执行时使用全局选中的公开搜索提供方。"""
 
@@ -701,6 +935,7 @@ class TavilySearchAdapter:
                     "version_tag": None,
                     "excerpt": specific_excerpt(source_text(item.get("content")), title),
                     "excerpt_kind": "search",
+                    "search_provider": str(res.get("provider") or ""),
                 }
             )
         if not out:
@@ -722,10 +957,59 @@ class SourceStore:
             "rss": adapter or PublicFeedAdapter(),
             "web": adapter or PublicWebAdapter(),
             "academic_arxiv": adapter or ArxivAdapter(),
+            "openalex": adapter or OpenAlexAdapter(),
+            "pubmed_eutils": adapter or PubMedEutilsAdapter(),
             "git_releases": adapter or GitReleasesAdapter(),
             "tavily_search": adapter or TavilySearchAdapter(settings),
+            **{name: LicensedAdapter(provider, _https_get, public_url) for name, provider in PROVIDERS.items()},
         }
         self._collect_hooks: list[Callable[[dict[str, Any]], None]] = []
+
+    def get_adapters(self) -> dict[str, FeedAdapter]:
+        return {name: adapter for name, adapter in self._adapters.items() if name not in PROVIDERS}
+
+    def licensed_provider_status(self) -> list[dict[str, Any]]:
+        result = []
+        with self.workspace.connection() as db:
+            for name, provider in PROVIDERS.items():
+                credentials = self.settings.licensed_credentials(db, name) if self.settings else Credentials()
+                result.append({
+                    "adapter": name, "title": provider.title, "access": provider.access,
+                    "documentation": provider.documentation,
+                    "accepts_institution_token": bool(provider.institution_header),
+                    "key_configured": bool(credentials.api_key),
+                    "institution_token_configured": bool(credentials.institution_token),
+                })
+        return result
+
+    def set_licensed_credentials(self, adapter: str, credentials: Credentials) -> dict[str, Any]:
+        provider_for(adapter)
+        if self.settings is None:
+            raise WorkspaceError("本机密钥存储不可用", 503)
+        with self.workspace.connection(write=True) as db:
+            current = self.settings.licensed_credentials(db, adapter)
+            if current != credentials or not credentials.api_key:
+                db.execute(
+                    """UPDATE source_startups SET status='cancelled',error='数据库凭据已变更'
+                       WHERE status IN ('queued','retry')
+                         AND source_id IN (SELECT id FROM feed_sources WHERE adapter=?)""",
+                    (adapter,),
+                )
+                db.execute(
+                    """UPDATE feed_sources SET revision_id=lower(hex(randomblob(16))),
+                       status=CASE WHEN status='pending' THEN 'pending' ELSE 'paused' END,
+                       sampled_at=NULL,last_error=NULL,next_run_at=NULL,failures=0,lease_token=NULL,lease_until=NULL
+                       WHERE adapter=?""",
+                    (adapter,),
+                )
+                self.settings.write_licensed_credentials(db, adapter, credentials)
+        return next(item for item in self.licensed_provider_status() if item["adapter"] == adapter)
+
+    def _require_licensed_key(self, db: Any, adapter: str) -> Credentials:
+        credentials = self.settings.licensed_credentials(db, adapter) if self.settings else Credentials()
+        if not credentials.api_key:
+            raise WorkspaceError("请先在知识源设置中配置数据库 API Key", 409)
+        return credentials
 
     def add_collect_hook(self, hook: Callable[[dict[str, Any]], None]) -> None:
         self._collect_hooks.append(hook)
@@ -754,6 +1038,14 @@ class SourceStore:
             ):
                 if name not in candidate_cols:
                     db.execute(f"ALTER TABLE feed_candidates ADD COLUMN {name} {definition}")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS source_startups (
+                    profile_revision TEXT NOT NULL, url TEXT NOT NULL, payload TEXT NOT NULL,
+                    source_id TEXT, status TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at TEXT NOT NULL, error TEXT,
+                    PRIMARY KEY(profile_revision,url))"""
+            )
+            db.execute("CREATE INDEX IF NOT EXISTS source_startup_source ON source_startups(source_id)")
             db.execute("CREATE INDEX IF NOT EXISTS feed_due ON feed_sources(status,next_run_at)")
             db.execute("CREATE INDEX IF NOT EXISTS feed_candidate_url ON feed_candidates(url)")
             db.execute(
@@ -764,6 +1056,7 @@ class SourceStore:
                 )"""
             )
             db.execute("CREATE INDEX IF NOT EXISTS paper_downloads_item ON paper_downloads(item_id)")
+            open_lineage(db)
             db.execute(FEED_BUDGET_TABLE)
             db.execute(
                 """CREATE TABLE IF NOT EXISTS supplemental_searches (
@@ -811,6 +1104,14 @@ class SourceStore:
         return k in t
 
     @staticmethod
+    def _source_config(row: Any) -> dict[str, Any]:
+        try:
+            cfg = json.loads((row["config_json"] if "config_json" in row.keys() else "{}") or "{}")
+        except ValueError:
+            return {}
+        return cfg if isinstance(cfg, dict) else {}
+
+    @staticmethod
     def _view(db: Any, row: Any) -> dict[str, Any]:
         result = {
             key: row[key]
@@ -828,16 +1129,29 @@ class SourceStore:
                 "sampled_at",
             )
         }
+        startup = db.execute(
+            "SELECT status,error,next_attempt_at FROM source_startups WHERE source_id=? ORDER BY next_attempt_at DESC LIMIT 1",
+            (row["id"],),
+        ).fetchone()
+        if startup:
+            running = startup["status"] in ("queued", "retry") and (row["lease_until"] or "") > _now()
+            result.update(
+                startup_status="running" if running else startup["status"],
+                startup_error=startup["error"],
+                startup_next_attempt_at=startup["next_attempt_at"],
+            )
         keys = set(row.keys())
         result["adapter"] = row["adapter"] if "adapter" in keys else "rss"
         result["locked"] = bool(row["locked"]) if "locked" in keys else False
         result["failures"] = int(row["failures"]) if "failures" in keys else 0
-        try:
-            cfg = json.loads((row["config_json"] if "config_json" in keys else "{}") or "{}")
-            kws = cfg.get("keywords") if isinstance(cfg, dict) else []
-        except ValueError:
-            kws = []
+        cfg = SourceStore._source_config(row)
+        kws = cfg.get("keywords")
         result["keywords"] = [str(x) for x in (kws or []) if str(x).strip()]
+        if "web_list" in cfg:
+            result["web_list"] = cfg["web_list"]
+        result["tier"] = str(cfg.get("tier") or "")
+        result["source_kind"] = str(cfg.get("source_kind") or "")
+        result["origin"] = str(cfg.get("origin") or "")
         result["entry_count"] = db.execute(
             "SELECT COUNT(*) FROM feed_candidates WHERE source_id=?", (row["id"],)
         ).fetchone()[0]
@@ -850,6 +1164,26 @@ class SourceStore:
                 for row in db.execute("SELECT * FROM feed_sources ORDER BY title,id")
             ]
 
+    def startup_states(self, revision_id: str) -> dict[str, str]:
+        with self.workspace.connection() as db:
+            return dict(db.execute(
+                "SELECT url,status FROM source_startups WHERE profile_revision=?",
+                (revision_id,),
+            ))
+
+    def startup_progress(self, revision_id: str) -> list[dict[str, Any]]:
+        with self.workspace.connection() as db:
+            rows = db.execute(
+                """SELECT j.url, COALESCE(s.title, json_extract(j.payload, '$.title')) AS title,
+                          CASE WHEN j.status IN ('queued','retry') AND s.lease_until>?
+                               THEN 'running' ELSE j.status END AS status,
+                          s.status AS source_status, j.error, j.next_attempt_at
+                   FROM source_startups j LEFT JOIN feed_sources s ON s.id=j.source_id
+                   WHERE j.profile_revision=? ORDER BY title,j.url""",
+                (_now(), revision_id),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
     def add(
         self,
         *,
@@ -861,6 +1195,12 @@ class SourceStore:
         locked: bool = False,
         keywords: Any = None,
         profile_query: bool = False,
+        startup_revision: str | None = None,
+        tier: str = "",
+        source_kind: str = "",
+        origin: str = "",
+        web_list: Any = None,
+        connection: Any = None,
     ) -> dict[str, Any]:
         if (
             not isinstance(title, str)
@@ -874,68 +1214,155 @@ class SourceStore:
             raise WorkspaceError("采集间隔须为1至720小时", 422)
         if adapter not in ADAPTERS:
             raise WorkspaceError(f"不支持的采集适配器（支持：{', '.join(ADAPTERS)}）", 422)
+        rules = normalize_web_list(web_list, adapter)
         url = public_url(url)
+        if adapter in PROVIDERS:
+            if startup_revision:
+                raise WorkspaceError("专业数据库需在知识源设置中单独试采并启用", 422)
+            if not PROVIDERS[adapter].allows(url):
+                raise WorkspaceError("专业数据库地址无效，请用知识源设置中的检索词创建来源", 422)
+        elif is_licensed_api_url(url):
+            raise WorkspaceError("授权数据库请在知识源设置的「专业数据库」入口登记", 422)
         cleaned_kws = self._clean_keywords(keywords)
-        with self.workspace.connection(write=True) as db:
-            if profile_query and (adapter != "tavily_search" or url not in self._approved_profile_query_urls(db)):
+        with (nullcontext(connection) if connection is not None else self.workspace.connection(write=True)) as db:
+            if startup_revision:
+                job = self._startup(db, startup_revision, url)
+                if job["source_id"]:
+                    return self._view(db, self._row(db, job["source_id"]))
+            if profile_query and (adapter, domain.strip(), url) not in self._approved_profile_queries(db):
                 raise WorkspaceError("该定向检索词已变更或未获当前画像授权", 409)
             existing = db.execute("SELECT * FROM feed_sources WHERE url=?", (url,)).fetchone()
             if existing:
+                if adapter in PROVIDERS and existing["adapter"] != adapter:
+                    raise WorkspaceError("该地址已用其他采集方式登记", 409)
+                if rules is not None and (
+                    existing["adapter"] != adapter or self._source_config(existing).get("web_list") != rules
+                ):
+                    raise WorkspaceError("该地址已登记，需在现有来源上更新列表规则后重新试采", 422)
+                if startup_revision:
+                    db.execute("UPDATE source_startups SET source_id=? WHERE profile_revision=? AND url=?", (existing["id"], startup_revision, url))
+                if (profile_query and existing["adapter"] == adapter and existing["domain"] == domain.strip()
+                    and not self._source_config(existing).get("profile_query")):
+                    cfg = {**self._source_config(existing), "profile_query": True}
+                    db.execute("UPDATE feed_sources SET config_json=?,revision_id=? WHERE id=?",
+                               (_json(cfg), _id(), existing["id"]))
+                    existing = self._row(db, existing["id"])
                 return self._view(db, existing)
             max_sources = read_stage_limits(db, "collection")["max_sources"]
             if db.execute("SELECT COUNT(*) FROM feed_sources").fetchone()[0] >= max_sources:
                 raise WorkspaceError(f"知识源数量已达上限（{max_sources} 个）", 422)
             source_id = _id()
-            cfg = {"keywords": cleaned_kws} if cleaned_kws else {}
+            cfg: dict[str, Any] = {"keywords": cleaned_kws} if cleaned_kws else {}
+            if rules is not None:
+                cfg["web_list"] = rules
             if profile_query:
                 cfg["profile_query"] = True
+            proposed = db.execute(
+                "SELECT proposal_json FROM discovery_source_decisions WHERE url=? AND state='proposed'", (url,),
+            ).fetchone()
+            if proposed and proposed[0]:
+                direction_id = json.loads(proposed[0]).get("direction_id")
+                if direction_id:
+                    cfg["learning_direction_id"] = direction_id
+            if isinstance(tier, str) and tier.strip():
+                cfg["tier"] = tier.strip()[:32]
+            if isinstance(source_kind, str) and source_kind.strip():
+                cfg["source_kind"] = source_kind.strip()[:32]
+            if isinstance(origin, str) and origin.strip():
+                cfg["origin"] = origin.strip()[:32]
             db.execute(
                 """INSERT INTO feed_sources(
                     id,revision_id,title,url,domain,status,interval_hours,adapter,locked,config_json
                 ) VALUES(?,?,?,?,?,'pending',?,?,?,?)""",
                 (source_id, _id(), title.strip(), url, domain.strip(), interval_hours, adapter, int(bool(locked)), _json(cfg)),
             )
+            set_source_decision(db, url, "registered", source_id=source_id)
+            if startup_revision:
+                db.execute("UPDATE source_startups SET source_id=? WHERE profile_revision=? AND url=?", (source_id, startup_revision, url))
             return self._view(db, self._row(db, source_id))
 
     @staticmethod
-    def _approved_profile_query_urls(db: Any) -> set[str]:
+    def _startup(db: Any, revision: str, url: str) -> Any:
+        job = db.execute("SELECT * FROM source_startups WHERE profile_revision=? AND url=?", (revision, url)).fetchone()
+        if not job or job["status"] not in ("queued", "retry"):
+            raise WorkspaceError("首次采集授权已结束或已撤回", 409)
+        return job
+
+    @staticmethod
+    def _retry_startup(db: Any, job: Any, error: str, *, blocked: bool, limits: dict) -> None:
+        attempts = job["attempts"] + (0 if blocked else 1)
+        now = _now()
+        if blocked:
+            delay = timedelta(minutes=limits["continuation_minutes"])
+            retry_at = (datetime.fromisoformat(now) + delay).isoformat(timespec="microseconds")
+        else:
+            retry_at = _next_collection(now, 1, attempts, limits)
+        db.execute(
+            """UPDATE source_startups SET attempts=?,status=?,next_attempt_at=?,error=?
+               WHERE profile_revision=? AND url=? AND status IN ('queued','retry')
+                 AND next_attempt_at=?""",
+            (attempts, "failed" if attempts >= 5 else "retry", retry_at, error,
+             job["profile_revision"], job["url"], job["next_attempt_at"]),
+        )
+
+    @staticmethod
+    def _approved_profile_queries(db: Any) -> set[tuple[str, str, str]]:
         row = db.execute(
             "SELECT c.payload FROM profile_active a JOIN profile_configs c USING(revision_id) WHERE a.id=1"
         ).fetchone()
         profile = json.loads(row[0]).get("profile", {}) if row else {}
-        return {public_url(source["url"]) for source in query_sources(profile, set())}
+        return {(source["adapter"], source["domain"], public_url(source["url"])) for source in profile_query_sources(profile)}
 
-    def pause_revoked_profile_queries(self) -> None:
-        with self.workspace.connection(write=True) as db:
-            rows = db.execute(
-                """SELECT id, url FROM feed_sources WHERE status<>'paused'
-                   AND json_valid(config_json) AND json_extract(config_json,'$.profile_query')=1"""
+    @staticmethod
+    def _profile_bound(db: Any, row: Any) -> bool:
+        cfg = SourceStore._source_config(row)
+        if cfg.get("profile_query"):
+            return True
+        if cfg.get("origin") != "direction_derived":
+            return False
+        # Older academic subscriptions stored the generated identity in the approved startup payload.
+        candidates = db.execute("SELECT payload FROM source_startups WHERE source_id=?", (row["id"],))
+        return any(is_profile_query_source(json.loads(candidate[0])) for candidate in candidates)
+
+    def pause_revoked_profile_queries(self, *, connection: Any = None) -> None:
+        with (nullcontext(connection) if connection is not None else self.workspace.connection(write=True)) as db:
+            allowed = self._approved_profile_queries(db)
+            jobs = db.execute(
+                "SELECT profile_revision,url,payload FROM source_startups WHERE status IN ('queued','retry')",
             ).fetchall()
-            if not rows:
-                return
-            allowed = self._approved_profile_query_urls(db)
-            db.executemany(
-                """UPDATE feed_sources SET revision_id=?, status='paused', next_run_at=NULL,
-                   lease_token=NULL, lease_until=NULL, last_error='人物画像已撤回该查询授权' WHERE id=?""",
-                [(_id(), row["id"]) for row in rows if row["url"] not in allowed],
-            )
+            for job in jobs:
+                source = json.loads(job["payload"])
+                if is_profile_query_source(source) and (source["adapter"], source["domain"], job["url"]) not in allowed:
+                    db.execute("""UPDATE source_startups SET status='cancelled',error='人物画像已撤回该查询授权'
+                                WHERE profile_revision=? AND url=?""", (job["profile_revision"], job["url"]))
+            rows = db.execute("SELECT * FROM feed_sources WHERE status<>'paused'").fetchall()
+            for row in rows:
+                if (row["adapter"], row["domain"], row["url"]) not in allowed and self._profile_bound(db, row):
+                    db.execute("""UPDATE feed_sources SET revision_id=?,status='paused',next_run_at=NULL,
+                               lease_token=NULL,lease_until=NULL,last_error='人物画像已撤回该查询授权' WHERE id=?""",
+                               (_id(), row["id"]))
+                    set_source_decision(db, row["url"], "revoked", source_id=row["id"])
 
     def _check_profile_query(self, db: Any, row: Any) -> None:
-        cfg = json.loads(row["config_json"] or "{}")
-        if isinstance(cfg, dict) and cfg.get("profile_query") and row["url"] not in self._approved_profile_query_urls(db):
+        if self._profile_bound(db, row) and (row["adapter"], row["domain"], row["url"]) not in self._approved_profile_queries(db):
             raise WorkspaceError("该查询未获当前人物画像授权", 409)
 
     def set_status(self, source_id: str, *, revision_id: str, active: bool) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:
             row = self._row(db, source_id, revision_id)
             if active:
+                if row["adapter"] in PROVIDERS:
+                    self._require_licensed_key(db, row["adapter"])
                 self._check_profile_query(db, row)
-            if active and not row["sampled_at"]:
-                raise WorkspaceError("启用前须成功试采并确认", 409)
+                has_entries = db.execute("SELECT 1 FROM feed_candidates WHERE source_id=? LIMIT 1", (source_id,)).fetchone()
+                if not row["sampled_at"] or row["last_error"] or not has_entries:
+                    raise WorkspaceError("启用前须成功试采并确认", 409)
+            db.execute("UPDATE source_startups SET status='cancelled' WHERE source_id=? AND status IN ('queued','retry')", (source_id,))
             db.execute(
                 "UPDATE feed_sources SET revision_id=?,status=?,next_run_at=?,lease_token=NULL,lease_until=NULL WHERE id=?",
                 (_id(), "active" if active else "paused", _now() if active else None, source_id),
             )
+            set_source_decision(db, row["url"], "adopted" if active else "revoked", source_id=source_id)
             return self._view(db, self._row(db, source_id))
 
     def set_lock(self, source_id: str, *, revision_id: str, locked: bool) -> dict[str, Any]:
@@ -956,6 +1383,7 @@ class SourceStore:
         domain: str,
         interval_hours: int,
         keywords: Any = None,
+        web_list: Any = _UNCHANGED,
     ) -> dict[str, Any]:
         if not title.strip() or not domain.strip() or max(len(title), len(domain)) > 500:
             raise WorkspaceError("来源标题与领域无效", 422)
@@ -963,15 +1391,31 @@ class SourceStore:
             raise WorkspaceError("采集间隔须为1至720小时", 422)
         with self.workspace.connection(write=True) as db:
             row = self._row(db, source_id, revision_id)
-            try:
-                cfg = json.loads((row["config_json"] if "config_json" in row.keys() else "{}") or "{}")
-                if not isinstance(cfg, dict):
-                    cfg = {}
-            except ValueError:
-                cfg = {}
+            cfg = self._source_config(row)
+            rules_changed = False
+            if web_list is not _UNCHANGED:
+                rules = normalize_web_list(web_list, row["adapter"])
+                rules_changed = rules != cfg.get("web_list")
+                if rules is None:
+                    cfg.pop("web_list", None)
+                else:
+                    cfg["web_list"] = rules
+            cancelled = db.execute(
+                """UPDATE source_startups SET status='cancelled', error='来源配置已修改，首次采集已取消'
+                   WHERE source_id=? AND status IN ('queued','retry')""",
+                (source_id,),
+            ).rowcount
+            if rules_changed:
+                db.execute(
+                    """UPDATE feed_sources SET status=CASE WHEN status='paused' THEN 'paused' ELSE 'pending' END,
+                       sampled_at=NULL,last_error=NULL,failures=0,lease_token=NULL,lease_until=NULL WHERE id=?""",
+                    (source_id,),
+                )
+            elif cancelled:
+                db.execute("UPDATE feed_sources SET lease_token=NULL,lease_until=NULL WHERE id=?", (source_id,))
             if keywords is not None:
                 cfg["keywords"] = self._clean_keywords(keywords)
-            next_run = row["next_run_at"]
+            next_run = None if rules_changed else row["next_run_at"]
             if next_run and row["last_run_at"] and interval_hours != row["interval_hours"]:
                 next_run = _next_collection(row["last_run_at"], interval_hours, row["failures"], read_stage_limits(db, "collection"))
             db.execute(
@@ -980,6 +1424,8 @@ class SourceStore:
                 (_id(), title.strip(), domain.strip(), interval_hours, _json(cfg), next_run, source_id),
             )
             if domain.strip() != row["domain"]:
+                if self._profile_bound(db, row):
+                    raise WorkspaceError("定向来源的所属领域须在人物画像中修改", 409)
                 db.execute(
                     "UPDATE feed_candidates SET material_revision=material_revision+1 WHERE source_id=?",
                     (source_id,),
@@ -991,7 +1437,9 @@ class SourceStore:
             row = self._row(db, source_id, revision_id)
             if bool(row["locked"]):
                 raise WorkspaceError("锁定来源受保护，请先解锁再删除", 409)
+            db.execute("UPDATE source_startups SET status='cancelled' WHERE source_id=?", (source_id,))
             db.execute("DELETE FROM feed_candidates WHERE source_id=?", (source_id,))
+            set_source_decision(db, row["url"], "revoked", source_id=source_id)
             db.execute("DELETE FROM feed_sources WHERE id=?", (source_id,))
         return {"deleted": True, "id": source_id}
 
@@ -1050,7 +1498,25 @@ class SourceStore:
                 ).rowcount
         return saved_entries, supplemented, candidate_ids
 
-    def collect_supplemental_search(self, *, query: str, domain: str, query_id: str) -> dict[str, Any]:
+    @staticmethod
+    def _supplement_scope(db: Any, query_id: str, query: str, direction_id: str,
+                          baseline_version: str) -> dict[str, Any] | None:
+        from .sleep_review import SleepReview
+
+        flags = SleepReview._sleep_flags(db)
+        if not (flags.get("enabled") and flags.get("auto_search")):
+            return None
+        plan = db.execute(
+            """SELECT * FROM sleep_review_queries WHERE id=? AND direction_id=? AND baseline_version=?
+               AND query=? AND status='running'""", (query_id, direction_id, baseline_version, query),
+        ).fetchone()
+        if not plan or not SleepReview._eligible_search(db, plan) or SleepReview._cooling(db, _now()[:10], plan):
+            return None
+        return approved_search_scope(db, direction_id, baseline_version)
+
+    def collect_supplemental_search(
+        self, *, query: str, domain: str, query_id: str, direction_id: str = "", baseline_version: str = "",
+    ) -> dict[str, Any]:
         """以调用方任务 ID 幂等补充采集；不改变来源的采集周期或启停状态。"""
         query, domain, query_id = query.strip(), domain.strip(), query_id.strip()
         if not query or not domain or not query_id or max(len(query), len(domain), len(query_id)) > 500:
@@ -1071,6 +1537,10 @@ class SourceStore:
                 ).fetchone()
                 if running:
                     return {**base, "status": "busy", "error": "同一补充检索正在执行"}
+            scope = self._supplement_scope(db, query_id, query, direction_id, baseline_version) if direction_id else None
+            if direction_id and (not scope or scope["domain"] != domain):
+                return {**base, "status": "inactive", "error": "补搜依据或公开检索授权已失效"}
+            allowed_url = public_url(query_sources({"discovery_directions": [scope]}, set())[0]["url"]) if scope else None
             limits = read_stage_limits(db, "collection")
             if db.execute("SELECT COUNT(*) FROM feed_sources WHERE lease_until>?", (ts,)).fetchone()[0] >= limits["concurrency"]:
                 return {**base, "status": "busy", "error": "采集并发已满"}
@@ -1078,13 +1548,18 @@ class SourceStore:
             search_enabled = self.settings is not None and source_search_enabled(json.loads(setting[0]) if setting else {})
             row = db.execute(
                 """SELECT * FROM feed_sources WHERE status='active' AND domain=?
-                   AND (adapter='academic_arxiv' OR (adapter='tavily_search' AND ?))
+                   AND (adapter IN ('academic_arxiv','openalex','pubmed_eutils') OR (adapter='tavily_search' AND ?))
+                   AND (? IS NULL OR (url=? AND json_extract(config_json,'$.profile_query')=1))
                    AND (lease_until IS NULL OR lease_until<=?)
-                   ORDER BY CASE adapter WHEN 'tavily_search' THEN 0 ELSE 1 END,id LIMIT 1""",
-                (domain, search_enabled, ts),
+                   ORDER BY CASE adapter
+                       WHEN 'tavily_search' THEN 0
+                       WHEN 'openalex' THEN 1
+                       WHEN 'pubmed_eutils' THEN 2
+                       ELSE 3 END, id LIMIT 1""",
+                (domain, search_enabled, allowed_url, allowed_url, ts),
             ).fetchone()
             if row is None:
-                return {**base, "status": "unavailable", "error": "该领域没有可用的已启用搜索或 arXiv 来源"}
+                return {**base, "status": "unavailable", "error": "该领域没有可用的已启用搜索或学术检索来源"}
             source_id, adapter_name = row["id"], row["adapter"]
             try:
                 if adapter_name == "tavily_search":
@@ -1106,6 +1581,15 @@ class SourceStore:
                 parts = urlsplit(row["url"])
                 params = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in {"q", "query"}]
                 url = urlunsplit(parts._replace(query=urlencode([*params, ("q", query)])))
+            elif adapter_name == "openalex":
+                url = "https://api.openalex.org/works?" + urlencode({
+                    "search": query, "filter": "is_paratext:false", "sort": "publication_date:desc",
+                    "per-page": str(limits["arxiv_results"]),
+                })
+            elif adapter_name == "pubmed_eutils":
+                url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?" + urlencode({
+                    "db": "pubmed", "term": query, "retmax": str(limits["arxiv_results"]),
+                })
             else:
                 url = "https://export.arxiv.org/api/query?" + urlencode({
                     "search_query": "all:" + query, "start": 0, "max_results": limits["arxiv_results"],
@@ -1128,6 +1612,10 @@ class SourceStore:
                 return {**base, "status": "failed", "error": "补充检索租约已失效"}
             if current["status"] != "active" or current["revision_id"] != row["revision_id"]:
                 failure = "补充检索期间来源已变更"
+            revoked = bool(direction_id and (not self._supplement_scope(db, query_id, query, direction_id, baseline_version)
+                           or (entries and entries[0].get("search_provider") != scope["route"]["provider"])))
+            if revoked:
+                failure = "补搜期间依据或公开检索授权已失效"
             saved_entries, supplemented, candidate_ids = [], 0, []
             if failure is None:
                 new_entries = [entry for entry in entries if not db.execute(
@@ -1140,7 +1628,18 @@ class SourceStore:
                     "DELETE FROM feed_candidates WHERE source_id=? AND id NOT IN (SELECT id FROM feed_candidates WHERE source_id=? ORDER BY seen_at DESC,id LIMIT ?)",
                     (source_id, source_id, limits["candidate_retention_limit"]),
                 )
-            status = "failed" if failure else "collected"
+            if failure is None:
+                record_batch(
+                    db, batch_id=query_id, kind="supplement", source_id=source_id,
+                    provider=str(entries[0].get("search_provider") or adapter_name) if entries else adapter_name,
+                    direction_id=direction_id, domain=domain, query=query,
+                    query_id=query_version(direction_id, domain, scope["route"]["version"] if scope else adapter_name, query),
+                    profile_revision=scope["profile_revision"] if scope else None, collected_at=ts,
+                    hits=collected_material(db, source_id, entries, excerpt_cap=MAX_EXCERPT_CHARS,
+                                            bind_urls={entry["url"] for entry in new_entries[:limits["entries_per_source_run"]]}),
+                    result={"imported": len(saved_entries), "returned": len(entries)},
+                )
+            status = "inactive" if revoked else "failed" if failure else "collected"
             db.execute(
                 "UPDATE supplemental_searches SET status=?,candidate_ids_json=?,error=?,lease_token=NULL,updated_at=? WHERE query_id=? AND lease_token=?",
                 (status, _json(candidate_ids), failure, _now(), query_id, token),
@@ -1164,10 +1663,21 @@ class SourceStore:
         sample: bool = False,
         scheduled: bool = False,
         daily_slot: str | None = None,
+        startup_revision: str | None = None,
+        confirm_licensed_sample: bool = False,
     ) -> dict[str, Any]:
         ts, token = _now(), _id()
+        from .profile import ProfileStore
+
+        credentials = None
         with self.workspace.connection(write=True) as db:
             row = self._row(db, source_id, revision_id)
+            if startup_revision:
+                job = self._startup(db, startup_revision, row["url"])
+                if job["next_attempt_at"] > ts:
+                    raise WorkspaceError("首次采集等待下次尝试", 409)
+                if row["status"] not in ("pending", "ready"):
+                    raise WorkspaceError("来源状态已变化，首次采集授权已结束", 409)
             if scheduled and (
                 row["status"] != "active"
                 or not row["next_run_at"]
@@ -1177,6 +1687,20 @@ class SourceStore:
                 return {"source": self._view(db, row), "imported_count": 0}
             if not sample and row["status"] != "active":
                 raise WorkspaceError("请先确认启用来源后再采集", 409)
+            if row["adapter"] in PROVIDERS:
+                if startup_revision or (sample and not confirm_licensed_sample):
+                    raise WorkspaceError("试采会使用数据库接口额度，请在设置中单独确认", 422)
+                try:
+                    credentials = self._require_licensed_key(db, row["adapter"])
+                except WorkspaceError:
+                    if not scheduled:
+                        raise
+                    db.execute(
+                        """UPDATE feed_sources SET status='paused',revision_id=?,sampled_at=NULL,
+                           next_run_at=NULL,lease_token=NULL,lease_until=NULL,last_error=? WHERE id=?""",
+                        (_id(), "数据库 API Key 不可用，请重新配置并试采", source_id),
+                    )
+                    return {"source": self._view(db, self._row(db, source_id)), "imported_count": 0, "skipped": "key_required"}
             self._check_profile_query(db, row)
             if row["lease_until"] and row["lease_until"] > ts:
                 raise WorkspaceError("来源正在采集中", 409)
@@ -1202,6 +1726,24 @@ class SourceStore:
             )
             url = row["url"]
             adapter_name = row["adapter"] if "adapter" in row.keys() else "rss"
+            source_config = self._source_config(row)
+            web_list = source_config.get("web_list")
+            bound = ProfileStore._active(db) or {}
+            route = search_route(db) if adapter_name == "tavily_search" else None
+            query = source_query(url, adapter_name)
+            prof = bound.get("profile", {})
+            direction_id = (source_direction(prof, row["domain"], query, adapter_name)
+                            if source_config.get("profile_query") else "")
+            if direction_id and (parse_qs(urlsplit(url).query).get("topic") != ["general"]
+                                 or parse_qs(urlsplit(url).query).get("days") or source_config.get("keywords")):
+                direction_id = ""  # Only the exact direction route is comparable to the draft trial.
+            source_version = query_version(direction_id, row["domain"], route["version"], query) if direction_id else version_of(
+                row["domain"], adapter_name, url, source_config,
+            )
+            if not direction_id and adapter_name != "tavily_search":
+                assigned = source_config.get("learning_direction_id")
+                direction_id = next((d["id"] for d in prof.get("discovery_directions", [])
+                                     if d["id"] == assigned and d["domain"] == row["domain"]), "")
 
         adapter = self._adapters.get(adapter_name, self._adapters["rss"])
         failure, entries = None, []
@@ -1209,7 +1751,10 @@ class SourceStore:
         options_token = _COLLECTION_OPTIONS.set({**limits, "deadline": time.monotonic() + limits["http_total_timeout_seconds"]})
         try:
             with self._keep_collection_lease(source_id, token):
-                entries = adapter.fetch(url)
+                if credentials is not None and isinstance(adapter, LicensedAdapter):
+                    entries = adapter.fetch_authorized(url, credentials)
+                else:
+                    entries = fetch_source(adapter, url, adapter_name=adapter_name, web_list=web_list)
         except BudgetExhausted:
             with self.workspace.connection(write=True) as db:
                 db.execute("UPDATE feed_sources SET lease_token=NULL,lease_until=NULL WHERE id=? AND lease_token=?", (source_id, token))
@@ -1225,27 +1770,30 @@ class SourceStore:
             row = self._row(db, source_id)
             if row["lease_token"] != token:
                 return {"source": self._view(db, row), "imported_count": 0}
+            startup = self._startup(db, startup_revision, row["url"]) if startup_revision else None
+            try:
+                self._check_profile_query(db, row)
+            except WorkspaceError as exc:
+                failure = str(exc)
+            actual_provider = str(entries[0].get("search_provider") or adapter_name) if entries else adapter_name
+            if route and entries and (actual_provider != route["provider"] or search_route(db) != route):
+                failure = "采集期间公开搜索配置已变更"
             saved_entries = []
             supplemented = 0
             if failure is None:
-                try:
-                    src_cfg = json.loads((row["config_json"] if "config_json" in row.keys() else "{}") or "{}")
-                    src_kws = [
-                        str(x).strip()
-                        for x in (src_cfg.get("keywords") or [])
-                        if str(x).strip()
-                    ] if isinstance(src_cfg, dict) else []
-                except ValueError:
-                    src_kws = []
-                if src_kws:
-                    kw_hits = [
-                        e
-                        for e in entries
-                        if any(self._kw_match(k, str(e.get("title") or "")) for k in src_kws)
-                    ]
-                    save_entries = kw_hits if (kw_hits or not sample) else entries[:5]
-                else:
-                    save_entries = entries
+                src_kws = [
+                    str(x).strip()
+                    for x in (self._source_config(row).get("keywords") or [])
+                    if str(x).strip()
+                ]
+                save_entries = entries if not src_kws else [
+                    entry for entry in entries if any(
+                        self._kw_match(keyword, f"{entry.get('title') or ''} {entry.get('excerpt') or ''}")
+                        for keyword in src_kws
+                    )
+                ]
+                if sample and not save_entries:
+                    failure = "试采未取得匹配条目" if src_kws else "试采未取得可用条目"
                 saved_entries, supplemented, _ = self._save_candidates(
                     db, source_id, save_entries, ts, limits["entries_per_source_run"]
                 )
@@ -1253,12 +1801,31 @@ class SourceStore:
                     "DELETE FROM feed_candidates WHERE source_id=? AND id NOT IN (SELECT id FROM feed_candidates WHERE source_id=? ORDER BY seen_at DESC,id LIMIT ?)",
                     (source_id, source_id, limits["candidate_retention_limit"]),
                 )
+            if failure is None:
+                record_batch(
+                    db, batch_id=token, kind="source_trial" if sample else "collection", source_id=source_id,
+                    provider=actual_provider, direction_id=direction_id, domain=row["domain"], query=query,
+                    query_id=source_version, profile_revision=bound.get("revision_id"), collected_at=ts,
+                    hits=collected_material(db, source_id, entries, excerpt_cap=MAX_EXCERPT_CHARS,
+                                            bind_urls={entry["url"] for entry in save_entries[:limits["entries_per_source_run"]]}),
+                    result={"imported": len(saved_entries), "returned": len(entries)},
+                )
             failures = row["failures"] + 1 if failure else 0
             status = (
                 "ready"
                 if sample and failure is None and row["status"] == "pending"
                 else row["status"]
             )
+            if startup:
+                if failure is None:
+                    status = "active"
+                    set_source_decision(db, row["url"], "adopted", source_id=source_id)
+                    db.execute(
+                        "UPDATE source_startups SET status='complete',error=NULL WHERE profile_revision=? AND url=?",
+                        (startup_revision, row["url"]),
+                    )
+                else:
+                    self._retry_startup(db, startup, failure, blocked=False, limits=limits)
             next_run = (
                 _next_collection(_now(), row["interval_hours"], failures, limits)
                 if status == "active"
@@ -1281,6 +1848,7 @@ class SourceStore:
                 "source": self._view(db, self._row(db, source_id)),
                 "imported_count": len(saved_entries),
                 "supplemented_count": supplemented,
+                "batch_id": token if failure is None else None,
             }
             runlog.log("COLLECT", adapter_name, "ok" if failure is None else "✗",
                        source=row["title"][:40], adapter=adapter_name,
@@ -1292,6 +1860,53 @@ class SourceStore:
             for hook in self._collect_hooks:
                 hook({**result, "entries": saved_entries})
         return result
+
+    def run_startups(self, *, limit: int = 4) -> None:
+        """只推进首次明确批准的订阅，沿用采集租约与预算；网络工作留在后台。"""
+        now = _now()
+        with self.workspace.connection() as db:
+            jobs = db.execute(
+                """SELECT j.* FROM source_startups j LEFT JOIN feed_sources s ON s.id=j.source_id
+                   WHERE j.status IN ('queued','retry') AND j.next_attempt_at<=?
+                     AND (s.lease_until IS NULL OR s.lease_until<=?)
+                   ORDER BY j.next_attempt_at,j.url LIMIT ?""",
+                (now, now, min(max(limit, 0), 4)),
+            ).fetchall()
+        if jobs:
+            self.pause_revoked_profile_queries()
+        for job in jobs:
+            source_id = job["source_id"]
+            try:
+                if not source_id:
+                    src = json.loads(job["payload"])
+                    source = self.add(
+                        title=src["title"], domain=src["domain"], url=job["url"],
+                        interval_hours=src["interval_hours"], adapter=src["adapter"], keywords=src["keywords"],
+                        profile_query=is_profile_query_source(src), startup_revision=job["profile_revision"],
+                        tier=src.get("tier", ""), source_kind=src.get("source_kind", ""), origin=src.get("origin", ""),
+                        web_list=src.get("web_list"),
+                    )
+                    source_id = source["id"]
+                with self.workspace.connection(write=True) as db:
+                    current = self._row(db, source_id)
+                    if current["status"] in ("paused", "active"):
+                        status = "complete" if current["status"] == "active" else "cancelled"
+                        db.execute(
+                            """UPDATE source_startups SET status=?,error=NULL
+                               WHERE profile_revision=? AND url=? AND status IN ('queued','retry')""",
+                            (status, job["profile_revision"], job["url"]),
+                        )
+                        continue
+                self.collect(
+                    source_id, revision_id=current["revision_id"], sample=True,
+                    startup_revision=job["profile_revision"],
+                )
+            except (WorkspaceError, ValueError, TypeError) as exc:
+                # 预算与并发阻塞不消耗失败次数；保留至下轮或下一预算日。
+                blocked = isinstance(exc, BudgetExhausted) or (isinstance(exc, WorkspaceError) and exc.status == 409)
+                with self.workspace.connection(write=True) as db:
+                    limits = read_stage_limits(db, "collection")
+                    self._retry_startup(db, job, str(exc), blocked=blocked, limits=limits)
 
     def run_due(self, *, limit: int = 4, daily_slot: str | None = None) -> int:
         now = _now()
@@ -1335,7 +1950,8 @@ class SourceStore:
                 )
             ]
 
-    def keep(self, source_id: str, candidate_id: str, *, topics: list[str] | None = None) -> dict[str, Any]:
+    def keep(self, source_id: str, candidate_id: str, *, topics: list[str] | None = None,
+             include_reading_binding: bool = False) -> dict[str, Any]:
         with self.workspace.connection() as db:
             source = self._row(db, source_id)
             row = db.execute(
@@ -1354,7 +1970,7 @@ class SourceStore:
         )
         if row["excerpt"]:
             text += "\n\n来源短摘：\n" + row["excerpt"]
-        return self.workspace.import_item(
+        item = self.workspace.import_item(
             filename=f"feed-{candidate_id}.txt",
             title=row["title"],
             domain=source["domain"],
@@ -1366,6 +1982,10 @@ class SourceStore:
             visibility="public_source",
             topics=topics,
         )
+        if include_reading_binding:
+            return {"item": item, "reading_candidate_id": row["id"],
+                    "reading_material_revision": row["material_revision"]}
+        return item
 
 
 class DomainBranchStore:

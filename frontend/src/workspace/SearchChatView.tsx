@@ -545,7 +545,7 @@ export function SearchChatView({
                 <div className="v5-chat-hero">
                   <MicaLogoMark size={40} />
                   <h1>{scopeDomain ? `围绕「${scopeDomain}」提问` : "有什么想探索的？"}</h1>
-                  <p className="v5-chat-hero-sub">Personal AI Think Tank · 让知识主动到来，创造价值</p>
+                  <p className="v5-chat-hero-sub">Personal AI Think Tank · 让知识主动到来，让知识创造价值</p>
                 </div>
                 {composerBox}
                 <div className="v5-chat-prompts">

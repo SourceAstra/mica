@@ -7,17 +7,21 @@ import { DiscoverySourceSettings } from "./DiscoverySourceSettings";
 import { discoveryDate } from "./discoveryDisplay";
 import { defaultPoolModel, modelChoiceLabel } from "./modelPool";
 import { SettingsSaveBar } from "./SettingsLayout";
+import { ScreeningStatus } from "./ScreeningStatus";
 import { discoverySettingsTabs, settingsLocation } from "./routes";
 import type { DiscoverySettingsTab } from "./routes";
-import type { DirectionYieldWindow, DiscoveryLimitField, DiscoveryOverview, DiscoveryPolicy, DiscoveryProcessingResult, DiscoveryQuerySuggestion, DiscoveryStage, ModelPoolResponse, SleepChangeLog } from "./types";
+import { LearningEvidence } from "./LearningEvidence";
+import { sleepRunLabel, sleepSearchLabel } from "./SleepLearningSummary";
+import type { DirectionYieldWindow, DiscoveryLimitField, DiscoveryOverview, DiscoveryPolicy, DiscoveryQuerySuggestion, DiscoveryStage, ModelPoolResponse, SleepChangeLog } from "./types";
 import { Tabs } from "./ui";
+import { useScreeningStatus } from "./useScreeningStatus";
 import { compactTokenCount } from "./ModelTokenUsage";
 import "./discovery.css";
 
 const SLEEP_RATING_LABELS: Record<string, string> = {
   high_value: "高价值",
-  medium_value: "一般价值",
-  no_value: "无价值",
+  medium_value: "有用",
+  no_value: "没兴趣",
 };
 
 const DIRECTION_STATUS = {
@@ -40,7 +44,8 @@ function DirectionYield({ windows, timezone }: { windows: DirectionYieldWindow[]
   return windows.map((week) => (
     <p className="workspace-note" key={week.start}>
       {discoveryDate(week.start, timezone)} 至 {discoveryDate(week.end, timezone)} · 达标 {week.qualified}/{week.judged} 条
-      · 待筛 {week.pending} · 重复 {week.duplicates} · 正／负反馈 {week.positive}/{week.negative}
+      · 待筛 {week.pending} · 重复 {week.duplicates} · 正向 {week.positive} · 方向无关 {week.negative}
+      {week.known != null && ` · 已知 ${week.known} · 太浅 ${week.shallow ?? 0} · 已采用 ${week.adopted ?? 0}`}
     </p>
   ));
 }
@@ -112,17 +117,15 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
   const [poolUnavailable, setPoolUnavailable] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [runFeedback, setRunFeedback] = useState("");
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
-  const [processing, setProcessing] = useState(false);
-  const [runResult, setRunResult] = useState<DiscoveryProcessingResult | null>(null);
   const [sleepLogOpen, setSleepLogOpen] = useState(false);
   const saveEpoch = useRef(0);
   const saved = editor?.saved;
   const draft = editor?.draft;
   const dirty = Boolean(editor && JSON.stringify(editor.draft) !== JSON.stringify(editor.saved.value));
-  const updatingRuntime = Boolean(active && (saved?.jobs.screening?.running || saved?.jobs.recommend?.running || saved?.sleep_run?.running || processing));
+  const screening = useScreeningStatus({ active, requestModel: false, refreshKey: settingsVersion });
+  const updatingRuntime = Boolean(active && (saved?.jobs.recommend?.running || saved?.sleep_run?.running));
 
   useEffect(() => {
     if (!active) return;
@@ -207,31 +210,13 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
   };
 
   const processNow = async () => {
-    setProcessing(true);
-    setRunFeedback("");
-    try {
-      const result = await api<DiscoveryProcessingResult>("/discovery/process", { method: "POST", body: "{}", timeoutMs: 1200000 });
-      setRunResult(result);
-      if (result.error) setRunFeedback(result.error);
-      if (!result.started) setRunFeedback(result.running ? "已有筛选任务在运行。" : result.reason === "retry_limit"
-        ? "已达今天的失败次数上限，明日恢复。" : result.reason === "configuration_changed"
-          ? "设置已变更，请重新加载后处理。" : "正在等待下次重试。");
-      const next = await api<DiscoveryOverview>("/settings/discovery");
-      setEditor((current) => current && { ...current, saved: withRuntime(current.saved, next) });
-      onChanged();
-    } catch (e) {
-      setRunFeedback(message(e));
-    } finally {
-      setProcessing(false);
-    }
+    const result = await screening.start();
+    if (result?.started) onChanged();
   };
 
   const recommendation = saved.jobs.recommend;
-  const screening = saved.jobs.screening;
   const sleep = draft.sleep;
   const sleepRun = saved.sleep_run;
-  const result = screening?.result || (runResult?.started ? runResult : undefined);
-  const retryAt = screening?.retry_at || runResult?.retry_at;
   const dailyCollection = draft.collection.enabled && Boolean(draft.collection.time);
   const autoRecommend = Boolean(draft.collection.auto_recommend ?? draft.collection.model_uid);
   const aiScreening = draft.screening.use_default_model !== false || Boolean(draft.screening.model_uid);
@@ -340,31 +325,13 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
           <StageLimits kind="screening" stage={draft.screening} fields={saved.limit_fields?.screening}
             onChange={(fields) => patch("screening", fields)} />
           <div className="settings-link-row">
-            <button type="button" className="workspace-btn" disabled={processing || screening?.running || dirty}
+            <button type="button" className="workspace-btn" disabled={screening.busy || dirty}
               onClick={() => { void processNow(); }}>
-              {processing || screening?.running ? "正在处理…" : aiScreening ? "立即萃取" : "立即筛选"}
+              {screening.busy ? "正在处理…" : aiScreening ? "立即萃取" : "立即筛选"}
             </button>
             <button type="button" className="workspace-text" onClick={openPrompts}>编辑筛选规则 <ArrowUpRight size={14} aria-hidden="true" /></button>
           </div>
-          {runFeedback && <p className="workspace-note" role="status">{runFeedback}</p>}
-          {result?.budget_exhausted && <p className="workspace-note" role="status">今日模型预算已用尽，线索保留在待筛选列表。</p>}
-          {result?.waiting_for_model && <p className="workspace-note" role="status">等待可用模型生成标题与摘要。</p>}
-          {screening?.error && <p className="settings-savebar-error">最近处理失败 · {screening.error}</p>}
-          {(result || retryAt || screening?.finished_at) && (
-            <details className="settings-disclosure discovery-run-detail">
-              <summary>
-                <span>{screening?.finished_at ? "最近处理 · " + discoveryDate(screening.finished_at, saved.value.timezone) : "处理记录"}</span>
-                <ChevronDown size={16} aria-hidden="true" />
-              </summary>
-              <div className="workspace-form">
-                {result && <p className="workspace-note">
-                  已处理 {result.processed ?? 0} 条 · 生成 {result.generated ?? 0} · 过滤 {result.filtered ?? 0} · 补齐短摘 {result.supplemented ?? 0} · 缺短摘 {result.missing_excerpt ?? 0} · 失败 {result.failed ?? 0}
-                  {result.interrupted && " · 已中止"}
-                </p>}
-                {retryAt && <p className="workspace-note">下次尝试 {discoveryDate(retryAt, saved.value.timezone)}</p>}
-              </div>
-            </details>
-          )}
+          <ScreeningStatus {...screening} />
         </ScheduleStage>
 
       {sleep && (
@@ -378,24 +345,31 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
                 onChange={(event) => { const time = event.target.value; patchDraft((value) => ({ ...value, sleep: { ...sleep, time } })); }} />
             </label>
           </div>
+          <label className="onb-discovery-check">
+            <input type="checkbox" checked={sleep.use_model === true}
+              onChange={(event) => patchDraft((value) => ({ ...value, sleep: { ...sleep, use_model: event.target.checked } }))} />
+            允许模型归纳已评价的公开材料
+          </label>
+          <label className="onb-discovery-check">
+            <input type="checkbox" checked={sleep.auto_search === true}
+              onChange={(event) => patchDraft((value) => ({ ...value, sleep: { ...sleep, auto_search: event.target.checked } }))} />
+            自动补搜已授权方向的公开材料
+          </label>
+          <p className="workspace-note">模型归纳与临时补搜分别计入模型和搜索预算。正式检索词在人物画像中确认。</p>
           {sleepRun?.running && <p className="workspace-note" role="status">正在复盘文章反馈…</p>}
           {sleepRun?.error && <p className="settings-savebar-error">{sleepRun.day} · {sleepRun.error}</p>}
           {sleepRun && (
           <details className="settings-disclosure discovery-run-detail">
             <summary><span>复盘记录 · {sleepRun.day}</span><ChevronDown size={16} aria-hidden="true" /></summary>
             <div className="workspace-form">
-          {sleepRun?.status === "no_evidence" && <p className="workspace-note">{sleepRun.day} · 暂无可分析的新反馈 · 0 Token</p>}
+          {sleepRun && sleepRun.status !== "reviewed" && <p className="workspace-note">{sleepRunLabel(sleepRun)}</p>}
           {sleepRun?.status === "reviewed" && <p className="workspace-note" role="status">
-            {sleepRun.day} · 分析 {sleepRun.articles ?? 0} 篇 · 高价值 {sleepRun.high_value ?? sleepRun.high} · 一般价值 {sleepRun.medium_value ?? sleepRun.valuable} · 无价值 {sleepRun.no_value ?? sleepRun.low} · 待深挖 {sleepRun.deeper}
+            {sleepRun.day} · 分析 {sleepRun.articles ?? 0} 篇 · 高价值 {sleepRun.high_value ?? sleepRun.high} · 有用 {sleepRun.medium_value ?? sleepRun.valuable} · 没兴趣 {sleepRun.no_value ?? sleepRun.low} · 待深挖 {sleepRun.deeper}
             {sleepRun.input_tokens != null && sleepRun.output_tokens != null
               ? ` · ${compactTokenCount(sleepRun.input_tokens + sleepRun.output_tokens)} Token` : " · 供应商用量待报"}
           </p>}
           {sleepRun?.searches.map((search) => <p className="workspace-note" key={search.id}>
-            {search.query} · {search.status === "collected" || search.status === "already_collected"
-              ? `采入 ${search.imported} 条 · ${search.useful} 条伴读 · ${search.high_value} 条伴读后入库`
-              : search.status === "unavailable" ? "等待可用搜索来源"
-                : search.status === "failed" ? "待重试"
-                  : search.status === "inactive" ? "已停止" : "待采集"}
+            {search.query} · {sleepSearchLabel(search)}{search.error ? ` · ${search.error}` : ""}
           </p>)}
           {sleepRun?.direction_diagnostics_error && <p className="workspace-note">{sleepRun.direction_diagnostics_error}</p>}
           {sleepRun?.direction_diagnostics && (
@@ -418,11 +392,10 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
                     </details>}
                     <p className="workspace-note">{item.suggestion}</p>
                     {item.source_error && <p className="workspace-note">最近采集错误 · {item.source_error}</p>}
-                    {item.samples.length > 0 && <ul>{item.samples.map((sample, index) => (
-                      <li key={index}>{sample.title} · {sample.reason}</li>
-                    ))}</ul>}
+                    <LearningEvidence references={item.samples} />
                     {item.proposed_query && <p className="workspace-note">建议试采词 · {item.proposed_query}</p>}
-                    {openProfile && item.proposed_query && sleepRun.direction_diagnostics?.profile_revision && (
+                    {openProfile && item.proposed_query && !["dismissed", "inactive", "adopted"].includes(item.action_status || "")
+                      && sleepRun.direction_diagnostics?.profile_revision && (
                       <button type="button" className="workspace-btn" onClick={() => {
                         const revision = sleepRun.direction_diagnostics?.profile_revision;
                         if (revision && item.proposed_query) openProfile({

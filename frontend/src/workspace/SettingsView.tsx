@@ -291,6 +291,7 @@ export function SettingsView({
       {tab === "studio" && (
         <div className="workspace-stack">
           <Tabs
+            className="workspace-tabs-line settings-section-tabs"
             active={studioTab}
             items={studioTabs}
             onChange={setStudioTab}
@@ -666,7 +667,7 @@ export function SettingsView({
       {tab === "delivery" && (
         <div className="workspace-stack">
           <form
-            className="workspace-form"
+            className="settings-panel workspace-form"
             onSubmit={async (e) => {
               e.preventDefault();
               await api("/delivery/channels", {
@@ -688,7 +689,7 @@ export function SettingsView({
               loadAll();
             }}
           >
-            <h4>新增分级送达渠道</h4>
+            <h2>新增分级送达渠道</h2>
             <div className="workspace-two">
               <label>
                 渠道名称
@@ -762,117 +763,125 @@ export function SettingsView({
                 </label>
               </div>
             )}
-            <button className="workspace-primary">添加渠道</button>
+            <div className="workspace-actions">
+              <button className="workspace-primary">添加渠道</button>
+            </div>
           </form>
 
-          <h4>已配置渠道</h4>
-          {channels.length ? (
-            channels.map((ch) => (
-              <div key={ch.id} className="workspace-row">
-                <span className="workspace-fill">
-                  <b>
-                    {ch.name} ({ch.adapter}
-                    {ch.adapter === "webhook" ? `/${ch.template}` : ""})
-                  </b>
-                  <small>
-                    隐私：{ch.privacy}
-                    {ch.token ? ` · RSS 地址: /api/v1/delivery/rss/${ch.token}` : ""}
-                  </small>
-                </span>
-                <button
-                  className="workspace-btn"
-                  onClick={async () => {
-                    const r = await api<{ state: string; detail: string }>(
-                      `/delivery/channels/${ch.id}/test`,
-                      { method: "POST", body: JSON.stringify({}) },
-                    );
-                    setNotice(`测试结果 (${r.state})：${r.detail}`);
-                  }}
-                >
-                  测试发送
-                </button>
-                <button
-                  className="workspace-btn"
-                  onClick={async () => {
-                    await api(`/delivery/channels/${ch.id}`, { method: "DELETE" });
-                    loadAll();
-                  }}
-                >
-                  删除
-                </button>
-              </div>
-            ))
-          ) : (
-            <Empty>尚未配置外部送达渠道；今日精选与 T3 按需浏览仍在本机工作区可用。</Empty>
-          )}
+          <section className="settings-panel workspace-form">
+            <h2>已配置渠道</h2>
+            {channels.length ? (
+              channels.map((ch) => (
+                <div key={ch.id} className="workspace-row">
+                  <span className="workspace-fill">
+                    <b>
+                      {ch.name} ({ch.adapter}
+                      {ch.adapter === "webhook" ? `/${ch.template}` : ""})
+                    </b>
+                    <small>
+                      隐私：{ch.privacy}
+                      {ch.token ? ` · RSS 地址: /api/v1/delivery/rss/${ch.token}` : ""}
+                    </small>
+                  </span>
+                  <button
+                    className="workspace-btn"
+                    onClick={async () => {
+                      const r = await api<{ state: string; detail: string }>(
+                        `/delivery/channels/${ch.id}/test`,
+                        { method: "POST", body: JSON.stringify({}) },
+                      );
+                      setNotice(`测试结果 (${r.state})：${r.detail}`);
+                    }}
+                  >
+                    测试发送
+                  </button>
+                  <button
+                    className="workspace-btn"
+                    onClick={async () => {
+                      await api(`/delivery/channels/${ch.id}`, { method: "DELETE" });
+                      loadAll();
+                    }}
+                  >
+                    删除
+                  </button>
+                </div>
+              ))
+            ) : (
+              <Empty>尚未配置外部送达渠道；今日精选与 T3 按需浏览仍在本机工作区可用。</Empty>
+            )}
+          </section>
 
-          <h4>T0/T1 上限与安静时段</h4>
-          <div className="workspace-toolbar">
-            <label>
-              T0 每日上限
-              <input
-                type="number"
-                min={0}
-                max={10}
-                value={rules.t0_daily_cap}
-                onChange={(e) =>
-                  setRules({ ...rules, t0_daily_cap: Number(e.target.value) })
-                }
-              />
-            </label>
-            <label>
-              T1 每日上限
-              <input type="number" min={1} max={20} value={rules.t1_daily_cap}
-                onChange={(e) => setRules({ ...rules, t1_daily_cap: Number(e.target.value) })} />
-            </label>
-            <label>
-              安静开始
-              <input
-                value={rules.quiet_start}
-                onChange={(e) =>
-                  setRules({ ...rules, quiet_start: e.target.value })
-                }
-              />
-            </label>
-            <label>
-              安静结束
-              <input
-                value={rules.quiet_end}
-                onChange={(e) => setRules({ ...rules, quiet_end: e.target.value })}
-              />
-            </label>
-            <button
-              className="workspace-btn"
-              onClick={async () => {
-                await api("/delivery/rules", {
-                  method: "PUT",
-                  body: JSON.stringify(rules),
-                });
-                setNotice("送达规则与安静时段已更新。");
-              }}
-            >
-              保存规则
-            </button>
-            <button
-              className="workspace-btn"
-              onClick={async () => {
-                const res = await api("/delivery/preview?tier=T1");
-                setPreviewJson(JSON.stringify(res, null, 2));
-              }}
-            >
-              预览 T1 日报
-            </button>
-            <button
-              className="workspace-btn"
-              onClick={async () => {
-                const res = await api("/delivery/preview?tier=T2");
-                setPreviewJson(JSON.stringify(res, null, 2));
-              }}
-            >
-              预览 T2 七段周报
-            </button>
-          </div>
-          {previewJson && <pre className="workspace-original">{previewJson}</pre>}
+          <section className="settings-panel workspace-form">
+            <h2>T0/T1 上限与安静时段</h2>
+            <div className="settings-fields">
+              <label>
+                T0 每日上限
+                <input
+                  type="number"
+                  min={0}
+                  max={10}
+                  value={rules.t0_daily_cap}
+                  onChange={(e) =>
+                    setRules({ ...rules, t0_daily_cap: Number(e.target.value) })
+                  }
+                />
+              </label>
+              <label>
+                T1 每日上限
+                <input type="number" min={1} max={20} value={rules.t1_daily_cap}
+                  onChange={(e) => setRules({ ...rules, t1_daily_cap: Number(e.target.value) })} />
+              </label>
+              <label>
+                安静开始
+                <input
+                  value={rules.quiet_start}
+                  onChange={(e) =>
+                    setRules({ ...rules, quiet_start: e.target.value })
+                  }
+                />
+              </label>
+              <label>
+                安静结束
+                <input
+                  value={rules.quiet_end}
+                  onChange={(e) => setRules({ ...rules, quiet_end: e.target.value })}
+                />
+              </label>
+            </div>
+            <div className="workspace-actions">
+              <button
+                className="workspace-primary"
+                onClick={async () => {
+                  await api("/delivery/rules", {
+                    method: "PUT",
+                    body: JSON.stringify(rules),
+                  });
+                  setNotice("送达规则与安静时段已更新。");
+                }}
+              >
+                保存规则
+              </button>
+              <button
+                className="workspace-btn"
+                onClick={async () => {
+                  const res = await api("/delivery/preview?tier=T1");
+                  setPreviewJson(JSON.stringify(res, null, 2));
+                }}
+              >
+                预览 T1 日报
+              </button>
+              <button
+                className="workspace-btn"
+                onClick={async () => {
+                  const res = await api("/delivery/preview?tier=T2");
+                  setPreviewJson(JSON.stringify(res, null, 2));
+                }}
+              >
+                预览 T2 七段周报
+              </button>
+            </div>
+            {previewJson && <pre className="workspace-original">{previewJson}</pre>}
+          </section>
         </div>
       )}
 
@@ -964,6 +973,7 @@ export function SettingsView({
       {tab === "storage" && (
         <div className="workspace-stack">
           <Tabs
+            className="workspace-tabs-line settings-section-tabs"
             active={storageTab}
             items={storageTabs}
             onChange={setStorageTab}
@@ -1059,35 +1069,37 @@ export function SettingsView({
             </div>
           )}
 
-          <h4>已有备份归档</h4>
-          {backups.length ? (
-            backups.map((b) => (
-              <div key={b.name} className="workspace-row">
-                <span className="workspace-fill">
-                  <b>{b.name}</b>
-                  <small>{(b.size_bytes / 1024).toFixed(1)} KB</small>
-                </span>
-                <button
-                  className="workspace-btn"
-                  onClick={async () => {
-                    const r = await api<{ verified: { files: number } }>(
-                      "/storage/backups/verify",
-                      {
-                        method: "POST",
-                        body: JSON.stringify({ filename: b.name }),
-                        timeoutMs: 600000,
-                      },
-                    );
-                    setNotice(`备份校验通过：共 ${r.verified.files} 个文件完整无损。`);
-                  }}
-                >
-                  校验完整性
-                </button>
-              </div>
-            ))
-          ) : (
-            <Empty>backups/ 目录尚无工作区备份。</Empty>
-          )}
+          <section className="settings-panel workspace-form">
+            <h2>已有备份归档</h2>
+            {backups.length ? (
+              backups.map((b) => (
+                <div key={b.name} className="workspace-row">
+                  <span className="workspace-fill">
+                    <b>{b.name}</b>
+                    <small>{(b.size_bytes / 1024).toFixed(1)} KB</small>
+                  </span>
+                  <button
+                    className="workspace-btn"
+                    onClick={async () => {
+                      const r = await api<{ verified: { files: number } }>(
+                        "/storage/backups/verify",
+                        {
+                          method: "POST",
+                          body: JSON.stringify({ filename: b.name }),
+                          timeoutMs: 600000,
+                        },
+                      );
+                      setNotice(`备份校验通过：共 ${r.verified.files} 个文件完整无损。`);
+                    }}
+                  >
+                    校验完整性
+                  </button>
+                </div>
+              ))
+            ) : (
+              <Empty>backups/ 目录尚无工作区备份。</Empty>
+            )}
+          </section>
           </>)}
         </div>
       )}

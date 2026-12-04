@@ -37,8 +37,8 @@ const SOURCE_LABELS: Record<string, string> = {
 
 const RATING_LABELS: Record<string, string> = {
   high_value: "高价值",
-  medium_value: "一般价值",
-  no_value: "无价值",
+  medium_value: "有用",
+  no_value: "没兴趣",
 };
 
 const QUOTA_OPTIONS = [0, 0.1, 0.2, 0.3] as const;
@@ -57,7 +57,7 @@ type SleepLogEntry = {
 };
 
 type PreferencesPatch = {
-  topic_updates?: Array<{ name: string; depth_floor?: number; hidden?: boolean; pinned?: boolean }>;
+  topic_updates?: Array<{ name: string; direction_id?: string; depth_floor?: number; hidden?: boolean; pinned?: boolean }>;
   exploration_quota?: number;
   add_concepts?: Array<{ term: string; polarity: "prefer" | "suppress" }>;
   flip_concept?: string;
@@ -707,7 +707,7 @@ export function TasteModelDrawer({
                           <span className="v5-badge neutral" style={{ marginLeft: 6 }}>v{log.taste_revision}</span>
                         )}
                         <div style={{ color: "var(--v5-muted)", marginTop: 3 }}>
-                          分析 {log.articles ?? 0} 篇 · 高价值 {log.high_value ?? 0} · 一般价值 {log.medium_value ?? 0} · 无价值 {log.no_value ?? 0} · 待深挖 {log.deeper ?? 0}
+                          分析 {log.articles ?? 0} 篇 · 高价值 {log.high_value ?? 0} · 有用 {log.medium_value ?? 0} · 没兴趣 {log.no_value ?? 0} · 待深挖 {log.deeper ?? 0}
                           {summarizeChangeLog(log.change_log) ? ` · ${summarizeChangeLog(log.change_log)}` : ""}
                         </div>
                       </div>
@@ -768,7 +768,7 @@ export function TasteModelDrawer({
                                 title={`将 ${t.name} 深度底线设为 L${d}`}
                                 onClick={() =>
                                   void patchPreferences(
-                                    { topic_updates: [{ name: t.name, depth_floor: d }] },
+                                    { topic_updates: [{ name: t.name, direction_id: t.direction_id, depth_floor: d }] },
                                     `已将「${t.name}」深度底线设为 L${d}。`,
                                   )
                                 }
@@ -786,7 +786,7 @@ export function TasteModelDrawer({
                             aria-label={t.pinned ? `取消置顶 ${t.name}` : `置顶 ${t.name}`}
                             onClick={() =>
                               void patchPreferences(
-                                { topic_updates: [{ name: t.name, pinned: !t.pinned }] },
+                                { topic_updates: [{ name: t.name, direction_id: t.direction_id, pinned: !t.pinned }] },
                                 t.pinned ? `已取消置顶「${t.name}」。` : `已置顶主题「${t.name}」。`,
                               )
                             }
@@ -802,7 +802,7 @@ export function TasteModelDrawer({
                             aria-label={`隐藏主题 ${t.name}`}
                             onClick={() =>
                               void patchPreferences(
-                                { topic_updates: [{ name: t.name, hidden: true }] },
+                                { topic_updates: [{ name: t.name, direction_id: t.direction_id, hidden: true }] },
                                 `已隐藏主题「${t.name}」。`,
                               )
                             }
@@ -859,7 +859,7 @@ export function TasteModelDrawer({
                         disabled={busy}
                         onClick={() =>
                           void patchPreferences(
-                            { topic_updates: [{ name: t.name, hidden: false }] },
+                            { topic_updates: [{ name: t.name, direction_id: t.direction_id, hidden: false }] },
                             `已恢复显示主题「${t.name}」。`,
                           )
                         }
@@ -879,7 +879,7 @@ export function TasteModelDrawer({
               <div className="workspace-card" style={{ padding: "12px 14px", display: "flex", flexDirection: "column", gap: 10 }}>
                 {!preferredConcepts.length && !suppressedConcepts.length && !typeEntries.length && (
                   <p className="workspace-note" style={{ margin: 0 }}>
-                    当你点击「收入智库 / 一键开写 / 已知 / 剔除」或手动添加概念后，系统会精确拆解技术概念权重，不会因单篇剔除误伤整个领域。
+                    当你点击「收入智库 / 一键开写 / 高价值 / 有用 / 太浅 / 已知 / 没兴趣」或手动添加概念后，系统会精确拆解技术概念权重，不会因单篇没兴趣误伤整个领域。
                   </p>
                 )}
                 {preferredConcepts.length > 0 && (

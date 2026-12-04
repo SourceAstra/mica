@@ -8,8 +8,9 @@ dependencies = [
   "uvicorn",
   "python-multipart",
   "httpx",
+  "beautifulsoup4[html5lib]>=4.12",
+  "soupsieve>=2.5",
   "tzdata; sys_platform == 'win32'",
-  "pywebview; sys_platform != 'linux'",
   "PyMuPDF",
 ]
 
@@ -20,4 +21,14 @@ mica = "mica.__main__:main"
 where = ["."]
 
 [tool.setuptools.package-data]
-mica = ["knowledge/catalog.d/*.toml"]
+mica = [
+  "knowledge/catalog.d/*.toml",
+  "knowledge/research_topics.toml",
+  "knowledge/reader_prompts.toml",
+  "*.pyd",
+  "*.so",
+  "api/*.pyd",
+  "api/*.so",
+  "knowledge/*.pyd",
+  "knowledge/*.so",
+]

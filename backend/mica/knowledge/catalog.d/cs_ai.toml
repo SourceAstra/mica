@@ -9,7 +9,7 @@ parent = "cs_ai"
 aliases = ["机器学习", "深度学习", "ML", "统计学习"]
 keywords = ["transformer", "diffusion", "RLHF", "scaling law", "benchmark", "dataset"]
 exclude_keywords = ["AI绘图", "卖课", "股票行情", "网红带货"]
-description = "机器学习方法与理论研究：arXiv 论文流、头部实验室研究博客与高质量解读。"
+description = "机器学习理论、表征学习、优化、生成模型和实验评估。"
 
 [[domain.sources]]
 id = "arxiv-cs-lg"
@@ -19,7 +19,7 @@ adapter = "academic_arxiv"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = ["scaling", "benchmark", "alignment", "diffusion"]
+tags = ["scaling", "benchmark", "alignment", "diffusion"]
 reason = "机器学习最大类目的官方论文流，课题级一手入口"
 
 [[domain.sources]]
@@ -30,7 +30,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = ["causal", "bayesian", "theory"]
+tags = ["causal", "bayesian", "theory"]
 reason = "统计与理论视角的机器学习一手预印本"
 
 [[domain.sources]]
@@ -41,7 +41,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "blog"
 tier = "official"
-keywords = ["research", "model", "science"]
+tags = ["research", "model", "science"]
 reason = "头部实验室一手研究发布口径"
 
 [[domain.sources]]
@@ -52,7 +52,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "release"
 tier = "official"
-keywords = ["model", "research", "safety"]
+tags = ["model", "research", "safety"]
 reason = "前沿模型发布与研究公告的第一手来源"
 
 [[domain.sources]]
@@ -63,7 +63,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "blog"
 tier = "authority"
-keywords = ["alignment", "safety", "interpretability"]
+tags = ["alignment", "safety", "interpretability"]
 reason = "对齐与安全研究圈的深度讨论社区"
 
 [[domain.sources]]
@@ -74,7 +74,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "news"
 tier = "authority"
-keywords = ["mathematics", "computer science", "physics"]
+tags = ["mathematics", "computer science", "physics"]
 reason = "交叉学科高质量解释性报道，覆盖 ML/数学/物理"
 
 [[domain]]
@@ -84,7 +84,7 @@ parent = "cs_ai"
 aliases = ["AI工程学", "AI工程", "人工智能", "大模型", "LLM", "Agent", "机器学习系统", "推理系统"]
 keywords = ["vLLM", "inference", "quantization", "KV Cache", "RAG", "evaluation"]
 exclude_keywords = ["AI绘图美女", "Prompt卖课", "股票行情", "网红带货"]
-description = "大模型推理、Agent 工程与推理框架：论文、官方工程博客与版本发布。"
+description = "大模型训练与推理系统，覆盖模型服务、并行、编译、运行时与加速优化。"
 
 [[domain.sources]]
 id = "arxiv-cl-ai"
@@ -94,7 +94,7 @@ adapter = "academic_arxiv"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = ["agent", "reasoning", "RAG", "inference"]
+tags = ["agent", "reasoning", "RAG", "inference"]
 reason = "NLP 与 AI 系统方向的一手论文流"
 
 [[domain.sources]]
@@ -105,7 +105,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "blog"
 tier = "official"
-keywords = ["inference", "transformers", "quantization", "eval"]
+tags = ["inference", "transformers", "quantization", "eval"]
 reason = "开源大模型推理、量化与评测一线实践"
 
 [[domain.sources]]
@@ -116,7 +116,7 @@ adapter = "git_releases"
 interval_hours = 24
 kind = "release"
 tier = "official"
-keywords = ["FP8", "speculative", "attention", "CUDA", "ROCm"]
+tags = ["FP8", "speculative", "attention", "CUDA", "ROCm"]
 reason = "主流推理引擎的版本号、性能特性与架构变更"
 
 [[domain.sources]]
@@ -127,7 +127,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "blog"
 tier = "authority"
-keywords = ["open weights", "training", "inference"]
+tags = ["open weights", "training", "inference"]
 reason = "大模型开放权重生态与产业动态的深度分析"
 
 [[domain]]
@@ -137,7 +137,7 @@ parent = "cs_ai"
 aliases = ["基础软件", "云原生", "分布式系统", "数据库", "操作系统", "内核", "后端架构"]
 keywords = ["Kubernetes", "eBPF", "Raft", "LSM", "io_uring", "OLAP", "latency"]
 exclude_keywords = ["培训班招生", "面试八股文", "软文推广"]
-description = "分布式系统、存储、内核与云原生：论文流、内核圈必读与官方工程博客。"
+description = "操作系统、分布式系统、存储、内核与云原生工程。"
 
 [[domain.sources]]
 id = "arxiv-cs-dc"
@@ -147,7 +147,7 @@ adapter = "academic_arxiv"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = ["consensus", "storage", "scheduling"]
+tags = ["consensus", "storage", "scheduling"]
 reason = "分布式系统方向课题级一手入口"
 
 [[domain.sources]]
@@ -158,7 +158,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "news"
 tier = "authority"
-keywords = ["kernel", "scheduler", "memory", "rust"]
+tags = ["kernel", "scheduler", "memory", "rust"]
 reason = "内核与系统圈公认的必读深度媒体"
 
 [[domain.sources]]
@@ -169,7 +169,7 @@ adapter = "rss"
 interval_hours = 12
 kind = "news"
 tier = "authority"
-keywords = []
+tags = []
 reason = "工程师社区的高信号聚合器，系统与工程话题密度高"
 
 [[domain.sources]]
@@ -180,7 +180,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "blog"
 tier = "official"
-keywords = ["scheduler", "networking", "CRD", "security"]
+tags = ["scheduler", "networking", "CRD", "security"]
 reason = "云原生编排官方演进口径"
 
 [[domain.sources]]
@@ -191,7 +191,7 @@ adapter = "git_releases"
 interval_hours = 48
 kind = "release"
 tier = "official"
-keywords = ["async", "const", "compiler", "memory"]
+tags = ["async", "const", "compiler", "memory"]
 reason = "系统级语言工具链与内存安全生态演进"
 
 [[domain.sources]]
@@ -202,7 +202,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "blog"
 tier = "official"
-keywords = ["infrastructure", "database", "storage"]
+tags = ["infrastructure", "database", "storage"]
 reason = "超大规模基础设施的官方工程复盘"
 
 [[domain.sources]]
@@ -213,17 +213,67 @@ adapter = "rss"
 interval_hours = 24
 kind = "blog"
 tier = "vendor"
-keywords = ["architecture", "resilience", "scaling"]
+tags = ["architecture", "resilience", "scaling"]
 reason = "云厂商架构实践（厂商口径，参考阅读）"
 
 [[domain]]
 id = "network_interconnect"
 name = "网络与互连"
 parent = "cs_ai"
-aliases = ["交换芯片技术", "交换芯片", "算力网络", "网络互连", "光互连", "SerDes", "CPO", "数据中心网络"]
+aliases = ["网络互连", "网络互联", "网络与互联", "计算机网络", "网络系统", "数据中心网络", "算力网络", "交换芯片技术", "交换芯片", "光互连", "SerDes", "CPO"]
 keywords = ["SerDes", "224G", "448G", "CPO", "LPO", "Tomahawk", "UALink", "UEC", "RoCE", "NVLink"]
 exclude_keywords = ["游戏显卡", "娱乐八卦", "股价涨跌", "促销活动"]
-description = "数据中心网络、高速互连与交换芯片：论文流、标准组织与产业必读。"
+description = "网络系统、数据中心组网与高速互连，覆盖网络协议、运行测量、可编程交换和光互连。"
+
+[[domain.sources]]
+id = "acm-sigcomm"
+title = "ACM SIGCOMM 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S7407086014,is_paratext:false&sort=publication_date:desc&per-page=24"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+tags = ["transport", "routing", "programmable switches", "data center networks"]
+reason = "按 ACM SIGCOMM 主会场所 ID 追踪正式论文，保留论文 DOI 与出版页面链接。"
+
+[[domain.sources]]
+id = "usenix-nsdi-2026"
+title = "USENIX NSDI 2026 官方技术论文"
+url = "https://www.usenix.org/conference/nsdi26/technical-sessions"
+adapter = "web"
+interval_hours = 720
+kind = "proceedings"
+tier = "primary"
+tags = ["networked systems", "RDMA", "congestion control", "systems evaluation"]
+reason = "从 USENIX 年度官方议程提取技术论文和摘要，逐篇链接到 USENIX 论文页面。"
+
+[domain.sources.web_list]
+item_selector = "article.node-paper.view-mode-schedule"
+link_selector = ":scope > h2 > a[href]:not([href*='/keynote-'])"
+excerpt_selector = ".field-name-field-paper-description-long"
+url_path_prefix = "/conference/nsdi26/presentation/"
+
+[[domain.sources]]
+id = "acm-pacmnet"
+title = "ACM PACMNET 网络研究期刊目录"
+url = "https://dl.acm.org/action/showFeed?jc=pacmnet&type=etoc&feed=rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+tags = ["CoNEXT", "network protocols", "networking systems"]
+reason = "ACM 官方逐篇目录，跟踪 CoNEXT 等正式出版的网络系统与协议研究。"
+
+[[domain.sources]]
+id = "acm-imc"
+title = "ACM IMC 互联网测量会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S7407087996,is_paratext:false&sort=publication_date:desc&per-page=24"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+tags = ["Internet measurement", "routing", "traffic", "network performance"]
+reason = "按 ACM IMC 场所 ID 追踪互联网测量、拓扑、路由与运行网络性能的研究论文。"
 
 [[domain.sources]]
 id = "arxiv-switch-interconnect"
@@ -233,8 +283,19 @@ adapter = "academic_arxiv"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = ["switch", "CPO", "interconnect", "RDMA", "congestion"]
+tags = ["switch", "CPO", "interconnect", "RDMA", "congestion"]
 reason = "架构与网络类目下交换/互连主题的课题级论文流（类目+关键词检索，替代旧精确短语）"
+
+[[domain.sources]]
+id = "rfc-editor"
+title = "RFC Editor 新发布 RFC"
+url = "https://www.rfc-editor.org/rfcrss.xml"
+adapter = "rss"
+interval_hours = 24
+kind = "standard"
+tier = "official"
+tags = ["RFC", "Internet protocols", "routing", "transport"]
+reason = "RFC Editor 的正式发布流，逐条链接到 RFC 原文入口。"
 
 [[domain.sources]]
 id = "ietf-blog"
@@ -244,7 +305,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "blog"
 tier = "official"
-keywords = ["RFC", "standard", "working group"]
+tags = ["RFC", "standard", "working group"]
 reason = "互联网标准组织的一手动态，RFC 才是网络界的一手文档"
 
 [[domain.sources]]
@@ -255,7 +316,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "release"
 tier = "official"
-keywords = ["spec", "contribution", "announcement"]
+tags = ["spec", "contribution", "announcement"]
 reason = "OCP 基金会开放规范与项目公告"
 
 [[domain.sources]]
@@ -266,7 +327,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "news"
 tier = "authority"
-keywords = ["switch", "SerDes", "Ethernet", "InfiniBand", "CPO"]
+tags = ["switch", "SerDes", "Ethernet", "InfiniBand", "CPO"]
 reason = "高性能互连与大规模集群的圈内必读媒体"
 
 [[domain.sources]]
@@ -277,7 +338,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "blog"
 tier = "vendor"
-keywords = ["Silicon One", "Ethernet", "optics", "fabric"]
+tags = ["Silicon One", "Ethernet", "optics", "fabric"]
 reason = "交换芯片原厂演进口径（厂商口径，参考阅读）"
 
 [[domain]]
@@ -287,7 +348,7 @@ parent = "cs_ai"
 aliases = ["信息安全", "网络安全", "cybersecurity", "漏洞", "密码学应用"]
 keywords = ["CVE", "exploit", "zero-day", "RCE", "supply chain", "fuzzing"]
 exclude_keywords = ["招聘广告", "卖课推广"]
-description = "安全研究、漏洞披露与官方通告：论文流、研究者博客与官方 advisories。"
+description = "系统与网络安全、密码学、隐私研究和官方安全通告。"
 
 [[domain.sources]]
 id = "arxiv-cs-cr"
@@ -297,7 +358,7 @@ adapter = "academic_arxiv"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = ["fuzzing", "side channel", "LLM security"]
+tags = ["fuzzing", "side channel", "LLM security"]
 reason = "安全研究方向课题级一手入口"
 
 [[domain.sources]]
@@ -308,7 +369,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "blog"
 tier = "authority"
-keywords = ["breach", "ransomware", "fraud"]
+tags = ["breach", "ransomware", "fraud"]
 reason = "安全调查报道圈的标杆独立媒体"
 
 [[domain.sources]]
@@ -319,7 +380,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "blog"
 tier = "authority"
-keywords = ["trust", "cryptography", "policy"]
+tags = ["trust", "cryptography", "policy"]
 reason = "安全领域最具影响力的分析视角"
 
 [[domain.sources]]
@@ -330,7 +391,7 @@ adapter = "rss"
 interval_hours = 12
 kind = "release"
 tier = "official"
-keywords = ["advisory", "ICS", "vulnerability"]
+tags = ["advisory", "ICS", "vulnerability"]
 reason = "美国官方安全通告原文，含 ICS 与漏洞预警"
 
 [[domain.sources]]
@@ -341,5 +402,125 @@ adapter = "rss"
 interval_hours = 24
 kind = "blog"
 tier = "authority"
-keywords = ["0day", "exploit", "research"]
+tags = ["0day", "exploit", "research"]
 reason = "顶级漏洞研究团队的完整技术复盘"
+
+[[domain]]
+id = "computer_vision"
+name = "计算机视觉"
+parent = "cs_ai"
+aliases = ["计算机视觉", "视觉", "CV", "图像识别", "三维视觉", "视频理解"]
+keywords = ["diffusion", "segmentation", "NeRF", "detection", "VLM"]
+exclude_keywords = ["卖课", "营销广告", "标题党"]
+description = "图像与视频理解、三维视觉、计算摄影、生成和视觉评测。"
+
+[[domain.sources]]
+id = "arxiv-cs-cv"
+title = "arXiv cs.CV 论文流"
+url = "https://rss.arxiv.org/rss/cs.CV"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+tags = ["diffusion", "segmentation", "NeRF"]
+reason = "计算机视觉方向课题级一手预印本入口"
+
+[[domain]]
+id = "nlp"
+name = "自然语言处理"
+parent = "cs_ai"
+aliases = ["NLP", "自然语言", "机器翻译", "对话系统", "语言理解"]
+keywords = ["LLM", "retrieval", "translation", "reasoning", "benchmark"]
+exclude_keywords = ["卖课", "营销广告", "标题党"]
+description = "计算语言学、语言理解与生成、语料、检索增强和语言模型评估。"
+
+[[domain.sources]]
+id = "arxiv-cs-cl"
+title = "arXiv cs.CL 论文流"
+url = "https://rss.arxiv.org/rss/cs.CL"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+tags = ["LLM", "retrieval", "translation"]
+reason = "自然语言处理方向课题级一手预印本入口"
+
+[[domain]]
+id = "agents_planning"
+name = "智能体与强化学习"
+parent = "cs_ai"
+aliases = ["智能体研究", "多智能体", "强化学习", "规划与推理", "符号推理"]
+keywords = ["agent", "reinforcement learning", "planning", "tool use", "reasoning"]
+exclude_keywords = ["卖课", "营销广告", "标题党"]
+description = "自主智能体、多智能体协调、强化学习、自动规划与调度。"
+
+[[domain.sources]]
+id = "arxiv-cs-ai"
+title = "arXiv cs.AI 论文流"
+url = "https://rss.arxiv.org/rss/cs.AI"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+tags = ["agent", "reinforcement learning", "planning"]
+reason = "智能体与强化学习方向课题级一手预印本入口"
+
+[[domain]]
+id = "software_eng"
+name = "软件工程"
+parent = "cs_ai"
+aliases = ["软件工程", "代码质量", "DevOps", "测试工程", "程序分析", "代码生成"]
+keywords = ["testing", "refactoring", "code review", "vulnerability", "repair"]
+exclude_keywords = ["卖课", "营销广告", "标题党"]
+description = "软件工程实证、自动化开发、测试验证、程序维护和工程工具。"
+
+[[domain.sources]]
+id = "arxiv-cs-se"
+title = "arXiv cs.SE 论文流"
+url = "https://rss.arxiv.org/rss/cs.SE"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+tags = ["testing", "refactoring", "code review"]
+reason = "软件工程方向课题级一手预印本入口"
+
+[[domain]]
+id = "info_retrieval"
+name = "信息检索与推荐"
+parent = "cs_ai"
+aliases = ["推荐系统", "搜索引擎", "信息检索", "排序学习", "检索增强"]
+keywords = ["recommendation", "ranking", "retrieval", "RAG", "embedding"]
+exclude_keywords = ["卖课", "营销广告", "标题党"]
+description = "信息检索、搜索、排序、推荐和线上线下评估。"
+
+[[domain.sources]]
+id = "arxiv-cs-ir"
+title = "arXiv cs.IR 论文流"
+url = "https://rss.arxiv.org/rss/cs.IR"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+tags = ["recommendation", "ranking", "retrieval"]
+reason = "信息检索与推荐方向课题级一手预印本入口"
+
+[[domain]]
+id = "programming_langs"
+name = "编程语言与编译"
+parent = "cs_ai"
+aliases = ["编程语言", "编译器", "类型系统", "形式化验证", "程序合成"]
+keywords = ["compiler", "type system", "verification", "Rust", "LLVM"]
+exclude_keywords = ["卖课", "营销广告", "标题党"]
+description = "编程语言、编译、类型系统、运行时与形式化方法。"
+
+[[domain.sources]]
+id = "arxiv-cs-pl"
+title = "arXiv cs.PL 论文流"
+url = "https://rss.arxiv.org/rss/cs.PL"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+tags = ["compiler", "type system", "verification"]
+reason = "编程语言与编译方向课题级一手预印本入口"

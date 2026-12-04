@@ -4,15 +4,20 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from mica.knowledge.catalog import list_catalog_domains, match_catalog_for_domains
+from pathlib import Path
+
+from mica.knowledge.catalog import list_catalog_domains, match_workspace_catalog
 from mica.knowledge.discovery_papers import DiscoveryPapers, paper_state
+from mica.knowledge.licensed_sources import Credentials, checked_credentials, provider_for, research_topic, topic_presets
+from mica.knowledge.source_probe import probe_candidates_batch, sniff_and_probe_url
 from mica.knowledge.workspace import WorkspaceError
 from .workspace import _field, _object_body, _offset, _optional_topics, _source_text
 
 
-async def catalog_domains(_request: Request) -> JSONResponse:
+async def catalog_domains(request: Request) -> JSONResponse:
     """列出系统内置跨学科领域及默认关键词概要（零 Token 成本）。"""
-    return JSONResponse({"domains": list_catalog_domains()})
+    user_dir = Path(request.app.state.workspace.root) / "catalog.d"
+    return JSONResponse({"domains": list_catalog_domains(user_dir)})
 
 
 async def catalog_match(request: Request) -> JSONResponse:
@@ -25,14 +30,9 @@ async def catalog_match(request: Request) -> JSONResponse:
             snap = request.app.state.profiles.snapshot()
             prof = (snap.get("draft") or snap.get("active") or {}).get("profile") or {}
             domains = prof.get("domains") or []
-        existing_urls = {
-            str(s.get("url") or "")
-            for s in request.app.state.sources.list()
-            if isinstance(s, dict)
-        }
-        return match_catalog_for_domains(
-            [str(d) for d in domains if str(d).strip()], existing_urls=existing_urls
-        )
+        with request.app.state.sources.workspace.connection() as db:
+            return match_workspace_catalog(db, [d for d in domains if isinstance(d, str) and d.strip()],
+                                           settings=request.app.state.settings)
 
     return JSONResponse(await run_in_threadpool(_run))
 
@@ -49,7 +49,12 @@ async def dismiss_source_recommendations(request: Request) -> JSONResponse:
     keep_urls = body.get("keep_urls", [])
     if not isinstance(keep_urls, list) or any(not isinstance(url, str) for url in keep_urls):
         raise WorkspaceError("保留来源列表无效", 422)
-    result = await run_in_threadpool(request.app.state.discovery.dismiss_recommendations, keep_urls)
+    dismiss_urls = body.get("dismiss_urls")
+    if dismiss_urls is not None and (not isinstance(dismiss_urls, list) or len(dismiss_urls) > 100
+                                    or any(not isinstance(url, str) for url in dismiss_urls)):
+        raise WorkspaceError("放弃来源列表无效", 422)
+    result = await run_in_threadpool(request.app.state.discovery.dismiss_recommendations, keep_urls,
+                                     dismiss_urls=dismiss_urls, restore_url=_field(body, "restore_url"))
     return JSONResponse(result)
 
 
@@ -132,8 +137,14 @@ async def discovery_funnel(request: Request) -> JSONResponse:
 
 
 async def process_discovery(request: Request) -> JSONResponse:
-    await _object_body(request)
-    return JSONResponse(await run_in_threadpool(request.app.state.discovery.process_now))
+    body = await _object_body(request)
+    return JSONResponse(await run_in_threadpool(
+        request.app.state.discovery.process_now, request_model=body.get("use_model") is True,
+    ))
+
+
+async def discovery_processing_status(request: Request) -> JSONResponse:
+    return JSONResponse(await run_in_threadpool(request.app.state.discovery.screening_status))
 
 
 async def collect_discovery_now(request: Request) -> JSONResponse:
@@ -296,8 +307,94 @@ async def sources(request: Request) -> JSONResponse:
         locked=body.get("locked") is True,
         keywords=body.get("keywords"),
         profile_query=body.get("profile_query") is True,
+        tier=_field(body, "tier"),
+        source_kind=_field(body, "source_kind"),
+        origin=_field(body, "origin"),
+        web_list=body.get("web_list"),
     )
     return JSONResponse({"source": source})
+
+
+async def professional_sources(request: Request) -> JSONResponse:
+    store = request.app.state.sources
+    if request.method == "GET":
+        def _view() -> dict:
+            directory = Path(request.app.state.workspace.root) / "catalog.d"
+            return {
+                "providers": store.licensed_provider_status(),
+                "presets": topic_presets(list_catalog_domains(directory)),
+            }
+
+        return JSONResponse(await run_in_threadpool(_view))
+
+    body = await _object_body(request)
+    adapter = _field(body, "adapter")
+    provider = provider_for(adapter)
+    topic = research_topic(_field(body, "topic"))
+    source = await run_in_threadpool(
+        store.add,
+        title=_field(body, "title") or f"{provider.title} · {topic[:150]}",
+        domain=_field(body, "domain"),
+        url=provider.url(topic),
+        adapter=adapter,
+        interval_hours=body.get("interval_hours", 24),
+        tier="primary",
+        source_kind="topic",
+        origin="professional_database",
+    )
+    return JSONResponse({"source": source})
+
+
+async def professional_credentials(request: Request) -> JSONResponse:
+    adapter = request.path_params["adapter"]
+    body = await _object_body(request)
+    credentials = Credentials() if body.get("clear") is True else checked_credentials(
+        adapter, body.get("api_key"), body.get("institution_token", ""),
+    )
+    result = await run_in_threadpool(request.app.state.sources.set_licensed_credentials, adapter, credentials)
+    return JSONResponse({"provider": result})
+
+
+async def probe_sources(request: Request) -> JSONResponse:
+    """实时探测单条 URL（含自动 RSS 嗅探与样本抽取）或批量体检候选源。"""
+    body = await _object_body(request)
+    store = request.app.state.sources
+    adapters = store.get_adapters() if hasattr(store, "get_adapters") else None
+    snap = await run_in_threadpool(request.app.state.profiles.snapshot)
+    prof = (snap.get("draft") or snap.get("active") or {}).get("profile")
+
+    raw_sources = body.get("sources")
+    if isinstance(raw_sources, list):
+        items = [s for s in raw_sources if isinstance(s, dict)][:20]
+        if not items:
+            raise WorkspaceError("请提供至少一个待探测的候选来源", 422)
+        results = await run_in_threadpool(
+            lambda: probe_candidates_batch(items, adapters=adapters, profile=prof)
+        )
+        return JSONResponse({"results": results})
+
+    raw_url = _field(body, "url")
+    if not raw_url:
+        raise WorkspaceError("请提供需要嗅探验证的公开 URL", 422)
+    adapter = _field(body, "adapter") or "auto"
+    domain = _field(body, "domain")
+    title = _field(body, "title")
+    web_list = body.get("web_list")
+    probe = await run_in_threadpool(
+        lambda: sniff_and_probe_url(
+            raw_url, adapter=adapter, adapters=adapters, profile=prof, domain=domain, web_list=web_list,
+        )
+    )
+    candidate = {
+        "title": title or str(probe.get("suggested_title") or raw_url),
+        "url": str(probe.get("resolved_url") or raw_url),
+        "adapter": str(probe.get("resolved_adapter") or (adapter if adapter != "auto" else "rss")),
+        "domain": domain or ((prof or {}).get("domains") or ["未分类"])[0],
+        "probe": probe,
+    }
+    if web_list is not None and probe.get("ok"):
+        candidate["web_list"] = web_list
+    return JSONResponse({"candidate": candidate, "probe": probe})
 
 
 async def source_item(request: Request) -> JSONResponse:
@@ -313,6 +410,7 @@ async def source_item(request: Request) -> JSONResponse:
             domain=_field(body, "domain"),
             interval_hours=body.get("interval_hours", 24),
             keywords=body.get("keywords") if "keywords" in body else None,
+            **({"web_list": body["web_list"]} if "web_list" in body else {}),
         )
         return JSONResponse({"source": source})
     rev = request.query_params.get("revision_id")
@@ -364,7 +462,8 @@ async def source_action(request: Request) -> JSONResponse:
         )
     else:
         result = await run_in_threadpool(
-            store.collect, source_id, revision_id=revision, sample=action == "sample"
+            store.collect, source_id, revision_id=revision, sample=action == "sample",
+            **({"confirm_licensed_sample": True} if body.get("confirm_licensed_sample") is True else {}),
         )
     return JSONResponse(result)
 
@@ -392,18 +491,22 @@ async def keep_candidate(request: Request) -> JSONResponse:
             article_only=_field(body, "scope") == "article",
         )
     else:
-        item = await run_in_threadpool(
+        result = await run_in_threadpool(
             request.app.state.sources.keep,
             source_id,
             candidate_id,
             topics=topics,
+            include_reading_binding=True,
         )
-        result = {"item": item}
+    binding_id = result.pop("reading_candidate_id", None)
+    binding_revision = result.pop("reading_material_revision", None)
     link_type = "signal_cluster" if result.get("cluster_id") else "candidate"
-    await run_in_threadpool(request.app.state.reading_sources.link_kept_item, link_type,
-                            result.get("cluster_id") or candidate_id, result["item"])
-    reading_id = result.pop("reading_candidate_id", candidate_id)
-    reading_revision = result.pop("reading_material_revision", candidate.material_revision)
+    if not result.get("already_kept") or binding_id:
+        await run_in_threadpool(request.app.state.reading_sources.link_kept_item, link_type,
+                                result.get("cluster_id") or candidate_id, result["item"],
+                                reading_candidate_id=binding_id, material_revision=binding_revision)
+    reading_id = binding_id or candidate_id
+    reading_revision = binding_revision if binding_revision is not None else candidate.material_revision
     if not result.get("already_kept") and reading_id:
         await run_in_threadpool(request.app.state.usage.record_candidate_kept, reading_id,
                                 material_revision=reading_revision)
@@ -487,6 +590,7 @@ def source_routes() -> list[Route]:
         Route("/api/v1/discovery/papers/{candidate_id}/keep", keep_discovery_paper, methods=["POST"]),
         Route("/api/v1/discovery/funnel", discovery_funnel, methods=["GET"]),
         Route("/api/v1/discovery/collect", collect_discovery_now, methods=["POST"]),
+        Route("/api/v1/discovery/process", discovery_processing_status, methods=["GET"]),
         Route("/api/v1/discovery/process", process_discovery, methods=["POST"]),
         Route("/api/v1/discovery/rescreen", rescreen_discovery, methods=["POST"]),
         Route("/api/v1/deep-intel", list_deep_intel, methods=["GET"]),
@@ -494,7 +598,10 @@ def source_routes() -> list[Route]:
         Route("/api/v1/deep-intel/{finding_id}/keep", keep_deep_intel, methods=["POST"]),
         Route("/api/v1/deep-intel/{finding_id}/dismiss", dismiss_deep_intel, methods=["POST"]),
         Route(f"{prefix}/health", sources_health, methods=["GET"]),
+        Route(f"{prefix}/professional", professional_sources, methods=["GET", "POST"]),
+        Route(f"{prefix}/professional/{{adapter}}/credentials", professional_credentials, methods=["PUT"]),
         Route(prefix, sources, methods=["GET", "POST"]),
+        Route(f"{prefix}/probe", probe_sources, methods=["POST"]),
         Route(f"{prefix}/recommend", recommend_sources, methods=["POST"]),
         Route(f"{prefix}/recommend/dismiss", dismiss_source_recommendations, methods=["POST"]),
         Route(f"{prefix}/{{source_id}}", source_item, methods=["PATCH", "DELETE"]),

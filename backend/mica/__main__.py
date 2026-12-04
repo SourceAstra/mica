@@ -3,26 +3,31 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import sys
 import threading
 import time
-import urllib.error
 import urllib.request
 import webbrowser
 from pathlib import Path
 
 
-def _open_browser_when_ready(url: str) -> None:
+def _open_browser_when_ready(url: str, attempts: int = 40) -> bool:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     health_url = f"{url}/api/v1/health"
-    for _ in range(40):
+    for attempt in range(attempts):
         try:
             with opener.open(health_url, timeout=1.0) as resp:
-                if resp.status == 200:
+                health = json.loads(resp.read(4096))
+                if isinstance(health, dict) and health.get("app") == "mica":
                     webbrowser.open(f"{url}/")
-                    return
-        except (OSError, urllib.error.URLError):
+                    return True
+        except (OSError, ValueError):
+            pass
+        if attempt + 1 < attempts:
             time.sleep(0.5)
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -39,9 +44,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.frontend_dir:
         os.environ["MICA_FRONTEND_DIR"] = str(Path(args.frontend_dir).expanduser().resolve())
 
+    url = None
     if args.open:
         browser_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
         url = f"http://{browser_host}:{args.port}"
+
+    if sys.platform == "win32" and (sys.stdout is None or sys.stderr is None):
+        if url and _open_browser_when_ready(url, attempts=1):
+            return 0
+        data_dir = os.environ.get("MICA_DATA_DIR", "").strip()
+        install_dir = Path(data_dir).expanduser().resolve().parent if data_dir else Path(__file__).resolve().parents[2]
+        log_dir = install_dir / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        sys.stdout = sys.stderr = (log_dir / "mica.log").open("a", encoding="utf-8", buffering=1)
+
+    if url:
         threading.Thread(target=_open_browser_when_ready, args=(url,), daemon=True).start()
 
     import uvicorn

@@ -41,9 +41,10 @@ export type DiscoverySettingsTab = (typeof discoverySettingsTabs)[number]["id"];
 export type ModelSettingsTab = (typeof modelSettingsTabs)[number]["id"] | "add";
 export type SettingsSubtab = DiscoverySettingsTab | ModelSettingsTab;
 
-type OverviewPage = "today" | "discover" | "inbox" | "search";
+type OverviewPage = "today" | "inbox" | "search";
 export type WorkspaceLocation =
   | { page: OverviewPage }
+  | { page: "discover"; view?: "collected" }
   | { page: "library"; tab: LibraryTab; id?: string }
   | { page: "outputs"; id?: string }
   | { page: "settings"; tab: SettingsTab; discoveryTab: DiscoverySettingsTab; modelTab: ModelSettingsTab; modelApp?: string };
@@ -82,6 +83,7 @@ export function readWorkspaceLocation(): WorkspaceLocation {
       };
     }
     case "discover":
+      return { page, view: view === "collected" ? view : undefined };
     case "inbox":
     case "search":
       return { page };

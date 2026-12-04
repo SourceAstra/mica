@@ -11,17 +11,20 @@ import {
 } from "lucide-react";
 import { api, message } from "./api";
 import {
-  EvaluationBadge,
-  evaluationToSignalVerdict,
-  ratingMeta,
+  normalizeUnifiedVerdict,
+  restoreUnifiedFeedback,
+  submitUnifiedFeedback,
+  SignalFeedbackBar,
+  UNIFIED_VERDICT_LABELS,
 } from "./EvaluationBadge";
 import type { EvaluateResponse } from "./EvaluationBadge";
+import { LearningEvidence } from "./LearningEvidence";
 import { TechnicalReadingAction } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
 import { KeepTopicsModal } from "./TopicTagsModal";
 import { formatPublishedDate, formatShortDayChip } from "./discoveryDisplay";
 import { libraryLocation } from "./routes";
-import type { SignalCluster } from "./types";
+import type { SignalCluster, UnifiedFeedbackVerdict } from "./types";
 
 const SIGNAL_TYPE_LABELS: Record<string, string> = {
   breaking_change: "重大变更",
@@ -98,30 +101,23 @@ export function SignalCard({
     }
   };
 
-  const handleFeedback = async (next: "useful" | "known" | "too_shallow" | "irrelevant") => {
-    if (busy || next === verdict) return;
+  const activeVerdict = normalizeUnifiedVerdict(verdict, evalState);
+  const isMutedFeedback = activeVerdict === "known" || activeVerdict === "too_shallow";
+  const isHighValue = activeVerdict === "high_value";
+
+  const handleFeedback = async (next: UnifiedFeedbackVerdict | null) => {
+    if (busy || next === activeVerdict) return;
     setBusy("fb");
     setLocalError("");
     try {
-      const res = await api<{
-        taste_revision: number;
-        effect: string;
-        dismissed?: boolean;
-        evaluation?: SignalCluster["evaluation"];
-      }>(
-        `/signals/${encodeURIComponent(signal.id)}/feedback`,
-        { method: "POST", body: JSON.stringify({ verdict: next }) },
-      );
+      const res = await (next ? submitUnifiedFeedback("signal_cluster", signal.id, next)
+        : restoreUnifiedFeedback("signal_cluster", signal.id));
       setVerdict(next);
-      if (res.evaluation) {
-        setEvalState(res.evaluation);
-      }
+      setEvalState(res.evaluation ?? null);
       if (next === "irrelevant" && onDismissed) {
-        onDismissed(signal, res.effect, res.taste_revision);
+        onDismissed(signal, res.effect, res.taste_revision ?? undefined);
       } else {
-        const fbLabel =
-          next === "known" ? "已知" : next === "too_shallow" ? "太浅" : next === "useful" ? "一般价值" : next;
-        onFeedback(fbLabel, res.effect, res.taste_revision);
+        onFeedback(next ? UNIFIED_VERDICT_LABELS[next] : "撤销评价", res.effect, res.taste_revision ?? undefined);
       }
     } catch (e) {
       setLocalError(message(e));
@@ -182,13 +178,14 @@ export function SignalCard({
   const published = formatPublishedDate(rawPublishedAt);
 
   const handleEvaluated = (res: EvaluateResponse) => {
-    setEvalState(res.evaluation);
-    setVerdict(evaluationToSignalVerdict(res.evaluation.rating, res.evaluation.reason));
+    setEvalState(res.evaluation ?? null);
+    const nextVerdict = normalizeUnifiedVerdict(res.verdict, res.evaluation);
+    setVerdict(nextVerdict);
     if (res.dismissed && onDismissed) {
       onDismissed(signal, res.effect, res.taste_revision ?? undefined);
-    } else {
+    } else if (nextVerdict) {
       onFeedback(
-        ratingMeta(res.evaluation.rating).shortLabel,
+        UNIFIED_VERDICT_LABELS[nextVerdict],
         res.effect,
         res.taste_revision ?? undefined,
       );
@@ -216,7 +213,7 @@ export function SignalCard({
             </div>
           ) : (
             <div className="v5-swipe-bg-drop" style={{ width: "100%", height: "100%", justifyContent: "flex-end" }}>
-              {dragX <= -SWIPE_THRESHOLD ? "松手剔除（无价值）" : "左滑剔除"}
+              {dragX <= -SWIPE_THRESHOLD ? "松手标记没兴趣并移出" : "左滑没兴趣"}
               <Trash2 size={18} />
             </div>
           )}
@@ -224,21 +221,12 @@ export function SignalCard({
       )}
 
       <article
-        className={`v5-signal v5-swipe-card${conflictId ? " conflict" : ""}${dragging ? " dragging" : ""}`}
+        className={`v5-signal v5-swipe-card${conflictId ? " conflict" : ""}${isMutedFeedback ? " is-muted-feedback" : ""}${isHighValue ? " is-high-value" : ""}${dragging ? " dragging" : ""}`}
         style={dragX ? { transform: `translateX(${dragX}px)` } : undefined}
       >
         <header className="v5-signal-head">
           <h2>{signal.title}</h2>
           <div className="v5-signal-score-wrap">
-            <EvaluationBadge
-              targetType={primarySource ? "candidate" : "signal_cluster"}
-              targetId={primarySource?.candidate_id || signal.id}
-              visibility="public_source"
-              evaluation={evalState}
-              size="sm"
-              align="right"
-              onEvaluated={handleEvaluated}
-            />
             {hasBreakdown ? (
               <button
                 type="button"
@@ -279,6 +267,7 @@ export function SignalCard({
 
         {hasBreakdown && breakdown && (
           <div id={breakdownId} className="v5-breakdown-strip v5-tabular" hidden={!breakdownOpen}>
+            {breakdown.taste_revision != null && <span>排序画像 <strong>v{breakdown.taste_revision}</strong></span>}
             <span>客观含金量 <strong>{breakdown.quality.toFixed(1)}</strong></span>
             <span>个人偏好 <strong>{breakdown.taste >= 0 ? "+" : ""}{breakdown.taste.toFixed(1)}</strong></span>
             <span>智库关联 <strong>{breakdown.vault >= 0 ? "+" : ""}{breakdown.vault.toFixed(1)}</strong></span>
@@ -287,6 +276,7 @@ export function SignalCard({
             {Boolean(breakdown.matched_concepts?.length) && (
               <span>偏好命中 <strong>{breakdown.matched_concepts?.join("、")}</strong></span>
             )}
+            <LearningEvidence references={breakdown.feedback_refs || []} />
           </div>
         )}
 
@@ -349,37 +339,12 @@ export function SignalCard({
             )}
           </div>
 
-          <div className="v5-feedback-right">
-            <button
-              type="button"
-              className={`v5-fb-btn${verdict === "known" ? " picked" : ""}`}
-              disabled={busy !== ""}
-              aria-pressed={verdict === "known"}
-              title="方向对但已知，自动提高该领域深度底线"
-              onClick={() => handleFeedback("known")}
-            >
-              ✓ 已知
-            </button>
-            <button
-              type="button"
-              className={`v5-fb-btn${verdict === "too_shallow" ? " picked" : ""}`}
-              disabled={busy !== ""}
-              aria-pressed={verdict === "too_shallow"}
-              title="方向相关，需要更深入的材料"
-              onClick={() => handleFeedback("too_shallow")}
-            >
-              ↓ 太浅
-            </button>
-            <button
-              type="button"
-              className="v5-fb-btn danger"
-              disabled={busy !== ""}
-              title="移出这条推荐并记录反馈"
-              onClick={() => handleFeedback("irrelevant")}
-            >
-              <Trash2 size={13} aria-hidden="true" /> 剔除
-            </button>
-          </div>
+          <SignalFeedbackBar
+            value={activeVerdict}
+            busy={busy !== ""}
+            onSelect={(next) => void handleFeedback(next)}
+            onClear={() => void handleFeedback(null)}
+          />
         </footer>
       </article>
       {pickingTopics && (

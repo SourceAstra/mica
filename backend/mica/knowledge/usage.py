@@ -9,12 +9,15 @@ import json
 import logging
 import re
 import sqlite3
+from collections import Counter
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from mica.knowledge.discovery_papers import _ARXIV_VERSION, arxiv_id
+from mica.knowledge.discovery_preferences import learning_direction
+from mica.knowledge.discovery_lineage import material_batches
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _now
 
 LOGGER = logging.getLogger(__name__)
@@ -96,20 +99,30 @@ def _normalize_visibility(visibility: str | None) -> str:
     return visibility if visibility in _VALID_VISIBILITY else "local_only"
 
 
+ARTICLE_VERDICTS = ("high_value", "useful", "too_shallow", "known", "irrelevant")
+_ARTICLE_VOTE_ALIASES = {"medium_value": "useful", "no_value": "irrelevant"}
+STORED_ARTICLE_VERDICTS = (*ARTICLE_VERDICTS, *_ARTICLE_VOTE_ALIASES)
+_ARTICLE_VOTE_SQL = ",".join("?" for _ in STORED_ARTICLE_VERDICTS)
 _FEEDBACK_EVAL_SPECS: dict[str, tuple[str, str]] = {
     "high_value": ("high_value", ""),
     "useful": ("medium_value", ""),
-    "medium_value": ("medium_value", ""),
     "known": ("medium_value", "已知"),
     "too_shallow": ("medium_value", "太浅"),
-    "no_value": ("no_value", ""),
-    "irrelevant": ("no_value", "剔除"),
+    "irrelevant": ("no_value", ""),
 }
+
+
+def canonical_verdict(verdict: str, reason: str = "") -> str:
+    if verdict == "medium_value":
+        legacy_depth = {"已知": "known", "太浅": "too_shallow"}.get((reason or "").strip())
+        if legacy_depth:
+            return legacy_depth
+    return _ARTICLE_VOTE_ALIASES.get(verdict, verdict)
 
 
 def evaluation_from_feedback(verdict: str, reason: str = "") -> tuple[str, str]:
     """将轻反馈 / 伴读评价统一映射为 (rating, reason) 单一评价事实。"""
-    rating, default_reason = _FEEDBACK_EVAL_SPECS.get(verdict, ("medium_value", ""))
+    rating, default_reason = _FEEDBACK_EVAL_SPECS.get(canonical_verdict(verdict, reason), ("medium_value", ""))
     clean_reason = (reason or "").strip()[:1000] or default_reason
     return rating, clean_reason
 
@@ -208,6 +221,11 @@ class UsageStore:
             db.execute(
                 "CREATE INDEX IF NOT EXISTS usage_target_idx ON usage_events(target_id, action, at DESC)"
             )
+            db.execute("CREATE INDEX IF NOT EXISTS usage_at_idx ON usage_events(at,id)")
+            db.execute(
+                """UPDATE usage_events SET visibility='local_only'
+                   WHERE action='reader_followup' AND visibility='public_source'"""
+            )
             db.execute(
                 """CREATE TABLE IF NOT EXISTS feedback_records (
                     id TEXT PRIMARY KEY,
@@ -233,6 +251,7 @@ class UsageStore:
             db.execute("UPDATE feedback_records SET updated_at=at WHERE updated_at IS NULL")
             db.execute("CREATE INDEX IF NOT EXISTS feedback_changed_idx ON feedback_records(updated_at,id)")
             db.execute("CREATE INDEX IF NOT EXISTS feedback_article_idx ON feedback_records(article_key,at,id)")
+            db.execute("CREATE INDEX IF NOT EXISTS feedback_at_idx ON feedback_records(at,id)")
             db.execute(
                 """CREATE TABLE IF NOT EXISTS reading_evaluations (
                     article_key TEXT PRIMARY KEY,
@@ -300,6 +319,9 @@ class UsageStore:
         if action not in ACTION_WEIGHTS:
             raise WorkspaceError("使用动作类型无效", 422)
         vis = _normalize_visibility(visibility)
+        if action == "reader_followup":
+            # 追问原文独立于所读文章的公开授权。
+            vis = "local_only"
         ts = _now()
         window_start = (
             datetime.now(timezone.utc) - timedelta(days=30)
@@ -327,6 +349,12 @@ class UsageStore:
                     if context_ref
                     else None
                 )
+            elif action == "reading_completed":
+                existing = db.execute(
+                    """SELECT * FROM usage_events
+                       WHERE target_id=? AND release_id=? AND action=? AND at>=? LIMIT 1""",
+                    (target_id, release_id, action, window_start),
+                ).fetchone()
             else:
                 existing = db.execute(
                     """SELECT * FROM usage_events
@@ -388,6 +416,17 @@ class UsageStore:
             )
             return event | {"deduplicated": False}
 
+    def record_reader_followup(self, target_type: str, target_id: str, message: str) -> None:
+        if not message.strip():
+            return
+        try:
+            self.record_event(
+                target_type=target_type, target_id=target_id, release_id=target_id,
+                action="reader_followup", visibility="local_only", meta={"query": message.strip()[:200]},
+            )
+        except sqlite3.Error:
+            LOGGER.warning("伴读追问的本机学习事件未保存", exc_info=True)
+
     def record_feedback(
         self,
         *,
@@ -431,6 +470,7 @@ class UsageStore:
                 item_id=str((evidence or {}).get("item_id") or ""),
             )
             record["article_key"] = resolved_key
+            record["evidence"] = evidence
             db.execute(
                 """INSERT INTO feedback_records
                    (id,target_type,target_id,verdict,reason,actor,rule_id,at,evidence_json,updated_at,article_key,visibility)
@@ -489,22 +529,15 @@ class UsageStore:
                     )
         return record
 
-    def record_candidate_reading(self, candidate_id: str, *, material_revision: int | None = None) -> dict[str, Any] | None:
-        """Call after genuine reading activity, never merely opening the workbench."""
-        return self._record_candidate_value(candidate_id, "behavior:reading", material_revision)
-
     def record_candidate_kept(self, candidate_id: str, *, material_revision: int | None = None) -> dict[str, Any] | None:
-        """Call after vault persistence succeeds; storing the original alone is not adoption."""
-        return self._record_candidate_value(candidate_id, "behavior:reading_kept", material_revision)
-
-    def _record_candidate_value(self, candidate_id: str, actor: str, material_revision: int | None) -> dict[str, Any] | None:
+        """入库成功才确认采用，且报告与入库必须是同一材料版本。"""
         try:
-            return self._save_candidate_value(candidate_id, actor, material_revision)
+            return self._save_reading_adoption(candidate_id, material_revision)
         except sqlite3.Error:
             LOGGER.exception("伴读使用记录写入失败 candidate_id=%s", candidate_id)
             return None
 
-    def _save_candidate_value(self, candidate_id: str, actor: str, material_revision: int | None) -> dict[str, Any] | None:
+    def _save_reading_adoption(self, candidate_id: str, material_revision: int | None) -> dict[str, Any] | None:
         with self.workspace.connection(write=True) as db:
             evidence = self.feedback_evidence(db, "candidate", candidate_id)
             if evidence is None or (material_revision is not None and evidence["material_revision"] != material_revision):
@@ -516,11 +549,11 @@ class UsageStore:
                 visibility="public_source",
             )
             revision = evidence["material_revision"]
-            if actor == "behavior:reading_kept" and db.execute(
-                """SELECT 1 FROM feedback_records WHERE article_key=? AND actor='behavior:reading'
-                   AND revoked_at IS NULL AND json_extract(evidence_json,'$.material_revision')=?
-                   AND json_extract(evidence_json,'$.candidate_id')=? LIMIT 1""",
-                (key, revision, candidate_id),
+            actor = "behavior:reading_kept"
+            if db.execute(
+                """SELECT 1 FROM usage_events WHERE target_type='candidate' AND target_id=?
+                   AND action='reading_completed' AND visibility='public_source' AND release_id=? LIMIT 1""",
+                (candidate_id, str(revision)),
             ).fetchone() is None:
                 return None
             existing = db.execute(
@@ -831,265 +864,274 @@ class UsageStore:
             }
 
     def save_reading_evaluation(
-        self,
-        *,
-        target_type: str,
-        target_id: str,
-        rating: str,
-        reason: str = "",
-        concepts: list[str] | None = None,
-        feedback_verdict: str | None = None,
-        release_id: str = "",
+        self, *, target_type: str, target_id: str, rating: str, reason: str = "",
+        concepts: list[str] | None = None, feedback_verdict: str | None = None, release_id: str = "",
     ) -> dict[str, Any]:
-        """保存跨页去重的三档阅读价值评价；显式评价、卡片轻反馈与顺手入库共享同一真源。"""
+        """兼容旧三档接口，五态由同一写入入口处理。"""
         if rating not in ("high_value", "medium_value", "no_value"):
-            raise WorkspaceError("评价等级须为 high_value / medium_value / no_value", 422)
-        if target_type not in ("candidate", "signal_cluster", "item", "knowledge_page"):
-            raise WorkspaceError("评价目标类型无效", 422)
-        clean_reason = (reason or "").strip()[:1000]
-        ts = _now()
-        window_start = (
-            datetime.now(timezone.utc) - timedelta(days=30)
-        ).isoformat(timespec="microseconds")
-
+            raise WorkspaceError("评价等级无效", 422)
         with self.workspace.connection(write=True) as db:
-            identity = self.resolve_article_identity(target_type, target_id, connection=db)
-            article_key = identity["article_key"]
-            visibility = identity["visibility"]
-
-            existing = db.execute(
-                "SELECT * FROM reading_evaluations WHERE article_key=?",
-                (article_key,),
-            ).fetchone()
-            previous_rating = existing["rating"] if existing else None
-            previous_reason = existing["reason"] if existing else ""
-            prev_fb = db.execute(
-                """SELECT verdict, reason FROM feedback_records
-                   WHERE article_key=? AND actor='user' AND revoked_at IS NULL
-                     AND verdict IN ('high_value','medium_value','no_value','useful','irrelevant','known','too_shallow')
-                   ORDER BY verdict IN ('known','too_shallow'), at DESC, id DESC LIMIT 1""",
-                (article_key,),
-            ).fetchone()
-            if prev_fb and prev_fb["verdict"] in ("known", "too_shallow"):
-                # 旧版曾用一般价值行承载深度反馈，实时画像并未加过一般价值权重。
-                if previous_rating == "medium_value":
-                    previous_rating = None
-                prev_fb = None
-            previous_verdict = prev_fb["verdict"] if prev_fb else previous_rating
-            previous_fb_reason = (prev_fb["reason"] if prev_fb else "") or previous_reason
-
-            had_unrated_keep = False
-            if existing is None and visibility == "public_source":
-                rel_ids = [
-                    x
-                    for x in dict.fromkeys(
-                        [target_id, identity["candidate_id"], identity["item_id"], *identity["cluster_ids"]]
-                    )
-                    if x
-                ]
-                if rel_ids:
-                    ph = ",".join("?" for _ in rel_ids)
-                    keep_row = db.execute(
-                        f"""SELECT 1 FROM usage_events
-                            WHERE action='kept_to_vault' AND at>=?
-                              AND (json_extract(meta_json,'$.article_key')=? OR target_id IN ({ph}))
-                            LIMIT 1""",
-                        (window_start, article_key, *rel_ids),
-                    ).fetchone()
-                else:
-                    keep_row = db.execute(
-                        """SELECT 1 FROM usage_events
-                           WHERE action='kept_to_vault' AND at>=?
-                             AND json_extract(meta_json,'$.article_key')=?
-                           LIMIT 1""",
-                        (window_start, article_key),
-                    ).fetchone()
-                had_unrated_keep = keep_row is not None
-
-            raw_concepts = concepts if concepts is not None else identity["concepts"]
-            if not raw_concepts and existing is not None:
-                raw_concepts = _json_list(existing["concepts_json"])
-            clean_concepts = [str(c).strip() for c in raw_concepts if str(c).strip()][:12]
-            created_at = existing["created_at"] if existing else ts
-
-            db.execute(
-                """INSERT INTO reading_evaluations
-                   (article_key,target_type,target_id,visibility,rating,reason,concepts_json,domain,topic_branch,taste_applied,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,0,?,?)
-                   ON CONFLICT(article_key) DO UPDATE SET
-                    target_type=excluded.target_type,
-                    target_id=excluded.target_id,
-                    visibility=excluded.visibility,
-                    rating=excluded.rating,
-                    reason=excluded.reason,
-                    concepts_json=excluded.concepts_json,
-                    domain=excluded.domain,
-                    topic_branch=excluded.topic_branch,
-                    taste_applied=0,
-                    updated_at=excluded.updated_at""",
-                (
-                    article_key,
-                    target_type,
-                    target_id,
-                    visibility,
-                    rating,
-                    clean_reason,
-                    json.dumps(clean_concepts, ensure_ascii=False),
-                    identity["domain"],
-                    identity["topic_branch"],
-                    created_at,
-                    ts,
-                ),
-            )
-
-            db.execute(
-                """UPDATE feedback_records SET revoked_at=?, updated_at=?
-                   WHERE article_key=? AND actor='user'
-                     AND verdict IN ('high_value','medium_value','no_value','useful','irrelevant')
-                     AND revoked_at IS NULL""",
-                (ts, ts, article_key),
-            )
-
-            public_evidence: dict[str, Any] | None = None
-            if visibility == "public_source":
-                if identity["candidate_id"]:
-                    public_evidence = self.feedback_evidence(db, "candidate", identity["candidate_id"])
-                elif identity["cluster_ids"]:
-                    public_evidence = self.feedback_evidence(db, "signal_cluster", identity["cluster_ids"][0])
-                public_evidence = {
-                    **(public_evidence or {"version": 1}),
-                    "article_key": article_key,
-                    "url": identity["url"],
-                    "title": identity["title"][:500],
-                    "excerpt": (public_evidence or {}).get("excerpt") or identity["summary"][:1500],
-                    "domain": identity["domain"],
-                    "topic": identity["topic_branch"] or identity["domain"],
-                    "topic_branch": identity["topic_branch"],
-                    "signal_type": identity["signal_type"],
-                    "concepts": clean_concepts,
-                    "candidate_id": identity["candidate_id"],
-                    "item_id": identity["item_id"],
-                }
-
-            self.record_feedback(
-                target_type=target_type,
-                target_id=target_id,
-                verdict=feedback_verdict or rating,
-                reason=clean_reason,
-                actor="user",
-                release_id=release_id or target_id,
-                evidence=public_evidence,
-                visibility=visibility,
-                article_key=article_key,
-                connection=db,
-            )
-
-            eval_dict = {
-                "article_key": article_key,
-                "target_type": target_type,
-                "target_id": target_id,
-                "visibility": visibility,
-                "rating": rating,
-                "reason": clean_reason,
-                "concepts": clean_concepts,
-                "domain": identity["domain"],
-                "topic_branch": identity["topic_branch"],
-                "taste_applied": False,
-                "created_at": created_at,
-                "updated_at": ts,
-            }
-            return {
-                "evaluation": eval_dict,
-                "previous_rating": previous_rating,
-                "previous_verdict": previous_verdict,
-                "previous_reason": previous_fb_reason,
-                "had_unrated_keep": had_unrated_keep,
-                "identity": identity,
-            }
-
-    def save_depth_feedback(self, cluster_id: str, *, verdict: str, reason: str, release_id: str) -> dict[str, Any]:
-        with self.workspace.connection(write=True) as db:
-            identity = self.resolve_article_identity("signal_cluster", cluster_id, connection=db)
-            article_key = identity["article_key"]
-            previous = db.execute(
-                """SELECT verdict, reason FROM feedback_records
-                   WHERE article_key=? AND actor='user' AND revoked_at IS NULL
-                     AND verdict IN ('known','too_shallow') ORDER BY at DESC, id DESC LIMIT 1""",
-                (article_key,),
-            ).fetchone()
-            ts = _now()
-            db.execute(
-                """UPDATE feedback_records SET revoked_at=?, updated_at=?
-                   WHERE article_key=? AND actor='user' AND revoked_at IS NULL
-                     AND verdict IN ('known','too_shallow')""",
-                (ts, ts, article_key),
-            )
-            evidence = self.feedback_evidence(db, "signal_cluster", cluster_id)
-            if evidence:
-                evidence.update(
-                    signal_type=identity["signal_type"],
-                    topic_branch=identity["topic_branch"],
-                    concepts=identity["concepts"],
-                )
-            self.record_feedback(
-                target_type="signal_cluster", target_id=cluster_id, verdict=verdict, reason=reason,
-                release_id=release_id, evidence=evidence, visibility=identity["visibility"],
-                article_key=article_key, connection=db,
-            )
-            return {
-                "identity": identity,
-                "evaluation": self._reading_evaluation(db, article_key),
-                "previous_verdict": previous["verdict"] if previous else None,
-                "previous_reason": previous["reason"] if previous else "",
-            }
-
-    def mark_evaluation_taste_applied(self, article_key: str) -> None:
-        with self.workspace.connection(write=True) as db:
-            db.execute(
-                "UPDATE reading_evaluations SET taste_applied=1, updated_at=? WHERE article_key=? AND visibility='public_source'",
-                (_now(), article_key),
+            return self.save_article_feedback(
+                db, target_type=target_type, target_id=target_id, verdict=feedback_verdict or rating,
+                reason=reason, concepts=concepts, release_id=release_id,
             )
 
     @staticmethod
-    def fetch_evaluation_map(db: Any, keys: list[str]) -> dict[str, dict[str, Any]]:
-        clean = [k for k in dict.fromkeys(keys) if k]
-        if not clean:
-            return {}
-        has_table = db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reading_evaluations'"
+    def _latest_article_vote(db: Any, article_key: str) -> Any:
+        return db.execute(
+            f"""SELECT * FROM feedback_records WHERE article_key=? AND actor='user'
+                AND verdict IN ({_ARTICLE_VOTE_SQL}) ORDER BY at DESC,id DESC LIMIT 1""",
+            (article_key, *STORED_ARTICLE_VERDICTS),
         ).fetchone()
-        if not has_table:
-            return {}
+
+    def save_article_feedback(
+        self, db: Any, *, target_type: str, target_id: str, verdict: str,
+        reason: str = "", concepts: list[str] | None = None, release_id: str = "",
+    ) -> dict[str, Any]:
+        verdict = canonical_verdict(verdict, reason)
+        if verdict not in ARTICLE_VERDICTS:
+            raise WorkspaceError("评价或反馈类型无效", 422)
+
+        identity = self.resolve_article_identity(target_type, target_id, connection=db)
+        key = identity["article_key"]
+        visibility = identity["visibility"]
+        rating, reason = evaluation_from_feedback(verdict, reason)
+        previous = self._latest_article_vote(db, key)
+        old_evidence = _json_dict(previous["evidence_json"]) if previous else {}
+        current = self._reading_evaluation(db, key)
+        terms = [str(term).strip() for term in (identity["concepts"] or []) if str(term).strip()][:12]
+        evidence = self._build_public_feedback_evidence(
+            db, identity=identity, article_key=key, concepts=terms, target_type=target_type, target_id=target_id,
+        )
+        if evidence:
+            public_text = " ".join((evidence["title"], evidence["excerpt"])).casefold().replace("-", " ")
+            for raw in concepts or []:
+                term = str(raw).strip()[:80]
+                if len(term) >= 2 and term.casefold().replace("-", " ") in public_text and term not in terms:
+                    terms.append(term)
+            terms = terms[:12]
+            evidence["concepts"] = terms
+        elif concepts:
+            terms = [str(term).strip()[:80] for term in concepts if str(term).strip()][:12]
+        binding = evidence or {}
+        if (
+            previous and previous["revoked_at"] is None and previous["visibility"] == visibility
+            and canonical_verdict(previous["verdict"], previous["reason"]) == verdict
+            and previous["reason"] == reason
+            and all(old_evidence.get(field) == binding.get(field) for field in (
+                "material_revision", "direction_id",
+            ))
+        ):
+            return {"identity": identity, "evaluation": current, "record": dict(previous), "changed": False}
+
+        now = _now()
+        db.execute(
+            f"""UPDATE feedback_records SET revoked_at=?,updated_at=? WHERE article_key=?
+                AND actor='user' AND revoked_at IS NULL AND verdict IN ({_ARTICLE_VOTE_SQL})""",
+            (now, now, key, *STORED_ARTICLE_VERDICTS),
+        )
+        if verdict in ("known", "too_shallow"):
+            db.execute("DELETE FROM reading_evaluations WHERE article_key=?", (key,))
+        else:
+            db.execute(
+                """INSERT INTO reading_evaluations
+                    (article_key,target_type,target_id,visibility,rating,reason,concepts_json,domain,topic_branch,
+                     taste_applied,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,0,?,?)
+                   ON CONFLICT(article_key) DO UPDATE SET
+                    target_type=excluded.target_type,target_id=excluded.target_id,visibility=excluded.visibility,
+                    rating=excluded.rating,reason=excluded.reason,concepts_json=excluded.concepts_json,
+                    domain=excluded.domain,topic_branch=excluded.topic_branch,taste_applied=0,updated_at=excluded.updated_at""",
+                (key, target_type, target_id, visibility, rating, reason, json.dumps(terms, ensure_ascii=False),
+                 identity["domain"], identity["topic_branch"], now, now),
+            )
+        record = self.record_feedback(
+            target_type=target_type, target_id=target_id, verdict=verdict, reason=reason,
+            release_id=release_id or target_id, evidence=evidence, visibility=visibility, article_key=key,
+            connection=db,
+        )
+        return {
+            "identity": identity, "evaluation": self._reading_evaluation(db, key),
+            "record": record, "changed": True, "prior_evidence": old_evidence,
+        }
+
+    def restore_article_feedback(self, db: Any, target_type: str, target_id: str) -> dict[str, Any]:
+        identity = self.resolve_article_identity(target_type, target_id, connection=db)
+        key = identity["article_key"]
+        previous = self._latest_article_vote(db, key)
+        current = self._reading_evaluation(db, key)
+        if not current:
+            return {"identity": identity, "changed": False}
+        now = _now()
+        db.execute(
+            f"""UPDATE feedback_records SET revoked_at=?,updated_at=? WHERE article_key=?
+               AND actor='user' AND revoked_at IS NULL AND verdict IN ({_ARTICLE_VOTE_SQL})""",
+            (now, now, key, *STORED_ARTICLE_VERDICTS),
+        )
+        db.execute("DELETE FROM reading_evaluations WHERE article_key=?", (key,))
+        return {
+            "identity": identity, "changed": True, "record": dict(previous) if previous else {},
+            "prior_evidence": _json_dict(previous["evidence_json"]) if previous else {},
+        }
+
+    def _build_public_feedback_evidence(
+        self,
+        db: Any,
+        *,
+        identity: dict[str, Any],
+        article_key: str,
+        concepts: list[str],
+        target_type: str = "",
+        target_id: str = "",
+    ) -> dict[str, Any] | None:
+        if identity["visibility"] != "public_source":
+            return None
+        public_evidence: dict[str, Any] | None = None
+        if identity["candidate_id"]:
+            public_evidence = self.feedback_evidence(db, "candidate", identity["candidate_id"])
+        elif identity["cluster_ids"]:
+            public_evidence = self.feedback_evidence(db, "signal_cluster", identity["cluster_ids"][0])
+        elif target_type in ("candidate", "signal_cluster") and target_id:
+            public_evidence = self.feedback_evidence(db, target_type, target_id)
+        return {
+            **(public_evidence or {"version": 1}),
+            "article_key": article_key,
+            "url": identity["url"],
+            "title": identity["title"][:500],
+            "excerpt": (public_evidence or {}).get("excerpt") or identity["summary"][:1500],
+            "domain": identity["domain"],
+            "topic": identity["topic_branch"] or identity["domain"],
+            "topic_branch": identity["topic_branch"],
+            "signal_type": identity["signal_type"],
+            "concepts": concepts,
+            "candidate_id": identity["candidate_id"],
+            "item_id": identity["item_id"],
+        }
+
+    @staticmethod
+    def fetch_evaluation_map(db: Any, keys: list[str]) -> dict[str, dict[str, Any]]:
+        clean = list(dict.fromkeys(key for key in keys if key))
         out: dict[str, dict[str, Any]] = {}
-        for i in range(0, len(clean), 400):
-            chunk = clean[i : i + 400]
-            ph = ",".join("?" for _ in chunk)
+        for index in range(0, len(clean), 400):
+            chunk = clean[index:index + 400]
+            marks = ",".join("?" for _ in chunk)
+            for row in db.execute(f"SELECT * FROM reading_evaluations WHERE article_key IN ({marks})", chunk):
+                item = dict(row)
+                item["verdict"] = canonical_verdict(item["rating"], item["reason"])
+                item["concepts"] = _json_list(item.pop("concepts_json"))
+                item["taste_applied"] = bool(item["taste_applied"])
+                out[item["article_key"]] = item
             for row in db.execute(
-                f"""SELECT article_key, rating, reason, visibility, updated_at
-                    FROM reading_evaluations WHERE article_key IN ({ph})""",
-                chunk,
-            ).fetchall():
-                out[row["article_key"]] = {
-                    "article_key": row["article_key"],
-                    "rating": row["rating"],
-                    "reason": row["reason"],
-                    "visibility": row["visibility"],
-                    "updated_at": row["updated_at"],
-                }
+                f"""SELECT f.* FROM feedback_records f
+                    WHERE f.article_key IN ({marks}) AND f.actor='user'
+                      AND f.id=(SELECT id FROM feedback_records
+                                WHERE article_key=f.article_key AND actor='user'
+                                  AND verdict IN ({_ARTICLE_VOTE_SQL}) ORDER BY at DESC,id DESC LIMIT 1)""",
+                (*chunk, *STORED_ARTICLE_VERDICTS),
+            ):
+                key = row["article_key"]
+                if row["revoked_at"]:
+                    out.pop(key, None)
+                    continue
+                verdict = canonical_verdict(row["verdict"], row["reason"])
+                rating, reason = evaluation_from_feedback(verdict, row["reason"])
+                evidence = _json_dict(row["evidence_json"])
+                item = out.get(key, {
+                    "article_key": key, "target_type": row["target_type"], "target_id": row["target_id"],
+                    "visibility": row["visibility"], "created_at": row["at"], "updated_at": row["updated_at"],
+                    "concepts": evidence.get("concepts") or [], "domain": evidence.get("domain") or "",
+                    "topic_branch": evidence.get("topic_branch") or "",
+                    "taste_applied": row["visibility"] == "public_source",
+                })
+                out[key] = {**item, "rating": rating, "reason": reason, "verdict": verdict,
+                            "target_type": row["target_type"], "target_id": row["target_id"],
+                            "visibility": row["visibility"], "updated_at": row["updated_at"],
+                            "feedback_id": row["id"], "evidence": evidence}
         return out
 
-    def evaluation_map_for_keys(
-        self, keys: list[str], *, connection: Any = None
-    ) -> dict[str, dict[str, Any]]:
-        clean = [k for k in dict.fromkeys(keys) if k]
-        if not clean:
-            return {}
+    @classmethod
+    def public_article_signals(cls, db: Any, since: str, cutoff: str) -> dict[str, dict[str, Any]]:
+        """One current verdict per public article, or adoption where there is no explicit vote."""
+        keys = [row[0] for row in db.execute(
+            """SELECT article_key FROM feedback_records WHERE visibility='public_source' AND at BETWEEN ? AND ?
+               UNION SELECT article_key FROM reading_evaluations WHERE visibility='public_source'
+                 AND updated_at BETWEEN ? AND ?""", (since, cutoff, since, cutoff),
+        ) if row[0]]
+        explicit = cls.fetch_evaluation_map(db, keys)
+        signals = {key: item for key, item in explicit.items()
+                   if item["visibility"] == "public_source" and since <= item["updated_at"] <= cutoff}
+        for row in db.execute(
+            """SELECT * FROM feedback_records WHERE actor='behavior:reading_kept' AND visibility='public_source'
+               AND revoked_at IS NULL AND at BETWEEN ? AND ? ORDER BY at DESC,id DESC""", (since, cutoff),
+        ):
+            key = row["article_key"]
+            if key and key not in explicit:
+                signals.setdefault(key, {"article_key": key, "verdict": "high_value", "adopted": True,
+                                         "feedback_id": row["id"], "evidence": _json_dict(row["evidence_json"])})
+        for row in db.execute(
+            """SELECT context_ref,meta_json FROM usage_events WHERE visibility='public_source'
+               AND action IN ('kept_to_vault','cited_in_output','verify_l3') AND at BETWEEN ? AND ?
+               ORDER BY at DESC,id DESC""", (since, cutoff),
+        ):
+            meta = _json_dict(row["meta_json"])
+            key = meta.get("article_key")
+            if key and key not in explicit:
+                signals.setdefault(key, {"article_key": key, "verdict": "high_value", "adopted": True, "evidence": meta})
+        return signals
+
+    @staticmethod
+    def adopted_article_keys(db: Any, articles: list[str], *, until: str = "") -> set[str]:
+        if not articles:
+            return set()
+        return {row[0] for row in db.execute("""SELECT DISTINCT json_extract(meta_json,'$.article_key')
+            FROM usage_events WHERE visibility='public_source' AND at<=?
+              AND action IN ('kept_to_vault','cited_in_output','verify_l3')
+              AND json_extract(meta_json,'$.article_key') IN (SELECT value FROM json_each(?))""",
+            (until or _now(), json.dumps(list(dict.fromkeys(articles)))),
+        )}
+
+    @classmethod
+    def public_host_signals(cls, db: Any, cutoff: str) -> dict[str, list[str]]:
+        since = (datetime.fromisoformat(cutoff) - timedelta(days=30)).isoformat()
+        pos: Counter[str] = Counter()
+        neg: Counter[str] = Counter()
+        for key, signal in cls.public_article_signals(db, since, cutoff).items():
+            host = urlsplit(key).hostname if key.startswith(("https://", "http://")) else None
+            if host and signal["verdict"] in ("high_value", "useful"):
+                pos[host] += 1
+            elif host and signal["verdict"] == "irrelevant":
+                neg[host] += 1
+
+        def ranked(primary: Counter[str], other: Counter[str]) -> list[str]:
+            return [h for h, n in sorted(primary.items(), key=lambda item: (
+                other[item[0]] - item[1], -item[1], item[0],
+            )) if n >= 2 and n > other[h]][:12]
+
+        return {"proven_hosts": ranked(pos, neg), "noisy_hosts": ranked(neg, pos)}
+
+    @classmethod
+    def valid_public_feedback_ids(cls, db: Any, ids: set[str]) -> set[str]:
+        if not ids:
+            return set()
+        rows = db.execute(
+            """SELECT * FROM feedback_records WHERE id IN (SELECT value FROM json_each(?))
+               AND visibility='public_source' AND revoked_at IS NULL AND evidence_json IS NOT NULL
+               AND actor IN ('user','behavior:reading_kept')""", (json.dumps(sorted(ids)),),
+        ).fetchall()
+        evaluations = cls.fetch_evaluation_map(db, [row["article_key"] for row in rows])
+        valid = set()
+        for row in rows:
+            key = row["article_key"]
+            vote = evaluations.get(key)
+            if key and (vote.get("feedback_id") == row["id"] if vote else row["actor"] == "behavior:reading_kept"):
+                valid.add(row["id"])
+        return valid
+
+    def evaluation_map_for_keys(self, keys: list[str], *, connection: Any = None) -> dict[str, dict[str, Any]]:
         with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
-            return self.fetch_evaluation_map(db, clean)
+            return self.fetch_evaluation_map(db, keys)
 
     def get_reading_evaluation(self, target_type: str, target_id: str) -> dict[str, Any] | None:
-        if target_type not in ("candidate", "signal_cluster", "item", "knowledge_page"):
-            return None
         try:
             with self.workspace.connection() as db:
                 identity = self.resolve_article_identity(target_type, target_id, connection=db)
@@ -1101,23 +1143,7 @@ class UsageStore:
 
     @staticmethod
     def _reading_evaluation(db: Any, article_key: str) -> dict[str, Any] | None:
-        row = db.execute("SELECT * FROM reading_evaluations WHERE article_key=?", (article_key,)).fetchone()
-        if row is None:
-            return None
-        return {
-            "article_key": row["article_key"],
-            "target_type": row["target_type"],
-            "target_id": row["target_id"],
-            "visibility": row["visibility"],
-            "rating": row["rating"],
-            "reason": row["reason"],
-            "concepts": _json_list(row["concepts_json"]),
-            "domain": row["domain"],
-            "topic_branch": row["topic_branch"],
-            "taste_applied": bool(row["taste_applied"]),
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-        }
+        return UsageStore.fetch_evaluation_map(db, [article_key]).get(article_key)
 
     def record_reading_completed(
         self,
@@ -1316,6 +1342,15 @@ class UsageStore:
                     brief = stored if isinstance(stored, dict) else {}
                 except ValueError:
                     pass
+        batches = material_batches(db, candidate["id"], candidate["material_revision"])
+        direction = {}
+        if "profile_active" in tables:
+            from .profile import ProfileStore
+            profile = (ProfileStore._active(db) or {}).get("profile") or {}
+            direction_ids = {batch["direction_id"] for batch in batches if batch["direction_id"]}
+            direction = next((d for d in profile.get("discovery_directions", []) if direction_ids == {d["id"]}), {})
+            if not direction_ids:
+                direction = learning_direction(profile, {**dict(candidate), "domain": candidate["source_domain"]}, brief)
         return {
             "version": 1, "candidate_id": candidate["id"], "source_id": candidate["source_id"],
             "material_revision": candidate["material_revision"], "url": candidate["url"],
@@ -1323,6 +1358,8 @@ class UsageStore:
             "source_title": candidate["source_title"][:300], "domain": candidate["source_domain"],
             "topic": str(brief.get("topic") or candidate["source_domain"])[:300],
             "topic_branch": str(brief.get("topic_branch") or "")[:120],
+            "direction_id": direction.get("id", ""),
+            "direction_name": direction.get("name", ""), "batches": batches,
             "concepts": [str(x).strip() for x in (brief.get("concepts") or []) if str(x).strip()][:8],
             "screening": {key: str(brief.get(key) or "")[:1500]
                           for key in ("title", "summary", "signal_type", "core_claim", "core_result", "core_result_evidence")},
@@ -1360,62 +1397,39 @@ class UsageStore:
             page = changed[:limit]
             states: dict[str, dict[str, Any]] = {}
             for row in page:
-                item = dict(row)
-                vis = _normalize_visibility(item.get("visibility") or "public_source")
-                evidence = (
-                    (json.loads(item["evidence_json"]) if item["evidence_json"] else self.feedback_evidence(db, item["target_type"], item["target_id"]))
-                    if vis == "public_source"
-                    else None
+                stored = _json_dict(row["evidence_json"])
+                key = row["article_key"] or canonical_article_key(
+                    url=stored.get("url") or "", target_type=row["target_type"], target_id=row["target_id"],
+                    visibility=row["visibility"],
                 )
-                key = str(item["article_key"] or (evidence or {}).get("url") or (evidence or {}).get("candidate_id") or f"{item['target_type']}:{item['target_id']}")
-                latest = db.execute(
-                    """SELECT * FROM feedback_records WHERE
-                       (article_key=? OR (article_key IS NULL AND target_type=? AND target_id=?))
-                       AND at<=? ORDER BY at DESC,id DESC LIMIT 1""",
-                    (key, item["target_type"], item["target_id"], cutoff),
-                ).fetchone()
-                if latest is not None:
-                    item = dict(latest)
-                    vis = _normalize_visibility(item.get("visibility") or "public_source")
-                    evidence = (
-                        (json.loads(item["evidence_json"]) if item["evidence_json"] else self.feedback_evidence(db, item["target_type"], item["target_id"]))
-                        if vis == "public_source"
-                        else None
-                    )
-                revision = (evidence or {}).get("material_revision")
-                candidate_id = (evidence or {}).get("candidate_id")
+                if key in states:
+                    continue
                 explicit = db.execute(
-                    """SELECT * FROM feedback_records WHERE article_key=? AND actor='user' AND at<=?
-                       AND json_extract(evidence_json,'$.material_revision') IS ?
-                       AND json_extract(evidence_json,'$.candidate_id') IS ?
-                       ORDER BY at DESC,id DESC LIMIT 1""", (key, cutoff, revision, candidate_id),
+                    f"""SELECT * FROM feedback_records WHERE article_key=? AND actor='user' AND at<=?
+                        AND verdict IN ({_ARTICLE_VOTE_SQL}) ORDER BY at DESC,id DESC LIMIT 1""",
+                    (key, cutoff, *STORED_ARTICLE_VERDICTS),
                 ).fetchone()
-                observations = db.execute(
-                    """SELECT * FROM feedback_records WHERE article_key=? AND at<=?
-                       AND actor IN ('behavior:reading','behavior:reading_kept') AND revoked_at IS NULL
-                       AND json_extract(evidence_json,'$.material_revision') IS ?
-                       AND json_extract(evidence_json,'$.candidate_id') IS ?
-                       ORDER BY at DESC,id DESC""", (key, cutoff, revision, candidate_id),
-                ).fetchall()
-                reading = [r["id"] for r in observations if r["actor"] == "behavior:reading"]
-                kept = [r["id"] for r in observations if r["actor"] == "behavior:reading_kept"]
-                if explicit is not None:
-                    item = dict(observations[0] if explicit["revoked_at"] and reading else explicit)
-                    vis = _normalize_visibility(item.get("visibility") or "public_source")
-                    evidence = (
-                        (json.loads(item["evidence_json"]) if item["evidence_json"] else evidence)
-                        if vis == "public_source"
-                        else None
-                    )
-                item["visibility"] = vis
-                item["value_from_reading"] = bool(reading)
-                item["high_value_from_reading"] = bool(reading and kept)
-                item["reading_feedback_ids"] = reading + kept
-                item["evidence"] = evidence
-                item["evidence_recovered"] = bool(evidence and not item["evidence_json"])
-                item["evidence_status"] = "bound" if (evidence and vis == "public_source") else "unresolved"
-                item["revoked"] = bool(item["revoked_at"])
-                item["article_key"] = key
+                kept = db.execute(
+                    """SELECT * FROM feedback_records WHERE article_key=? AND actor='behavior:reading_kept'
+                       AND at<=? AND (revoked_at IS NULL OR revoked_at>?) ORDER BY at DESC,id DESC LIMIT 1""",
+                    (key, cutoff, cutoff),
+                ).fetchone()
+                explicit_active = explicit is not None and (not explicit["revoked_at"] or explicit["revoked_at"] > cutoff)
+                item = dict((explicit if explicit_active else kept) or explicit or row)
+                visibility = _normalize_visibility(item["visibility"])
+                evidence = _json_dict(item["evidence_json"]) if visibility == "public_source" else {}
+                adoption = _json_dict(kept["evidence_json"]) if kept and kept["visibility"] == visibility else {}
+                exact_adoption = bool(adoption and evidence.get("candidate_id") and
+                                      all(evidence.get(field) == adoption.get(field)
+                                          for field in ("candidate_id", "material_revision")))
+                item.update(
+                    visibility=visibility, evidence=evidence, article_key=key,
+                    verdict=canonical_verdict(item["verdict"], item["reason"]),
+                    value_from_reading=exact_adoption, high_value_from_reading=exact_adoption,
+                    reading_feedback_ids=[kept["id"]] if exact_adoption else [],
+                    evidence_recovered=False, evidence_status="bound" if evidence and visibility == "public_source" else "unresolved",
+                    revoked=bool(item["revoked_at"] and item["revoked_at"] <= cutoff),
+                )
                 states[key] = item
             cursor = {"at": page[-1]["updated_at"], "id": page[-1]["id"]} if page else {"at": after_at, "id": after_id}
         return {"feedbacks": list(states.values()), "cursor": cursor, "has_more": len(changed) > limit}
@@ -1733,19 +1747,21 @@ class UsageStore:
                 )
         return enriched
 
-    def recent_behavior_summary(self, days: int = 30, *, public_only: bool = True) -> dict[str, Any]:
-        since = (
-            datetime.now(timezone.utc) - timedelta(days=days)
-        ).isoformat(timespec="microseconds")
+    def recent_behavior_summary(
+        self, days: int = 30, *, public_only: bool = True, connection: Any = None, as_of: datetime | None = None,
+    ) -> dict[str, Any]:
+        now = as_of or datetime.now(timezone.utc)
+        since = (now - timedelta(days=days)).isoformat(timespec="microseconds")
+        cutoff = now.isoformat(timespec="microseconds")
         vis_sql_events = "AND visibility='public_source'" if public_only else ""
         vis_sql_fb = "AND visibility='public_source'" if public_only else ""
         vis_sql_eval = "AND visibility='public_source'" if public_only else ""
-        with self.workspace.connection() as db:
+        with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
             events: list[dict[str, Any]] = []
             for r in db.execute(
                 f"""SELECT id, target_type, target_id, release_id, action, weight, actor, context_ref, at, visibility, meta_json
-                    FROM usage_events WHERE at>=? {vis_sql_events} ORDER BY at DESC LIMIT 500""",
-                (since,),
+                    FROM usage_events WHERE at BETWEEN ? AND ? {vis_sql_events} ORDER BY at DESC,id DESC""",
+                (since, cutoff),
             ).fetchall():
                 item = dict(r)
                 item["meta"] = _json_dict(item.get("meta_json"))
@@ -1754,11 +1770,13 @@ class UsageStore:
             feedbacks: list[dict[str, Any]] = []
             for r in db.execute(
                 f"""SELECT id, target_type, target_id, verdict, reason, actor, rule_id, at, evidence_json, updated_at, article_key, visibility
-                    FROM feedback_records WHERE at>=? AND revoked_at IS NULL {vis_sql_fb} ORDER BY at DESC LIMIT 500""",
-                (since,),
+                    FROM feedback_records WHERE at BETWEEN ? AND ? AND revoked_at IS NULL {vis_sql_fb}
+                    ORDER BY at DESC,id DESC""",
+                (since, cutoff),
             ).fetchall():
                 item = dict(r)
                 item["evidence"] = _json_dict(item.get("evidence_json"))
+                item["verdict"] = canonical_verdict(item["verdict"], item["reason"])
                 feedbacks.append(item)
 
             evaluations: list[dict[str, Any]] = []
@@ -1767,8 +1785,9 @@ class UsageStore:
                 for r in db.execute(
                     f"""SELECT article_key, target_type, target_id, visibility, rating, reason,
                                concepts_json, domain, topic_branch, taste_applied, created_at, updated_at
-                        FROM reading_evaluations WHERE updated_at>=? {vis_sql_eval} ORDER BY updated_at DESC LIMIT 500""",
-                    (since,),
+                        FROM reading_evaluations WHERE updated_at BETWEEN ? AND ? {vis_sql_eval}
+                        ORDER BY updated_at DESC,article_key""",
+                    (since, cutoff),
                 ).fetchall():
                     item = dict(r)
                     item["concepts"] = _json_list(item.get("concepts_json"))

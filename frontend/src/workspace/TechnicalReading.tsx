@@ -11,9 +11,6 @@ import {
   Check,
   Columns2,
   Cpu,
-  Download,
-  FileText,
-  Globe,
   PanelRight,
   RefreshCw,
   ShieldCheck,
@@ -23,20 +20,25 @@ import {
 } from "lucide-react";
 import { api, message, streamSse } from "./api";
 import {
-  EVALUATION_OPTIONS as RATING_OPTIONS,
+  EVALUATION_OPTIONS,
   EvaluationBadge,
   LOCAL_ONLY_EVAL_NOTE,
-  ratingMeta,
-  submitReadingEvaluation,
+  normalizeUnifiedVerdict,
+  submitUnifiedFeedback,
+  restoreUnifiedFeedback,
+  UNIFIED_VERDICT_LABELS,
 } from "./EvaluationBadge";
 import type { EvaluateResponse } from "./EvaluationBadge";
 import { GeminiReading } from "./GeminiReading";
 import type { ExternalReadingReport } from "./GeminiReading";
 import { MarkdownView } from "./MarkdownView";
 import { modelChoiceLabel } from "./modelPool";
+import { ReadingOriginalPane, useReadingOriginal } from "./ReadingOriginalPane";
+import type { OriginalView } from "./ReadingOriginalPane";
+import { settingsLocation } from "./routes";
 import { KeepTopicsModal } from "./TopicTagsModal";
-import type { KnowledgeEntry, ReaderChatMessage, ReadingEvaluation, ReadingRating } from "./types";
-import { READER_FOLLOWUP_PRESETS, useReaderChat } from "./useReaderChat";
+import type { KnowledgeEntry, ReaderChatMessage, ReadingEvaluation, UnifiedFeedbackVerdict } from "./types";
+import { useReaderChat } from "./useReaderChat";
 import "./technicalReading.css";
 
 type TargetType = "candidate" | "item" | "knowledge_page";
@@ -60,11 +62,33 @@ type ReadingReportView = {
   status: "not_generated" | "generating" | "ready";
   source: null | { id: string; title: string; url: string; coverage: "full_text" | "excerpt" };
   language: string;
+  saved_language?: string | null;
   markdown?: string;
   report: null | { id?: string; model_uid?: string; created_at?: string };
 };
 
-type ReadingWorkspaceResponse = {
+export type GeminiPromptTemplate = Partial<{
+  web_opening: string;
+  pdf_opening: string;
+  language_use: string;
+  language_follow_source: string;
+  terms_rule: string;
+  evidence: string;
+  format_spec: string;
+  meta_header: string;
+  sections: string;
+  source_url_line: string;
+  verdict_opening: string;
+  verdict_profile_header: string;
+  verdict_topic_label: string;
+  verdict_preferred_label: string;
+  verdict_suppressed_label: string;
+  verdict_prefer_rules_label: string;
+  verdict_suppress_rules_label: string;
+  verdict_ask: string;
+}>;
+
+export type ReadingWorkspaceResponse = {
   target_type: TargetType;
   target_id: string;
   material_revision?: number;
@@ -73,13 +97,13 @@ type ReadingWorkspaceResponse = {
   url: string;
   visibility: string;
   prepared: boolean;
-  snapshot_url?: string;
   attachment: ReadingAttachment;
   source: null | { id: string; title: string; url: string; coverage: "full_text" | "excerpt" | "none" };
   passages: ReadingPassage[];
   report: ReadingReportView;
   external_revision: string | null;
   external_report: ExternalReadingReport | null;
+  gemini_prompt?: GeminiPromptTemplate;
   evaluation?: ReadingEvaluation | null;
   kept_item_id?: string | null;
   source_id?: string | null;
@@ -167,15 +191,16 @@ export function ReadingEvaluationBar({
   }, [targetType, targetId, visibility, evaluation?.rating, knowledgeMeta]);
 
   const effectiveKeptId = keptItemId || localKeptId;
-  const currentRating = evaluation?.rating ?? null;
-  const reasonDirty = Boolean(currentRating) && reason.trim() !== (evaluation?.reason || "").trim();
+  const currentVerdict = normalizeUnifiedVerdict(null, evaluation);
+  const reasonDirty = Boolean(currentVerdict) && reason.trim() !== (evaluation?.reason || "").trim();
 
-  const handleRate = async (rating: ReadingRating) => {
+  const handleRate = async (verdict: UnifiedFeedbackVerdict | null) => {
     if (busy) return;
     setBusy(true);
     setError("");
     try {
-      const res = await submitReadingEvaluation(targetType, targetId, rating, reason);
+      const res = await (verdict ? submitUnifiedFeedback(targetType, targetId, verdict, reason)
+        : restoreUnifiedFeedback(targetType, targetId));
       setEffectMsg(res.effect || "");
       onEvaluated(res);
     } catch (e) {
@@ -188,8 +213,8 @@ export function ReadingEvaluationBar({
 
   const handleReasonSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!currentRating) return;
-    void handleRate(currentRating);
+    if (!currentVerdict) return;
+    void handleRate(currentVerdict);
   };
 
   const handleKeep = async (topics: string[]) => {
@@ -231,13 +256,16 @@ export function ReadingEvaluationBar({
     }
   };
 
-  const showKeepAction = targetType === "candidate" && currentRating === "high_value";
-  const showNoValueHint = targetType === "candidate" && currentRating === "no_value";
+  const showKeepAction = targetType === "candidate" && currentVerdict === "high_value";
+  const showNoValueHint = targetType === "candidate" && currentVerdict === "irrelevant";
   const showVerifyAction =
     targetType === "knowledge_page" &&
     visibility === "public_source" &&
-    currentRating === "high_value";
+    currentVerdict === "high_value";
 
+  const currentOption = currentVerdict
+    ? EVALUATION_OPTIONS.find((item) => item.verdict === currentVerdict)
+    : undefined;
   const rootClass =
     variant === "ribbon"
       ? `tr-eval-ribbon${highlightRequired ? " required" : ""}`
@@ -255,8 +283,10 @@ export function ReadingEvaluationBar({
           ) : (
             <span className="tr-eval-title">价值评价</span>
           )}
-          {currentRating ? (
-            <span className="tr-eval-status">已评：{ratingMeta(currentRating).label}</span>
+          {currentVerdict ? (
+            <span className="tr-eval-status">
+              已评：{currentOption ? `${currentOption.icon} ${currentOption.label}` : UNIFIED_VERDICT_LABELS[currentVerdict]}
+            </span>
           ) : (
             !highlightRequired && <span className="tr-eval-pending">待评价（必评）</span>
           )}
@@ -267,20 +297,24 @@ export function ReadingEvaluationBar({
 
         <div className="tr-eval-controls">
           <div className="tr-eval-actions">
-            {RATING_OPTIONS.map((opt) => (
+            {EVALUATION_OPTIONS.map((opt) => (
               <button
-                key={opt.rating}
+                key={opt.verdict}
                 type="button"
-                className={`tr-eval-btn ${opt.tone}${currentRating === opt.rating ? " active" : ""}`}
-                aria-pressed={currentRating === opt.rating}
+                className={`tr-eval-btn ${opt.tone}${currentVerdict === opt.verdict ? " active" : ""}`}
+                aria-pressed={currentVerdict === opt.verdict}
                 disabled={busy}
-                onClick={() => void handleRate(opt.rating)}
+                title={opt.title}
+                onClick={() => void handleRate(opt.verdict)}
               >
-                {opt.label}
+                <span className="ev-icon" aria-hidden="true">{opt.icon}</span>
+                <span>{opt.label}</span>
               </button>
             ))}
           </div>
 
+          {currentVerdict && <button type="button" className="v5-btn soft" disabled={busy}
+            onClick={() => void handleRate(null)}>撤销评价</button>}
           <form className="tr-eval-reason-row" onSubmit={handleReasonSubmit}>
             <input
               type="text"
@@ -388,7 +422,9 @@ export function SilentEvaluationBadge({
       evaluation={initialEvaluation}
       size="md"
       align="right"
-      onEvaluated={(res) => onEvaluated?.(res.evaluation)}
+      onEvaluated={(res) => {
+        if (res.evaluation) onEvaluated?.(res.evaluation);
+      }}
     />
   );
 }
@@ -404,20 +440,6 @@ type Target = {
 type ReadingArticle = { id: string; title: string };
 type ReadingMode = "choose" | "gemini" | "internal";
 
-function downloadGateKind(ws: ReadingWorkspaceResponse | null): "pdf" | "web" | null {
-  if (!ws || savedMode(ws)) return null;
-  if (ws.attachment.has_attachment && !ws.attachment.downloaded) return "pdf";
-  if (
-    ws.target_type === "candidate" &&
-    !ws.attachment.has_attachment &&
-    !ws.prepared &&
-    /^https?:\/\//i.test(ws.url)
-  ) {
-    return "web";
-  }
-  return null;
-}
-
 function originalLink(ws: ReadingWorkspaceResponse | null) {
   if (ws?.attachment.pdf_url) return ws.attachment.pdf_url;
   return ws?.url && /^https?:\/\//i.test(ws.url) ? ws.url : "";
@@ -429,175 +451,53 @@ function savedMode(ws: ReadingWorkspaceResponse | null): "internal" | "gemini" |
   return ws?.external_report ? "gemini" : null;
 }
 
-function DownloadGate({
-  kind,
-  ws,
-  apiBase,
-  onReload,
-  onPrepared,
-  onUseGemini,
-}: {
-  kind: "pdf" | "web";
+const modelSetupUrl = settingsLocation("models", "add");
+
+function ReadingModeChooser({ ws, needsDownload, modelStatus, hasModel, onChoose, onSource }: {
   ws: ReadingWorkspaceResponse;
-  apiBase: string;
-  onReload: () => Promise<void>;
-  onPrepared: (next: ReadingWorkspaceResponse) => void;
-  onUseGemini: () => void;
-}) {
-  const [busyMode, setBusyMode] = useState<"" | "pdf" | "full" | "excerpt_only" | "browser">("");
-  const [error, setError] = useState("");
-  const busyRef = useRef(false);
-  const autoTriggeredRef = useRef("");
-  const downloading = busyMode !== "";
-
-  const runPrepare = useCallback(
-    async (mode: "full" | "excerpt_only" | "browser") => {
-      if (busyRef.current) return;
-      busyRef.current = true;
-      setBusyMode(mode);
-      setError("");
-      try {
-        const next = await api<ReadingWorkspaceResponse>(`${apiBase}/prepare`, {
-          method: "POST",
-          body: JSON.stringify(mode === "full" ? { mode: "full", strict: true } : { mode }),
-          timeoutMs: mode === "browser" ? 300000 : 45000,
-        });
-        onPrepared(next);
-      } catch (e) {
-        setError(message(e));
-      } finally {
-        busyRef.current = false;
-        setBusyMode("");
-      }
-    },
-    [apiBase, onPrepared],
-  );
-
-  useEffect(() => {
-    if (kind !== "web") return;
-    const key = `${ws.target_type}:${ws.target_id}`;
-    if (autoTriggeredRef.current === key) return;
-    autoTriggeredRef.current = key;
-    void runPrepare("full");
-  }, [kind, ws.target_type, ws.target_id, runPrepare]);
-
-  async function downloadPdf() {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    setBusyMode("pdf");
-    setError("");
-    try {
-      await api(`/discovery/papers/${encodeURIComponent(ws.target_id)}/pdf`, {
-        method: "POST",
-        body: "{}",
-        timeoutMs: 90000,
-      });
-      await onReload();
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      busyRef.current = false;
-      setBusyMode("");
-    }
-  }
-
-  if (kind === "pdf") {
-    return (
-      <section className="tr-gate" aria-label="下载 PDF 原件">
-        <h3>先下载 PDF 原件</h3>
-        <p>原件就绪后，可在 Chrome 打开或下载到设备，再选择伴读方式。</p>
-        {error && <p className="workspace-error" role="alert">{error}</p>}
-        <button type="button" className="v5-btn primary" disabled={downloading} onClick={() => void downloadPdf()}>
-          <Download size={15} aria-hidden="true" /> {downloading ? "正在下载原件…" : "下载 PDF 原件"}
-        </button>
-      </section>
-    );
-  }
-
-  const extUrl = originalLink(ws);
-  return (
-    <section className="tr-gate" aria-label="下载网页原文">
-      <h3>{busyMode === "full" && !error ? "正在下载网页原文…" : "先下载网页原文"}</h3>
-      <p>
-        {busyMode === "full" && !error
-          ? "正在抓取并清洗正文段落，完成后即可进入伴读（也可先在上方直接完成评价）。"
-          : busyMode === "browser"
-            ? "请在弹出的内置浏览器窗口完成浏览或人机验证，然后点击「导入正文到 Mica」。"
-            : "自动下载未成功。可在内置浏览器打开并一键导入正文，或使用 Chrome Gemini 伴读。"}
-      </p>
-      {error && <p className="workspace-error" role="alert">{error}</p>}
-      <div className="tr-guide-actions">
-        {(error || busyMode === "browser") && (
-          <button
-            type="button"
-            className="v5-btn primary"
-            disabled={downloading}
-            onClick={() => void runPrepare("browser")}
-          >
-            <Globe size={15} aria-hidden="true" />
-            {busyMode === "browser" ? "等待内置浏览器导入…" : "在内置浏览器中打开"}
-          </button>
-        )}
-        {error && (
-          <button type="button" className="v5-btn soft" disabled={downloading} onClick={onUseGemini}>
-            <PanelRight size={15} aria-hidden="true" /> 使用 Chrome Gemini 伴读
-          </button>
-        )}
-        {extUrl && (
-          <a className="v5-btn" href={extUrl} target="_blank" rel="noreferrer">
-            <ArrowUpRight size={14} aria-hidden="true" /> 打开原文
-          </a>
-        )}
-        <button
-          type="button"
-          className={error || busyMode === "browser" ? "v5-btn" : "v5-btn primary"}
-          disabled={downloading}
-          onClick={() => void runPrepare("full")}
-        >
-          <Download size={15} aria-hidden="true" /> {busyMode === "full" ? "正在下载原文…" : "重试下载原文"}
-        </button>
-        {ws.passages.length > 0 && (
-          <button type="button" className="v5-btn" disabled={downloading} onClick={() => void runPrepare("excerpt_only")}>
-            <FileText size={14} aria-hidden="true" /> 仅基于摘要继续伴读
-          </button>
-        )}
-      </div>
-    </section>
-  );
-}
-
-function ReadingEntry({ ws, loading, error, onReload, onChoose }: {
-  ws: ReadingWorkspaceResponse | null;
-  loading: boolean;
-  error: string;
-  onReload: () => Promise<void>;
+  needsDownload: boolean;
+  modelStatus: ReturnType<typeof useReaderChat>["modelStatus"];
+  hasModel: boolean;
   onChoose: (mode: "gemini" | "internal") => void;
+  onSource: () => void;
 }) {
-  if (!ws) return (
-    <div className="tr-gate">
-      {loading ? <p role="status">正在读取原件与已保存的伴读…</p> : (
-        <>
-          {error && <p className="workspace-error" role="alert">{error}</p>}
-          <button type="button" className="v5-btn" onClick={() => void onReload()}>重试</button>
-        </>
-      )}
-    </div>
-  );
-
+  const hasReport = ws.report.status === "ready" && Boolean(ws.report.markdown);
+  const isPrivate = ws.visibility !== "public_source";
+  const isPdf = ws.attachment.kind === "pdf";
   return (
     <section className="tr-guide" aria-label="选择伴读方式">
       <h3>选择伴读方式</h3>
-      {error && <p className="workspace-error" role="alert">{error}</p>}
+      {needsDownload && (
+        <div className="tr-pdf-reminder">
+          <p>先下载 PDF 原件，再选择伴读方式。</p>
+          <button className="v5-btn" type="button" onClick={onSource}>查看下载入口</button>
+        </div>
+      )}
       <div className="tr-reading-options">
-        <button type="button" className="tr-reading-option tr-reading-option-gemini" onClick={() => onChoose("gemini")}>
-          <span className="tr-reading-option-title"><PanelRight size={17} aria-hidden="true" /> Chrome Gemini</span>
-          <span className="tr-reading-option-detail">{ws.external_report ? "查看已导入的结果" : "在 Chrome 侧栏伴读，结果贴回 Mica"}</span>
+        <button type="button" className="tr-reading-option tr-reading-option-gemini"
+          disabled={needsDownload && !ws.external_report} onClick={() => onChoose("gemini")}>
+          <span className="tr-reading-option-title"><PanelRight size={17} aria-hidden="true" /> {isPdf ? "Gemini PDF 伴读" : "Chrome Gemini 伴读"}</span>
+          <span className="tr-reading-option-detail">{ws.external_report ? "查看已导入的结果"
+            : isPdf ? "在 Chrome Gemini 中共享独立 PDF 原文标签页" : "在 Chrome 原文标签页伴读，结果粘贴回 Mica"}</span>
           <span className="v5-badge mica">Mica 0 Token</span>
         </button>
-        <button type="button" className="tr-reading-option" onClick={() => onChoose("internal")}>
-          <span className="tr-reading-option-title"><Cpu size={17} aria-hidden="true" /> Mica 内置模型</span>
-          <span className="tr-reading-option-detail">{ws.report.status === "ready" ? "查看已保存的伴读" : "选择模型后开始伴读，可对照原文追问"}</span>
-        </button>
+        {hasModel || hasReport ? (
+          <button type="button" className="tr-reading-option" disabled={needsDownload && !hasReport}
+            onClick={() => onChoose("internal")}>
+            <span className="tr-reading-option-title"><Cpu size={17} aria-hidden="true" /> Mica 内置伴读</span>
+            <span className="tr-reading-option-detail">{hasReport ? "查看已保存的伴读" : "选择模型后生成精读报告，并对照原文追问"}</span>
+            {!hasReport && <span className="v5-badge neutral">按模型用量计费</span>}
+          </button>
+        ) : (
+          <a className="tr-reading-option" href={modelSetupUrl} target="_blank" rel="noreferrer">
+            <span className="tr-reading-option-title"><Cpu size={17} aria-hidden="true" /> 配置内置模型 <ArrowUpRight size={14} aria-hidden="true" /></span>
+            <span className="tr-reading-option-detail">
+              {modelStatus === "loading" ? "正在读取模型配置"
+                : modelStatus === "error" ? "模型配置读取失败，可在设置中检查"
+                  : isPrivate ? "此资料需要使用已启用的私有边界模型" : "接入模型后可生成精读报告和追问"}
+            </span>
+          </a>
+        )}
       </div>
     </section>
   );
@@ -616,7 +516,6 @@ function TechnicalReadingWorkbench({
   targetType,
   targetId,
   initialModelUid = "",
-  initialMode = "choose",
   articles,
   onArticleChange,
   onSavedNote,
@@ -627,15 +526,14 @@ function TechnicalReadingWorkbench({
   targetType: TargetType;
   targetId: string;
   initialModelUid?: string;
-  initialMode?: ReadingMode;
   articles?: ReadingArticle[];
-  onArticleChange?: (id: string, mode: ReadingMode) => void;
+  onArticleChange?: (id: string) => void;
   onSavedNote?: () => void;
   onEvaluated?: (res: EvaluateResponse) => void;
   onKept?: (itemId: string) => void;
   onClose: () => void;
 }) {
-  const [mode, setMode] = useState<ReadingMode>(initialMode);
+  const [mode, setMode] = useState<ReadingMode>("choose");
   const [ws, setWs] = useState<ReadingWorkspaceResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -643,11 +541,12 @@ function TechnicalReadingWorkbench({
 
   const [markdown, setMarkdown] = useState("");
   const [reportModel, setReportModel] = useState("");
+  const [reportLanguage, setReportLanguage] = useState("");
   const [reportCreatedAt, setReportCreatedAt] = useState("");
   const [streaming, setStreaming] = useState(false);
 
   const [layoutMode, setLayoutMode] = useState<"split" | "focus">("split");
-  const [leftMode, setLeftMode] = useState<"original" | "text">("original");
+  const [leftMode, setLeftMode] = useState<OriginalView>("text");
   const [mobileTab, setMobileTab] = useState<"ai" | "source">("ai");
   const [activePassageId, setActivePassageId] = useState("");
 
@@ -655,26 +554,21 @@ function TechnicalReadingWorkbench({
   const [savedNotes, setSavedNotes] = useState({ gemini: false, internal: false });
   const [savedFollowups, setSavedFollowups] = useState<Record<string, boolean>>({});
   const [noteBusy, setNoteBusy] = useState(false);
-  const [refetchingFull, setRefetchingFull] = useState(false);
-  const [gateBypassed, setGateBypassed] = useState(false);
   const [pendingCloseForEval, setPendingCloseForEval] = useState(false);
   const [evalApiFailed, setEvalApiFailed] = useState(false);
   const evalRibbonRef = useRef<HTMLDivElement | null>(null);
   const articlePickerRef = useRef<HTMLSelectElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
-  const readingModeOpened = useRef(initialMode !== "choose");
+  const sourcePaneRef = useRef<HTMLElement | null>(null);
+  const readingModeOpened = useRef(false);
   const hadOriginalRef = useRef(false);
-  const autoSnapKeyRef = useRef("");
-
-  useEffect(() => {
-    setGateBypassed(false);
-    hadOriginalRef.current = false;
-    autoSnapKeyRef.current = "";
-  }, [targetType, targetId]);
+  const editedExternalRevision = useRef<string | null>(null);
 
   const {
     messages: chatMessages,
+    presets: chatPresets,
     models,
+    modelStatus,
     modelUid,
     setModelUid,
     streaming: chatStreaming,
@@ -687,7 +581,7 @@ function TechnicalReadingWorkbench({
   } = useReaderChat({ targetType, targetId, visibility: ws?.visibility, initialModelUid });
 
   // 入口只自动判定一次：之后用户按「返回伴读方式」是主动选择，不再被跳转。
-  const autoOpenRef = useRef(initialMode === "choose");
+  const autoOpenRef = useRef(true);
   const reportAbortRef = useRef<AbortController | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const aiScrollRef = useRef<HTMLDivElement | null>(null);
@@ -714,34 +608,52 @@ function TechnicalReadingWorkbench({
     };
   }, []);
 
+  const applyReport = useCallback((report: ReadingReportView) => {
+    const ready = report.status === "ready" && Boolean(report.markdown);
+    setMarkdown(ready ? report.markdown || "" : "");
+    setReportModel(ready ? report.report?.model_uid || "" : "");
+    setReportLanguage(ready ? report.saved_language || report.language : "");
+    setReportCreatedAt(ready ? report.report?.created_at || "" : "");
+  }, []);
+
   const applyWorkspace = useCallback((next: ReadingWorkspaceResponse) => {
-    setWs(next);
-    const hasOriginal = Boolean(next.attachment.pdf_url || next.snapshot_url);
+    setWs((current) => !current ? next : {
+      ...next,
+      evaluation: current.evaluation ?? next.evaluation,
+      kept_item_id: current.kept_item_id || next.kept_item_id,
+      external_report: editedExternalRevision.current &&
+        current.external_revision === editedExternalRevision.current && next.external_revision === current.external_revision
+        ? current.external_report : next.external_report,
+    });
+    const hasOriginal = Boolean(next.attachment.pdf_url);
     if (!hasOriginal) {
       setLeftMode("text");
     } else if (!hadOriginalRef.current) {
       setLeftMode("original");
     }
     hadOriginalRef.current = hasOriginal;
-    if (next.report.status === "ready" && next.report.markdown) {
-      setMarkdown(next.report.markdown);
-      setReportModel(next.report.report?.model_uid || "");
-      setReportCreatedAt(next.report.report?.created_at || "");
-    } else {
-      setMarkdown("");
-      setReportModel("");
-      setReportCreatedAt("");
+    applyReport(next.report);
+  }, [applyReport]);
+
+  const source = useReadingOriginal(base, ws, applyWorkspace,
+    !loading && mode === "internal" && ws?.report.status === "not_generated" && !savedMode(ws));
+
+  const chooseMode = useCallback((next: "gemini" | "internal", current: ReadingWorkspaceResponse) => {
+    readingModeOpened.current = true;
+    setMode(next);
+    setError("");
+    setNotice("");
+    setMobileTab("ai");
+    if (next === "internal" && targetType === "candidate" && current.report.status === "ready") {
+      void api<ReadingWorkspaceResponse>(`${base}/workspace?opened=1`).catch(() => {});
     }
-  }, []);
+  }, [base, targetType]);
 
   const loadInitial = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setError("");
     try {
-      const workspaceRes = await api<ReadingWorkspaceResponse>(
-        `${base}/workspace${initialMode === "internal" ? "?opened=1" : ""}`,
-        { signal },
-      );
+      const workspaceRes = await api<ReadingWorkspaceResponse>(`${base}/workspace`, { signal });
       if (signal?.aborted) return;
       applyWorkspace(workspaceRes);
       if (autoOpenRef.current) {
@@ -754,7 +666,7 @@ function TechnicalReadingWorkbench({
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
-  }, [applyWorkspace, base, initialMode]);
+  }, [applyWorkspace, base, chooseMode]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -762,82 +674,69 @@ function TechnicalReadingWorkbench({
     return () => controller.abort();
   }, [loadInitial]);
 
-  function chooseMode(next: "gemini" | "internal", current: ReadingWorkspaceResponse | null = ws) {
-    readingModeOpened.current = true;
-    setMode(next);
+  async function startReadingStream(force: boolean) {
+    if (mode !== "internal" || !ws || !canStart || reportAbortRef.current) return;
+    const previous = ws.report.status === "ready" && ws.report.markdown ? ws.report : null;
+    const controller = new AbortController();
+    reportAbortRef.current = controller;
+    setStreaming(true);
     setError("");
     setNotice("");
-    setMobileTab("ai");
-    if (next === "internal" && targetType === "candidate" && current?.report.status === "ready") {
-      void api<ReadingWorkspaceResponse>(`${base}/workspace?opened=1`).catch(() => {});
+    let buf = "";
+    let receivedReport = false;
+    try {
+      if (!ws.prepared && !ws.attachment.has_attachment && ws.source?.coverage === "excerpt") {
+        const next = await api<ReadingWorkspaceResponse>(`${base}/prepare`, {
+          method: "POST", signal: controller.signal, body: JSON.stringify({ mode: "excerpt_only" }),
+        });
+        applyWorkspace(next);
+      }
+      setMarkdown("");
+      setReportCreatedAt("");
+      setSavedNotes((current) => ({ ...current, internal: false }));
+      await streamSse(
+        `${base}/stream`,
+        { model_uid: modelUid, force },
+        {
+          signal: controller.signal,
+          onEvent: (event, data) => {
+            if (event === "meta") {
+              if (typeof data.model_uid === "string") setReportModel(data.model_uid);
+            } else if (event === "delta") {
+              const piece = typeof data.text === "string" ? data.text : "";
+              buf += piece;
+              setMarkdown(buf);
+            } else if (event === "cached" || event === "done") {
+              const md = typeof data.markdown === "string" ? data.markdown : buf;
+              receivedReport = Boolean(md);
+              setMarkdown(md);
+              setReportModel(typeof data.model_uid === "string" ? data.model_uid : "");
+              setReportLanguage(typeof data.language === "string" ? data.language : ws.report.language);
+              setReportCreatedAt(typeof data.created_at === "string" ? data.created_at : "");
+            }
+          },
+        },
+      );
+      if (!controller.signal.aborted) {
+        const next = await api<ReadingWorkspaceResponse>(`${base}/workspace`, { signal: controller.signal });
+        applyWorkspace(next);
+        receivedReport = receivedReport || savedMode(next) === "internal";
+      }
+    } catch (e) {
+      if (!controller.signal.aborted) {
+        setError(message(e));
+      }
+    } finally {
+      if (reportAbortRef.current === controller) {
+        if (previous && !receivedReport) applyReport(previous);
+        reportAbortRef.current = null;
+        setStreaming(false);
+      }
     }
   }
 
-  async function startReadingStream(force: boolean, sourceMode?: "excerpt_only" | "full") {
-    if (mode !== "internal" || !ws || !modelUid || reportAbortRef.current) return;
-      const controller = new AbortController();
-      reportAbortRef.current = controller;
-      setStreaming(true);
-      setError("");
-      setNotice("");
-      let buf = "";
-      try {
-        if (sourceMode) {
-          const next = await api<ReadingWorkspaceResponse>(`${base}/prepare`, {
-            method: "POST", signal: controller.signal, body: JSON.stringify({ mode: sourceMode }),
-          });
-          applyWorkspace(next);
-          if (sourceMode === "full" && next.source?.coverage !== "full_text") {
-            setNotice("暂未取得可读全文，仍可使用已保存的摘要。");
-            return;
-          }
-        }
-        setMarkdown("");
-        setReportCreatedAt("");
-        setSavedNotes((current) => ({ ...current, internal: false }));
-        await streamSse(
-          `${base}/stream`,
-          { model_uid: modelUid, force },
-          {
-            signal: controller.signal,
-            onEvent: (event, data) => {
-              if (event === "meta") {
-                if (typeof data.model_uid === "string") setReportModel(data.model_uid);
-              } else if (event === "cached") {
-                const md = typeof data.markdown === "string" ? data.markdown : "";
-                setMarkdown(md);
-                setReportModel(typeof data.model_uid === "string" ? data.model_uid : "");
-                setReportCreatedAt(typeof data.created_at === "string" ? data.created_at : "");
-              } else if (event === "delta") {
-                const piece = typeof data.text === "string" ? data.text : "";
-                buf += piece;
-                setMarkdown(buf);
-              } else if (event === "done") {
-                const md = typeof data.markdown === "string" ? data.markdown : buf;
-                setMarkdown(md);
-                if (typeof data.model_uid === "string") setReportModel(data.model_uid);
-                if (typeof data.created_at === "string") setReportCreatedAt(data.created_at);
-              }
-            },
-          },
-        );
-        if (!controller.signal.aborted) {
-          const next = await api<ReadingWorkspaceResponse>(`${base}/workspace`, { signal: controller.signal });
-          applyWorkspace(next);
-        }
-      } catch (e) {
-        if (!controller.signal.aborted) {
-          setError(message(e));
-        }
-      } finally {
-        if (reportAbortRef.current === controller) {
-          reportAbortRef.current = null;
-          setStreaming(false);
-        }
-      }
-  }
-
   const handlePassageClick = (pid: string) => {
+    setLayoutMode("split");
     setLeftMode("text");
     setMobileTab("source");
     setActivePassageId(pid);
@@ -849,6 +748,7 @@ function TechnicalReadingWorkbench({
   };
 
   const askFollowUp = (opts: { preset?: string; text?: string }) => {
+    if (!canAsk) return;
     if (!opts.preset && opts.text === undefined) setChatInput("");
     void askChat({ preset: opts.preset, text: opts.text ?? chatInput });
   };
@@ -885,6 +785,8 @@ function TechnicalReadingWorkbench({
           domain: ws.domain || "未分类",
           citations,
           bookmarked: true,
+          reading_target_type: targetType,
+          reading_target_id: targetId,
           ...(targetType === "candidate" ? {
             reading_candidate_id: targetId,
             reading_source_id: ws.source?.id,
@@ -923,12 +825,8 @@ function TechnicalReadingWorkbench({
     }
   };
 
-  // 下载闸门拦截从未伴读过且未准备原文的 PDF / 网页；已有结果或主动改用 Gemini 时跳过。
-  const gateKind = gateBypassed ? null : downloadGateKind(ws);
-  const gate = Boolean(gateKind);
-  const showInternal = mode === "internal" && !gate && !loading;
-  const showGemini = mode === "gemini" && !gate && !loading;
-  const showSplit = Boolean(ws && (showInternal || showGemini));
+  const showInternal = mode === "internal" && Boolean(ws);
+  const showGemini = mode === "gemini" && Boolean(ws && (!source.needsDownload || ws.external_report));
   const sourceUrl = originalLink(ws);
   const badge = coverageLabel(ws);
   const title = ws?.title || articles?.find((article) => article.id === targetId)?.title || "AI 伴读";
@@ -937,17 +835,18 @@ function TechnicalReadingWorkbench({
   const showEvaluation = Boolean(ws && !loading && (targetType === "candidate" || readingModeOpened.current));
   const mustEvaluateBeforeClose = showEvaluation && ws?.evaluation == null;
 
-  const performBack = useCallback(() => {
-    if (mode === "choose" || gate) {
-      onClose();
-      return;
-    }
-    reportAbortRef.current?.abort();
-    stopChat();
-    setMode("choose");
-    setError("");
-    setNotice("");
-  }, [gate, mode, onClose, stopChat]);
+  const showSource = () => {
+    setLayoutMode("split");
+    setMobileTab("source");
+    window.requestAnimationFrame(() => {
+      const pane = sourcePaneRef.current;
+      (pane?.querySelector<HTMLElement>(".tr-source-prepare button:not(:disabled)") ?? pane)?.focus();
+    });
+  };
+
+  const canStart = Boolean(ws && modelUid && models.length && !source.needsDownload && !source.busy && !chatStreaming &&
+    (ws.passages.length || ws.attachment.downloaded));
+  const canAsk = canStart && Boolean(ws?.passages.length) && !streaming;
 
   const requestClose = useCallback(() => {
     if (mustEvaluateBeforeClose && !evalApiFailed) {
@@ -960,13 +859,17 @@ function TechnicalReadingWorkbench({
 
   requestCloseRef.current = requestClose;
 
-  const back = useCallback(() => {
-    if (mode === "choose" || gate) {
+  function back() {
+    if (mode === "choose") {
       requestClose();
       return;
     }
-    performBack();
-  }, [gate, mode, performBack, requestClose]);
+    reportAbortRef.current?.abort();
+    stopChat();
+    setMode("choose");
+    setError("");
+    setNotice("");
+  }
 
   const handleEvaluationSaved = useCallback(
     (res: EvaluateResponse) => {
@@ -981,112 +884,23 @@ function TechnicalReadingWorkbench({
     [onClose, onEvaluated, pendingCloseForEval],
   );
 
-  const handlePrepared = useCallback(
-    (next: ReadingWorkspaceResponse) => {
-      setGateBypassed(false);
-      applyWorkspace(next);
-      setError("");
-      setNotice("");
-    },
-    [applyWorkspace],
-  );
-
-  const handleUseGeminiDirectly = useCallback(() => {
-    setGateBypassed(true);
-    setMode("gemini");
-    setError("");
-    setNotice("");
-    setMobileTab("ai");
-  }, []);
-
-  useEffect(() => {
-    if (
-      !ws ||
-      loading ||
-      gate ||
-      targetType !== "candidate" ||
-      ws.attachment.has_attachment ||
-      ws.snapshot_url ||
-      ws.source?.coverage !== "full_text" ||
-      savedMode(ws) ||
-      !/^https?:\/\//i.test(ws.url)
-    ) {
-      return;
-    }
-    const key = `${targetType}:${targetId}`;
-    if (autoSnapKeyRef.current === key) return;
-    autoSnapKeyRef.current = key;
-    const controller = new AbortController();
-    void api<ReadingWorkspaceResponse>(`${base}/prepare`, {
-      method: "POST",
-      signal: controller.signal,
-      body: JSON.stringify({ mode: "full", strict: true, force: true }),
-      timeoutMs: 45000,
-    })
-      .then((next) => {
-        if (!controller.signal.aborted && next.snapshot_url) {
-          applyWorkspace(next);
-        }
-      })
-      .catch(() => undefined);
-    return () => controller.abort();
-  }, [ws, loading, gate, targetType, targetId, base, applyWorkspace]);
-
-  const refetchWebFull = async () => {
-    if (!ws || refetchingFull) return;
-    setRefetchingFull(true);
-    setError("");
-    setNotice("");
-    try {
-      const next = await api<ReadingWorkspaceResponse>(`${base}/prepare`, {
-        method: "POST",
-        body: JSON.stringify({ mode: "full", strict: true, force: true }),
-        timeoutMs: 45000,
-      });
-      applyWorkspace(next);
-      if (next.snapshot_url) {
-        setLeftMode("original");
-      }
-      setNotice("已重新拉取网页原件与分段文本。");
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setRefetchingFull(false);
-    }
-  };
-
-  const downloadWebText = () => {
-    if (!ws || !ws.passages.length) return;
-    const parts = [
-      ws.title,
-      sourceUrl ? `原文链接：${sourceUrl}` : "",
-      "",
-      ...ws.passages.map((p) => `[${p.id}] ${p.locator}\n${p.quote}`),
-    ];
-    const blob = new Blob([parts.join("\n\n")], { type: "text/plain;charset=utf-8" });
-    const href = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    const safeName = (ws.title || "article").replace(/[\\/:*?"<>|]/g, "_").slice(0, 48);
-    a.href = href;
-    a.download = `${safeName}.txt`;
-    a.click();
-    URL.revokeObjectURL(href);
-  };
-
   const renderGeminiContent = () =>
     ws ? (
       <>
         <GeminiReading
-          key={ws.external_revision || base}
+          key={base}
           apiBase={base}
           revision={ws.external_revision}
           report={ws.external_report}
           sourceUrl={sourceUrl}
-          downloadUrl={ws.attachment.download_url}
+          attachment={ws.attachment}
+          onOpenSource={showSource}
           privateSource={ws.visibility !== "public_source"}
           language={ws.report.language}
-          onReportChange={(external_report) => {
-            setWs((current) => current && { ...current, external_report });
+          promptTemplate={ws.gemini_prompt}
+          onReportChange={(external_report, revision) => {
+            editedExternalRevision.current = revision;
+            setWs((current) => current && current.external_revision === revision ? { ...current, external_report } : current);
             setSavedNotes((current) => ({ ...current, gemini: false }));
             setError("");
             setNotice("");
@@ -1124,50 +938,18 @@ function TechnicalReadingWorkbench({
           </div>
 
           <div className="tr-topbar-right">
-            {showSplit && ws && (
-              <>
-                {(ws.attachment.pdf_url || ws.snapshot_url) && (
-                  <div className="tr-seg" role="group" aria-label="原文视图切换">
-                    <button
-                      type="button"
-                      className={leftMode === "original" ? "active" : ""}
-                      onClick={() => setLeftMode("original")}
-                    >
-                      {ws.attachment.pdf_url ? "PDF 原件" : "网页原件"}
-                    </button>
-                    <button
-                      type="button"
-                      className={leftMode === "text" ? "active" : ""}
-                      onClick={() => setLeftMode("text")}
-                    >
-                      分段文本
-                    </button>
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  className="v5-btn tr-desktop-only"
-                  onClick={() => setLayoutMode((m) => (m === "split" ? "focus" : "split"))}
-                  title={layoutMode === "split" ? "切换单栏专注阅读" : "恢复左右双栏对照"}
-                >
-                  {layoutMode === "split" ? <PanelRight size={14} /> : <Columns2 size={14} />}
-                  <span>{layoutMode === "split" ? "单栏专注" : "双栏对照"}</span>
-                </button>
-              </>
+            {ws && (
+              <button type="button" className="v5-btn tr-desktop-only"
+                onClick={() => setLayoutMode((current) => current === "split" ? "focus" : "split")}
+                title={layoutMode === "split" ? "切换单栏专注阅读" : "恢复左右双栏对照"}>
+                {layoutMode === "split" ? <PanelRight size={14} /> : <Columns2 size={14} />}
+                <span>{layoutMode === "split" ? "单栏专注" : "双栏对照"}</span>
+              </button>
             )}
 
             {showInternal && ws && (
               <>
-                {targetType === "candidate" && ws.source?.coverage === "excerpt" && (
-                  <button type="button" className="v5-btn" disabled={!modelUid || streaming || chatStreaming}
-                    aria-label="获取全文并伴读" title="获取全文并伴读"
-                    onClick={() => void startReadingStream(false, "full")}>
-                    <BookOpen size={13} aria-hidden="true" /> <span>获取全文并伴读</span>
-                  </button>
-                )}
-
-                {markdown && !streaming && <button type="button" className="v5-btn" disabled={!modelUid}
+                {markdown && !streaming && <button type="button" className="v5-btn" disabled={!canStart}
                   onClick={() => void startReadingStream(true)} title="使用当前内置模型重新生成伴读">
                   <RefreshCw size={13} aria-hidden="true" /> <span>重新伴读</span>
                 </button>}
@@ -1197,8 +979,8 @@ function TechnicalReadingWorkbench({
             <select
               ref={articlePickerRef}
               value={targetId}
-              disabled={streaming || chatStreaming || noteBusy || refetchingFull}
-              onChange={(event) => onArticleChange?.(event.target.value, mode)}
+              disabled={streaming || chatStreaming || noteBusy}
+              onChange={(event) => onArticleChange?.(event.target.value)}
             >
               {articles.map((article) => (
                 <option key={article.id} value={article.id}>
@@ -1234,7 +1016,7 @@ function TechnicalReadingWorkbench({
           </div>
         )}
 
-        {showSplit && ws && (
+        {ws && (
           <div className="tr-mobile-tabs" role="tablist" aria-label="移动端伴读视图切换">
             <button
               type="button"
@@ -1252,96 +1034,39 @@ function TechnicalReadingWorkbench({
               className={mobileTab === "source" ? "active" : ""}
               onClick={() => setMobileTab("source")}
             >
-              {ws.attachment.pdf_url ? "PDF / 原文" : ws.snapshot_url ? "网页 / 原文" : "查看原文"}
+              {ws.attachment.pdf_url ? "PDF / 原文" : "查看原文"}
             </button>
           </div>
         )}
 
-        {gateKind && ws ? (
-          <div className="tr-center-state">
-            <DownloadGate
-              kind={gateKind}
-              ws={ws}
-              apiBase={base}
-              onReload={() => loadInitial()}
-              onPrepared={handlePrepared}
-              onUseGemini={handleUseGeminiDirectly}
-            />
-          </div>
-        ) : !ws || loading || mode === "choose" ? (
-          <div className="tr-center-state">
-            <ReadingEntry ws={ws} loading={loading} error={error} onReload={() => loadInitial()} onChoose={chooseMode} />
+        {!ws || loading ? (
+          <div className="tr-body split mobile-ai">
+            <section className="tr-pane tr-source-pane" aria-label="原文对照">
+              <div className="tr-pane-subbar"><span className="tr-pane-label">原文对照</span></div>
+            </section>
+            <section className="tr-pane tr-ai-pane" aria-label="AI 伴读">
+              <div className="tr-ai-scroll">
+                {loading ? <p className="workspace-note" role="status">正在读取原文与已保存的伴读…</p> : (
+                  <>
+                    <p className="workspace-error" role="alert">{error}</p>
+                    <button type="button" className="v5-btn" onClick={() => void loadInitial()}>重试加载</button>
+                  </>
+                )}
+              </div>
+            </section>
           </div>
         ) : (
           <div className={`tr-body ${layoutMode} mobile-${mobileTab}`}>
-            {layoutMode === "split" && (
-              <section className="tr-pane tr-source-pane" aria-label="原文对照">
-                <div className="tr-pane-subbar">
-                  <span className="tr-pane-label">
-                    {leftMode === "original" && ws.attachment.pdf_url
-                      ? "PDF 原件预览"
-                      : leftMode === "original" && ws.snapshot_url
-                        ? "网页原件视图"
-                        : `原文分段对照（${ws.passages.length} 段）`}
-                  </span>
-                  <div className="tr-pane-subactions">
-                    {targetType === "candidate" && !ws.attachment.has_attachment && !savedMode(ws) && (
-                      <button
-                        type="button"
-                        className="tr-sublink-btn"
-                        disabled={refetchingFull}
-                        onClick={() => void refetchWebFull()}
-                      >
-                        <RefreshCw size={12} aria-hidden="true" />
-                        {refetchingFull ? "拉取中…" : ws.snapshot_url ? "刷新原件" : "拉取网页原件"}
-                      </button>
-                    )}
-                    {ws.attachment.download_url ? (
-                      <a className="tr-sublink" href={ws.attachment.download_url} download>
-                        <Download size={13} aria-hidden="true" /> 下载原件
-                      </a>
-                    ) : ws.passages.length > 0 ? (
-                      <button type="button" className="tr-sublink-btn" onClick={downloadWebText}>
-                        <Download size={13} aria-hidden="true" /> 下载原文 (.txt)
-                      </button>
-                    ) : null}
-                  </div>
+            <ReadingOriginalPane ws={ws} source={source} sourceUrl={sourceUrl} view={leftMode} setView={setLeftMode}
+              activePassageId={activePassageId} locked={streaming || chatStreaming} paneRef={sourcePaneRef} />
+            {!showGemini && !showInternal ? (
+              <section className="tr-pane tr-ai-pane" aria-label="AI 伴读">
+                <div className="tr-ai-scroll">
+                  <ReadingModeChooser ws={ws} hasModel={models.length > 0} modelStatus={modelStatus}
+                    needsDownload={source.needsDownload} onChoose={(next) => chooseMode(next, ws)} onSource={showSource} />
                 </div>
-
-                {leftMode === "original" && ws.attachment.pdf_url ? (
-                  <iframe className="tr-pdf-frame" src={ws.attachment.pdf_url} title={ws.title} />
-                ) : leftMode === "original" && ws.snapshot_url ? (
-                  <iframe
-                    className="tr-pdf-frame tr-web-frame"
-                    sandbox="allow-popups allow-popups-to-escape-sandbox"
-                    src={ws.snapshot_url}
-                    title={ws.title}
-                  />
-                ) : (
-                  <div className="tr-source-scroll">
-                    {ws.passages.length > 0 ? (
-                      ws.passages.map((p) => (
-                        <article
-                          key={p.id}
-                          id={`tr-passage-${p.id}`}
-                          className={`tr-passage${activePassageId === p.id ? " active" : ""}`}
-                        >
-                          <header className="tr-passage-head">
-                            <span className="tr-passage-id">{p.id}</span>
-                            <span className="tr-passage-loc">{p.locator}</span>
-                          </header>
-                          <p>{p.quote}</p>
-                        </article>
-                      ))
-                    ) : (
-                      <p className="workspace-note">暂无分段正文。</p>
-                    )}
-                  </div>
-                )}
               </section>
-            )}
-
-            {showGemini ? (
+            ) : showGemini ? (
               <section className="tr-pane tr-ai-pane tr-gemini-pane" aria-label="Gemini 伴读">
                 <div className="tr-ai-scroll tr-gemini-pane-scroll">
                   {renderGeminiContent()}
@@ -1349,181 +1074,198 @@ function TechnicalReadingWorkbench({
               </section>
             ) : (
               <section className="tr-pane tr-ai-pane" aria-label="AI 理解与追问">
-              {models.length > 0 && (
-                <div className="tr-pane-subbar">
-                  <label className="tr-model-select">
-                    <Cpu size={13} aria-hidden="true" />
-                    <span>伴读模型</span>
-                    <select
-                      aria-label="选择伴读模型"
-                      value={modelUid}
-                      onChange={(e) => setModelUid(e.target.value)}
-                      disabled={streaming || chatStreaming}
-                    >
-                      {models.map((m) => (
-                        <option key={m.uid} value={m.uid}>
-                          {modelChoiceLabel(m, models)}
-                          {m.is_private_boundary ? " [私有]" : ""}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-              )}
-              <div className="tr-ai-scroll" ref={aiScrollRef}>
-                {(error || chatError) && <p className="workspace-error" role="alert">{error || chatError}</p>}
-                {notice && <p className="workspace-banner" role="status">{notice}</p>}
-
-                {streaming && (
-                  <div className="tr-stream-bar" role="status">
-                    <span className="tr-stream-dot" aria-hidden="true" />
-                    <span>{reportModel ? `正在生成伴读 · ${reportModel}…` : "正在准备原文并启动内置伴读…"}</span>
-                    <button
-                      type="button"
-                      className="tr-stop-btn"
-                      onClick={() => reportAbortRef.current?.abort()}
-                    >
-                      <Square size={11} aria-hidden="true" /> 停止生成
-                    </button>
+                {models.length > 0 ? (
+                  <div className="tr-pane-subbar">
+                    <label className="tr-model-select">
+                      <Cpu size={13} aria-hidden="true" />
+                      <span>伴读模型</span>
+                      <select
+                        aria-label="选择伴读模型"
+                        value={modelUid}
+                        onChange={(e) => setModelUid(e.target.value)}
+                        disabled={streaming || chatStreaming}
+                      >
+                        {models.map((m) => (
+                          <option key={m.uid} value={m.uid}>
+                            {modelChoiceLabel(m, models)}
+                            {m.is_private_boundary ? " [私有]" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                ) : markdown && modelStatus !== "loading" && (
+                  <div className="tr-pane-subbar">
+                    <span className="tr-pane-label">已保存的伴读</span>
+                    <a className="tr-sublink" href={modelSetupUrl} target="_blank" rel="noreferrer">配置内置模型</a>
                   </div>
                 )}
+                <div className="tr-ai-scroll" ref={aiScrollRef}>
+                  {(error || chatError) && <p className="workspace-error" role="alert">{error || chatError}</p>}
+                  {notice && <p className="workspace-banner" role="status">{notice}</p>}
 
-                {!markdown && !streaming && (
-                  <div className="tr-empty-ai">
-                    <p>{models.length ? "点击开始后，Mica 会整理原文并调用所选模型。" : "可在「设置 → 模型与预算」启用伴读模型。"}</p>
-                    {models.length > 0 && <div className="tr-guide-actions">
-                      <button type="button" className="v5-btn primary" disabled={!modelUid || chatStreaming} onClick={() => void startReadingStream(false)}>
-                        <BookOpen size={14} aria-hidden="true" /> 开始内置伴读
+                  {streaming && (
+                    <div className="tr-stream-bar" role="status">
+                      <span className="tr-stream-dot" aria-hidden="true" />
+                      <span>{reportModel ? `正在生成伴读 · ${reportModel}…` : "正在准备原文并启动内置伴读…"}</span>
+                      <button
+                        type="button"
+                        className="tr-stop-btn"
+                        onClick={() => reportAbortRef.current?.abort()}
+                      >
+                        <Square size={11} aria-hidden="true" /> 停止生成
                       </button>
-                      {targetType === "candidate" && !ws.prepared && !ws.attachment.has_attachment && ws.passages.length > 0 &&
-                        <button type="button" className="v5-btn" disabled={!modelUid || chatStreaming} onClick={() => void startReadingStream(false, "excerpt_only")}>
-                          <FileText size={14} aria-hidden="true" /> 仅基于摘要伴读
-                        </button>}
-                    </div>}
-                  </div>
-                )}
+                    </div>
+                  )}
 
-                {markdown && (
-                  <div className="tr-ai-report">
-                    <MarkdownView
-                      content={markdown}
-                      allowRemoteImages={false}
-                      onPassageClick={handlePassageClick}
-                    />
-                    {!streaming && (reportModel || reportCreatedAt) && (
-                      <footer className="tr-provenance v5-tabular">
-                        已缓存复用 · {reportModel || "默认模型"}
-                        {reportCreatedAt ? ` · ${new Date(reportCreatedAt).toLocaleString("zh-CN")}` : ""}
-                      </footer>
-                    )}
-                  </div>
-                )}
-
-                {(chatMessages.length > 0 || chatStreaming) && (
-                  <section className="tr-followup-list" aria-label="追问记录">
-                    <header className="tr-followup-head">
-                      <span>深入追问</span>
-                      {chatMessages.length > 0 && !chatStreaming && (
-                        <button type="button" className="tr-clear-btn" onClick={() => void clearChat()}>
-                          <Trash2 size={12} aria-hidden="true" /> 清空
-                        </button>
+                  {!markdown && !streaming && (
+                    <div className="tr-empty-ai">
+                      {source.needsDownload ? (
+                        <>
+                          <p>下载 PDF 原件后即可开始伴读。</p>
+                          <button type="button" className="v5-btn" onClick={showSource}>查看下载入口</button>
+                        </>
+                      ) : models.length ? (
+                        <>
+                          <p>{source.busy ? "原文正在准备。" : !canStart && !chatStreaming
+                            ? "可在原文栏提取或粘贴正文。"
+                            : "开始后按所选模型用量计费。"}</p>
+                          <button type="button" className="v5-btn primary" disabled={!canStart} onClick={() => void startReadingStream(false)}>
+                            <BookOpen size={14} aria-hidden="true" /> {ws.source?.coverage === "excerpt" && !ws.attachment.has_attachment
+                              ? "基于摘要开始内置伴读" : "开始内置伴读"}
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <p>{modelStatus === "loading" ? "正在读取模型配置…" : "启用适用的模型后即可开始内置伴读。"}</p>
+                          <a className="v5-btn" href={modelSetupUrl} target="_blank" rel="noreferrer">配置内置模型</a>
+                        </>
                       )}
-                    </header>
-                    {chatMessages.map((m) => (
-                      <div key={m.id} className={`tr-bubble ${m.role}`}>
-                        <div className="tr-bubble-meta">
-                          <span>{m.role === "user" ? "我" : m.model || "伴读 AI"}</span>
-                          {m.duration_ms > 0 && <small>{(m.duration_ms / 1000).toFixed(1)}s</small>}
-                        </div>
-                        <MarkdownView
-                          content={m.content}
-                          compact
-                          allowRemoteImages={false}
-                          onPassageClick={handlePassageClick}
-                        />
-                        {targetType !== "candidate" && m.role === "assistant" && (
-                          <button
-                            type="button"
-                            className="v5-btn tr-followup-save"
-                            disabled={noteBusy || savedFollowups[m.id]}
-                            onClick={() => void saveReadingNote("internal", m)}
-                          >
-                            {savedFollowups[m.id] ? <Check size={12} aria-hidden="true" /> : <BookmarkPlus size={12} aria-hidden="true" />}
-                            {savedFollowups[m.id] ? "已存笔记" : "存为精读笔记"}
+                    </div>
+                  )}
+
+                  {markdown && (
+                    <div className="tr-ai-report">
+                      <MarkdownView
+                        content={markdown}
+                        allowRemoteImages={false}
+                        onPassageClick={handlePassageClick}
+                      />
+                      {!streaming && reportCreatedAt && (
+                        <footer className="tr-provenance v5-tabular">
+                          已保存 · {reportModel || "默认模型"} · {new Date(reportCreatedAt).toLocaleString("zh-CN")}
+                          {reportLanguage && reportLanguage !== ws.report.language
+                            ? ` · 报告语言 ${reportLanguage === "source" ? "原文语言" : reportLanguage}` : ""}
+                        </footer>
+                      )}
+                    </div>
+                  )}
+
+                  {(chatMessages.length > 0 || chatStreaming) && (
+                    <section className="tr-followup-list" aria-label="追问记录">
+                      <header className="tr-followup-head">
+                        <span>深入追问</span>
+                        {chatMessages.length > 0 && !chatStreaming && (
+                          <button type="button" className="tr-clear-btn" onClick={() => void clearChat()}>
+                            <Trash2 size={12} aria-hidden="true" /> 清空
                           </button>
                         )}
-                      </div>
-                    ))}
-                    {chatStreaming && (
-                      <>
-                        {chatStreamingUser && (
-                          <div className="tr-bubble user">
-                            <div className="tr-bubble-meta"><span>我</span></div>
-                            <p style={{ margin: 0 }}>{chatStreamingUser}</p>
+                      </header>
+                      {chatMessages.map((m) => (
+                        <div key={m.id} className={`tr-bubble ${m.role}`}>
+                          <div className="tr-bubble-meta">
+                            <span>{m.role === "user" ? "我" : m.model || "伴读 AI"}</span>
+                            {m.duration_ms > 0 && <small>{(m.duration_ms / 1000).toFixed(1)}s</small>}
                           </div>
-                        )}
-                        <div className="tr-bubble assistant">
-                          <div className="tr-bubble-meta"><span>伴读 AI · 输出中…</span></div>
                           <MarkdownView
-                            content={chatStreamingReply || "…"}
+                            content={m.content}
                             compact
                             allowRemoteImages={false}
                             onPassageClick={handlePassageClick}
                           />
+                          {targetType !== "candidate" && m.role === "assistant" && (
+                            <button
+                              type="button"
+                              className="v5-btn tr-followup-save"
+                              disabled={noteBusy || savedFollowups[m.id]}
+                              onClick={() => void saveReadingNote("internal", m)}
+                            >
+                              {savedFollowups[m.id] ? <Check size={12} aria-hidden="true" /> : <BookmarkPlus size={12} aria-hidden="true" />}
+                              {savedFollowups[m.id] ? "已存笔记" : "存为精读笔记"}
+                            </button>
+                          )}
                         </div>
-                      </>
-                    )}
-                  </section>
-                )}
-              </div>
-
-              <div className="tr-ai-footer">
-                <div className="tr-preset-row">
-                  {READER_FOLLOWUP_PRESETS.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      className="tr-preset-chip"
-                      disabled={chatStreaming || models.length === 0}
-                      onClick={() => askFollowUp({ preset: p.id })}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
-                </div>
-                <form className="tr-composer" onSubmit={handleChatSubmit}>
-                  <textarea
-                    rows={1}
-                    value={chatInput}
-                    onChange={(e) => setChatInput(e.target.value)}
-                    onKeyDown={handleChatKeyDown}
-                    placeholder="针对这篇继续追问细节、公式或工程权衡…（Enter 发送）"
-                    disabled={models.length === 0}
-                  />
-                  {chatStreaming ? (
-                    <button
-                      type="button"
-                      className="tr-send-btn stop"
-                      onClick={stopChat}
-                      aria-label="停止追问输出"
-                      title="停止"
-                    >
-                      <Square size={13} aria-hidden="true" />
-                    </button>
-                  ) : (
-                    <button
-                      type="submit"
-                      className="tr-send-btn"
-                      disabled={!chatInput.trim() || models.length === 0}
-                      aria-label="发送追问"
-                      title="发送"
-                    >
-                      <ArrowUp size={15} aria-hidden="true" />
-                    </button>
+                      ))}
+                      {chatStreaming && (
+                        <>
+                          {chatStreamingUser && (
+                            <div className="tr-bubble user">
+                              <div className="tr-bubble-meta"><span>我</span></div>
+                              <p style={{ margin: 0 }}>{chatStreamingUser}</p>
+                            </div>
+                          )}
+                          <div className="tr-bubble assistant">
+                            <div className="tr-bubble-meta"><span>伴读 AI · 输出中…</span></div>
+                            <MarkdownView
+                              content={chatStreamingReply || "…"}
+                              compact
+                              allowRemoteImages={false}
+                              onPassageClick={handlePassageClick}
+                            />
+                          </div>
+                        </>
+                      )}
+                    </section>
                   )}
-                </form>
-              </div>
-            </section>
+                </div>
+
+                <div className="tr-ai-footer">
+                  <div className="tr-preset-row">
+                    {chatPresets.filter((p) => p.followup !== false).map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className="tr-preset-chip"
+                        disabled={chatStreaming || !canAsk}
+                        onClick={() => askFollowUp({ preset: p.id })}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                  <form className="tr-composer" onSubmit={handleChatSubmit}>
+                    <textarea
+                      rows={1}
+                      value={chatInput}
+                      onChange={(e) => setChatInput(e.target.value)}
+                      onKeyDown={handleChatKeyDown}
+                      placeholder="针对这篇继续追问细节、公式或工程权衡…（Enter 发送）"
+                      disabled={!canAsk}
+                    />
+                    {chatStreaming ? (
+                      <button
+                        type="button"
+                        className="tr-send-btn stop"
+                        onClick={stopChat}
+                        aria-label="停止追问输出"
+                        title="停止"
+                      >
+                        <Square size={13} aria-hidden="true" />
+                      </button>
+                    ) : (
+                      <button
+                        type="submit"
+                        className="tr-send-btn"
+                        disabled={!chatInput.trim() || !canAsk}
+                        aria-label="发送追问"
+                        title="发送"
+                      >
+                        <ArrowUp size={15} aria-hidden="true" />
+                      </button>
+                    )}
+                  </form>
+                </div>
+              </section>
             )}
           </div>
         )}
@@ -1533,40 +1275,40 @@ function TechnicalReadingWorkbench({
 }
 
 export function TechnicalReadingAction({
-  targetType, targetId, modelUid, onSavedNote, onEvaluated, articles, onKept, className = "v5-btn soft",
+  targetType, targetId, modelUid, onSavedNote, onEvaluated, articles, onKept, className = "v5-btn soft", label = "AI 伴读",
 }: Target & {
   articles?: ReadingArticle[];
   onKept?: (itemId: string) => void;
   className?: string;
+  label?: string;
 }) {
-  const [active, setActive] = useState<{ id: string; mode: ReadingMode } | null>(null);
+  const [activeId, setActiveId] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const close = useCallback(() => {
-    setActive(null);
+    setActiveId(null);
     triggerRef.current?.focus({ preventScroll: true });
   }, []);
   return (
     <>
       <button ref={triggerRef} type="button" className={className} aria-haspopup="dialog"
-        aria-label={articles && articles.length > 1 ? `AI 伴读，${articles.length} 篇来源` : "AI 伴读"}
-        title="打开 AI 伴读"
-        onClick={() => setActive({ id: targetId, mode: "choose" })}
+        aria-label={articles && articles.length > 1 ? `${label}，${articles.length} 篇来源` : label}
+        title={label}
+        onClick={() => setActiveId(targetId)}
       >
-        <BookOpen size={14} aria-hidden="true" /> <span className="tr-entry-label">AI 伴读</span>
+        <BookOpen size={14} aria-hidden="true" /> <span className="tr-entry-label">{label}</span>
         {articles && articles.length > 1 && <span className="tr-source-count">{articles.length} 篇</span>}
       </button>
-      {active &&
+      {activeId &&
         createPortal(
           <TechnicalReadingWorkbench
-            key={active.id}
+            key={`${targetType}:${activeId}`}
             targetType={targetType}
-            targetId={active.id}
+            targetId={activeId}
             initialModelUid={modelUid}
-            initialMode={active.mode}
             articles={articles}
-            onArticleChange={(id, mode) => setActive({ id, mode })}
+            onArticleChange={setActiveId}
             onSavedNote={onSavedNote}
-            onEvaluated={active.id === targetId ? onEvaluated : undefined}
+            onEvaluated={activeId === targetId ? onEvaluated : undefined}
             onKept={onKept}
             onClose={close}
           />,

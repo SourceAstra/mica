@@ -7,7 +7,7 @@ parent = "engineering"
 aliases = ["机器人", "具身智能", "自动驾驶", "机器人学"]
 keywords = ["VLA", "Sim2Real", "manipulation", "humanoid", "LiDAR"]
 exclude_keywords = ["买车优惠", "试驾软文", "车展八卦"]
-description = "机器人学与具身智能：arXiv cs.RO 论文流与 IEEE Spectrum 工程报道。"
+description = "机器人感知、操作、导航、控制和具身系统的实际验证。"
 
 [[domain.sources]]
 id = "arxiv-cs-ro"
@@ -17,7 +17,7 @@ adapter = "academic_arxiv"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = ["humanoid", "VLA", "manipulation", "sim2real"]
+tags = ["humanoid", "VLA", "manipulation", "sim2real"]
 reason = "机器人方向课题级一手入口"
 
 [[domain.sources]]
@@ -28,7 +28,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "news"
 tier = "authority"
-keywords = ["robot", "actuator", "sensor"]
+tags = ["robot", "actuator", "sensor"]
 reason = "IEEE 官方工程视角的机器人进展报道"
 
 [[domain]]
@@ -38,7 +38,18 @@ parent = "engineering"
 aliases = ["新能源", "储能", "电池", "固态电池", "光伏"]
 keywords = ["Solid-state Battery", "BMS", "LFP", "PV", "hydrogen"]
 exclude_keywords = ["股价涨停", "买车优惠"]
-description = "电池、储能与新能源：arXiv 应用物理类目论文流与 Nature Energy。"
+description = "新能源、电化学储能、器件寿命和储能系统集成。"
+
+[[domain.sources]]
+id = "openalex-energy-storage"
+title = "OpenAlex 新能源与固态电池论文流"
+url = "https://api.openalex.org/works?search=solid-state+battery+OR+lithium+electrolyte+OR+photovoltaic+OR+energy+storage&filter=is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["solid-state battery", "energy storage", "photovoltaic"]
+reason = "OpenAlex 储能电池与光伏技术课题级一手研究流"
 
 [[domain.sources]]
 id = "rss-app-ph"
@@ -48,7 +59,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = ["battery", "photovoltaic", "fuel cell"]
+tags = ["battery", "photovoltaic", "fuel cell"]
 reason = "应用物理类目（含电池/光伏材料）官方论文流，课题级一手入口"
 
 [[domain.sources]]
@@ -59,5 +70,25 @@ adapter = "rss"
 interval_hours = 24
 kind = "journal_toc"
 tier = "primary"
-keywords = []
+tags = []
 reason = "能源研究顶刊的一手目录"
+
+[[domain]]
+id = "control_automation"
+name = "控制与自动化"
+parent = "engineering"
+aliases = ["控制理论", "自动化", "控制系统", "电力系统", "智能电网"]
+keywords = ["MPC", "stability", "power grid", "optimal control", "PID"]
+exclude_keywords = ["卖课", "营销广告", "标题党"]
+description = "系统辨识、稳定性、最优与鲁棒控制、自动化系统。"
+
+[[domain.sources]]
+id = "arxiv-eess-sy"
+title = "arXiv eess.SY 论文流"
+url = "https://rss.arxiv.org/rss/eess.SY"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+tags = ["MPC", "stability", "power grid"]
+reason = "控制与自动化方向课题级一手预印本入口"

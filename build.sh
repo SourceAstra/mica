@@ -11,10 +11,15 @@ TARGET="all"
 SKIP_FRONTEND=false
 OFFLINE=false
 NATIVE=false
+PROTECT=false
+if [[ "${MICA_PROTECT:-}" == "1" || "${MICA_PROTECT:-}" == "true" ]]; then
+    PROTECT=true
+fi
+CYTHON_JOBS="${MICA_CYTHON_JOBS:-}"
 
 usage() {
     cat <<'EOF'
-用法: ./build.sh [all|linux|win32|macos] [--skip-frontend] [--offline] [--native]
+用法: ./build.sh [all|linux|win32|macos] [--skip-frontend] [--offline] [--native] [--protect]
 
 参数说明:
   all              生成 linux / win32 / macos 三个平台的安装包（默认）
@@ -27,6 +32,10 @@ usage() {
   --native         若当前环境已安装 PyInstaller，额外构建当前宿主 OS 原生免 Python 应用
                    （PyInstaller 不支持交叉编译：Windows .exe 必须在 Windows 上
                     用 Git Bash 运行 ./build.sh --native 构建）
+  --protect        使用 Cython 3+ 将后端核心 .py 编译为宿主平台原生二进制扩展（Windows .pyd /
+                   Linux & macOS .so）并移除对应 .py 源码；不支持跨 OS 编译（Windows .pyd
+                   需在 Windows 本机或 GitHub Actions windows-latest 上构建）；失败时中止构建，
+                   绝不静默回退明文；也可通过 MICA_PROTECT=1 开启，MICA_CYTHON_JOBS 指定并行度
   -h, --help       显示本帮助信息
 EOF
 }
@@ -37,6 +46,7 @@ for arg in "$@"; do
         --skip-frontend) SKIP_FRONTEND=true ;;
         --offline) OFFLINE=true ;;
         --native) NATIVE=true ;;
+        --protect) PROTECT=true ;;
         -h|--help)
             usage
             exit 0
@@ -49,18 +59,62 @@ for arg in "$@"; do
     esac
 done
 
-PYTHON_BIN="$(command -v python3 || command -v python || true)"
+PYTHON_BIN="${MICA_PYTHON:-}"
 if [[ -z "$PYTHON_BIN" ]]; then
-    printf '错误: 未找到 python3 / python。\n' >&2
+    for cand in python3 python; do
+        if command -v "$cand" >/dev/null 2>&1 \
+            && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' >/dev/null 2>&1; then
+            PYTHON_BIN="$(command -v "$cand")"
+            break
+        fi
+    done
+fi
+if [[ -z "$PYTHON_BIN" ]]; then
+    for cand in python3 python; do
+        if command -v "$cand" >/dev/null 2>&1 \
+            && "$cand" -c 'import sys' >/dev/null 2>&1; then
+            PYTHON_BIN="$(command -v "$cand")"
+            break
+        fi
+    done
+fi
+if [[ -z "$PYTHON_BIN" ]]; then
+    printf '错误: 未找到可用的 python3 / python（建议使用 Python 3.12+）。\n' >&2
     exit 1
 fi
 
-VERSION="$("$PYTHON_BIN" -c '
-import re, pathlib
-text = pathlib.Path("'"$BACKEND_DIR/mica/__init__.py"'").read_text("utf-8")
+# pip 预装走独立引导 venv：宿主环境里的 semgrep / notebooklm-py 等包会被 pip 的
+# 装后冲突扫描误判成「target 新包破坏了宿主依赖」（--ignore-installed 也压不住，
+# 该扫描按解释器 sys.path 找已装发行版）。干净解释器下 pip 只校验 target 自身，
+# 日志不再刷 ERROR；venv 缓存在 dist/.cache 复用。
+ensure_build_pip() {
+    local venv_dir="$DIST_DIR/.cache/pip-bootstrap-venv"
+    if [[ ! -x "$venv_dir/bin/python" && ! -x "$venv_dir/Scripts/python.exe" ]]; then
+        mkdir -p "$venv_dir"
+        if ! "$PYTHON_BIN" -m venv "$venv_dir"; then
+            printf '  [提示] 引导 venv 创建失败，回退宿主 Python（日志可能刷依赖冲突误报）。\n' >&2
+            PIP_BIN="$PYTHON_BIN"
+            return
+        fi
+        "$venv_dir/bin/python" -m pip install --quiet --upgrade pip >/dev/null 2>&1 \
+            || "$venv_dir/Scripts/python.exe" -m pip install --quiet --upgrade pip >/dev/null 2>&1 || true
+    fi
+    if [[ -x "$venv_dir/bin/python" ]]; then
+        PIP_BIN="$venv_dir/bin/python"
+    elif [[ -x "$venv_dir/Scripts/python.exe" ]]; then
+        PIP_BIN="$venv_dir/Scripts/python.exe"
+    else
+        PIP_BIN="$PYTHON_BIN"
+    fi
+}
+
+VERSION="$("$PYTHON_BIN" - "$BACKEND_DIR/mica/__init__.py" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text("utf-8")
 m = re.search(r"""__version__\s*=\s*["\x27]([^"\x27]+)["\x27]""", text)
 print(m.group(1) if m else "0.1.0")
-')"
+PY
+)"
 
 build_frontend() {
     if [[ "$SKIP_FRONTEND" == true ]]; then
@@ -89,10 +143,122 @@ build_frontend() {
     fi
 }
 
+detect_host_os() {
+    local raw
+    raw="$(uname -s | tr '[:upper:]' '[:lower:]')"
+    case "$raw" in
+        mingw*|msys*|cygwin*) printf 'win32\n' ;;
+        darwin*) printf 'macos\n' ;;
+        linux*) printf 'linux\n' ;;
+        *) printf '%s\n' "$raw" ;;
+    esac
+}
+
+to_native_path() {
+    local p="$1"
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -w "$p"
+    else
+        printf '%s\n' "$p"
+    fi
+}
+
+check_cython_prereqs() {
+    local host_os
+    host_os="$(detect_host_os)"
+
+    if [[ "$TARGET" == "all" ]]; then
+        cat >&2 <<EOF
+错误: --protect（Cython 原生扩展编译）不支持一次性跨 OS 构建 all。
+当前宿主平台为: ${host_os}
+请显式指定当前宿主平台目标，例如:
+  ./build.sh ${host_os} --protect
+如需构建受保护的 Windows (.pyd) 安装包，请使用 GitHub Actions (.github/workflows/build-win32.yml)
+或在 Windows Git Bash 下运行 ./build.sh win32 --protect。
+EOF
+        exit 1
+    fi
+
+    if [[ "$TARGET" != "$host_os" ]]; then
+        cat >&2 <<EOF
+错误: --protect（Cython 原生扩展编译）生成的二进制与操作系统及 ABI 严格绑定，不支持交叉编译。
+当前宿主平台为 ${host_os}，无法构建受保护的 ${TARGET} 安装包。
+解决方式:
+  - 构建 Windows (.pyd) 保护包：触发 GitHub Actions 工作流 (.github/workflows/build-win32.yml)，
+    或在 Windows 机器安装 Visual C++ Build Tools 后用 Git Bash 执行 ./build.sh win32 --protect；
+  - 构建当前宿主平台 (${host_os}) 保护包：执行 ./build.sh ${host_os} --protect。
+EOF
+        exit 1
+    fi
+
+    if [[ "$TARGET" == "win32" ]]; then
+        local expected_mm="${PY_EMBED_VERSION%.*}"
+        if ! "$PYTHON_BIN" - "$expected_mm" <<'PY'
+import sys
+expected = sys.argv[1]
+actual = f"{sys.version_info.major}.{sys.version_info.minor}"
+if actual != expected:
+    sys.stderr.write(
+        f"错误: Cython 编译出的 .pyd 扩展与 Python 主次版本严格绑定；win32 内嵌运行时为 {expected}，"
+        f"当前构建机 Python 为 {actual}，请切换至 Python {expected} 后再执行 --protect。\n"
+    )
+    sys.exit(1)
+PY
+        then
+            exit 1
+        fi
+    fi
+
+    if ! "$PYTHON_BIN" - <<'PY'
+import sys
+try:
+    import Cython
+except ImportError:
+    sys.stderr.write('错误: 未安装 Cython。请先执行: pip install --upgrade "cython>=3.0.11" setuptools wheel\n')
+    sys.exit(1)
+major = int(str(getattr(Cython, "__version__", "0")).split(".", 1)[0] or 0)
+if major < 3:
+    sys.stderr.write(f"错误: 需要 Cython 3+ 版本，当前为 {getattr(Cython, '__version__', 'unknown')}。\n")
+    sys.exit(1)
+try:
+    import setuptools  # noqa: F401
+except ImportError:
+    sys.stderr.write('错误: 未安装 setuptools。请先执行: pip install --upgrade "cython>=3.0.11" setuptools wheel\n')
+    sys.exit(1)
+PY
+    then
+        exit 1
+    fi
+}
+
+protect_backend_cython() {
+    local dest_backend="$1"
+    local -a cmd=("$PYTHON_BIN" "$BACKEND_DIR/build_cython.py" --src "$BACKEND_DIR" --dst "$dest_backend")
+    if [[ -n "$CYTHON_JOBS" ]]; then
+        cmd+=(--jobs "$CYTHON_JOBS")
+    fi
+    printf '  -> 使用 Cython 编译保护后端核心模块（宿主=%s）...\n' "$(detect_host_os)"
+    if ! "${cmd[@]}"; then
+        cat >&2 <<'EOF'
+错误: Cython 编译保护失败，已中止构建（拒绝静默回退明文源码）。
+排查建议:
+  1. Windows 下确认已安装 Microsoft C++ Build Tools (MSVC) 与 Python 3.12；
+  2. Linux 下确认已安装 gcc / python3-dev；macOS 下确认已安装 Xcode Command Line Tools；
+  3. 确认已安装依赖: pip install --upgrade "cython>=3.0.11" setuptools wheel。
+EOF
+        exit 1
+    fi
+}
+
 copy_app_payload() {
     local dest="$1"
+    local platform_key="${2:-}"
     mkdir -p "$dest/app/backend" "$dest/app/frontend"
-    "$PYTHON_BIN" - "$BACKEND_DIR" "$dest/app/backend" <<'PY'
+    if [[ "$PROTECT" == true ]]; then
+        protect_backend_cython "$dest/app/backend"
+    else
+        printf '  [提示] 未启用 --protect，当前打包包含明文 Python 源码（仅适合开发调试；正式发版请加 --protect）。\n'
+        "$PYTHON_BIN" - "$BACKEND_DIR" "$dest/app/backend" <<'PY'
 import shutil, sys
 from pathlib import Path
 
@@ -103,6 +269,7 @@ ignore = shutil.ignore_patterns(
 )
 shutil.copytree(src, dst, ignore=ignore, dirs_exist_ok=True)
 PY
+    fi
     cp -R "$FRONTEND_DIST" "$dest/app/frontend/build"
     [[ -f "$MICA_ROOT/LICENSE" ]] && cp "$MICA_ROOT/LICENSE" "$dest/LICENSE"
     [[ -f "$MICA_ROOT/README.md" ]] && cp "$MICA_ROOT/README.md" "$dest/README.md"
@@ -123,7 +290,7 @@ download_wheels() {
     local -a plat_args=()
     case "$platform_key" in
         win32)
-            pkgs+=("tzdata" "pywebview" "PyMuPDF")
+            pkgs+=("tzdata" "PyMuPDF")
             plat_args=(--platform win_amd64 --python-version 3.12 --only-binary=:all:)
             ;;
         linux)
@@ -134,7 +301,7 @@ download_wheels() {
             ;;
     esac
     printf '  -> 尝试预下载 %s wheels（失败将自动降级为目标机在线安装）...\n' "$platform_key"
-    if ! "$PYTHON_BIN" -m pip download --quiet --dest "$wheel_dir" "${plat_args[@]}" "${pkgs[@]}" 2>/dev/null; then
+    if ! "$PYTHON_BIN" -m pip download --quiet --dest "$wheel_dir" --find-links "$wheel_dir" "${plat_args[@]}" "${pkgs[@]}" 2>/dev/null; then
         rm -rf "$wheel_dir"
         printf '  [提示] %s 预下载未完全成功，已转为安装时联网获取依赖。\n' "$platform_key"
     fi
@@ -161,23 +328,36 @@ PY_EMBED_VERSION="3.12.10"
 # 与 zip 便携版并存；无签名证书，SmartScreen 会提示「仍要运行」，与 HopMio 等未签名安装器一致。
 build_win_installer() {
     local stage_root="$1" pkg_name="$2"
-    command -v makensis >/dev/null 2>&1 || {
-        printf '  [提示] 未安装 makensis（apt install nsis），跳过 Setup.exe，仅产出 zip 便携版。\n'
+    local makensis_bin=""
+    if command -v makensis >/dev/null 2>&1; then
+        makensis_bin="$(command -v makensis)"
+    elif [[ -x "/c/Program Files (x86)/NSIS/makensis.exe" ]]; then
+        makensis_bin="/c/Program Files (x86)/NSIS/makensis.exe"
+    elif [[ -x "/c/Program Files/NSIS/makensis.exe" ]]; then
+        makensis_bin="/c/Program Files/NSIS/makensis.exe"
+    else
+        printf '  [提示] 未安装 makensis（apt install nsis 或 Windows NSIS），跳过 Setup.exe，仅产出 zip 便携版。\n'
         return 0
-    }
+    fi
     local out_exe="$DIST_DIR/Mica-Setup-${VERSION}-x64.exe"
     local nsi="$stage_root/mica-setup.nsi"
     local icon="$MICA_ROOT/docs/assets/mica.ico"
+    local nsi_icon nsi_out_exe nsi_pkg_dir nsi_stage_dir nsi_path
+    nsi_icon="$(to_native_path "$icon")"
+    nsi_out_exe="$(to_native_path "$out_exe")"
+    nsi_pkg_dir="$(to_native_path "$stage_root/$pkg_name")"
+    nsi_stage_dir="$(to_native_path "$stage_root")"
+    nsi_path="$(to_native_path "$nsi")"
     cat >"$nsi" <<NSI
 Unicode true
 !include "MUI2.nsh"
 
 ; 图标必须用 MUI_ICON/MUI_UNICON 定义：裸 Icon 指令会在 MUI_LANGUAGE 插入时
 ; 被 MUI2 的默认图标（MUI_ICON 未定义时回退 modern-install.ico）覆盖。
-!define MUI_ICON "$icon"
-!define MUI_UNICON "$icon"
+!define MUI_ICON "$nsi_icon"
+!define MUI_UNICON "$nsi_icon"
 Name "Mica"
-OutFile "$out_exe"
+OutFile "$nsi_out_exe"
 InstallDir "\$LOCALAPPDATA\\Mica"
 InstallDirRegKey HKCU "Software\\Mica" "InstallDir"
 RequestExecutionLevel user
@@ -186,7 +366,10 @@ ManifestDPIAware true
 SpaceTexts none
 ShowInstDetails show
 
-!define MUI_FINISHPAGE_RUN "\$INSTDIR\\Mica.bat"
+Var MicaLauncher
+Var MicaLaunchArgs
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchMica
 !define MUI_FINISHPAGE_RUN_TEXT "安装完成后立即启动 Mica"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -202,19 +385,29 @@ Function .onInit
     StrCpy \$INSTDIR \$R0
 FunctionEnd
 
+Function LaunchMica
+  ExecShell "" "\$SMPROGRAMS\\Mica\\Mica.lnk"
+FunctionEnd
+
 Section "Mica"
   SetOutPath "\$INSTDIR"
   ; 升级=原地覆盖（File /r 只增改不删旧），绝不整目录清空——保 .data 万无一失
-  !cd "$stage_root/$pkg_name"
+  !cd "$nsi_pkg_dir"
   File /r *
-  !cd "$stage_root"
+  !cd "$nsi_stage_dir"
   WriteRegStr HKCU "Software\\Mica" "InstallDir" "\$INSTDIR"
   WriteUninstaller "\$INSTDIR\\Uninstall Mica.exe"
   SetOutPath "\$INSTDIR"
+  StrCpy \$MicaLauncher "\$INSTDIR\\runtime\\python\\pythonw.exe"
+  StrCpy \$MicaLaunchArgs "-m mica.__main__ --port 8961 --open --data-dir .data --frontend-dir app\\frontend\\build"
+  IfFileExists "\$MicaLauncher" create_mica_shortcuts
+    StrCpy \$MicaLauncher "\$INSTDIR\\Mica.bat"
+    StrCpy \$MicaLaunchArgs ""
+create_mica_shortcuts:
   CreateDirectory "\$SMPROGRAMS\\Mica"
-  CreateShortCut "\$SMPROGRAMS\\Mica\\Mica.lnk" "\$INSTDIR\\Mica.bat" "" "\$INSTDIR\\mica.ico"
+  CreateShortCut "\$SMPROGRAMS\\Mica\\Mica.lnk" "\$MicaLauncher" "\$MicaLaunchArgs" "\$INSTDIR\\mica.ico"
   CreateShortCut "\$SMPROGRAMS\\Mica\\卸载 Mica.lnk" "\$INSTDIR\\Uninstall Mica.exe" "" "\$INSTDIR\\mica.ico"
-  CreateShortCut "\$DESKTOP\\Mica.lnk" "\$INSTDIR\\Mica.bat" "" "\$INSTDIR\\mica.ico"
+  CreateShortCut "\$DESKTOP\\Mica.lnk" "\$MicaLauncher" "\$MicaLaunchArgs" "\$INSTDIR\\mica.ico"
 SectionEnd
 
 Section "Uninstall"
@@ -229,7 +422,7 @@ Section "Uninstall"
 SectionEnd
 NSI
     printf '  -> 生成 Windows 安装器（NSIS/LZMA，约 1-3 分钟）...\n'
-    if makensis "$nsi" >"$stage_root/makensis.log" 2>&1; then
+    if "$makensis_bin" "$nsi_path" >"$stage_root/makensis.log" 2>&1; then
         printf '  -> 已生成 %s\n' "$out_exe"
         sha256sum "$out_exe" >"$out_exe.sha256"   # 发行校验和（同 HopMio release 惯例）
         printf '  -> SHA256 已写入 %s.sha256\n' "$(basename "$out_exe")"
@@ -298,25 +491,26 @@ PY
         printf '  [提示] 内嵌 Python 解压失败（缺 python.exe），回退为「目标机需 Python 3.12+」模式。\n'
         return 1
     fi
-    # ._pth 生效时 PYTHONPATH 被忽略：启用 site 并挂上 site-packages，
-    # 安装时再把 app/backend 写进 site-packages 的 .pth。
+    # ._pth 生效时 PYTHONPATH 被忽略，直接登记包内后端和依赖的相对路径。
     # 注意 embed 包内文件为 CRLF 行尾，sed 的 $ 锚点会失配，改用字节级替换。
     "$PYTHON_BIN" - "$runtime_root/python312._pth" <<'PY'
 import sys
 path = sys.argv[1]
 data = open(path, "rb").read()
 patched = data.replace(b"#import site", b"import site")
-if b"Lib/site-packages" not in patched:
-    patched = patched.rstrip(b"\r\n") + b"\r\nLib/site-packages\r\n"
+for entry in (b"../../app/backend", b"Lib/site-packages"):
+    if entry not in patched.splitlines():
+        patched = patched.rstrip(b"\r\n") + b"\r\n" + entry + b"\r\n"
 open(path, "wb").write(patched)
 PY
     printf '  -> 预装依赖到内嵌运行时（win_amd64 wheels，约 30MB）...\n'
+    ensure_build_pip
     local ok=false
     for attempt in 1 2 3; do
-        if "$PYTHON_BIN" -m pip install --target "$runtime_root/Lib/site-packages" \
+        if "$PIP_BIN" -m pip install --target "$runtime_root/Lib/site-packages" \
             --timeout 60 --retries 5 \
             --platform win_amd64 --python-version 3.12 --only-binary=:all: \
-            starlette uvicorn python-multipart httpx tzdata pywebview PyMuPDF; then
+            starlette uvicorn python-multipart httpx tzdata PyMuPDF; then
             ok=true
             break
         fi
@@ -365,7 +559,6 @@ copy /Y "%SRC_DIR%\Uninstall-Mica.bat" "%INSTALL_DIR%\Uninstall-Mica.bat" >nul
 echo [2/3] 复制内置 Python 运行时（目标机无需安装 Python）...
 if exist "%INSTALL_DIR%\runtime" rmdir /s /q "%INSTALL_DIR%\runtime"
 xcopy "%SRC_DIR%\runtime" "%INSTALL_DIR%\runtime\" /E /I /Y /Q >nul
-> "%INSTALL_DIR%\runtime\python\Lib\site-packages\_mica_app.pth" echo %INSTALL_DIR%\app\backend
 
 echo [3/3] 创建桌面与开始菜单快捷方式...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
@@ -480,7 +673,7 @@ if not exist "%APP_DIR%\logs" mkdir "%APP_DIR%\logs"
 
 "%VENV_PY%" -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:%PORT%/api/v1/health', timeout=1).read()" >nul 2>nul
 if not errorlevel 1 (
-    start "" "http://127.0.0.1:%PORT%/"
+    "%VENV_PY%" -m mica.browser "http://127.0.0.1:%PORT%/"
     exit /b 0
 )
 
@@ -567,6 +760,7 @@ VENV_PY="\$APP_HOME/.venv/bin/python"
 if [[ ! -x "\$VENV_PY" ]]; then
     VENV_PY="\$(command -v python3 || command -v python)"
 fi
+export PYTHONPATH="\$APP_HOME/app/backend\${PYTHONPATH:+:\$PYTHONPATH}"
 
 URL="http://127.0.0.1:\${PORT}"
 
@@ -575,11 +769,7 @@ is_healthy() {
 }
 
 open_browser() {
-    if command -v open >/dev/null 2>&1; then
-        open "\$URL/" >/dev/null 2>&1 || true
-    elif command -v xdg-open >/dev/null 2>&1; then
-        xdg-open "\$URL/" >/dev/null 2>&1 || true
-    fi
+    "\$VENV_PY" -m mica.browser "\$URL/" >/dev/null 2>&1 || true
 }
 
 stop_mica() {
@@ -625,7 +815,6 @@ case "\$ACTION" in
         mkdir -p "\$DATA_DIR" "\$LOG_DIR"
         export MICA_DATA_DIR="\$DATA_DIR"
         export MICA_FRONTEND_DIR="\$FRONTEND_DIR"
-        export PYTHONPATH="\$APP_HOME/app/backend\${PYTHONPATH:+:\$PYTHONPATH}"
         nohup "\$VENV_PY" -m mica --host 127.0.0.1 --port "\$PORT" --open >"\$LOG_FILE" 2>&1 &
         echo \$! >"\$PID_FILE"
         for _ in \$(seq 1 20); do
@@ -812,7 +1001,7 @@ package_platform() {
     mkdir -p "$stage"
 
     printf '==> 打包 %s (%s)...\n' "$platform_key" "$pkg_name"
-    copy_app_payload "$stage"
+    copy_app_payload "$stage" "$platform_key"
 
     case "$platform_key" in
         win32)
@@ -863,17 +1052,15 @@ PY
 }
 
 build_native() {
+    if [[ "$PROTECT" == true ]]; then
+        printf '  [提示] --protect 仅作用于发行安装包（zip / Setup.exe / tar.gz）；--native（PyInstaller）仍直接打包源码。\n'
+    fi
     if ! "$PYTHON_BIN" -m PyInstaller --version >/dev/null 2>&1; then
         printf '[提示] 当前环境未安装 PyInstaller，跳过 --native 原生二进制打包（可执行 pip install pyinstaller 后重试）。\n'
         return
     fi
     local host_os
-    host_os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-    case "$host_os" in
-        mingw*|msys*|cygwin*) host_os="win32" ;;
-        darwin*) host_os="macos" ;;
-        linux*) host_os="linux" ;;
-    esac
+    host_os="$(detect_host_os)"
     local native_dir="$DIST_DIR/native"
     local work_dir="$native_dir/.work"
     mkdir -p "$native_dir" "$work_dir"
@@ -903,6 +1090,9 @@ build_native() {
 }
 
 mkdir -p "$DIST_DIR"
+if [[ "$PROTECT" == true ]]; then
+    check_cython_prereqs
+fi
 build_frontend
 
 case "$TARGET" in

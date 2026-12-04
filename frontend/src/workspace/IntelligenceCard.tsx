@@ -1,11 +1,20 @@
 import { useEffect, useState } from "react";
-import { ArrowUpRight, Bookmark, Check, ChevronDown, FilterX, Sparkles } from "lucide-react";
-import { EvaluationBadge } from "./EvaluationBadge";
+import { ArrowUpRight, Bookmark, Check, ChevronDown, FilterX, Sparkles, Target } from "lucide-react";
+import { message } from "./api";
+import {
+  normalizeUnifiedVerdict,
+  SignalFeedbackBar,
+  submitUnifiedFeedback,
+  restoreUnifiedFeedback,
+  UNIFIED_VERDICT_LABELS,
+} from "./EvaluationBadge";
+import type { EvaluateResponse } from "./EvaluationBadge";
+import { LearningEvidence } from "./LearningEvidence";
 import { TechnicalReadingAction } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
 import { adapterLabels, discoveryDate, formatPublishedDate } from "./discoveryDisplay";
 import { libraryLocation } from "./routes";
-import type { DiscoveryCandidate } from "./types";
+import type { DiscoveryCandidate, UnifiedFeedbackVerdict } from "./types";
 
 const evidenceLabels: Record<string, string> = {
   primary: "一手证据",
@@ -25,6 +34,8 @@ export function IntelligenceCard({
   onPaperKept,
   onOpenKnowledge,
   onOpenSignals,
+  onDismissed,
+  onFeedback,
 }: {
   entry: DiscoveryCandidate;
   timezone: string;
@@ -38,6 +49,8 @@ export function IntelligenceCard({
   onPaperKept: () => void;
   onOpenKnowledge?: (id: string) => void;
   onOpenSignals?: () => void;
+  onDismissed?: (entry: DiscoveryCandidate, effect: string, tasteRevision?: number) => void;
+  onFeedback?: (verdict: string, effect: string, tasteRevision?: number) => void;
 }) {
   const brief = entry.brief;
   const title = brief?.title || entry.title;
@@ -67,22 +80,65 @@ export function IntelligenceCard({
   const signal = entry.signal;
   const published = formatPublishedDate(entry.published_at, timezone);
   const [evalState, setEvalState] = useState(entry.evaluation ?? null);
+  const [verdict, setVerdict] = useState(entry.user_verdict ?? null);
+  const [fbBusy, setFbBusy] = useState(false);
+  const [localError, setLocalError] = useState("");
 
   useEffect(() => {
     setEvalState(entry.evaluation ?? null);
   }, [entry.evaluation, entry.id]);
 
+  useEffect(() => {
+    setVerdict(entry.user_verdict ?? null);
+  }, [entry.user_verdict, entry.id]);
+
+  const activeVerdict = normalizeUnifiedVerdict(verdict, evalState);
+  const isMutedFeedback = activeVerdict === "known" || activeVerdict === "too_shallow";
+  const isHighValue = activeVerdict === "high_value";
+
+  const handleFeedback = async (next: UnifiedFeedbackVerdict | null) => {
+    if (fbBusy || next === activeVerdict) return;
+    setFbBusy(true);
+    setLocalError("");
+    try {
+      const res = await (next ? submitUnifiedFeedback("candidate", entry.id, next)
+        : restoreUnifiedFeedback("candidate", entry.id));
+      setVerdict(next);
+      setEvalState(res.evaluation ?? null);
+      if (next === "irrelevant" && onDismissed) {
+        onDismissed(entry, res.effect, res.taste_revision ?? undefined);
+      } else if (onFeedback) {
+        onFeedback(next ? UNIFIED_VERDICT_LABELS[next] : "撤销评价", res.effect, res.taste_revision ?? undefined);
+      }
+    } catch (e) {
+      setLocalError(message(e));
+    } finally {
+      setFbBusy(false);
+    }
+  };
+
+  const handleEvaluated = (res: EvaluateResponse) => {
+    setEvalState(res.evaluation ?? null);
+    const nextVerdict = normalizeUnifiedVerdict(res.verdict, res.evaluation);
+    setVerdict(nextVerdict);
+    if (res.dismissed && onDismissed) {
+      onDismissed(entry, res.effect, res.taste_revision ?? undefined);
+    } else if (nextVerdict && onFeedback) {
+      onFeedback(UNIFIED_VERDICT_LABELS[nextVerdict], res.effect, res.taste_revision ?? undefined);
+    }
+  };
+
   return (
-    <article className={`intelligence-article stage-${stage}`}>
-      <h4 lang={language}>{title}</h4>
-      <div className="intelligence-stage-bar">
-        <div className="intelligence-stage-badges">
+    <article
+      className={`v5-signal intelligence-article stage-${stage}${isMutedFeedback ? " is-muted-feedback" : ""}${isHighValue ? " is-high-value" : ""}`}
+    >
+      <header className="v5-signal-head">
+        <h2 lang={language}>{title}</h2>
+        <div className="v5-signal-score-wrap">
           {stage === "unprocessed" && (
-            <>
-              <span className="stage-badge pending">
-                {substage === "needs_excerpt" ? "仅采集 · 待补原文摘录" : "仅采集 · 待 AI 筛选"}
-              </span>
-            </>
+            <span className="stage-badge pending">
+              {substage === "needs_excerpt" ? "仅采集 · 待补原文摘录" : "仅采集 · 待 AI 筛选"}
+            </span>
           )}
           {stage === "passed" && (
             <>
@@ -102,10 +158,10 @@ export function IntelligenceCard({
                     onClick={onOpenSignals}
                     title="在「AI 精选信号」视图中查看该信号簇"
                   >
-                    ◎ 已入信号探索 · {signal.tier} · {signal.score.toFixed(1)}分
+                    ◎ 探索信号 · {signal.score.toFixed(1)}分
                   </button>
                 ) : (
-                  <span className="stage-badge raw">已从信号流剔除</span>
+                  <span className="stage-badge raw">已标没兴趣</span>
                 )
               ) : (
                 <span className="stage-badge raw">已通过 · 待聚簇</span>
@@ -118,37 +174,30 @@ export function IntelligenceCard({
               {substage === "model_filtered" ? "AI 已过滤" : "规则降噪"}
             </span>
           )}
-          <EvaluationBadge
-            targetType="candidate"
-            targetId={entry.id}
-            visibility="public_source"
-            evaluation={evalState}
-            size="sm"
-            align="left"
-            onEvaluated={(res) => setEvalState(res.evaluation)}
-          />
         </div>
 
-        <div className="intelligence-article-meta">
-          <span>{entry.source_title}</span>
-          <span>{adapterLabels[entry.adapter]}</span>
+        <div className="v5-signal-meta">
           {showDomain && <span>{entry.domain}</span>}
+          {depth && <span className="v5-tabular">L{depth}</span>}
+          {evidenceLevel && evidenceLabels[evidenceLevel] && <span>{evidenceLabels[evidenceLevel]}</span>}
+          {topicBranch && <span>{topicBranch}</span>}
+          <span>{adapterLabels[entry.adapter]}</span>
           {published && (
-            <time dateTime={published.iso} title={`原文发表时间：${published.raw}`}>
-              发表 {published.label}
+            <time className="v5-tabular" dateTime={published.iso} title={`原文发表时间：${published.raw}`}>
+              发表于 {published.label}
             </time>
           )}
-          <time dateTime={entry.seen_at}>收录 {entry.collected_day}</time>
+          <time className="v5-tabular" dateTime={entry.seen_at}>收录于 {entry.collected_day}</time>
+          <a href={entry.url} target="_blank" rel="noreferrer" className="v5-signal-source" title="打开来源原文">
+            {entry.source_title} <ArrowUpRight size={12} aria-hidden="true" />
+          </a>
         </div>
-      </div>
+      </header>
 
       {stage === "unprocessed" && (
         <>
           {entry.excerpt ? (
-            <div className="intelligence-raw-excerpt">
-              <span className="intelligence-raw-tag">原始采集短摘（尚未经 AI 筛选）</span>
-              <p>{entry.excerpt}</p>
-            </div>
+            <p className="v5-signal-body">{entry.excerpt}</p>
           ) : (
             <p className="workspace-note">
               {substage === "needs_excerpt"
@@ -161,31 +210,18 @@ export function IntelligenceCard({
 
       {stage === "passed" && (
         <>
-          {(whyYou || depth || evidenceLevel === "primary" || topicBranch) && (
-            <div className="intelligence-why-you">
-              {whyYou && <span className="intelligence-why-text">匹配理由：{whyYou}</span>}
-              <div className="intelligence-why-tags v5-tabular">
-                {depth && <span className="v5-badge neutral">L{depth}</span>}
-                {evidenceLevel && evidenceLabels[evidenceLevel] && (
-                  <span className={`v5-badge ${evidenceLevel === "primary" ? "ok" : "neutral"}`}>
-                    {evidenceLabels[evidenceLevel]}
-                  </span>
-                )}
-                {topicBranch && <span className="v5-badge neutral">专题 · {topicBranch}</span>}
-              </div>
-            </div>
-          )}
           {brief && (
             <>
-              <div className="intelligence-byline">
-                <span className={brief.method === "model" ? "intelligence-method intelligence-method-model" : "intelligence-method"}>
-                  {brief.method === "model" ? "AI 摘要" : "来源摘录"}
-                </span>
-                {brief.topic && <span>{brief.topic}</span>}
-              </div>
-              <p className="intelligence-summary" lang={language}>{brief.core_claim || brief.summary}</p>
-              {brief.core_result && brief.core_result !== (brief.core_claim || brief.summary) && <p className="technical-reading-card-result" lang={language}><strong>核心结果</strong>{brief.core_result}</p>}
+              <p className="v5-signal-body" lang={language}>{brief.core_claim || brief.summary}</p>
+              {brief.core_result && brief.core_result !== (brief.core_claim || brief.summary) && (
+                <p className="technical-reading-card-result" lang={language}><strong>核心结果</strong>{brief.core_result}</p>
+              )}
             </>
+          )}
+          {whyYou && (
+            <div className="v5-signal-insights">
+              <p className="v5-signal-fit"><Target size={14} aria-hidden="true" /> {whyYou}</p>
+            </div>
           )}
         </>
       )}
@@ -197,7 +233,7 @@ export function IntelligenceCard({
             <span>{entry.reason || "未达到当前关注标准或规则阈值"}</span>
           </div>
           {entry.excerpt && (
-            <p className="intelligence-filtered-excerpt">{entry.excerpt}</p>
+            <p className="v5-signal-body">{entry.excerpt}</p>
           )}
         </>
       )}
@@ -220,47 +256,59 @@ export function IntelligenceCard({
         </div>
       )}
 
-      <footer className="intelligence-article-actions">
-        <TechnicalReadingAction
-          targetType="candidate"
-          targetId={entry.id}
-          onEvaluated={(res) => setEvalState(res.evaluation)}
-          onKept={onReadingKept}
-        />
-        <a href={entry.url} target="_blank" rel="noreferrer" className="intelligence-link">
-          阅读原文 <ArrowUpRight size={15} aria-hidden="true" />
-        </a>
+      {entry.taste_revision != null && <details className="mica-source-basis">
+        <summary>筛选画像 v{entry.taste_revision}</summary>
+        {entry.taste_effect?.direction_reason && <p className="workspace-note">{entry.taste_effect.direction_reason}</p>}
+        <LearningEvidence references={entry.taste_effect?.feedback_refs || []} />
+      </details>}
 
-        {entry.paper ? (
-          <DiscoveryPaperActions
-            key={entry.paper.candidate_id}
-            paper={entry.paper}
-            title={entry.title}
-            suggestedTopic={entry.domain}
-            onSaved={onPaperKept}
-            disabled={busy}
+      {localError && <p className="workspace-error" role="alert">{localError}</p>}
+
+      <footer className="v5-signal-foot">
+        <div className="v5-actions-left">
+          <TechnicalReadingAction
+            targetType="candidate"
+            targetId={entry.id}
+            onEvaluated={handleEvaluated}
+            onKept={onReadingKept}
           />
-        ) : keptItemId ? (
-          keptPageId && onOpenKnowledge ? (
-            <button
-              type="button"
-              className="v5-badge solid-mica"
-              onClick={() => onOpenKnowledge(keptPageId)}
-              style={{ cursor: "pointer" }}
-            >
-              <Check size={13} aria-hidden="true" /> 已收入智库 (L2)
-            </button>
+          {entry.paper ? (
+            <DiscoveryPaperActions
+              key={entry.paper.candidate_id}
+              paper={entry.paper}
+              title={entry.title}
+              suggestedTopic={entry.domain}
+              onSaved={onPaperKept}
+              disabled={busy || fbBusy}
+            />
+          ) : keptItemId ? (
+            keptPageId && onOpenKnowledge ? (
+              <button
+                type="button"
+                className="v5-btn soft"
+                onClick={() => onOpenKnowledge(keptPageId)}
+              >
+                <Check size={14} aria-hidden="true" /> 已收入智库
+              </button>
+            ) : (
+              <a href={libraryLocation("materials", keptItemId)} className="v5-btn soft">
+                <Check size={14} aria-hidden="true" /> 已收入智库
+              </a>
+            )
           ) : (
-            <a href={libraryLocation("materials", keptItemId)} className="v5-badge solid-mica">
-              <Check size={13} aria-hidden="true" /> 已收入智库 (L2)
-            </a>
-          )
-        ) : (
-          <button type="button" className="v5-btn soft" disabled={busy} onClick={onKeep}>
-            <Bookmark size={14} aria-hidden="true" />
-            {saving ? "锚定入库中…" : stage === "filtered" ? "手动捞回并收入智库" : "收入智库 (L2)"}
-          </button>
-        )}
+            <button type="button" className="v5-btn" disabled={busy || fbBusy} onClick={onKeep}>
+              <Bookmark size={14} aria-hidden="true" />
+              {saving ? "锚定入库中…" : stage === "filtered" ? "手动捞回并入库" : "收入智库"}
+            </button>
+          )}
+        </div>
+
+        <SignalFeedbackBar
+          value={activeVerdict}
+          busy={busy || fbBusy}
+          onSelect={(next) => void handleFeedback(next)}
+          onClear={() => void handleFeedback(null)}
+        />
       </footer>
 
       <details className="intelligence-basis">

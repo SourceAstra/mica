@@ -15,12 +15,19 @@ from .budgets import BudgetExhausted, usage as budget_usage
 from .discovery_limits import JOB_LEASE, backoff_minutes, limit_fields, stage_limits
 from .domain_policy import domain_key, policy_for
 from .discovery_excerpt import CandidateExcerpts
-from .intelligence import BRIEF_READY_SQL, BRIEF_VERSION, SCREENING_PENDING_SQL, preprocess_batch, release_noise_reason
+from .intelligence import (
+    BRIEF_READY_SQL, BRIEF_VERSION, SCREENING_PENDING_SQL, TASTE_SUPPRESSION_REASON,
+    preprocess_batch, release_noise_reason, screening_taste_meta, taste_suppression,
+)
 from .discovery_preferences import PROFILE_EXCLUDED_REASON
+from .discovery_lineage import set_source_decision, source_decision_allows, version_of
+from .sources import public_url
+from .usage import UsageStore
 from .intelligence_feed import collection_bounds, read_intelligence_feed, read_pipeline_funnel
 from .output_language import read_value as read_output_language
 from . import runlog
 from .sleep_review import SleepReview
+from .source_probe import discover_sources_from_feedback, probe_candidates_batch
 from .source_recommendations import DiscoveryModels, recommend_sources_for_profile
 from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
@@ -42,7 +49,7 @@ def _title_jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(a | b)
 
 
-DEFAULT_SLEEP = {"enabled": True, "time": "00:30"}
+DEFAULT_SLEEP = {"enabled": True, "time": "00:30", "use_model": False, "auto_search": False}
 
 DEFAULT_POLICY = {
     "version": 1,
@@ -55,6 +62,8 @@ DEFAULT_POLICY = {
 
 class DiscoverySources(Protocol):
     def list(self) -> list[dict[str, Any]]: ...
+
+    def run_startups(self, *, limit: int = 4) -> None: ...
 
     def run_due(self, *, limit: int = 4, daily_slot: str | None = None) -> int: ...
 
@@ -86,9 +95,9 @@ class DiscoveryService:
         self.profile_provider = profile_provider
         self.sleep_review = sleep_review
         self.excerpts = CandidateExcerpts(workspace)
-        self._after_screen_hooks: list[Callable[[], None]] = []
+        self._after_screen_hooks: list[Callable[[bool], None]] = []
 
-    def add_screen_hook(self, hook: Callable[[], None]) -> None:
+    def add_screen_hook(self, hook: Callable[[bool], None]) -> None:
         self._after_screen_hooks.append(hook)
 
     def open(self) -> None:
@@ -122,6 +131,8 @@ class DiscoveryService:
                 db.execute("ALTER TABLE discovery_screenings ADD COLUMN cluster_key TEXT")
             if "profile_revision_id" not in screened_cols:
                 db.execute("ALTER TABLE discovery_screenings ADD COLUMN profile_revision_id TEXT")
+            if "taste_revision" not in screened_cols:
+                db.execute("ALTER TABLE discovery_screenings ADD COLUMN taste_revision INTEGER")
             db.execute("CREATE INDEX IF NOT EXISTS feed_candidates_seen ON feed_candidates(seen_at,id)")
             job_cols = {r[1] for r in db.execute("PRAGMA table_info(discovery_jobs)")}
             for name, declaration in (("attempts", "INTEGER NOT NULL DEFAULT 0"), ("next_attempt_at", "TEXT")):
@@ -162,28 +173,47 @@ class DiscoveryService:
         for name in ("collection", "screening"):
             value[name] = stage_limits(name, value[name])
         value["sleep"] = {**DEFAULT_SLEEP, **value.get("sleep", {})}
+        value["collection"].setdefault("auto_recommend", False)
         return {"value": value, "revision_id": row["revision_id"], "updated_at": row["updated_at"]}
 
     def _policy(self) -> dict[str, Any]:
         with self.workspace.connection() as db:
             return self._read(db)
 
+    def collection_schedule(self) -> dict[str, Any]:
+        policy = self._policy()["value"]
+        return {"timezone": policy["timezone"], "time": policy["collection"]["time"]}
+
+    @staticmethod
+    def _job_status(row: Any, now: str) -> dict[str, Any]:
+        running = bool(row["lease_until"] and row["lease_until"] > now)
+        result = json.loads(row["result_json"])
+        if row["stage"] == "screening" and not running and (not row["finished_at"] or row["error"] == "interrupted"):
+            result["interrupted"] = True
+        return {
+            "started_at": row["started_at"], "finished_at": row["finished_at"],
+            "error": row["error"], "retry_at": row["next_attempt_at"], "attempts": row["attempts"],
+            "running": running, "result": result,
+        }
+
+    def screening_status(self) -> dict[str, Any]:
+        with self.workspace.connection() as db:
+            db.execute("BEGIN")
+            config = self._read(db)["value"]
+            row = db.execute("SELECT * FROM discovery_jobs WHERE stage='screening'").fetchone()
+        stage = config["screening"]
+        return {
+            "screening": self._job_status(row, _now()) if row else None,
+            "timezone": config["timezone"],
+            "automatic_enabled": bool(stage["enabled"] and stage["time"]),
+        }
+
     def overview(self) -> dict[str, Any]:
         with self.workspace.connection() as db:
             db.execute("BEGIN")
             config = self._read(db)
-            jobs = {
-                r["stage"]: {
-                    "started_at": r["started_at"],
-                    "finished_at": r["finished_at"],
-                    "error": r["error"],
-                    "retry_at": r["next_attempt_at"],
-                    "attempts": r["attempts"],
-                    "result": json.loads(r["result_json"]),
-                    "running": bool(r["lease_until"] and r["lease_until"] > _now()),
-                }
-                for r in db.execute("SELECT * FROM discovery_jobs")
-            }
+            job_time = _now()
+            jobs = {row["stage"]: self._job_status(row, job_time) for row in db.execute("SELECT * FROM discovery_jobs")}
             recommendation = jobs.get("recommend")
             if recommendation:
                 registered_urls = {
@@ -192,7 +222,9 @@ class DiscoveryService:
                 result = recommendation["result"]
                 result["sources"] = [
                     source for source in result.get("sources", [])
-                    if source.get("url") not in registered_urls
+                    if source.get("url") not in registered_urls and source_decision_allows(
+                        db, source["url"], source.get("basis_keys") or [],
+                    ) and self._proposal_current(db, source)
                 ]
             zone = config["value"]["timezone"]
             now = datetime.now(timezone.utc)
@@ -224,8 +256,11 @@ class DiscoveryService:
                    WHERE last_run_at IS NOT NULL ORDER BY last_run_at DESC,id LIMIT 1"""
             ).fetchone()
             sleep = self.sleep_review.overview(db) if self.sleep_review is not None else None
+            source_suggestions = self.pending_recommendations(db)
+            source_decisions = [dict(r) for r in db.execute("""SELECT url,state,changed_at FROM discovery_source_decisions
+                   WHERE state IN ('dismissed','revoked') ORDER BY changed_at DESC LIMIT 20""")]
         return {**config, "jobs": jobs, "limit_fields": limit_fields(), "last_collection": dict(last) if last else None,
-                "collection_today": collection_today, "sleep_run": sleep}
+                "collection_today": collection_today, "sleep_run": sleep, "source_decisions": source_decisions, "source_suggestions": source_suggestions}
 
     def configure(self, body: dict[str, Any]) -> dict[str, Any]:
         zone = body.get("timezone")
@@ -278,6 +313,11 @@ class DiscoveryService:
             if not isinstance(clock, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", clock):
                 raise WorkspaceError("睡梦时间须采用 HH:MM 格式", 422)
             value["sleep"] = {"enabled": sleep["enabled"], "time": clock}
+            for field in ("use_model", "auto_search"):
+                flag = sleep.get(field, old["value"]["sleep"][field])
+                if type(flag) is not bool:
+                    raise WorkspaceError("睡梦授权开关无效", 422)
+                value["sleep"][field] = flag
             if value != old["value"]:
                 db.execute(
                     """UPDATE workspace_settings SET value=?,revision_id=?,updated_at=?
@@ -287,9 +327,10 @@ class DiscoveryService:
         return self.overview()
 
     def collect_due(self) -> None:
-        """定时入口：只在每日定时点采集一轮，未配置定时时间则完全不自动采集；手动采集走 collect_now。"""
+        """先处理已授权的首次试采，再在每日定时窗口内采集已启用来源。"""
         policy = self._policy()["value"]
         stage = policy["collection"]
+        self.sources.run_startups(limit=stage["round_limit"])
         if not stage["enabled"] or not stage["time"]:
             return
         slot = _daily_slot(stage["time"], policy["timezone"])
@@ -306,8 +347,10 @@ class DiscoveryService:
         if slot:
             day = datetime.fromisoformat(slot).astimezone(ZoneInfo(zone)).date()
             start, end = collection_bounds(zone, day=(day - timedelta(days=1)).isoformat())
-            self.sleep_review.run(day=day.isoformat(), start=start, cutoff=end)
-            self.sleep_review.collect_due(day.isoformat())
+            self.sleep_review.run(day=day.isoformat(), start=start, cutoff=end,
+                                  use_model=stage["use_model"], auto_search=stage["auto_search"])
+            if stage["auto_search"]:
+                self.sleep_review.collect_due(day.isoformat())
 
     def collect_now(self) -> dict[str, Any]:
         """手动立即采集：对全部启用信源各跑一轮（忽略到期时间），逐源汇总结果。"""
@@ -348,32 +391,107 @@ class DiscoveryService:
         signals = ctx.get("source_signals") if isinstance(ctx, dict) else None
         return signals if isinstance(signals, dict) else None
 
+    def _recommendation_hooks(
+        self, domains: list[str], existing: set[str], profile: dict[str, Any]
+    ) -> tuple[Any, list[dict[str, Any]]]:
+        adapters = self.sources.get_adapters() if getattr(self.sources, "custom_adapter", None) is None else None
+        probe_fn = (
+            (lambda cands: probe_candidates_batch(cands, adapters=adapters, profile=profile))
+            if adapters is not None
+            else None
+        )
+        with self.workspace.connection() as db:
+            feedback_sources = discover_sources_from_feedback(
+                db, domains, existing, adapters=adapters,
+            )
+        return probe_fn, feedback_sources
+
     def recommend(self, profile: dict[str, Any]) -> dict[str, Any]:
         policy = self._policy()["value"]
         existing = {s["url"] for s in self.sources.list()}
-        return recommend_sources_for_profile(
+        domains = [str(d) for d in (profile.get("domains") or []) if str(d).strip()]
+        probe_fn, feedback_sources = self._recommendation_hooks(domains, existing, profile)
+        result = recommend_sources_for_profile(
             self.models, profile, existing_urls=existing,
             model_uid=policy["collection"]["model_uid"], review_focus=self._review_focus(policy),
             source_signals=self._source_signals(),
+            probe_fn=probe_fn,
+            feedback_sources=feedback_sources,
         )
 
-    def dismiss_recommendations(self, keep_urls: list[str] | None = None) -> dict[str, Any]:
+        return self._store_recommendations(result)
+
+    @staticmethod
+    def _proposal_current(db: Any, source: dict[str, Any]) -> bool:
+        from .discovery_lineage import approved_search_scope
+
+        refs = source.get("learning_refs") or []
+        ids = {ref.get("id") or ref.get("feedback_id") for ref in refs} - {None}
+        if ids and UsageStore.valid_public_feedback_ids(db, ids) != ids:
+            return False
+        baseline = source.get("query_version")
+        if baseline:
+            return approved_search_scope(db, source.get("direction_id", ""), baseline) is not None
+        return True
+
+    @classmethod
+    def pending_recommendations(cls, db: Any) -> list[dict[str, Any]]:
+        return [
+            source for row in db.execute("""SELECT d.proposal_json FROM discovery_source_decisions d
+                WHERE d.state='proposed' AND d.proposal_json IS NOT NULL
+                  AND NOT EXISTS(SELECT 1 FROM feed_sources s WHERE s.url=d.url)
+                ORDER BY d.changed_at DESC,d.url LIMIT 40""")
+            if cls._proposal_current(db, source := json.loads(row[0]))
+        ]
+
+    def _store_recommendations(self, result: dict[str, Any], *, gap_ids: list[str] | None = None,
+                               lease: str | None = None) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:
-            row = db.execute("SELECT lease_until,result_json FROM discovery_jobs WHERE stage='recommend'").fetchone()
-            if row is None:
-                return {"dismissed": 0}
-            if row["lease_until"] and row["lease_until"] > _now():
-                raise WorkspaceError("自动推荐仍在运行，完成后再放弃候选", 409)
-            result = json.loads(row["result_json"] or "{}")
-            sources = result.get("sources") or []
-            keep = set(keep_urls or [])
-            retained = [source for source in sources if source.get("url") in keep]
-            for source in retained:
-                source["selected"] = True
-            result["dismissed_count"] = int(result.get("dismissed_count") or 0) + len(sources) - len(retained)
-            result["sources"] = retained
-            db.execute("UPDATE discovery_jobs SET result_json=? WHERE stage='recommend'", (_json(result),))
-            return {"dismissed": len(sources) - len(retained), "retained": len(retained)}
+            if lease and not db.execute("SELECT 1 FROM discovery_jobs WHERE stage='recommend' AND token=? AND lease_until>?",
+                                        (lease, _now())).fetchone():
+                raise WorkspaceError("寻源任务租约已失效", 409)
+            accepted = []
+            for source in result.get("sources", []):
+                url = public_url(source["url"])
+                basis = source.get("basis_keys") or []
+                if db.execute("SELECT 1 FROM feed_sources WHERE url=?", (url,)).fetchone():
+                    continue
+                if not self._proposal_current(db, source) or not source_decision_allows(db, url, basis):
+                    continue
+                set_source_decision(db, url, "proposed", evidence=basis)
+                db.execute("UPDATE discovery_source_decisions SET proposal_json=? WHERE url=?", (_json(source), url))
+                accepted.append({**source, "url": url})
+            db.executemany("INSERT OR IGNORE INTO discovery_source_gap_runs VALUES(?,?)",
+                           [(gap_id, _now()) for gap_id in gap_ids or []])
+        return {**result, "sources": accepted, "accepted_count": len(accepted)}
+
+    def dismiss_recommendations(self, keep_urls: list[str] | None = None, *, dismiss_urls: list[str] | None = None,
+                                restore_url: str = "") -> dict[str, Any]:
+        with self.workspace.connection(write=True) as db:
+            if restore_url:
+                url = public_url(restore_url)
+                changed = db.execute("""UPDATE discovery_source_decisions SET state='restored',changed_at=?
+                    WHERE url=? AND state IN ('dismissed','revoked')""", (_now(), url)).rowcount
+                row = db.execute("SELECT proposal_json FROM discovery_source_decisions WHERE url=?", (url,)).fetchone()
+                source = json.loads(row[0]) if row and row[0] else None
+                if changed and source and self._proposal_current(db, source) and not db.execute(
+                    "SELECT 1 FROM feed_sources WHERE url=?", (url,),
+                ).fetchone():
+                    set_source_decision(db, url, "proposed")
+                    return {"restored": True, "source": source}
+                return {"restored": bool(changed), "source": None}
+            urls = [public_url(url) for url in dismiss_urls] if dismiss_urls is not None else None
+            if urls is None:
+                row = db.execute("SELECT result_json FROM discovery_jobs WHERE stage='recommend'").fetchone()
+                sources = json.loads(row[0]).get("sources", []) if row else []
+                keep = set(keep_urls or [])
+                urls = [source["url"] for source in sources if source["url"] not in keep]
+            dismissed = 0
+            for url in set(urls):
+                if db.execute("""UPDATE discovery_source_decisions SET state='dismissed',changed_at=?
+                               WHERE url=? AND state IN ('proposed','restored')""", (_now(), url)).rowcount:
+                    dismissed += 1
+            return {"dismissed": dismissed}
 
     def _review_focus(self, policy: dict[str, Any]) -> list[dict[str, Any]]:
         if self.sleep_review is None or not policy["sleep"]["enabled"]:
@@ -394,18 +512,48 @@ class DiscoveryService:
         slot = _daily_slot(stage["time"], config["value"]["timezone"])
         if slot:
             active = (self.profile_provider() if self.profile_provider else None) or {}
-            def recommend(_token: str, started_at: str) -> dict[str, Any]:
+            def recommend(token: str, started_at: str) -> dict[str, Any]:
                 current_profile = active.get("profile", profile)
-                result = recommend_sources_for_profile(
-                    self.models,
-                    {key: current_profile[key] for key in ("domains", "languages", "depth", "discovery_directions")
-                     if key in current_profile},
-                    existing_urls={s["url"] for s in self.sources.list()},
-                    model_uid=stage.get("model_uid", ""),
-                    review_focus=self._review_focus(config["value"]),
-                    source_signals=self._source_signals(),
+                existing = {s["url"] for s in self.sources.list()}
+                domains = [str(d) for d in (current_profile.get("domains") or []) if str(d).strip()]
+                focus = self._review_focus(config["value"])
+                fresh = {}
+                with self.workspace.connection() as db:
+                    for gap in (item for item in focus if item.get("suggestion")):
+                        ident = version_of(gap["direction_id"], gap["query_version"],
+                                           sorted(s["article_key"] for s in gap.get("samples", []) if s.get("article_key")))
+                        if not db.execute("SELECT 1 FROM discovery_source_gap_runs WHERE gap_id=?", (ident,)).fetchone():
+                            fresh[ident] = gap
+                probe_fn, feedback_sources = self._recommendation_hooks(domains, existing, current_profile)
+                if fresh:
+                    affected_domains = {gap["domain"] for gap in fresh.values()}
+                    gap_directions = {gap["direction_id"] for gap in fresh.values()}
+                    restricted = {
+                        "domains": [d for d in domains if d in affected_domains],
+                        "languages": current_profile.get("languages", ["zh"]),
+                        "depth": current_profile.get("depth", "practical"),
+                        "discovery_directions": [d for d in current_profile.get("discovery_directions", [])
+                                                 if d["id"] in gap_directions],
+                    }
+                    result = recommend_sources_for_profile(
+                        self.models, restricted, existing_urls=existing, model_uid=stage.get("model_uid", ""),
+                        review_focus=list(fresh.values()), source_signals=self._source_signals(),
+                        probe_fn=probe_fn, feedback_sources=feedback_sources,
+                    )
+                else:
+                    result = {"sources": feedback_sources, "model_uid": "", "raw_count": 0, "verified_count": len(feedback_sources)}
+                with self.workspace.connection() as db:
+                    if self.profile_provider:
+                        current = db.execute("SELECT revision_id FROM profile_active WHERE id=1").fetchone()
+                        if (current[0] if current else None) != active.get("revision_id"):
+                            raise WorkspaceError("人物画像已变更，等待新方向诊断后再推荐", 409)
+                    outstanding = self.pending_recommendations(db)
+                by_url = {source["url"]: source for source in [*outstanding, *result.get("sources", [])]}
+                result["sources"] = list(by_url.values())
+                return self._store_recommendations(
+                    {**result, "generated_at": started_at, "profile_revision_id": active.get("revision_id")},
+                    gap_ids=list(fresh), lease=token,
                 )
-                return {**result, "generated_at": started_at, "profile_revision_id": active.get("revision_id")}
 
             self._run("recommend", slot, config["revision_id"], recommend)
 
@@ -424,12 +572,15 @@ class DiscoveryService:
             lambda token, started_at: self._process(stage, token, started_at),
         )
 
-    def process_now(self) -> dict[str, Any]:
+    def process_now(self, *, request_model: bool = False) -> dict[str, Any]:
         config = self._policy()
         stage = config["value"]["screening"]
         # 手动执行与自动处理使用相同 stage/token；不修改用户开关。
-        return self._run("screening", _now(), config["revision_id"],
-                         lambda token, started: self._process(stage, token, started), manual=True)
+        return self._run(
+            "screening", _now(), config["revision_id"],
+            lambda token, started: self._process(stage, token, started, request_model=request_model),
+            manual=True,
+        )
 
     def _run(
         self, stage: str, slot: str, revision: str, work: Callable[[str, str], dict[str, Any]],
@@ -497,25 +648,50 @@ class DiscoveryService:
                   "supplemented": 0, "failed": int(error is not None), **scope, **result,
                   "started": True, "running": False, "error": error, "retry_at": retry, "attempts": attempts + 1}
         with self.workspace.connection(write=True) as db:
+            if stage == "screening":
+                checkpoint = db.execute(
+                    "SELECT result_json,lease_until FROM discovery_jobs WHERE stage=? AND token=? AND finished_at IS NULL",
+                    (stage, token),
+                ).fetchone()
+                if not checkpoint:
+                    return {"started": True, "running": False, "processed": 0, "error": "lease_lost", "interrupted": True}
+                progress = json.loads(checkpoint["result_json"]).get("progress")
+                if progress:
+                    for key in ("processed", "generated", "filtered", "supplemented"):
+                        result[key] = progress[key]
+                    result["failed"] = progress["excerpt_failed"] + int(error is not None)
+                    result["progress"] = progress
+                if not checkpoint["lease_until"] or checkpoint["lease_until"] <= finished:
+                    result["interrupted"] = True
             changed = db.execute("""UPDATE discovery_jobs SET lease_until=NULL,finished_at=?,error=?,
-                result_json=?,next_attempt_at=?,attempts=? WHERE stage=? AND token=?""",
+                result_json=?,next_attempt_at=?,attempts=? WHERE stage=? AND token=? AND finished_at IS NULL""",
                 (finished, error, _json(result), retry, attempts + 1 if error else 0, stage, token)).rowcount
         if not changed:
             return {"started": True, "running": False, "processed": 0, "error": "lease_lost", "interrupted": True}
-        return result
+        return {**result, "finished_at": finished}
 
-    def _screening_model(self, stage: dict[str, Any]) -> str:
-        if stage["model_uid"] or not stage.get("use_default_model", True):
-            return stage["model_uid"]
+    @staticmethod
+    def _screen_progress(db: Any, token: str, phase: str, progress: dict[str, Any]) -> None:
+        """Persist the progress snapshot in the transaction that writes screening decisions."""
+        snapshot = {**progress, "phase": phase, "updated_at": _now()}
+        db.execute(
+            """UPDATE discovery_jobs SET result_json=json_set(result_json,'$.progress',json(?))
+               WHERE stage='screening' AND token=? AND finished_at IS NULL""",
+            (_json(snapshot), token),
+        )
+
+    def _screening_route(self, specified_uid: str) -> tuple[str, bool]:
+        """解析筛选路由：(模型 uid, 是否走应用池路由)。uid 为空且非池路由即仅规则模式。"""
         pool = self.models.get_model_pool()
-        # 已配置「发现筛选」应用模型池时交给池路由：分片并发按池轮询分发并自动切换故障模型。
-        if (pool.get("apps") or {}).get("screening"):
-            return ""
-        enabled = {m["uid"]: m for m in pool["models"] if m.get("enabled")}
-        chosen = enabled.get(pool.get("active_model_uid")) or next(iter(enabled.values()), None)
-        return chosen["uid"] if chosen and chosen.get("api_key_configured") else ""
+        ready = [m["uid"] for m in pool["models"] if m.get("enabled") and m.get("api_key_configured")]
+        if specified_uid:
+            return (specified_uid if specified_uid in ready else ""), False
+        if any(uid in ready for uid in (pool.get("apps") or {}).get("screening", [])):
+            return "", True
+        active_uid = pool.get("active_model_uid", "")
+        return (active_uid if active_uid in ready else next(iter(ready), "")), False
 
-    def _filter_release_noise(self, token: str, cutoff: str) -> int:
+    def _filter_release_noise(self, token: str, cutoff: str, progress: dict[str, Any]) -> None:
         now = _now()
         with self.workspace.connection(write=True) as db:
             releases = db.execute(
@@ -536,28 +712,90 @@ class DiscoveryService:
                    (candidate_id,decision,reason,model_uid,screened_at,material_revision,brief_json)
                    VALUES (?,'filtered',?,'',?,?,NULL) ON CONFLICT(candidate_id) DO UPDATE SET
                    decision=excluded.decision,reason=excluded.reason,model_uid='',screened_at=excluded.screened_at,
-                   material_revision=excluded.material_revision,brief_json=NULL""",
+                   material_revision=excluded.material_revision,brief_json=NULL,taste_revision=NULL,score_json=NULL""",
                 rejected,
             )
-        return len(rejected)
+            progress.update(processed=len(rejected), filtered=len(rejected))
+            self._screen_progress(db, token, "preparing", progress)
 
-    def _process(self, stage: dict[str, Any], token: str, cutoff: str) -> dict[str, Any]:
-        with self.workspace.connection() as db:
+    def _recheck_taste(self, token: str, limit: int, language: str) -> int:
+        """Re-evaluate recent affected candidates locally; reuse the existing evidence brief."""
+        context = self.taste_provider() if self.taste_provider else {}
+        revision = context.get("revision")
+        if revision is None or limit <= 0:
+            return 0
+        since = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat(timespec="microseconds")
+        with self.workspace.connection(write=True) as db:
+            profile = (self.profile_provider() if self.profile_provider else None) or {}
+            if not db.execute("SELECT 1 FROM discovery_jobs WHERE stage='screening' AND token=? AND lease_until>?",
+                              (token, _now())).fetchone():
+                return 0
+            if not db.execute("SELECT 1 FROM taste_models WHERE is_active=1 AND revision=?", (revision,)).fetchone():
+                return 0
+            rows = db.execute(f"""SELECT c.*,s.domain,f.decision,f.reason,f.brief_json,f.score_json
+                FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id
+                JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
+                WHERE c.seen_at>=:since AND s.status<>'paused'
+                  AND COALESCE(f.taste_revision,0)<(
+                     SELECT MAX(revision) FROM taste_recheck_scopes WHERE domain IN (s.domain,'*'))
+                  AND (f.decision='selected' AND {BRIEF_READY_SQL} OR f.reason LIKE :taste_reason)
+                ORDER BY c.seen_at DESC,c.id LIMIT :limit""",
+                {"language": language, "taste_reason": TASTE_SUPPRESSION_REASON + "%", "limit": min(limit, 24),
+                 "since": since},
+            ).fetchall()
+            changed = 0
+            for row in rows:
+                brief = json.loads(row["brief_json"] or "{}")
+                meta = screening_taste_meta(row, brief, profile.get("profile", {}), context)
+                reason = taste_suppression(row, meta["direction_id"], context)
+                decision = "filtered" if reason else "selected"
+                score = {**json.loads(row["score_json"] or "{}"), **meta}
+                db.execute("""UPDATE discovery_screenings SET decision=?,reason=?,taste_revision=?,score_json=?
+                           WHERE candidate_id=? AND material_revision=?""",
+                           (decision, reason, revision, _json(score), row["id"], row["material_revision"]))
+                changed += int(decision != row["decision"] or reason != row["reason"])
+            if changed and db.execute("SELECT 1 FROM sqlite_master WHERE name='daily_briefings'").fetchone():
+                db.execute("UPDATE daily_briefings SET taste_revision=0 WHERE day=(SELECT MAX(day) FROM daily_briefings)")
+            return len(rows)
+
+    def _process(
+        self, stage: dict[str, Any], token: str, cutoff: str, *, request_model: bool = False,
+    ) -> dict[str, Any]:
+        progress: dict[str, Any] = {
+            "processed": 0, "generated": 0, "filtered": 0, "evaluated": 0, "deferred": 0,
+            "round_limit": stage["round_limit"], "supplemented": 0, "excerpt_failed": 0,
+        }
+        with self.workspace.connection(write=True) as db:
             language = read_output_language(db)["language"]
-        release_count = self._filter_release_noise(token, cutoff)
-        model_uid = self._screening_model(stage)
-        first = self._screen_pending(stage, model_uid, language, token, cutoff)
-        if first.get("interrupted"):
-            return {**first, "processed": first["processed"] + release_count, "filtered": first["filtered"] + release_count,
-                    "supplemented": 0, "failed": int(bool(first.get("error"))), "has_more": True}
-        supplemented = self.excerpts.supplement(token, stage=stage)
-        second = (self._screen_pending(stage, model_uid, language, token, cutoff, limit=max(0, stage["round_limit"] - first.get("evaluated", first["processed"])))
-                  if supplemented["supplemented"] and not (first.get("error") or first.get("budget_exhausted"))
-                  else dict.fromkeys(("processed", "generated", "filtered"), 0))
-        if release_count and (first["generated"] + second["generated"]) == 0:
+            self._screen_progress(db, token, "preparing", progress)
+        rescored = self._recheck_taste(token, stage["round_limit"], language)
+        self._filter_release_noise(token, cutoff, progress)
+        wants_model = bool(request_model or stage.get("use_default_model", True) or stage["model_uid"])
+        model_uid, pool_route = self._screening_route(stage["model_uid"]) if wants_model else ("", False)
+        use_model = bool(model_uid or pool_route)
+        progress["mode"] = "model" if use_model else "rules"
+        outcome = self._screen_pending(stage, model_uid, language, token, cutoff, progress, use_model=use_model)
+        if not outcome.get("interrupted"):
+            progress.update(error=outcome.get("error"), budget_exhausted=bool(outcome.get("budget_exhausted")))
+            with self.workspace.connection(write=True) as db:
+                self._screen_progress(db, token, "supplementing", progress)
+            supplemented = self.excerpts.supplement(token, stage=stage)
+            progress.update(supplemented=supplemented["supplemented"], excerpt_failed=supplemented["failed"])
+            if supplemented["supplemented"] and not (outcome.get("error") or outcome.get("budget_exhausted")):
+                outcome = self._screen_pending(stage, model_uid, language, token, cutoff, progress, use_model=use_model)
+        progress.update(error=outcome.get("error"), budget_exhausted=bool(outcome.get("budget_exhausted")))
+        with self.workspace.connection(write=True) as db:
+            run_active = db.execute(
+                "SELECT 1 FROM discovery_jobs WHERE stage='screening' AND token=? AND lease_until>?",
+                (token, _now()),
+            ).fetchone() is not None
+            self._screen_progress(db, token, "finalizing", progress)
+        outcome["interrupted"] = not run_active or bool(outcome.get("interrupted"))
+        if run_active and progress["processed"]:
+            synthesize = not (outcome.get("error") or outcome.get("budget_exhausted") or outcome["interrupted"])
             for hook in self._after_screen_hooks:
                 try:
-                    hook()
+                    hook(synthesize)
                 except Exception:
                     LOGGER.exception("发现后处理 hook 执行失败")
         active = (self.profile_provider() if self.profile_provider else None) or {}
@@ -574,19 +812,18 @@ class DiscoveryService:
             budget = budget_usage(db, now[:10], "feed")
             if budget["used"] >= budget["cap"] and retryable:
                 material_retry = (datetime.fromisoformat(now) + timedelta(minutes=stage["continuation_minutes"])).isoformat(timespec="microseconds")
-        actionable = pending and (model_uid or first.get("evaluated", first["processed"]) + second.get("evaluated", second["processed"]) >= stage["round_limit"])
-        return {"processed": first["processed"] + second["processed"] + release_count,
-                "generated": first["generated"] + second["generated"],
-                "filtered": first["filtered"] + second["filtered"] + release_count,
-                "missing_excerpt": missing, **supplemented,
-                "failed": supplemented["failed"] + int(bool(first.get("error") or second.get("error"))),
-                "error": first.get("error") or second.get("error"),
-                "has_more": bool(actionable or retryable), "next_material_retry_at": material_retry if not actionable else None,
-                "waiting_for_model": bool(pending and not model_uid), "model_uid": model_uid,
-                "budget_exhausted": bool(first.get("budget_exhausted") or second.get("budget_exhausted"))}
+        actionable = pending and (use_model or progress["evaluated"] >= stage["round_limit"])
+        return {**outcome, "missing_excerpt": missing, "pending": pending, "rescored": rescored,
+                "budget_exhausted": bool(outcome.get("budget_exhausted")), "interrupted": bool(outcome.get("interrupted")),
+                "has_more": bool(actionable or retryable or outcome.get("interrupted")),
+                "next_material_retry_at": material_retry if not actionable else None,
+                "waiting_for_model": bool(pending and wants_model and not use_model), "model_uid": model_uid}
 
-    def _screen_pending(self, stage: dict[str, Any], model_uid: str, language: str, token: str, cutoff: str, *, limit: int | None = None) -> dict[str, Any]:
-        limit = stage["round_limit"] if limit is None else limit
+    def _screen_pending(
+        self, stage: dict[str, Any], model_uid: str, language: str, token: str, cutoff: str,
+        progress: dict[str, Any], *, use_model: bool,
+    ) -> dict[str, Any]:
+        limit = max(0, stage["round_limit"] - progress["evaluated"])
         active = (self.profile_provider() if self.profile_provider else None) or {}
         profile_revision = active.get("revision_id")
         policy_record = self.models.get_domain_prompts()
@@ -594,11 +831,18 @@ class DiscoveryService:
         for focus in self._review_focus(self._policy()["value"]):
             if focus.get("query"):
                 domain_anchors.setdefault(domain_key(focus["domain"]), []).append(focus["query"])
-        use_model = bool(stage.get("use_default_model", True) or stage.get("model_uid"))
         batch_size = stage["model_batch_size"] if use_model else limit
+        base = progress.copy()
         processed = generated = filtered = evaluated = 0
-        invalid_briefs = False
+        deferred = 0
         interrupted = False
+
+        def checkpoint(db: Any) -> None:
+            progress.update(processed=base["processed"] + processed, generated=base["generated"] + generated,
+                            filtered=base["filtered"] + filtered, evaluated=base["evaluated"] + evaluated,
+                            deferred=base["deferred"] + deferred)
+            self._screen_progress(db, token, "screening", progress)
+
         cursor = ("", "", "")
         # 尚未尝试的线索排在前面，失败条目按上次尝试时间轮转。
         attempt_order = "CASE WHEN f.brief_json IS NULL AND f.model_uid<>'' THEN f.screened_at ELSE '' END"
@@ -615,6 +859,8 @@ class DiscoveryService:
                 if not changed:
                     interrupted = True
                     break
+                if evaluated == 0:
+                    checkpoint(db)
                 rows = db.execute(
                     f"""WITH pending AS (
                            SELECT c.id,c.title,c.url,c.seen_at,c.excerpt,c.material_revision,
@@ -635,13 +881,16 @@ class DiscoveryService:
                 existing_selected_tokens: list[set[str]] = []
                 if rows:
                     recent_cutoff = (datetime.fromisoformat(now) - timedelta(days=stage["dedup_days"])).isoformat(timespec="microseconds")
+                    row_ids = {row["id"] for row in rows}
                     for sel_row in db.execute(
-                        """SELECT c.title FROM discovery_screenings f
+                        """SELECT c.id,c.title FROM discovery_screenings f
                            JOIN feed_candidates c ON c.id=f.candidate_id
-                           WHERE f.decision='selected' AND f.screened_at>=?
+                           WHERE f.decision='selected' AND f.brief_json IS NOT NULL AND f.screened_at>=?
                            ORDER BY f.screened_at DESC LIMIT ?""",
                         (recent_cutoff, stage["dedup_reference_limit"]),
                     ).fetchall():
+                        if sel_row["id"] in row_ids:
+                            continue
                         toks = _norm_title_tokens(sel_row["title"])
                         if len(toks) >= 3:
                             existing_selected_tokens.append(toks)
@@ -674,14 +923,17 @@ class DiscoveryService:
                                WHERE c.id=? AND c.material_revision=? AND j.lease_until>?
                                ON CONFLICT(candidate_id) DO UPDATE SET
                                decision='filtered',reason=excluded.reason,model_uid='',screened_at=excluded.screened_at,
-                               material_revision=excluded.material_revision,brief_json=NULL,score_json=NULL,cluster_key=NULL""",
+                               material_revision=excluded.material_revision,brief_json=NULL,score_json=NULL,
+                               cluster_key=NULL,taste_revision=NULL""",
                             (dedup_at, token, drow["id"], drow["material_revision"], dedup_at),
                         ).rowcount
                         if changed:
                             processed += 1
                             filtered += 1
+                    if not batch_rows:
+                        evaluated += len(rows)
+                    checkpoint(db)
             if not batch_rows:
-                evaluated += len(rows)
                 cursor = (rows[-1]["previous_attempt"], rows[-1]["seen_at"], rows[-1]["id"])
                 continue
             try:
@@ -700,46 +952,41 @@ class DiscoveryService:
                 )
             except WorkspaceError as exc:
                 if isinstance(exc, BudgetExhausted) and exc.kind == "model":
-                    return {"processed": processed, "generated": generated, "filtered": filtered,
-                            "model_uid": model_uid, "evaluated": evaluated, "budget_exhausted": True}
-                return {"processed": processed, "generated": generated, "filtered": filtered,
-                        "model_uid": model_uid, "evaluated": evaluated + len(rows), "error": str(exc)[:400]}
+                    return {"budget_exhausted": True}
+                evaluated += len(rows)
+                with self.workspace.connection(write=True) as db:
+                    checkpoint(db)
+                return {"error": str(exc)[:400]}
 
             finished = _now()
             with self.workspace.connection(write=True) as db:
                 if read_output_language(db)["language"] != language or self._read(db)["value"]["screening"] != stage:
-                    return {"processed": processed, "generated": generated, "filtered": filtered, "model_uid": model_uid, "interrupted": True}
+                    return {"interrupted": True}
                 if self.profile_provider:
                     current = db.execute("SELECT revision_id FROM profile_active WHERE id=1").fetchone()
                     if (current[0] if current else None) != profile_revision:
-                        return {"processed": processed, "generated": generated, "filtered": filtered, "model_uid": model_uid, "interrupted": True}
+                        return {"interrupted": True}
+                taste_revision = (taste_context or {}).get("revision")
+                if taste_revision is not None and not db.execute(
+                    "SELECT 1 FROM taste_models WHERE is_active=1 AND revision=?", (taste_revision,),
+                ).fetchone():
+                    return {"interrupted": True}
                 written = 0
                 for row, entry in zip(batch_rows, decisions, strict=True):
                     needs_retry = entry.decision == "selected" and entry.brief is None
                     if needs_retry and not entry.model_uid:
                         continue
-                    score_json = (
-                        _json(
-                            {
-                                "relevance": entry.brief.relevance,
-                                "novelty": entry.brief.novelty,
-                                "depth": entry.brief.depth,
-                                "signal_type": entry.brief.signal_type,
-                                "why_you": entry.brief.why_you,
-                                "metrics": list(entry.brief.metrics),
-                                "evidence_level": entry.brief.evidence_level,
-                                "topic_branch": entry.brief.topic_branch,
-                                "knowledge_delta": entry.brief.knowledge_delta,
-                            }
-                        )
-                        if entry.brief
-                        else None
-                    )
+                    brief = asdict(entry.brief) if entry.brief else {}
+                    meta = screening_taste_meta(row, brief, active.get("profile") or {}, taste_context or {})
+                    score_json = _json({**{key: brief[key] for key in (
+                        "relevance", "novelty", "depth", "signal_type", "why_you", "metrics",
+                        "evidence_level", "topic_branch", "knowledge_delta",
+                    ) if key in brief}, **meta})
                     cluster_key = entry.brief.cluster_key if entry.brief else None
                     changed = db.execute(
                         f"""INSERT INTO discovery_screenings
-                           (candidate_id,decision,reason,model_uid,screened_at,material_revision,brief_json,score_json,cluster_key,profile_revision_id)
-                       SELECT c.id,?,?,?,?,c.material_revision,?,?,?,? FROM feed_candidates c
+                           (candidate_id,decision,reason,model_uid,screened_at,material_revision,brief_json,score_json,cluster_key,profile_revision_id,taste_revision)
+                       SELECT c.id,?,?,?,?,c.material_revision,?,?,?,?,? FROM feed_candidates c
                        JOIN discovery_jobs j ON j.stage='screening' AND j.token=?
                        WHERE c.id=? AND c.seen_at=? AND c.material_revision=? AND j.lease_until>?
                          AND EXISTS(SELECT 1 FROM feed_sources s WHERE s.id=c.source_id AND s.status<>'paused')
@@ -747,7 +994,7 @@ class DiscoveryService:
                            decision=excluded.decision,reason=excluded.reason,model_uid=excluded.model_uid,
                            screened_at=excluded.screened_at,material_revision=excluded.material_revision,
                            brief_json=excluded.brief_json,score_json=excluded.score_json,cluster_key=excluded.cluster_key,
-                           profile_revision_id=excluded.profile_revision_id
+                           profile_revision_id=excluded.profile_revision_id,taste_revision=excluded.taste_revision
                        WHERE discovery_screenings.material_revision IS NOT excluded.material_revision
                           OR discovery_screenings.decision='selected'
                           OR (discovery_screenings.reason='{PROFILE_EXCLUDED_REASON}'
@@ -755,29 +1002,23 @@ class DiscoveryService:
                     (
                         entry.decision, entry.reason, entry.model_uid, finished,
                         _json(asdict(entry.brief)) if entry.brief else None,
-                        score_json, cluster_key, profile_revision,
+                        score_json, cluster_key, profile_revision, taste_revision,
                         token, row["id"], row["seen_at"], row["material_revision"], finished,
                     ),
                     ).rowcount
                     if changed:
                         if needs_retry:
-                            invalid_briefs = True
+                            deferred += 1
                             continue
                         written += 1
                         filtered += int(entry.decision == "filtered")
                         generated += int(entry.decision != "filtered")
-            processed += written
-            evaluated += len(rows) if use_model else written
+                processed += written
+                evaluated += len(rows) if use_model else written
+                checkpoint(db)
             cursor = (rows[-1]["previous_attempt"], rows[-1]["seen_at"], rows[-1]["id"])
-        if generated > 0 or filtered > 0:
-            for hook in self._after_screen_hooks:
-                try:
-                    hook()
-                except Exception:
-                    LOGGER.exception("发现后处理 hook 执行失败")
-        return {"processed": processed, "generated": generated, "filtered": filtered, "model_uid": model_uid,
-                "interrupted": interrupted, "evaluated": evaluated,
-                "error": "模型输出未通过标题和摘要校验，相关线索仍待预处理" if invalid_briefs and not processed else None}
+        return {"interrupted": interrupted,
+                "error": "模型输出未通过标题和摘要校验，相关线索仍待预处理" if deferred and not processed else None}
 
     def rescreen_recent(self, *, days: int = 14, include_unscored: bool = True) -> dict[str, Any]:
         """清理近期未收录智库的旧筛查记录，按最新高级降噪引擎重新筛选并刷新今日简报。"""
@@ -830,9 +1071,10 @@ class DiscoveryService:
             ).rowcount
             db.execute("DELETE FROM discovery_jobs WHERE stage='screening'")
         result = self.process_now()
+        synthesize = not (result.get("error") or result.get("budget_exhausted") or result.get("interrupted"))
         for hook in self._after_screen_hooks:
             try:
-                hook()
+                hook(synthesize)
             except Exception:
                 LOGGER.exception("重筛后处理 hook 执行失败")
         return {**result, "cleared_previous": cleared}

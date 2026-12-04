@@ -1,0 +1,48 @@
+# 研究主题用于授权题录数据库。用户可编辑检索式。
+[topics]
+ml_research = "representation learning OR statistical learning"
+llm_systems = "large language model inference OR KV cache OR inference serving"
+systems_cloud = "distributed systems OR cloud native OR storage system"
+network_interconnect = "data center network OR congestion control OR RDMA"
+security = "systems security OR privacy engineering"
+computer_vision = "computer vision OR image segmentation OR 3D reconstruction"
+nlp = "computational linguistics OR natural language processing"
+agents_planning = "multi-agent systems OR automated planning OR reinforcement learning"
+software_eng = "empirical software engineering OR software testing"
+info_retrieval = "information retrieval OR recommender systems"
+programming_langs = "program analysis OR compiler optimization OR type systems"
+chips_packaging = "advanced packaging OR chiplet integration OR hybrid bonding"
+signal_comm = "signal processing OR wireless communications"
+physics_astronomy = "condensed matter physics OR observational astronomy"
+mathematics = "algebraic geometry OR applied mathematics"
+chem_materials = "materials characterization OR heterogeneous catalysis"
+earth_environment = "earth system science OR climate change OR geophysics"
+quant_computing = "quantum computing OR quantum error correction"
+statistics_ds = "statistical inference OR high-dimensional statistics"
+optics_photonics = "integrated photonics OR optical imaging"
+clinical_medicine = "clinical trial OR systematic review OR clinical practice guideline"
+bio_life = "biomedical research OR molecular biology"
+neuro_cognitive = "cognitive neuroscience OR neural circuits"
+bioinformatics = "computational genomics OR bioinformatics"
+robotics_embodied = "robot learning OR robotic manipulation OR autonomous navigation"
+energy_storage = "solid-state batteries OR electrochemical energy storage"
+control_automation = "robust control OR system identification OR automation"
+econ_macro = "macroeconomics OR monetary policy"
+investing_quant = "asset pricing OR financial econometrics"
+econometrics = "causal inference OR panel data econometrics"
+operations_research = "stochastic optimization OR operations research"
+law_regulation = "comparative regulation OR regulatory enforcement"
+tech_policy_ai = "AI governance OR algorithmic accountability"
+product_design = "human-computer interaction OR user experience evaluation"
+humanities_society = "social stratification OR social history"
+culture_public = "cultural studies OR public administration"
+agriculture_food = "agricultural systems OR food science"
+tech_society = "science and technology studies OR educational technology"
+
+[ieee]
+domains = [
+    "ml_research", "llm_systems", "systems_cloud", "network_interconnect", "security",
+    "computer_vision", "nlp", "agents_planning", "software_eng", "info_retrieval", "programming_langs",
+    "chips_packaging", "signal_comm", "quant_computing", "statistics_ds", "optics_photonics",
+    "bioinformatics", "robotics_embodied", "energy_storage", "control_automation", "product_design",
+]

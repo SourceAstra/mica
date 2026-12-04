@@ -7,7 +7,7 @@ parent = "humanities"
 aliases = ["产品", "设计", "产品设计", "用户体验", "交互设计", "HCI"]
 keywords = ["usability", "UX research", "accessibility", "design system"]
 exclude_keywords = ["促销活动"]
-description = "用户体验与产品设计：arXiv cs.HC 论文流、NN/g 研究与工程实践。"
+description = "人机交互、用户研究、交互设计和产品体验评估。"
 
 [[domain.sources]]
 id = "rss-cs-hc"
@@ -17,7 +17,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = []
+tags = []
 reason = "人机交互类目官方论文流，课题级一手入口"
 
 [[domain.sources]]
@@ -28,7 +28,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "blog"
 tier = "authority"
-keywords = ["usability", "UX", "research"]
+tags = ["usability", "UX", "research"]
 reason = "UX 研究领域最受认可的研究型机构"
 
 [[domain.sources]]
@@ -39,7 +39,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "blog"
 tier = "authority"
-keywords = ["css", "accessibility", "performance"]
+tags = ["css", "accessibility", "performance"]
 reason = "设计与前端工程实践的常青媒体"
 
 [[domain]]
@@ -59,7 +59,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "blog"
 tier = "authority"
-keywords = ["philosophy", "psychology", "science culture"]
+tags = ["philosophy", "psychology", "science culture"]
 reason = "哲学、心理与社会文化的高质量长文（编辑出版内容）"
 
 [[domain]]
@@ -79,7 +79,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "news"
 tier = "official"
-keywords = []
+tags = []
 reason = "联合国官方中文国际事务与人道议题新闻"
 
 [[domain.sources]]
@@ -90,7 +90,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "news"
 tier = "authority"
-keywords = []
+tags = []
 reason = "学者面向公众的跨学科解释性写作"
 
 [[domain]]
@@ -110,7 +110,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "news"
 tier = "official"
-keywords = []
+tags = []
 reason = "FAO 官方农业与粮食安全消息"
 
 [[domain.sources]]
@@ -121,7 +121,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "journal_toc"
 tier = "primary"
-keywords = []
+tags = []
 reason = "食品系统研究顶刊的一手目录"
 
 [[domain.sources]]
@@ -132,5 +132,25 @@ adapter = "rss"
 interval_hours = 24
 kind = "news"
 tier = "authority"
-keywords = ["agritech", "startup", "investment"]
+tags = ["agritech", "startup", "investment"]
 reason = "农业食品科技产业圈的必读媒体"
+
+[[domain]]
+id = "tech_society"
+name = "科技、教育与社会"
+parent = "humanities"
+aliases = ["数字社会", "算法公平", "在线平台", "教育技术", "科技伦理"]
+keywords = ["fairness", "education", "platform", "ethics", "society"]
+exclude_keywords = ["卖课", "营销广告", "标题党"]
+description = "科学技术的社会影响、教育技术、学习评估和算法治理。"
+
+[[domain.sources]]
+id = "arxiv-cs-cy"
+title = "arXiv cs.CY 论文流"
+url = "https://rss.arxiv.org/rss/cs.CY"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+tags = ["fairness", "education", "platform"]
+reason = "科技、教育与社会方向课题级一手预印本入口"

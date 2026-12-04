@@ -105,6 +105,71 @@ def public_queries(profile: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def academic_direction_sources(profile: dict[str, Any], existing_urls: set[str]) -> list[dict[str, Any]]:
+    """将已确认的发现方向零 Token/零 Key 参数化映射为 OpenAlex（及生物医学 PubMed）一手课题流。"""
+    biomed_re = re.compile(
+        r"医|临床|病|药|肿瘤|生物|基因|细胞|免疫|神经|"
+        r"(?<![a-z0-9])(?:clinical|medical|medicine|biomed|oncology|neuro|pharma|genomic)(?![a-z0-9])",
+        re.I,
+    )
+    sources: list[dict[str, Any]] = []
+    seen = set(existing_urls)
+    for direction in profile.get("discovery_directions", []):
+        domain = str(direction.get("domain") or "").strip()
+        name = str(direction.get("name") or "").strip()
+        query = str(direction.get("query") or "").strip()
+        if not domain or not query or direction.get("public_search") is not True:
+            continue
+        oa_url = "https://api.openalex.org/works?" + urlencode({
+            "search": query,
+            "filter": "is_paratext:false",
+            "sort": "publication_date:desc",
+            "per-page": "20",
+        })
+        if oa_url not in seen:
+            seen.add(oa_url)
+            sources.append({
+                "id": "dir-openalex-" + str(direction.get("id") or "topic"),
+                "domain": domain,
+                "title": f"OpenAlex 方向追踪 · {(name or query)[:48]}",
+                "adapter": "openalex",
+                "url": oa_url,
+                "interval_hours": 24,
+                "keywords": [],
+                "selected": True,
+                "profile_query": True,
+                "direction_id": direction["id"],
+                "origin": "direction_derived",
+                "tier": "primary",
+                "source_kind": "topic",
+                "reason": f"根据你的发现方向「{name or query}」自动生成的全学科一手论文流（零 Key）。",
+            })
+        if biomed_re.search(f"{domain} {name} {query}"):
+            pm_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?" + urlencode({
+                "db": "pubmed",
+                "term": query,
+            })
+            if pm_url not in seen:
+                seen.add(pm_url)
+                sources.append({
+                    "id": "dir-pubmed-" + str(direction.get("id") or "topic"),
+                    "domain": domain,
+                    "title": f"PubMed 方向追踪 · {(name or query)[:48]}",
+                    "adapter": "pubmed_eutils",
+                    "url": pm_url,
+                    "interval_hours": 24,
+                    "keywords": [],
+                    "selected": True,
+                    "profile_query": True,
+                    "direction_id": direction["id"],
+                    "origin": "direction_derived",
+                    "tier": "primary",
+                    "source_kind": "topic",
+                    "reason": f"根据生物医学方向「{name or query}」生成的 PubMed 官方检索流。",
+                })
+    return sources
+
+
 def query_sources(profile: dict[str, Any], existing_urls: set[str]) -> list[dict[str, Any]]:
     sources = []
     seen = set(existing_urls)
@@ -119,9 +184,21 @@ def query_sources(profile: dict[str, Any], existing_urls: set[str]) -> list[dict
             "id": "focus-" + direction["id"], "domain": direction["domain"],
             "title": ("定向检索 · " + direction["query"])[:120], "adapter": "tavily_search",
             "url": url, "interval_hours": 24, "keywords": [], "selected": False,
-            "origin": "manual", "reason": "使用画像中已授权的公开检索词，登记后可试采。",
+            "profile_query": True, "direction_id": direction["id"],
+            "origin": "manual", "tier": "search", "source_kind": "search",
+            "reason": "使用画像中已授权的公开检索词，登记后可试采。",
         })
     return sources
+
+
+def profile_query_sources(profile: dict[str, Any]) -> list[dict[str, Any]]:
+    return [*query_sources(profile, set()), *academic_direction_sources(profile, set())]
+
+
+def is_profile_query_source(source: dict[str, Any]) -> bool:
+    return source.get("profile_query") is True or str(source.get("id") or "").startswith((
+        "focus-", "dir-openalex-", "dir-pubmed-",
+    ))
 
 
 @dataclass(frozen=True)
@@ -141,23 +218,20 @@ def _match(term: str, text: str) -> bool:
     return normalized in text
 
 
-def learning_topic(profile: dict[str, Any], domain: str, title: str, summary: str) -> str:
-    text = f"{title} {summary}".casefold()
-    best, hits = "", 0
-    for direction in profile.get("discovery_directions", []):
-        if direction["domain"] != domain:
-            continue
-        count = sum(_match(term, text) for term in direction["terms"])
-        if count > hits:
-            best, hits = direction["name"], count
-    return f"{domain} · {best}" if best else ""
+def learning_direction(profile: dict[str, Any], row: Any, brief: dict[str, Any] | None = None) -> dict[str, Any]:
+    fit = assess_candidate(row, profile, brief)
+    return next((direction for direction in profile.get("discovery_directions", [])
+                 if direction["id"] == fit.direction_id), {})
 
 
 def is_confirmed_domain(profile: dict[str, Any], domain: str) -> bool:
     return any(direction["domain"] == domain for direction in profile.get("discovery_directions", []))
 
 
-def assess_candidate(row: Any, profile: dict[str, Any], brief: dict[str, Any] | None = None) -> DirectionFit:
+def assess_candidate(
+    row: Any, profile: dict[str, Any], brief: dict[str, Any] | None = None,
+    *, direction_depths: dict[str, float] | None = None,
+) -> DirectionFit:
     """同一条线索在预览和正式处理使用相同的相关性、深度和证据规则。"""
     directions = [item for item in profile.get("discovery_directions", []) if item["domain"] == row["domain"]]
     if not directions:
@@ -181,12 +255,16 @@ def assess_candidate(row: Any, profile: dict[str, Any], brief: dict[str, Any] | 
             eligible.append((len(hits) + (20 if example else 0), direction, hits))
     if not eligible:
         return DirectionFit()
-    _, direction, hits = max(eligible, key=lambda item: item[0])
+    eligible.sort(key=lambda item: item[0], reverse=True)
+    if len(eligible) > 1 and eligible[0][0] == eligible[1][0]:
+        return DirectionFit(reason="同时匹配多个方向")
+    _, direction, hits = eligible[0]
     ident, name = direction["id"], direction["name"]
     excluded = next((term for term in direction["avoid_terms"] if _match(term, text)), "")
     if excluded:
         return DirectionFit("review", ident, name, f"命中降级词「{excluded}」", -1.5)
     floor = DEPTH_LEVELS[direction["depth"]] or DEPTH_LEVELS.get(profile.get("depth"), 0)
+    floor = (direction_depths or {}).get(ident, floor)
     depth = brief.get("depth")
     if brief and floor and (type(depth) is not int or depth < floor):
         return DirectionFit("review", ident, name, "未达到方向的阅读深度", -1.2)

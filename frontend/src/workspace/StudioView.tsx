@@ -597,8 +597,8 @@ export function StudioView({
   return (
     <>
       <WorkspacePageHeader
+        compact
         title="工坊"
-        description="知识主动汇流成创作机会，融合智库 L2/L3 证据一键成稿，定稿后随新证据持续演进与分发。"
         navigation={
           <Tabs
             className="workspace-tabs-line"
@@ -614,10 +614,19 @@ export function StudioView({
         }
         actions={
           <>
+            {openImpacts.length > 0 && tab !== "opportunities" && (
+              <button
+                type="button"
+                className="workspace-btn"
+                onClick={() => setTab("opportunities")}
+                title="查看受新证据影响的定稿成果"
+              >
+                <Bell size={14} aria-hidden="true" /> {openImpacts.length} 篇待核修
+              </button>
+            )}
             <button type="button" className="workspace-btn" onClick={openCreate}>
               <Plus size={15} aria-hidden="true" /> 空白新建
             </button>
-
           </>
         }
       />

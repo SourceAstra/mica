@@ -21,6 +21,9 @@ from typing import Any, Callable
 from urllib.parse import quote
 
 from .discovery_limits import read_stage_limits
+from .licensed_sources import PROVIDERS
+from .web_list import normalize_web_list
+from .workspace import WorkspaceError
 
 MAX_SOURCE_CANDIDATES = 30
 
@@ -42,16 +45,23 @@ CATEGORIES: list[dict[str, str]] = [
 _CATEGORY_LABELS = {c["id"]: c["label"] for c in CATEGORIES}
 
 _ID_RE = re.compile(r"^[a-z0-9_]+$")
-_SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 DOMAIN_REQUIRED = ("id", "name", "aliases")
 DOMAIN_LIST_FIELDS = ("aliases", "keywords", "exclude_keywords")
 DOMAIN_SCALARS = ("name", "description", "parent")
 SOURCE_REQUIRED = ("id", "title", "url", "adapter", "interval_hours", "kind", "tier", "reason")
 KINDS = ("topic", "journal_toc", "preprint", "proceedings", "working_paper",
          "standard", "release", "news", "blog", "search")
+VENUE_KINDS = frozenset(("journal_toc", "proceedings"))
 TIERS = ("primary", "authority", "official", "vendor", "search")
+_TIER_RANK = {tier: idx for idx, tier in enumerate(TIERS)}
 # 源可引用的密钥提供方；与 knowledge.search_providers.OPTIONS 保持一致（测试同步校验）。
 KEY_PROVIDERS = ("tavily", "brave", "searxng")
+_BIOMED_DOMAIN_RE = re.compile(
+    r"医|临床|病|药|肿瘤|生物|基因|细胞|免疫|神经|解剖|病理|"
+    r"(?<![a-z0-9])(?:clinical|medical|medicine|biomed|bio|oncology|neuro|pharma|genomic)(?![a-z0-9])",
+    re.I,
+)
 
 
 def _adapters() -> tuple[str, ...]:
@@ -59,7 +69,7 @@ def _adapters() -> tuple[str, ...]:
         from .sources import ADAPTERS
         return tuple(ADAPTERS)
     except Exception:  # pragma: no cover - 仅在依赖缺失时降级
-        return ("rss", "web", "academic_arxiv", "git_releases", "tavily_search")
+        return ("rss", "web", "academic_arxiv", "openalex", "pubmed_eutils", "git_releases", "tavily_search")
 
 
 def _user_catalog_dir(root: Any) -> Path | None:
@@ -93,7 +103,7 @@ def _validate_source(domain_id: str, raw: Any, errors: list[str]) -> dict[str, A
         return None
     sid = str(raw["id"])
     if not _SOURCE_ID_RE.match(sid):
-        errors.append(f"{domain_id}/{sid}: 源 id 只允许小写字母、数字与连字符")
+        errors.append(f"{domain_id}/{sid}: 源 id 只允许小写字母、数字、连字符与下划线")
         return None
     url = str(raw["url"])
     if not url.startswith(("http://", "https://")):
@@ -101,6 +111,9 @@ def _validate_source(domain_id: str, raw: Any, errors: list[str]) -> dict[str, A
         return None
     if str(raw["adapter"]) not in _adapters():
         errors.append(f"{domain_id}/{sid}: 不支持的适配器 {raw['adapter']}")
+        return None
+    if raw["adapter"] in PROVIDERS:
+        errors.append(f"{domain_id}/{sid}: 授权数据库请通过专业数据库设置登记")
         return None
     interval = raw["interval_hours"]
     if type(interval) is not int or not 1 <= interval <= 720:
@@ -116,9 +129,23 @@ def _validate_source(domain_id: str, raw: Any, errors: list[str]) -> dict[str, A
     if key_provider and key_provider not in KEY_PROVIDERS:
         errors.append(f"{domain_id}/{sid}: key_provider 必须是 {'/'.join(KEY_PROVIDERS)}")
         return None
-    out = {k: raw[k] for k in ("id", "title", "url", "adapter", "interval_hours", "kind", "tier", "reason")}
-    if isinstance(raw.get("keywords"), list) and raw["keywords"]:
-        out["keywords"] = [str(k) for k in raw["keywords"]]
+    out: dict[str, Any] = {
+        k: raw[k] for k in ("id", "title", "url", "adapter", "interval_hours", "kind", "tier", "reason")
+    }
+    try:
+        web_list = normalize_web_list(raw.get("web_list"), out["adapter"])
+    except WorkspaceError as exc:
+        errors.append(f"{domain_id}/{sid}: {exc}")
+        return None
+    if web_list is not None:
+        out["web_list"] = web_list
+    if isinstance(raw.get("tags"), list) and raw["tags"]:
+        out["tags"] = [str(k) for k in raw["tags"]]
+    if isinstance(raw.get("filter_keywords"), list) and raw["filter_keywords"]:
+        out["filter_keywords"] = [str(k) for k in raw["filter_keywords"]]
+    elif isinstance(raw.get("keywords"), list) and raw["keywords"]:
+        # 兼容旧用户层配置中的 keywords 过滤写法；内置目录已全部迁移至 tags，不再误做标题截杀。
+        out["filter_keywords"] = [str(k) for k in raw["keywords"]]
     if key_provider:
         out["key_provider"] = key_provider
     if raw.get("enabled") is False:
@@ -134,8 +161,8 @@ def _parse_domain(data: Any, errors: list[str], layer: str = "builtin") -> dict[
     if not _ID_RE.match(did):
         errors.append(f"领域 id 非法: {data.get('id', '?')!r}")
         return None
-    # 用户层允许「仅追加源」的稀疏片段（只给 id + sources；name/aliases 交给内置层）。
-    sparse = layer == "user" and data.get("name") in (None, "")
+    # 允许稀疏片段（仅给 id + sources，name/aliases 留空由先加载文件或内置层提供）。
+    sparse = data.get("name") in (None, "")
     missing = [f for f in DOMAIN_REQUIRED if data.get(f) in (None, "", [])]
     if missing and not (sparse and set(missing) <= {"name", "aliases"}):
         errors.append(f"{did}: 缺少必填字段 {','.join(missing)}")
@@ -151,19 +178,23 @@ def _parse_domain(data: Any, errors: list[str], layer: str = "builtin") -> dict[
             continue
         seen_terms.add(norm)
         aliases.append(text)
-    domain: dict[str, Any] = {"id": did, "name": name,
-                              "aliases": aliases,
-                              "keywords": [], "exclude_keywords": [],
-                              "description": str(data.get("description") or ""),
-                              "parent": str(data.get("parent") or "cs_ai"),
-                              "sources": []}
+    domain: dict[str, Any] = {
+        "id": did,
+        "name": name,
+        "aliases": aliases,
+        "keywords": [],
+        "exclude_keywords": [],
+        "description": str(data.get("description") or ""),
+        "parent": str(data.get("parent") or ""),
+        "sources": [],
+    }
     if sparse:
         domain["sparse"] = True
     for field in ("keywords", "exclude_keywords"):
         if isinstance(data.get(field), list):
             domain[field] = [str(k) for k in data[field]]
-    if data.get("enabled") is False:
-        domain["enabled"] = False
+    if "enabled" in data and isinstance(data["enabled"], bool):
+        domain["enabled"] = data["enabled"]
     seen_ids: set[str] = set()
     for raw in data.get("sources") or []:
         src = _validate_source(did, raw, errors)
@@ -177,27 +208,34 @@ def _parse_domain(data: Any, errors: list[str], layer: str = "builtin") -> dict[
     return domain
 
 
-def _parse_file(path: Path, errors: list[str], layer: str = "builtin") -> list[dict[str, Any]]:
+def _parse_file(path: Path, errors: list[str], layer: str = "builtin") -> tuple[list[dict[str, Any]], bool]:
     try:
         with path.open("rb") as fh:
             data = tomllib.load(fh)
     except (OSError, tomllib.TOMLDecodeError) as exc:
         errors.append(f"{path.name}: 解析失败 {exc}")
-        return []
+        return [], True
     domains: list[dict[str, Any]] = []
     raw_domains = data.get("domain")
     if not isinstance(raw_domains, list) or not raw_domains:
         errors.append(f"{path.name}: 缺少 [[domain]] 表数组")
-        return domains
+        return domains, True
+    seen_in_file: set[str] = set()
     for raw in raw_domains:
         domain = _parse_domain(raw, errors, layer=layer)
-        if domain is not None:
-            domains.append(domain)
-    return domains
+        if domain is None:
+            continue
+        if domain["id"] in seen_in_file:
+            errors.append(f"{path.name}: 同文件内领域 id 重复 {domain['id']}，已跳过后者")
+            continue
+        seen_in_file.add(domain["id"])
+        domain["_file"] = path.name
+        domains.append(domain)
+    return domains, False
 
 
 def _merge(layers: list[tuple[str, list[dict[str, Any]]]]) -> tuple[list[dict[str, Any]], list[str]]:
-    """按层顺序合并领域：同层重复 id 跳过；跨层补源、按字段覆盖、同源 id 整体替换。"""
+    """按层与文件名顺序合并领域：跨文件按 domain.id 合并；同层同字段后加载者覆盖，同 source.id 整体替换。"""
     problems: list[str] = []
     order: list[str] = []
     merged: dict[str, dict[str, Any]] = {}
@@ -209,23 +247,25 @@ def _merge(layers: list[tuple[str, list[dict[str, Any]]]]) -> tuple[list[dict[st
                 if domain.get("sparse"):
                     problems.append(f"稀疏领域片段没有可合并的既有领域: {did}，已跳过")
                     continue
+                if not domain.get("parent"):
+                    domain["parent"] = "cs_ai"
                 domain["_layer"] = layer_name
                 merged[did] = domain
                 order.append(did)
                 continue
-            if existing.get("_layer") == layer_name:
-                problems.append(f"同层领域 id 重复（{layer_name} 层）: {did}，后者被跳过")
-                continue
-            # 跨层合并：稀疏片段只并源与列表；完整条目可按字段覆盖。
+            # 跨文件或跨层合并：稀疏片段只追加/替换源与非空列表；完整条目按非空字段覆盖。
             if not domain.get("sparse"):
                 for field in DOMAIN_SCALARS:
                     if domain.get(field):
                         existing[field] = domain[field]
             for field in DOMAIN_LIST_FIELDS:
                 if field in domain and domain[field]:
-                    existing[field] = domain[field]
-            if domain.get("enabled") is False:
-                existing["enabled"] = False
+                    if domain.get("sparse") and existing.get("_layer") == layer_name:
+                        existing[field] = list(dict.fromkeys([*existing[field], *domain[field]]))
+                    else:
+                        existing[field] = domain[field]
+            if "enabled" in domain:
+                existing["enabled"] = domain["enabled"]
             by_id = {s["id"]: s for s in existing["sources"]}
             for src in domain["sources"]:
                 by_id[src["id"]] = src  # 同 id 整体替换，新 id 追加
@@ -235,6 +275,7 @@ def _merge(layers: list[tuple[str, list[dict[str, Any]]]]) -> tuple[list[dict[st
     for did in order:
         domain = merged[did]
         domain.pop("_layer", None)
+        domain.pop("_file", None)
         if domain.get("enabled") is False:
             continue
         domain["sources"] = [s for s in domain["sources"] if s.get("enabled") is not False]
@@ -272,11 +313,12 @@ def load_catalog(user_dir: Path | None = None) -> list[dict[str, Any]]:
         domains: list[dict[str, Any]] = []
         for f in sorted(path.glob("*.toml")):
             errors: list[str] = []
-            parsed = _parse_file(f, errors, layer=layer)
+            parsed, file_skipped = _parse_file(f, errors, layer=layer)
             if errors:
+                level = logging.ERROR if layer == "builtin" else logging.WARNING
+                action = "已跳过整个文件" if file_skipped else "已跳过其中的非法条目"
                 for e in errors:
-                    log.log(logging.ERROR if layer == "builtin" else logging.WARNING,
-                            "目录文件 %s（%s 层）被跳过: %s", f.name, layer, e)
+                    log.log(level, "目录文件 %s（%s 层）%s: %s", f.name, layer, action, e)
             domains.extend(parsed)
         layers.append((layer, domains))
     domains, problems = _merge(layers)
@@ -290,22 +332,44 @@ def load_catalog(user_dir: Path | None = None) -> list[dict[str, Any]]:
     return domains
 
 
+def _source_order(source: dict[str, Any]) -> tuple[bool, int, bool]:
+    return (
+        bool(source.get("key_provider")),
+        _TIER_RANK[source["tier"]],
+        source["kind"] not in VENUE_KINDS,
+    )
+
+
 def list_catalog_domains(user_dir: Path | None = None) -> list[dict[str, Any]]:
     """返回分组概要；目录候选不会自动授权或启动采集。"""
     out: list[dict[str, Any]] = []
     for d in load_catalog(user_dir):
         parent = d.get("parent") or "cs_ai"
         label = _CATEGORY_LABELS.get(parent, "其他领域")
-        sources = d["sources"]
-        out.append({"id": d["id"], "name": d["name"], "parent": parent,
-                    "parent_label": label,
-                    "group": parent, "group_label": label,  # 兼容旧字段名
-                    "description": d.get("description") or "",
-                    "aliases": list(d["aliases"]), "keywords": list(d["keywords"]),
-                    "source_count": len(sources),
-                    "public_source_count": sum(not s.get("key_provider") for s in sources),
-                    "preview_titles": [s["title"] for s in sources
-                                       if not s.get("key_provider")][:2]})
+        sources = sorted(d["sources"], key=_source_order)
+        public_sources = [s for s in sources if not s.get("key_provider")]
+        out.append({
+            "id": d["id"],
+            "name": d["name"],
+            "parent": parent,
+            "parent_label": label,
+            "group": parent,
+            "group_label": label,  # 兼容旧字段名
+            "description": d.get("description") or "",
+            "aliases": list(d["aliases"]),
+            "keywords": list(d["keywords"]),
+            "source_count": len(sources),
+            "public_source_count": len(public_sources),
+            "primary_count": sum(1 for s in public_sources if s.get("tier") == "primary"),
+            "authority_count": sum(1 for s in public_sources if s.get("tier") == "authority"),
+            "official_count": sum(1 for s in public_sources if s.get("tier") == "official"),
+            "preview_titles": [s["title"] for s in public_sources[:3]],
+            "preview_sources": [
+                {"title": s["title"], "tier": s.get("tier") or "official",
+                 "kind": s.get("kind") or "blog", "adapter": s["adapter"]}
+                for s in public_sources[:3]
+            ],
+        })
     return out
 
 
@@ -345,42 +409,112 @@ def match_catalog_for_domains(
             for kw in cat["exclude_keywords"]:
                 if kw not in exclude_keywords:
                     exclude_keywords.append(kw)
-            for src in sorted(cat["sources"], key=lambda s: bool(s.get("key_provider"))):
+            for src in sorted(cat["sources"], key=_source_order):
                 needs_key = bool(src.get("key_provider"))
                 configured = key_status(src["key_provider"]) if needs_key and key_status else None
-                candidates.append({**src, "domain": user_dom,
-                    "selected": not needs_key or configured is True,
+                is_vendor = src.get("tier") == "vendor"
+                candidates.append({
+                    **src,
+                    "keywords": list(src.get("filter_keywords") or []),
+                    "tags": list(src.get("tags") or []),
+                    "domain": user_dom,
+                    "selected": (not needs_key and not is_vendor) or configured is True,
                     "origin": "builtin_catalog",
                     "requires_search_key": needs_key,
                     "key_configured": configured,
                     "kind": "topic_search" if needs_key else "publisher_feed",
-                    "source_kind": src.get("kind"), "tier": src.get("tier"),
-                    "provider": "公开出版方" if not needs_key else str(src.get("key_provider")),
+                    "source_kind": src.get("kind"),
+                    "tier": src.get("tier"),
+                    "provider": str(src["key_provider"]) if needs_key else (
+                        "OpenAlex 索引" if src["adapter"] == "openalex" else "公开出版方"
+                    ),
                     "reason": src["reason"] + (
                         f"；需要 {src['key_provider']} Key" + ("（已配置）" if configured else "（未配置，勾选前请先在设置里配置）")
-                        if needs_key else "")})
+                        if needs_key else ""
+                    ),
+                })
         else:
-            # 未知领域：arXiv 全文检索作为课题级骨干（零 Key），Google 新闻降为不勾选的补充。
+            # 未知领域：以 OpenAlex 全学科一手课题流为骨干（零 Key、支持中英文）；生物医学叠加 PubMed；ASCII 词叠加 arXiv。
             q = quote(user_dom, safe="")
-            arxiv_url = ("https://export.arxiv.org/api/query?search_query=all:%22" + q
-                         + "%22&sortBy=submittedDate&sortOrder=descending&max_results=30")
+            openalex_url = (
+                "https://api.openalex.org/works?search=" + q
+                + "&filter=is_paratext:false&sort=publication_date:desc&per-page=20"
+            )
             candidates.append({
-                "id": "arxiv-topic", "title": f"arXiv 全文检索「{user_dom}」",
-                "url": arxiv_url, "domain": user_dom, "adapter": "academic_arxiv", "interval_hours": 24,
-                "keywords": [], "selected": True, "origin": "builtin_catalog",
-                "kind": "publisher_feed", "source_kind": "topic", "tier": "primary",
-                "provider": "arXiv", "requires_search_key": False,
-                "reason": "未知领域的课题级学术骨干源：按领域词全文检索 arXiv 论文（可在确认后修改检索词）。",
+                "id": "openalex-topic",
+                "title": f"OpenAlex 学术课题流「{user_dom}」",
+                "url": openalex_url,
+                "domain": user_dom,
+                "adapter": "openalex",
+                "interval_hours": 24,
+                "keywords": [],
+                "selected": True,
+                "origin": "builtin_catalog",
+                "kind": "publisher_feed",
+                "source_kind": "topic",
+                "tier": "primary",
+                "provider": "OpenAlex",
+                "requires_search_key": False,
+                "reason": "未知领域的全学科一手学术骨干源（2.5亿+ 文献，覆盖期刊/会议/预印本，零 Key）。",
             })
-            google_url = f"https://news.google.com/rss/search?q={quote(user_dom, safe='')}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
+            if _BIOMED_DOMAIN_RE.search(user_dom):
+                pubmed_url = f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term={q}"
+                candidates.append({
+                    "id": "pubmed-topic",
+                    "title": f"PubMed 生物医学课题流「{user_dom}」",
+                    "url": pubmed_url,
+                    "domain": user_dom,
+                    "adapter": "pubmed_eutils",
+                    "interval_hours": 24,
+                    "keywords": [],
+                    "selected": True,
+                    "origin": "builtin_catalog",
+                    "kind": "publisher_feed",
+                    "source_kind": "topic",
+                    "tier": "primary",
+                    "provider": "PubMed",
+                    "requires_search_key": False,
+                    "reason": "生物医学官方 E-utilities 检索流，覆盖临床与生命科学一手文献。",
+                })
+            if user_dom.isascii():
+                arxiv_url = (
+                    "https://export.arxiv.org/api/query?search_query=all:%22" + q
+                    + "%22&sortBy=submittedDate&sortOrder=descending&max_results=20"
+                )
+                candidates.append({
+                    "id": "arxiv-topic",
+                    "title": f"arXiv 预印本检索「{user_dom}」",
+                    "url": arxiv_url,
+                    "domain": user_dom,
+                    "adapter": "academic_arxiv",
+                    "interval_hours": 24,
+                    "keywords": [],
+                    "selected": True,
+                    "origin": "builtin_catalog",
+                    "kind": "publisher_feed",
+                    "source_kind": "topic",
+                    "tier": "primary",
+                    "provider": "arXiv",
+                    "requires_search_key": False,
+                    "reason": "英文理工课题预印本追踪，可在确认后调整检索表达式。",
+                })
+            google_url = f"https://news.google.com/rss/search?q={q}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
             if len(google_url) <= 2048:
                 candidates.append({
+                    "id": "google-news-topic",
                     "title": f"Google 新闻主题检索「{user_dom}」",
                     "url": google_url,
-                    "domain": user_dom, "adapter": "rss", "interval_hours": 24,
-                    "keywords": [], "selected": False, "origin": "builtin_catalog",
-                    "kind": "topic_search", "source_kind": "news", "tier": "search",
-                    "provider": "Google 新闻", "requires_search_key": False,
+                    "domain": user_dom,
+                    "adapter": "rss",
+                    "interval_hours": 24,
+                    "keywords": [],
+                    "selected": False,
+                    "origin": "builtin_catalog",
+                    "kind": "topic_search",
+                    "source_kind": "news",
+                    "tier": "search",
+                    "provider": "Google 新闻",
+                    "requires_search_key": False,
                     "query_disclosure": f"授权采集后，检索词「{user_dom}」将发送给 Google 新闻。",
                     "reason": "Google 新闻聚合检索（新闻密度较低，默认不勾选，作为学术源的补充）。",
                 })

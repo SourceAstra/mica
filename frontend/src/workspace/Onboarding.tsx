@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
-import { DiscoveryProfileEditor } from "./DiscoveryProfileEditor";
+import { ArrowRight, CheckCircle2, Clock3, Cpu, Rss } from "lucide-react";
 import type { DiscoveryDirection } from "./DiscoveryProfileEditor";
-import { api, itemStatusLabels, kinds, message, parseApiKey } from "./api";
-import { adapterLabels } from "./discoveryDisplay";
-import { findPoolModel, importPoolModels, modelChoiceLabel, modelConnection, modelKeyStatusLabel } from "./modelPool";
+import { OnboardingIdentity } from "./OnboardingIdentity";
+import { OnboardingSourceProgress } from "./OnboardingSourceProgress";
+import type { SourceStartup } from "./OnboardingSourceProgress";
+import { OnboardingSources } from "./OnboardingSources";
+import { api, itemStatusLabels, message, parseApiKey } from "./api";
+import { defaultPoolModel, findPoolModel, importPoolModels, modelChoiceLabel, modelConnection, modelKeyStatusLabel } from "./modelPool";
 import { settingsLocation } from "./routes";
 import type {
   CatalogDomain,
@@ -13,7 +16,7 @@ import type {
   ModelPoolResponse,
   ModelTestResult,
   Output,
-  ProviderPreset,
+  SourceSuggestion,
 } from "./types";
 import { MicaLogoMark } from "./ui";
 import "./onboarding.css";
@@ -45,18 +48,7 @@ export type WorkspaceEntryState = {
   light: boolean;
   toggleTheme: () => void;
 };
-export type CandidateSource = {
-  id: string;
-  title: string;
-  url: string;
-  domain: string;
-  adapter: "rss" | "web" | "academic_arxiv" | "git_releases" | "tavily_search";
-  interval_hours: number;
-  keywords?: string[];
-  reason: string;
-  selected: boolean;
-  origin: "builtin_catalog" | "ai_recommended" | "manual";
-};
+export type CandidateSource = SourceSuggestion;
 type Snapshot = {
   draft: {
     revision_id: string;
@@ -81,9 +73,24 @@ type Snapshot = {
   }[];
   recommended_sources?: CandidateSource[];
   interpret_meta?: { mode: string; model_uid?: string; reason?: string };
-  suggest_meta?: { model_uid?: string; raw_count?: number; accepted_count?: number };
-  configured_sources?: { id: string; title: string; status: string }[];
+  suggest_meta?: {
+    model_uid?: string;
+    raw_count?: number;
+    accepted_count?: number;
+    verified_count?: number;
+    dropped_unverified_count?: number;
+  };
   skipped_sources?: { url: string; reason: string }[];
+  source_startups?: SourceStartup[];
+  collection_schedule?: { timezone: string; time: string };
+  source_plan?: {
+    preset_keywords: string[];
+    exclude_keywords: string[];
+    omitted_source_count: number;
+    available_slots: number | null;
+    candidate_limit: number;
+    existing_count: number;
+  };
 };
 const blank: Persona = {
   description: "",
@@ -97,10 +104,14 @@ const blank: Persona = {
   private_constraints: "",
   output_kind: "creation_studio",
 };
-const labels = ["配置大模型", "描述人物画像", "确认人物画像", "知识源与资料", "确认启用"];
+const steps = [
+  { id: "model", label: "连接模型（可选）", title: "选择如何开始", detail: "让知识主动到来，让知识创造价值。从公开订阅开始，也可以连接模型做提炼与伴读。" },
+  { id: "identity", label: "身份与关注主题", title: "你想持续了解什么？", detail: "从角色范例开始，或直接选择主题。所选主题决定下一步的来源推荐。" },
+  { id: "sources", label: "精选知识源", title: "选择要接收的来源", detail: "可先用探针预览样本。勾选来源后，在下一步确认正式试采。" },
+  { id: "receive", label: "开始接收", title: "开始接收知识更新", detail: "核对关注主题与来源。确认后，来源将先试采，通过后才能启用。" },
+] as const;
+type Step = typeof steps[number]["id"];
 const statuses: Record<string, string> = itemStatusLabels;
-
-const readDomains = (text: string) => [...new Set(text.split(/[、，,\n]/).map((item) => item.trim()).filter(Boolean))];
 
 async function llmPost<T>(path: string, body: unknown): Promise<T> {
   const controller = new AbortController();
@@ -136,29 +147,28 @@ export function WorkspaceEntry({
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [editing, setEditing] = useState(false);
   const [querySuggestion, setQuerySuggestion] = useState<DiscoveryQuerySuggestion>();
-  const [step, setStep] = useState(0);
+  const [step, setStep] = useState<Step>("model");
   const [profile, setProfile] = useState<Persona>(blank);
-  const [domainText, setDomainText] = useState("");
   const [candidateSources, setCandidateSources] = useState<CandidateSource[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [autonomyMode, setAutonomyMode] = useState<"auto_default" | "manual_strict">(
-    "auto_default",
-  );
+  const [automaticCollection, setAutomaticCollection] = useState(true);
+  const [collectionTime, setCollectionTime] = useState("08:00");
+  const [collectionTimezone, setCollectionTimezone] = useState("");
   const [light, setLight] = useState(() => {
     try {
-      return localStorage.getItem("mica-theme") === "light";
+      // 默认浅色；显式选过深色（mica-theme=dark）才走深色。
+      return localStorage.getItem("mica-theme") !== "dark";
     } catch {
-      return false;
+      return true;
     }
   });
 
-  // Step 0：大模型发现与选择状态
+  // 可选的模型配置
   const [poolModels, setPoolModels] = useState<ModelPoolEntry[]>([]);
   const [activeModelUid, setActiveModelUid] = useState("");
-  const [poolRevision, setPoolRevision] = useState("");
-  const [presets, setPresets] = useState<ProviderPreset[]>([]);
+  const [modelPool, setModelPool] = useState<ModelPoolResponse | null>(null);
   const [discProvider, setDiscProvider] = useState("bigmodel");
   const [discProtocol, setDiscProtocol] = useState<"" | "openai" | "anthropic" | "ollama">("");
   const [discBaseUrl, setDiscBaseUrl] = useState("https://open.bigmodel.cn/api/anthropic");
@@ -168,40 +178,47 @@ export function WorkspaceEntry({
   const [manualModelId, setManualModelId] = useState("");
   const [modelTestMsg, setModelTestMsg] = useState("");
 
-  // Step 2/3：内置领域目录与预设关键词
+  // 关注主题和待确认来源
   const [catalogDomains, setCatalogDomains] = useState<CatalogDomain[]>([]);
-  const [presetKeywords, setPresetKeywords] = useState<string[]>([]);
-  const [selectedKeywords, setSelectedKeywords] = useState<string[]>([]);
-  const [excludeKeywords, setExcludeKeywords] = useState<string[]>([]);
-  const [keywordsEdited, setKeywordsEdited] = useState(false);
-  const [newKwInput, setNewKwInput] = useState("");
-  const [srcTitle, setSrcTitle] = useState("");
-  const [srcUrl, setSrcUrl] = useState("");
-  const [srcAdapter, setSrcAdapter] = useState<CandidateSource["adapter"]>("rss");
-  const [srcDomain, setSrcDomain] = useState("");
-  const [srcKeywords, setSrcKeywords] = useState("");
+  const [workspaceKeywords, setWorkspaceKeywords] = useState<string[]>([]);
+  const [keywordOverride, setKeywordOverride] = useState<string[] | null>(null);
   const [suggestBusy, setSuggestBusy] = useState(false);
-  const autoCatalogRef = useRef("");
 
   const toggleTheme = () => setLight((theme) => !theme);
 
   const adopt = useCallback(
-    (data: Snapshot, opts?: { keepStep?: boolean }) => {
+    (data: Snapshot, opts?: { keepStep?: boolean; keepSourceChoices?: boolean }) => {
       setSnapshot(data);
       const p = data.draft?.profile ?? data.active?.profile ?? blank;
       setProfile(p);
-      setDomainText(p.domains.join("、"));
-      setSrcDomain((prev) => (prev && p.domains.includes(prev) ? prev : p.domains[0] || ""));
-      if (Array.isArray(data.recommended_sources)) {
-        setCandidateSources(data.recommended_sources);
-      }
+      const planned = data.recommended_sources ?? [];
+      setCandidateSources((current) => {
+        if (!opts?.keepSourceChoices) return planned;
+        const choices = new Map(planned.map((source) => [source.url, source]));
+        for (const source of current) {
+          if (!p.domains.includes(source.domain)) continue;
+          const match = choices.get(source.url);
+          if (match?.domain === source.domain) {
+            const ruleKeys = Object.keys({ ...source.web_list, ...match.web_list });
+            const sameParser = source.adapter === match.adapter
+              && JSON.stringify(source.web_list, ruleKeys) === JSON.stringify(match.web_list, ruleKeys);
+            choices.set(source.url, {
+              ...match,
+              selected: source.selected,
+              keywords: source.keywords,
+              probe: sameParser ? source.probe ?? match.probe : match.probe,
+            });
+          } else if (!match && (data.draft?.stage === "profile" ||
+            (source.origin === "manual" && !source.id.startsWith("focus-")))) {
+            choices.set(source.url, source);
+          }
+        }
+        return [...choices.values()].slice(0, data.source_plan?.candidate_limit ?? 30);
+      });
       if (!opts?.keepStep) {
         setStep(
-          data.draft
-            ? { profile: 2, materials: 3, review: 4 }[data.draft.stage]
-            : data.active
-              ? 2
-              : 0,
+          data.draft ? ({ profile: "identity", materials: "sources", review: "receive" } as const)[data.draft.stage]
+            : data.active ? "identity" : "model",
         );
       }
     },
@@ -210,16 +227,18 @@ export function WorkspaceEntry({
 
   const loadEnvAndPool = useCallback(async () => {
     try {
-      const [mp, cd] = await Promise.all([
+      const [pool, catalog] = await Promise.allSettled([
         api<ModelPoolResponse>("/models/pool"),
-        api<{ domains: CatalogDomain[] }>("/catalog/domains").catch(() => ({ domains: [] })),
+        api<{ domains: CatalogDomain[] }>("/catalog/domains"),
       ]);
-      const models = mp.models || [];
-      setPoolModels(models);
-      setActiveModelUid(mp.active_model_uid || models[0]?.uid || "");
-      setPoolRevision(mp.revision_id);
-      setPresets(mp.presets || []);
-      setCatalogDomains(cd.domains || []);
+      if (pool.status === "fulfilled") {
+        setModelPool(pool.value);
+        setPoolModels(pool.value.models);
+        setActiveModelUid(pool.value.active_model_uid);
+      }
+      if (catalog.status === "fulfilled") setCatalogDomains(catalog.value.domains);
+      if (pool.status === "rejected") setError(message(pool.reason));
+      else if (catalog.status === "rejected") setError(message(catalog.reason));
     } catch (err) {
       setError(message(err));
     }
@@ -231,13 +250,13 @@ export function WorkspaceEntry({
     try {
       const [onb, prompts] = await Promise.all([
         api<Snapshot>("/onboarding"),
-        api<{ value: { high_keywords: string[] } }>("/settings/prompts"),
+        api<{ value: { high_keywords: string[] } }>("/settings/prompts").catch(() => null),
         loadEnvAndPool(),
       ]);
-      const keywords = onb.active ? prompts.value.high_keywords : [];
-      setPresetKeywords(keywords);
-      setSelectedKeywords(keywords);
-      setKeywordsEdited(false);
+      setWorkspaceKeywords(prompts?.value.high_keywords || []);
+      setKeywordOverride(null);
+      setCollectionTime(onb.collection_schedule?.time || "08:00");
+      setCollectionTimezone(onb.collection_schedule?.timezone || "");
       adopt(onb);
     } catch (e) {
       setError(message(e));
@@ -249,6 +268,10 @@ export function WorkspaceEntry({
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (editing || !snapshot?.active) window.scrollTo(0, 0);
+  }, [editing, snapshot?.active?.revision_id, step]);
 
   useEffect(() => {
     document.body.classList.add("mica-workspace-body");
@@ -276,10 +299,18 @@ export function WorkspaceEntry({
     }
   };
 
-  const enabledModels = poolModels.filter((m) => m.enabled);
-  const activeModel = enabledModels.find((model) => model.uid === activeModelUid) || enabledModels[0];
+  const enabledModels = (modelPool?.models ?? []).filter((model) => model.enabled && model.api_key_configured);
+  const activeModel = defaultPoolModel(enabledModels, modelPool?.active_model_uid ?? "");
+  const poolRevision = modelPool?.revision_id;
+  const presets = modelPool?.presets ?? [];
+  const modelEdited = Boolean(modelPool && (poolModels !== modelPool.models || activeModelUid !== modelPool.active_model_uid));
   const revision = snapshot?.draft?.revision_id ?? snapshot?.active?.revision_id ?? null;
   const selectedSources = candidateSources.filter((s) => s.selected);
+  const sourcePlan = snapshot?.source_plan;
+  const selectedKeywords = keywordOverride ?? (snapshot?.active ? workspaceKeywords : sourcePlan?.preset_keywords || []);
+  const presetKeywords = [...new Set([...selectedKeywords, ...workspaceKeywords, ...(sourcePlan?.preset_keywords ?? [])])];
+  const canSchedule = !snapshot?.active && selectedSources.length > 0;
+  const exceedsCapacity = sourcePlan?.available_slots != null && selectedSources.length > sourcePlan.available_slots;
 
   const connection = modelConnection(discProvider, discProtocol, discBaseUrl, discKeyInput);
 
@@ -356,239 +387,133 @@ export function WorkspaceEntry({
     }
   };
 
-  const saveModelPoolAndNext = async (goNext: boolean) => {
+  const saveModelPoolAndReturn = async () => {
+    if (!modelEdited) {
+      setStep("identity");
+      return;
+    }
     if (!poolRevision) {
       setError("模型池尚未加载，请重新进入配置。");
       return;
     }
-    await run(async () => {
-      const res = await api<ModelPoolResponse>("/models/pool", {
-        method: "PUT",
-        body: JSON.stringify({
-          models: poolModels,
-          active_model_uid: activeModelUid || poolModels[0]?.uid || "",
-          revision_id: poolRevision,
-        }),
-      });
-      setPoolModels(res.models || []);
-      setActiveModelUid(res.active_model_uid || "");
-      setPoolRevision(res.revision_id);
-      setNotice("大模型配置已保存生效。");
-      if (goNext) setStep(1);
+    const res = await api<ModelPoolResponse>("/models/pool", {
+      method: "PUT",
+      body: JSON.stringify({
+        models: poolModels,
+        active_model_uid: defaultPoolModel(poolModels, activeModelUid)?.uid ?? "",
+        revision_id: poolRevision,
+      }),
     });
+    setModelPool(res);
+    setPoolModels(res.models);
+    setActiveModelUid(res.active_model_uid);
+    if (res.models.some((model) => model.enabled && model.api_key_configured)) {
+      setNotice("模型配置已保存。");
+      setStep("identity");
+    } else {
+      setNotice("模型池已保存。可补齐密钥后连接，或直接继续公开订阅。");
+    }
   };
 
-  const matchBuiltinCatalog = useCallback(
-    async (explicitDomains?: string[]) => {
-      const targetDomains = explicitDomains?.length ? explicitDomains : profile.domains;
-      if (!targetDomains.length) return;
-      try {
-        const res = await api<{
-          sources: CandidateSource[];
-          preset_keywords: string[];
-          exclude_keywords: string[];
-        }>("/catalog/match", {
-          method: "POST",
-          body: JSON.stringify({ domains: targetDomains }),
-        });
-        const kws = res.preset_keywords || [];
-        setPresetKeywords([...new Set([...selectedKeywords, ...kws])]);
-        if (!snapshot?.active) {
-          setSelectedKeywords((prev) => (prev.length || keywordsEdited ? prev : kws));
-          setExcludeKeywords(res.exclude_keywords || []);
-        }
-        setCandidateSources((prev) => {
-          const seen = new Set(prev.map((x) => x.url));
-          const merged = [...prev];
-          for (const s of res.sources || []) {
-            if (!seen.has(s.url)) {
-              seen.add(s.url);
-              merged.push(s);
-            }
-          }
-          return merged;
-        });
-        if (res.sources?.length) {
-          setNotice(
-            `已按所选领域零成本匹配 ${res.sources.length} 个内置权威知识源与 ${kws.length} 个预设关键词（未消耗模型 Token）。`,
-          );
-        }
-      } catch (e) {
-        setError(message(e));
-      }
-    },
-    [keywordsEdited, profile.domains, selectedKeywords, snapshot?.active],
-  );
-
-  const suggestSources = useCallback(async () => {
+  const suggestSources = async () => {
     setSuggestBusy(true);
     setError("");
     setNotice("");
     try {
       const data = await llmPost<Snapshot>("/onboarding/suggest-sources", {
         revision_id: revision,
+        sources: candidateSources,
       });
       adopt(data, { keepStep: true });
+      const dropped = data.suggest_meta?.dropped_unverified_count ?? 0;
+      const verified = data.suggest_meta?.verified_count ?? 0;
       setNotice(
-        `大模型（${data.suggest_meta?.model_uid || "默认模型"}）已补充推荐 ${data.suggest_meta?.accepted_count ?? 0} 个知识源；请勾选确认后进入下一步。`,
+        `AI 寻源完成：新增通过探针验真 ${verified} 个来源` +
+          (dropped ? `（已自动剔除 ${dropped} 个失效或拦截链接）` : "") +
+          `，当前候选共 ${data.recommended_sources?.length ?? 0} 个。`,
       );
     } catch (e) {
       setError(message(e));
     } finally {
       setSuggestBusy(false);
     }
-  }, [adopt, revision]);
-
-  useEffect(() => {
-    const key = `${revision || "active"}:${profile.domains.join(",")}`;
-    if (
-      step === 3 &&
-      profile.domains.length > 0 &&
-      candidateSources.length === 0 &&
-      autoCatalogRef.current !== key
-    ) {
-      autoCatalogRef.current = key;
-      void matchBuiltinCatalog();
-    }
-  }, [candidateSources.length, matchBuiltinCatalog, profile.domains, revision, step]);
-
-  const addManualSource = () => {
-    const title = srcTitle.trim();
-    const rawUrl = srcUrl.trim();
-    if (!title || !rawUrl) {
-      setError("请填写知识源标题和地址，或输入公开检索词。");
-      return;
-    }
-    const url =
-      srcAdapter === "tavily_search" && !/^https?:\/\//i.test(rawUrl)
-        ? `https://api.tavily.com/search?q=${encodeURIComponent(rawUrl)}&topic=news`
-        : rawUrl;
-    if (candidateSources.some((s) => s.url === url)) {
-      setError("该知识源 URL 已在候选列表中。");
-      return;
-    }
-    const domain = srcDomain || profile.domains[0] || "未分类";
-    const kws = srcKeywords
-      .split(/[、，,\n]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    setCandidateSources((prev) => [
-      ...prev,
-      {
-        id: `manual-${Date.now()}`,
-        title,
-        url,
-        domain,
-        adapter: srcAdapter,
-        interval_hours: 24,
-        keywords: kws,
-        reason: "用户手动补充",
-        selected: true,
-        origin: "manual",
-      },
-    ]);
-    setSrcTitle("");
-    setSrcUrl("");
-    setSrcKeywords("");
-    setError("");
   };
 
-  async function interpretProfile(editing: boolean) {
-    const domains = readDomains(domainText);
+  const draftProfile = () => ({
+    ...profile,
+    discovery_directions: (profile.discovery_directions ?? []).filter(
+      (direction) => direction.name.trim() && profile.domains.includes(direction.domain),
+    ),
+  });
+
+  async function interpretProfile() {
     const data = await llmPost<Snapshot>("/onboarding/interpret", {
       description: profile.description,
       calibration_context: profile.calibration_context || "",
       calibration_question: profile.calibration_question || "",
       calibration_answer: profile.calibration_answer || "",
       revision_id: revision,
-      ...(editing ? { profile: {
-        ...profile, domains,
-        discovery_directions: (profile.discovery_directions || []).filter((direction) =>
-          direction.name.trim() && domains.includes(direction.domain)),
-      } } : {}),
+      use_model: true,
+      merge_suggested_domains: true,
+      profile: draftProfile(),
     });
-    adopt(data);
+    adopt(data, { keepSourceChoices: true });
     setNotice(data.interpret_meta?.mode === "llm"
-      ? "已结合输入整理发现方向，请核对建议和依据。"
-      : data.interpret_meta?.reason || "已按本地规则整理，请补充希望跟踪的方向。");
+      ? "已整理主题与研究方向，可以在下方核对并修改。"
+      : data.interpret_meta?.reason || "草案已保存，可以手动调整主题。");
   }
 
-  const calibrationContext = (
-    <label className="onb-question">
-      代表性材料摘录或摘要（选填）
-      <textarea rows={3} maxLength={6000} value={profile.calibration_context || ""}
-        placeholder="贴一段能说明你想追踪什么的文章或项目复盘"
-        onChange={(event) => update("calibration_context", event.target.value)} />
-      <span className="onb-muted">材料保存在本机，只交给已配置为私有边界的模型解析。</span>
-    </label>
-  );
-
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    void run(async () => {
-      if (step === 0) {
-        if (poolModels.length > 0) {
-          await saveModelPoolAndNext(true);
-        } else {
-          setStep(1);
-        }
-        return;
-      }
-      if (step === 1) {
-        await interpretProfile(false);
-        return;
-      }
-      if (step === 2) {
-        const domains = readDomains(domainText);
-        adopt(
-          await api<Snapshot>("/onboarding/draft", {
-            method: "PUT",
-            body: JSON.stringify({
-              profile: {
-                ...profile,
-                domains,
-                discovery_directions: (profile.discovery_directions || []).filter((direction) => domains.includes(direction.domain)),
-              },
-              revision_id: revision,
-            }),
-          }),
-        );
-        return;
-      }
-      if (step === 3) {
-        adopt(
-          await api<Snapshot>("/onboarding/review", {
-            method: "POST",
-            body: JSON.stringify({
-              revision_id: revision,
-              sources: candidateSources,
-            }),
-          }),
-        );
-        return;
-      }
-      if (step === 4) {
-        const activated = await api<Snapshot>("/onboarding/activate", {
-          method: "POST",
-          body: JSON.stringify({
-            revision_id: revision,
-            ...(!snapshot?.active || keywordsEdited ? { high_keywords: selectedKeywords } : {}),
-            ...(!snapshot?.active ? { exclude_keywords: excludeKeywords } : {}),
-          }),
-        });
-        await api("/autonomy", {
-          method: "PUT",
-          body: JSON.stringify({ mode: autonomyMode }),
-        }).catch(() => null);
-        adopt(activated, { keepStep: true });
-        setEditing(Boolean(activated.configured_sources?.some((source) => source.status !== "active")
-          || activated.skipped_sources?.length));
-      }
-    });
+  const openCollected = () => {
+    window.location.hash = "#discover/collected";
+    setEditing(false);
   };
 
-  const update = <K extends keyof Persona>(key: K, value: Persona[K]) =>
-    setProfile((p) => ({ ...p, [key]: value }));
+  const goToStep = (next: Step) => {
+    setError("");
+    setNotice("");
+    setStep(next);
+  };
+
+  const submitStep: Record<Step, () => Promise<void>> = {
+    model: saveModelPoolAndReturn,
+    identity: async () => {
+      adopt(await api<Snapshot>("/onboarding/draft", {
+        method: "PUT",
+        body: JSON.stringify({ profile: draftProfile(), revision_id: revision }),
+      }), { keepSourceChoices: true });
+    },
+    sources: async () => {
+      adopt(await api<Snapshot>("/onboarding/review", {
+        method: "POST",
+        body: JSON.stringify({ revision_id: revision, sources: candidateSources }),
+      }));
+    },
+    receive: async () => {
+      const activated = await api<Snapshot>("/onboarding/activate", {
+        method: "POST",
+        body: JSON.stringify({
+          revision_id: revision,
+          start_sources: selectedSources.length > 0,
+          ...(keywordOverride !== null || (!snapshot?.active && selectedKeywords.length) ? { high_keywords: selectedKeywords } : {}),
+          ...(!snapshot?.active && sourcePlan?.exclude_keywords.length ? { exclude_keywords: sourcePlan.exclude_keywords } : {}),
+          ...(!snapshot?.active ? { local_collection_time: canSchedule && automaticCollection ? collectionTime : "" } : {}),
+        }),
+      });
+      adopt(activated, { keepStep: true });
+      if (activated.source_startups?.length || activated.skipped_sources?.length) {
+        setEditing(true);
+      } else if (!snapshot?.active) {
+        openCollected();
+      } else {
+        setEditing(false);
+      }
+    },
+  };
+
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    void run(submitStep[step]);
+  };
 
   const importFile = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -625,19 +550,25 @@ export function WorkspaceEntry({
           light,
           toggleTheme,
           openProfile: (suggestion) => {
-            autoCatalogRef.current = "";
             setQuerySuggestion(suggestion);
             setEditing(true);
             void load().then(() => {
-              if (suggestion) setStep(2);
+              if (suggestion) setStep("identity");
             });
           },
         })}
       </>
     );
 
-  const registered = snapshot?.configured_sources?.filter((source) => source.status !== "active") || [];
-  const skipped = snapshot?.skipped_sources || [];
+  const currentStep = steps.findIndex(({ id }) => id === step);
+  const skipped = snapshot?.skipped_sources ?? [];
+  const activatedWithSources = Boolean(snapshot?.active && (snapshot.source_startups?.length || skipped.length));
+  const submitLabel: Record<Step, string> = {
+    model: modelEdited || !activeModel ? "保存模型并继续" : "继续填写画像",
+    identity: "查看精选知识源",
+    sources: "确认所选来源",
+    receive: selectedSources.length ? "确认并试采所选来源" : "保存关注主题",
+  };
 
   return (
     <div className="mica-onboarding">
@@ -651,44 +582,17 @@ export function WorkspaceEntry({
           {light ? "深色模式" : "浅色模式"}
         </button>
       </header>
-      <main className="onb-main">
+      <main className={(step === "identity" || step === "sources") && !activatedWithSources ? "onb-main onb-main-topics" : "onb-main"}>
         <div className="onb-intro">
-          <h1>
-            {step === 0
-              ? "先配置推理大模型"
-              : step === 1
-                ? "描述你的人物画像"
-                : labels[step]}
-          </h1>
-          <p>
-            {step === 0
-              ? "大模型用于创作台 AI 改稿及小众领域扩展；内置知识源与关键词筛选零 Token 成本即可工作。"
-              : step === 1
-                ? "写明你是谁、关注哪些领域与希望解决的问题，也可在下一步直接点选内置领域目录。"
-                : "人物画像与候选知识源均先存为草案，最终确认后才正式配置与生效。"}
-          </p>
+          <h1>{activatedWithSources ? "关注主题已保存" : steps[currentStep].title}</h1>
+          <p>{activatedWithSources ? "查看已确认来源的试采与启用进度。" : steps[currentStep].detail}</p>
         </div>
         <ol className="onb-steps" aria-label="配置进度">
-          {labels.map((label, index) => {
-            const reachable =
-              index <= 1 ||
-              ((index === 2 || index === 3) &&
-                (profile.domains.length > 0 || Boolean(snapshot?.draft || snapshot?.active))) ||
-              (index === 4 && snapshot?.draft?.stage === "review");
-            return (
-              <li key={label} aria-current={step === index ? "step" : undefined}>
-                <button
-                  type="button"
-                  className="onb-stepbtn"
-                  disabled={busy || !reachable}
-                  onClick={() => setStep(index)}
-                >
-                  <span>{index + 1}</span>
-                  {label}
-                </button>
-              </li>
-            );
-          })}
+          {steps.map(({ id, label }, index) => (
+            <li key={id} aria-current={step === id ? "step" : undefined} data-complete={index < currentStep || undefined}>
+              <span>{index + 1}</span><strong>{label}</strong>
+            </li>
+          ))}
         </ol>
         <section className="onb-card" aria-busy={busy || suggestBusy}>
           {error && (
@@ -705,777 +609,262 @@ export function WorkspaceEntry({
               {notice}
             </p>
           )}
-          {registered.length > 0 || skipped.length > 0 ? (
-            <div className="onb-discovery-preview">
-              <h2>画像已生效</h2>
-              {registered.length > 0 && (
-                <>
-                  <p>以下来源已登记。可在知识源管理完成试采和启用。</p>
-                  <ul>{registered.map((source) => <li key={source.id}>{source.title}</li>)}</ul>
-                </>
-              )}
-              {skipped.length > 0 && (
-                <>
-                  <p>以下来源暂未登记。</p>
-                  <ul>
-                    {skipped.map((source) => <li key={source.url}>{source.url} · {source.reason}</li>)}
-                  </ul>
-                </>
-              )}
-              <div className="onb-actions">
-                {skipped.length > 0 && (
-                  <button type="button" disabled={busy} onClick={() => void run(async () => {
-                    const result = await api<Snapshot>("/onboarding/activate", {
-                      method: "POST",
-                      body: JSON.stringify({ revision_id: snapshot?.active?.revision_id }),
-                    });
-                    adopt(result, { keepStep: true });
-                    if (!result.configured_sources?.some((source) => source.status !== "active")
-                        && !result.skipped_sources?.length) setEditing(false);
-                  })}>重试登记</button>
-                )}
-                <button className="onb-primary" type="button" disabled={busy} onClick={() => {
-                  window.location.hash = settingsLocation("discovery", "sources");
-                  setEditing(false);
-                }}>前往知识源管理</button>
-              </div>
-            </div>
+          {activatedWithSources && snapshot?.active ? (
+            <OnboardingSourceProgress key={snapshot.active.revision_id}
+              revision={snapshot.active.revision_id} initial={snapshot.source_startups ?? []} skipped={skipped}
+              busy={busy}
+              onRetryRegistration={() => void run(async () => {
+                const result = await api<Snapshot>("/onboarding/activate", {
+                  method: "POST",
+                  body: JSON.stringify({ revision_id: snapshot.active?.revision_id }),
+                });
+                adopt(result, { keepStep: true });
+                if (!result.skipped_sources?.length && !result.source_startups?.length) openCollected();
+              })}
+              onManage={() => {
+                window.location.hash = settingsLocation("discovery", "sources");
+                setEditing(false);
+              }}
+              onDiscover={openCollected} />
           ) : !snapshot ? (
             <div className="onb-loading" role="status">
               {busy ? "正在读取本机配置…" : "尚未读取到配置，请重新载入。"}
             </div>
           ) : (
             <>
-              {snapshot.draft && <p className="onb-saved">已保存到本机草案</p>}
-
-              {step === 3 && (
-                <div className="onb-sourcebox">
-                  <div className="onb-sourcehead">
-                    <div>
-                      <h2>1. 内置权威知识源与关键词筛选（零模型开销）</h2>
-                      <p className="onb-muted">
-                        根据你选定的领域直接匹配内置权威来源与预设关键词；每条来源可设置专属过滤词，仅勾选确认后在最后一步写入系统。
-                      </p>
-                    </div>
-                    <div className="onb-inlinebtns">
-                      <button
-                        type="button"
-                        className="onb-primary"
-                        disabled={busy}
-                        onClick={() => void matchBuiltinCatalog()}
-                      >
-                        匹配内置权威源
-                      </button>
-                      <button
-                        type="button"
-                        disabled={suggestBusy || busy || enabledModels.length === 0}
-                        onClick={() => void suggestSources()}
-                        title={
-                          enabledModels.length === 0
-                            ? "未启用大模型时可直接使用内置精选源与手动添加"
-                            : "仅在你希望扩展小众/新颖来源时调用大模型"
-                        }
-                      >
-                        {suggestBusy ? "大模型补充推荐中..." : "AI 补充推荐 (耗Token)"}
-                      </button>
-                    </div>
-                  </div>
-
-                  {presetKeywords.length > 0 && (
-                    <div className="onb-sourceitem" style={{ marginBottom: 14 }}>
-                      <strong>关注关键词（用于筛选、排序与寻源建议）</strong>
-                      <div className="onb-chiprow" style={{ marginTop: 8, marginBottom: 8 }}>
-                        {presetKeywords.map((kw) => {
-                          const picked = selectedKeywords.includes(kw);
-                          return (
-                            <button
-                              key={kw}
-                              type="button"
-                              className={picked ? "onb-chip active" : "onb-chip"}
-                              onClick={() => {
-                                setKeywordsEdited(true);
-                                setSelectedKeywords((prev) =>
-                                  prev.includes(kw)
-                                    ? prev.filter((x) => x !== kw)
-                                    : [...prev, kw],
-                                );
-                              }}
-                            >
-                              {picked ? "✓ " : "+ "}
-                              {kw}
-                            </button>
-                          );
-                        })}
-                      </div>
-                      <div className="onb-inlinebtns">
-                        <input
-                          style={{ flex: 1, minWidth: 160 }}
-                          value={newKwInput}
-                          onChange={(e) => setNewKwInput(e.target.value)}
-                          placeholder="追加自定义关键词（回车或点击加入）"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const kw = newKwInput.trim();
-                            if (!kw) return;
-                            if (!presetKeywords.includes(kw))
-                              setPresetKeywords((prev) => [...prev, kw]);
-                            if (!selectedKeywords.includes(kw)) {
-                              setKeywordsEdited(true);
-                              setSelectedKeywords((prev) => [...prev, kw]);
-                            }
-                            setNewKwInput("");
-                          }}
-                        >
-                          加入关键词
-                        </button>
-                        {selectedKeywords.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const q = selectedKeywords.slice(0, 6).join(" ");
-                              const url = `https://api.tavily.com/search?q=${encodeURIComponent(q)}&topic=news`;
-                              if (candidateSources.some((s) => s.url === url)) return;
-                              setCandidateSources((prev) => [
-                                ...prev,
-                                {
-                                  id: `kw-tavily-${Date.now()}`,
-                                  title: `关键词追踪（${selectedKeywords.slice(0, 3).join(" / ")}）`,
-                                  url,
-                                  domain: profile.domains[0] || "未分类",
-                                  adapter: "tavily_search",
-                                  interval_hours: 24,
-                                  keywords: selectedKeywords.slice(0, 8),
-                                  reason: "跟踪你选中的公开关键词",
-                                  selected: true,
-                                  origin: "manual",
-                                },
-                              ]);
-                            }}
-                          >
-                            添加为网页搜索源
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  {snapshot.existing_sources && snapshot.existing_sources.length > 0 && (
-                    <p className="onb-notice">
-                      系统当前已登记 {snapshot.existing_sources.length} 个知识源：
-                      {snapshot.existing_sources
-                        .slice(0, 5)
-                        .map((s) => s.title)
-                        .join("、")}
-                      {snapshot.existing_sources.length > 5 ? " 等" : ""}
-                    </p>
-                  )}
-
-                  {candidateSources.length === 0 ? (
-                    <p className="onb-muted">
-                      尚无候选知识源。请点击上方「由大模型推荐知识源」或在下方手动添加。
-                    </p>
-                  ) : (
-                    <div className="onb-sourcelist">
-                      {candidateSources.map((src, idx) => (
-                        <div
-                          key={src.id || src.url}
-                          className={src.selected ? "onb-sourceitem checked" : "onb-sourceitem"}
-                        >
-                          <label className="onb-sourcecheck">
-                            <input
-                              type="checkbox"
-                              checked={src.selected}
-                              onChange={(e) =>
-                                setCandidateSources((prev) =>
-                                  prev.map((x, i) =>
-                                    i === idx ? { ...x, selected: e.target.checked } : x,
-                                  ),
-                                )
-                              }
-                            />
-                            <strong>{src.title}</strong>
-                          </label>
-                          <div className="onb-sourcemeta">
-                            <span>{src.domain}</span>
-                            <span>{adapterLabels[src.adapter]}</span>
-                            <span>
-                              {src.origin === "builtin_catalog"
-                                ? "内置精选"
-                                : src.origin === "ai_recommended"
-                                  ? "AI 补充"
-                                  : "手动"}
-                            </span>
-                          </div>
-                          <small className="onb-sourceurl">{src.url}</small>
-                          {src.reason && <p className="onb-sourcereason">{src.reason}</p>}
-                          <label className="onb-muted" style={{ marginTop: 4 }}>
-                            源专属过滤关键词（可选，顿号/逗号分隔）：
-                            <input
-                              value={(src.keywords || []).join("、")}
-                              onChange={(e) => {
-                                const kws = e.target.value
-                                  .split(/[、，,\n]+/)
-                                  .map((x) => x.trim())
-                                  .filter(Boolean);
-                                setCandidateSources((prev) =>
-                                  prev.map((x, i) => (i === idx ? { ...x, keywords: kws } : x)),
-                                );
-                              }}
-                              placeholder="留空则采集全部条目；填写后优先过滤命中关键词的条目"
-                            />
-                          </label>
-                          <div className="onb-inlinebtns">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCandidateSources((prev) => prev.filter((_, i) => i !== idx))
-                              }
-                            >
-                              移除
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  <div className="onb-manualsrc">
-                    <h3>手动补充候选知识源</h3>
-                    <div className="onb-grid">
-                      <label>
-                        来源名称
-                        <input
-                          value={srcTitle}
-                          onChange={(e) => setSrcTitle(e.target.value)}
-                          placeholder="如：OIF Official News / arXiv cs.NI"
-                        />
-                      </label>
-                      <label>
-                        {srcAdapter === "tavily_search" ? "检索词或 HTTPS 地址" : "公开 HTTPS 地址"}
-                        <input
-                          value={srcUrl}
-                          onChange={(e) => setSrcUrl(e.target.value)}
-                          placeholder={
-                            srcAdapter === "tavily_search"
-                              ? "直接填关键词，如：NSCLC EGFR trial"
-                              : "https://..."
-                          }
-                        />
-                      </label>
-                    </div>
-                    <div className="onb-grid">
-                      <label>
-                        采集协议
-                        <select
-                          value={srcAdapter}
-                          onChange={(e) =>
-                            setSrcAdapter(e.target.value as CandidateSource["adapter"])
-                          }
-                        >
-                          <option value="rss">RSS / Atom</option>
-                          <option value="tavily_search">{adapterLabels.tavily_search}</option>
-                          <option value="web">网页列表监控</option>
-                          <option value="academic_arxiv">arXiv 学术检索</option>
-                          <option value="git_releases">GitHub Releases</option>
-                        </select>
-                      </label>
-                      <label>
-                        归属领域
-                        <select
-                          value={srcDomain || profile.domains[0] || ""}
-                          onChange={(e) => setSrcDomain(e.target.value)}
-                        >
-                          {profile.domains.map((d) => (
-                            <option key={d} value={d}>
-                              {d}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    </div>
-                    <label>
-                      源过滤关键词（可选，顿号/逗号分隔）
-                      <input
-                        value={srcKeywords}
-                        onChange={(e) => setSrcKeywords(e.target.value)}
-                        placeholder="如：SerDes、CPO、224G"
-                      />
-                    </label>
-                    <button type="button" onClick={addManualSource}>
-                      加入待确认知识源列表
-                    </button>
-                  </div>
-
-                  <hr className="onb-divider" />
-                  <h2>2. 导入已有本机资料（可选）</h2>
-                  <p className="onb-muted">
-                    导入网页、Markdown、PDF、Word 等资料，原文件保留在本机库供后续核对。
-                  </p>
-                  <form onSubmit={importFile} className="onb-fields">
-                    <fieldset disabled={busy}>
-                      <label>
-                        本机文件
-                        <input
-                          required
-                          name="file"
-                          type="file"
-                          accept=".pdf,.md,.txt,.rst,.adoc,.docx,.html,.htm"
-                        />
-                      </label>
-                      <div className="onb-grid">
-                        <label>
-                          资料标题
-                          <input name="title" maxLength={300} placeholder="默认使用文件名" />
-                        </label>
-                        <label>
-                          所属领域
-                          <select required name="domain" defaultValue={profile.domains[0] ?? ""}>
-                            {profile.domains.map((d) => (
-                              <option key={d}>{d}</option>
-                            ))}
-                          </select>
-                        </label>
-                      </div>
-                      <button type="submit" className="onb-primary">
-                        {busy ? "正在处理…" : "导入本机知识库"}
-                      </button>
-                    </fieldset>
-                  </form>
-                </div>
+              {step === "sources" && (
+                <OnboardingSources
+                  domains={profile.domains}
+                  sources={candidateSources}
+                  onSourcesChange={setCandidateSources}
+                  sourcePlan={sourcePlan}
+                  busy={busy}
+                  suggestBusy={suggestBusy}
+                  hasEnabledModels={enabledModels.length > 0}
+                  onSuggestSources={suggestSources}
+                  presetKeywords={presetKeywords}
+                  selectedKeywords={selectedKeywords}
+                  onKeywordsChange={(kws) => setKeywordOverride(kws)}
+                  onImportFile={importFile}
+                  onError={setError}
+                  onNotice={setNotice}
+                />
               )}
 
               <form onSubmit={submit} className="onb-fields">
-                <fieldset disabled={busy}>
-                  {step === 0 && (
+                <fieldset disabled={busy || suggestBusy}>
+                  {step === "model" && (
                     <>
+                      <div className="onb-model-modes">
+                        <article>
+                          <Cpu size={21} aria-hidden="true" />
+                          <div><h2>连接大模型</h2><p>按需使用 AI 整理画像、探针寻源和 Mica 内置伴读。</p></div>
+                        </article>
+                        <article>
+                          <Rss size={21} aria-hidden="true" />
+                          <div><h2>公开订阅 · 0 模型 Token</h2><p>手动选择主题与来源，直接接收公开更新。</p></div>
+                        </article>
+                      </div>
                       {activeModel && (
-                        <div className="onb-local" style={{ marginBottom: 18 }}>
+                        <div className="onb-model-connected" role="status">
+                          <CheckCircle2 size={18} aria-hidden="true" />
                           <strong>
-                            已检测到 {enabledModels.length} 个可用大模型 · 当前默认：
+                            已接入 {enabledModels.length} 个模型 · {" "}
                             {modelChoiceLabel(activeModel, enabledModels)}
                           </strong>
-                          <p>
-                            可以直接点击底部「保存并继续：描述人物画像」，或下方增选/切换默认模型。
-                          </p>
                         </div>
                       )}
 
-                      {presets.length > 0 && (
-                        <div className="onb-chiprow">
-                          <span className="onb-muted">厂商预设：</span>
-                          {presets.slice(0, 6).map((p) => (
-                            <button
-                              key={p.id}
-                              type="button"
-                              className={discBaseUrl === p.base_url ? "onb-chip active" : "onb-chip"}
-                              onClick={() => {
-                                setDiscProvider(p.provider);
-                                setDiscProtocol(p.protocol);
-                                setDiscBaseUrl(p.base_url);
-                                if (p.protocol === "ollama") setDiscKeyInput("");
-                              }}
-                            >
-                              {p.name}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-
-                      <div className="onb-grid">
-                        <label>
-                          模型服务 Base URL
-                          <input
-                            value={discBaseUrl}
-                            onChange={(e) => setDiscBaseUrl(e.target.value)}
-                            placeholder="https://open.bigmodel.cn/api/anthropic 或 http://127.0.0.1:11434"
-                          />
-                        </label>
-                        <label>
-                          API Key
-                          <input
-                            type="password"
-                            value={discKeyInput}
-                            onChange={(e) => setDiscKeyInput(e.target.value)}
-                            placeholder="输入 API Key 或 $环境变量名"
-                          />
-                        </label>
-                      </div>
-
-                      <div className="onb-inlinebtns" style={{ marginBottom: 16 }}>
-                        <button
-                          type="button"
-                          className="onb-primary"
-                          disabled={discBusy}
-                          onClick={() => void discoverModels()}
-                        >
-                          {discBusy ? "探测可用模型中..." : "发现可用模型"}
-                        </button>
-                        <input
-                          style={{ flex: 1, minWidth: 160 }}
-                          value={manualModelId}
-                          onChange={(e) => setManualModelId(e.target.value)}
-                          placeholder="或直接输入模型 ID（如 glm-4-plus）"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (!manualModelId.trim()) return;
-                            addModelToPool(manualModelId);
-                            setManualModelId("");
-                          }}
-                        >
-                          加入模型池
-                        </button>
-                      </div>
-
-                      {discovered.length > 0 && (
-                        <div className="onb-chiprow" style={{ marginBottom: 16 }}>
-                          {discovered.map((id) => {
-                            const picked = Boolean(findPoolModel(poolModels, connection, id));
-                            return (
-                              <button
-                                key={id}
-                                type="button"
-                                className={picked ? "onb-chip active" : "onb-chip"}
-                                onClick={() => addModelToPool(id)}
-                              >
-                                {picked ? "✓ " : "+ "}
-                                {id}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      {poolModels.length > 0 && (
-                        <div className="onb-sourcelist" style={{ marginBottom: 16 }}>
-                          {poolModels.map((m, idx) => (
-                            <div key={m.uid} className="onb-sourceitem checked">
-                              <label className="onb-sourcecheck">
-                                <input
-                                  type="radio"
-                                  name="onbActiveModel"
-                                  checked={activeModelUid === m.uid}
-                                  onChange={() => setActiveModelUid(m.uid)}
-                                />
-                                <strong>{modelChoiceLabel(m, poolModels)}</strong>
-                                <span className="onb-muted">
-                                  ({m.protocol} · {modelKeyStatusLabel(m)})
-                                </span>
-                              </label>
-                              <div className="onb-inlinebtns">
-                                <button type="button" onClick={() => void testActiveModel(m)}>
-                                  测试连通
-                                </button>
+                      <details className="onb-optional" open={activeModel ? undefined : true}>
+                        <summary>{activeModel ? "调整模型连接" : "设置模型连接"}</summary>
+                        <div className="onb-optional-content">
+                          {presets.length > 0 && (
+                            <div className="onb-chiprow">
+                              <span className="onb-muted">厂商预设</span>
+                              {presets.slice(0, 6).map((p) => (
                                 <button
+                                  key={p.id}
                                   type="button"
-                                  onClick={() =>
-                                    setPoolModels((prev) => prev.filter((_, i) => i !== idx))
-                                  }
-                                >
-                                  移除
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {modelTestMsg && <p className="onb-notice">{modelTestMsg}</p>}
-                    </>
-                  )}
-
-                  {step === 1 && (
-                    <>
-                      <label className="onb-question">
-                        描述你的人物画像（身份、领域、目标与当前问题）
-                        <textarea
-                          required
-                          value={profile.description}
-                          maxLength={8000}
-                          rows={5}
-                          onChange={(e) => update("description", e.target.value)}
-                          placeholder="例如：我是算力网络与光互连工程师，长期关注 1.6T CPO、LPO 与超以太网 UEC，希望系统跟踪一手技术论文与厂商进展，当前正在研究 CPO 与传统可插拔光模块的演进对比。"
-                        />
-                      </label>
-                      {calibrationContext}
-                      <p className="onb-muted">
-                        {activeModel
-                          ? "下一步整理画像方向，并在需要时追问会影响采集的偏好。"
-                          : "当前未启用模型，可先用自述整理画像，再手动补充发现方向。"}
-                      </p>
-                    </>
-                  )}
-
-                  {step === 2 && (
-                    <>
-                      <p className="onb-muted">
-                        请核对并完善你的人物画像，尤其是关注的知识领域（下一步将据此推荐主动发现知识源）。
-                      </p>
-                      <label>
-                        原始自述
-                        <textarea
-                          required
-                          rows={3}
-                          maxLength={8000}
-                          value={profile.description}
-                          onChange={(e) => update("description", e.target.value)}
-                        />
-                      </label>
-                      <div className="onb-grid">
-                        <label>
-                          职业或角色（人物身份）
-                          <input
-                            maxLength={500}
-                            value={profile.occupation}
-                            onChange={(e) => update("occupation", e.target.value)}
-                          />
-                        </label>
-                        <label>
-                          长期知识目标
-                          <input
-                            required
-                            maxLength={4000}
-                            value={profile.goal}
-                            onChange={(e) => update("goal", e.target.value)}
-                          />
-                        </label>
-                      </div>
-                      <label>
-                        关注知识领域（决定知识发现源与资料分区）
-                        <input
-                          required
-                          value={domainText}
-                          list="onb-domains"
-                          onChange={(e) => setDomainText(e.target.value)}
-                          placeholder="用顿号或逗号分隔，如：光互连与CPO、超以太网UEC"
-                        />
-                        <datalist id="onb-domains">
-                          {snapshot.existing_domains.map((d) => (
-                            <option key={d} value={d} />
-                          ))}
-                        </datalist>
-                        {catalogDomains.length > 0 && (
-                          <div className="onb-chiprow" style={{ marginTop: 8, marginBottom: 4 }}>
-                            <span className="onb-muted">内置领域快选（自动配权威源与预设关键词）：</span>
-                            {catalogDomains.map((cd) => {
-                              const current = domainText
-                                .split(/[、，,\n]/)
-                                .map((s) => s.trim())
-                                .filter(Boolean);
-                              const picked = current.includes(cd.name);
-                              return (
-                                <button
-                                  key={cd.id}
-                                  type="button"
-                                  className={picked ? "onb-chip active" : "onb-chip"}
+                                  className={discBaseUrl === p.base_url ? "onb-chip active" : "onb-chip"}
                                   onClick={() => {
-                                    const next = picked
-                                      ? current.filter((x) => x !== cd.name)
-                                      : [...current, cd.name];
-                                    setDomainText(next.join("、"));
+                                    if (discProvider !== p.provider || discBaseUrl !== p.base_url) setDiscKeyInput("");
+                                    setDiscProvider(p.provider);
+                                    setDiscProtocol(p.protocol);
+                                    setDiscBaseUrl(p.base_url);
+                                    setDiscovered([]);
                                   }}
                                 >
-                                  {picked ? "✓ " : "+ "}
-                                  {cd.name}
+                                  {p.name}
                                 </button>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </label>
-                      <div className="onb-grid">
-                        <label>
-                          期望深度
-                          <select
-                            value={profile.depth}
-                            onChange={(e) =>
-                              update("depth", e.target.value as Persona["depth"])
-                            }
-                          >
-                            <option value="overview">概览理解</option>
-                            <option value="practical">专业实践</option>
-                            <option value="expert">深入研究</option>
-                          </select>
-                        </label>
-                        <div className="onb-languages">
-                          <span>资料语言（至少一种）</span>
-                          {(["zh", "en"] as const).map((lang) => (
-                            <label key={lang}>
+                              ))}
+                            </div>
+                          )}
+
+                          <div className="onb-grid">
+                            <label>
+                              模型服务 Base URL
                               <input
-                                type="checkbox"
-                                checked={profile.languages.includes(lang)}
-                                disabled={
-                                  profile.languages.length === 1 &&
-                                  profile.languages.includes(lang)
-                                }
-                                onChange={(e) =>
-                                  update(
-                                    "languages",
-                                    e.target.checked
-                                      ? [...profile.languages, lang]
-                                      : profile.languages.filter((l) => l !== lang),
-                                  )
-                                }
+                                value={discBaseUrl}
+                                onChange={(e) => {
+                                  setDiscBaseUrl(e.target.value);
+                                  setDiscProvider("custom");
+                                  setDiscProtocol("");
+                                  setDiscovered([]);
+                                }}
+                                placeholder="https://open.bigmodel.cn/api/anthropic 或 http://127.0.0.1:11434"
                               />
-                              {lang === "zh" ? "中文" : "英文"}
                             </label>
-                          ))}
+                            <label>
+                              API Key
+                              <input
+                                type="password"
+                                value={discKeyInput}
+                                onChange={(e) => setDiscKeyInput(e.target.value)}
+                                placeholder="输入 API Key 或 $环境变量名"
+                              />
+                            </label>
+                          </div>
+
+                          <div className="onb-inlinebtns" style={{ marginBottom: 16 }}>
+                            <button
+                              type="button"
+                              className="onb-primary"
+                              disabled={discBusy}
+                              onClick={() => void discoverModels()}
+                            >
+                              {discBusy ? "探测可用模型中..." : "发现可用模型"}
+                            </button>
+                            <input
+                              style={{ flex: 1, minWidth: 160 }}
+                              value={manualModelId}
+                              onChange={(e) => setManualModelId(e.target.value)}
+                              placeholder="或直接输入模型 ID（如 glm-4-plus）"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!manualModelId.trim()) return;
+                                addModelToPool(manualModelId);
+                                setManualModelId("");
+                              }}
+                            >
+                              加入模型池
+                            </button>
+                          </div>
+
+                          {discovered.length > 0 && (
+                            <div className="onb-chiprow" style={{ marginBottom: 16 }}>
+                              {discovered.map((id) => {
+                                const picked = Boolean(findPoolModel(poolModels, connection, id));
+                                return (
+                                  <button
+                                    key={id}
+                                    type="button"
+                                    className={picked ? "onb-chip active" : "onb-chip"}
+                                    onClick={() => addModelToPool(id)}
+                                  >
+                                    {picked ? "✓ " : "+ "}
+                                    {id}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {poolModels.length > 0 && (
+                            <div className="onb-sourcelist" style={{ marginBottom: 16 }}>
+                              {poolModels.map((m, idx) => (
+                                <div key={m.uid} className="onb-sourceitem checked">
+                                  <label className="onb-sourcecheck">
+                                    <input
+                                      type="radio"
+                                      name="onbActiveModel"
+                                      checked={activeModelUid === m.uid}
+                                      onChange={() => setActiveModelUid(m.uid)}
+                                    />
+                                    <strong>{modelChoiceLabel(m, poolModels)}</strong>
+                                    <span className="onb-muted">
+                                      ({m.protocol} · {modelKeyStatusLabel(m)})
+                                    </span>
+                                  </label>
+                                  <div className="onb-inlinebtns">
+                                    <button type="button" onClick={() => void testActiveModel(m)}>
+                                      测试连通
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setPoolModels((prev) => prev.filter((_, i) => i !== idx))
+                                      }
+                                    >
+                                      移除
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {modelTestMsg && <p className="onb-notice">{modelTestMsg}</p>}
                         </div>
-                      </div>
-                      <div className="onb-discovery-preview">
-                        {calibrationContext}
-                        <label className="onb-question">
-                          {profile.calibration_question || "你目前最想解决什么？（选填）"}
-                          <textarea rows={2} maxLength={2000} value={profile.calibration_answer || ""}
-                            onChange={(event) => update("calibration_answer", event.target.value)} />
-                        </label>
-                        <div className="onb-discovery-profile-header">
-                          <button type="button" className="workspace-btn" disabled={busy || !profile.description.trim()}
-                            onClick={() => void run(() => interpretProfile(true))}>根据补充信息更新方向建议</button>
-                        </div>
-                      </div>
-                      {querySuggestion && querySuggestion.profileRevision !== snapshot.active?.revision_id && (
-                        <p className="onb-muted">画像已更新，请以最新睡梦建议为准。</p>
-                      )}
-                      <DiscoveryProfileEditor profile={profile} domains={readDomains(domainText)}
-                        querySuggestion={querySuggestion?.profileRevision === snapshot.active?.revision_id ? querySuggestion : undefined}
-                        onChange={(directions) => update("discovery_directions", directions)} />
-                      <label>
-                        当前推进任务标题
-                        <input
-                          maxLength={500}
-                          value={profile.task_title}
-                          placeholder="默认使用知识目标"
-                          onChange={(e) => update("task_title", e.target.value)}
-                        />
-                      </label>
-                      <label>
-                        核心待解问题（可选）
-                        <textarea
-                          maxLength={4000}
-                          rows={2}
-                          value={profile.task_question}
-                          onChange={(e) => update("task_question", e.target.value)}
-                        />
-                      </label>
-                      <div className="onb-grid">
-                        <label>
-                          本机私有约束（local_only，绝不外发）
-                          <textarea
-                            rows={2}
-                            maxLength={8000}
-                            value={profile.private_constraints}
-                            onChange={(e) => update("private_constraints", e.target.value)}
-                            placeholder="例如内部型号参数、保密限制、内部架构边界"
-                          />
-                        </label>
-                        <label>
-                          默认工作产物形式
-                          <select
-                            value={profile.output_kind}
-                            onChange={(e) =>
-                              update("output_kind", e.target.value as Output["kind"])
-                            }
-                          >
-                            {Object.entries(kinds).map(([id, name]) => (
-                              <option key={id} value={id}>
-                                {name}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                      </div>
+                      </details>
                     </>
                   )}
 
-                  {step === 4 && (
+                  {step === "identity" && (
+                    <OnboardingIdentity profile={profile} onChange={setProfile} catalog={catalogDomains}
+                      hasModel={Boolean(activeModel)} onConnectModel={() => goToStep("model")}
+                      onExtract={() => void run(interpretProfile)} active={snapshot.active} querySuggestion={querySuggestion} />
+                  )}
+
+                  {step === "receive" && (
                     <>
-                      <h2>{profile.task_title}</h2>
-                      <p>{profile.task_question}</p>
                       <dl className="onb-summary">
                         <div>
-                          <dt>人物画像</dt>
-                          <dd>
-                            {profile.occupation || "未填角色"} · {profile.goal}
-                          </dd>
+                          <dt>关注主题</dt>
+                          <dd>{profile.domains.join("、")}</dd>
                         </div>
                         <div>
-                          <dt>领域 / 深度</dt>
-                          <dd>
-                            {profile.domains.join("、")} ·{" "}
-                            {
-                              {
-                                overview: "概览理解",
-                                practical: "专业实践",
-                                expert: "深入研究",
-                              }[profile.depth]
-                            }
-                          </dd>
+                          <dt>订阅来源</dt>
+                          <dd>{selectedSources.length ? (
+                            <ul className="onb-confirm-sources">
+                              {selectedSources.map((source) => <li key={source.url}>{source.title}</li>)}
+                            </ul>
+                          ) : "暂未选择新来源，可在发现页添加。"}</dd>
                         </div>
-                        <div>
-                          <dt>分方向偏好</dt>
-                          <dd>{(profile.discovery_directions || []).map((direction) => direction.name).join("、") || "沿用领域与全局深度"}</dd>
-                        </div>
-                        <div>
-                          <dt>推理大模型</dt>
-                          <dd>
-                            {activeModel
-                              ? `${modelChoiceLabel(activeModel, enabledModels)}（已启用 ${enabledModels.length} 个）`
-                              : "未启用外部/本地大模型"}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt>待配置知识源</dt>
-                          <dd>
-                            {selectedSources.length > 0
-                              ? selectedSources
-                                  .map((s) => `${s.title} (${s.domain})`)
-                                  .join("\n")
-                              : "暂未选择主动发现知识源（启用后仍可在「发现」页随时添加）"}
-                          </dd>
-                        </div>
-                        {profile.private_constraints && (
-                          <div>
-                            <dt>本机约束</dt>
-                            <dd>{profile.private_constraints}</dd>
-                          </div>
-                        )}
                       </dl>
-                      <div className="onb-local">
-                        <strong>运行自治模式与本地隐私范围</strong>
-                        <p>
-                          资料与私有约束保持在本机（local_only）；已确认的公开知识源将在点击「确认并启用」后正式登记为待试采来源。
-                        </p>
-                        <div className="onb-languages" style={{ marginTop: 12 }}>
-                          <label>
-                            <input
-                              type="radio"
-                              name="autonomy"
-                              checked={autonomyMode === "auto_default"}
-                              onChange={() => setAutonomyMode("auto_default")}
-                            />
-                            默认自动演进（公开低风险试采自动处理，高危仍需审批）
-                          </label>
-                          <label>
-                            <input
-                              type="radio"
-                              name="autonomy"
-                              checked={autonomyMode === "manual_strict"}
-                              onChange={() => setAutonomyMode("manual_strict")}
-                            />
-                            严格手动（全部来源与配置调整等待人工确认）
-                          </label>
+                      {canSchedule && (
+                        <div className="onb-schedule">
+                          <Clock3 size={20} aria-hidden="true" />
+                          <div>
+                            <label className="onb-schedule-option">
+                              <input type="checkbox" checked={automaticCollection}
+                                onChange={(event) => setAutomaticCollection(event.target.checked)} />
+                              <strong>自动接收公开更新</strong>
+                            </label>
+                            {automaticCollection ? (
+                              <>
+                                <label className="onb-schedule-time">
+                                  每日采集时间
+                                  <input type="time" required value={collectionTime}
+                                    onChange={(event) => setCollectionTime(event.target.value)} />
+                                  <small>{collectionTimezone || "工作区时区"}</small>
+                                </label>
+                                <p>每天从设定时间开始采集到期的已启用来源。</p>
+                              </>
+                            ) : <p>首次试采仍会运行。来源启用后可在发现中手动采集。</p>}
+                          </div>
                         </div>
-                      </div>
+                      )}
+                      {selectedSources.length > 0 && (
+                        <p className="onb-muted">确认后在后台试采所选来源。获取到有效条目后自动启用。首次试采使用 0 模型 Token。</p>
+                      )}
                     </>
                   )}
 
-                  {(step === 3 || step === 4) && (
-                    <div className="onb-coverage">
-                      <h3>真实资料覆盖</h3>
+                  {step === "receive" && snapshot.coverage.some((domain) => domain.item_count > 0) && (
+                    <details className="onb-coverage onb-optional">
+                      <summary>查看本机资料</summary>
                       {profile.domains.map((domain) => {
                         const coverage = snapshot.coverage.find((c) => c.domain === domain);
                         return (
@@ -1499,30 +888,23 @@ export function WorkspaceEntry({
                           </article>
                         );
                       })}
-                    </div>
+                    </details>
                   )}
 
                   <div className="onb-actions">
-                    {step > 0 && (
-                      <button type="button" onClick={() => setStep((s) => s - 1)}>
-                        上一步
+                    {step === "model" && (!activeModel || modelEdited) && (
+                      <button type="button" className="onb-skip-model" disabled={discBusy} onClick={() => goToStep("identity")}>
+                        {activeModel ? "使用已保存模型继续" : "暂不配置，直接选主题"} <ArrowRight size={15} aria-hidden="true" />
                       </button>
                     )}
-                    {step === 0 && (
-                      <button type="button" onClick={() => setStep(1)}>
-                        暂不配置，跳过
-                      </button>
+                    {currentStep > 0 && (
+                      <button type="button" onClick={() => goToStep(steps[currentStep - 1].id)}>上一步</button>
                     )}
-                    <button className="onb-primary" type="submit">
-                      {busy
-                        ? "正在处理…"
-                        : [
-                            poolModels.length > 0 ? "保存模型，下一步" : "下一步",
-                            enabledModels.length > 0 ? "用大模型整理人物画像" : "提取人物画像建议",
-                            "保存人物画像，继续",
-                            `确认以上 ${selectedSources.length} 个知识源，下一步`,
-                            "启用画像并登记所选来源",
-                          ][step]}
+                    <button className="onb-primary" type="submit"
+                      disabled={suggestBusy || (step === "model" && (discBusy || (!activeModel && (!poolRevision || !modelEdited)))) ||
+                        (step === "identity" && !profile.domains.length) || (step === "sources" && exceedsCapacity)}>
+                      {busy ? "正在保存…" : submitLabel[step]}
+                      {!busy && <ArrowRight size={16} aria-hidden="true" />}
                     </button>
                   </div>
                 </fieldset>
@@ -1531,7 +913,7 @@ export function WorkspaceEntry({
           )}
         </section>
         <footer className="onb-footer">
-          <span>你的知识，由你掌控。人物画像与候选知识源草案均可随时保存与调整。</span>
+          {snapshot?.draft && <span>草案已保存在本机</span>}
           {snapshot?.active && (
             <button type="button" disabled={busy} onClick={() => setEditing(false)}>
               返回当前已生效配置

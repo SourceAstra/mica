@@ -37,9 +37,19 @@ type CandidateSample = {
   before: Fit;
   after: Fit;
   reference?: boolean;
+  trial_result?: { status: string; reason: string } | null;
 };
 
-type Preview = { samples: CandidateSample[]; sources: { id: string; title: string; url: string }[] };
+type TrialArm = {
+  label: "A" | "B"; query: string; batch_id: string; provider: string; independent: number; judged: number;
+  qualified: number; pending: number; unique: number; qualified_rate: number | null; adopted?: number; error?: string;
+  rated: Record<"high_value" | "useful" | "too_shallow" | "known" | "irrelevant", number>;
+};
+type Preview = {
+  samples: CandidateSample[];
+  sources: { id: string; title: string; url: string }[];
+  comparison?: { comparable: boolean; arms: TrialArm[]; material_window_days?: number | null } | null;
+};
 type Reference = Pick<CandidateSample, "url" | "title" | "excerpt" | "domain">;
 
 const depthLabels: Record<DiscoveryDirection["depth"], string> = {
@@ -54,8 +64,10 @@ const queryCues: Record<DiscoveryDirection["evidence"], string> = {
 const fitLabels: Record<Fit["status"], string> = {
   unchanged: "常规排序", priority: "优先", review: "待核查或降级", excluded: "略过",
 };
-const votes: { value: SampleVote; label: string }[] = [
-  { value: "wanted", label: "想看" }, { value: "shallow", label: "太浅" }, { value: "irrelevant", label: "方向无关" },
+const votes: { value: SampleVote; icon: string; label: string }[] = [
+  { value: "wanted", icon: "👍", label: "想看" },
+  { value: "shallow", icon: "🥱", label: "太浅" },
+  { value: "irrelevant", icon: "👎", label: "方向无关" },
 ];
 
 function splitTerms(text: string): string[] {
@@ -113,7 +125,7 @@ export function DiscoveryProfileEditor({
     setError("");
     try {
       const references = (preview?.samples || []).filter((sample) =>
-        sample.reference && domains.includes(sample.domain) && sample.url !== added?.url);
+        sample.reference && !sample.trial_result && domains.includes(sample.domain) && sample.url !== added?.url);
       const result = await api<Preview>("/onboarding/discovery-preview", {
         method: "POST",
         body: JSON.stringify({
@@ -188,6 +200,7 @@ export function DiscoveryProfileEditor({
             direction.query === querySuggestion.currentQuery ? (
               <div className="onb-discovery-preview">
                 <p>睡梦建议 · {querySuggestion.proposedQuery}</p>
+                <p className="onb-muted">授权新词后试采。正式确认时可勾选定向来源，试采成功后启用。</p>
                 <button type="button" onClick={() => update(direction.id, {
                   query: querySuggestion.proposedQuery, public_search: false,
                 })}>填入草案</button>
@@ -198,13 +211,18 @@ export function DiscoveryProfileEditor({
             <label className="onb-discovery-check"><input type="checkbox" checked={direction.public_search} disabled={!direction.query.trim()}
               onChange={(event) => update(direction.id, { public_search: event.target.checked })} />允许用以上词公开检索</label>
             <button type="button" disabled={loading || !direction.name.trim() || !direction.public_search || !direction.query.trim()}
-              onClick={() => void loadPreview({ trial: direction.id })}>试采此方向</button>
+              onClick={() => void loadPreview({ trial: direction.id })}>
+              {querySuggestion?.directionId === direction.id ? "对比试采旧词与草案词" : "授权范围内试采"}
+            </button>
             <button type="button" disabled={!direction.terms.length} onClick={() => update(direction.id, {
               query: [...direction.terms.slice(0, 2), queryCues[direction.evidence]].filter(Boolean).join(" "),
               public_search: false,
             })}>用匹配词拟查询</button>
             <button type="button" onClick={() => onChange(allDirections.filter((item) => item.id !== direction.id))}>移除方向</button>
           </div>
+          {direction.public_search && direction.query.trim() && (
+            <p className="onb-muted">更换已授权的正式检索词前，请先在此完成公开试采。</p>
+          )}
         </fieldset>
       ))}
       {domains.length > 0 && (
@@ -236,6 +254,28 @@ export function DiscoveryProfileEditor({
           {preview && (
             <>
               {previewKey !== key && <p className="onb-muted" role="status">草案已变化，重新预览可查看最新结果。</p>}
+              {preview.comparison && <div className="onb-discovery-preview">
+                <h4>{preview.comparison.arms.length === 2 ? "旧词与草案词的实际试采" : "实际试采"}</h4>
+                <p className="onb-muted">
+                  {preview.comparison.comparable
+                    ? `同一搜索服务 · 同次试采 · 同一方向与证据口径${preview.comparison.material_window_days ? ` · 近 ${preview.comparison.material_window_days} 天` : ""}`
+                    : "各批次单独记录。搜索服务、授权或结果不齐时，不能比较达标率。"}
+                </p>
+                <div className="mica-trial-arms">
+                  {preview.comparison.arms.map((arm) => <div key={arm.batch_id}>
+                    <strong>{arm.label === "A" ? "A · 正式词" : "B · 草案词"}</strong>
+                    <code>{arm.query}</code>
+                    {arm.error ? <p role="status">{arm.error}</p> : <>
+                      <p>独立 {arm.independent} 条 · 独有 {arm.unique} 条 · 待核查 {arm.pending} 条</p>
+                      <p>{arm.qualified_rate == null
+                        ? "短摘证据不足，达标率待定"
+                        : `达标 ${arm.qualified}/${arm.judged} 条（${Math.round(arm.qualified_rate * 100)}%）`}</p>
+                      <p className="onb-muted">同文已有评价 · 高价值 {arm.rated.high_value} · 有用 {arm.rated.useful}
+                        {" · "}太浅 {arm.rated.too_shallow} · 已知 {arm.rated.known} · 没兴趣 {arm.rated.irrelevant} · 已采用 {arm.adopted ?? 0}</p>
+                    </>}
+                  </div>)}
+                </div>
+              </div>}
               {!preview.samples.length && <p className="onb-muted">当前没有样本。可添加文章，或授权检索词后试采一个方向。</p>}
               {preview.sources.length > 0 && (
                 <ul className="onb-discovery-query-list">
@@ -255,6 +295,7 @@ export function DiscoveryProfileEditor({
                     <a href={sample.url} target="_blank" rel="noreferrer">{sample.title}</a>
                     {sample.claim && <p><strong>核心论点</strong> {sample.claim}</p>}
                     {sample.excerpt && <p className="onb-discovery-excerpt">{sample.excerpt}</p>}
+                    {sample.trial_result?.reason && <p className="onb-muted">试采依据 · {sample.trial_result.reason}</p>}
                     <div className="onb-discovery-fit">
                       <div><small>当前画像</small><strong>{fitLabels[sample.before.status]}</strong><span>{sample.before.reason}</span></div>
                       <div><small>待确认画像</small><strong>{fitLabels[sample.after.status]}</strong><span>{sample.after.reason}</span></div>
@@ -267,7 +308,7 @@ export function DiscoveryProfileEditor({
                           {options.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
                         </select>}
                         {votes.map((choice) => <button type="button" key={choice.value} aria-pressed={vote === choice.value}
-                          onClick={() => calibrate(sample, direction, choice.value)}>{choice.label}</button>)}
+                          onClick={() => calibrate(sample, direction, choice.value)}>{choice.icon} {choice.label}</button>)}
                         {vote === "shallow" && <span className="onb-muted">如需提高整个方向的深度，可在上方调整。</span>}
                         {vote === "wanted" && direction.terms.length < 12 && sample.concepts
                           .filter((term) => !direction.terms.includes(term))

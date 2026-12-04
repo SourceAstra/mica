@@ -2,10 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, message, streamSse } from "./api";
 import type { ModelPoolEntry, ModelPoolResponse, ReaderChatMessage } from "./types";
 
-export type ReaderPresetId = "plain_language" | "formulas_metrics" | "engineering_tradeoffs";
+export type ReaderPreset = { id: string; label: string; followup?: boolean };
 
-/** 伴读工作台的追问预设。 */
-export const READER_FOLLOWUP_PRESETS: { id: ReaderPresetId; label: string }[] = [
+/** 伴读工作台的追问预设（内置默认，接口下发 reader_prompts.toml 配置后覆盖）。 */
+export const READER_FOLLOWUP_PRESETS: ReaderPreset[] = [
   { id: "plain_language", label: "大白话讲透" },
   { id: "formulas_metrics", label: "拆解参数与细节" },
   { id: "engineering_tradeoffs", label: "工程落地权衡" },
@@ -29,7 +29,9 @@ export function useReaderChat({
   initialModelUid?: string;
 }) {
   const [messages, setMessages] = useState<ReaderChatMessage[]>([]);
+  const [presets, setPresets] = useState<ReaderPreset[]>(READER_FOLLOWUP_PRESETS);
   const [models, setModels] = useState<ModelPoolEntry[]>([]);
+  const [modelStatus, setModelStatus] = useState<"loading" | "ready" | "error">("loading");
   const [modelUid, setModelUid] = useState(initialModelUid);
   const [streaming, setStreaming] = useState(false);
   const [streamingUser, setStreamingUser] = useState("");
@@ -40,38 +42,50 @@ export function useReaderChat({
 
   useEffect(() => {
     const controller = new AbortController();
-    Promise.all([
-      api<{ messages: ReaderChatMessage[] }>(`${base}/chat`, { signal: controller.signal }).catch(
-        () => ({ messages: [] as ReaderChatMessage[] }),
-      ),
-      api<ModelPoolResponse>("/models/pool", { signal: controller.signal }).catch(
-        () => ({ models: [] as ModelPoolEntry[], active_model_uid: "" }),
-      ),
-    ]).then(([chatRes, poolRes]) => {
-      if (controller.signal.aborted) return;
-      setMessages(chatRes.messages || []);
-      const enabled = (poolRes.models || []).filter((m) => m.enabled && m.api_key_configured);
-      setModels(enabled);
-      setModelUid((cur) => {
-        if (cur && enabled.some((m) => m.uid === cur)) return cur;
-        const preferred =
-          visibility !== "public_source"
-            ? enabled.find((m) => m.is_private_boundary) || enabled[0]
-            : enabled.find((m) => m.uid === poolRes.active_model_uid) || enabled[0];
-        return preferred?.uid || "";
-      });
-    }).catch((e) => {
-      if (!controller.signal.aborted) setError(message(e));
-    });
+    void api<{ messages: ReaderChatMessage[]; presets?: ReaderPreset[] }>(`${base}/chat`, { signal: controller.signal })
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        setMessages(data.messages || []);
+        if (data.presets?.length) setPresets(data.presets);
+      })
+      .catch((err) => { if (!controller.signal.aborted) setError(message(err)); });
     return () => controller.abort();
-  }, [base, visibility]);
+  }, [base]);
+
+  useEffect(() => {
+    if (!visibility) return;
+    let controller: AbortController | undefined;
+    const load = async () => {
+      controller?.abort();
+      controller = new AbortController();
+      const { signal } = controller;
+      try {
+        const pool = await api<ModelPoolResponse>("/models/pool", { signal });
+        if (signal.aborted) return;
+        const enabled = pool.models.filter((model) => model.enabled && model.api_key_configured &&
+          (visibility === "public_source" || model.is_private_boundary));
+        setModels(enabled);
+        setModelUid((current) => enabled.some((model) => model.uid === current) ? current
+          : (enabled.find((model) => model.uid === pool.active_model_uid) || enabled[0])?.uid || "");
+        setModelStatus("ready");
+      } catch {
+        if (!signal.aborted) setModelStatus("error");
+      }
+    };
+    void load();
+    window.addEventListener("focus", load);
+    return () => {
+      window.removeEventListener("focus", load);
+      controller?.abort();
+    };
+  }, [visibility]);
 
   // 卸载时中止进行中的流式回答
   useEffect(() => () => abortRef.current?.abort(), []);
 
   const ask = useCallback(
     async (opts: { preset?: string; text?: string }) => {
-      if (streaming) return;
+      if (streaming || !modelUid) return;
       const msgText = (opts.text ?? "").trim();
       if (!opts.preset && !msgText) return;
       abortRef.current?.abort();
@@ -79,7 +93,7 @@ export function useReaderChat({
       abortRef.current = controller;
       setStreaming(true);
       setError("");
-      const presetLabel = READER_FOLLOWUP_PRESETS.find((p) => p.id === opts.preset)?.label || "";
+      const presetLabel = presets.find((p) => p.id === opts.preset)?.label || "";
       setStreamingUser(msgText || presetLabel);
       setStreamingReply("");
       let acc = "";
@@ -120,7 +134,7 @@ export function useReaderChat({
         }
       }
     },
-    [base, modelUid, streaming],
+    [base, modelUid, presets, streaming],
   );
 
   const stop = useCallback(() => {
@@ -138,7 +152,9 @@ export function useReaderChat({
 
   return {
     messages,
+    presets,
     models,
+    modelStatus,
     modelUid,
     setModelUid,
     streaming,

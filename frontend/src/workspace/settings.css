@@ -14,6 +14,15 @@
   background: var(--v5-mica-strong);
 }
 
+.workspace-settings-page :is(a, button, input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--v5-mica);
+  outline-offset: 2px;
+}
+
+.workspace-settings-page button:disabled {
+  cursor: not-allowed;
+}
+
 .settings-layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -44,8 +53,8 @@
 
 @media (min-width: 1000px) {
   .settings-layout {
-    grid-template-columns: 178px minmax(0, 1fr);
-    column-gap: clamp(24px, 3vw, 44px);
+    grid-template-columns: 192px minmax(0, 1fr);
+    column-gap: clamp(24px, 3vw, 40px);
     align-items: start;
   }
 
@@ -53,8 +62,8 @@
     position: sticky;
     top: 76px;
     display: grid;
-    gap: 14px;
-    padding-inline-end: 12px;
+    gap: 20px;
+    padding-inline-end: 16px;
     border-inline-end: 1px solid var(--line);
   }
 
@@ -65,28 +74,34 @@
 
   .settings-navigation-group p {
     margin: 0;
-    padding: 4px 10px;
+    padding: 0 12px 6px;
     color: var(--muted);
-    font-size: .78rem;
+    font-size: .75rem;
+    font-weight: 500;
+    letter-spacing: .02em;
   }
 
   .settings-navigation-group a {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    min-height: 40px;
-    padding: 6px 10px;
-    border-radius: 7px;
+    min-height: 36px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    color: var(--muted);
+    font-size: .875rem;
+    transition: background-color 140ms ease, color 140ms ease;
   }
 
   .settings-navigation-group a:hover {
     background: var(--field);
+    color: var(--text);
   }
 
   .settings-navigation-group a[aria-current="page"] {
     background: var(--soft);
     color: var(--strong);
-    font-weight: 650;
+    font-weight: 600;
   }
 
   .settings-category {
@@ -96,9 +111,9 @@
 
 .workspace-app .settings-section-tabs {
   flex-wrap: nowrap;
-  gap: 2px 6px;
+  gap: 4px 8px;
   max-width: 100%;
-  margin-block: 0 12px;
+  margin-block: 0 16px;
   overflow-x: auto;
   overscroll-behavior-inline: contain;
   scrollbar-width: thin;
@@ -106,9 +121,10 @@
 
 .workspace-app .settings-section-tabs > button {
   flex: 0 0 auto;
-  min-height: 42px;
-  padding-inline: 10px;
+  min-height: 38px;
+  padding: 6px 12px;
   margin-bottom: 0;
+  font-size: .875rem;
 }
 
 .workspace-settings-page .settings-block-heading {
@@ -116,7 +132,13 @@
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px 20px;
+  gap: 12px 20px;
+  min-width: 0;
+}
+
+.settings-block-heading > div {
+  display: grid;
+  gap: 3px;
   min-width: 0;
 }
 
@@ -130,14 +152,27 @@
 }
 
 .settings-block-heading > label {
-  flex: 0 1 236px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  flex: 0 1 auto;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: .84rem;
+}
+
+.settings-block-heading > label > :is(input, select) {
+  width: 210px;
+  min-height: 36px;
+  color: var(--text);
 }
 
 .workspace-settings-page .settings-fields {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
   align-items: start;
-  gap: 12px 14px;
+  gap: 16px 20px;
   min-width: 0;
 }
 
@@ -149,8 +184,14 @@
 .settings-content :is(.settings-fields, .settings-block-heading, .settings-default-model, .settings-connect) label > :is(input, select) {
   min-width: 0;
   width: 100%;
-  min-height: 42px;
-  padding-block: 8px;
+  min-height: 38px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.settings-content :is(.settings-fields, .settings-block-heading, .settings-default-model, .settings-connect) label > :is(input, select):hover:not(:disabled) {
+  border-color: var(--v5-mica-border);
 }
 
 .settings-content input:is([inputmode="numeric"], [type="time"]) {
@@ -247,11 +288,16 @@
   justify-content: space-between;
   gap: 8px 16px;
   min-width: 0;
-  padding: 9px 12px;
+  padding: 12px 20px;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 12px;
   background: var(--surface);
   box-shadow: var(--v5-shadow);
+  transition: border-color 160ms ease;
+}
+
+.settings-savebar.is-dirty {
+  border-color: var(--v5-mica-border);
 }
 
 .settings-savebar-message {
@@ -281,15 +327,16 @@
 }
 
 .settings-savebar-actions :is(.workspace-btn, .workspace-primary) {
-  min-height: 40px;
+  min-height: 36px;
+  padding-inline: 16px;
 }
 
 .settings-route-layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-items: start;
-  gap: 20px;
-  padding-top: 14px;
+  gap: 24px;
+  padding-top: 18px;
   border-top: 1px solid var(--line);
 }
 
@@ -297,8 +344,12 @@
 .settings-route-fields {
   display: grid;
   align-content: start;
-  gap: 11px;
+  gap: 14px;
   min-width: 0;
+}
+
+.settings-route-fields {
+  gap: 16px;
 }
 
 .settings-route-layout h3 {
@@ -307,8 +358,9 @@
 }
 
 .settings-route-models {
-  padding: 14px;
-  border-radius: 8px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
   background: var(--field);
 }
 
@@ -318,8 +370,12 @@
 
 .settings-current-model {
   display: grid;
-  gap: 2px;
+  gap: 3px;
   min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
   color: var(--muted);
   font-size: .78rem;
   overflow-wrap: anywhere;
@@ -381,12 +437,12 @@
 
 .settings-route-add select {
   min-width: 0;
-  min-height: 40px;
+  min-height: 38px;
   padding-block: 7px;
 }
 
 .settings-route-add .workspace-btn {
-  min-height: 40px;
+  min-height: 38px;
 }
 
 .settings-default-model,
@@ -594,10 +650,10 @@
   }
 }
 
-@container settings (min-width: 730px) {
+@container settings (min-width: 700px) {
   .settings-route-layout {
-    grid-template-columns: minmax(230px, .92fr) minmax(0, 1.7fr);
-    gap: 22px;
+    grid-template-columns: minmax(260px, 320px) minmax(0, 1fr);
+    gap: 28px;
   }
 }
 
@@ -629,7 +685,13 @@
   }
 
   .settings-block-heading > label {
+    flex-direction: column;
+    align-items: stretch;
     flex-basis: 100%;
+  }
+
+  .settings-block-heading > label > :is(input, select) {
+    width: 100%;
   }
 
   .settings-savebar {

@@ -1,0 +1,93 @@
+name: Build Windows Installer (Cython Protected)
+
+on:
+  workflow_dispatch:
+    inputs:
+      protect:
+        description: "使用 Cython 将后端核心模块编译为 .pyd（移除明文 .py）"
+        required: false
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-win32:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Python 3.12.10
+        id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.10"
+
+      - name: Install Cython build dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel "cython>=3.0.11"
+
+      - name: Build Windows package and installer
+        shell: bash
+        env:
+          MICA_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+          PROTECT_ENABLED: ${{ github.event_name == 'workflow_dispatch' && inputs.protect || true }}
+        run: |
+          set -euo pipefail
+          args=(win32)
+          if [[ "${PROTECT_ENABLED}" == "true" ]]; then
+            args+=(--protect)
+          fi
+          bash ./build.sh "${args[@]}"
+
+      - name: Verify Cython-protected runtime package
+        shell: bash
+        env:
+          PROTECT_ENABLED: ${{ github.event_name == 'workflow_dispatch' && inputs.protect || true }}
+        run: |
+          set -euo pipefail
+          zip_file="$(ls -1 dist/mica-*-win32.zip | head -n1)"
+          test -s "$zip_file"
+          stage_verify="$(mktemp -d)"
+          trap 'rm -rf "$stage_verify"' EXIT
+          python - "$zip_file" "$stage_verify" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              zf.extractall(sys.argv[2])
+          PY
+          pkg_dir="$(find "$stage_verify" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+          "${pkg_dir}/runtime/python/python.exe" - "${pkg_dir}" "${PROTECT_ENABLED}" <<'PY'
+          import pathlib, sys
+          pkg = pathlib.Path(sys.argv[1])
+          protected = sys.argv[2] == "true"
+          import mica
+          import mica.main
+          import mica.knowledge.taste
+          import mica.knowledge.studio
+          import mica.knowledge.briefing
+          import mica.knowledge.deep_intel
+          taste_py = pkg / "app" / "backend" / "mica" / "knowledge" / "taste.py"
+          taste_pyd = list((pkg / "app" / "backend" / "mica" / "knowledge").glob("taste*.pyd"))
+          if protected:
+              assert not taste_py.exists(), f"明文源码未剔除: {taste_py}"
+              assert taste_pyd, "未找到编译后的 taste*.pyd 原生扩展"
+          print("Windows 产物导入与源码保护校验通过:", mica.__version__)
+          PY
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mica-win32-${{ github.ref_name }}
+          path: |
+            dist/Mica-Setup-*-x64.exe
+            dist/Mica-Setup-*-x64.exe.sha256
+            dist/mica-*-win32.zip
+            dist/mica-*-win32.zip.sha256
+          if-no-files-found: error

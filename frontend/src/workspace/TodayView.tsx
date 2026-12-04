@@ -13,15 +13,17 @@ import {
 import { api, date, kinds, message } from "./api";
 import { formatPublishedDate, formatRelativeDay } from "./discoveryDisplay";
 import { SignalCard } from "./SignalCard";
+import { SleepLearningSummary } from "./SleepLearningSummary";
 import type {
   ColumnSubtopic,
   DailyBriefingResponse,
-  DiscoveryProcessingResult,
+  DiscoveryQuerySuggestion,
   Output,
   SignalCluster,
   VaultTopicCluster,
 } from "./types";
 import { Card, Empty, StatusPill } from "./ui";
+import { useScreeningStatus } from "./useScreeningStatus";
 import type { WorkspaceRoute } from "./WorkspaceShell";
 
 export function TodayView({
@@ -36,6 +38,7 @@ export function TodayView({
   openOutput,
   openInbox,
   openProfile,
+  openTaste,
   openLibraryColumn,
   go,
   refresh,
@@ -50,7 +53,8 @@ export function TodayView({
   openKnowledge: (id: string) => void;
   openOutput: (o: Output) => void;
   openInbox: () => void;
-  openProfile: () => void;
+  openProfile: (suggestion?: DiscoveryQuerySuggestion) => void;
+  openTaste: () => void;
   openLibraryColumn?: (domain: string) => void;
   go: (r: WorkspaceRoute) => void;
   refresh: () => void;
@@ -60,13 +64,13 @@ export function TodayView({
   const [columnClusters, setColumnClusters] = useState<VaultTopicCluster[]>([]);
   const [recentOutputs, setRecentOutputs] = useState<Output[]>([]);
   const [loading, setLoading] = useState(true);
-  const [rebuilding, setRebuilding] = useState(false);
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
   const [undoItem, setUndoItem] = useState<{ cluster: SignalCluster; effect: string } | null>(null);
   const [probeDraft, setProbeDraft] = useState("");
   const [probeBusy, setProbeBusy] = useState(false);
   const undoTimer = useRef<number | null>(null);
+  const screening = useScreeningStatus({ refreshKey });
 
   const loadBriefing = (signal?: AbortSignal) => {
     setLoading(true);
@@ -87,7 +91,7 @@ export function TodayView({
         setSignals(res.signals || []);
         setColumnClusters(clRes.clusters || []);
         setRecentOutputs(outRes.outputs || []);
-        onTasteRevision(res.taste_revision);
+        if (res.taste_revision != null) onTasteRevision(res.taste_revision);
       })
       .catch((e) => {
         if (!signal?.aborted) setError(message(e));
@@ -101,7 +105,7 @@ export function TodayView({
     const controller = new AbortController();
     loadBriefing(controller.signal);
     return () => controller.abort();
-  }, [domain, refreshKey]);
+  }, [domain, refreshKey, screening.completion]);
 
   useEffect(() => {
     return () => {
@@ -109,34 +113,10 @@ export function TodayView({
     };
   }, []);
 
-  const rebuildBriefing = async () => {
-    setRebuilding(true);
+  const extractSignals = () => {
     setError("");
     setToast("");
-    try {
-      const proc = await api<DiscoveryProcessingResult>("/discovery/process", {
-        method: "POST",
-        body: "{}",
-        timeoutMs: 1200000,
-      }).catch(() => null);
-      await api("/briefing/refresh", { method: "POST", body: "{}" });
-      loadBriefing();
-      if (proc?.error) {
-        setError(proc.error);
-      } else if (proc?.waiting_for_model) {
-        setToast("尚未配置可用的筛选模型，仅刷新了规则简报。");
-      } else if (proc && (proc.processed ?? 0) > 0) {
-        setToast(
-          `已完成 AI 筛选（处理 ${proc.processed} 条，通过 ${proc.generated ?? 0} 条，过滤 ${proc.filtered ?? 0} 条）并刷新简报。`,
-        );
-      } else {
-        setToast("已完成深度提纯与噪音过滤。");
-      }
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setRebuilding(false);
-    }
+    void screening.start();
   };
 
   const handleDismissed = (cluster: SignalCluster, effect: string, rev?: number) => {
@@ -224,7 +204,6 @@ export function TodayView({
     URL.revokeObjectURL(url);
   };
 
-  const funnel = briefing?.funnel;
   const todayStats = briefing?.today_stats;
   const todaySignals = signals.filter((s) => s.is_today_new !== false);
   const recentSignals = signals.filter((s) => s.is_today_new === false);
@@ -323,32 +302,6 @@ export function TodayView({
         </div>
       </div>
 
-      {/* 第 2 行：极简一行消化脉搏（严守今日实况 vs 近期窗口区分） */}
-      <div className="v5-pulse-strip v5-tabular">
-        <span>
-          {todayStats ? (
-            <>
-              今日采集 <strong>{todayStats.raw_count}</strong> 条
-              {todayStats.pending_count > 0 && (
-                <> · <strong>{todayStats.pending_count}</strong> 条待 AI 筛选</>
-              )}
-              {" · "}提纯 <strong>{todaySignals.length}</strong> 条今日高价值新信号
-              {recentSignals.length > 0 && (
-                <>{" · "}另含 <strong>{recentSignals.length}</strong> 条近 3 天精选</>
-              )}
-            </>
-          ) : (
-            <>
-              扫描 <strong>{funnel?.scanned_sources ?? 0}</strong> 源 ·{" "}
-              <strong>{funnel?.raw_candidates ?? 0}</strong> 动态 → 过滤{" "}
-              <strong>{funnel?.noise_filtered_pct ?? 0}%</strong> 噪音 → 提纯{" "}
-              <strong>{signals.length}</strong> 条一手高价值信息
-            </>
-          )}
-        </span>
-        <span className="v5-swipe-hint">左滑剔除</span>
-      </div>
-
       {error && (
         <div className="workspace-error" role="alert">
           {error}
@@ -356,6 +309,8 @@ export function TodayView({
         </div>
       )}
       {toast && <p className="workspace-banner" role="status">{toast}</p>}
+      {briefing && <SleepLearningSummary key={briefing.sleep_learning?.day || "none"} run={briefing.sleep_learning}
+        pendingSources={briefing.pending_source_suggestions || 0} openTaste={openTaste} openProfile={openProfile} />}
       {loading && !briefing && <p className="workspace-note" role="status">正在加载今日高价值信息流…</p>}
 
       <div className="v5-grid-briefing">
@@ -394,7 +349,7 @@ export function TodayView({
               ))}
             </>
           ) : (
-            !loading && (
+            (!loading || briefing) && (
               <>
                 <section className="v5-today-status-card" aria-label="今日新增状态">
                   <div className="v5-today-status-head">
@@ -402,25 +357,19 @@ export function TodayView({
                     <h3>今日暂无新增高价值信号</h3>
                   </div>
                   <p className="v5-today-status-desc">
-                    {(todayStats?.pending_count ?? 0) > 0
-                      ? `今日已从知识源采集 ${todayStats!.raw_count} 条新动态，其中 ${todayStats!.pending_count} 条正在等待 AI 依据你的关注标准筛选与提炼（后台会自动处理，也可立即手动触发）。`
-                      : (todayStats?.raw_count ?? 0) > 0
-                        ? `今日采集的 ${todayStats!.raw_count} 条动态已完成筛选（降噪过滤 ${todayStats!.filtered_count} 条），均未达到头条门槛，今日无须打扰。`
-                        : "今日暂未采集到新的知识源动态。你可以前往「发现」查看近期候补信号，或在发现页的「待 AI 筛选」节点执行 AI 萃取。"}
+                    {(todayStats?.raw_count ?? 0) > 0
+                      ? `今日收到 ${todayStats!.raw_count} 条订阅更新，可直接阅读原文。`
+                      : "今日暂无订阅更新。"}
                   </p>
                   <div className="workspace-actions">
-                    {(todayStats?.pending_count ?? 0) > 0 ? (
-                      <button type="button" className="v5-btn primary" disabled={rebuilding} onClick={rebuildBriefing}>
-                        <Sparkles size={14} /> {rebuilding ? "AI 萃取中…" : `AI 萃取 (${todayStats!.pending_count} 条)`}
-                      </button>
-                    ) : (
-                      <button type="button" className="v5-btn primary" onClick={() => go("discover")}>
-                        <Compass size={15} /> 前往发现
+                    <a className="v5-btn primary" href="#discover/collected">
+                      <Compass size={15} aria-hidden="true" /> {(todayStats?.raw_count ?? 0) > 0 ? "查看原文动态" : "查看采集进度"}
+                    </a>
+                    {((todayStats?.pending_count ?? 0) > 0 || screening.busy) && (
+                      <button type="button" className="v5-btn" disabled={screening.busy} onClick={extractSignals}>
+                        <Sparkles size={14} aria-hidden="true" /> {screening.busy ? "AI 萃取中…" : "AI 萃取"}
                       </button>
                     )}
-                    <button type="button" className="v5-btn" onClick={() => go("discover")}>
-                      <Compass size={15} /> 前往发现
-                    </button>
                   </div>
                 </section>
 
@@ -445,7 +394,7 @@ export function TodayView({
             title="聚焦与问题探针"
             icon={HelpCircle}
             action={
-              <button type="button" className="workspace-text" onClick={openProfile}>
+              <button type="button" className="workspace-text" onClick={() => openProfile()}>
                 调整画像 <ChevronRight size={14} />
               </button>
             }
@@ -625,7 +574,7 @@ export function TodayView({
 
       {undoItem && (
         <div className="v5-undo-toast" role="status">
-          <span>已剔除并学习降噪：{undoItem.effect || undoItem.cluster.title}</span>
+          <span>已标记没兴趣并学习降噪：{undoItem.effect || undoItem.cluster.title}</span>
           <button type="button" onClick={() => void handleUndo()}>
             撤销
           </button>

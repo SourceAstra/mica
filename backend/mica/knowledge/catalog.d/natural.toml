@@ -7,7 +7,18 @@ parent = "natural"
 aliases = ["物理", "天文", "物理学", "天体物理", "量子物理"]
 keywords = ["quantum", "condensed matter", "cosmology", "particle"]
 exclude_keywords = ["星座运势", "伪科学"]
-description = "物理学与天文学：arXiv 论文流、Nature Physics 与高质量科学报道。"
+description = "基础物理、凝聚态、天体物理、观测和理论分析。"
+
+[[domain.sources]]
+id = "openalex-physics-top"
+title = "OpenAlex 物理学与凝聚态/量子论文流"
+url = "https://api.openalex.org/works?filter=topics.field.id:fields/31,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["physics", "condensed matter", "quantum"]
+reason = "OpenAlex 物理与天文学全领域一手学术论文流（覆盖凝聚态/高能/天体）"
 
 [[domain.sources]]
 id = "rss-astro-ph"
@@ -17,7 +28,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = []
+tags = []
 reason = "天文学全类目官方论文流，课题级一手入口"
 
 [[domain.sources]]
@@ -28,7 +39,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "journal_toc"
 tier = "primary"
-keywords = []
+tags = []
 reason = "物理学顶刊的一手目录"
 
 [[domain]]
@@ -38,7 +49,18 @@ parent = "natural"
 aliases = ["数学", "纯数学", "应用数学"]
 keywords = ["proof", "algebra", "geometry", "topology"]
 exclude_keywords = ["奥数培训广告"]
-description = "数学研究：arXiv 活跃类目论文流与高质量解读（v1 精简版，顶刊目录待补）。"
+description = "纯数学、应用数学、证明方法和科学计算。"
+
+[[domain.sources]]
+id = "openalex-math-top"
+title = "OpenAlex 数学全学科研究论文流"
+url = "https://api.openalex.org/works?filter=topics.field.id:fields/26,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["pure math", "applied math", "analysis", "algebra"]
+reason = "OpenAlex 数学学科（纯数学与应用数学）全量一手期刊与预印本流"
 
 [[domain.sources]]
 id = "rss-math-ag"
@@ -48,7 +70,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = []
+tags = []
 reason = "数学最活跃类目之一的官方论文流，课题级一手入口"
 
 [[domain]]
@@ -58,7 +80,18 @@ parent = "natural"
 aliases = ["化学", "材料科学", "材料", "催化", "电池材料"]
 keywords = ["catalysis", "polymer", "crystal", "battery materials"]
 exclude_keywords = ["保健品微商"]
-description = "化学与材料研究：arXiv 物理化学与材料类目论文流。"
+description = "化学反应、催化和分子设计，以及材料结构、组织演变与性能。"
+
+[[domain.sources]]
+id = "openalex-chem-materials"
+title = "OpenAlex 化学与材料科学论文流"
+url = "https://api.openalex.org/works?filter=topics.field.id:fields/16|fields/25,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["chemistry", "materials", "catalysis"]
+reason = "OpenAlex 化学与材料科学学科全量一手期刊研究流"
 
 [[domain.sources]]
 id = "rss-chem-ph"
@@ -68,7 +101,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = []
+tags = []
 reason = "物理化学交叉类目官方论文流，课题级一手入口"
 
 [[domain.sources]]
@@ -79,7 +112,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = []
+tags = []
 reason = "材料科学类目官方论文流，课题级一手入口"
 
 [[domain]]
@@ -89,7 +122,18 @@ parent = "natural"
 aliases = ["地球科学", "气候科学", "环境科学", "海洋", "地质"]
 keywords = ["climate model", "carbon cycle", "remote sensing"]
 exclude_keywords = ["环保倡议众筹"]
-description = "地球与气候科学：arXiv 大气类目论文流与 Nature Climate Change。"
+description = "地球系统、地球物理、海洋与大气、气候变化。"
+
+[[domain.sources]]
+id = "openalex-earth-env"
+title = "OpenAlex 地球与环境科学论文流"
+url = "https://api.openalex.org/works?filter=topics.field.id:fields/19|fields/23,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["earth science", "climate", "environment"]
+reason = "OpenAlex 地球科学、气候与环境科学一手论文流"
 
 [[domain.sources]]
 id = "rss-ao-ph"
@@ -99,7 +143,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = []
+tags = []
 reason = "大气与海洋物理类目官方论文流，课题级一手入口"
 
 [[domain.sources]]
@@ -110,7 +154,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "journal_toc"
 tier = "primary"
-keywords = []
+tags = []
 reason = "气候变化顶刊的一手目录"
 
 [[domain]]
@@ -120,7 +164,18 @@ parent = "natural"
 aliases = ["量子计算", "量子信息", "量子处理器"]
 keywords = ["superconducting qubit", "error correction", "quantum advantage"]
 exclude_keywords = ["量子保健品"]
-description = "量子计算与量子信息：arXiv quant-ph 论文流与 Quantum 开放期刊。"
+description = "量子算法、量子信息、量子纠错和计算硬件。"
+
+[[domain.sources]]
+id = "openalex-quant-comp"
+title = "OpenAlex 量子计算与量子信息论文流"
+url = "https://api.openalex.org/works?search=quantum+computing+OR+quantum+error+correction+OR+qubit&filter=is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["quantum computing", "QEC", "qubit"]
+reason = "OpenAlex 量子计算课题级一手研究流"
 
 [[domain.sources]]
 id = "rss-quant-ph"
@@ -130,16 +185,56 @@ adapter = "rss"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = []
+tags = []
 reason = "量子信息全类目官方论文流，课题级一手入口"
 
 [[domain.sources]]
 id = "quantum-journal"
-title = "Quantum 开放获取期刊目录"
-url = "https://quantum-journal.org/feed/"
-adapter = "rss"
+title = "Quantum 开放获取期刊（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4210226432,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
 interval_hours = 24
 kind = "journal_toc"
 tier = "primary"
-keywords = []
-reason = "量子领域知名开放期刊，全部论文开放获取"
+tags = []
+reason = "按 Quantum 期刊场所 ID 跟踪量子计算、量子信息与相关理论的正式论文。"
+
+[[domain]]
+id = "statistics_ds"
+name = "统计与数据科学"
+parent = "natural"
+aliases = ["统计学", "数据科学", "贝叶斯", "因果推断", "统计方法"]
+keywords = ["Bayesian", "causal", "estimation", "hypothesis", "sampling"]
+exclude_keywords = ["卖课", "营销广告", "标题党"]
+description = "统计推断、建模、高维方法与实际数据分析。"
+
+[[domain.sources]]
+id = "arxiv-stat-me"
+title = "arXiv stat.ME 论文流"
+url = "https://rss.arxiv.org/rss/stat.ME"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+tags = ["Bayesian", "causal", "estimation"]
+reason = "统计与数据科学方向课题级一手预印本入口"
+
+[[domain]]
+id = "optics_photonics"
+name = "光学与光子学"
+parent = "natural"
+aliases = ["光学", "光子学", "激光", "光通信", "光子芯片"]
+keywords = ["photonic", "laser", "waveguide", "metasurface", "optical"]
+exclude_keywords = ["卖课", "营销广告", "标题党"]
+description = "光学成像、量子光学、集成光电子与光子器件。"
+
+[[domain.sources]]
+id = "arxiv-physics-optics"
+title = "arXiv physics.optics 论文流"
+url = "https://rss.arxiv.org/rss/physics.optics"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+tags = ["photonic", "laser", "waveguide"]
+reason = "光学与光子学方向课题级一手预印本入口"

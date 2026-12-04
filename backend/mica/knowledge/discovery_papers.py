@@ -1,4 +1,4 @@
-"""发现条目的 arXiv 原件下载与智库收藏。"""
+"""发现条目的 PDF 原件下载与智库收藏。"""
 
 from __future__ import annotations
 
@@ -36,6 +36,14 @@ def arxiv_id(url: str) -> str | None:
     return f"{archive.split('.')[0]}/{number}" if separator else identifier
 
 
+def has_pdf_attachment(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return bool(arxiv_id(url)) or (parts.scheme == "https" and parts.path.lower().endswith(".pdf"))
+
+
 def paper_state(
     candidate_id: str, source_hash: str | None, item_id: str | None
 ) -> dict[str, Any]:
@@ -68,9 +76,9 @@ class DiscoveryPapers:
         ).fetchone()
         if row is None:
             raise WorkspaceError("这条发现记录已不存在", 404)
-        identifier = arxiv_id(row["url"])
-        if identifier is None:
-            raise WorkspaceError("这条发现记录没有可下载的 arXiv 原件", 422)
+        if not has_pdf_attachment(row["url"]):
+            raise WorkspaceError("这条发现记录没有可下载的 PDF 原件", 422)
+        identifier = arxiv_id(row["url"]) or row["url"]
         return row, identifier
 
     def download(self, candidate_id: str) -> dict[str, Any]:
@@ -80,7 +88,9 @@ class DiscoveryPapers:
             self.workspace.read_object(row["source_hash"])
             return paper_state(candidate_id, row["source_hash"], row["item_id"])
 
-        runlog.log("PAPER", "DOWNLOAD", "started", arxiv=identifier, title=row["title"][:60])
+        arxiv = arxiv_id(row["url"])
+        url = f"https://arxiv.org/pdf/{arxiv}" if arxiv else row["url"]
+        runlog.log("PAPER", "DOWNLOAD", "started", arxiv=arxiv, title=row["title"][:60])
         t0 = time.monotonic()
 
         def same_paper_pdf(url: str) -> bool:
@@ -93,20 +103,20 @@ class DiscoveryPapers:
 
         try:
             data, _ = _https_get(
-                f"https://arxiv.org/pdf/{identifier}",
+                url,
                 "application/pdf",
                 deadline_seconds=30,
                 check_dns=True,
                 max_bytes=MAX_SOURCE_BYTES,
-                allow_url=same_paper_pdf,
+                allow_url=same_paper_pdf if arxiv else None,
             )
             if not data.startswith(b"%PDF-") or not data[-1024:].rstrip().endswith(b"%%EOF"):
-                raise WorkspaceError("arXiv 未返回完整的 PDF，请从来源页确认原件", 422)
+                raise WorkspaceError("未返回完整的 PDF，请从来源页确认原件", 422)
         except WorkspaceError as exc:
-            runlog.log("PAPER", "DOWNLOAD", "✗", arxiv=identifier,
+            runlog.log("PAPER", "DOWNLOAD", "✗", arxiv=arxiv,
                        error=str(exc)[:120], dur=f"{time.monotonic() - t0:.1f}s")
             raise
-        runlog.log("PAPER", "DOWNLOAD", "ok", arxiv=identifier,
+        runlog.log("PAPER", "DOWNLOAD", "ok", arxiv=arxiv,
                    size=f"{len(data) / 1048576:.2f}MiB", dur=f"{time.monotonic() - t0:.1f}s")
 
         with self.workspace.object_maintenance(exclusive=False), self.workspace.connection(write=True) as db:
@@ -124,14 +134,15 @@ class DiscoveryPapers:
 
     def read_download(self, candidate_id: str) -> DownloadedPaper:
         with self.workspace.connection() as db:
-            row, identifier = self._candidate(db, candidate_id)
+            row, _ = self._candidate(db, candidate_id)
         if not row["source_hash"]:
             raise WorkspaceError("请先下载论文 PDF", 409)
+        arxiv = arxiv_id(row["url"])
         return DownloadedPaper(
             candidate_id=candidate_id,
             source_hash=row["source_hash"],
             item_id=row["item_id"],
-            filename=f"arxiv-{identifier.replace('/', '-')}.pdf",
+            filename=f"arxiv-{arxiv.replace('/', '-')}.pdf" if arxiv else "original.pdf",
             title=row["title"],
             domain=row["domain"],
             origin_url=row["url"],

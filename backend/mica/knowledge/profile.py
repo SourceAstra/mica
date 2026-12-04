@@ -14,8 +14,11 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from .catalog import KINDS as CATALOG_SOURCE_KINDS, MAX_SOURCE_CANDIDATES, TIERS as CATALOG_SOURCE_TIERS
 from .discovery_preferences import MAX_DIRECTIONS, normalize_directions, public_queries
+from .licensed_sources import PROVIDERS
 from .sources import ADAPTERS, public_url
+from .web_list import normalize_web_list
 from .workspace import KINDS, WorkspaceError
 
 SCHEMA_VERSION = 1
@@ -80,10 +83,10 @@ def _profile(value: Any, *, complete: bool) -> dict[str, Any]:
         profile[key] = list(dict.fromkeys(normalized))
     if not profile["languages"] or set(profile["languages"]) - {"zh", "en"}:
         raise WorkspaceError("资料语言只能选择zh或en，且至少一项", 422)
-    if complete and (
-        not profile["description"] or not profile["goal"] or not profile["domains"]
-    ):
-        raise WorkspaceError("请补齐原始需求、目标与至少一个领域", 422)
+    if complete:
+        if not profile["domains"]:
+            raise WorkspaceError("请至少选择或添加一个关注主题", 422)
+        profile["goal"] = profile["goal"] or "持续跟踪关注主题的更新"
     profile["task_title"] = profile["task_title"] or profile["goal"][:500]
     profile["discovery_directions"] = normalize_directions(
         value.get("discovery_directions", []), profile["domains"],
@@ -125,6 +128,8 @@ def _normalize_sources(
         return []
     if not isinstance(raw, list):
         raise WorkspaceError("候选知识源列表格式无效", 422)
+    if strict and len(raw) > MAX_SOURCE_CANDIDATES:
+        raise WorkspaceError(f"一次最多确认 {MAX_SOURCE_CANDIDATES} 个候选知识源", 422)
     default_domain = domains[0] if domains else "未分类"
     allowed_domains = set(domains)
     out: list[dict[str, Any]] = []
@@ -154,10 +159,20 @@ def _normalize_sources(
                 raise WorkspaceError("知识源标题不能为空", 422)
             title = host
         adapter = str(item.get("adapter") or "rss").strip()
+        if adapter in PROVIDERS:
+            if strict:
+                raise WorkspaceError("授权数据库需在知识源设置中单独登记和试采", 422)
+            continue
         if adapter not in ADAPTERS:
             if strict:
                 raise WorkspaceError(f"不支持的知识源协议：{adapter}", 422)
             adapter = "rss"
+        try:
+            web_list = normalize_web_list(item.get("web_list"), adapter)
+        except WorkspaceError:
+            if strict:
+                raise
+            continue
         domain = str(item.get("domain") or "").strip()[:500]
         if not domain or (allowed_domains and domain not in allowed_domains):
             domain = default_domain
@@ -166,7 +181,7 @@ def _normalize_sources(
         interval_hours = max(1, min(interval_hours, 720))
         reason = str(item.get("reason") or "").strip()[:300]
         origin = str(item.get("origin") or "ai_recommended").strip()
-        if origin not in ("builtin_catalog", "ai_recommended", "manual"):
+        if origin not in ("builtin_catalog", "ai_recommended", "manual", "feedback_discovered", "direction_derived"):
             origin = "ai_recommended"
         raw_kws = item.get("keywords")
         if isinstance(raw_kws, str):
@@ -184,21 +199,66 @@ def _normalize_sources(
                 break
         sid = str(item.get("id") or "").strip()[:64] or _id()
         seen_urls.add(url)
-        out.append(
-            {
-                "id": sid,
-                "title": title,
-                "url": url,
-                "domain": domain,
-                "adapter": adapter,
-                "interval_hours": interval_hours,
-                "keywords": keywords,
-                "reason": reason,
-                "selected": bool(item.get("selected", True)),
-                "origin": origin,
+        entry: dict[str, Any] = {
+            "id": sid,
+            "title": title,
+            "url": url,
+            "domain": domain,
+            "adapter": adapter,
+            "interval_hours": interval_hours,
+            "keywords": keywords,
+            "reason": reason,
+            "selected": bool(item.get("selected", True)),
+            "origin": origin,
+        }
+        if isinstance(item.get("direction_id"), str) and item["direction_id"]:
+            entry["direction_id"] = item["direction_id"][:64]
+        if item.get("profile_query") is True:
+            entry["profile_query"] = True
+        if web_list is not None:
+            entry["web_list"] = web_list
+        tier = str(item.get("tier") or "").strip()
+        if tier in CATALOG_SOURCE_TIERS:
+            entry["tier"] = tier
+        source_kind = str(item.get("source_kind") or "").strip()
+        if source_kind in CATALOG_SOURCE_KINDS:
+            entry["source_kind"] = source_kind
+        if isinstance(item.get("tags"), list) and item["tags"]:
+            entry["tags"] = [str(t).strip()[:60] for t in item["tags"] if str(t).strip()][:10]
+        if isinstance(item.get("requires_search_key"), bool):
+            entry["requires_search_key"] = item["requires_search_key"]
+        if item.get("key_configured") is None or isinstance(item.get("key_configured"), bool):
+            if "key_configured" in item:
+                entry["key_configured"] = item["key_configured"]
+        if isinstance(item.get("provider"), str) and item["provider"].strip():
+            entry["provider"] = item["provider"].strip()[:80]
+        raw_probe = item.get("probe")
+        if isinstance(raw_probe, dict) and isinstance(raw_probe.get("ok"), bool):
+            probe_out: dict[str, Any] = {
+                "ok": raw_probe["ok"],
+                "item_count": int(raw_probe.get("item_count") or 0),
             }
-        )
-        if len(out) >= 30:
+            if raw_probe.get("latest_published_at"):
+                probe_out["latest_published_at"] = str(raw_probe["latest_published_at"])[:64]
+            if isinstance(raw_probe.get("fresh"), bool):
+                probe_out["fresh"] = raw_probe["fresh"]
+            if isinstance(raw_probe.get("sample_titles"), list):
+                probe_out["sample_titles"] = [
+                    {
+                        "title": str(s.get("title") or "")[:240],
+                        **({"url": str(s["url"])[:500]} if s.get("url") else {}),
+                        **({"published_at": str(s["published_at"])[:64]} if s.get("published_at") else {}),
+                    }
+                    for s in raw_probe["sample_titles"][:3]
+                    if isinstance(s, dict) and str(s.get("title") or "").strip()
+                ]
+            if raw_probe.get("error"):
+                probe_out["error"] = str(raw_probe["error"])[:300]
+            if isinstance(raw_probe.get("latency_ms"), int):
+                probe_out["latency_ms"] = raw_probe["latency_ms"]
+            entry["probe"] = probe_out
+        out.append(entry)
+        if len(out) >= MAX_SOURCE_CANDIDATES:
             break
     return out
 
@@ -369,11 +429,11 @@ class ProfileStore:
                     query["domain"] for queries, other in ((old_queries, new_queries), (new_queries, old_queries))
                     for ident, query in queries.items() if query != other.get(ident)
                 }
-                if changed_domains:
-                    prev_sources = _json([
-                        source for source in json.loads(prev_sources)
-                        if source.get("origin") != "ai_recommended" or source.get("domain") not in changed_domains
-                    ])
+                prev_sources = _json([
+                    source for source in json.loads(prev_sources)
+                    if source.get("domain") in profile["domains"]
+                    and (source.get("origin") != "ai_recommended" or source.get("domain") not in changed_domains)
+                ])
             db.execute(
                 "INSERT OR REPLACE INTO profile_draft VALUES (1,?,?,?,?,NULL,?)",
                 (
@@ -394,6 +454,7 @@ class ProfileStore:
         parsed_profile: dict[str, Any] | None = None,
         calibration: dict[str, str] | None = None,
         editing_profile: dict[str, Any] | None = None,
+        merge_suggested_domains: bool = False,
     ) -> dict[str, Any]:
         description = _text(description, "原始需求", 8000)
         if not description:
@@ -404,10 +465,13 @@ class ProfileStore:
         fields = {**_interpret(description), **(parsed_profile or {})}
         suggestions = fields.pop("discovery_directions", [])
         suggested_domains = fields.pop("suggested_domains", [])
+        inferred_domains = (parsed_profile or {}).get("domains") or suggested_domains
         if not fields["domains"]:
             fields["domains"] = suggested_domains
         if editing_profile is not None:
             fields = dict(editing_profile)
+            if merge_suggested_domains:
+                fields["domains"] = list(dict.fromkeys([*fields["domains"], *inferred_domains]))[:30]
         fields.update(description=description, private_constraints=baseline.get("private_constraints", ""))
         for key in ("calibration_context", "calibration_answer", "calibration_question"):
             fields[key] = calibration[key] if calibration is not None else baseline.get(key, "")
@@ -495,7 +559,9 @@ class ProfileStore:
             )
             return self._snapshot(db)
 
-    def activate(self, *, revision_id: str) -> dict[str, Any]:
+    def activate(
+        self, *, revision_id: str, local_collection_time: str | None = None, start_sources: bool | None = None,
+    ) -> dict[str, Any]:
         with self._connection(write=True) as db:
             active = self._active(db)
             if active and active["revision_id"] == revision_id:
@@ -505,6 +571,13 @@ class ProfileStore:
             draft = self._expected(db, revision_id)
             if draft is None or draft["stage"] != "review" or not draft["review"]:
                 raise WorkspaceError("请先审阅当前草案", 409)
+            if local_collection_time is not None and (
+                not isinstance(local_collection_time, str)
+                or (local_collection_time and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", local_collection_time))
+            ):
+                raise WorkspaceError("本地采集时间须为 HH:MM，也可留空使用手动采集", 422)
+            if start_sources is not None and type(start_sources) is not bool:
+                raise WorkspaceError("首次试采设置无效", 422)
             parent = active["revision_id"] if active else None
             if draft["parent_revision"] != parent:
                 raise WorkspaceError("激活配置已变更，请重新保存草案", 409)
@@ -534,6 +607,29 @@ class ProfileStore:
                     _json(payload),
                 ),
             )
+            now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+            if parent is None and local_collection_time is not None:
+                policy_row = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
+                policy = json.loads(policy_row[0])
+                policy["collection"].update(
+                    enabled=bool(local_collection_time), time=local_collection_time,
+                    auto_recommend=False, model_uid="",
+                )
+                policy["screening"]["enabled"] = False
+                db.execute(
+                    "UPDATE workspace_settings SET value=?,revision_id=?,updated_at=? WHERE key='discovery'",
+                    (_json(policy), _id(), now),
+                )
+            if start_sources is True or (start_sources is None and parent is None and local_collection_time):
+                db.executemany(
+                    """INSERT INTO source_startups(profile_revision,url,payload,next_attempt_at)
+                       VALUES(?,?,?,?)""",
+                    [(revision_id, source["url"], _json(source), now) for source in approved_sources],
+                )
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='discovery_query_decisions'").fetchone():
+                from .discovery_lineage import record_query_activation
+
+                record_query_activation(db, active or {}, profile, revision_id)
             db.execute(
                 "INSERT OR REPLACE INTO profile_active VALUES (1,?)", (revision_id,)
             )

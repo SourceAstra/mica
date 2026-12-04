@@ -23,8 +23,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
+from mica.knowledge.licensed_sources import Credentials, provider_for
 
-from . import budgets, model_usage
+from . import budgets, model_pricing, model_usage
 from . import runlog
 from .domain_policy import domain_key, policy_difference, policy_for
 from ..platform_compat import file_lock
@@ -711,6 +712,32 @@ class SettingsStore:
     def _write_secret(self, name: str, value: str) -> None:
         self._write_secrets({name: value})
 
+    def licensed_credentials(self, db: Any, adapter: str) -> Credentials:
+        provider_for(adapter)
+        name = f"licensed_{adapter}"
+        row = db.execute("SELECT revision_id FROM workspace_settings WHERE key=?", (name,)).fetchone()
+        secrets = self._read_secrets()
+        if row is None or row[0] != secrets.get(f"{name}_revision"):
+            return Credentials()
+        return Credentials(secrets.get(f"{name}_api_key", ""), secrets.get(f"{name}_institution_token", ""))
+
+    def write_licensed_credentials(self, db: Any, adapter: str, credentials: Credentials) -> None:
+        provider_for(adapter)
+        name = f"licensed_{adapter}"
+        revision = _id() if credentials.api_key else ""
+        self._write_secrets({
+            f"{name}_revision": revision,
+            f"{name}_api_key": credentials.api_key,
+            f"{name}_institution_token": credentials.institution_token,
+        })
+        if revision:
+            db.execute(
+                "INSERT OR REPLACE INTO workspace_settings VALUES (?,?,?,?)",
+                (name, "{}", revision, _now()),
+            )
+        else:
+            db.execute("DELETE FROM workspace_settings WHERE key=?", (name,))
+
     def _write_secrets(self, changes: dict[str, str]) -> None:
         if not changes:
             return
@@ -797,6 +824,8 @@ class SettingsStore:
             sec_val = secrets.get(f"pool_model_{uid}", "").strip()
             raw_val = env_val if env_name else sec_val
             proto = detect_protocol(m.get("base_url", ""), m.get("protocol", ""))
+            custom_pricing = m.get("pricing") if isinstance(m.get("pricing"), dict) else None
+            resolved_pricing = model_pricing.resolve_pricing(m.get("model_id", ""), proto, custom_pricing).to_dict()
             models.append(
                 {
                     **m,
@@ -805,6 +834,8 @@ class SettingsStore:
                     "timeout_seconds": int(m.get("timeout_seconds") or 120),
                     "api_key_configured": bool(raw_val) or proto == "ollama",
                     "api_key_masked": mask_secret_value(raw_val),
+                    "pricing": custom_pricing,
+                    "resolved_pricing": resolved_pricing,
                 }
             )
         known = {m["uid"] for m in models}
@@ -868,22 +899,23 @@ class SettingsStore:
             is_private = bool(item.get("is_private_boundary", False))
             if parts.hostname in ("127.0.0.1", "localhost", "::1"):
                 is_private = bool(item.get("is_private_boundary", True))
-            candidates.append((
-                {
-                    "uid": uid,
-                    "label": str(item.get("label") or model_id).strip()[:120],
-                    "model_id": model_id[:200],
-                    "provider": provider,
-                    "protocol": proto,
-                    "base_url": base_url,
-                    "api_key_env": env_name[:120],
-                    "is_private_boundary": is_private,
-                    "max_output_tokens": max(256, min(int(item.get("max_output_tokens") or 8192), 65536)),
-                    "timeout_seconds": max(5, min(int(item.get("timeout_seconds") or 180), 600)),
-                    "enabled": bool(item.get("enabled", True)),
-                },
-                new_key,
-            ))
+            custom_pricing = model_pricing.normalize_custom_pricing(item.get("pricing"))
+            entry_dict: dict[str, Any] = {
+                "uid": uid,
+                "label": str(item.get("label") or model_id).strip()[:120],
+                "model_id": model_id[:200],
+                "provider": provider,
+                "protocol": proto,
+                "base_url": base_url,
+                "api_key_env": env_name[:120],
+                "is_private_boundary": is_private,
+                "max_output_tokens": max(256, min(int(item.get("max_output_tokens") or 8192), 65536)),
+                "timeout_seconds": max(5, min(int(item.get("timeout_seconds") or 180), 600)),
+                "enabled": bool(item.get("enabled", True)),
+            }
+            if custom_pricing is not None:
+                entry_dict["pricing"] = custom_pricing
+            candidates.append((entry_dict, new_key))
 
         with self.workspace.connection(write=True) as db:
             old = db.execute("SELECT value, revision_id FROM workspace_settings WHERE key='model_pool'").fetchone()
@@ -1097,6 +1129,7 @@ class SettingsStore:
                 usage_app="connection_test",
                 max_tokens=128,
                 timeout=30,
+                custom_pricing=body.get("pricing") if isinstance(body.get("pricing"), dict) else None,
             )
             return {
                 "ok": True,
@@ -1183,15 +1216,28 @@ class SettingsStore:
         msg = choice.get("message") or {}
         return str(msg.get("content") or "").strip()
 
-    def _record_usage_safe(self, *, day: str, model_id: str, protocol: str, usage: Any, usage_app: str) -> None:
+    def _record_usage_safe(
+        self,
+        *,
+        day: str,
+        model_id: str,
+        protocol: str,
+        usage: Any,
+        usage_app: str,
+        custom_pricing: dict[str, Any] | None = None,
+    ) -> None:
         if isinstance(usage, dict):
             try:
-                used_in, used_out = model_usage._tokens(protocol, usage)
+                info = model_usage.extract_usage(protocol, usage)
+                used_in = info["input_tokens"]
+                used_out = info["output_tokens"]
+                cached = info["cache_read_tokens"]
             except Exception:
-                used_in = used_out = None
-            runlog.log("LLM", "TOKENS", "", model=model_id,
-                       tokens=f"{used_in if used_in is not None else '?'}/{used_out if used_out is not None else '?'}",
-                       app=usage_app)
+                used_in = used_out = cached = None
+            tok_summary = f"{used_in if used_in is not None else '?'}/{used_out if used_out is not None else '?'}"
+            if isinstance(cached, int) and cached > 0:
+                tok_summary += f" (cache:{cached})"
+            runlog.log("LLM", "TOKENS", "", model=model_id, tokens=tok_summary, app=usage_app)
         try:
             model_usage.record(
                 self.workspace,
@@ -1200,6 +1246,7 @@ class SettingsStore:
                 protocol=protocol,
                 usage=usage if isinstance(usage, dict) else None,
                 app=usage_app,
+                custom_pricing=custom_pricing,
             )
         except sqlite3.Error as exc:
             LOGGER.warning("模型 Token 用量写入失败（%s）", type(exc).__name__)
@@ -1220,6 +1267,7 @@ class SettingsStore:
         reasoning_effort: str = "default",
         usage_result: dict[str, Any] | None = None,
         max_payload_bytes: int = 0,
+        custom_pricing: dict[str, Any] | None = None,
     ) -> str:
         url, endpoint, headers, payload = self._prepare_chat_request(
             base_url=base_url,
@@ -1261,6 +1309,7 @@ class SettingsStore:
                 protocol=protocol,
                 usage=data.get("usage") if isinstance(data, dict) else None,
                 usage_app=usage_app,
+                custom_pricing=custom_pricing,
             )
         return self._extract_nonstream_reply(protocol, data)
 
@@ -1278,6 +1327,7 @@ class SettingsStore:
         timeout: int = 120,
         thinking: str = "default",
         reasoning_effort: str = "default",
+        custom_pricing: dict[str, Any] | None = None,
     ) -> Iterator[str]:
         url, endpoint, headers, payload = self._prepare_chat_request(
             base_url=base_url,
@@ -1290,77 +1340,92 @@ class SettingsStore:
             thinking=thinking,
             reasoning_effort=reasoning_effort,
         )
-        stream_payload = {**payload, "stream": True}
+        stream_payload: dict[str, Any] = {**payload, "stream": True}
+        if protocol == "openai":
+            stream_payload["stream_options"] = {"include_usage": True}
         day = _now()[:10]
         usage_acc: dict[str, Any] = {}
         try:
             with _build_http_client(float(timeout), target_url=url) as client:
-                with client.stream("POST", endpoint, headers=headers, json=stream_payload) as resp:
-                    if resp.status_code >= 400:
-                        err_text = resp.read().decode("utf-8", errors="replace")
-                        raise WorkspaceError(
-                            f"模型请求失败 (HTTP {resp.status_code})：{err_text[:240]}", 502
-                        )
-                    ctype = (resp.headers.get("content-type") or "").lower()
-                    if "application/json" in ctype:
-                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                        if isinstance(data, dict) and isinstance(data.get("usage"), dict):
-                            usage_acc.update(data["usage"])
-                        full = self._extract_nonstream_reply(protocol, data)
-                        if full:
-                            yield full
-                        return
-                    for raw_line in resp.iter_lines():
-                        line = raw_line.strip()
-                        if not line or line.startswith(":"):
-                            continue
-                        if line.startswith("event:"):
-                            continue
-                        if line.startswith("data:"):
-                            line = line[5:].strip()
-                        if not line or line == "[DONE]":
-                            continue
-                        try:
-                            event = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(event, dict):
-                            continue
-                        if protocol == "anthropic":
-                            ev_type = event.get("type")
-                            if ev_type == "message_start":
-                                msg_usage = (event.get("message") or {}).get("usage")
-                                if isinstance(msg_usage, dict):
-                                    usage_acc.update(msg_usage)
-                            elif ev_type == "message_delta":
-                                delta_usage = event.get("usage")
-                                if isinstance(delta_usage, dict):
-                                    usage_acc.update(delta_usage)
-                            elif ev_type == "content_block_delta":
-                                delta = event.get("delta") or {}
-                                if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
-                                    if delta["text"]:
-                                        yield delta["text"]
-                            elif ev_type == "error":
-                                err = event.get("error") or {}
-                                raise WorkspaceError(f"模型流式返回错误：{err.get('message') or '未知错误'}", 502)
-                        else:
-                            if isinstance(event.get("usage"), dict):
-                                usage_acc.update(event["usage"])
-                            choices = event.get("choices")
-                            if isinstance(choices, list) and choices:
-                                delta = (choices[0] or {}).get("delta") or {}
-                                piece = delta.get("content")
-                                if isinstance(piece, str) and piece:
-                                    yield piece
-                                else:
-                                    msg = (choices[0] or {}).get("message") or {}
-                                    if isinstance(msg.get("content"), str) and msg["content"]:
-                                        yield msg["content"]
-                            elif isinstance((event.get("message") or {}).get("content"), str):
-                                piece = event["message"]["content"]
-                                if piece:
-                                    yield piece
+                active_payload = stream_payload
+                retried_without_stream_opts = False
+                while True:
+                    with client.stream("POST", endpoint, headers=headers, json=active_payload) as resp:
+                        if resp.status_code >= 400:
+                            err_text = resp.read().decode("utf-8", errors="replace")
+                            if (
+                                not retried_without_stream_opts
+                                and resp.status_code == 400
+                                and "stream_options" in active_payload
+                                and "stream_options" in err_text.lower()
+                            ):
+                                active_payload = {k: v for k, v in active_payload.items() if k != "stream_options"}
+                                retried_without_stream_opts = True
+                                continue
+                            raise WorkspaceError(
+                                f"模型请求失败 (HTTP {resp.status_code})：{err_text[:240]}", 502
+                            )
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        if "application/json" in ctype:
+                            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                            if isinstance(data, dict) and isinstance(data.get("usage"), dict):
+                                usage_acc.update(data["usage"])
+                            full = self._extract_nonstream_reply(protocol, data)
+                            if full:
+                                yield full
+                            return
+                        for raw_line in resp.iter_lines():
+                            line = raw_line.strip()
+                            if not line or line.startswith(":"):
+                                continue
+                            if line.startswith("event:"):
+                                continue
+                            if line.startswith("data:"):
+                                line = line[5:].strip()
+                            if not line or line == "[DONE]":
+                                continue
+                            try:
+                                event = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(event, dict):
+                                continue
+                            if protocol == "anthropic":
+                                ev_type = event.get("type")
+                                if ev_type == "message_start":
+                                    msg_usage = (event.get("message") or {}).get("usage")
+                                    if isinstance(msg_usage, dict):
+                                        usage_acc.update(msg_usage)
+                                elif ev_type == "message_delta":
+                                    delta_usage = event.get("usage")
+                                    if isinstance(delta_usage, dict):
+                                        usage_acc.update(delta_usage)
+                                elif ev_type == "content_block_delta":
+                                    delta = event.get("delta") or {}
+                                    if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                                        if delta["text"]:
+                                            yield delta["text"]
+                                elif ev_type == "error":
+                                    err = event.get("error") or {}
+                                    raise WorkspaceError(f"模型流式返回错误：{err.get('message') or '未知错误'}", 502)
+                            else:
+                                if isinstance(event.get("usage"), dict):
+                                    usage_acc.update(event["usage"])
+                                choices = event.get("choices")
+                                if isinstance(choices, list) and choices:
+                                    delta = (choices[0] or {}).get("delta") or {}
+                                    piece = delta.get("content")
+                                    if isinstance(piece, str) and piece:
+                                        yield piece
+                                    else:
+                                        msg = (choices[0] or {}).get("message") or {}
+                                        if isinstance(msg.get("content"), str) and msg["content"]:
+                                            yield msg["content"]
+                                elif isinstance((event.get("message") or {}).get("content"), str):
+                                    piece = event["message"]["content"]
+                                    if piece:
+                                        yield piece
+                        break
         finally:
             self._record_usage_safe(
                 day=day,
@@ -1368,6 +1433,7 @@ class SettingsStore:
                 protocol=protocol,
                 usage=usage_acc or None,
                 usage_app=usage_app,
+                custom_pricing=custom_pricing,
             )
 
     def _app_pool(self, pool: dict[str, Any], app: str, enabled: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1466,6 +1532,7 @@ class SettingsStore:
                 max_tokens=max_output_tokens,
                 timeout=int(app_cfg.get("timeout_seconds") or 0) or chosen["timeout_seconds"],
                 thinking="off", usage_result=result, max_payload_bytes=max_input_tokens, usage_app="sleep",
+                custom_pricing=chosen.get("pricing"),
             )
         finally:
             with self._pool_lock:
@@ -1527,6 +1594,7 @@ class SettingsStore:
                         timeout=timeout,
                         thinking=thinking,
                         reasoning_effort=reasoning_effort,
+                        custom_pricing=chosen.get("pricing"),
                     )
                 except (httpx.HTTPError, WorkspaceError) as exc:
                     if getattr(exc, "status", 0) in (403, 409, 429):
@@ -1619,6 +1687,7 @@ class SettingsStore:
                         timeout=timeout,
                         thinking=thinking,
                         reasoning_effort=reasoning_effort,
+                        custom_pricing=chosen.get("pricing"),
                     ):
                         if not emitted_any:
                             emitted_any = True
@@ -2374,26 +2443,53 @@ class SettingsStore:
             "target_ref": target_ref,
         }
 
+    def _custom_pricing_map(self, db: sqlite3.Connection) -> dict[tuple[str, str], dict[str, Any]]:
+        try:
+            row = db.execute("SELECT value FROM workspace_settings WHERE key='model_pool'").fetchone()
+        except sqlite3.OperationalError:
+            return {}
+        if not row:
+            return {}
+        pool = json.loads(row[0])
+        mapping: dict[tuple[str, str], dict[str, Any]] = {}
+        for item in pool.get("models", []):
+            if not isinstance(item, dict):
+                continue
+            pricing = item.get("pricing")
+            model_id = str(item.get("model_id") or "").strip()
+            if isinstance(pricing, dict) and model_id:
+                proto = detect_protocol(str(item.get("base_url") or ""), str(item.get("protocol") or ""))
+                mapping[(model_id, proto)] = pricing
+        return mapping
+
     def consume_budget(self, kind: str, amount: int = 1) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:
-            return budgets.reserve(db, kind, amount)
+            pricing_map = self._custom_pricing_map(db) if kind == "model" else None
+            return budgets.reserve(db, kind, amount, custom_pricing_map=pricing_map)
 
     def budget_summary(self) -> dict[str, Any]:
         with self.workspace.connection() as db:
             db.execute("BEGIN")
-            return budgets.summary(db)
+            return budgets.summary(db, custom_pricing_map=self._custom_pricing_map(db))
 
     def get_budgets(self) -> dict[str, Any]:
         with self.workspace.connection() as db:
             db.execute("BEGIN")
-            return budgets.record(db)
+            return budgets.record(db, custom_pricing_map=self._custom_pricing_map(db))
 
     def model_usage_summary(self, days: int) -> dict[str, Any]:
         with self.workspace.connection() as db:
-            return model_usage.summary(db, days)
+            return model_usage.summary(
+                db,
+                days,
+                custom_pricing_map=self._custom_pricing_map(db),
+                daily_cost_cap_cny=budgets.read_cost_limit(db),
+            )
 
     def update_budgets(self, body: dict[str, Any]) -> dict[str, Any]:
-        return budgets.configure(self.workspace, body)
+        with self.workspace.connection() as db:
+            pricing_map = self._custom_pricing_map(db)
+        return budgets.configure(self.workspace, body, custom_pricing_map=pricing_map)
 
     def test_connection(self, kind: str) -> dict[str, Any]:
         if kind not in ("model", "search"):

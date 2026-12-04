@@ -30,13 +30,24 @@ export function WorkspacePageHeader({
   description,
   navigation,
   actions,
+  compact = false,
 }: {
   title: string;
   context?: ReactNode;
   description?: string;
   navigation?: ReactNode;
   actions?: ReactNode;
+  compact?: boolean;
 }) {
+  if (compact) {
+    return (
+      <header className="workspace-pagehead is-compact">
+        <h1 className="workspace-sr-only">{title}</h1>
+        {navigation && <div className="workspace-pagehead-nav">{navigation}</div>}
+        {actions && <div className="workspace-page-actions">{actions}</div>}
+      </header>
+    );
+  }
   return (
     <header className={`workspace-pagehead${navigation ? " has-nav" : ""}`}>
       <div className="workspace-pagehead-top">

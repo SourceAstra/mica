@@ -234,46 +234,6 @@
   color: var(--v5-mica-strong);
 }
 
-.tr-center-state {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  place-items: center;
-  padding: 24px;
-  overflow-y: auto;
-}
-
-.tr-gate {
-  width: 100%;
-  max-width: 560px;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 24px 26px;
-  border-radius: 16px;
-  border: 1px solid var(--v5-line);
-  background: var(--v5-field);
-  box-shadow: var(--v5-shadow);
-}
-
-.tr-gate h3 {
-  margin: 0;
-  font-size: 21px;
-  font-weight: 600;
-}
-
-.tr-gate p {
-  margin: 0;
-  font-size: 14px;
-  line-height: 1.65;
-  color: var(--v5-muted);
-}
-
-.tr-gate p strong {
-  color: var(--v5-text);
-}
-
 .tr-body {
   flex: 1;
   min-height: 0;
@@ -287,6 +247,10 @@
 
 .tr-body.focus {
   grid-template-columns: minmax(0, 1fr);
+}
+
+.tr-body.focus .tr-source-pane {
+  display: none;
 }
 
 .tr-body.focus .tr-ai-scroll,
@@ -333,6 +297,14 @@
   gap: 8px;
 }
 
+.tr-source-subbar {
+  min-height: 40px;
+  height: auto;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding-block: 6px;
+}
+
 .tr-sublink,
 .tr-sublink-btn {
   display: inline-flex;
@@ -369,10 +341,6 @@
   background: var(--v5-field);
 }
 
-.tr-web-frame {
-  background: var(--v5-surface);
-}
-
 .tr-source-scroll {
   flex: 1;
   min-height: 0;
@@ -381,6 +349,41 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.tr-source-prepare,
+.tr-pdf-reminder {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--v5-line);
+  border-radius: 10px;
+  background: var(--v5-surface);
+  color: var(--v5-muted);
+  overflow-wrap: anywhere;
+}
+
+.tr-source-prepare :is(p, h3),
+.tr-pdf-reminder p {
+  margin: 0;
+}
+
+.tr-source-prepare h3 {
+  color: var(--v5-text);
+  font-size: 15px;
+}
+
+.tr-source-paste,
+.tr-source-paste label {
+  width: 100%;
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+
+.tr-source-paste textarea {
+  width: 100%;
 }
 
 .tr-passage {
@@ -701,7 +704,7 @@
   color: #ffffff;
 }
 
-/* 伴读方式选择（覆盖层与智库内嵌入口共用） */
+/* 原文右侧的伴读方式选择 */
 .tr-guide {
   width: 100%;
   max-width: 640px;
@@ -718,7 +721,7 @@
 
 .tr-reading-options {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(225px, 100%), 1fr));
   gap: 10px;
 }
 
@@ -733,12 +736,23 @@
   background: var(--v5-field);
   color: var(--v5-text);
   text-align: left;
+  text-decoration: none;
   transition: border-color 0.2s ease, background 0.2s ease;
 }
 
-.tr-reading-option:hover {
+.tr-reading-option:hover:not(:disabled) {
   border-color: var(--v5-mica-border);
   background: var(--v5-mica-soft);
+}
+
+.tr-reading-option:disabled {
+  opacity: 0.65;
+}
+
+.tr-reading-option:focus-visible,
+.tr-source-prepare :focus-visible {
+  outline: 2px solid var(--v5-mica-strong);
+  outline-offset: 2px;
 }
 
 /* 零 Token 路径作为默认推荐 */
@@ -822,11 +836,40 @@
   gap: 10px;
 }
 
+.tr-gemini-handoff-details > summary {
+  cursor: pointer;
+  color: var(--v5-muted);
+  padding-block: 6px;
+}
+
+.tr-gemini-handoff-details > summary:focus-visible {
+  outline: 2px solid var(--v5-mica);
+  outline-offset: 2px;
+}
+
+.tr-gemini-handoff-details[open] > .tr-gemini-handoff { margin-block-start: 8px; }
+
 .tr-gemini-handoff p {
   margin: 0;
   font-size: 14px;
   line-height: 1.65;
   color: var(--v5-muted);
+}
+
+.tr-gemini-pdf-handoff {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+  padding: clamp(10px, 2vw, 14px);
+  border: 1px solid var(--v5-mica-border);
+  border-radius: 10px;
+  background: var(--v5-field);
+}
+
+.tr-gemini-pdf-handoff h4 {
+  margin: 0;
+  font-size: 14px;
+  color: var(--v5-text);
 }
 
 .workspace-app .tr-gemini-text {
@@ -1232,13 +1275,17 @@
     display: none;
   }
 
+  .tr-body.focus.mobile-source .tr-source-pane {
+    display: flex;
+  }
+
   .tr-source-pane {
     border-right: 0;
   }
 
-  .tr-center-state {
-    padding: 14px;
-  }
+  .tr-source-scroll { padding: 12px; }
+
+  .tr-source-prepare .v5-btn { min-height: 36px; }
 
   .tr-gemini {
     padding: 14px;

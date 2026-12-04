@@ -644,6 +644,54 @@ body.mica-workspace-body.theme-light {
   border-color: #dfa39f;
   color: #a34b46;
 }
+.mica-tier-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--onb-line, var(--line));
+  background: var(--onb-field, var(--field));
+  color: var(--onb-muted, var(--muted));
+  white-space: nowrap;
+}
+.mica-tier-badge.tier-primary {
+  background: rgba(50, 105, 79, 0.22);
+  border-color: #4b9470;
+  color: #9bd5b4;
+}
+.theme-light .mica-tier-badge.tier-primary {
+  background: #e2f2e9;
+  border-color: #6ea889;
+  color: #21543c;
+}
+.mica-tier-badge.tier-authority {
+  background: rgba(180, 130, 44, 0.18);
+  border-color: #b4822c;
+  color: #f0c97d;
+}
+.theme-light .mica-tier-badge.tier-authority {
+  background: #fbf2de;
+  border-color: #d6aa63;
+  color: #825614;
+}
+.mica-tier-badge.tier-official {
+  background: rgba(68, 124, 152, 0.18);
+  border-color: #548ba7;
+  color: #9ed0ea;
+}
+.theme-light .mica-tier-badge.tier-official {
+  background: #e7f2f7;
+  border-color: #82b0c7;
+  color: #255a75;
+}
+.mica-tier-badge.tier-vendor,
+.mica-tier-badge.tier-search {
+  opacity: 0.85;
+}
 .workspace-banner {
   display: flex;
   align-items: center;

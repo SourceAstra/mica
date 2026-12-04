@@ -1,0 +1,564 @@
+# 中国与中文来源层 —— 内置领域目录（稀疏片段，合并进同 id 领域）
+# 2026-12-03 探针：RSS/Atom 可达且含条目；OpenAlex 为中国机构（country_code:CN）发文流。
+
+[[domain]]
+id = "ml_research"
+
+[[domain.sources]]
+id = "openalex-cn-ml-research"
+title = "OpenAlex 中国机构论文流（计算机/AI）"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,topics.field.id:fields/17,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["中国机构", "计算机/AI"]
+reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
+
+[[domain.sources]]
+id = "zh-qbitai"
+title = "量子位 AI 报道（中文）"
+url = "https://www.qbitai.com/feed"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["中文", "AI"]
+reason = "国内 AI 产业与模型进展的高频中文报道"
+
+[[domain.sources]]
+id = "zh-leiphone"
+title = "雷峰网 AI 科技评论（中文）"
+url = "https://www.leiphone.com/feed"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["中文", "AI"]
+reason = "国内 AI 学术与产业的中文深度报道"
+
+[[domain.sources]]
+id = "zh-paddle-releases"
+title = "PaddlePaddle 飞桨 Releases"
+url = "https://github.com/PaddlePaddle/Paddle/releases.atom"
+adapter = "rss"
+interval_hours = 24
+kind = "release"
+tier = "official"
+tags = ["中文", "paddle"]
+reason = "国产深度学习框架官方版本发布"
+
+[[domain]]
+id = "computer_vision"
+
+[[domain.sources]]
+id = "openalex-cn-computer-vision"
+title = "OpenAlex 中国机构论文流（计算机/AI）"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,topics.field.id:fields/17,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["中国机构", "计算机/AI"]
+reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
+
+[[domain]]
+id = "nlp"
+
+[[domain.sources]]
+id = "openalex-cn-nlp"
+title = "OpenAlex 中国机构论文流（计算机/AI）"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,topics.field.id:fields/17,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["中国机构", "计算机/AI"]
+reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
+
+[[domain]]
+id = "software_eng"
+
+[[domain.sources]]
+id = "openalex-cn-software-eng"
+title = "OpenAlex 中国机构论文流（计算机/AI）"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,topics.field.id:fields/17,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["中国机构", "计算机/AI"]
+reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
+
+[[domain.sources]]
+id = "zh-infoq"
+title = "InfoQ 中文站"
+url = "https://www.infoq.cn/feed.xml"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "authority"
+tags = ["中文", "架构"]
+reason = "软件架构与工程实践的中文技术媒体"
+
+[[domain.sources]]
+id = "zh-meituan-tech"
+title = "美团技术团队博客"
+url = "https://tech.meituan.com/feed"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "official"
+tags = ["中文", "工程"]
+reason = "大规模工程实践复盘，含算法、后端与基础设施"
+
+[[domain.sources]]
+id = "zh-oschina"
+title = "开源中国资讯"
+url = "https://www.oschina.net/news/rss"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["中文", "开源"]
+reason = "国内开源生态与基础软件动态"
+
+[[domain.sources]]
+id = "zh-ruanyifeng"
+title = "阮一峰 科技爱好者周刊"
+url = "https://www.ruanyifeng.com/blog/atom.xml"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "authority"
+tags = ["中文", "周刊"]
+reason = "中文技术圈长期高信噪比的周度精选"
+
+[[domain]]
+id = "physics_astronomy"
+
+[[domain.sources]]
+id = "openalex-cn-physics-astronomy"
+title = "OpenAlex 中国机构论文流（物理）"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,topics.field.id:fields/31,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["中国机构", "物理"]
+reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
+
+[[domain]]
+id = "mathematics"
+
+[[domain.sources]]
+id = "openalex-cn-mathematics"
+title = "OpenAlex 中国机构论文流（数学）"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,topics.field.id:fields/26,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["中国机构", "数学"]
+reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
+
+[[domain]]
+id = "clinical_medicine"
+
+[[domain.sources]]
+id = "openalex-cn-clinical-medicine"
+title = "OpenAlex 中国机构论文流（医学）"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,topics.field.id:fields/27,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["中国机构", "医学"]
+reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
+
+[[domain.sources]]
+id = "zh-xinhua-health"
+title = "新华网 健康"
+url = "https://www.xinhuanet.com/health/news_health.xml"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "official"
+tags = ["中文", "健康"]
+reason = "国内医疗卫生政策与科普"
+
+[[domain]]
+id = "bio_life"
+
+[[domain.sources]]
+id = "openalex-cn-bio-life"
+title = "OpenAlex 中国机构论文流（生物化学）"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,topics.field.id:fields/13,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["中国机构", "生物化学"]
+reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
+
+[[domain.sources]]
+id = "zh-xinhua-health-bio"
+title = "新华网 健康（生命科学）"
+url = "https://www.xinhuanet.com/health/news_health.xml"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "official"
+tags = ["中文", "生命"]
+reason = "生命科学与医药产业动态"
+
+[[domain]]
+id = "chem_materials"
+
+[[domain.sources]]
+id = "openalex-cn-chem-materials"
+title = "OpenAlex 中国机构论文流（材料）"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,topics.field.id:fields/25,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["中国机构", "材料"]
+reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
+
+[[domain]]
+id = "energy_storage"
+
+[[domain.sources]]
+id = "openalex-cn-energy-storage"
+title = "OpenAlex 中国机构论文流（能源）"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,topics.field.id:fields/21,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["中国机构", "能源"]
+reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
+
+[[domain]]
+id = "robotics_embodied"
+
+[[domain.sources]]
+id = "openalex-cn-robotics-embodied"
+title = "OpenAlex 中国机构论文流（工程）"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,topics.field.id:fields/22,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["中国机构", "工程"]
+reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
+
+[[domain]]
+id = "econ_macro"
+
+[[domain.sources]]
+id = "openalex-cn-econ-macro"
+title = "OpenAlex 中国机构论文流（经济学）"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,topics.field.id:fields/20,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["中国机构", "经济学"]
+reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
+
+[[domain.sources]]
+id = "zh-ftchinese"
+title = "FT 中文网"
+url = "https://www.ftchinese.com/rss/feed"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["中文", "宏观"]
+reason = "宏观与全球经济的中文深度报道"
+
+[[domain.sources]]
+id = "zh-chinanews-fin"
+title = "中国新闻网 财经"
+url = "https://www.chinanews.com.cn/rss/finance.xml"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["中文", "财经"]
+reason = "国内宏观政策与财经动态"
+
+[[domain.sources]]
+id = "zh-xinhua-fortune"
+title = "新华网 财经"
+url = "https://www.xinhuanet.com/fortune/news_fortune.xml"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "official"
+tags = ["中文", "财经"]
+reason = "官方口径的财经与政策信息"
+
+[[domain]]
+id = "earth_environment"
+
+[[domain.sources]]
+id = "openalex-cn-earth-environment"
+title = "OpenAlex 中国机构论文流（环境科学）"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,topics.field.id:fields/23,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["中国机构", "环境科学"]
+reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
+
+[[domain]]
+id = "neuro_cognitive"
+
+[[domain.sources]]
+id = "openalex-cn-neuro-cognitive"
+title = "OpenAlex 中国机构论文流（神经科学）"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,topics.field.id:fields/28,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["中国机构", "神经科学"]
+reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
+
+[[domain]]
+id = "agriculture_food"
+
+[[domain.sources]]
+id = "openalex-cn-agriculture-food"
+title = "OpenAlex 中国机构论文流（农业与生物）"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,topics.field.id:fields/11,is_paratext:false,type:article&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+tags = ["中国机构", "农业与生物"]
+reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
+
+[[domain]]
+id = "llm_systems"
+
+[[domain.sources]]
+id = "zh-qbitai-llm"
+title = "量子位 大模型动态（中文）"
+url = "https://www.qbitai.com/feed"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["中文", "LLM"]
+reason = "国内大模型与推理系统动态"
+
+[[domain]]
+id = "agents_planning"
+
+[[domain.sources]]
+id = "zh-qbitai-agent"
+title = "量子位 智能体动态（中文）"
+url = "https://www.qbitai.com/feed"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["中文", "agent"]
+reason = "国内智能体与应用落地报道"
+
+[[domain]]
+id = "systems_cloud"
+
+[[domain.sources]]
+id = "zh-infoq-cloud"
+title = "InfoQ 中文站 云原生"
+url = "https://www.infoq.cn/feed.xml"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "authority"
+tags = ["中文", "云原生"]
+reason = "云原生与分布式系统中文报道"
+
+[[domain.sources]]
+id = "zh-oschina-sys"
+title = "开源中国 基础软件"
+url = "https://www.oschina.net/news/rss"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["中文", "基础软件"]
+reason = "操作系统、数据库与国产基础软件动态"
+
+[[domain.sources]]
+id = "zh-openharmony-docs"
+title = "OpenHarmony 文档 Releases"
+url = "https://github.com/openharmony/docs/releases.atom"
+adapter = "rss"
+interval_hours = 24
+kind = "release"
+tier = "official"
+tags = ["中文", "OpenHarmony"]
+reason = "国产开源操作系统官方文档发布"
+
+[[domain.sources]]
+id = "zh-cloudflare"
+title = "Cloudflare 博客（中文）"
+url = "https://blog.cloudflare.com/zh-cn/rss/"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "official"
+tags = ["中文", "网络"]
+reason = "网络与边缘计算官方工程文章中文版"
+
+[[domain.sources]]
+id = "zh-solidot"
+title = "Solidot 奇客资讯"
+url = "https://www.solidot.org/index.rss"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["中文", "开源"]
+reason = "开源、安全与科技的中文资讯"
+
+[[domain]]
+id = "security"
+
+[[domain.sources]]
+id = "zh-solidot-sec"
+title = "Solidot 安全资讯"
+url = "https://www.solidot.org/index.rss"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["中文", "安全"]
+reason = "安全事件的中文资讯"
+
+[[domain]]
+id = "network_interconnect"
+
+[[domain.sources]]
+id = "zh-cloudflare-net"
+title = "Cloudflare 博客（中文）网络"
+url = "https://blog.cloudflare.com/zh-cn/rss/"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "official"
+tags = ["中文", "网络"]
+reason = "网络协议与互联工程文章"
+
+[[domain]]
+id = "product_design"
+
+[[domain.sources]]
+id = "zh-sspai"
+title = "少数派"
+url = "https://sspai.com/feed"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "authority"
+tags = ["中文", "产品"]
+reason = "产品体验与效率工具深度评测"
+
+[[domain.sources]]
+id = "zh-geekpark"
+title = "极客公园"
+url = "https://www.geekpark.net/rss"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["中文", "产品"]
+reason = "国内产品与创新报道"
+
+[[domain.sources]]
+id = "zh-ifanr"
+title = "爱范儿"
+url = "https://www.ifanr.com/feed"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["中文", "产品"]
+reason = "消费科技与产品设计评论"
+
+[[domain]]
+id = "tech_society"
+
+[[domain.sources]]
+id = "zh-geekpark-society"
+title = "极客公园 科技与社会"
+url = "https://www.geekpark.net/rss"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["中文", "科技"]
+reason = "科技与社会议题报道"
+
+[[domain]]
+id = "investing_quant"
+
+[[domain.sources]]
+id = "zh-ftchinese-inv"
+title = "FT 中文网 投资"
+url = "https://www.ftchinese.com/rss/feed"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["中文", "投资"]
+reason = "全球市场与投资中文报道"
+
+[[domain]]
+id = "law_regulation"
+
+[[domain.sources]]
+id = "zh-xinhua-legal"
+title = "新华网 法治"
+url = "https://www.xinhuanet.com/legal/news_legal.xml"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "official"
+tags = ["中文", "法治"]
+reason = "立法、司法与执法动态"
+
+[[domain]]
+id = "humanities_society"
+
+[[domain.sources]]
+id = "zh-chinanews-society"
+title = "中国新闻网 社会"
+url = "https://www.chinanews.com.cn/rss/society.xml"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["中文", "社会"]
+reason = "社会议题报道"
+
+[[domain]]
+id = "culture_public"
+
+[[domain.sources]]
+id = "zh-chinanews-important"
+title = "中国新闻网 要闻"
+url = "https://www.chinanews.com.cn/rss/importnews.xml"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["中文", "公共事务"]
+reason = "公共事务与政策要闻"

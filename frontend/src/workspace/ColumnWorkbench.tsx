@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   BookOpen,
   Download,
+  Ellipsis,
   ExternalLink,
   FileCode2,
   FileText,
@@ -12,6 +13,7 @@ import {
   ListTree,
   PanelLeftClose,
   PanelLeftOpen,
+  PenLine,
   Search,
   Sparkles,
   Tag,
@@ -22,7 +24,7 @@ import { api, date, message } from "./api";
 import { EvaluationBadge } from "./EvaluationBadge";
 import type { EvaluateResponse } from "./EvaluationBadge";
 import { MarkdownView } from "./MarkdownView";
-import { RelatedDocsPanel, type ThemeSynthesisPayload } from "./RelatedDocsPanel";
+import { buildThemeSynthesis, RelatedDocsPanel, type ThemeSynthesisPayload } from "./RelatedDocsPanel";
 import { TechnicalReadingAction } from "./TechnicalReading";
 import { TopicTagsModal } from "./TopicTagsModal";
 import { Modal } from "./ui";
@@ -30,6 +32,7 @@ import type {
   ColumnSubtopic,
   Item,
   KnowledgeEntry,
+  RelatedDoc,
   UnifiedVaultDoc,
   UserNote,
   VaultTopicCluster,
@@ -129,9 +132,9 @@ export function ColumnWorkbench({
   const [selectedKey, setSelectedKey] = useState<string>("");
   const [checkedKeys, setCheckedKeys] = useState<string[]>([]);
   const [readMode, setReadMode] = useState<"rich" | "raw" | "pdf_embed">("rich");
-  const [rightDock, setRightDock] = useState<"none" | "related">(() =>
-    typeof window !== "undefined" && window.innerWidth >= 1220 ? "related" : "none",
-  );
+  const [relatedOpen, setRelatedOpen] = useState(false);
+  const [relatedSelection, setRelatedSelection] = useState<{ key: string; documents: RelatedDoc[] } | null>(null);
+  const relatedButton = useRef<HTMLButtonElement>(null);
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [mobileReaderOpen, setMobileReaderOpen] = useState(false);
 
@@ -153,6 +156,8 @@ export function ColumnWorkbench({
     setSubtopicsOpen(false);
     setSelectedKey("");
     setCheckedKeys([]);
+    setRelatedOpen(false);
+    setRelatedSelection(null);
     setMobileReaderOpen(false);
   }, [domain]);
 
@@ -617,6 +622,18 @@ export function ColumnWorkbench({
     { id: "doc", label: "文档" },
     { id: "note", label: "笔记" },
   ];
+  const showingRelated = relatedOpen && selectedEntry != null && selectedEntry.entryType !== "note";
+  const relatedDocs = relatedSelection && relatedSelection.key === selectedEntry?.key ? relatedSelection.documents : [];
+  const startCreation = () => {
+    if (!selectedEntry || selectedEntry.entryType === "note") return;
+    onSynthesizeWithTheme(buildThemeSynthesis({
+      type: selectedEntry.entryType,
+      id: selectedEntry.id,
+      title: selectedEntry.title,
+      domain: selectedEntry.topics[0] || domain,
+      trust_tier: selectedEntry.doc?.trust_tier,
+    }, relatedDocs));
+  };
 
   return (
     <section
@@ -625,16 +642,18 @@ export function ColumnWorkbench({
     >
       {/* ③ 顶栏 */}
       <header className="v5-colwb-topbar">
-        <button type="button" className="v5-btn" onClick={onBack}>
-          <ArrowLeft size={14} aria-hidden="true" /> 返回专栏列表
+        <button type="button" className="v5-btn" aria-label="返回专栏列表" onClick={onBack}>
+          <ArrowLeft size={14} aria-hidden="true" /> 专栏
         </button>
 
         <div className="v5-colwb-title">
           <h2>{domain}</h2>
           <span className="v5-colwb-meta v5-tabular">
-            共 {allEntries.length} 份资料
-            {(cluster?.anchored_count ?? 0) > 0 ? ` · L2/L3 ${cluster?.anchored_count}` : ""}
-            {(cluster?.recent_count ?? 0) > 0 ? ` · 近7天 +${cluster?.recent_count}` : ""}
+            {allEntries.length} 份资料
+            <span className="v5-colwb-meta-extra">
+              {(cluster?.anchored_count ?? 0) > 0 ? ` · L2/L3 ${cluster?.anchored_count}` : ""}
+              {(cluster?.recent_count ?? 0) > 0 ? ` · 近 7 天 +${cluster?.recent_count}` : ""}
+            </span>
           </span>
         </div>
 
@@ -672,6 +691,12 @@ export function ColumnWorkbench({
               </button>
             </>
           ) : null}
+          {selectedEntry && selectedEntry.entryType !== "note" && (
+            <button type="button" className="v5-btn primary v5-colwb-create" onClick={startCreation}>
+              <PenLine size={14} aria-hidden="true" /> 去创作台
+              {relatedDocs.length > 0 && <span>（{relatedDocs.length + 1} 篇）</span>}
+            </button>
+          )}
         </div>
       </header>
 
@@ -1086,7 +1111,7 @@ export function ColumnWorkbench({
                   )}
                 </div>
 
-                <div className="v5-colwb-readertools">
+                <div className="v5-colwb-readertools" role="group" aria-label="阅读操作">
                   {selectedEntry.entryType === "item" && selectedIsPdf && (
                     <div className="v5-segmented">
                       <button
@@ -1107,74 +1132,23 @@ export function ColumnWorkbench({
                   )}
 
                   {selectedEntry.entryType !== "note" && !selectedIsPdf && (
-                    <div className="v5-segmented">
-                      <button
-                        type="button"
-                        className={readMode === "rich" ? "active" : ""}
-                        onClick={() => setReadMode("rich")}
-                      >
-                        <BookOpen size={13} aria-hidden="true" /> 排版阅读
-                      </button>
-                      <button
-                        type="button"
-                        className={readMode === "raw" ? "active" : ""}
-                        onClick={() => setReadMode("raw")}
-                      >
-                        <FileCode2 size={13} aria-hidden="true" /> 源码
-                      </button>
-                    </div>
+                    <button type="button" className="v5-btn"
+                      title={readMode === "raw" ? "切换到排版阅读" : "查看源码"}
+                      onClick={() => setReadMode((current) => current === "raw" ? "rich" : "raw")}>
+                      {readMode === "raw"
+                        ? <><BookOpen size={13} aria-hidden="true" /> 排版阅读</>
+                        : <><FileCode2 size={13} aria-hidden="true" /> 查看源码</>}
+                    </button>
                   )}
-
-                  {selectedEntry.entryType === "item" && (
-                    <a
-                      className="v5-btn"
-                      href={`/api/v1/library/${encodeURIComponent(selectedEntry.id)}/original`}
-                      download
-                    >
-                      <Download size={13} aria-hidden="true" /> 下载
-                    </a>
-                  )}
-
-                  {selectedEntry.entryType === "knowledge_page" &&
-                    selectedEntry.doc?.trust_tier === "ai_anchored" &&
-                    selectedEntry.status !== "retracted" && (
-                      <button
-                        type="button"
-                        className="v5-btn soft"
-                        disabled={verifyingId === selectedEntry.id}
-                        onClick={() => selectedEntry.doc && void verifyToL3(selectedEntry.doc)}
-                      >
-                        {verifyingId === selectedEntry.id ? "核验中…" : "升格 L3"}
-                      </button>
-                    )}
 
                   {selectedEntry.entryType !== "note" && (
                     <>
                       <button
                         type="button"
-                        className="v5-btn"
-                        onClick={() => setTopicModalEntry(selectedEntry)}
-                        title="调整主专题或为本文标注多个专题分类"
-                      >
-                        <Tag size={13} aria-hidden="true" /> 专题标签
-                      </button>
-                      <button
-                        type="button"
-                        className="v5-btn danger"
-                        onClick={() => {
-                          setDeleteSourceAlso(true);
-                          setDeleteTarget(selectedEntry);
-                        }}
-                        title="从智库删除此文档"
-                      >
-                        <Trash2 size={13} aria-hidden="true" /> 删除
-                      </button>
-                      <button
-                        type="button"
-                        className={`v5-btn${rightDock === "related" ? " soft" : ""}`}
-                        onClick={() =>
-                          setRightDock((cur) => (cur === "related" ? "none" : "related"))
-                        }
+                        className={`v5-btn${showingRelated ? " soft" : ""}`}
+                        aria-expanded={showingRelated}
+                        ref={relatedButton}
+                        onClick={() => setRelatedOpen((open) => !open)}
                       >
                         <Layers size={13} aria-hidden="true" /> 关联文章
                       </button>
@@ -1185,27 +1159,60 @@ export function ColumnWorkbench({
                         onSavedNote={onChanged}
                         onEvaluated={updateSelectedEvaluation}
                       />
+                      <details
+                        key={selectedEntry.key}
+                        className="v5-colwb-more"
+                        onBlur={(event) => {
+                          if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key !== "Escape" || !event.currentTarget.open) return;
+                          event.stopPropagation();
+                          event.currentTarget.open = false;
+                          event.currentTarget.querySelector("summary")?.focus();
+                        }}
+                      >
+                        <summary className="v5-btn"><Ellipsis size={15} aria-hidden="true" /> 更多</summary>
+                        <div className="v5-colwb-more-actions" onClick={(event) => {
+                          if (!(event.target instanceof Element) || !event.target.closest("button:not(:disabled),a")) return;
+                          const menu = event.currentTarget.closest("details");
+                          if (!menu) return;
+                          menu.open = false;
+                          menu.querySelector("summary")?.focus();
+                        }}>
+                          {selectedEntry.entryType === "item" && (
+                            <a className="v5-btn" href={`/api/v1/library/${encodeURIComponent(selectedEntry.id)}/original`} download>
+                              <Download size={13} aria-hidden="true" /> 下载原件
+                            </a>
+                          )}
+                          {selectedEntry.entryType === "knowledge_page" && selectedEntry.doc?.trust_tier === "ai_anchored"
+                            && selectedEntry.status !== "retracted" && (
+                            <button type="button" className="v5-btn" disabled={verifyingId === selectedEntry.id}
+                              onClick={() => selectedEntry.doc && void verifyToL3(selectedEntry.doc)}>
+                              {verifyingId === selectedEntry.id ? "核验中…" : "升格 L3"}
+                            </button>
+                          )}
+                          <button type="button" className="v5-btn" onClick={() => setTopicModalEntry(selectedEntry)}>
+                            <Tag size={13} aria-hidden="true" /> 专题标签
+                          </button>
+                          <button type="button" className="v5-btn" onClick={() => selectedEntry.entryType === "knowledge_page"
+                            ? onOpenKnowledge(selectedEntry.id) : onOpenItemId(selectedEntry.id)}>
+                            <ExternalLink size={13} aria-hidden="true" /> 完整详情
+                          </button>
+                          <button type="button" className="v5-btn danger" onClick={() => {
+                            setDeleteSourceAlso(true);
+                            setDeleteTarget(selectedEntry);
+                          }}>
+                            <Trash2 size={13} aria-hidden="true" /> 删除
+                          </button>
+                        </div>
+                      </details>
                     </>
-                  )}
-
-                  {selectedEntry.entryType !== "note" && (
-                    <button
-                      type="button"
-                      className="v5-btn"
-                      onClick={() =>
-                        selectedEntry.entryType === "knowledge_page"
-                          ? onOpenKnowledge(selectedEntry.id)
-                          : onOpenItemId(selectedEntry.id)
-                      }
-                      title="打开完整详情页与强关联图谱"
-                    >
-                      <ExternalLink size={13} aria-hidden="true" /> 完整详情
-                    </button>
                   )}
                 </div>
               </div>
 
-              <div className="v5-colwb-readercontent">
+              <div className={`v5-colwb-readercontent${showingRelated ? " has-related" : ""}`}>
                 <div
                   className={`v5-colwb-readerbody${
                     selectedIsPdf && readMode === "pdf_embed" ? " pdf-full" : ""
@@ -1291,21 +1298,7 @@ export function ColumnWorkbench({
                   )}
                 </div>
 
-                {rightDock === "none" && selectedEntry.entryType !== "note" && (
-                  <aside className="v5-colwb-dockrail" aria-label="右侧辅助栏已收起">
-                    <button
-                      type="button"
-                      className="v5-colwb-railexpand"
-                      aria-label="展开关联文章"
-                      title="展开关联文章"
-                      onClick={() => setRightDock("related")}
-                    >
-                      <Layers size={16} aria-hidden="true" />
-                    </button>
-                  </aside>
-                )}
-
-                {rightDock === "related" && selectedEntry.entryType !== "note" && (
+                {showingRelated && selectedEntry.entryType !== "note" && (
                   <aside
                     className="v5-colwb-aidock"
                     aria-label="跨专栏关联文章"
@@ -1316,7 +1309,10 @@ export function ColumnWorkbench({
                         type="button"
                         className="workspace-icon"
                         aria-label="收起右侧栏"
-                        onClick={() => setRightDock("none")}
+                        onClick={() => {
+                          setRelatedOpen(false);
+                          relatedButton.current?.focus();
+                        }}
                       >
                         <X size={14} aria-hidden="true" />
                       </button>
@@ -1331,8 +1327,10 @@ export function ColumnWorkbench({
                         docTitle={selectedEntry.title}
                         openItemId={onOpenItemId}
                         openKnowledge={onOpenKnowledge}
-                        onSynthesizeWithTheme={onSynthesizeWithTheme}
-                        onChanged={onChanged}
+                        selection={{
+                          documents: relatedDocs,
+                          onChange: (documents) => setRelatedSelection({ key: selectedEntry.key, documents }),
+                        }}
                       />
                     </div>
                   </aside>

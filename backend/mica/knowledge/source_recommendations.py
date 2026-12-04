@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 from urllib.parse import urlsplit
 
-from .discovery_preferences import public_queries, query_sources
+from .discovery_preferences import academic_direction_sources, public_queries, query_sources
 from .domain_policy import domain_override, policy_for
 from .profile import _normalize_sources
 from .workspace import WorkspaceError
@@ -76,8 +76,10 @@ def recommend_sources_for_profile(
     model_uid: str = "",
     review_focus: list[dict[str, Any]] | None = None,
     source_signals: dict[str, Any] | None = None,
+    probe_fn: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+    feedback_sources: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """根据公开人物画像维度（剥离 private_constraints）由大模型推荐公开权威知识发现源。"""
+    """根据公开人物画像维度（剥离 private_constraints）多路发现并探针验真高价值公开知识源。"""
     domains = profile.get("domains") or []
     if not isinstance(domains, list) or not domains:
         raise WorkspaceError("请先确认人物画像及关注领域，再推荐主动发现知识源", 409)
@@ -85,11 +87,11 @@ def recommend_sources_for_profile(
     # P01：强制仅外发公开人物画像字段，严禁发送 private_constraints
     public_persona = {
         "occupation": profile.get("occupation", ""),
-        "goal": profile.get("goal", ""),
+        "goal": profile.get("goal", "") if profile.get("goal") != "持续跟踪关注主题的更新" else "",
         "domains": domains,
         "depth": profile.get("depth", "practical"),
         "languages": profile.get("languages", ["zh"]),
-        "task_title": profile.get("task_title", ""),
+        "task_title": profile.get("task_title", "") if profile.get("task_title") != "持续跟踪关注主题的更新" else "",
         "task_question": profile.get("task_question", ""),
     }
     confirmed = public_queries(profile)
@@ -97,9 +99,20 @@ def recommend_sources_for_profile(
     focused_domains = set(direction_domains.values())
     if confirmed:
         public_persona["discovery_directions"] = confirmed
-    direct_sources = query_sources(profile, existing_urls or set())
+    existing_set = existing_urls or set()
+    direct_sources = query_sources(profile, existing_set)
+    academic_sources = academic_direction_sources(
+        profile, existing_set | {s["url"] for s in direct_sources}
+    )
+    fb_sources = [
+        s for s in (feedback_sources or [])
+        if isinstance(s, dict) and s.get("url") not in existing_set
+    ]
     if review_focus:
-        public_persona["review_focus"] = [focus for focus in review_focus if focus["domain"] in domains]
+        public_persona["review_focus"] = [
+            {key: focus[key] for key in ("domain", "direction_id", "query", "evidence_count") if key in focus}
+            for focus in review_focus if focus["domain"] in domains
+        ]
     proven_hosts = [
         str(h).strip().lower()
         for h in ((source_signals or {}).get("proven_hosts") or [])
@@ -121,18 +134,22 @@ def recommend_sources_for_profile(
     high_kw = dp_val.get("high_keywords") or []
 
     system = (
-        "你是跨学科个人智库的主动知识发现架构师。根据给定的人物画像（可能涉及医学、生命科学、芯片硬件、AI工程、金融、法律或任意人文社科），为每个关注领域推荐 2 至 3 个真实可用、能直接解析更新条目的公开知识发现源。\n"
+        "你是跨学科个人智库的主动知识发现架构师。根据给定的人物画像（可能涉及医学、生命科学、芯片硬件、AI工程、金融、法律或任意人文社科），为每个关注领域推荐 2 至 3 个真实可用、能直接解析更新条目的高价值公开知识发现源。\n"
         "严格约束：\n"
         "1. 只能输出一个 JSON 数组，不要输出任何额外说明或多余文本；\n"
         "2. 每个元素字段：title（按共享输出语言生成或保留权威机构名称）、url（必须为真实公开的 https:// 地址，严禁编造 example.com 或虚构网址）、"
-        "domain（必须从人物画像 domains 中取值）、adapter（仅允许 rss | tavily_search | academic_arxiv | git_releases | web）、"
-        "interval_hours（整数 6-72）、reason（匹配人物画像的理由）；\n"
-        "3. 协议适配铁律（按学科自动匹配，严禁对非计算机领域强行推 arXiv/GitHub）：\n"
-        "   - tavily_search：仅在缺少合适的一手固定入口时推荐，使用 https://api.tavily.com/search?q=<URL编码后的单方向检索词>&topic=general ；\n"
-        "   - rss：直接填写能返回 RSS/Atom XML 的权威源 URL（例如医学领域用 PubMed 检索 RSS https://pubmed.ncbi.nlm.nih.gov/rss/search/... 或 NEJM/Lancet/Nature Medicine 官方 RSS，不要填仅 HTML 首页）；\n"
+        "domain（必须从人物画像 domains 中取值）、adapter（仅允许 rss | openalex | pubmed_eutils | academic_arxiv | git_releases | web | tavily_search）、"
+        "tier（仅允许 primary | authority | official | vendor | search，优先 primary 一手研究与 authority 圈内必读，避免纯营销新闻）、"
+        "source_kind（仅允许 topic | journal_toc | preprint | proceedings | working_paper | standard | release | news | blog | search）、"
+        "interval_hours（整数 6-72）、reason（匹配人物画像的一句话理由）；\n"
+        "3. 协议适配铁律（按学科自动匹配，严禁编造未经确认的 RSS 路径）：\n"
+        "   - openalex：跨学科期刊/会议/课题/作者追踪首选，免费无 Key 且无反爬，url 写作 https://api.openalex.org/works?search=<URL编码检索词>&filter=is_paratext:false&sort=publication_date:desc&per-page=20 ；\n"
+        "   - pubmed_eutils：生物医学与临床研究必用官方 API（旧 pubmed RSS 已被 Cloudflare 拦截，严禁推荐），url 写作 https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term=<URL编码检索词> ；\n"
+        "   - rss：仅填写明确存在的权威 RSS/Atom XML 地址（如 NEJM/Lancet/Nature/LWN/博客官方 feed），不要填 HTML 首页或猜测路径；\n"
         "   - academic_arxiv：仅当领域确属数学/物理/计算机/定量生物等 arXiv 收录学科时使用，url 写作 https://export.arxiv.org/api/query?search_query=...；\n"
         "   - git_releases：仅当领域关注开源软件/框架版本发布时使用（https://github.com/owner/repo/releases.atom）；\n"
-        "   - web：仅在确需监控单页变更时谨慎使用，尽量用 rss 或 tavily_search 替代。"
+        "   - tavily_search：仅在缺少合适一手固定入口时推荐，使用 https://api.tavily.com/search?q=<URL编码检索词>&topic=general ；\n"
+        "   - web：仅在确需监控单页变更时谨慎使用，尽量用 openalex/rss 替代。"
     )
     if discovery_hint:
         system += f"\n\n用户微调后的领域搜索策略补充要求：\n{discovery_hint}"
@@ -206,7 +223,7 @@ def recommend_sources_for_profile(
         domains,
         strict=False,
     )
-    seen = (existing_urls or set()) | {source["url"] for source in direct_sources}
+    seen = existing_set | {source["url"] for source in direct_sources} | {s["url"] for s in academic_sources} | {s["url"] for s in fb_sources}
     recommended = [s for s in recommended if s["url"] not in seen]
     if noisy_hosts and not confirmed:
         recommended = [
@@ -217,27 +234,47 @@ def recommend_sources_for_profile(
                 for noisy in noisy_hosts
             )
         ]
-    proven = [focus for focus in (public_persona.get("review_focus") or []) if focus.get("origin_host")]
-    if proven or proven_hosts:
-        def recent_hits(source: dict[str, Any]) -> tuple[int, int]:
-            host = (urlsplit(source["url"]).hostname or "").lower()
-            proven_hit = int(any(host == ph or host.endswith("." + ph) for ph in proven_hosts))
-            focus_hits = max(
-                (
-                    focus["useful_articles"]
-                    for focus in proven
-                    if focus["domain"] == source["domain"]
-                    and (host == focus["origin_host"] or host.endswith("." + focus["origin_host"]))
-                ),
-                default=0,
-            )
-            return (proven_hit, focus_hits)
+    gaps = {focus["direction_id"]: focus for focus in review_focus or [] if focus.get("suggestion")}
+    for source in [*academic_sources, *recommended]:
+        gap = gaps.get(source.get("direction_id")) or gaps.get(source["id"].removeprefix("focus-"))
+        if gap:
+            source["direction_id"] = gap["direction_id"]
+            source["query_version"] = gap["query_version"]
+            source["learning_refs"] = gap.get("samples") or []
+            source["basis_keys"] = [ref["article_key"] for ref in source["learning_refs"] if ref.get("article_key")]
+            source["learning_reason"] = gap["suggestion"]
+    if proven_hosts:
+        recommended.sort(
+            key=lambda source: (urlsplit(source["url"]).hostname or "") in proven_hosts, reverse=True,
+        )
 
-        recommended.sort(key=recent_hits, reverse=True)
-    recommended = [*direct_sources, *recommended]
+    verified_count = len(recommended)
+    dropped_unverified_count = 0
+    if probe_fn is not None and recommended:
+        probed = probe_fn(recommended)
+        verified: list[dict[str, Any]] = []
+        for s in probed:
+            probe_info = s.get("probe") or {}
+            if probe_info.get("ok") is False:
+                dropped_unverified_count += 1
+                continue
+            verified.append(s)
+        recommended = verified
+        verified_count = len(recommended)
+
+    merged_sources: list[dict[str, Any]] = []
+    final_seen: set[str] = set(existing_set)
+    for src in [*fb_sources, *academic_sources, *direct_sources, *recommended]:
+        u = src["url"]
+        if u in final_seen:
+            continue
+        final_seen.add(u)
+        merged_sources.append(src)
     return {
-        "sources": recommended,
+        "sources": merged_sources,
         "model_uid": res["model_uid"],
         "raw_count": len(raw_items),
-        "accepted_count": len(recommended),
+        "accepted_count": len(merged_sources),
+        "verified_count": verified_count,
+        "dropped_unverified_count": dropped_unverified_count,
     }

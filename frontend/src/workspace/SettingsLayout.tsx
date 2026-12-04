@@ -57,7 +57,7 @@ export function SettingsSaveBar({ busy, dirty, label, notice, error, onSave, onR
   onReset?: () => void;
 }) {
   return (
-    <div className="settings-savebar">
+    <div className={`settings-savebar${dirty ? " is-dirty" : ""}`}>
       <div className="settings-savebar-message">
         {error ? <p role="alert" className="settings-savebar-error">{error}</p>
           : <p role="status">{busy ? "正在保存…" : dirty ? "有未保存的修改" : notice || "设置已保存"}</p>}

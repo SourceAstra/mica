@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 from .domain_policy import policy_for
 from .source_recommendations import parse_json_block
-from .sources import ArxivAdapter, _https_get, public_url
+from .sources import ArxivAdapter, fetch_pubmed_eutils, public_url
 from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
 LOGGER = logging.getLogger(__name__)
@@ -54,53 +54,6 @@ def _resolve_academic_engines(engine_pref: str, domain: str, title: str) -> set[
     if is_med:
         return {"pubmed"}
     return {"arxiv"}
-
-
-def _fetch_pubmed(query: str, max_results: int = 6) -> list[dict[str, Any]]:
-    """通过官方 NCBI E-utilities 检索 PubMed 生物医学一手文献（复用安全 HTTPS 边界）。"""
-    q = (query or "").strip()
-    if not q:
-        return []
-    search_url = (
-        f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
-        f"?db=pubmed&retmode=json&sort=pub+date&retmax={max(1, min(max_results, 10))}&term={quote(q)}"
-    )
-    body, _ = _https_get(search_url, "application/json", deadline_seconds=12, check_dns=True)
-    data = json.loads(body.decode("utf-8", errors="replace"))
-    idlist = [str(x).strip() for x in ((data.get("esearchresult") or {}).get("idlist") or []) if str(x).strip()]
-    if not idlist:
-        return []
-    summary_url = (
-        f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
-        f"?db=pubmed&retmode=json&id={','.join(idlist[:max_results])}"
-    )
-    sum_body, _ = _https_get(summary_url, "application/json", deadline_seconds=12, check_dns=True)
-    sum_data = json.loads(sum_body.decode("utf-8", errors="replace")).get("result") or {}
-    out: list[dict[str, Any]] = []
-    for pmid in idlist[:max_results]:
-        item = sum_data.get(pmid)
-        if not isinstance(item, dict):
-            continue
-        title = str(item.get("title") or "").strip().rstrip(".")
-        if not title:
-            continue
-        journal = str(item.get("fulljournalname") or item.get("source") or "PubMed").strip()
-        pubdate = str(item.get("pubdate") or "").strip() or None
-        authors = ", ".join(
-            str(a.get("name") or "") for a in (item.get("authors") or [])[:4] if isinstance(a, dict) and a.get("name")
-        )
-        link = public_url(f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/")
-        excerpt = f"期刊：{journal}｜作者：{authors or '未列明'}｜PMID：{pmid}"
-        out.append(
-            {
-                "title": title[:240],
-                "url": link,
-                "source": f"PubMed · {journal[:30]}",
-                "published_at": pubdate,
-                "excerpt": excerpt[:600],
-            }
-        )
-    return out
 
 
 def _build_public_queries(title: str, domain: str, gaps_text: str) -> tuple[str, str]:
@@ -295,7 +248,7 @@ class DeepIntelService:
         if "pubmed" in engines and q_search:
             queries_used.append(f"pubmed:{q_search}")
             try:
-                for item in _fetch_pubmed(q_search, max_results=6):
+                for item in fetch_pubmed_eutils(q_search, max_results=6):
                     if item["url"] in seen_urls:
                         continue
                     seen_urls.add(item["url"])

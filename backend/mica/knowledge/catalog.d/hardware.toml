@@ -17,7 +17,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "preprint"
 tier = "primary"
-keywords = ["accelerator", "NoC", "memory"]
+tags = ["accelerator", "NoC", "memory"]
 reason = "芯片架构方向课题级一手入口"
 
 [[domain.sources]]
@@ -28,7 +28,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "journal_toc"
 tier = "primary"
-keywords = ["device", "circuit", "neuromorphic"]
+tags = ["device", "circuit", "neuromorphic"]
 reason = "电子学顶刊的一手目录"
 
 [[domain.sources]]
@@ -39,7 +39,7 @@ adapter = "rss"
 interval_hours = 24
 kind = "news"
 tier = "authority"
-keywords = ["packaging", "verification", "power", "yield"]
+tags = ["packaging", "verification", "power", "yield"]
 reason = "半导体工艺、封装与设计实现圈的必读技术媒体"
 
 [[domain.sources]]
@@ -50,5 +50,25 @@ adapter = "rss"
 interval_hours = 24
 kind = "news"
 tier = "vendor"
-keywords = ["ASIC", "GPU", "PCIe", "CXL", "NIC"]
+tags = ["ASIC", "GPU", "PCIe", "CXL", "NIC"]
 reason = "服务器平台实测（评测站口径，参考阅读）"
+
+[[domain]]
+id = "signal_comm"
+name = "信号处理与通信"
+parent = "hardware"
+aliases = ["信号处理", "无线通信", "5G", "6G", "雷达", "通信系统"]
+keywords = ["MIMO", "beamforming", "channel", "radar", "6G"]
+exclude_keywords = ["卖课", "营销广告", "标题党"]
+description = "信号检测与估计、阵列处理、调制编码和无线通信系统。"
+
+[[domain.sources]]
+id = "arxiv-eess-sp"
+title = "arXiv eess.SP 论文流"
+url = "https://rss.arxiv.org/rss/eess.SP"
+adapter = "rss"
+interval_hours = 24
+kind = "preprint"
+tier = "primary"
+tags = ["MIMO", "beamforming", "channel"]
+reason = "信号处理与通信方向课题级一手预印本入口"

@@ -15,6 +15,36 @@ export type ThemeSynthesisPayload = {
   prefillId?: string;
 };
 
+type RelatedDocumentSelection = {
+  documents: RelatedDoc[];
+  onChange: (documents: RelatedDoc[]) => void;
+};
+
+const relatedKey = (doc: RelatedDoc) => `${doc.target_type}:${doc.id}`;
+
+export function buildThemeSynthesis(
+  primary: CreationRefItem & { type: "knowledge_page" | "item" },
+  selected: RelatedDoc[],
+  { docType = "tech_doc", prefill = true }: Partial<Pick<ThemeSynthesisPayload, "docType" | "prefill">> = {},
+): ThemeSynthesisPayload {
+  const relatedRefs: CreationRefItem[] = selected
+    .filter((doc) => doc.target_type !== primary.type || doc.id !== primary.id)
+    .map((doc) => ({ type: doc.target_type, id: doc.id, title: doc.title, domain: doc.domain, trust_tier: doc.trust_tier }));
+  const refs = [primary, ...relatedRefs];
+  return {
+    pageIds: refs.filter((ref) => ref.type === "knowledge_page").map((ref) => ref.id),
+    itemIds: refs.filter((ref) => ref.type === "item").map((ref) => ref.id),
+    refs,
+    defaultTitle: primary.title,
+    defaultInstructions: relatedRefs.length > 0
+      ? `以《${primary.title}》为核心主题与论述主线，充分融合并吸收所选 ${relatedRefs.length} 篇关联文章中的关键论据、技术参数与对比视角进行系统化深度创作。`
+      : `以《${primary.title}》为核心主题进行深度扩展与结构化技术创作。`,
+    docType,
+    prefill,
+    prefillId: primary.id,
+  };
+}
+
 const TIER_LABELS: Record<RelatedDoc["trust_tier"], { label: string; tone: string }> = {
   human_verified: { label: "L3 权威", tone: "solid-mica" },
   ai_anchored: { label: "L2 锚定", tone: "mica" },
@@ -58,6 +88,7 @@ export function RelatedDocsPanel({
   openKnowledge,
   onChanged,
   onSynthesizeWithTheme,
+  selection,
   limit = 36,
   compact = false,
 }: {
@@ -67,12 +98,16 @@ export function RelatedDocsPanel({
   openItemId: (itemId: string) => void;
   openKnowledge: (pageId: string) => void;
   onChanged?: () => void;
-  onSynthesizeWithTheme: (payload: ThemeSynthesisPayload) => void;
   limit?: number;
   compact?: boolean;
-}) {
+} & (
+  | { selection: RelatedDocumentSelection; onSynthesizeWithTheme?: never }
+  | { selection?: never; onSynthesizeWithTheme: (payload: ThemeSynthesisPayload) => void }
+)) {
   const [docs, setDocs] = useState<RelatedDoc[]>([]);
-  const [selected, setSelected] = useState<string[]>([]);
+  const [localSelection, setLocalSelection] = useState<RelatedDoc[]>([]);
+  const selected = selection?.documents ?? localSelection;
+  const setSelected = selection?.onChange ?? setLocalSelection;
   const [filterText, setFilterText] = useState("");
   const [activeConcept, setActiveConcept] = useState("");
   const [docType, setDocType] = useState<"tech_doc" | "wechat_article" | "comparison">("tech_doc");
@@ -84,7 +119,8 @@ export function RelatedDocsPanel({
     const controller = new AbortController();
     setLoading(true);
     setError("");
-    setSelected([]);
+    setDocs([]);
+    setLocalSelection([]);
     setFilterText("");
     setActiveConcept("");
     api<{ related: RelatedDoc[] }>(
@@ -144,146 +180,77 @@ export function RelatedDocsPanel({
     });
   }, [docs, activeConcept, filterText]);
 
-  const toggleDoc = (key: string) => {
-    setSelected((prev) => (prev.includes(key) ? prev.filter((x) => x !== key) : [...prev, key]));
+  const selectedKeys = new Set(selected.map(relatedKey));
+  const toggleDoc = (doc: RelatedDoc) => {
+    const key = relatedKey(doc);
+    setSelected(selectedKeys.has(key) ? selected.filter((item) => relatedKey(item) !== key) : [...selected, doc]);
   };
 
-  const visibleKeys = useMemo(
-    () => visibleDocs.map((d) => `${d.target_type}:${d.id}`),
-    [visibleDocs],
-  );
-  const allVisibleChecked =
-    visibleKeys.length > 0 && visibleKeys.every((k) => selected.includes(k));
+  const visibleKeys = new Set(visibleDocs.map(relatedKey));
+  const allVisibleChecked = visibleDocs.length > 0 && visibleDocs.every((doc) => selectedKeys.has(relatedKey(doc)));
 
   const toggleSelectAllVisible = () => {
-    if (!visibleKeys.length) return;
-    if (allVisibleChecked) {
-      const visibleSet = new Set(visibleKeys);
-      setSelected((prev) => prev.filter((k) => !visibleSet.has(k)));
-    } else {
-      setSelected((prev) => Array.from(new Set([...prev, ...visibleKeys])));
-    }
+    setSelected(allVisibleChecked
+      ? selected.filter((doc) => !visibleKeys.has(relatedKey(doc)))
+      : [...selected, ...visibleDocs.filter((doc) => !selectedKeys.has(relatedKey(doc)))]);
   };
 
   const launchSynthesis = () => {
-    const pageIds: string[] = [];
-    const itemIds: string[] = [];
-    const refs: CreationRefItem[] = [
-      {
-        type: targetType,
-        id: targetId,
-        title: docTitle,
-      },
-    ];
-    if (targetType === "knowledge_page") pageIds.push(targetId);
-    else itemIds.push(targetId);
-
-    for (const k of selected) {
-      const [dt, did] = k.split(":");
-      if (dt === "knowledge_page" && !pageIds.includes(did)) {
-        pageIds.push(did);
-        const found = docs.find((d) => d.target_type === "knowledge_page" && d.id === did);
-        refs.push({
-          type: "knowledge_page",
-          id: did,
-          title: found?.title || did,
-          domain: found?.domain,
-          trust_tier: found?.trust_tier,
-        });
-      }
-      if (dt === "item" && !itemIds.includes(did)) {
-        itemIds.push(did);
-        const found = docs.find((d) => d.target_type === "item" && d.id === did);
-        refs.push({
-          type: "item",
-          id: did,
-          title: found?.title || did,
-          domain: found?.domain,
-          trust_tier: found?.trust_tier,
-        });
-      }
-    }
-
-    const defaultInstructions = selected.length
-      ? `以《${docTitle}》为核心主题与论述主线，充分融合并吸收所选 ${selected.length} 篇关联文章中的关键论据、技术参数与对比视角进行系统化深度创作。`
-      : `以《${docTitle}》为核心主题进行深度扩展与结构化技术创作。`;
-
     onChanged?.();
-    onSynthesizeWithTheme({
-      pageIds,
-      itemIds,
-      refs,
-      defaultTitle: docTitle,
-      defaultInstructions,
-      docType,
-      prefill: useAsDraft,
-      prefillId: targetId,
-    });
+    onSynthesizeWithTheme?.(buildThemeSynthesis(
+      { type: targetType, id: targetId, title: docTitle }, selected, { docType, prefill: useAsDraft },
+    ));
   };
 
   const controlsBlock = (
     <>
-      {!compact && (
+      {!compact && !selection && (
         <div className="v5-reader-head">
           <strong style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 14 }}>
             <Layers size={15} aria-hidden="true" /> 与本文强关联的智库文档 ({docs.length})
           </strong>
         </div>
       )}
-      <p className="workspace-note" style={{ margin: 0, fontSize: 12.5 }}>
-        跨专栏聚合关联资料（共命中 {docs.length} 篇）。勾选后可直接以当前主文为主题带入工坊创作。
-      </p>
-
-      <label className="v5-colwb-search" style={{ marginTop: compact ? 6 : 0 }}>
-        <Search size={13} aria-hidden="true" />
-        <input
-          aria-label="筛选关联文章"
-          placeholder="筛选关键词、规格（如 448G）或专栏名…"
-          value={filterText}
-          onChange={(e) => setFilterText(e.target.value)}
-        />
-        {filterText && (
-          <button
-            type="button"
-            className="v5-library-clear"
-            aria-label="清空关联筛选"
-            onClick={() => setFilterText("")}
-          >
-            <X size={12} aria-hidden="true" />
-          </button>
-        )}
-      </label>
-
-      {conceptChips.length > 0 && (
-        <div className="v5-related-chips">
-          <button
-            type="button"
-            className={`v5-chip${activeConcept === "" ? " active" : ""}`}
-            onClick={() => setActiveConcept("")}
-          >
-            全部 {docs.length}
-          </button>
-          {conceptChips.map((item) => (
-            <button
-              key={item.concept}
-              type="button"
-              className={`v5-chip${activeConcept === item.concept ? " active" : ""}`}
-              onClick={() =>
-                setActiveConcept((cur) => (cur === item.concept ? "" : item.concept))
-              }
-            >
-              {fmtConcept(item.concept)} · {item.count}
-            </button>
-          ))}
+      <details className="v5-related-filter-disclosure">
+        <summary>搜索与筛选{filterText || activeConcept ? " · 已启用" : ""}</summary>
+        <div className="v5-related-filter-fields">
+          <label className="v5-colwb-search">
+            <Search size={13} aria-hidden="true" />
+            <input
+              aria-label="筛选关联文章"
+              placeholder="关键词、规格或专栏名"
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+            />
+            {filterText && (
+              <button type="button" className="v5-library-clear" aria-label="清空搜索" onClick={() => setFilterText("")}>
+                <X size={12} aria-hidden="true" />
+              </button>
+            )}
+          </label>
+          {conceptChips.length > 0 && (
+            <div className="v5-related-chips" role="group" aria-label="按共同概念筛选">
+              <button type="button" className={`v5-chip${!activeConcept ? " active" : ""}`}
+                aria-pressed={!activeConcept} onClick={() => setActiveConcept("")}>
+                全部 {docs.length}
+              </button>
+              {conceptChips.map(({ concept, count }) => (
+                <button key={concept} type="button" className={`v5-chip${activeConcept === concept ? " active" : ""}`}
+                  aria-pressed={activeConcept === concept} onClick={() => setActiveConcept((current) => current === concept ? "" : concept)}>
+                  {fmtConcept(concept)} · {count}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
-      )}
+      </details>
 
       <div className="v5-related-toolbar">
         <span className="workspace-note" style={{ margin: 0, fontSize: 11 }}>
           显示 {visibleDocs.length} 篇 · 已选 <strong>{selected.length}</strong> 篇
         </span>
         <div className="v5-related-toolbtns">
-          {visibleKeys.length > 0 && (
+          {visibleDocs.length > 0 && (
             <button
               type="button"
               className="v5-link"
@@ -322,8 +289,8 @@ export function RelatedDocsPanel({
       )}
 
       {visibleDocs.map((d) => {
-        const key = `${d.target_type}:${d.id}`;
-        const checked = selected.includes(key);
+        const key = relatedKey(d);
+        const checked = selectedKeys.has(key);
         const tierMeta = TIER_LABELS[d.trust_tier] || TIER_LABELS.archived_vault;
         return (
           <div key={key} className={`v5-related-card${checked ? " selected" : ""}`}>
@@ -331,7 +298,7 @@ export function RelatedDocsPanel({
               <input
                 type="checkbox"
                 checked={checked}
-                onChange={() => toggleDoc(key)}
+                onChange={() => toggleDoc(d)}
                 aria-label={`勾选关联资料 ${d.title}`}
                 style={{ marginTop: 3 }}
               />
@@ -354,18 +321,17 @@ export function RelatedDocsPanel({
                   {d.title}{" "}
                   <ArrowUpRight size={12} style={{ display: "inline", verticalAlign: "middle" }} />
                 </button>
-                <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
-                  {d.trust_tier !== "archived_vault" && (
-                    <span className={`v5-badge ${tierMeta.tone}`}>{tierMeta.label}</span>
-                  )}
-                  <span className="v5-badge neutral">{d.reason}</span>
-                  <span className="v5-badge neutral">{d.domain}</span>
-                </div>
-                {d.summary && (
-                  <p className="v5-related-summary">
-                    {d.summary.slice(0, 120)}
-                  </p>
-                )}
+                <details className="v5-related-evidence">
+                  <summary>关联依据{d.summary ? "与摘要" : ""}</summary>
+                  <div className="v5-related-chips">
+                    {d.trust_tier !== "archived_vault" && (
+                      <span className={`v5-badge ${tierMeta.tone}`}>{tierMeta.label}</span>
+                    )}
+                    <span className="v5-badge neutral">{d.reason}</span>
+                    <span className="v5-badge neutral">{d.domain}</span>
+                  </div>
+                  {d.summary && <p className="v5-related-summary">{d.summary}</p>}
+                </details>
               </div>
             </div>
           </div>
@@ -374,18 +340,13 @@ export function RelatedDocsPanel({
     </>
   );
 
-  const footerBlock = (
+  const footerBlock = onSynthesizeWithTheme && (
     <div className={compact ? "v5-related-footer" : "v5-focus-banner"} style={compact ? undefined : { marginTop: 4, marginBottom: 0 }}>
       <div className="v5-related-anchor" title={docTitle}>
         <strong>主文主题：</strong>
         <span>{docTitle}</span>
       </div>
-      <div className="workspace-note" style={{ margin: "2px 0 6px", fontSize: 11 }}>
-        {selected.length
-          ? `主文 + 已选 ${selected.length} 篇关联文章协同创作`
-          : "可直接以主文创作，或先勾选上方关联文章作为论据补充"}
-      </div>
-      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+      <div className="v5-related-footer-actions">
         <select
           aria-label="创作文档形态"
           value={docType}
@@ -411,7 +372,7 @@ export function RelatedDocsPanel({
           onClick={() => launchSynthesis()}
         >
           <Sparkles size={13} aria-hidden="true" />{" "}
-          进入创作平台 ({1 + selected.length} 篇)
+          进入创作台（{1 + selected.length} 篇）
         </button>
       </div>
       <label
@@ -426,7 +387,7 @@ export function RelatedDocsPanel({
           checked={useAsDraft}
           onChange={(e) => setUseAsDraft(e.target.checked)}
         />
-        以主文为底稿（进入后直接在原文上修改）
+        以主文为底稿
       </label>
     </div>
   );

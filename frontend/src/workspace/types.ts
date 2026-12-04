@@ -38,11 +38,19 @@ export type ItemCuration = {
 
 export type ReadingRating = "high_value" | "medium_value" | "no_value";
 
+export type UnifiedFeedbackVerdict =
+  | "high_value"
+  | "useful"
+  | "too_shallow"
+  | "known"
+  | "irrelevant";
+
 export type ReadingEvaluation = {
   article_key: string;
   target_type: string;
   target_id: string;
   visibility: "public_source" | "local_only";
+  verdict?: UnifiedFeedbackVerdict;
   rating: ReadingRating;
   reason: string;
   concepts: string[];
@@ -56,12 +64,40 @@ export type ReadingEvaluation = {
 export type EvaluationSummary = Pick<ReadingEvaluation, "rating" | "reason"> &
   Partial<ReadingEvaluation>;
 
+export type LearningReference = {
+  id?: string | null;
+  candidate_id?: string | null;
+  title: string;
+  url?: string | null;
+  verdict?: string;
+  reason?: string;
+};
+
+export type SleepSearchAction = {
+  id: string;
+  run_day?: string;
+  direction_id?: string;
+  direction_name?: string;
+  profile_revision?: string | null;
+  current_query?: string;
+  query: string;
+  reason?: string;
+  status: string;
+  imported: number;
+  useful: number;
+  high_value: number;
+  adopted?: number;
+  error?: string | null;
+  feedback_refs?: LearningReference[];
+  trial?: { independent: number; judged: number; qualified: number; error?: string } | null;
+};
+
 export type SleepChangeLog = {
   sleep_day?: string;
   from_revision?: number;
   to_revision?: number;
   rolled_back_to?: number;
-  reviewed_articles?: Array<{ title: string; rating?: string; verdict?: string }>;
+  reviewed_articles?: (LearningReference & { rating?: string; feedback_id?: string })[];
   concepts_added_prefer?: string[];
   concepts_added_suppress?: string[];
   depth_changes?: Array<{ topic: string; before: number; after: number; reason?: string }>;
@@ -267,14 +303,98 @@ export type UserNote = {
   citations: {
     page_id?: string;
     source_item_id?: string;
+    url?: string;
     title?: string;
     excerpt?: string;
     start_line?: number;
     end_line?: number;
+    /** 伴读来源目标身份（保存伴读笔记时注入），供回链与重开双栏伴读。 */
+    reading_target_type?: "candidate" | "item" | "knowledge_page";
+    reading_target_id?: string;
   }[];
   bookmarked: boolean;
   created_at: string;
   updated_at: string;
+};
+
+export type LicensedAdapter = "scopus_api" | "wos_starter" | "ieee_xplore";
+
+export type SourceAdapter =
+  | "rss"
+  | "web"
+  | "academic_arxiv"
+  | "openalex"
+  | "pubmed_eutils"
+  | "git_releases"
+  | "tavily_search"
+  | LicensedAdapter;
+
+export type ProfessionalProvider = {
+  adapter: LicensedAdapter;
+  title: string;
+  access: string;
+  documentation: string;
+  accepts_institution_token: boolean;
+  key_configured: boolean;
+  institution_token_configured: boolean;
+};
+
+export type ResearchPreset = {
+  id: string;
+  domain: string;
+  aliases: string[];
+  category: string;
+  topic: string;
+  adapters: LicensedAdapter[];
+};
+
+export type ProfessionalSources = {
+  providers: ProfessionalProvider[];
+  presets: ResearchPreset[];
+};
+
+export type SourceTier = "primary" | "authority" | "official" | "vendor" | "search";
+
+export type SourceKind =
+  | "topic"
+  | "journal_toc"
+  | "preprint"
+  | "proceedings"
+  | "working_paper"
+  | "standard"
+  | "release"
+  | "news"
+  | "blog"
+  | "search";
+
+export type SourceProbeSample = {
+  title: string;
+  url?: string;
+  published_at?: string | null;
+};
+
+export type SourceProbeResult = {
+  ok: boolean;
+  item_count: number;
+  latest_published_at?: string | null;
+  fresh?: boolean;
+  sample_titles?: SourceProbeSample[];
+  fit_score?: number | null;
+  error?: string;
+  resolved_url?: string;
+  resolved_adapter?: SourceAdapter;
+  suggested_title?: string;
+  latency_ms?: number;
+};
+
+export type WebListRules = {
+  item_selector: string;
+  link_selector?: string;
+  title_selector?: string;
+  date_selector?: string;
+  excerpt_selector?: string;
+  url_path_prefix?: string;
+  encoding?: string;
 };
 
 export type FeedSource = {
@@ -284,7 +404,11 @@ export type FeedSource = {
   url: string;
   domain: string;
   status: "pending" | "ready" | "active" | "paused";
-  adapter: "rss" | "web" | "academic_arxiv" | "git_releases" | "tavily_search";
+  adapter: SourceAdapter;
+  web_list?: WebListRules;
+  tier?: SourceTier | "";
+  source_kind?: SourceKind | "";
+  origin?: string;
   locked: boolean;
   failures: number;
   interval_hours: number;
@@ -294,6 +418,9 @@ export type FeedSource = {
   next_run_at: string | null;
   sampled_at: string | null;
   entry_count: number;
+  startup_status?: "queued" | "running" | "retry" | "complete" | "failed" | "cancelled";
+  startup_error?: string | null;
+  startup_next_attempt_at?: string | null;
   usage?: {
     recent_candidates_8w: number;
     usage_score: number;
@@ -316,7 +443,7 @@ export type DiscoveryDateRange = "today" | "3d" | "7d" | "30d" | "all";
 export type IntelligenceBrief = {
   core_claim?: string;
   core_result?: string;
-  version: 1 | 2 | 3 | 4;
+  version: 1 | 2 | 3 | 4 | 5;
   title: string;
   summary: string;
   method: "model" | "source";
@@ -400,16 +527,31 @@ export type DiscoveryCandidate = SourceCandidate & {
   signal?: CandidateSignalLink | null;
   kept_item_id?: string | null;
   evaluation?: EvaluationSummary | null;
+  user_verdict?: SignalCluster["user_verdict"];
   paper?: DiscoveryPaper | null;
   excerpt_processing?: {
     attempts: number; next_attempt_at: string | null; last_attempt_at: string | null;
     error: string | null; exhausted: number | boolean;
   } | null;
+  taste_revision?: number | null;
+  taste_effect?: { direction_id?: string; direction_status?: string; direction_reason?: string; feedback_refs?: LearningReference[] } | null;
 };
 
 export type SourceSuggestion = Pick<
-  FeedSource, "id" | "title" | "domain" | "url" | "adapter" | "interval_hours" | "keywords"
-> & { reason: string; selected: boolean };
+  FeedSource, "id" | "title" | "domain" | "url" | "adapter" | "interval_hours" | "keywords" | "tier" | "source_kind" | "origin" | "web_list"
+> & {
+  reason: string;
+  profile_query?: boolean;
+  selected: boolean;
+  tags?: string[];
+  requires_search_key?: boolean;
+  key_configured?: boolean | null;
+  provider?: string;
+  probe?: SourceProbeResult;
+  learning_refs?: LearningReference[];
+  learning_reason?: string;
+  query_version?: string;
+};
 
 export type DiscoveryStage = {
   enabled: boolean; time: string; model_uid: string; use_default_model?: boolean; auto_recommend?: boolean;
@@ -428,7 +570,7 @@ export type DiscoveryPolicy = {
   timezone: string;
   collection: DiscoveryStage;
   screening: DiscoveryStage;
-  sleep?: Pick<DiscoveryStage, "enabled" | "time">;
+  sleep?: Pick<DiscoveryStage, "enabled" | "time"> & { use_model?: boolean; auto_search?: boolean };
 };
 
 export type DiscoveryLimitField = {
@@ -439,11 +581,23 @@ export type DiscoveryLimitField = {
   max: number;
 };
 
+export type DiscoveryScreeningProgress = {
+  phase: "preparing" | "screening" | "supplementing" | "finalizing";
+  updated_at: string;
+  processed: number; generated: number; filtered: number; evaluated: number; round_limit: number;
+  supplemented: number; excerpt_failed: number; deferred: number;
+  mode?: "model" | "rules";
+  error?: string | null;
+  budget_exhausted?: boolean;
+};
+
 export type DiscoveryProcessingResult = {
   processed: number; generated: number; filtered: number; missing_excerpt: number;
   supplemented: number; failed: number; started: boolean; running: boolean;
   error: string | null; retry_at: string | null; reason?: string;
   model_uid?: string; interrupted?: boolean; waiting_for_model?: boolean; budget_exhausted?: boolean;
+  pending?: number; has_more?: boolean; manual?: boolean; progress?: DiscoveryScreeningProgress;
+  finished_at?: string; next_material_retry_at?: string | null;
 };
 
 type DiscoveryJob<Result> = {
@@ -454,6 +608,12 @@ type DiscoveryJob<Result> = {
   result: Partial<Result>;
   retry_at?: string | null;
   attempts?: number;
+};
+
+export type DiscoveryScreeningStatus = {
+  screening: DiscoveryJob<DiscoveryProcessingResult> | null;
+  timezone: string;
+  automatic_enabled: boolean;
 };
 
 export type DiscoveryCollectionToday = {
@@ -478,10 +638,18 @@ export type DiscoveryOverview = {
   };
   last_collection: { title: string; last_run_at: string; last_error: string | null } | null;
   collection_today: DiscoveryCollectionToday;
-  sleep_run?: {
+  source_suggestions?: SourceSuggestion[];
+  source_decisions?: { url: string; state: "dismissed" | "revoked"; changed_at: string }[];
+  sleep_run?: SleepLearning | null;
+};
+
+export type SleepLearning = {
     day: string;
     running: boolean;
-    status?: "no_evidence" | "reviewed" | "failed";
+    status?: "no_evidence" | "reviewed" | "rules_only" | "degraded_no_llm" | "invalid_model_review" | "model_interrupted"
+      | "model_authorization_revoked" | "failed";
+    retry_at?: string | null;
+    changed?: number;
     error?: string;
     articles?: number;
     input_tokens?: number | null;
@@ -507,9 +675,11 @@ export type DiscoveryOverview = {
         suggestion: string;
         proposed_query?: string;
         source_error?: string;
+        action_id?: string;
+        action_status?: string;
         windows: DirectionYieldWindow[];
         previous?: { query: string; windows: DirectionYieldWindow[] };
-        samples: Array<{ title: string; reason: string }>;
+        samples: LearningReference[];
       }>;
     };
     source_diagnostics?: Array<{
@@ -524,8 +694,7 @@ export type DiscoveryOverview = {
       suggestion: string;
       samples: Array<{ title: string; reason: string }>;
     }>;
-    searches: Array<{ id: string; query: string; status: string; imported: number; useful: number; high_value: number }>;
-  } | null;
+    searches: SleepSearchAction[];
 };
 
 export type DirectionYieldWindow = {
@@ -537,6 +706,9 @@ export type DirectionYieldWindow = {
   duplicates: number;
   positive: number;
   negative: number;
+  known?: number;
+  shallow?: number;
+  adopted?: number;
 };
 
 export type DiscoveryQuerySuggestion = {
@@ -714,6 +886,15 @@ export type EnvKeyInfo = {
   masked: string;
 };
 
+export type ModelPricing = {
+  input_per_1m: number;
+  output_per_1m: number;
+  cache_read_per_1m: number;
+  cache_write_per_1m: number;
+  source?: "custom" | "builtin" | "local_free" | "unpriced";
+  matched_rule?: string;
+};
+
 export type ModelPoolEntry = {
   uid: string;
   label: string;
@@ -729,6 +910,8 @@ export type ModelPoolEntry = {
   max_output_tokens: number;
   timeout_seconds: number;
   enabled: boolean;
+  pricing?: Omit<ModelPricing, "source" | "matched_rule"> | null;
+  resolved_pricing?: ModelPricing;
 };
 
 export type AppRouteConfig = {
@@ -873,8 +1056,28 @@ export type DomainPromptsConfig = {
 export type CatalogDomain = {
   id: string;
   name: string;
+  aliases: string[];
+  /** 学科大类 id（cs_ai/hardware/natural/life/engineering/econ/law/humanities）。 */
+  parent: string;
+  /** 学科大类展示名，与 parent 一一对应。 */
+  parent_label: string;
+  /** 兼容旧字段：现在等于 parent。 */
+  group: string;
+  group_label: string;
+  description: string;
   keywords: string[];
   source_count: number;
+  public_source_count?: number;
+  primary_count?: number;
+  authority_count?: number;
+  official_count?: number;
+  preview_titles: string[];
+  preview_sources?: {
+    title: string;
+    tier: SourceTier;
+    kind: SourceKind;
+    adapter: SourceAdapter;
+  }[];
 };
 
 export type SignalClusterMember = {
@@ -892,6 +1095,8 @@ export type SignalClusterMember = {
 };
 
 export type ScoreBreakdown = {
+  taste_revision?: number;
+  feedback_refs?: LearningReference[];
   quality: number;
   taste: number;
   vault: number;
@@ -992,11 +1197,14 @@ export type DailyBriefingResponse = {
     total: number;
     snoozed_count: number;
   };
-  taste_revision: number;
+  taste_revision: number | null;
+  sleep_learning?: SleepLearning | null;
+  pending_source_suggestions?: number;
 };
 
 export type TasteTopic = {
   name: string;
+  direction_id?: string;
   affinity: number;
   depth_floor: number;
   depth_label: string;

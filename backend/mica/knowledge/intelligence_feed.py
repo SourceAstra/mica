@@ -132,11 +132,26 @@ def select_unique_active_clusters(
 
 PAGE_SIZE = 40
 _VIEWS = ("intelligence", "pending", "needs_excerpt", "filtered")
-_ENTRIES = f"""
+def _entries_sql(has_feedback_table: bool) -> str:
+    dismiss_clause = (
+        """
+          AND NOT EXISTS (
+              SELECT 1 FROM feedback_records fr
+              WHERE fr.actor='user' AND fr.revoked_at IS NULL
+                AND fr.verdict IN ('no_value','irrelevant')
+                AND (
+                    (fr.target_type='candidate' AND fr.target_id=c.id)
+                    OR json_extract(fr.evidence_json,'$.candidate_id')=c.id
+                )
+          )"""
+        if has_feedback_table
+        else ""
+    )
+    return f"""
     WITH entries AS (
         SELECT c.id,c.source_id,c.title,c.url,c.published_at,c.seen_at,c.excerpt,c.excerpt_kind,
                s.title AS source_title,s.domain,s.adapter,
-               COALESCE(f.decision,'pending') AS status,f.reason,f.screened_at,f.model_uid,f.score_json,
+               COALESCE(f.decision,'pending') AS status,f.reason,f.screened_at,f.model_uid,f.score_json,f.taste_revision,
                CASE WHEN f.decision='selected' AND {BRIEF_READY_SQL} THEN f.brief_json END AS brief_json,
                a.attempts AS excerpt_attempts,a.next_attempt_at AS excerpt_retry_at,
                a.last_attempt_at AS excerpt_attempted_at,a.error AS excerpt_error,a.exhausted AS excerpt_exhausted,
@@ -155,7 +170,7 @@ _ENTRIES = f"""
           AND (:query='' OR instr(lower(c.title || ' ' || s.title || ' ' || c.excerpt
                                         || ' ' || COALESCE(json_extract(f.brief_json,'$.title'),'')
                                         || ' ' || COALESCE(json_extract(f.brief_json,'$.summary'),'')
-                                        || ' ' || COALESCE(json_extract(f.brief_json,'$.topic'),'')), lower(:query))>0)
+                                        || ' ' || COALESCE(json_extract(f.brief_json,'$.topic'),'')), lower(:query))>0){dismiss_clause}
     ), ranked AS (
         SELECT *, ROW_NUMBER() OVER (
             PARTITION BY reader_view,domain,CASE WHEN reader_view='intelligence' THEN url ELSE id END
@@ -256,9 +271,10 @@ def read_pipeline_funnel(
         "query": "",
         "language": read_output_language(db)["language"],
     }
+    entries_sql = _entries_sql(_has_table(db, "feedback_records"))
     counts = dict.fromkeys(_VIEWS, 0)
     counts.update(dict(db.execute(
-        _ENTRIES + "SELECT reader_view,COUNT(*) FROM ranked WHERE position=1 GROUP BY reader_view",
+        entries_sql + "SELECT reader_view,COUNT(*) FROM ranked WHERE position=1 GROUP BY reader_view",
         params,
     ).fetchall()))
     unprocessed = counts["pending"] + counts["needs_excerpt"]
@@ -318,12 +334,14 @@ def read_intelligence_feed(
         "query": query.strip()[:160], "status": status, "offset": offset, "limit": PAGE_SIZE + 1,
         "language": read_output_language(db)["language"],
     }
+    has_feedback = _has_table(db, "feedback_records")
+    entries_sql = _entries_sql(has_feedback)
     counts = dict.fromkeys(_VIEWS, 0)
     counts.update(dict(db.execute(
-        _ENTRIES + "SELECT reader_view,COUNT(*) FROM ranked WHERE position=1 GROUP BY reader_view", params
+        entries_sql + "SELECT reader_view,COUNT(*) FROM ranked WHERE position=1 GROUP BY reader_view", params
     ).fetchall()))
     rows = db.execute(
-        _ENTRIES + """
+        entries_sql + """
         SELECT ranked.*, p.source_hash AS paper_hash, p.item_id AS paper_item_id
         FROM ranked LEFT JOIN paper_downloads p ON p.candidate_id=ranked.id
         WHERE position=1
@@ -393,7 +411,12 @@ def read_intelligence_feed(
         entry["brief"] = brief
         entry["analysis"] = _build_analysis(view, entry.get("model_uid") or "", brief, score_meta)
         entry["signal"] = signal_by_candidate.get(entry["id"])
-        entry["evaluation"] = eval_map.get(eval_keys.get(entry["id"], ""))
+        ak = eval_keys.get(entry["id"], "")
+        ev_item = eval_map.get(ak)
+        entry["evaluation"] = ev_item
+        entry["user_verdict"] = ev_item.get("verdict") if ev_item else None
+        entry["taste_effect"] = {key: score_meta[key] for key in ("direction_id", "direction_status",
+                               "direction_reason", "feedback_refs") if key in score_meta} if score_meta else None
         paper_hash = entry.pop("paper_hash")
         paper_item_id = entry.pop("paper_item_id")
         entry["kept_item_id"] = paper_item_id or kept_items.get(entry["url"])

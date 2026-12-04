@@ -1,34 +1,51 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, message } from "./api";
-import type { EvaluationSummary, ReadingEvaluation, ReadingRating } from "./types";
+import type { EvaluationSummary, ReadingEvaluation, UnifiedFeedbackVerdict } from "./types";
 
 export type EvaluationTargetType = "candidate" | "signal_cluster" | "item" | "knowledge_page";
 
 export type EvaluateResponse = {
-  evaluation: ReadingEvaluation;
+  verdict?: string | null;
+  evaluation: ReadingEvaluation | null;
   taste_revision: number | null;
   effect: string;
   dismissed?: boolean;
 };
 
-export const EVALUATION_OPTIONS: ReadonlyArray<{
-  rating: ReadingRating;
-  icon: string;
-  label: string;
-  shortLabel: string;
-  tone: "high" | "medium" | "low";
-}> = [
-  { rating: "high_value", icon: "🔥", label: "🔥 高价值", shortLabel: "高价值", tone: "high" },
-  { rating: "medium_value", icon: "👌", label: "👌 一般价值", shortLabel: "一般价值", tone: "medium" },
-  { rating: "no_value", icon: "👎", label: "👎 无价值", shortLabel: "无价值", tone: "low" },
-];
+export const UNIFIED_VERDICT_LABELS: Record<UnifiedFeedbackVerdict, string> = {
+  high_value: "高价值",
+  useful: "有用",
+  too_shallow: "太浅",
+  known: "已知",
+  irrelevant: "没兴趣",
+};
 
 export const UNRATED_ICON = "🏷️";
 export const LOCAL_ONLY_EVAL_NOTE = "私有资料评价仅用于本机智库分级，不外发概念";
 
-export function ratingMeta(rating: ReadingRating) {
-  return EVALUATION_OPTIONS.find((item) => item.rating === rating) ?? EVALUATION_OPTIONS[1];
+export function normalizeUnifiedVerdict(
+  verdict?: string | null,
+  evaluation?: EvaluationSummary | null,
+): UnifiedFeedbackVerdict | null {
+  verdict ||= evaluation?.verdict;
+  if (verdict === "high_value") return "high_value";
+  if (verdict === "useful" || verdict === "medium_value") {
+    const cleanReason = (evaluation?.reason || "").trim();
+    if (verdict === "medium_value" && cleanReason === "已知") return "known";
+    if (verdict === "medium_value" && cleanReason === "太浅") return "too_shallow";
+    return "useful";
+  }
+  if (verdict === "known") return "known";
+  if (verdict === "too_shallow") return "too_shallow";
+  if (verdict === "irrelevant" || verdict === "no_value") return "irrelevant";
+  if (!evaluation) return null;
+  const cleanReason = (evaluation.reason || "").trim();
+  if (evaluation.rating === "high_value") return "high_value";
+  if (evaluation.rating === "no_value") return "irrelevant";
+  if (cleanReason === "已知") return "known";
+  if (cleanReason === "太浅") return "too_shallow";
+  return "useful";
 }
 
 export function badgeLabelForEvaluation(current: EvaluationSummary | null): {
@@ -40,46 +57,95 @@ export function badgeLabelForEvaluation(current: EvaluationSummary | null): {
   if (!current) {
     return { icon: UNRATED_ICON, text: "未评估", tone: "unrated", title: "点击评估内容价值" };
   }
-  const meta = ratingMeta(current.rating);
-  const cleanReason = (current.reason || "").trim();
-  let text = meta.shortLabel;
-  if (current.rating === "medium_value" && (cleanReason === "已知" || cleanReason === "太浅")) {
-    text = `一般 · ${cleanReason}`;
-  }
-  const title = cleanReason
-    ? `${meta.label} · ${cleanReason}（点击修改）`
-    : `${meta.label}（点击修改）`;
-  return { icon: meta.icon, text, tone: meta.tone, title };
+  const verdict = normalizeUnifiedVerdict(null, current) ?? "useful";
+  const meta = EVALUATION_OPTIONS.find((item) => item.verdict === verdict)!;
+  const reason = (current.reason || "").trim();
+  return {
+    icon: meta.icon, text: meta.label, tone: meta.tone,
+    title: reason && reason !== meta.label ? `${meta.label} · ${reason}（点击修改）` : `${meta.label}（点击修改）`,
+  };
 }
 
-export function evaluationToSignalVerdict(
-  rating: ReadingRating,
-  reason?: string,
-): "high_value" | "medium_value" | "known" | "too_shallow" | "irrelevant" {
-  const cleanReason = (reason || "").trim();
-  if (rating === "medium_value" && cleanReason === "已知") return "known";
-  if (rating === "medium_value" && cleanReason === "太浅") return "too_shallow";
-  if (rating === "no_value") return "irrelevant";
-  return rating;
-}
+export const EVALUATION_OPTIONS: ReadonlyArray<{
+  verdict: UnifiedFeedbackVerdict;
+  label: string;
+  icon: string;
+  tone: "high" | "medium" | "low";
+  title: string;
+}> = [
+  { verdict: "high_value", label: UNIFIED_VERDICT_LABELS.high_value, icon: "🔥", tone: "high", title: "强化相关概念与信源" },
+  { verdict: "useful", label: UNIFIED_VERDICT_LABELS.useful, icon: "👍", tone: "medium", title: "温和强化相关概念与方向" },
+  { verdict: "too_shallow", label: UNIFIED_VERDICT_LABELS.too_shallow, icon: "🥱", tone: "medium", title: "提高相关方向的深度权重" },
+  { verdict: "known", label: UNIFIED_VERDICT_LABELS.known, icon: "🧠", tone: "medium", title: "记录已有知识与增量需求" },
+  { verdict: "irrelevant", label: UNIFIED_VERDICT_LABELS.irrelevant, icon: "👎", tone: "low", title: "移出当前卡片并记录相关负向反馈" },
+];
 
-export async function submitReadingEvaluation(
-  targetType: EvaluationTargetType,
-  targetId: string,
-  rating: ReadingRating,
-  reason?: string,
-): Promise<EvaluateResponse> {
-  const trimmed = reason?.trim() || "";
-  return api<EvaluateResponse>(
-    `/reader/${encodeURIComponent(targetType)}/${encodeURIComponent(targetId)}/evaluate`,
-    {
-      method: "POST",
-      body: JSON.stringify(trimmed ? { rating, reason: trimmed } : { rating }),
-    },
+export function SignalFeedbackBar({
+  value,
+  busy = false,
+  onSelect,
+  onClear,
+}: {
+  value: UnifiedFeedbackVerdict | null;
+  busy?: boolean;
+  onSelect: (next: UnifiedFeedbackVerdict) => void;
+  onClear?: () => void;
+}) {
+  const irrelevantOption = EVALUATION_OPTIONS.find((item) => item.verdict === "irrelevant")!;
+  return (
+    <div className="v5-feedback-right">
+      <div className="v5-fb-group" role="group" aria-label="内容价值与深度反馈">
+        {EVALUATION_OPTIONS.filter((item) => item.verdict !== "irrelevant").map((item) => {
+          const active = value === item.verdict;
+          return (
+            <button
+              key={item.verdict}
+              type="button"
+              className={`v5-fb-seg${item.verdict === "high_value" ? " high" : ""}${active ? " picked" : ""}`}
+              disabled={busy}
+              aria-pressed={active}
+              title={item.title}
+              onClick={() => onSelect(item.verdict)}
+            >
+              <span className="ev-icon" aria-hidden="true">{item.icon}</span>
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </div>
+      <button
+        type="button"
+        className="v5-fb-btn danger"
+        disabled={busy}
+        aria-pressed={value === "irrelevant"}
+        title={irrelevantOption.title}
+        onClick={() => onSelect("irrelevant")}
+      >
+        <span className="ev-icon" aria-hidden="true">{irrelevantOption.icon}</span>
+        <span>{irrelevantOption.label}</span>
+      </button>
+      {value && onClear && <button type="button" className="v5-fb-btn" disabled={busy} onClick={onClear}>撤销评价</button>}
+    </div>
   );
 }
 
-/** 全站通用极简四态价值角标（高价值 / 一般价值 / 无价值 / 未评估），点击可直达定级。 */
+export async function submitUnifiedFeedback(
+  targetType: EvaluationTargetType,
+  targetId: string,
+  verdict: UnifiedFeedbackVerdict,
+  reason?: string,
+): Promise<EvaluateResponse> {
+  return api<EvaluateResponse>(
+    `/reader/${encodeURIComponent(targetType)}/${encodeURIComponent(targetId)}/evaluate`,
+    { method: "POST", body: JSON.stringify({ verdict, reason: reason?.trim() || "" }) },
+  );
+}
+
+export function restoreUnifiedFeedback(targetType: EvaluationTargetType, targetId: string) {
+  return api<EvaluateResponse>(`/reader/${encodeURIComponent(targetType)}/${encodeURIComponent(targetId)}/restore`,
+    { method: "POST", body: "{}" });
+}
+
 export function EvaluationBadge({
   targetType,
   targetId,
@@ -139,7 +205,7 @@ export function EvaluationBadge({
       return;
     }
     updatePosition();
-  }, [open, updatePosition, error, current?.rating, reason]);
+  }, [open, updatePosition, error, current?.verdict, current?.rating, reason]);
 
   useEffect(() => {
     if (!open) return;
@@ -165,14 +231,17 @@ export function EvaluationBadge({
     };
   }, [open, updatePosition]);
 
-  const handleSelect = async (rating: ReadingRating) => {
+  const verdict = normalizeUnifiedVerdict(null, current);
+
+  const handleSelect = async (next: UnifiedFeedbackVerdict | null) => {
     if (busy || !targetId) return;
     setBusy(true);
     setError("");
     try {
-      const res = await submitReadingEvaluation(targetType, targetId, rating, reason);
+      const res = await (next ? submitUnifiedFeedback(targetType, targetId, next, reason)
+        : restoreUnifiedFeedback(targetType, targetId));
       setCurrent(res.evaluation);
-      setReason(res.evaluation.reason || "");
+      setReason(res.evaluation?.reason || "");
       onEvaluated?.(res);
       setOpen(false);
     } catch (e) {
@@ -235,32 +304,34 @@ export function EvaluationBadge({
             <div className="ev-popover-options">
               {EVALUATION_OPTIONS.map((opt) => (
                 <button
-                  key={opt.rating}
+                  key={opt.verdict}
                   type="button"
-                  className={`ev-opt ${opt.tone}${current?.rating === opt.rating ? " active" : ""}`}
-                  aria-pressed={current?.rating === opt.rating}
+                  className={`ev-opt ${opt.tone}${verdict === opt.verdict ? " active" : ""}`}
+                  aria-pressed={verdict === opt.verdict}
                   disabled={busy}
-                  onClick={() => void handleSelect(opt.rating)}
+                  onClick={() => void handleSelect(opt.verdict)}
                 >
                   <span className="ev-icon" aria-hidden="true">
                     {opt.icon}
                   </span>
-                  <span>{opt.shortLabel}</span>
+                  <span>{opt.label}</span>
                 </button>
               ))}
             </div>
+            {verdict && <button type="button" className="v5-btn soft" disabled={busy}
+              onClick={() => void handleSelect(null)}>撤销评价</button>}
             <form
               className="ev-popover-reason"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (current?.rating) void handleSelect(current.rating);
+                if (verdict) void handleSelect(verdict);
               }}
             >
               <input
                 type="text"
                 value={reason}
                 onChange={(e) => setReason(e.target.value)}
-                placeholder="可选：简短理由（如 实测详实 / 已知 / 太浅）"
+                placeholder="可选：简短理由（如 实测详实）"
                 disabled={busy}
                 aria-label="评价理由"
               />

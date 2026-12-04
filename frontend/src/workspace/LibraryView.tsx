@@ -4,8 +4,10 @@ import {
   Bookmark,
   ChevronDown,
   Download,
+  Ellipsis,
   GitCompare,
   MessageSquare,
+  PenLine,
   Plus,
   Search,
   ShieldCheck,
@@ -19,6 +21,7 @@ import type {
   Item,
   KnowledgeDiff,
   KnowledgeEntry,
+  RelatedDoc,
   Output,
   OutputLanguageSettingsRecord,
   ReadingEvaluation,
@@ -31,10 +34,10 @@ import { ColumnWorkbench } from "./ColumnWorkbench";
 import { CreateOutputModal, type CreateOutputPreset, type CreationRefItem } from "./CreateOutputModal";
 import { MaterialProcessing } from "./MaterialProcessing";
 import { MarkdownView } from "./MarkdownView";
-import { DocumentReadingToolbar, type DocumentSidePanel } from "./DocumentReadingToolbar";
 import { EvaluationBadge } from "./EvaluationBadge";
-import { RelatedDocsPanel } from "./RelatedDocsPanel";
-import { SilentEvaluationBadge } from "./TechnicalReading";
+import { buildThemeSynthesis, RelatedDocsPanel, type ThemeSynthesisPayload } from "./RelatedDocsPanel";
+import "./knowledgeDetail.css";
+import { SilentEvaluationBadge, TechnicalReadingAction } from "./TechnicalReading";
 import { TopicTagsModal } from "./TopicTagsModal";
 import { libraryLocation, libraryTabs } from "./routes";
 import type { LibraryTab } from "./routes";
@@ -518,8 +521,8 @@ export function LibraryView({
       ) : (
         <>
       <WorkspacePageHeader
+        compact
         title="智库"
-        description="按专业专栏沉淀认知资产与高价值聚合选题，支持沉浸阅读、跨专栏检索与有据问答。"
         navigation={
           <Tabs
             className="workspace-tabs-line"
@@ -1022,14 +1025,55 @@ export function LibraryView({
                         {(n.citations || []).length > 0 && (
                           <div className="v5-notecard-cites">
                             <span className="workspace-note">引用来源：</span>
-                            {(n.citations || []).map((c, i) => (
-                              <span key={i} className="v5-badge neutral" title={c.excerpt || c.title || ""}>
-                                {c.title || c.page_id || c.source_item_id}
-                              </span>
-                            ))}
+                            {(n.citations || []).map((c, i) => {
+                              const label = c.title || c.page_id || c.source_item_id || c.url || "";
+                              return c.url ? (
+                                <a
+                                  key={i}
+                                  className="v5-badge neutral v5-cite-link"
+                                  href={c.url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  title={c.excerpt || c.title || c.url}
+                                >
+                                  {label} ↗
+                                </a>
+                              ) : (
+                                <span key={i} className="v5-badge neutral" title={c.excerpt || c.title || ""}>
+                                  {label}
+                                </span>
+                              );
+                            })}
                           </div>
                         )}
                         <div className="workspace-actions" style={{ margin: "10px 0 0" }}>
+                          {(() => {
+                            // 伴读笔记回开双栏：优先显式身份，存量笔记按 page/source_item 推导；无法推导（仅 url）则不显示。
+                            const cs = n.citations || [];
+                            const explicit = cs.find((x) => x.reading_target_type && x.reading_target_id);
+                            if (explicit) {
+                              return (
+                                <TechnicalReadingAction
+                                  targetType={explicit.reading_target_type!}
+                                  targetId={explicit.reading_target_id!}
+                                  className="workspace-btn"
+                                />
+                              );
+                            }
+                            const pageCite = cs.find((x) => x.page_id);
+                            if (pageCite) {
+                              return (
+                                <TechnicalReadingAction targetType="knowledge_page" targetId={pageCite.page_id!} className="workspace-btn" />
+                              );
+                            }
+                            const itemCite = cs.find((x) => x.source_item_id);
+                            if (itemCite) {
+                              return (
+                                <TechnicalReadingAction targetType="item" targetId={itemCite.source_item_id!} className="workspace-btn" />
+                              );
+                            }
+                            return null;
+                          })()}
                           <button
                             className="workspace-primary"
                             onClick={() => {
@@ -1103,6 +1147,56 @@ export function LibraryView({
   );
 }
 
+const verificationLabels: Record<string, string> = {
+  integrity: "资料完整性",
+  attribution: "来源定位",
+  entailment: "原文支持",
+  applicability: "适用条件",
+  independence: "来源独立性",
+  currency: "版本有效性",
+  contradiction: "冲突证据",
+};
+
+const checkStates = {
+  PASS: { label: "通过", tone: "ok" },
+  FAIL: { label: "未通过", tone: "danger" },
+  UNKNOWN: { label: "待确认", tone: "warn" },
+  CONFLICT: { label: "存在冲突", tone: "warn" },
+  NOT_APPLICABLE: { label: "不适用", tone: "neutral" },
+} as const;
+
+const verifyDecisions = {
+  allow: "当前核验允许使用",
+  review: "当前核验需要复核",
+  block: "当前核验阻止使用",
+};
+
+function VerificationChecks({ checks }: { checks: VerificationResult["checks"] }) {
+  return (
+    <ul className="knowledge-check-list">
+      {checks.map((check) => {
+        const state = checkStates[check.status];
+        return (
+          <li className="knowledge-check" key={check.dimension}>
+            <strong>{verificationLabels[check.dimension] || check.dimension}
+              <StatusPill tone={state.tone}>{state.label}</StatusPill>
+            </strong>
+            <p>{check.reason}</p>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+type KnowledgeSidePanel = "related" | "evidence" | "actions";
+
+const knowledgePanelTitles: Record<KnowledgeSidePanel, string> = {
+  related: "关联文章",
+  evidence: "核验证据",
+  actions: "管理与分享",
+};
+
 export function KnowledgeDetailView({
   pageId,
   domains = [],
@@ -1120,19 +1214,22 @@ export function KnowledgeDetailView({
   openOutput: (o: Output) => void;
   openItemId?: (id: string) => void;
   openKnowledge?: (id: string) => void;
-  onSynthesizeWithTheme?: (payload: { pageIds: string[]; itemIds: string[]; refs?: CreationRefItem[]; defaultTitle: string; defaultInstructions: string; docType: "tech_doc" | "wechat_article" | "comparison" | "architecture_rfc"; prefill?: boolean; prefillId?: string; }) => void;
+  onSynthesizeWithTheme?: (payload: ThemeSynthesisPayload) => void;
 }) {
   const [data, setData] = useState<{
     entry: KnowledgeEntry;
     history: KnowledgeEntry[];
     markdown: string;
     verification: VerificationResult | null;
-    usage?: { total: number; output_count: number; answer_count: number; mcp_count: number };
     evaluation?: ReadingEvaluation | null;
   } | null>(null);
-  const [sideTab, setSideTab] = useState<DocumentSidePanel>("details");
-  const [sideCollapsed, setSideCollapsed] = useState(false);
-  const [diff, setDiff] = useState<KnowledgeDiff | null>(null);
+  const [sidePanel, setSidePanel] = useState<KnowledgeSidePanel | null>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const panelTrigger = useRef<HTMLButtonElement | null>(null);
+  const [relatedDocs, setRelatedDocs] = useState<RelatedDoc[]>([]);
+  const [showDiff, setShowDiff] = useState(false);
+  const [diffRead, setDiffRead] = useState<{ diff?: KnowledgeDiff; error?: string } | null>(null);
+  const [diffRetry, setDiffRetry] = useState(0);
   const [retractReason, setRetractReason] = useState("");
   const [showRetract, setShowRetract] = useState(false);
   const [sharePreview, setSharePreview] = useState("");
@@ -1143,25 +1240,48 @@ export function KnowledgeDetailView({
   const [busy, setBusy] = useState(false);
   const hasRelated = Boolean(openItemId && openKnowledge && onSynthesizeWithTheme);
   const panelId = `knowledge-assist-${pageId}`;
+  const panelHeadingId = `${panelId}-heading`;
+  const currentRevisionId = data?.entry.revision_id;
+  const currentRevisionIndex = data?.history.findIndex((entry) => entry.revision_id === currentRevisionId) ?? -1;
+  const previousRevisionId = currentRevisionIndex < 0 ? undefined : data?.history[currentRevisionIndex + 1]?.revision_id;
   const onEvaluated = (evaluation: ReadingEvaluation) =>
     setData((current) => current && { ...current, evaluation });
 
   const load = () => {
     setError("");
-    Promise.all([
-      api<NonNullable<typeof data>>(`/knowledge/${encodeURIComponent(pageId)}`),
-      api<{ diff: KnowledgeDiff }>(`/knowledge/${encodeURIComponent(pageId)}/diff`).catch(() => ({ diff: null })),
-    ])
-      .then(([d, df]) => {
-        setData(d);
-        setDiff(df.diff);
-      })
+    api<NonNullable<typeof data>>(`/knowledge/${encodeURIComponent(pageId)}`)
+      .then(setData)
       .catch((e) => setError(message(e)));
   };
 
   useEffect(() => {
+    setRelatedDocs([]);
+    setSidePanel(null);
+    setShowDiff(false);
     load();
   }, [pageId]);
+
+  useEffect(() => {
+    if (!sidePanel) return;
+    panelRef.current?.focus({ preventScroll: true });
+    panelRef.current?.scrollIntoView({ block: "nearest" });
+  }, [sidePanel]);
+
+  useEffect(() => {
+    if (!showDiff || !currentRevisionId || !previousRevisionId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const revisions = new URLSearchParams({ from: previousRevisionId, to: currentRevisionId });
+    setDiffRead(null);
+    api<{ diff: KnowledgeDiff }>(`/knowledge/${encodeURIComponent(pageId)}/diff?${revisions}`, { signal })
+      .then(({ diff }) => {
+        if (signal.aborted) return;
+        setDiffRead(diff?.base_release_id === previousRevisionId && diff.current_release_id === currentRevisionId
+          ? { diff } : { error: "比较结果与所选版本不一致。" });
+      })
+      .catch((e) => { if (!signal.aborted) setDiffRead({ error: message(e) }); });
+    return () => controller.abort();
+  }, [showDiff, pageId, currentRevisionId, previousRevisionId, diffRetry]);
 
   const assessImpact = async () => {
     if (!data) return;
@@ -1247,6 +1367,42 @@ export function KnowledgeDetailView({
     }
   };
 
+  const verification = data?.verification;
+  const needsAttention = verification?.checks.filter((check) => check.status !== "PASS" && check.status !== "NOT_APPLICABLE") ?? [];
+  const otherChecks = verification?.checks.filter((check) => check.status === "PASS" || check.status === "NOT_APPLICABLE") ?? [];
+  const verificationNotice = verification?.decision === "block" ? "受限"
+    : needsAttention.length > 0 ? `${needsAttention.length} 项待关注`
+      : verification?.decision === "review" ? "需复核" : "";
+  const closePanel = () => {
+    setSidePanel(null);
+    panelTrigger.current?.focus();
+  };
+  const showPanel = (panel: KnowledgeSidePanel, trigger: HTMLButtonElement) => {
+    panelTrigger.current = trigger;
+    setSidePanel((current) => current === panel ? null : panel);
+  };
+  const startCreation = () => {
+    if (!data) return;
+    onSynthesizeWithTheme?.(buildThemeSynthesis({
+      type: "knowledge_page",
+      id: pageId,
+      title: data.entry.title,
+      domain: data.entry.domain,
+      trust_tier: data.entry.trust_tier,
+    }, relatedDocs));
+  };
+  const diff = diffRead?.diff?.current_release_id === currentRevisionId &&
+    diffRead?.diff?.base_release_id === previousRevisionId ? diffRead?.diff : undefined;
+  const changedConditions = diff && diff.conditions_before !== diff.conditions_after;
+  const changedSections = diff ? diff.section_diffs.filter((section) =>
+    !changedConditions || section.section !== "solutions_conditions"
+      || section.before !== (diff.conditions_before || "") || section.after !== diff.conditions_after,
+  ) : [];
+  const markdown = data?.markdown ?? "";
+  const repeatedHeading = data ? `# ${data.entry.title}\n\n` : "";
+  const readingMarkdown = repeatedHeading && markdown.startsWith(repeatedHeading)
+    ? markdown.slice(repeatedHeading.length) : markdown;
+
   return (
     <WorkspaceDetail
       title={data?.entry.title || "知识详情"}
@@ -1275,6 +1431,12 @@ export function KnowledgeDetailView({
                   <ShieldCheck size={15} aria-hidden="true" /> 升格 L3 权威
                 </button>
               )}
+            {onSynthesizeWithTheme && (
+              <button type="button" className="workspace-primary" onClick={startCreation}>
+                <PenLine size={15} aria-hidden="true" /> 去创作台
+                {relatedDocs.length > 0 && <span>（{relatedDocs.length + 1} 篇）</span>}
+              </button>
+            )}
           </>
         )
       }
@@ -1286,196 +1448,197 @@ export function KnowledgeDetailView({
       )}
       {!data && !error && <p role="status">正在读取知识发布记录…</p>}
       {data && (
-        <div className={`workspace-document-layout${sideCollapsed ? " side-collapsed" : ""}`}>
-          <DocumentReadingToolbar
-            targetType="knowledge_page"
-            targetId={pageId}
-            panelId={panelId}
-            panel={sideTab}
-            detailsLabel="证据与分享"
-            hasRelated={hasRelated}
-            collapsed={sideCollapsed}
-            onPanelChange={setSideTab}
-            onToggleSidebar={() => setSideCollapsed((current) => !current)}
-            onSavedNote={onChanged}
-            onEvaluated={onEvaluated}
-          />
-          <article className="workspace-reading-panel">
-            <MarkdownView content={data.markdown} allowRemoteImages={data.entry.visibility === "public_source"} />
-          </article>
-          {!sideCollapsed && (
-          <aside id={panelId} className="workspace-document-sidebar settings-panel workspace-form" aria-label="关联文章与知识证据">
-
-          {sideTab === "related" && openItemId && openKnowledge && onSynthesizeWithTheme && (
-            <RelatedDocsPanel
-              targetType="knowledge_page"
-              targetId={pageId}
-              docTitle={data.entry.title}
-              openItemId={openItemId}
-              openKnowledge={openKnowledge}
-              onChanged={onChanged}
-              onSynthesizeWithTheme={onSynthesizeWithTheme}
-            />
-          )}
-
-          {(sideTab === "details" || !hasRelated) && (
-            <>
-          <div className="workspace-detailmeta">
-            {(data.entry.topics?.length ? data.entry.topics : [data.entry.domain]).map((t, idx) => (
-              <span key={t} style={idx === 0 ? { fontWeight: 600 } : undefined}>
-                {t}
-              </span>
-            ))}
-            <span>{data.entry.change_kind}</span>
-            <span>状态：{data.entry.status}</span>
-            <span>
-              可见范围：
-              {data.entry.visibility === "public_source" ? "public_source" : "local_only"}
-            </span>
-            {data.usage && (
-              <span>
-                被使用 {data.usage.total} 次（产出 {data.usage.output_count} · 问答{" "}
-                {data.usage.answer_count} · Agent {data.usage.mcp_count}）
-              </span>
-            )}
-          </div>
-
-          <div className="workspace-actions">
-            <button className="workspace-primary" disabled={busy} onClick={assessImpact}>
-              评估对我的影响（生成决策依据）
-            </button>
-            <button
-              type="button"
-              className="workspace-btn"
-              disabled={busy}
-              onClick={() => setTopicsOpen(true)}
-            >
-              <Tag size={15} /> 专题标签
-            </button>
-            <a
-              className="workspace-btn"
-              href={`/api/v1/knowledge/${encodeURIComponent(pageId)}/export`}
-              download
-            >
-              <Download size={16} /> 导出 Markdown
-            </a>
-            <button className="workspace-btn" onClick={doShareCard}>
-              生成公开分享卡
-            </button>
-            {data.entry.status !== "retracted" && (
-              <button
+        <div className={`knowledge-reading-layout${sidePanel ? " with-assist" : ""}`}>
+          <div className="knowledge-reading-tools">
+            <div className="knowledge-reading-links">
+              <TechnicalReadingAction
+                key={pageId}
                 className="workspace-btn"
-                onClick={() => setShowRetract((v) => !v)}
-              >
-                撤回此知识页
-              </button>
-            )}
-            <button
-              type="button"
-              className="workspace-btn"
-              style={{ color: "var(--v5-danger)" }}
-              disabled={busy}
-              onClick={() => {
-                setDeleteSourceToo(true);
-                setConfirmDelete(true);
-              }}
-            >
-              <Trash2 size={15} /> 删除知识页
-            </button>
-          </div>
-
-          {sharePreview && (
-            <div>
-              <h4>公开分享卡预览</h4>
-              <MarkdownView content={sharePreview} compact allowRemoteImages={false} />
-            </div>
-          )}
-
-          {showRetract && (
-            <form className="workspace-form" onSubmit={doRetract}>
-              <label>
-                撤回原因
-                <input
-                  required
-                  value={retractReason}
-                  onChange={(e) => setRetractReason(e.target.value)}
-                  placeholder="说明撤回或失效依据"
-                />
-              </label>
-              <button className="workspace-primary" disabled={busy}>
-                确认撤回知识版本
-              </button>
-            </form>
-          )}
-
-          {diff && (
-            <div className="workspace-diffbox">
-              <h4>
-                <GitCompare size={16} /> Knowledge Diff（基线{" "}
-                {diff.base_release_id ? diff.base_release_id.slice(0, 8) : "初始"} →{" "}
-                {diff.current_release_id.slice(0, 8)}）
-              </h4>
-              {diff.conditions_before !== diff.conditions_after && (
-                <div className="workspace-diffgrid">
-                  <div>
-                    <small>旧适用条件</small>
-                    <p>{diff.conditions_before || "无"}</p>
-                  </div>
-                  <div>
-                    <small>新适用条件</small>
-                    <p>{diff.conditions_after}</p>
-                  </div>
-                </div>
+                targetType="knowledge_page"
+                targetId={pageId}
+                onSavedNote={onChanged}
+                onEvaluated={({ evaluation }) => { if (evaluation) onEvaluated(evaluation); }}
+              />
+              {data.entry.status !== "active" && (
+                <StatusPill tone={data.entry.status === "retracted" ? "danger" : "warn"}>
+                  {data.entry.status === "retracted" ? "已撤回" : "存在争议"}
+                </StatusPill>
               )}
-              {diff.section_diffs.map((sd) => (
-                <div key={sd.section} className="workspace-diffgrid">
-                  <div>
-                    <small>旧 · {sd.label}</small>
-                    <p>{sd.before || "无"}</p>
-                  </div>
-                  <div>
-                    <small>新 · {sd.label}</small>
-                    <p>{sd.after}</p>
-                  </div>
-                </div>
-              ))}
             </div>
-          )}
-
-          {data.verification && (
-            <div>
-              <h4>
-                <ShieldCheck size={16} /> 七维 Verification Gate（决策：
-                {data.verification.decision}）
-              </h4>
-              <div className="workspace-checks">
-                {data.verification.checks.map((c) => (
-                  <div key={c.dimension} className="workspace-checkrow">
-                    <StatusPill
-                      tone={
-                        c.status === "PASS"
-                          ? "ok"
-                          : c.status === "FAIL"
-                            ? "danger"
-                            : c.status === "CONFLICT" || c.status === "UNKNOWN"
-                              ? "warn"
-                              : "neutral"
-                      }
-                    >
-                      {c.dimension}: {c.status}
-                    </StatusPill>
-                    <small>{c.reason}</small>
-                  </div>
-                ))}
-              </div>
+            <div className="knowledge-reading-links" role="group" aria-label="阅读辅助">
+              {hasRelated && (
+                <button type="button" className="workspace-btn" aria-controls={panelId} aria-expanded={sidePanel === "related"}
+                  onClick={(event) => showPanel("related", event.currentTarget)}>
+                  关联文章{relatedDocs.length > 0 ? ` · 已选 ${relatedDocs.length}` : ""}
+                </button>
+              )}
+              <button type="button" className="workspace-btn" aria-controls={panelId} aria-expanded={sidePanel === "evidence"}
+                onClick={(event) => showPanel("evidence", event.currentTarget)}>
+                核验证据{verificationNotice && ` · ${verificationNotice}`}
+              </button>
+              <button type="button" className="workspace-btn" aria-controls={panelId} aria-expanded={sidePanel === "actions"}
+                onClick={(event) => showPanel("actions", event.currentTarget)}>
+                <Ellipsis size={15} aria-hidden="true" /> 更多
+              </button>
             </div>
-          )}
-            </>
-          )}
+          </div>
+          <article className="workspace-reading-panel">
+            <MarkdownView content={readingMarkdown} allowRemoteImages={data.entry.visibility === "public_source"} />
+          </article>
+          {sidePanel && (
+            <aside id={panelId} ref={panelRef} tabIndex={-1} className="knowledge-assist settings-panel"
+              aria-labelledby={panelHeadingId} onKeyDown={(event) => {
+                if (event.key === "Escape" && !event.defaultPrevented) closePanel();
+              }}>
+              <header className="knowledge-assist-heading">
+                <h3 id={panelHeadingId}>{knowledgePanelTitles[sidePanel]}</h3>
+                <button type="button" className="workspace-icon" aria-label="收起辅助栏" onClick={closePanel}>
+                  <X size={16} aria-hidden="true" />
+                </button>
+              </header>
 
-          </aside>
+              {sidePanel === "related" && openItemId && openKnowledge && (
+                <RelatedDocsPanel
+                  targetType="knowledge_page"
+                  targetId={pageId}
+                  docTitle={data.entry.title}
+                  openItemId={openItemId}
+                  openKnowledge={openKnowledge}
+                  selection={{ documents: relatedDocs, onChange: setRelatedDocs }}
+                />
+              )}
+
+              {sidePanel === "evidence" && (
+                <>
+                  {verification ? (
+                    <section>
+                      <p className="knowledge-verification-decision">{verifyDecisions[verification.decision]}</p>
+                      {needsAttention.length > 0 && <VerificationChecks checks={needsAttention} />}
+                      {otherChecks.length > 0 && (
+                        <details className="knowledge-all-checks">
+                          <summary>{needsAttention.length > 0 ? "其余" : "查看"} {otherChecks.length} 项核验</summary>
+                          <VerificationChecks checks={otherChecks} />
+                        </details>
+                      )}
+                    </section>
+                  ) : <p className="knowledge-muted">尚无核验记录。</p>}
+                  <section>
+                    <h3>来源与版本</h3>
+                    <p className="knowledge-muted">
+                      {data.entry.visibility === "public_source" ? "公开来源资料" : "仅限本地访问"}
+                      {` · 更新于 ${date(data.entry.updated_at)}`}
+                    </p>
+                    {previousRevisionId && (
+                      <button type="button" className="workspace-btn" onClick={() => {
+                        setDiffRead(null);
+                        setShowDiff(true);
+                      }}>
+                        <GitCompare size={15} aria-hidden="true" /> 比较上一版本
+                      </button>
+                    )}
+                  </section>
+                </>
+              )}
+
+              {sidePanel === "actions" && (
+                <section className="knowledge-management">
+                  <div className="workspace-actions">
+                    <button type="button" className="workspace-btn" disabled={busy} onClick={assessImpact}>
+                      评估对我的影响
+                    </button>
+                    <button type="button" className="workspace-btn" disabled={busy} onClick={() => setTopicsOpen(true)}>
+                      <Tag size={15} aria-hidden="true" /> 专题标签
+                    </button>
+                    <a className="workspace-btn" href={`/api/v1/knowledge/${encodeURIComponent(pageId)}/export`} download>
+                      <Download size={16} aria-hidden="true" /> 导出 Markdown
+                    </a>
+                    {data.entry.visibility === "public_source" && (
+                      <button type="button" className="workspace-btn" onClick={doShareCard}>生成公开分享卡</button>
+                    )}
+                  </div>
+
+                  {data.entry.visibility === "public_source" && sharePreview && (
+                    <div>
+                      <h4>公开分享卡预览</h4>
+                      <MarkdownView content={sharePreview} compact allowRemoteImages={false} />
+                    </div>
+                  )}
+
+                  <div className="workspace-actions knowledge-management-removal">
+                    {data.entry.status !== "retracted" && (
+                      <button type="button" className="workspace-btn" aria-expanded={showRetract} disabled={busy}
+                        onClick={() => setShowRetract((current) => !current)}>
+                        撤回知识页
+                      </button>
+                    )}
+                    <button type="button" className="workspace-btn" style={{ color: "var(--v5-danger)" }} disabled={busy}
+                      onClick={() => {
+                        setDeleteSourceToo(true);
+                        setConfirmDelete(true);
+                      }}>
+                      <Trash2 size={15} aria-hidden="true" /> 删除知识页
+                    </button>
+                  </div>
+
+                  {showRetract && data.entry.status !== "retracted" && (
+                    <form className="workspace-form" onSubmit={doRetract}>
+                      <label>
+                        撤回原因
+                        <input required value={retractReason} onChange={(event) => setRetractReason(event.target.value)}
+                          placeholder="说明撤回或失效依据" />
+                      </label>
+                      <button type="submit" className="workspace-primary" disabled={busy}>确认撤回知识版本</button>
+                    </form>
+                  )}
+                </section>
+              )}
+            </aside>
           )}
         </div>
+      )}
+
+      {showDiff && previousRevisionId && (
+        <Modal title="与上一版本比较" close={() => setShowDiff(false)} wide>
+          {!diff && !diffRead?.error && <p role="status">正在读取版本比较…</p>}
+          {diffRead?.error && (
+            <div className="workspace-error" role="alert">
+              {diffRead.error}
+              <button type="button" className="workspace-btn" onClick={() => setDiffRetry((value) => value + 1)}>
+                重新读取
+              </button>
+            </div>
+          )}
+          {diff && (
+            <>
+              <p className="knowledge-muted">{diff.base_release_id?.slice(0, 8)} → {diff.current_release_id.slice(0, 8)}</p>
+              {changedConditions && (
+                <section className="knowledge-diff-section">
+                  <h3>适用条件</h3>
+                  <div className="knowledge-diff-columns">
+                    <div><h4>上一版本</h4><p>{diff.conditions_before || "未记录"}</p></div>
+                    <div><h4>当前版本</h4><p>{diff.conditions_after || "未记录"}</p></div>
+                  </div>
+                </section>
+              )}
+              {changedSections.map((section) => (
+                <section className="knowledge-diff-section" key={section.section}>
+                  <h3>{section.label}</h3>
+                  <div className="knowledge-diff-columns">
+                    <div>
+                      <h4>上一版本</h4>
+                      <MarkdownView content={section.before || "未记录"} allowRemoteImages={false} />
+                    </div>
+                    <div>
+                      <h4>当前版本</h4>
+                      <MarkdownView content={section.after || "未记录"} allowRemoteImages={false} />
+                    </div>
+                  </div>
+                </section>
+              ))}
+              {!changedConditions && !changedSections.length && <p>适用条件与结构化章节没有变化。</p>}
+            </>
+          )}
+        </Modal>
       )}
 
       {topicsOpen && data && (

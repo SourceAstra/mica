@@ -9,11 +9,12 @@ from mica.api.reading_reports import (
     evaluate_reading,
     reader_chat_stream,
     reading_external_report,
+    reading_pdf_original,
     reading_prepare,
     reading_report,
-    reading_snapshot,
     reading_stream,
     reading_workspace,
+    restore_reading,
 )
 from mica.api.workspace import _field, _object_body, _offset
 from mica.knowledge.relations import related_documents, topic_clusters, unified_library
@@ -243,8 +244,10 @@ async def reader_chat(request: Request) -> JSONResponse:
     target_id = request.path_params["target_id"]
     reader = request.app.state.reader
     if request.method == "GET":
-        msgs = await run_in_threadpool(reader.list_chat, target_type, target_id)
-        return JSONResponse({"messages": msgs})
+        msgs, presets = await run_in_threadpool(
+            lambda: (reader.list_chat(target_type, target_id), reader.list_presets())
+        )
+        return JSONResponse({"messages": msgs, "presets": presets})
     if request.method == "DELETE":
         res = await run_in_threadpool(reader.clear_chat, target_type, target_id)
         return JSONResponse(res)
@@ -259,24 +262,7 @@ async def reader_chat(request: Request) -> JSONResponse:
         model_uid=_field(body, "model_uid"),
         active_profile=getattr(request.state, "active_profile", None),
     )
-    if msg.strip():
-        def _record_followup() -> None:
-            try:
-                ident = request.app.state.usage.resolve_article_identity(target_type, target_id)
-                if ident["visibility"] == "public_source":
-                    request.app.state.usage.record_event(
-                        target_type=target_type,
-                        target_id=target_id,
-                        release_id=target_id,
-                        action="reader_followup",
-                        actor="user",
-                        visibility="public_source",
-                        meta={"query": msg.strip()[:200]},
-                    )
-            except Exception:
-                pass
-
-        await run_in_threadpool(_record_followup)
+    await run_in_threadpool(request.app.state.usage.record_reader_followup, target_type, target_id, msg)
     return JSONResponse(res)
 
 
@@ -450,7 +436,7 @@ def knowledge_routes() -> list[Route]:
         Route("/api/v1/library/clusters", library_clusters_endpoint, methods=["GET"]),
         Route("/api/v1/library/topics", library_topics, methods=["GET"]),
         Route("/api/v1/reader/{target_type}/{target_id}/workspace", reading_workspace, methods=["GET"]),
-        Route("/api/v1/reader/{target_type}/{target_id}/snapshot", reading_snapshot, methods=["GET"]),
+        Route("/api/v1/reader/{target_type}/{target_id}/original.pdf", reading_pdf_original, methods=["GET"]),
         Route("/api/v1/reader/{target_type}/{target_id}/prepare", reading_prepare, methods=["POST"]),
         Route("/api/v1/reader/{target_type}/{target_id}/stream", reading_stream, methods=["POST"]),
         Route("/api/v1/reader/{target_type}/{target_id}/chat", reader_chat, methods=["GET", "POST", "DELETE"]),
@@ -458,6 +444,7 @@ def knowledge_routes() -> list[Route]:
         Route("/api/v1/reader/{target_type}/{target_id}/report", reading_report, methods=["GET", "POST"]),
         Route("/api/v1/reader/{target_type}/{target_id}/external-report", reading_external_report, methods=["PUT", "DELETE"]),
         Route("/api/v1/reader/{target_type}/{target_id}/evaluate", evaluate_reading, methods=["POST"]),
+        Route("/api/v1/reader/{target_type}/{target_id}/restore", restore_reading, methods=["POST"]),
         Route("/api/v1/chat/sessions", chat_sessions, methods=["GET", "POST"]),
         Route("/api/v1/chat/sessions/{session_id}", chat_session_detail, methods=["DELETE"]),
         Route("/api/v1/chat/sessions/{session_id}/messages", chat_session_messages, methods=["GET", "POST"]),

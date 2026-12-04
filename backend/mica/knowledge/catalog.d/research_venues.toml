@@ -1,0 +1,810 @@
+# 按已有领域补充经核对的期刊与会议。场所索引限定出版场所与论文类型。
+# 期刊 RSS 订阅逐期更新；标明届次的官方会议页用于阅读该届论文。
+
+[[domain]]
+id = "ml_research"
+
+[[domain.sources]]
+id = "jmlr-official"
+title = "Journal of Machine Learning Research"
+url = "https://jmlr.org/"
+adapter = "web"
+interval_hours = 72
+kind = "journal_toc"
+tier = "primary"
+reason = "JMLR 官方最新论文清单，覆盖机器学习理论、优化与实验方法。"
+
+[domain.sources.web_list]
+item_selector = "dl:has(> dt)"
+link_selector = ":scope > dd a[href^='/papers/v'][href$='.html']"
+title_selector = ":scope > dt"
+url_path_prefix = "/papers/"
+
+[[domain.sources]]
+id = "neurips"
+title = "NeurIPS 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4363606243,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "机器学习方法、表征学习、强化学习和算法评估的正式会议论文。"
+
+[[domain.sources]]
+id = "iclr"
+title = "ICLR 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4306419637,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "表示学习、生成模型和学习算法的正式会议论文。"
+
+[[domain]]
+id = "llm_systems"
+
+[[domain.sources]]
+id = "mlsys-2026"
+title = "MLSys 2026 官方会议论文"
+url = "https://proceedings.mlsys.org/paper_files/paper/2026"
+adapter = "web"
+interval_hours = 720
+kind = "proceedings"
+tier = "primary"
+reason = "MLSys 2026 逐篇论文目录，涵盖训练与推理系统、编译、运行时和软硬件协同。"
+
+[domain.sources.web_list]
+item_selector = "a[title='paper title'][href]"
+url_path_prefix = "/paper_files/paper/2026/hash/"
+
+[[domain.sources]]
+id = "acm-taco"
+title = "ACM TACO（体系结构与代码优化）"
+url = "https://dl.acm.org/action/showFeed?jc=taco&type=etoc&feed=rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "面向推理系统的编译优化、内存管理和软硬件协同研究。"
+
+[[domain]]
+id = "systems_cloud"
+
+[[domain.sources]]
+id = "usenix-osdi-2026"
+title = "USENIX OSDI 2026 官方会议论文"
+url = "https://www.usenix.org/conference/osdi26/technical-sessions"
+adapter = "web"
+interval_hours = 720
+kind = "proceedings"
+tier = "primary"
+reason = "分布式系统、操作系统、存储和系统实现。"
+
+[domain.sources.web_list]
+item_selector = "article.node-paper.view-mode-schedule"
+link_selector = ":scope > h2 > a[href]:not([href*='/presentation/keynote'])"
+excerpt_selector = ".field-name-field-paper-description-long"
+url_path_prefix = "/conference/osdi26/presentation/"
+
+[[domain.sources]]
+id = "sosp"
+title = "ACM SOSP 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S7407089168,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "操作系统原理、系统设计与规模化验证。"
+
+[[domain]]
+id = "security"
+
+[[domain.sources]]
+id = "usenix-security-2026"
+title = "USENIX Security 2026 第一轮录用论文"
+url = "https://www.usenix.org/conference/usenixsecurity26/session/usenix-security-cycle-1-accepted-papers"
+adapter = "web"
+interval_hours = 720
+kind = "proceedings"
+tier = "primary"
+reason = "USENIX 官方第一轮录用清单，逐条链接系统安全、隐私和安全测量论文。"
+
+[domain.sources.web_list]
+item_selector = ".field-name-field-session-papers a[href]"
+url_path_prefix = "/conference/usenixsecurity26/presentation/"
+
+[[domain.sources]]
+id = "acm-ccs"
+title = "ACM CCS 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4393917527,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "计算机安全、隐私和密码学的同行评议研究。"
+
+[[domain]]
+id = "computer_vision"
+
+[[domain.sources]]
+id = "cvpr"
+title = "IEEE/CVF CVPR 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4210176548,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "视觉识别、三维视觉、生成与基准评估。"
+
+[[domain.sources]]
+id = "iccv"
+title = "IEEE/CVF ICCV 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4363607764,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "视觉算法、表征、计算摄影与三维理解。"
+
+[[domain]]
+id = "nlp"
+
+[[domain.sources]]
+id = "acl"
+title = "ACL 年会 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4393915740,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "计算语言学、理解与生成的正式会议论文。"
+
+[[domain.sources]]
+id = "emnlp"
+title = "EMNLP 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4363608991,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "NLP 的实证方法、数据与评估。"
+
+[[domain]]
+id = "agents_planning"
+
+[[domain.sources]]
+id = "aamas"
+title = "AAMAS 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4306417597,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "自主智能体、多智能体协调和强化学习研究。"
+
+[[domain.sources]]
+id = "icaps"
+title = "ICAPS 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4387283601,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "自动规划、调度、搜索及实际系统。"
+
+[[domain]]
+id = "software_eng"
+
+[[domain.sources]]
+id = "ase"
+title = "IEEE/ACM ASE 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4363608212,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "自动化软件工程、程序分析、测试和修复的正式会议论文。"
+
+[[domain.sources]]
+id = "emse"
+title = "Empirical Software Engineering（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S109852484,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "软件工程实证研究，关注缺陷、维护和工程实践中的可复核证据。"
+
+[[domain]]
+id = "info_retrieval"
+
+[[domain.sources]]
+id = "sigir"
+title = "ACM SIGIR 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4363608773,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "检索、排名、交互搜索和评测方法。"
+
+[[domain.sources]]
+id = "recsys"
+title = "ACM RecSys 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S7407086088,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "推荐算法、用户建模和线上线下评估。"
+
+[[domain]]
+id = "programming_langs"
+
+[[domain.sources]]
+id = "acm-pacmpl"
+title = "ACM PACMPL（编程语言）"
+url = "https://dl.acm.org/action/showFeed?jc=pacmpl&type=etoc&feed=rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "ACM SIGPLAN 的正式论文目录，涵盖 POPL、PLDI、ICFP、OOPSLA 等议题。"
+
+[[domain.sources]]
+id = "acm-toplas"
+title = "ACM TOPLAS（编程语言与系统）"
+url = "https://dl.acm.org/action/showFeed?jc=toplas&type=etoc&feed=rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "类型系统、语言语义、程序分析、编译和验证的期刊论文。"
+
+[[domain]]
+id = "chips_packaging"
+
+[[domain.sources]]
+id = "isscc"
+title = "IEEE ISSCC 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4210210374,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "芯片与电路设计、测量及架构实现。"
+
+[[domain.sources]]
+id = "ectc"
+title = "IEEE ECTC 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4363608088,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "先进封装、异质集成、互连和可靠性。"
+
+[[domain.sources]]
+id = "ieee-tcpmt"
+title = "IEEE Transactions on Components, Packaging and Manufacturing Technology（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S50222406,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "先进封装、热管理、电气互连和制造工艺。"
+
+[[domain]]
+id = "signal_comm"
+
+[[domain.sources]]
+id = "ieee-tsp"
+title = "IEEE Transactions on Signal Processing（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S168680287,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "信号估计、检测、阵列处理和算法。"
+
+[[domain.sources]]
+id = "ieee-tcom"
+title = "IEEE Transactions on Communications（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S196647941,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "通信系统、调制编码、无线接入与网络通信理论。"
+
+[[domain]]
+id = "robotics_embodied"
+
+[[domain.sources]]
+id = "icra"
+title = "IEEE ICRA 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4210217939,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "机器人感知、导航、操作与具身实验。"
+
+[[domain.sources]]
+id = "ral"
+title = "IEEE Robotics and Automation Letters（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4210169774,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "机器人感知、控制、操作和具身系统实验。"
+
+[[domain]]
+id = "energy_storage"
+
+[[domain.sources]]
+id = "j-energy-storage"
+title = "Journal of Energy Storage（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S2764865925,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "电化学储能、储能系统集成、寿命与实测。"
+
+[[domain]]
+id = "control_automation"
+
+[[domain.sources]]
+id = "automatica"
+title = "Automatica（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S51360982,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "系统辨识、鲁棒控制、最优控制及自动化理论。"
+
+[[domain.sources]]
+id = "ieee-tac"
+title = "IEEE Transactions on Automatic Control（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S184954342,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "控制系统的理论、方法与稳定性分析。"
+
+[[domain]]
+id = "physics_astronomy"
+
+[[domain.sources]]
+id = "apj"
+title = "The Astrophysical Journal（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S1980519,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "天体物理观测、理论分析和仪器相关研究。"
+
+[[domain.sources]]
+id = "prl-index"
+title = "Physical Review Letters（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S24807848,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "凝聚态、量子、粒子和其他物理分支的原创研究。"
+
+[[domain]]
+id = "mathematics"
+
+[[domain.sources]]
+id = "annals-math"
+title = "Annals of Mathematics（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S45918994,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "纯数学各分支的重要结果和证明。"
+
+[[domain.sources]]
+id = "siam-review"
+title = "SIAM Review（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S160107561,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "应用数学、计算数学和跨领域方法综述。"
+
+[[domain]]
+id = "chem_materials"
+
+[[domain.sources]]
+id = "jacs"
+title = "Journal of the American Chemical Society（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S111155417,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "化学反应、分子设计、催化和化学测量的基础研究。"
+
+[[domain.sources]]
+id = "acta-mat"
+title = "Acta Materialia（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S64016596,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "材料结构、组织演变、力学机制和性能。"
+
+[[domain]]
+id = "earth_environment"
+
+[[domain.sources]]
+id = "grl"
+title = "Geophysical Research Letters（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S36624081,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "固体地球、海洋、大气及地球系统的快速研究成果。"
+
+[[domain]]
+id = "quant_computing"
+
+[[domain.sources]]
+id = "prx-quantum-index"
+title = "PRX Quantum（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4210195673,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "量子计算、量子信息、纠错及量子硬件的正式研究。"
+
+[[domain]]
+id = "statistics_ds"
+
+[[domain.sources]]
+id = "jasa"
+title = "Journal of the American Statistical Association（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4394736638,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "统计理论、推断方法及实际数据分析。"
+
+[[domain.sources]]
+id = "annals-stats"
+title = "The Annals of Statistics（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S119757635,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "统计理论、估计、检验和高维统计。"
+
+[[domain]]
+id = "optics_photonics"
+
+[[domain.sources]]
+id = "nature-photonics"
+title = "Nature Photonics"
+url = "https://www.nature.com/nphoton.rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "光子器件、集成光学与光量子技术的专业期刊。"
+
+[[domain.sources]]
+id = "optica"
+title = "Optica（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4210197940,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "成像、光器件、量子光学和光子系统。"
+
+[[domain]]
+id = "bio_life"
+
+[[domain.sources]]
+id = "nature-methods"
+title = "Nature Methods"
+url = "https://www.nature.com/nmeth.rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "生命科学实验方法、成像、组学和计算分析工具的原创研究。"
+
+[[domain]]
+id = "neuro_cognitive"
+
+[[domain.sources]]
+id = "cognition"
+title = "Cognition（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S88198767,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "认知心理学、语言、知觉与决策的实验研究。"
+
+[[domain]]
+id = "bioinformatics"
+
+[[domain.sources]]
+id = "bioinformatics-oup"
+title = "Bioinformatics（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S52395412,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "计算生物学、序列与组学数据分析方法、软件和基准。"
+
+[[domain.sources]]
+id = "genome-biology"
+title = "Genome Biology（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S81160022,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "基因组学、功能组学与分析方法。"
+
+[[domain]]
+id = "econ_macro"
+
+[[domain.sources]]
+id = "aej-macro"
+title = "American Economic Journal: Macroeconomics（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S170166683,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "宏观经济、政策传导与异质性主体模型的正式研究。"
+
+[[domain.sources]]
+id = "jme"
+title = "Journal of Monetary Economics（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S6711363,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "货币经济学、金融摩擦和宏观政策效果。"
+
+[[domain]]
+id = "investing_quant"
+
+[[domain.sources]]
+id = "jof"
+title = "The Journal of Finance（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S5353659,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "资产定价、公司金融和市场微观结构研究。"
+
+[[domain.sources]]
+id = "jfec"
+title = "Journal of Financial Econometrics（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S207154782,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "金融时间序列、风险测量和量化估计方法。"
+
+[[domain]]
+id = "econometrics"
+
+[[domain.sources]]
+id = "econometrica"
+title = "Econometrica（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S95464858,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "计量识别、估计与推断，以及带来方法贡献的理论和实证研究。"
+
+[[domain.sources]]
+id = "j-econometrics"
+title = "Journal of Econometrics（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S127742747,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "计量方法、因果推断、面板和时间序列研究。"
+
+[[domain]]
+id = "operations_research"
+
+[[domain.sources]]
+id = "operations-research"
+title = "Operations Research（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S125775545,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "排队、调度、随机规划与决策系统研究。"
+
+[[domain.sources]]
+id = "mathematical-programming"
+title = "Mathematical Programming（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S193920097,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "数学规划、组合优化和算法理论。"
+
+[[domain]]
+id = "law_regulation"
+
+[[domain.sources]]
+id = "reg-governance"
+title = "Regulation & Governance（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S108218269,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "比较监管、执法和制度治理的学术研究。"
+
+[[domain.sources]]
+id = "law-society-review"
+title = "Law & Society Review（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S44706263,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "法律社会学、司法实践、制度与执法效果的实证研究。"
+
+[[domain]]
+id = "tech_policy_ai"
+
+[[domain.sources]]
+id = "facct"
+title = "ACM FAccT 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4363608463,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "算法公平、透明、问责和技术治理研究。"
+
+[[domain.sources]]
+id = "ai-ethics"
+title = "AI and Ethics（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4210170699,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "AI 治理、问责、透明度和社会影响研究。"
+
+[[domain]]
+id = "product_design"
+
+[[domain.sources]]
+id = "acm-pacmhci"
+title = "ACM PACM HCI（人机交互）"
+url = "https://dl.acm.org/action/showFeed?jc=pacmhci&type=etoc&feed=rss"
+adapter = "rss"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "人机交互、协作系统、用户调查和原型评估的正式目录。"
+
+[[domain.sources]]
+id = "chi"
+title = "ACM CHI 会议论文（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4363607743,is_paratext:false,type:conference-paper&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "proceedings"
+tier = "primary"
+reason = "人机交互、用户研究、交互与原型验证。"
+
+[[domain]]
+id = "humanities_society"
+
+[[domain.sources]]
+id = "asr"
+title = "American Sociological Review（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S157620343,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "社会结构、不平等、组织与社会变迁研究。"
+
+[[domain.sources]]
+id = "journal-social-history"
+title = "Journal of Social History（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S74845278,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "社会史及文化史的档案与实证研究。"
+
+[[domain]]
+id = "culture_public"
+
+[[domain.sources]]
+id = "ijcs"
+title = "International Journal of Cultural Studies（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S186255157,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "文化生产、媒体传播、身份和跨文化实践研究。"
+
+[[domain.sources]]
+id = "par"
+title = "Public Administration Review（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S76877748,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "公共管理、治理机制及公共政策执行研究。"
+
+[[domain]]
+id = "agriculture_food"
+
+[[domain.sources]]
+id = "agricultural-systems"
+title = "Agricultural Systems（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S157560195,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "农业生产系统、农业生态和农场层面的实证评估。"
+
+[[domain]]
+id = "tech_society"
+
+[[domain.sources]]
+id = "computers-education"
+title = "Computers & Education（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4210172634,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "教育技术、学习效果与真实教学场景的研究。"
+
+[[domain.sources]]
+id = "sthv"
+title = "Science, Technology, & Human Values（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S2181421,is_paratext:false,type:article%7Creview&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 24
+kind = "journal_toc"
+tier = "primary"
+reason = "科学技术研究、社会影响和技术治理。"

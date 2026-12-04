@@ -1,22 +1,30 @@
+import { LearningEvidence } from "./LearningEvidence";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { ChevronDown, Filter, Plus, Radio, Search, Sparkles } from "lucide-react";
+import { ChevronDown, Database, Filter, FlaskConical, Plus, Radar, Radio, Search, Sparkles } from "lucide-react";
 import { api, message } from "./api";
-import { adapterLabels, discoveryDate, SourceStatus, SourceValueBadge } from "./discoveryDisplay";
-import type { DiscoveryOverview, FeedSource, SourceHealthItem, SourceSuggestion } from "./types";
+import { adapterLabels, discoveryDate, SourceStatus, SourceTierBadge, SourceValueBadge } from "./discoveryDisplay";
+import { ProfessionalSourcePanel } from "./ProfessionalSourcePanel";
+import type { ProfessionalSourceInput } from "./ProfessionalSourcePanel";
+import { buildTopicStreamUrl, isHttpsSourceUrl, isLicensedAdapter, topicEngines } from "./sourceQuickAdd";
+import type { TopicEngine } from "./sourceQuickAdd";
+import type { DiscoveryOverview, FeedSource, LicensedAdapter, ProfessionalSources, SourceAdapter, SourceHealthItem, SourceProbeResult, SourceSuggestion } from "./types";
 import { Card, Empty } from "./ui";
 
 type SourceDraft = {
   title: string;
   url: string;
   domain: string;
-  adapter: FeedSource["adapter"];
+  adapter: SourceAdapter | "auto";
   interval_hours: number | "";
   keywords: string;
+  web_list?: FeedSource["web_list"];
+  tier?: FeedSource["tier"];
+  source_kind?: FeedSource["source_kind"];
 };
 
 const newSource = (domains: string[]): SourceDraft => ({
-  title: "", url: "", domain: domains[0] || "未分类", adapter: "rss", interval_hours: 24, keywords: "",
+  title: "", url: "", domain: domains[0] || "未分类", adapter: "auto", interval_hours: 24, keywords: "",
 });
 
 export function DiscoverySourceSettings({ domains, onChanged }: { domains: string[]; onChanged: () => void }) {
@@ -28,29 +36,42 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
   const [loaded, setLoaded] = useState(false);
   const [scheduled, setScheduled] = useState<DiscoveryOverview["jobs"]["recommend"]>();
   const [showScheduled, setShowScheduled] = useState(true);
+  const [persistedSuggestions, setPersistedSuggestions] = useState<SourceSuggestion[]>([]);
+  const [sourceDecisions, setSourceDecisions] = useState<NonNullable<DiscoveryOverview["source_decisions"]>>([]);
   const [suggestions, setSuggestions] = useState<SourceSuggestion[] | null>(null);
   const [keywords, setKeywords] = useState<string[]>([]);
   const [unselected, setUnselected] = useState<string[]>([]);
   const [draft, setDraft] = useState<SourceDraft | null>(null);
+  const [draftProbe, setDraftProbe] = useState<SourceProbeResult | null>(null);
   const [editing, setEditing] = useState<FeedSource | null>(null);
+  const [topicDraft, setTopicDraft] = useState<{ query: string; engine: TopicEngine; domain: string } | null>(null);
+  const [professionalDraft, setProfessionalDraft] = useState<{ adapter?: LicensedAdapter; domain?: string } | null>(null);
+  const [professional, setProfessional] = useState<ProfessionalSources | null>(null);
+  const [professionalError, setProfessionalError] = useState("");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const editor = useRef<HTMLInputElement>(null);
   const editorOpen = Boolean(draft);
+  const draftDomains = draft ? [...new Set([...domains, draft.domain])] : domains;
 
   useEffect(() => {
     if (editorOpen) editor.current?.focus();
   }, [editorOpen, editing?.id]);
 
   const load = async (signal?: AbortSignal) => {
-    const [result, health] = await Promise.all([
+    const [result, health, databaseOptions] = await Promise.all([
       api<{ sources: FeedSource[] }>("/sources", { signal }),
       api<{ sources: SourceHealthItem[] }>("/sources/health", { signal }).catch(() => ({ sources: [] })),
+      api<ProfessionalSources>("/sources/professional", { signal })
+        .then((data) => ({ data, error: "" }))
+        .catch((err) => ({ data: null, error: message(err) })),
     ]);
     if (!signal?.aborted) {
       setSources(result.sources);
       setSourceHealth(health.sources);
+      setProfessional(databaseOptions.data);
+      setProfessionalError(databaseOptions.error);
       setLoaded(true);
     }
   };
@@ -60,10 +81,12 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
     const { signal } = controller;
     void load(signal).catch((e) => { if (!signal.aborted) setError(message(e)); });
     void api<DiscoveryOverview>("/settings/discovery", { signal })
-      .then(({ jobs }) => {
+      .then(({ jobs, source_decisions, source_suggestions }) => {
         if (signal.aborted) return;
         setScheduled(jobs.recommend);
-        const sources = jobs.recommend?.result.sources || [];
+        setSourceDecisions(source_decisions || []);
+        setPersistedSuggestions(source_suggestions || []);
+        const sources = source_suggestions?.length ? source_suggestions : jobs.recommend?.result.sources || [];
         setUnselected((current) => [...new Set([...current, ...sources.filter((source) => !source.selected).map((source) => source.url)])]);
       })
       .catch((e) => { if (!signal.aborted) setError(message(e)); });
@@ -84,24 +107,147 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
   };
 
   const openDraft = (source: FeedSource | null, preset?: Partial<SourceDraft>) => {
+    setProfessionalDraft(null);
+    setTopicDraft(null);
     setEditing(source);
+    setDraftProbe(null);
     setDraft(source ? {
       ...source,
       keywords: (source.keywords || []).join("、"),
     } : { ...newSource(domains), ...preset });
   };
 
+  const openProfessional = (domain?: string, adapter?: LicensedAdapter) => {
+    setDraft(null);
+    setEditing(null);
+    setTopicDraft(null);
+    setProfessionalDraft({ domain, adapter });
+  };
+
+  const registerProfessional = (input: ProfessionalSourceInput) => void run("professional", async () => {
+    const result = await api<{ source: FeedSource }>("/sources/professional", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    setProfessionalDraft(null);
+    setSourceFilter("all");
+    setSourceQuery("");
+    await load();
+    setNotice(`已登记「${result.source.title}」。${professional?.providers.find((provider) => provider.adapter === input.adapter)?.key_configured
+      ? "试采成功后即可启用。" : "先配置 Key，再进行试采。"}`);
+    onChanged();
+  });
+
+  const saveProfessionalKey = (adapter: LicensedAdapter, apiKey: string, token: string) =>
+    void run("professional-key", async () => {
+      await api(`/sources/professional/${adapter}/credentials`, {
+        method: "PUT",
+        body: JSON.stringify({ api_key: apiKey, institution_token: token }),
+      });
+      await load();
+      setNotice("已保存数据库 Key。登记来源后可试采题录。");
+      onChanged();
+    });
+
+  const clearProfessionalKey = (adapter: LicensedAdapter) => {
+    if (!window.confirm(`清除 ${adapterLabels[adapter]} 的 Key 并停用相关来源？`)) return;
+    void run("professional-key", async () => {
+      await api(`/sources/professional/${adapter}/credentials`, {
+        method: "PUT",
+        body: JSON.stringify({ clear: true }),
+      });
+      await load();
+      setNotice("已清除 Key。相关来源已停用或等待配置。");
+      onChanged();
+    });
+  };
+
+  const previewTopicSource = (event: FormEvent) => {
+    event.preventDefault();
+    if (!topicDraft?.query.trim()) return;
+    const spec = buildTopicStreamUrl(topicDraft.engine, topicDraft.query);
+    if (!isHttpsSourceUrl(spec.url)) {
+      setError("请缩短课题检索词。");
+      return;
+    }
+    void run("topic", async () => {
+      const result = await api<{ probe: SourceProbeResult }>("/sources/probe", {
+        method: "POST",
+        timeoutMs: 30000,
+        body: JSON.stringify({ ...spec, domain: topicDraft.domain }),
+      });
+      if (!result.probe.ok) {
+        setError(result.probe.error || "这个课题暂未返回文献，请调整检索词。");
+        return;
+      }
+      openDraft(null, {
+        title: spec.title,
+        adapter: spec.adapter,
+        url: result.probe.resolved_url || spec.url,
+        domain: topicDraft.domain,
+        tier: "primary",
+        source_kind: "topic",
+      });
+      setDraftProbe(result.probe);
+      setNotice(`预览到 ${result.probe.item_count} 条文献。核对领域后即可登记。`);
+    });
+  };
+
+  const sniffDraftUrl = () => {
+    if (!draft || !isHttpsSourceUrl(draft.url)) return;
+    void run("sniff", async () => {
+      const res = await api<{
+        candidate: { title: string; url: string; adapter: SourceAdapter; probe: SourceProbeResult };
+        probe: SourceProbeResult;
+      }>("/sources/probe", {
+        method: "POST",
+        timeoutMs: 30000,
+        body: JSON.stringify({
+          url: draft.url.trim(),
+          adapter: draft.adapter,
+          domain: draft.domain,
+          title: draft.title.trim(),
+          web_list: draft.web_list,
+        }),
+      });
+      setDraftProbe(res.probe);
+      setDraft((cur) => cur ? {
+        ...cur,
+        url: res.probe.ok && res.probe.resolved_url ? res.probe.resolved_url : cur.url,
+        adapter: res.probe.ok && res.probe.resolved_adapter ? res.probe.resolved_adapter : cur.adapter,
+      } : cur);
+      if (res.probe.ok) {
+        setNotice(`已识别为 ${adapterLabels[res.candidate.adapter]}，读到 ${res.probe.item_count} 条更新。`);
+      } else {
+        setError(res.probe.error || "嗅探未取得有效条目，请核对地址。");
+      }
+    });
+  };
+
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (!draft) return;
+    if (draft.adapter === "auto") {
+      setError("请先识别并预览网址，或选择已知的采集方式。");
+      return;
+    }
     void run("source", async () => {
       const rawUrl = draft.url.trim();
       const url = draft.adapter === "tavily_search" && !/^https?:\/\//i.test(rawUrl)
         ? `https://api.tavily.com/search?q=${encodeURIComponent(rawUrl)}&topic=news`
         : rawUrl;
+      if (!isHttpsSourceUrl(url)) {
+        setError("请填写可访问的公开 HTTPS 网址。");
+        return;
+      }
       await api(editing ? `/sources/${editing.id}` : "/sources", {
         method: editing ? "PATCH" : "POST",
-        body: JSON.stringify({ ...draft, url, revision_id: editing?.revision_id }),
+        body: JSON.stringify({
+          ...draft,
+          title: draft.title.trim() || (draftProbe?.ok && draftProbe.suggested_title) || new URL(url).hostname,
+          url,
+          revision_id: editing?.revision_id,
+        }),
       });
       setDraft(null);
       setNotice(editing ? "来源设置已保存。" : "来源已登记，可以开始试采集。");
@@ -114,7 +260,11 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
     run(action, async () => {
       const result = await api<{ source: FeedSource; imported_count?: number; supplemented_count?: number }>(`/sources/${source.id}/${action}`, {
         method: "POST",
-        body: JSON.stringify({ revision_id: source.revision_id, locked: !source.locked }),
+        body: JSON.stringify({
+          revision_id: source.revision_id,
+          locked: !source.locked,
+          confirm_licensed_sample: action === "sample" && isLicensedAdapter(source.adapter),
+        }),
       });
       if (action === "sample") {
         if (result.source.last_error) setError(result.source.last_error);
@@ -136,7 +286,12 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
   const sourceHealthById = new Map(sourceHealth.map((item) => [item.source_id, item]));
   const selectedSources = visibleSources.filter((source) => selectedSourceIds.includes(source.id));
   const allVisibleSelected = visibleSources.length > 0 && selectedSources.length === visibleSources.length;
-  const startableSelected = selectedSources.filter((source) => Boolean(source.sampled_at) && !source.last_error && source.status !== "active");
+  const hasSourceKey = (source: FeedSource) => !isLicensedAdapter(source.adapter)
+    || Boolean(professional?.providers.find((provider) => provider.adapter === source.adapter)?.key_configured);
+  const sampleableSelected = selectedSources.filter(hasSourceKey);
+  const licensedSamples = sampleableSelected.filter((source) => isLicensedAdapter(source.adapter)).length;
+  const hasSuccessfulSample = (source: FeedSource) => Boolean(source.sampled_at && !source.last_error && source.entry_count > 0);
+  const startableSelected = selectedSources.filter((source) => source.status !== "active" && hasSourceKey(source) && hasSuccessfulSample(source));
   const activeSelected = selectedSources.filter((source) => source.status === "active");
   const deletableSelected = selectedSources.filter((source) => !source.locked);
   const runBulkAction = (action: "sample" | "enable" | "pause" | "delete") => {
@@ -145,7 +300,7 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
     void run(`bulk-${action}`, async () => {
       const succeeded: string[] = [];
       const failed: string[] = [];
-      const targets = action === "sample" ? selectedSources
+      const targets = action === "sample" ? sampleableSelected
         : action === "enable" ? startableSelected
           : action === "pause" ? activeSelected : deletableSelected;
       for (const source of targets) {
@@ -155,7 +310,10 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
           } else {
             const result = await api<{ source: FeedSource; imported_count?: number }>(`/sources/${source.id}/${action}`, {
               method: "POST",
-              body: JSON.stringify({ revision_id: source.revision_id }),
+              body: JSON.stringify({
+                revision_id: source.revision_id,
+                confirm_licensed_sample: action === "sample" && isLicensedAdapter(source.adapter),
+              }),
             });
             if (action === "sample" && result.source.last_error) {
               failed.push(`${source.title}：${result.source.last_error}`);
@@ -206,18 +364,24 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
     });
 
   const existing = new Set(sources.map((source) => source.url));
-  const visible = (suggestions ?? (showScheduled ? scheduled?.result.sources : []) ?? [])
+  const visible = (suggestions ?? (showScheduled
+    ? (persistedSuggestions.length ? persistedSuggestions : scheduled?.result.sources) : []) ?? [])
     .filter((source) => !existing.has(source.url));
   const picked = visible.filter((source) => !unselected.includes(source.url));
 
   const discardUnusedRecommendations = async (keepUrls: string[]) => {
-    if (!suggestions && scheduled?.result.sources?.length) {
-      await api<{ dismissed: number; retained: number }>("/sources/recommend/dismiss", {
-        method: "POST", body: JSON.stringify({ keep_urls: keepUrls }),
+    const discarded = visible.filter((source) => !keepUrls.includes(source.url));
+    if (discarded.length) {
+      await api("/sources/recommend/dismiss", {
+        method: "POST", body: JSON.stringify({ dismiss_urls: discarded.map((source) => source.url) }),
       });
+      setSourceDecisions((current) => [...discarded.map((source) => ({
+        url: source.url, state: "dismissed" as const, changed_at: new Date().toISOString(),
+      })), ...current.filter((item) => !discarded.some((source) => source.url === item.url))].slice(0, 20));
+      setPersistedSuggestions((current) => current.filter((source) => !discarded.some((item) => item.url === source.url)));
       setScheduled((current) => current ? {
         ...current,
-        result: { ...current.result, sources: current.result.sources?.filter((source) => keepUrls.includes(source.url)) },
+        result: { ...current.result, sources: current.result.sources?.filter((source) => !discarded.some((item) => item.url === source.url)) },
       } : current);
     }
     if (suggestions) setSuggestions((current) => current?.filter((source) => keepUrls.includes(source.url)) ?? null);
@@ -236,9 +400,13 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
             domain: source.domain,
             url: source.url,
             adapter: source.adapter,
+            web_list: source.web_list,
             interval_hours: source.interval_hours,
             keywords: source.keywords,
-            profile_query: source.id.startsWith("focus-"),
+            profile_query: source.profile_query === true || source.id.startsWith("focus-"),
+            tier: source.tier || "",
+            source_kind: source.source_kind || "",
+            origin: source.origin || "",
           }),
         });
         saved++;
@@ -270,11 +438,19 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
       <Card title="知识源" icon={Radio} className="discovery-source-list discovery-source-settings"
         action={
           <div className="discovery-source-actions">
-            <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void findSources(false)}>
-              <Sparkles size={15} aria-hidden="true" /> {busy === "recommend" ? "推荐中…" : "AI 推荐"}
-            </button>
             <button type="button" className="workspace-primary" disabled={Boolean(busy)} onClick={() => openDraft(null)}>
-              <Plus size={16} aria-hidden="true" /> 添加来源
+              <Plus size={16} aria-hidden="true" /> 添加网址 / RSS
+            </button>
+            <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => {
+              setDraft(null);
+              setEditing(null);
+              setProfessionalDraft(null);
+              setTopicDraft({ query: "", engine: "openalex", domain: domains[0] || "未分类" });
+            }}>
+              <FlaskConical size={15} aria-hidden="true" /> 按课题订阅
+            </button>
+            <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => openProfessional()}>
+              <Database size={15} aria-hidden="true" /> 专业数据库
             </button>
           </div>
         }
@@ -309,6 +485,9 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
             <details className="settings-disclosure discovery-source-more">
               <summary>更多操作 <ChevronDown size={15} aria-hidden="true" /></summary>
               <div className="discovery-source-actions">
+                <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void findSources(false)}>
+                  <Sparkles size={15} aria-hidden="true" /> {busy === "recommend" ? "推荐中…" : "AI 推荐"}
+                </button>
                 <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void findSources(true)}>
                   {busy === "catalog" ? "匹配中…" : "匹配精选来源"}
                 </button>
@@ -334,8 +513,10 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
               </span>
               {selectedSources.length > 0 && (
                 <div className="discovery-source-actions">
-                  <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void runBulkAction("sample")}>
-                    {busy === "bulk-sample" ? "试采中…" : `试采（${selectedSources.length}）`}
+                  <button type="button" className="workspace-btn" disabled={Boolean(busy) || sampleableSelected.length === 0}
+                    title={licensedSamples ? `${licensedSamples} 项会使用供应商额度` : undefined}
+                    onClick={() => void runBulkAction("sample")}>
+                    {busy === "bulk-sample" ? "试采中…" : `试采（${sampleableSelected.length}${licensedSamples ? `，${licensedSamples} 项用额度` : ""}）`}
                   </button>
                   <button type="button" className="workspace-primary" disabled={Boolean(busy) || startableSelected.length === 0}
                     title="只启用已通过试采且当前无采集错误的来源" onClick={() => void runBulkAction("enable")}>
@@ -354,27 +535,109 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
             </div>
           )}
         </div>
-        {draft && (
-          <form className="workspace-form discovery-source-form" onSubmit={submit}>
-            <h3>{editing ? "编辑来源" : "添加公开来源"}</h3>
+        {professionalDraft && professional && (
+          <ProfessionalSourcePanel
+            key={`${professionalDraft.domain || ""}/${professionalDraft.adapter || ""}`}
+            data={professional} domains={domains} initialDomain={professionalDraft.domain}
+            initialAdapter={professionalDraft.adapter} busy={Boolean(busy)} onRegister={registerProfessional}
+            onSetKey={saveProfessionalKey} onClearKey={clearProfessionalKey} onClose={() => setProfessionalDraft(null)}
+          />
+        )}
+        {professionalDraft && !professional && (
+          <section className="discovery-source-form" aria-label="专业数据库">
+            <p className="workspace-note" role="status">{professionalError || "正在读取专业数据库预设…"}</p>
+            <div className="discovery-source-actions">
+              {professionalError && <button type="button" className="workspace-btn" disabled={Boolean(busy)}
+                onClick={() => void run("professional-options", async () => { await load(); })}>重试</button>}
+              <button type="button" className="workspace-btn" onClick={() => setProfessionalDraft(null)}>关闭</button>
+            </div>
+          </section>
+        )}
+        {topicDraft && (
+          <form className="workspace-form discovery-source-form" onSubmit={previewTopicSource}>
+            <h3>按课题订阅</h3>
+            <p className="workspace-note">输入想持续追踪的问题，预览匹配论文后再登记。</p>
+            <label>研究课题
+              <input required value={topicDraft.query} disabled={Boolean(busy)}
+                onChange={(e) => setTopicDraft({ ...topicDraft, query: e.target.value })}
+                placeholder="例如数据中心 RDMA 拥塞控制" />
+            </label>
             <div className="workspace-two">
-              <label>来源名称
-                <input ref={editor} required value={draft.title} onChange={(e) => setDraft({ ...draft, title: e.target.value })} />
+              <label>文献数据库
+                <select value={topicDraft.engine} disabled={Boolean(busy)}
+                  onChange={(e) => setTopicDraft({ ...topicDraft, engine: e.target.value as TopicEngine })}>
+                  {topicEngines.map((engine) => <option key={engine.id} value={engine.id}>{engine.title}</option>)}
+                </select>
               </label>
-              <label>采集方式
-                <select value={draft.adapter} disabled={Boolean(editing)} onChange={(e) => setDraft({ ...draft, adapter: e.target.value as FeedSource["adapter"] })}>
-                  {Object.entries(adapterLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+              <label>收录到
+                <select value={topicDraft.domain} disabled={Boolean(busy)}
+                  onChange={(e) => setTopicDraft({ ...topicDraft, domain: e.target.value })}>
+                  {[...new Set([...domains, topicDraft.domain])].map((domain) => <option key={domain}>{domain}</option>)}
                 </select>
               </label>
             </div>
-            <label>{draft.adapter === "tavily_search" ? "公开检索词或 HTTPS 地址" : "公开 HTTPS 地址"}
-              <input required readOnly={Boolean(editing)} type={draft.adapter === "tavily_search" ? "text" : "url"}
-                value={draft.url} onChange={(e) => setDraft({ ...draft, url: e.target.value })} />
+            <div className="discovery-source-actions">
+              <button type="submit" className="workspace-primary" disabled={Boolean(busy) || !topicDraft.query.trim()}>
+                {busy === "topic" ? "预览中…" : "预览文献"}
+              </button>
+              <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => setTopicDraft(null)}>取消</button>
+            </div>
+          </form>
+        )}
+        {draft && (
+          <form className="workspace-form discovery-source-form" onSubmit={submit}>
+            <h3>{editing ? "编辑来源" : draft.source_kind === "topic" ? "确认课题订阅" : "添加公开网址或 RSS"}</h3>
+            <label>{draft.adapter === "tavily_search" ? "公开检索词或 HTTPS 地址" : "公开 HTTPS 网址或 RSS / Atom 地址"}
+              <input ref={editor} required readOnly={Boolean(editing)} disabled={Boolean(busy)}
+                type={draft.adapter === "tavily_search" ? "text" : "url"} value={draft.url}
+                placeholder="例如 https://www.rfc-editor.org/rfcrss.xml"
+                onChange={(e) => { setDraft({ ...draft, url: e.target.value }); setDraftProbe(null); }} />
             </label>
+            {!editing && draft.adapter !== "tavily_search" && (
+              <div className="discovery-source-actions" style={{ marginBottom: 10 }}>
+                <button type="button" className="workspace-btn" disabled={Boolean(busy) || !isHttpsSourceUrl(draft.url)}
+                  onClick={sniffDraftUrl}>
+                  <Radar size={15} aria-hidden="true" /> {busy === "sniff" ? "识别中…" : "识别并预览"}
+                </button>
+                {draftProbe?.ok && (
+                  <small className="workspace-note">
+                    实测 {draftProbe.item_count} 条{draftProbe.sample_titles?.[0]?.title ? ` · 示例：${draftProbe.sample_titles[0].title}` : ""}
+                  </small>
+                )}
+              </div>
+            )}
+            {draftProbe?.ok && Boolean(draftProbe.sample_titles?.length) && (
+              <ul className="discovery-source-preview" aria-label="来源条目预览">
+                {draftProbe.sample_titles!.map((sample, index) => (
+                  <li key={`${sample.url || sample.title}-${index}`}>
+                    {sample.url ? <a href={sample.url} target="_blank" rel="noreferrer">{sample.title}</a> : sample.title}
+                  </li>
+                ))}
+              </ul>
+            )}
             <div className="workspace-two">
-              <label>领域
-                <select value={draft.domain} onChange={(e) => setDraft({ ...draft, domain: e.target.value })}>
-                  {[...new Set([...domains, draft.domain])].map((domain) => <option key={domain}>{domain}</option>)}
+              <label>来源名称
+                <input value={draft.title} disabled={Boolean(busy)}
+                  placeholder={draftProbe?.suggested_title || "留空时使用识别到的名称"}
+                  onChange={(e) => setDraft({ ...draft, title: e.target.value })} />
+              </label>
+              <label>采集方式
+                <select value={draft.adapter} disabled={Boolean(editing) || Boolean(busy)} onChange={(e) => {
+                  setDraft({ ...draft, adapter: e.target.value as SourceDraft["adapter"] });
+                  setDraftProbe(null);
+                }}>
+                  <option value="auto">自动识别（推荐）</option>
+                  {Object.entries(adapterLabels).filter(([id]) => !isLicensedAdapter(id) || id === draft.adapter)
+                    .map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                </select>
+              </label>
+            </div>
+            <div className="workspace-two">
+              <label>收录到
+                <select value={draft.domain} size={Math.min(draftDomains.length, 3)}
+                  disabled={Boolean(busy) || draftDomains.length < 2}
+                  onChange={(e) => setDraft({ ...draft, domain: e.target.value })}>
+                  {draftDomains.map((domain) => <option key={domain}>{domain}</option>)}
                 </select>
               </label>
               <label>采集间隔（小时）
@@ -384,10 +647,10 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
             </div>
             <label>来源关键词（选填）
               <input value={draft.keywords} onChange={(e) => setDraft({ ...draft, keywords: e.target.value })} placeholder="多个词用顿号或逗号分隔" />
-              <small>常规采集时，保留标题命中任一关键词的条目。</small>
+              <small>标题或摘要命中任一词才收录。留空接收全部条目。</small>
             </label>
             <div className="discovery-source-actions">
-              <button type="submit" className="workspace-primary" disabled={Boolean(busy)}>{editing ? "保存来源" : "登记来源"}</button>
+              <button type="submit" className="workspace-primary" disabled={Boolean(busy) || draft.adapter === "auto"}>{editing ? "保存来源" : "登记待试采"}</button>
               <button type="button" className="workspace-btn" onClick={() => setDraft(null)} disabled={Boolean(busy)}>取消</button>
             </div>
           </form>
@@ -395,7 +658,7 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
         {(visible.length > 0 || keywords.length > 0) && (
           <section className="discovery-suggestions" aria-label="待确认来源">
             <div className="discovery-suggestions-head">
-              <h3>{suggestions ? "待确认来源" : "自动推荐的来源"}</h3>
+              <h3>{suggestions || persistedSuggestions.length ? "待确认来源" : "自动推荐的来源"}</h3>
               <div className="discovery-source-actions">
                 <button type="button" className="workspace-primary" disabled={Boolean(busy) || picked.length === 0} onClick={() => void register()}>
                   登记已选 ({picked.length})
@@ -429,20 +692,62 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
               </div>
             )}
             {visible.map((source) => (
-              <label key={source.url} className="discovery-suggestion">
+              <article key={source.url}>
+              <label className="discovery-suggestion">
                 <input type="checkbox" disabled={Boolean(busy)} checked={!unselected.includes(source.url)}
                   onChange={(e) => setUnselected((current) => e.target.checked
                     ? current.filter((url) => url !== source.url) : [...current, source.url])} />
                 <span>
                   <strong>{source.title}</strong>
-                  <small>{source.domain} · {adapterLabels[source.adapter]}</small>
+                  <small>
+                    <SourceTierBadge tier={source.tier} kind={source.source_kind} />{" "}
+                    {source.domain} · {adapterLabels[source.adapter]}
+                    {source.probe?.ok ? ` · 探针实测 ${source.probe.item_count} 条` : ""}
+                  </small>
                   <small>{source.url}</small>
                   {source.reason && <small>{source.reason}</small>}
+                  {source.probe?.ok && source.probe.sample_titles?.length ? (
+                    <small>近期样本：{source.probe.sample_titles.slice(0, 2).map((s) => s.title).join(" / ")}</small>
+                  ) : null}
                 </span>
               </label>
+              {(source.learning_reason || source.learning_refs?.length) && <details className="mica-source-basis">
+                <summary>推荐依据</summary>
+                {source.learning_reason && <p>{source.learning_reason}</p>}
+                <LearningEvidence references={source.learning_refs || []} />
+              </details>}
+              </article>
             ))}
           </section>
         )}
+        {sourceDecisions.length > 0 && <details className="settings-disclosure mica-source-basis">
+          <summary>已放弃或撤回的来源</summary>
+          <ul className="mica-learning-evidence">{sourceDecisions.map((decision) => <li key={decision.url}>
+            <span>{decision.url} · {decision.state === "dismissed" ? "已放弃" : "已撤回"}</span>
+            <button type="button" className="workspace-btn" disabled={Boolean(busy)}
+              onClick={() => void run("restore-recommendation", async () => {
+                const result = await api<{ source?: SourceSuggestion }>("/sources/recommend/dismiss",
+                  { method: "POST", body: JSON.stringify({ restore_url: decision.url }) });
+                setSourceDecisions((items) => items.filter((item) => item.url !== decision.url));
+                const restored = result.source;
+                if (restored) {
+                  if (suggestions !== null) {
+                    setSuggestions((items) => {
+                      const list = items || [];
+                      return list.some((s) => s.url === restored.url) ? list : [...list, restored];
+                    });
+                  } else {
+                    setPersistedSuggestions((items) => {
+                      const base = items.length ? items : (scheduled?.result.sources || []);
+                      return base.some((s) => s.url === restored.url) ? base : [...base, restored];
+                    });
+                    setShowScheduled(true);
+                  }
+                }
+                setNotice("已恢复该来源的建议资格。");
+              })}>恢复</button>
+          </li>)}</ul>
+        </details>}
         {!loaded && !error && <p className="workspace-note" role="status">正在加载知识源…</p>}
         {loaded && sources.length === 0 && <Empty>尚无知识源。可手动添加，也可从推荐中登记。</Empty>}
         {loaded && sources.length > 0 && visibleSources.length === 0 && <Empty>没有符合当前搜索和筛选条件的知识源。</Empty>}
@@ -456,22 +761,33 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
                 <span>选择</span>
               </label>
               <h3>{source.title}</h3>
-              <div style={{ margin: "3px 0 5px" }}><SourceValueBadge health={sourceHealthById.get(source.id)} /></div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, margin: "3px 0 5px" }}>
+                <SourceTierBadge tier={source.tier} kind={source.source_kind} />
+                <SourceValueBadge health={sourceHealthById.get(source.id)} />
+              </div>
               <p>{source.domain} · {adapterLabels[source.adapter]} · 间隔 {source.interval_hours} 小时 · {source.entry_count} 条线索</p>
-              <p>{source.url}</p>
+              {isLicensedAdapter(source.adapter)
+                ? <p>{hasSourceKey(source) ? "已保存 Key · 试采会使用供应商额度" : "缺少 API Key · 等待配置"}</p>
+                : <p>{source.url}</p>}
               {source.keywords?.length ? <p>来源关键词　{source.keywords.join("、")}</p> : null}
               {source.last_error && <p>{source.last_error}</p>}
             </div>
             <SourceStatus source={source} />
             <div className="discovery-source-actions">
               <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => openDraft(source)}>编辑</button>
-              <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void sourceAction(source, "sample")}>
-                试采集
+              {isLicensedAdapter(source.adapter) && !hasSourceKey(source) && (
+                <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => {
+                  if (isLicensedAdapter(source.adapter)) openProfessional(source.domain, source.adapter);
+                }}>配置 Key</button>
+              )}
+              <button type="button" className="workspace-btn" disabled={Boolean(busy) || !hasSourceKey(source)}
+                onClick={() => void sourceAction(source, "sample")}>
+                {isLicensedAdapter(source.adapter) ? "试采（用额度）" : "试采"}
               </button>
-              {(source.status === "active" || (source.sampled_at && !source.last_error)) && (
+              {(source.status === "active" || (hasSourceKey(source) && hasSuccessfulSample(source))) && (
                 <button type="button" className="workspace-btn" disabled={Boolean(busy)}
                   onClick={() => void sourceAction(source, source.status === "active" ? "pause" : "enable")}>
-                  {source.status === "active" ? "暂停" : "启动"}
+                  {source.status === "active" ? "停用" : "启用"}
                 </button>
               )}
               <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void sourceAction(source, "lock")}>

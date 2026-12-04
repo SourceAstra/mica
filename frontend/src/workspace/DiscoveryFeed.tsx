@@ -30,10 +30,13 @@ export function DiscoveryFeed({
   stage,
   onChangeStage,
   refreshKey,
+  feedRevision,
   manageSources,
   onKept,
   onOpenKnowledge,
   onOpenSignals,
+  onDismissed,
+  onFeedback,
 }: {
   domains: string[];
   sources: FeedSource[];
@@ -45,10 +48,13 @@ export function DiscoveryFeed({
   stage: RawFeedStage;
   onChangeStage: (stage: RawFeedStage) => void;
   refreshKey: number;
+  feedRevision: string;
   manageSources: () => void;
   onKept: (entry: DiscoveryCandidate, kind: "snapshot" | "paper") => void;
   onOpenKnowledge: (id: string) => void;
   onOpenSignals: () => void;
+  onDismissed?: (entry: DiscoveryCandidate, effect: string, tasteRevision?: number) => void;
+  onFeedback?: (label: string, effect: string, tasteRevision?: number) => void;
 }) {
   const [rawFilter, setRawFilter] = useState<RawAllSubFilter>("all");
   const [domain, setDomain] = useState("");
@@ -66,6 +72,8 @@ export function DiscoveryFeed({
   const [keptMap, setKeptMap] = useState<Record<string, { itemId: string; pageId?: string }>>({});
   const [error, setError] = useState("");
   const request = useRef<AbortController | null>(null);
+  const lastQuery = useRef<{ filters: string; refreshKey: number } | null>(null);
+  const paginating = useRef(false);
 
   const effectiveStatus =
     stage === "unprocessed"
@@ -74,18 +82,19 @@ export function DiscoveryFeed({
         ? "filtered"
         : rawFilter;
 
-  const load = (offset: number) => {
+  const filters = new URLSearchParams({
+    status: effectiveStatus, domain, day, range: dateRange, q: query, source_id: sourceId,
+  }).toString();
+
+  const load = (offset: number, silent = false) => {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
-    const filters = new URLSearchParams({
-      status: effectiveStatus, domain, day, range: dateRange, q: query, source_id: sourceId, offset: String(offset),
-    });
-    // 静默刷新：不清空旧列表，加载期间保留内容 + loading 提示，成功后整体替换，
-    // 避免轮询期间页面反复塌陷（一跳一跳）。过滤条件变化的清空由 effect 处理。
-    setLoading(true);
-    setError("");
-    void api<CandidatePage>(`/discovery/candidates?${filters}`, { signal: controller.signal })
+    if (!silent) {
+      setLoading(true);
+      setError("");
+    }
+    void api<CandidatePage>(`/discovery/candidates?${filters}&offset=${offset}`, { signal: controller.signal })
       .then((page) => {
         if (controller.signal.aborted) return;
         setEntries((current) => {
@@ -96,31 +105,34 @@ export function DiscoveryFeed({
         setCounts(page.counts);
         setTimezone(page.timezone);
         setNextOffset(page.next_offset);
+        setError("");
       })
       .catch((e) => {
-        if (!controller.signal.aborted) setError(message(e));
+        if (!controller.signal.aborted && !silent) setError(message(e));
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
       });
+    return controller;
   };
 
-  const lastFilterKey = useRef("");
-  const filterKey = `${domain}|${day}|${dateRange}|${query}|${sourceId}|${effectiveStatus}`;
   useEffect(() => {
-    // 过滤条件真正变化时先清空（旧内容与新条件无关）；轮询触发的 refreshKey
-    // 变化走静默刷新——保留旧列表直到新数据到达，防止页面反复塌陷跳动。
-    const filtersChanged = lastFilterKey.current !== filterKey;
-    lastFilterKey.current = filterKey;
+    const previous = lastQuery.current;
+    const filtersChanged = previous?.filters !== filters;
+    if (filtersChanged || previous?.refreshKey !== refreshKey) paginating.current = false;
+    lastQuery.current = { filters, refreshKey };
+    if (paginating.current) return;
     if (filtersChanged) {
       setEntries([]);
       setCounts(null);
       setNextOffset(null);
     }
-    load(0);
-    return () => request.current?.abort();
+    const controller = load(0, !filtersChanged && counts !== null);
+    return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [domain, day, dateRange, query, sourceId, effectiveStatus, refreshKey]);
+  }, [filters, refreshKey, feedRevision]);
+
+  useEffect(() => () => request.current?.abort(), []);
 
   const markKept = (candidateId: string, itemId: string, pageId?: string) => {
     setKeptMap((prev) => ({ ...prev, [candidateId]: { itemId, pageId } }));
@@ -271,6 +283,19 @@ export function DiscoveryFeed({
                   onPaperKept={() => onKept(entry, "paper")}
                   onOpenKnowledge={onOpenKnowledge}
                   onOpenSignals={onOpenSignals}
+                  onDismissed={(dismissedEntry, effect, tasteRevision) => {
+                    setEntries((current) => current.filter((item) => item.id !== dismissedEntry.id));
+                    setCounts((current) =>
+                      current
+                        ? {
+                            ...current,
+                            [dismissedEntry.view]: Math.max(0, (current[dismissedEntry.view] ?? 0) - 1),
+                          }
+                        : current,
+                    );
+                    onDismissed?.(dismissedEntry, effect, tasteRevision);
+                  }}
+                  onFeedback={onFeedback}
                 />
               );
             })}
@@ -278,7 +303,7 @@ export function DiscoveryFeed({
         </details>
       ))}
 
-      {loading && <p className="intelligence-loading workspace-note" role="status">正在读取原始采集动态…</p>}
+      {loading && counts === null && <p className="intelligence-loading workspace-note" role="status">正在读取原始采集动态…</p>}
       {!loading && !error && entries.length === 0 && (
         <div className="intelligence-empty">
           <Empty>
@@ -306,7 +331,8 @@ export function DiscoveryFeed({
         </div>
       )}
       {nextOffset !== null && (
-        <button type="button" className="workspace-btn intelligence-more" onClick={() => load(nextOffset)} disabled={loading}>
+        <button type="button" className="workspace-btn intelligence-more"
+          onClick={() => { paginating.current = true; load(nextOffset); }} disabled={loading}>
           加载更多
         </button>
       )}

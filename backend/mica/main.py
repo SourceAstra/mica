@@ -129,6 +129,7 @@ class LocalWorkspaceAccess(BaseHTTPMiddleware):
                 or path.startswith(f"{WORKSPACE_API}/settings/prompts")
                 or path == f"{WORKSPACE_API}/settings/output-language"
                 or path.startswith(f"{WORKSPACE_API}/catalog/")
+                or (path == f"{WORKSPACE_API}/sources/probe" and request.method == "POST")
                 or path
                 in (
                     f"{WORKSPACE_API}/settings/model",
@@ -274,7 +275,7 @@ def create_app() -> Starlette:
         await run_in_threadpool(taste.open)
         sleep_review = SleepReview(store, usage, settings, sources, reading_sources, taste=taste)
         discovery = DiscoveryService(
-            store, sources, settings, taste_provider=taste.public_prompt_context, sleep_review=sleep_review,
+            store, sources, settings, taste_provider=taste.screening_context, sleep_review=sleep_review,
             profile_provider=profiles.current,
         )
         await run_in_threadpool(discovery.open)
@@ -298,7 +299,7 @@ def create_app() -> Starlette:
         await run_in_threadpool(reader.open)
         chat = ResearchChatService(store, knowledge, settings, usage=usage)
         await run_in_threadpool(chat.open)
-        discovery.add_screen_hook(lambda: briefing.build_due(force=True))
+        discovery.add_screen_hook(lambda synthesize: briefing.build_due(force=True, synthesize=synthesize))
         connectors = ConnectorStore(store, knowledge)
         await run_in_threadpool(connectors.open)
         packs = PackStore(store, sources, branches)

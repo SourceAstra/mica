@@ -1,13 +1,59 @@
-import type { FeedSource, SourceHealthItem } from "./types";
+import type { FeedSource, SourceHealthItem, SourceKind, SourceTier } from "./types";
 import { StatusPill } from "./ui";
 
 export const adapterLabels: Record<FeedSource["adapter"], string> = {
   rss: "RSS / Atom",
   web: "网站 / 网页",
   academic_arxiv: "arXiv",
+  openalex: "OpenAlex 学术",
+  pubmed_eutils: "PubMed 文献",
   git_releases: "Git Releases",
   tavily_search: "网页搜索",
+  scopus_api: "Scopus",
+  wos_starter: "Web of Science Starter",
+  ieee_xplore: "IEEE Xplore",
 };
+
+export const tierMeta: Record<SourceTier, { label: string; short: string; tone: string }> = {
+  primary: { label: "一手研究", short: "一手", tone: "tier-primary" },
+  authority: { label: "圈内必读", short: "必读", tone: "tier-authority" },
+  official: { label: "官方工程", short: "官方", tone: "tier-official" },
+  vendor: { label: "参考口径", short: "参考", tone: "tier-vendor" },
+  search: { label: "定向搜索", short: "搜索", tone: "tier-search" },
+};
+
+export const sourceKindLabels: Record<SourceKind, string> = {
+  topic: "课题流",
+  journal_toc: "期刊目录",
+  preprint: "预印本",
+  proceedings: "会议论文",
+  working_paper: "工作论文",
+  standard: "标准规范",
+  release: "版本发布",
+  news: "行业深度",
+  blog: "研究博客",
+  search: "定向搜索",
+};
+
+export function SourceTierBadge({
+  tier,
+  kind,
+  compact = false,
+}: {
+  tier?: SourceTier | "";
+  kind?: SourceKind | "";
+  compact?: boolean;
+}) {
+  if (!tier || !(tier in tierMeta)) return null;
+  const meta = tierMeta[tier];
+  const kindLabel = kind && kind in sourceKindLabels ? sourceKindLabels[kind] : "";
+  return (
+    <span className={`mica-tier-badge ${meta.tone}`} title={kindLabel ? `${meta.label} · ${kindLabel}` : meta.label}>
+      {compact ? meta.short : meta.label}
+      {!compact && kindLabel ? ` · ${kindLabel}` : ""}
+    </span>
+  );
+}
 
 const sourceLabels: Record<FeedSource["status"], string> = {
   active: "已启用",
@@ -42,7 +88,7 @@ export function SourceValueBadge({ health }: { health?: SourceHealthItem }) {
     label = health.locked ? "锁定保护 · 价值单独评估" : "低频保护 · 样本有限";
     rationale = health.locked ? "该来源已锁定保护，价值徽标不改变锁定状态。" : "近8周低频来源受保护，不能仅凭低产量判定无价值。";
   } else if (health.captured_30d >= 20) {
-    label = "一般价值";
+    label = "常规可用";
     rationale = "样本量达到常规评估范围，当前未触发高价值或低信噪治理条件。";
   } else if (health.captured_30d > 0) {
     label = "观察中 · 样本有限";

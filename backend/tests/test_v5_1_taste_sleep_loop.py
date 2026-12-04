@@ -432,7 +432,24 @@ def test_01_negative_learning_protected_set_and_zero_token_gate(tmp_path: Path) 
     assert "clickbait-noise" in ctx["suppressed_concepts"]
     assert env.taste.current()["concept_weights"].get("448g-serdes", {}).get("neg", 0.0) == 0.0
 
-    # 0-Token 前置闸门拦截含被抑制词的新候选
+    # P1 新语义：单篇全局负票只影响排序（suppressed_concepts），不构成硬抑制；
+    # 需第二篇独立文章同词负票，重算后才形成方向作用域的 screening_suppressions 硬闸门。
+    cluster3_id, _ = _seed_cluster(
+        env,
+        source_id=src["id"],
+        title="Another hype-buzzword teaser without data",
+        url="https://example-optical.org/posts/hype-3",
+        excerpt="Second empty hype-buzzword claim for suppression threshold.",
+        domain="光互连",
+        concepts=["hype-buzzword"],
+        signal_type="trend",
+    )
+    env.briefing.submit_feedback(cluster3_id, verdict="irrelevant", reason="仍是空谈")
+    state = env.taste.evolve_if_due(force=True, use_model=False)
+    suppressions = state.get("screening_suppressions") or []
+    assert any(s["term"] == "hype-buzzword" for s in suppressions)
+
+    # 0-Token 前置闸门拦截含被抑制词的新候选（低置信正交：正文与标题都命中即拦）
     prompt_cfg = env.settings.get_domain_prompts()["value"]
     rows = [
         {
@@ -456,11 +473,11 @@ def test_01_negative_learning_protected_set_and_zero_token_gate(tmp_path: Path) 
         prompt_cfg,
         model_uid="",
         language="source",
-        taste_context=ctx,
+        taste_context=env.taste.screening_context(),
         use_model=False,
     )
     assert results[0].decision == "filtered"
-    assert "抑制概念" in results[0].reason
+    assert "画像降噪" in results[0].reason
     assert results[1].decision == "selected"
 
 
@@ -579,12 +596,12 @@ def test_03_explicit_reading_override_reverses_kept_to_vault(
 
     after_eval = env.taste.current()
     entry = after_eval["concept_weights"]["speculative-decoding"]
-    # 原 pos=0.6 被对称撤销为 0.0，同时写入 no_value 负分 neg=1.2
+    # 原 pos=0.6 被对称撤销为 0.0，同时写入统一「没兴趣」负分 neg=1.0（P0 五态互斥：no_value 与 irrelevant 同权）
     assert entry["pos"] == pytest.approx(0.0)
-    assert entry["neg"] == pytest.approx(1.2)
-    assert entry["score"] == pytest.approx(-0.375)
+    assert entry["neg"] == pytest.approx(1.0)
+    assert entry["score"] == pytest.approx(-0.333)
     assert after_eval["signal_type_weights"]["deep_dive"]["pos"] == pytest.approx(0.0)
-    assert after_eval["signal_type_weights"]["deep_dive"]["neg"] == pytest.approx(0.8)
+    assert after_eval["signal_type_weights"]["deep_dive"]["neg"] == pytest.approx(0.6)
 
 
 def test_04_p01_physical_privacy_isolation_for_local_only(tmp_path: Path) -> None:
@@ -924,44 +941,49 @@ def test_06_restore_signal_idempotent_rollback(tmp_path: Path) -> None:
 # ==============================================================================
 
 
+def _enable_sleep_model_review(env: SimpleNamespace) -> None:
+    """开启睡梦「本地巩固 + 模型归纳」双开关（模型归纳外发样本需显式授权）。"""
+    import json as _json
+    with env.workspace.connection(write=True) as db:
+        row = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
+        policy = _json.loads(row[0]) if row else {}
+        policy.setdefault("sleep", {}).update(enabled=True, use_model=True, auto_search=True)
+        db.execute(
+            "UPDATE workspace_settings SET value=? WHERE key='discovery'", (_json.dumps(policy),)
+        )
+
 def test_07_sleep_review_rules_protection_changelog_and_ack(tmp_path: Path) -> None:
     """Test 7: SleepReview.run() 产出 taste_revision 与完整 change_log，保护 locked=True 条款，并校验未读提醒与确认清空。"""
     def _mock_sleep_handler(*, messages: list[dict[str, str]], **_kw: Any) -> dict[str, Any]:
         payload = json.loads(messages[0]["content"])
         reviews = []
-        high_key = None
+        high_keys = []
+        coherent_key = fluff_key = None
         for row in payload["rows"]:
-            key, _sec, vote, _eng, _title, _claim, _exc = row
+            key, _sec, vote, _eng, title, _claim, _exc = row
             if vote == "high_value":
-                if "448G SerDes PAM4" in _title:
-                    high_key = key
+                high_keys.append(key)
+                if "Coherent DSP" in title:
+                    coherent_key = key
                 reviews.append([key, "high_value", True])
             elif vote in ("no_value", "irrelevant"):
+                if "Press Release Fluff" in title:
+                    fluff_key = key
                 reviews.append([key, "no_value", False])
             else:
                 reviews.append([key, "medium_value", False])
+        # P1 新协议：taste_updates 经 refs 绑定具体反馈票，词须命中所有 refs 的公开术语
         reply = {
             "reviews": reviews,
-            "searches": [
-                {
-                    "query": "448G SerDes PAM4 equalization",
-                    "refs": [high_key],
-                    "reason": "deepen power data",
-                }
-            ]
-            if high_key
-            else [],
+            "searches": [],
             "taste_updates": {
-                "prefer_concepts": ["coherent-dsp"],
-                "suppress_concepts": ["press-release-fluff"],
-                "depth_adjustments": [
-                    {"topic": "光互连", "delta": 0.3, "reason": "偏好底层链路实测"}
-                ],
+                "prefer_concepts": [{"term": "coherent-dsp", "refs": [coherent_key]}],
+                "suppress_concepts": [{"term": "press-release-fluff", "refs": [fluff_key]}],
                 "editorial_rules": [
                     {
                         "polarity": "prefer",
                         "text": "睡梦新条款：优先保留含实测眼图与功耗边界的报告",
-                        "evidence": "近期高价值反馈归纳",
+                        "refs": high_keys,
                     }
                 ],
             },
@@ -974,6 +996,7 @@ def test_07_sleep_review_rules_protection_changelog_and_ack(tmp_path: Path) -> N
 
     env = _make_env(tmp_path, review_model=_StubReviewModel(_mock_sleep_handler))
     _activate_profile(env, domains=["光互连"])
+    _enable_sleep_model_review(env)
 
     init_state = env.taste.current()
     rules_state = env.taste.update_rules(
@@ -1063,7 +1086,7 @@ def test_07_sleep_review_rules_protection_changelog_and_ack(tmp_path: Path) -> N
 
     today = datetime.now(timezone.utc).date().isoformat()
     cutoff_ts = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(timespec="microseconds")
-    env.sleep_review.run(day=today, start=start_ts, cutoff=cutoff_ts)
+    env.sleep_review.run(day=today, start=start_ts, cutoff=cutoff_ts, use_model=True)
 
     with env.workspace.connection() as db:
         run_row = db.execute("SELECT * FROM sleep_review_runs WHERE day=?", (today,)).fetchone()
@@ -1089,14 +1112,16 @@ def test_07_sleep_review_rules_protection_changelog_and_ack(tmp_path: Path) -> N
     assert any(r["text"] == "睡梦新条款：优先保留含实测眼图与功耗边界的报告" for r in changelog["rules_added"])
     assert "research.goodhost.org" in changelog["hosts_promoted"]
     assert "spam.noisyhost.org" in changelog["hosts_demoted"]
-    assert len(changelog["searches_spawned"]) == 1
+    # 检索派生现要求方向作用域（P1：检索词挂到具体方向），本用例无方向 → 不派生
+    assert changelog["searches_spawned"] == []
 
-    # 验证 locked=True 条款 100% 保留，仅替换 locked=False 条款
+    # 验证 locked=True 条款 100% 保留；用户新增条款（origin=manual）不因未锁定被睡梦清除，
+    # 只有睡梦自动归纳的条款会轮换（新协议：条款以 refs 溯源，覆盖优先级 manual > locked > sleep）
     current_rules = env.taste.current()["editorial_rules"]
     rule_texts = {r["text"]: r for r in current_rules}
     assert "锁定条款：必须保留一手硬件测试数据" in rule_texts
     assert rule_texts["锁定条款：必须保留一手硬件测试数据"]["locked"] is True
-    assert "旧未锁定条款：应被睡梦更新替换" not in rule_texts
+    assert rule_texts["旧未锁定条款：应被睡梦更新替换"]["origin"] == "manual"
     assert "睡梦新条款：优先保留含实测眼图与功耗边界的报告" in rule_texts
 
     # 未读睡梦更新摘要非空，确认后清空
@@ -1144,9 +1169,10 @@ def test_08_30d_ledger_idempotent_recomputation(tmp_path: Path) -> None:
     env.usage.save_reading_evaluation(target_type="candidate", target_id=c1, rating="high_value", reason="实测充分")
     env.usage.save_reading_evaluation(target_type="candidate", target_id=c2, rating="no_value", reason="无数据")
     env.usage.record_feedback(target_type="candidate", target_id=c1, verdict="too_shallow", reason="再深一点")
+    # 工坊引用事件须指向真实公开候选（不存在的 knowledge_page 会被 P01 收口为 local_only 并丢 meta）
     env.usage.record_event(
-        target_type="knowledge_page",
-        target_id="page-sim-1",
+        target_type="candidate",
+        target_id=c1,
         release_id="rev-sim-1",
         action="cited_in_output",
         visibility="public_source",
@@ -1174,9 +1200,12 @@ def test_08_30d_ledger_idempotent_recomputation(tmp_path: Path) -> None:
     sig2 = _snapshot_metrics(r2)
     sig3 = _snapshot_metrics(r3)
     assert sig1 == sig2 == sig3
-    assert sig1[1]["paged-attention"][0] > 0
+    # P0 五态互斥：c1 最新票 too_shallow 覆盖 high_value，概念不再获正分
+    assert sig1[1].get("paged-attention", {}).get("pos", 0.0) == pytest.approx(0.0)
     assert sig1[1]["weekly-fluff"][1] > 0
-    assert sig1[2]["benchmark"][0] > 0
+    # 工坊引用给予最高正权重
+    assert sig1[1]["cpo"][0] == pytest.approx(2.0)
+    assert sig1[1]["link-budget"][0] == pytest.approx(2.0)
 
 
 def test_09_roi_cooldown_multichannel_and_no_llm_graceful_degradation(tmp_path: Path) -> None:
@@ -1211,6 +1240,7 @@ def test_09_roi_cooldown_multichannel_and_no_llm_graceful_degradation(tmp_path: 
 
     env = _make_env(tmp_path, review_model=_StubReviewModel(_cooldown_test_handler))
     _activate_profile(env, domains=["AI算力", "光互连"])
+    _enable_sleep_model_review(env)
 
     # 1. 多通道：sync_static_profile() 含 profile.activate() 与 domain_branches 增删
     synced = env.taste.sync_static_profile()
@@ -1260,9 +1290,34 @@ def test_09_roi_cooldown_multichannel_and_no_llm_graceful_degradation(tmp_path: 
             "INSERT INTO sleep_review_runs(day,started_at,finished_at,cursor_at,cursor_id,result_json) VALUES (?,?,?,?,?,?)",
             (yesterday, past_ts, past_ts, past_ts, "", _json({"status": "reviewed"})),
         )
+        # P1 归因协议：补查挂方向 + 采集批次登记 hits（article_key/candidate/版本），冷却按批次证据计票
         db.execute(
-            "INSERT INTO sleep_review_queries(id,run_day,domain,query,reason,feedback_ids_json,next_at,status) VALUES (?,?,?,?,?,?,NULL,'collected')",
-            (old_qid, yesterday, "AI算力", "quantum hype benchmark", "old search", _json(["fb0"])),
+            """INSERT INTO sleep_review_queries
+               (id,run_day,domain,query,reason,feedback_ids_json,next_at,status,direction_id,baseline_version)
+               VALUES (?,?,?,?,?,?,NULL,'collected',?,?)""",
+            (old_qid, yesterday, "AI算力", "quantum hype benchmark", "old search", _json(["fb0"]),
+             "dir-quantum-roi", "base-v1"),
+        )
+        db.execute(
+            """INSERT INTO discovery_collection_batches
+               (id,kind,source_id,provider,direction_id,domain,query,query_version,profile_revision,
+                collected_at,criteria_version,result_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (old_qid, "supplemental", src["id"], "sleep", "dir-quantum-roi", "AI算力",
+             "quantum hype benchmark", "base-v1", None, past_ts, None, "{}"),
+        )
+        db.executemany(
+            "INSERT INTO discovery_collection_hits(batch_id,article_key,candidate_id,material_revision) VALUES (?,?,?,0)",
+            [
+                (old_qid, "https://example-roi.org/bad-1", bad1),
+                (old_qid, "https://example-roi.org/bad-2", bad2),
+            ],
+        )
+        db.executemany(
+            "INSERT OR IGNORE INTO discovery_collection_materials(batch_id,article_key,candidate_id,material_revision,observed_revision) VALUES (?,?,?,?,0)",
+            [
+                (old_qid, "https://example-roi.org/bad-1", bad1, 0),
+                (old_qid, "https://example-roi.org/bad-2", bad2, 0),
+            ],
         )
         db.execute(
             "INSERT INTO supplemental_searches(query_id,query,domain,source_id,lease_token,status,candidate_ids_json,error,updated_at) VALUES (?,?,?,?,NULL,'collected',?,NULL,?)",
@@ -1285,14 +1340,16 @@ def test_09_roi_cooldown_multichannel_and_no_llm_graceful_degradation(tmp_path: 
     env.usage.save_reading_evaluation(target_type="candidate", target_id=good_c, rating="high_value", reason="真实数据")
     cutoff = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(timespec="microseconds")
 
-    env.sleep_review.run(day=today, start=fresh_start, cutoff=cutoff)
+    env.sleep_review.run(day=today, start=fresh_start, cutoff=cutoff, use_model=True)
 
     with env.workspace.connection() as db:
         cooldowns = {
             r["term"]: dict(r)
             for r in db.execute("SELECT * FROM sleep_query_cooldowns").fetchall()
         }
-        assert {"quantum", "hype"} <= set(cooldowns.keys())
+        # 冷却词带方向版本前缀（version_of(direction,domain):term）
+        assert any(key.endswith(":quantum") for key in cooldowns)
+        assert any(key.endswith(":hype") for key in cooldowns)
         spawned_rows = db.execute("SELECT query FROM sleep_review_queries WHERE run_day=?", (today,)).fetchall()
         assert spawned_rows == []
         today_run = json.loads(
@@ -1439,7 +1496,7 @@ def test_09_roi_cooldown_multichannel_and_no_llm_graceful_degradation(tmp_path: 
             rating="high_value",
             reason="降级测试",
         )
-        env.sleep_review.run(day=degraded_day, start=start_d, cutoff=cutoff_d)
+        env.sleep_review.run(day=degraded_day, start=start_d, cutoff=cutoff_d, use_model=True)
 
         with env.workspace.connection() as db:
             row = db.execute(
@@ -1477,16 +1534,33 @@ def test_10_whitebox_preferences_and_409_optimistic_lock(tmp_path: Path) -> None
         concepts=["tensor-parallel"],
     )
     env.briefing.submit_feedback(cluster_id, verdict="too_shallow")
+    # P1 新协议：睡梦增量以 contributions 携带真实反馈票 ID（可溯源、可整条失效）
+    with env.workspace.connection() as db:
+        fb_id = db.execute(
+            "SELECT id FROM feedback_records WHERE article_key=? AND actor='user' AND revoked_at IS NULL",
+            ("https://example-infra.org/overview",),
+        ).fetchone()[0]
+    sleep_day = datetime.now(timezone.utc).date().isoformat()
     sleep_state = env.taste.consolidate_from_sleep(
-        sleep_day="2026-12-01",
+        sleep_day=sleep_day,
         reviewed_articles=[],
-        taste_updates={
-            "prefer_concepts": ["sleep-term"],
-            "depth_adjustments": [{"topic": "光互连", "delta": 0.4, "reason": "睡梦抬高"}],
-            "editorial_rules": [
-                {"polarity": "prefer", "text": "睡梦临时条款：待撤销测试", "evidence": "睡梦测试"}
-            ],
-        },
+        taste_updates={"contributions": [
+            {
+                "kind": "concept", "term": "sleep-term", "polarity": "prefer",
+                "domain": "AI算力", "direction_id": "", "day": sleep_day,
+                "feedback_ids": [fb_id], "reason": "睡梦测试",
+            },
+            {
+                "kind": "rule", "polarity": "prefer", "text": "睡梦临时条款：待撤销测试",
+                "domain": "AI算力", "direction_id": "", "day": sleep_day,
+                "feedback_ids": [fb_id], "evidence": "睡梦测试",
+            },
+            {
+                "kind": "depth", "delta": 0.4, "reason": "睡梦抬高",
+                "domain": "光互连", "direction_id": "", "day": sleep_day,
+                "feedback_ids": [fb_id],
+            },
+        ]},
         searches_spawned=[],
         source_signals={"proven_hosts": [], "noisy_hosts": []},
     )
@@ -1819,10 +1893,18 @@ def test_signal_depth_feedback_preserves_value_before_and_after_replay(tmp_path:
     env.briefing.submit_feedback(cluster_id, verdict="high_value")
     env.briefing.submit_feedback(cluster_id, verdict="too_shallow")
     env.briefing.submit_feedback(cluster_id, verdict="too_shallow")
-    assert env.usage.get_reading_evaluation("signal_cluster", cluster_id)["rating"] == "high_value"
+    # 五态互斥统一行：深度票回写可见评价（medium_value + 理由「太浅」），跨页可回显不再丢行
+    depth_eval = env.usage.get_reading_evaluation("signal_cluster", cluster_id)
+    assert depth_eval is not None
+    assert depth_eval["rating"] == "medium_value"
+    assert depth_eval["reason"] == "太浅"
     for state in (env.taste.current(), env.taste.evolve_if_due(force=True, use_model=False)):
-        assert state["concept_weights"]["kv-cache"]["pos"] == pytest.approx(1.5)
+        assert "kv-cache" not in state["concept_weights"]
         assert state["signal_type_weights"]["benchmark"]["neg"] == pytest.approx(0.4)
         assert state["topics"][0]["depth_floor"] == pytest.approx(1.5)
-    env.briefing.submit_feedback(cluster_id, verdict="medium_value")
-    assert env.taste.evolve_if_due(force=True, use_model=False)["topics"][0]["depth_floor"] == pytest.approx(1.5)
+    env.briefing.submit_feedback(cluster_id, verdict="useful")
+    for state in (env.taste.current(), env.taste.evolve_if_due(force=True, use_model=False)):
+        assert state["concept_weights"]["kv-cache"]["pos"] == pytest.approx(0.6)
+        assert state["signal_type_weights"]["benchmark"]["pos"] == pytest.approx(0.4)
+        assert state["signal_type_weights"]["benchmark"]["neg"] == pytest.approx(0.0)
+        assert state["topics"][0]["depth_floor"] == pytest.approx(1.0)
