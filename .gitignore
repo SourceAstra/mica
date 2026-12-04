@@ -9,6 +9,7 @@ data/
 /data-*/
 /workspace-data/
 /.data/
+/data_bak/
 library-exports/
 *.sqlite
 *.sqlite-shm
@@ -41,6 +42,10 @@ frontend/build.prev-*/
 # ---- 跨平台安装包构建产物 ----
 /dist/
 *.spec
+backend/build/
+backend/mica/**/*.c
+backend/mica/**/*.pyd
+backend/mica/**/*.so
 
 # ---- 本地个人资料，不入库 ----
 /*.pptx
@@ -61,3 +66,23 @@ docs/screenshots/12-studio-448g-ppt.png
 docs/screenshots/13-studio-448g-publish.png
 docs/screenshots/14-mcp-and-privacy.png
 docs/screenshots/15-model-routing-budget.png
+
+# ---- 内部设计/营销文档，永不入库（保留本地） ----
+/docs/Mica_设计文档.md
+/docs/Mica_V4.5_Final_Design.md
+/docs/Mica_V4.5_Final_Illustrated.html
+/docs/UI_Implementation_Guide.md
+/docs/github-launch.md
+/docs/mica_*_design.md
+/docs/modules/
+/docs/engineering/
+/docs/prototype/
+/docs/assets/
+/docs/v5/
+/docs/Figure_Gallery.html
+/docs/Figure_Overview.jpg
+/docs/figure_index.json
+/docs/Today_Preview.html
+/docs/Today_Implementation_Preview.png
+/docs/手机.txt
+/20261203204317_66_1.jpg
