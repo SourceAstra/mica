@@ -86,18 +86,27 @@ STRAY_PY="$(find "$EXPORT_DIR/backend" -name '*.py' | grep -Ev '/(mica/__init__|
 if [[ -n "$STRAY_PY" ]]; then
     printf '防呆失败: backend 下出现非白名单 .py:\n%s\n' "$STRAY_PY" >&2; FAIL=1
 fi
-STRAY_TOML="$(find "$EXPORT_DIR/backend" -name '*.toml' || true)"
+STRAY_TOML="$(find "$EXPORT_DIR/backend/mica" -name '*.toml' 2>/dev/null || true)"
 if [[ -n "$STRAY_TOML" ]]; then
-    printf '防呆失败: backend 下出现 .toml（提示词/目录资产不得出仓）:\n%s\n' "$STRAY_TOML" >&2; FAIL=1
+    printf '防呆失败: backend/mica 下出现 .toml（提示词/目录资产不得出仓，pyproject.toml 除外）:\n%s\n' "$STRAY_TOML" >&2; FAIL=1
 fi
 for banned in build_cython.py tests .github deploy.sh publish_public.sh; do
     if [[ -e "$EXPORT_DIR/$banned" ]]; then
         printf '防呆失败: 公开树不应包含 %s\n' "$banned" >&2; FAIL=1
     fi
 done
-NATIVE_COUNT="$(find "$EXPORT_DIR/backend" \( -name '*.pyd' -o -name '*.so' \) | wc -l)"
-if [[ "$NATIVE_COUNT" -lt 50 ]]; then
-    printf '防呆失败: 注入的原生二进制数量异常 (%s < 50)\n' "$NATIVE_COUNT" >&2; FAIL=1
+if [[ -n "$WIN32_ZIP" ]]; then
+    NATIVE_COUNT="$(find "$EXPORT_DIR/backend" \( -name '*.pyd' -o -name '*.so' \) | wc -l)"
+    if [[ "$NATIVE_COUNT" -lt 50 ]]; then
+        printf '防呆失败: 注入的原生二进制数量异常 (%s < 50)\n' "$NATIVE_COUNT" >&2; FAIL=1
+    fi
+else
+    NATIVE_COUNT=0
+    if [[ "$DRY_RUN" == true ]]; then
+        printf '（dry-run 未注入二进制，原生文件计数校验跳过）\n'
+    else
+        printf '防呆失败: 非 dry-run 必须注入 win32 二进制包\n' >&2; FAIL=1
+    fi
 fi
 [[ "$FAIL" == 0 ]] || exit 1
 
