@@ -15,7 +15,7 @@ type TasteContext = {
 
 export type ExternalReadingReport = { markdown: string; updated_at: string };
 
-/** 复制提示词兜底文案（与后端 reader_prompts.toml [gemini] 内置层逐字一致；仅防接口未下发/旧后端）。 */
+/** 复制提示词兜底文案（与后端内置常量 reader_prompts_builtin 的 gemini 组逐字一致；仅防接口未下发/旧后端）。 */
 export const DEFAULT_GEMINI_PROMPT: Required<GeminiPromptTemplate> = {
   web_opening: "请只根据当前标签页的原文，用 Markdown 做技术伴读。",
   pdf_opening: "请依据当前共享的 PDF 原文标签页或本轮添加的 PDF 文件，通读全文，用 Markdown 做技术伴读。",
@@ -60,7 +60,7 @@ export function GeminiReading({
   onOpenSource: () => void;
   privateSource: boolean;
   language: string;
-  /** 后端 reader_prompts.toml [gemini] 下发的提示词模板；缺键回落内置兜底文案。 */
+  /** 后端内置提示词配置 [gemini] 下发的提示词模板；缺键回落内置兜底文案。 */
   promptTemplate?: GeminiPromptTemplate;
   onReportChange: (report: ExternalReadingReport | null, revision: string) => void;
   onSaveNote: () => void;
@@ -82,7 +82,7 @@ export function GeminiReading({
   }, [editing, report]);
 
   const isPdf = attachment.kind === "pdf";
-  // 提示词模板来自后端配置（reader_prompts.toml [gemini]），兜底文案与内置层逐字一致。
+  // 提示词模板来自后端内置配置（reader_prompts_builtin 的 gemini 组），兜底文案与内置层逐字一致。
   const t = { ...DEFAULT_GEMINI_PROMPT, ...Object.fromEntries(Object.entries(promptTemplate || {}).filter(([, v]) => typeof v === "string" && v)) };
   const prompt = [
     isPdf ? t.pdf_opening : t.web_opening,

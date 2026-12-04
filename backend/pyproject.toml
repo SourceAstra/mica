@@ -24,8 +24,6 @@ where = ["."]
 [tool.setuptools.package-data]
 mica = [
   "knowledge/catalog.d/*.toml",
-  "knowledge/research_topics.toml",
-  "knowledge/reader_prompts.toml",
   "*.pyd",
   "*.so",
   "api/*.pyd",

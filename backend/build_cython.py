@@ -191,11 +191,28 @@ def _assemble_and_verify(
 
     catalog_dir = dst_pkg / "knowledge" / "catalog.d"
     assert catalog_dir.is_dir() and any(catalog_dir.glob("*.toml")), f"缺少静态资产目录: {catalog_dir}"
-    topics_file = dst_pkg / "knowledge" / "research_topics.toml"
-    assert topics_file.is_file(), f"缺少静态资产文件: {topics_file}"
+
+    # 提示词与检索式随代码编译分发，不得以明文资产落进产物（catalog.d 是源目录配置，随包分发）。
+    stray_toml = [
+        p.relative_to(dst_pkg).as_posix()
+        for p in dst_pkg.rglob("*.toml")
+        if p.parent != catalog_dir
+    ]
+    assert not stray_toml, f"校验失败，产物含不应分发的明文资产: {stray_toml[:5]}"
+
+
+def _harden_streams() -> None:
+    """Windows 管道/CI 下 stdout 是 cp1252，中文消息会抛 UnicodeEncodeError 让成功的构建以非零退出。
+
+    统一降级为替换符：日志编码问题绝不能改变构建结果。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
 
 
 def main(argv: list[str] | None = None) -> int:
+    _harden_streams()
     parser = argparse.ArgumentParser(description="使用 Cython 编译保护 Mica 后端模块")
     parser.add_argument("--src", required=True, help="源 backend 目录（含 pyproject.toml 与 mica/）")
     parser.add_argument("--dst", required=True, help="输出目标 app/backend 目录")

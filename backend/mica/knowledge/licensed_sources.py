@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-import tomllib
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Callable, Protocol
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
@@ -199,22 +197,73 @@ def research_topic(value: str) -> str:
     return topic
 
 
+# 各领域在授权题录数据库（Scopus / Web of Science / IEEE Xplore）使用的默认检索式。
+# 随代码编译分发（原为明文 research_topics.toml），不进发行包与公开仓。
+RESEARCH_TOPICS: dict[str, str] = {
+    "ml_research": "representation learning OR statistical learning",
+    "llm_systems": "large language model inference OR KV cache OR inference serving",
+    "systems_cloud": "distributed systems OR cloud native OR storage system",
+    "network_interconnect": "data center network OR congestion control OR RDMA",
+    "security": "systems security OR privacy engineering",
+    "computer_vision": "computer vision OR image segmentation OR 3D reconstruction",
+    "nlp": "computational linguistics OR natural language processing",
+    "agents_planning": "multi-agent systems OR automated planning OR reinforcement learning",
+    "software_eng": "empirical software engineering OR software testing",
+    "info_retrieval": "information retrieval OR recommender systems",
+    "programming_langs": "program analysis OR compiler optimization OR type systems",
+    "chips_packaging": "advanced packaging OR chiplet integration OR hybrid bonding",
+    "signal_comm": "signal processing OR wireless communications",
+    "physics_astronomy": "condensed matter physics OR observational astronomy",
+    "mathematics": "algebraic geometry OR applied mathematics",
+    "chem_materials": "materials characterization OR heterogeneous catalysis",
+    "earth_environment": "earth system science OR climate change OR geophysics",
+    "quant_computing": "quantum computing OR quantum error correction",
+    "statistics_ds": "statistical inference OR high-dimensional statistics",
+    "optics_photonics": "integrated photonics OR optical imaging",
+    "clinical_medicine": "clinical trial OR systematic review OR clinical practice guideline",
+    "bio_life": "biomedical research OR molecular biology",
+    "neuro_cognitive": "cognitive neuroscience OR neural circuits",
+    "bioinformatics": "computational genomics OR bioinformatics",
+    "robotics_embodied": "robot learning OR robotic manipulation OR autonomous navigation",
+    "energy_storage": "solid-state batteries OR electrochemical energy storage",
+    "control_automation": "robust control OR system identification OR automation",
+    "econ_macro": "macroeconomics OR monetary policy",
+    "investing_quant": "asset pricing OR financial econometrics",
+    "econometrics": "causal inference OR panel data econometrics",
+    "operations_research": "stochastic optimization OR operations research",
+    "law_regulation": "comparative regulation OR regulatory enforcement",
+    "tech_policy_ai": "AI governance OR algorithmic accountability",
+    "product_design": "human-computer interaction OR user experience evaluation",
+    "humanities_society": "social stratification OR social history",
+    "culture_public": "cultural studies OR public administration",
+    "agriculture_food": "agricultural systems OR food science",
+    "tech_society": "science and technology studies OR educational technology",
+}
+
+# IEEE Xplore 适配器覆盖的领域；不在其中的领域不提供该适配器。
+IEEE_XPLORE_DOMAINS: frozenset[str] = frozenset({
+    "ml_research", "llm_systems", "systems_cloud", "network_interconnect", "security",
+    "computer_vision", "nlp", "agents_planning", "software_eng", "info_retrieval",
+    "programming_langs", "chips_packaging", "signal_comm", "quant_computing", "statistics_ds",
+    "optics_photonics", "bioinformatics", "robotics_embodied", "energy_storage", "control_automation",
+    "product_design",
+})
+
+
 def topic_presets(domains: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    data = tomllib.loads(Path(__file__).with_name("research_topics.toml").read_text(encoding="utf-8"))
-    ieee_domains = set(data["ieee"]["domains"])
     return [
         {
             "id": domain["id"],
             "domain": domain["name"],
             "aliases": domain["aliases"],
             "category": domain["parent_label"],
-            "topic": data["topics"][domain["id"]],
+            "topic": RESEARCH_TOPICS[domain["id"]],
             "adapters": [
                 adapter for adapter in PROVIDERS
-                if adapter != "ieee_xplore" or domain["id"] in ieee_domains
+                if adapter != "ieee_xplore" or domain["id"] in IEEE_XPLORE_DOMAINS
             ],
         }
-        for domain in domains if domain["id"] in data["topics"]
+        for domain in domains if domain["id"] in RESEARCH_TOPICS
     ]
 
 

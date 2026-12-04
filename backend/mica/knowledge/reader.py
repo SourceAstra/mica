@@ -1,7 +1,7 @@
 """智库文档 AI 深度伴读服务：面向工程师对英文论文/原始资料/知识页做技术细节拆解、通俗解读与追问。
 
-提示词（system_prompt 与追问预设）来自 reader_prompts.toml 双层配置，
-工作区根放同名文件即可覆盖，保存即热生效；详见 reader_prompts.py。
+提示词（system_prompt 与追问预设）来自 reader_prompts 双层配置（内置常量 +
+工作区根 reader_prompts.toml 覆盖层），放同名文件即可覆盖，保存即热生效；详见 reader_prompts.py。
 """
 
 from __future__ import annotations
@@ -123,11 +123,11 @@ class DocumentReaderService:
         }
 
     def _prompts(self) -> dict[str, Any]:
-        """加载双层提示词配置（内置 + 工作区根 reader_prompts.toml，热生效）。"""
+        """加载双层提示词配置（内置常量 + 工作区根 reader_prompts.toml 覆盖层，覆盖文件热生效）。"""
         return prompts_for(self.workspace)
 
     def list_presets(self) -> list[dict[str, Any]]:
-        """追问预设清单（供前端渲染按钮，顺序即配置文件顺序）。"""
+        """追问预设清单（供前端渲染按钮，顺序即内置配置顺序，用户新增的预设追加在后）。"""
         return [
             {"id": pid, "label": p["label"], "followup": p["followup"]}
             for pid, p in self._prompts()["presets"].items()

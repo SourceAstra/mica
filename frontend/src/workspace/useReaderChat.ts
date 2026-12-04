@@ -4,7 +4,7 @@ import type { ModelPoolEntry, ModelPoolResponse, ReaderChatMessage } from "./typ
 
 export type ReaderPreset = { id: string; label: string; followup?: boolean };
 
-/** 伴读工作台的追问预设（内置默认，接口下发 reader_prompts.toml 配置后覆盖）。 */
+/** 伴读工作台的追问预设（内置默认，接口下发后端内置提示词配置后覆盖）。 */
 export const READER_FOLLOWUP_PRESETS: ReaderPreset[] = [
   { id: "plain_language", label: "大白话讲透" },
   { id: "formulas_metrics", label: "拆解参数与细节" },

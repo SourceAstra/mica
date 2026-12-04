@@ -1,4 +1,4 @@
-"""技术伴读提示词配置：双层合并语义、fail-soft、热重载与占位符渲染。"""
+"""技术伴读提示词配置：内置常量、双层合并语义、fail-soft、热重载与占位符渲染。"""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ if str(_BACKEND_ROOT) not in sys.path:
 
 from mica.knowledge import reader_prompts
 from mica.knowledge.reader_prompts import (
-    BUILTIN_PATH,
     load_reader_prompts,
     render_prompt,
     render_system_prompt,
@@ -48,7 +47,13 @@ def _write_user(tmp_path: Path, body: str) -> Path:
 
 
 def test_builtin_prompts_complete_and_valid() -> None:
-    assert BUILTIN_PATH.is_file(), "内置提示词配置缺失"
+    """内置层是随代码编译分发的常量：四组齐全，且经校验后零丢失（改坏常量会在这里暴露）。"""
+    raw = reader_prompts.BUILTIN_PROMPTS
+    validated = reader_prompts._validate_layer(raw, "builtin", "builtin")
+    assert validated["system_prompt"], "内置 system_prompt 缺失或非法"
+    assert set(validated["presets"]) == set(raw["presets"]), "内置预设经校验后有丢失"
+    assert set(validated["report"]) == set(raw["report"]) == set(reader_prompts.REPORT_KEYS)
+    assert set(validated["gemini"]) == set(raw["gemini"]) == set(reader_prompts.GEMINI_KEYS)
     cfg = load_reader_prompts()
     assert cfg["system_prompt"].strip()
     assert "{context_block}" in cfg["system_prompt"], "system_prompt 缺少 {context_block} 占位符"
@@ -58,6 +63,13 @@ def test_builtin_prompts_complete_and_valid() -> None:
     assert cfg["presets"]["plain_language"]["followup"] is True
     for p in cfg["presets"].values():
         assert p["label"].strip() and p["instruction"].strip()
+
+
+def test_builtin_assets_not_shipped_as_plaintext_files() -> None:
+    """内置提示词与检索式随代码编译分发：包目录内不得再出现明文 TOML 资产。"""
+    knowledge_dir = Path(reader_prompts.__file__).resolve().parent
+    assert not (knowledge_dir / "reader_prompts.toml").exists(), "内置提示词不应以明文文件随包分发"
+    assert not (knowledge_dir / "research_topics.toml").exists(), "检索式不应以明文文件随包分发"
 
 
 def test_builtin_render_renders_all_placeholders() -> None:
@@ -224,8 +236,8 @@ def test_builtin_gemini_prompt_template() -> None:
     assert g["verdict_ask"].startswith("请给出：质量等级 A/B/C/D") and g["verdict_ask"].endswith("区分 [原文明示] 与 [推断]。")
 
 
-def test_gemini_toml_matches_frontend_fallback() -> None:
-    """跨语言一致性守卫：TOML 内置层须与前端 DEFAULT_GEMINI_PROMPT 兜底逐字一致，防两份文案漂移。"""
+def test_gemini_builtin_matches_frontend_fallback() -> None:
+    """跨语言一致性守卫：内置层常量须与前端 DEFAULT_GEMINI_PROMPT 兜底逐字一致，防两份文案漂移。"""
     tsx = _BACKEND_ROOT.parent / "frontend" / "src" / "workspace" / "GeminiReading.tsx"
     if not tsx.is_file():
         pytest.skip("前端源码不在同仓检出中")
@@ -240,7 +252,7 @@ def test_gemini_toml_matches_frontend_fallback() -> None:
     assert len(frontend) >= 17, f"前端兜底键数异常: {len(frontend)}"
     cfg = load_reader_prompts()["gemini"]
     for key, value in frontend.items():
-        assert cfg.get(key) == value, f"gemini.{key} 与前端兜底不一致（TOML 与 DEFAULT_GEMINI_PROMPT 须同步修改）"
+        assert cfg.get(key) == value, f"gemini.{key} 与前端兜底不一致（内置常量与 DEFAULT_GEMINI_PROMPT 须同步修改）"
 
 
 def test_user_layer_overrides_gemini_keys(tmp_path: Path) -> None:
