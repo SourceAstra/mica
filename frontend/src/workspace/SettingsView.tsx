@@ -26,8 +26,12 @@ type NotebookLMConnection = {
   hint: string;
   steps: NotebookLMStep[];
 };
+import { ChannelsSettings } from "../channels/ChannelsSettings";
 import { CleanupPanel } from "./CleanupPanel";
+import { AboutSettings } from "./AboutSettings";
 import { DiscoverySettings } from "./DiscoverySettings";
+import { PushPolicySettings } from "../channels/PushPolicySettings";
+import { RemoteOpsSettings } from "../channels/RemoteOpsSettings";
 import { DomainPolicySettings, type DomainPolicySection } from "./DomainPolicySettings";
 import { ModelSettings } from "./ModelSettings";
 import { OutputLanguageSettings } from "./OutputLanguageSettings";
@@ -35,10 +39,7 @@ import { settingsTabs } from "./routes";
 import { SettingsNavigation } from "./SettingsLayout";
 import { WorkerSettings } from "./WorkerSettings";
 import type { DiscoverySettingsTab, ModelSettingsTab, SettingsSubtab, SettingsTab } from "./routes";
-import type {
-  DeliveryChannel,
-  DiscoveryQuerySuggestion,
-} from "./types";
+import type { DiscoveryQuerySuggestion } from "./types";
 import { Empty, StatusPill, Tabs, WorkspacePageHeader } from "./ui";
 import "./pages.css";
 import "./settings.css";
@@ -52,6 +53,13 @@ const studioTabs = [
 const storageTabs = [
   { id: "cleanup", label: "清理" },
   { id: "backups", label: "备份" },
+] as const;
+
+// 「私有访问」暂不对外：后端保留，仅前端入口隐藏。
+const deliveryTabs = [
+  { id: "im", label: "即时通信" },
+  { id: "push", label: "主动推送" },
+  { id: "ops", label: "远程运维" },
 ] as const;
 
 const autonomyOptions = [
@@ -98,26 +106,11 @@ export function SettingsView({
   const [studioTab, setStudioTab] = useState<(typeof studioTabs)[number]["id"]>("ppt");
   const [promptsTab, setPromptsTab] = useState<DomainPolicySection>("keywords");
   const [storageTab, setStorageTab] = useState<(typeof storageTabs)[number]["id"]>("cleanup");
+  const [deliveryTab, setDeliveryTab] = useState<(typeof deliveryTabs)[number]["id"]>("im");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [loadedOtherTabs, setLoadedOtherTabs] = useState(false);
-
-  // 送达渠道与规则
-  const [channels, setChannels] = useState<DeliveryChannel[]>([]);
-  const [rules, setRules] = useState({
-    t0_daily_cap: 2,
-    t1_daily_cap: 5,
-    quiet_start: "22:00",
-    quiet_end: "08:00",
-  });
-  const [chName, setChName] = useState("");
-  const [chAdapter, setChAdapter] = useState<DeliveryChannel["adapter"]>("webhook");
-  const [chTemplate, setChTemplate] = useState<DeliveryChannel["template"]>("feishu");
-  const [chUrl, setChUrl] = useState("");
-  const [chSmtpHost, setChSmtpHost] = useState("");
-  const [chSmtpTo, setChSmtpTo] = useState("");
-  const [previewJson, setPreviewJson] = useState("");
 
   // 自治模式
   const [autonomyMode, setAutonomyMode] = useState<"auto_default" | "manual_strict">(
@@ -171,8 +164,6 @@ export function SettingsView({
   const loadAll = () => {
     setError("");
     Promise.all([
-      api<{ channels: DeliveryChannel[] }>("/delivery/channels"),
-      api<{ rules: typeof rules }>("/delivery/rules"),
       api<{ value: { mode: "auto_default" | "manual_strict" } }>("/autonomy"),
       api<{ logs: typeof autoLogs }>("/autonomy/logs"),
       api<NonNullable<typeof storage>>("/storage/usage"),
@@ -181,9 +172,7 @@ export function SettingsView({
       api<{ profile: NonNullable<typeof creatorProfile> }>("/creator/profile").catch(() => null),
       api<{ backups: typeof backups }>("/storage/backups"),
     ])
-      .then(([ch, dr, au, al, st, sc, wx, cpr, bk]) => {
-        setChannels(ch.channels);
-        setRules(dr.rules);
+      .then(([au, al, st, sc, wx, cpr, bk]) => {
         setAutonomyMode(au.value.mode);
         setAutoLogs(al.logs);
         setStorage(st);
@@ -666,222 +655,17 @@ export function SettingsView({
 
       {tab === "delivery" && (
         <div className="workspace-stack">
-          <form
-            className="settings-panel workspace-form"
-            onSubmit={async (e) => {
-              e.preventDefault();
-              await api("/delivery/channels", {
-                method: "POST",
-                body: JSON.stringify({
-                  name: chName,
-                  adapter: chAdapter,
-                  template: chTemplate,
-                  config:
-                    chAdapter === "webhook"
-                      ? { url: chUrl }
-                      : chAdapter === "smtp"
-                        ? { host: chSmtpHost, to_email: chSmtpTo, port: 465 }
-                        : {},
-                }),
-              });
-              setChName("");
-              setChUrl("");
-              loadAll();
-            }}
-          >
-            <h2>新增分级送达渠道</h2>
-            <div className="workspace-two">
-              <label>
-                渠道名称
-                <input
-                  required
-                  value={chName}
-                  onChange={(e) => setChName(e.target.value)}
-                  placeholder="如：飞书技术通知"
-                />
-              </label>
-              <label>
-                渠道类型
-                <select
-                  value={chAdapter}
-                  onChange={(e) =>
-                    setChAdapter(e.target.value as DeliveryChannel["adapter"])
-                  }
-                >
-                  <option value="webhook">通用 Webhook（飞书/企微/钉钉/Slack）</option>
-                  <option value="smtp">SMTP 邮件</option>
-                  <option value="private_rss">私有只读 RSS</option>
-                  <option value="daily_markdown">每日 Markdown 文件</option>
-                </select>
-              </label>
-            </div>
-            {chAdapter === "webhook" && (
-              <div className="workspace-two">
-                <label>
-                  模板
-                  <select
-                    value={chTemplate}
-                    onChange={(e) =>
-                      setChTemplate(e.target.value as DeliveryChannel["template"])
-                    }
-                  >
-                    <option value="feishu">飞书</option>
-                    <option value="wecom">企业微信</option>
-                    <option value="dingtalk">钉钉</option>
-                    <option value="slack">Slack</option>
-                    <option value="generic">通用 JSON</option>
-                  </select>
-                </label>
-                <label>
-                  HTTPS Webhook URL
-                  <input
-                    required
-                    value={chUrl}
-                    onChange={(e) => setChUrl(e.target.value)}
-                    placeholder="https://..."
-                  />
-                </label>
-              </div>
-            )}
-            {chAdapter === "smtp" && (
-              <div className="workspace-two">
-                <label>
-                  SMTP Host
-                  <input
-                    required
-                    value={chSmtpHost}
-                    onChange={(e) => setChSmtpHost(e.target.value)}
-                  />
-                </label>
-                <label>
-                  收件邮箱
-                  <input
-                    required
-                    value={chSmtpTo}
-                    onChange={(e) => setChSmtpTo(e.target.value)}
-                  />
-                </label>
-              </div>
-            )}
-            <div className="workspace-actions">
-              <button className="workspace-primary">添加渠道</button>
-            </div>
-          </form>
-
-          <section className="settings-panel workspace-form">
-            <h2>已配置渠道</h2>
-            {channels.length ? (
-              channels.map((ch) => (
-                <div key={ch.id} className="workspace-row">
-                  <span className="workspace-fill">
-                    <b>
-                      {ch.name} ({ch.adapter}
-                      {ch.adapter === "webhook" ? `/${ch.template}` : ""})
-                    </b>
-                    <small>
-                      隐私：{ch.privacy}
-                      {ch.token ? ` · RSS 地址: /api/v1/delivery/rss/${ch.token}` : ""}
-                    </small>
-                  </span>
-                  <button
-                    className="workspace-btn"
-                    onClick={async () => {
-                      const r = await api<{ state: string; detail: string }>(
-                        `/delivery/channels/${ch.id}/test`,
-                        { method: "POST", body: JSON.stringify({}) },
-                      );
-                      setNotice(`测试结果 (${r.state})：${r.detail}`);
-                    }}
-                  >
-                    测试发送
-                  </button>
-                  <button
-                    className="workspace-btn"
-                    onClick={async () => {
-                      await api(`/delivery/channels/${ch.id}`, { method: "DELETE" });
-                      loadAll();
-                    }}
-                  >
-                    删除
-                  </button>
-                </div>
-              ))
-            ) : (
-              <Empty>尚未配置外部送达渠道；今日精选与 T3 按需浏览仍在本机工作区可用。</Empty>
-            )}
-          </section>
-
-          <section className="settings-panel workspace-form">
-            <h2>T0/T1 上限与安静时段</h2>
-            <div className="settings-fields">
-              <label>
-                T0 每日上限
-                <input
-                  type="number"
-                  min={0}
-                  max={10}
-                  value={rules.t0_daily_cap}
-                  onChange={(e) =>
-                    setRules({ ...rules, t0_daily_cap: Number(e.target.value) })
-                  }
-                />
-              </label>
-              <label>
-                T1 每日上限
-                <input type="number" min={1} max={20} value={rules.t1_daily_cap}
-                  onChange={(e) => setRules({ ...rules, t1_daily_cap: Number(e.target.value) })} />
-              </label>
-              <label>
-                安静开始
-                <input
-                  value={rules.quiet_start}
-                  onChange={(e) =>
-                    setRules({ ...rules, quiet_start: e.target.value })
-                  }
-                />
-              </label>
-              <label>
-                安静结束
-                <input
-                  value={rules.quiet_end}
-                  onChange={(e) => setRules({ ...rules, quiet_end: e.target.value })}
-                />
-              </label>
-            </div>
-            <div className="workspace-actions">
-              <button
-                className="workspace-primary"
-                onClick={async () => {
-                  await api("/delivery/rules", {
-                    method: "PUT",
-                    body: JSON.stringify(rules),
-                  });
-                  setNotice("送达规则与安静时段已更新。");
-                }}
-              >
-                保存规则
-              </button>
-              <button
-                className="workspace-btn"
-                onClick={async () => {
-                  const res = await api("/delivery/preview?tier=T1");
-                  setPreviewJson(JSON.stringify(res, null, 2));
-                }}
-              >
-                预览 T1 日报
-              </button>
-              <button
-                className="workspace-btn"
-                onClick={async () => {
-                  const res = await api("/delivery/preview?tier=T2");
-                  setPreviewJson(JSON.stringify(res, null, 2));
-                }}
-              >
-                预览 T2 七段周报
-              </button>
-            </div>
-            {previewJson && <pre className="workspace-original">{previewJson}</pre>}
-          </section>
+          <Tabs
+            id="delivery-settings"
+            className="workspace-tabs-line settings-section-tabs"
+            active={deliveryTab}
+            items={deliveryTabs}
+            onChange={setDeliveryTab}
+            label="手机设置分区"
+          />
+          {deliveryTab === "im" && <ChannelsSettings />}
+          {deliveryTab === "push" && <PushPolicySettings />}
+          {deliveryTab === "ops" && <RemoteOpsSettings />}
         </div>
       )}
 
@@ -970,6 +754,7 @@ export function SettingsView({
         </div>
       )}
 
+      {tab === "about" && <AboutSettings />}
       {tab === "storage" && (
         <div className="workspace-stack">
           <Tabs

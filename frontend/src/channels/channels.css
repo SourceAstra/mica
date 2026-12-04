@@ -1,0 +1,144 @@
+.channel-switcher-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+
+.channel-switcher-bar .v5-segmented {
+  flex-wrap: wrap;
+}
+
+.channel-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.channel-tab-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--muted);
+  opacity: 0.5;
+}
+
+.channel-tab-dot.is-ok {
+  background: var(--v5-mica);
+  opacity: 1;
+}
+
+.channel-tab-dot.is-warn {
+  background: #d9822b;
+  opacity: 1;
+}
+
+.channel-tab-dot.is-danger {
+  background: #d94c4c;
+  opacity: 1;
+}
+
+.channel-caps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.channel-cap-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--field);
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.channel-qr-box {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--field);
+}
+
+.channel-qr-img {
+  width: 160px;
+  height: 160px;
+  padding: 8px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid var(--line);
+  flex: none;
+}
+
+.channel-qr-body {
+  display: grid;
+  gap: 8px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.channel-qr-body p {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.channel-qr-url details {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.channel-qr-url code {
+  display: block;
+  margin-top: 6px;
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+
+.channel-field-wide {
+  grid-column: 1 / -1;
+}
+
+.channel-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 24px;
+}
+
+.channel-rejected {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--field);
+}
+
+.channel-footer {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.channel-subsection {
+  display: grid;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.channel-subsection-title {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-weight: 600;
+}

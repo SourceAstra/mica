@@ -14,7 +14,6 @@ from typing import Any
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import BaseRoute, Mount, Route
@@ -34,7 +33,9 @@ from mica.api.sources import source_routes
 from mica.api.storage import storage_routes
 from mica.api.studio import studio_routes
 from mica.api.workspace import WORKSPACE_API, workspace_routes
+from mica.channels import ChannelHub, channel_routes
 from mica.knowledge.briefing import BriefingService
+from mica.remote import PrivateTcpBridge, RemoteAccessGuard, remote_routes
 from mica.knowledge.chat import ResearchChatService
 from mica.knowledge.connectors import ConnectorStore
 from mica.knowledge.deep_intel import DeepIntelService
@@ -85,33 +86,16 @@ class LocalWorkspaceAccess(BaseHTTPMiddleware):
     async def dispatch(
         self, request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
-        peer = request.client.host if request.client else ""
-        if peer not in ("127.0.0.1", "::1") or any(
-            header in request.headers
-            for header in (
-                "forwarded",
-                "x-forwarded-for",
-                "x-forwarded-host",
-                "x-forwarded-proto",
-                "x-real-ip",
-            )
-        ):
-            return JSONResponse(
-                {"ok": False, "error": "此工作区只允许本机访问"}, status_code=403
-            )
+        workspace = getattr(request.app.state, "workspace", None)
+        if workspace is not None:
+            blocked = await run_in_threadpool(RemoteAccessGuard.check_request, workspace, request)
+            if blocked is not None:
+                return JSONResponse(
+                    {"ok": False, "error": blocked[1]}, status_code=blocked[0]
+                )
 
         path = request.url.path
         is_api = path.startswith("/api/")
-        if is_api:
-            origin = request.headers.get("origin")
-            host = request.headers.get("host", "")
-            if (
-                origin is not None
-                and origin not in (f"http://{host}", f"https://{host}")
-            ) or (request.headers.get("sec-fetch-site") == "cross-site"):
-                return JSONResponse(
-                    {"ok": False, "error": "此请求需要来自当前工作区"}, status_code=403
-                )
 
         if path.startswith(f"{WORKSPACE_API}/") and path != f"{WORKSPACE_API}/health":
             setup = f"{WORKSPACE_API}/onboarding"
@@ -343,6 +327,16 @@ def create_app() -> Starlette:
         app.state.mcp = mcp
         app.state.upload_slot = asyncio.Semaphore(1)
 
+        local_port = int(os.environ.get("MICA_PORT", "8961") or "8961")
+        app.state.main_loop = asyncio.get_running_loop()
+        remote_bridge = PrivateTcpBridge(store, local_port=local_port)
+        channel_hub = ChannelHub(app.state)
+        await run_in_threadpool(channel_hub.open)
+        app.state.remote_bridge = remote_bridge
+        app.state.channel_hub = channel_hub
+        await remote_bridge.start()
+        channel_hub.start()
+
         app.state.worker_schedule_changed = asyncio.Event()
         schedulers = [
             asyncio.create_task(_scheduler_loop(profiles, name, tick, store, lambda: app.state.worker_schedule_changed))
@@ -355,6 +349,7 @@ def create_app() -> Starlette:
                 ("整理本机资料", lambda _: materials.process_pending()),
                 ("刷新问题探针", lambda _: questions.refresh_due()),
                 ("处理送达队列", lambda _: delivery.process_outbox(get_worker_settings(store)["value"]["delivery_background_batch_size"])),
+                ("手机主动推送", lambda _: channel_hub.run_push_tick()),
             )
         ]
         try:
@@ -362,6 +357,8 @@ def create_app() -> Starlette:
             yield
         finally:
             runlog.log("BOOT", "mica", "down", note="服务已停止")
+            await run_in_threadpool(channel_hub.stop)
+            await remote_bridge.stop()
             for scheduler in schedulers:
                 scheduler.cancel()
             with suppress(asyncio.CancelledError):
@@ -383,6 +380,8 @@ def create_app() -> Starlette:
         *pack_routes(),
         *storage_routes(),
         *mcp_routes(),
+        *remote_routes(),
+        *channel_routes(),
     ]
     if (frontend_dir / "index.html").is_file():
         routes.append(Mount("/", StaticFiles(directory=frontend_dir, html=True)))
@@ -395,7 +394,6 @@ def create_app() -> Starlette:
         exception_handlers={WorkspaceError: workspace_error},
     )
     app.add_middleware(LocalWorkspaceAccess)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
     return app
 
 

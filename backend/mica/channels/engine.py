@@ -1,0 +1,882 @@
+"""平台无关 IM 通道核心引擎：白名单、P01 隐私红线、语义视图构造、槽位交互与 Mica 知识服务编排。"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from mica.api.reading_reports import _fetch_web_text
+from mica.channels.control import ChannelController
+from mica.channels.intent import classify_intent
+from mica.channels.protocol import (
+    ActionResult,
+    BriefingHeaderView,
+    ChannelPlugin,
+    FeedNavView,
+    HelpView,
+    InboundAction,
+    InboundMessage,
+    InboxItemView,
+    ReadingReportView,
+    SignalCardView,
+)
+from mica.channels.store import ChannelStore
+from mica.knowledge.discovery_papers import DiscoveryPapers, has_pdf_attachment
+from mica.knowledge.reading_reports import ReadingSource
+from mica.knowledge.workspace import WorkspaceError, _now
+from mica.remote.config import get_remote_access_config, public_base_url
+
+LOGGER = logging.getLogger(__name__)
+
+VERDICT_LABELS: dict[str, str] = {
+    "high_value": "高价值",
+    "useful": "有用",
+    "known": "已知",
+    "too_shallow": "太浅",
+    "irrelevant": "已过滤",
+}
+
+_P01_RESTRICTED_INBOX_CATEGORIES = frozenset(
+    {"pending_review_item", "impact_notice", "disputed_knowledge"}
+)
+
+
+def _extract_pdf_sync(data: bytes) -> str:
+    from mica.api.workspace import _pdf_text_python
+
+    return _pdf_text_python(data)
+
+
+def _split_text(text: str, limit: int) -> list[str]:
+    clean = (text or "").strip()
+    if not clean:
+        return []
+    cap = max(400, limit)
+    if len(clean) <= cap:
+        return [clean]
+    chunks: list[str] = []
+    rest = clean
+    while len(rest) > cap:
+        cut = rest.rfind("\n", 0, cap)
+        if cut < cap // 2:
+            cut = cap
+        chunks.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip()
+    if rest:
+        chunks.append(rest)
+    return chunks
+
+
+class ChannelEngine:
+    def __init__(self, app_state: Any, store: ChannelStore, hub: Any):
+        self.state = app_state
+        self.store = store
+        self.hub = hub
+        self.control = ChannelController(app_state, store, hub)
+
+    def _remote_info(self) -> tuple[str, bool, dict[str, Any]]:
+        base_url = public_base_url(self.state.workspace)
+        remote_status = (
+            self.state.remote_bridge.status()
+            if hasattr(self.state, "remote_bridge")
+            else get_remote_access_config(self.state.workspace)
+        )
+        return base_url, bool(remote_status.get("enabled")), remote_status
+
+    def _active_domains(self) -> list[str]:
+        with self.state.workspace.connection() as db:
+            rows = db.execute(
+                "SELECT domain, COUNT(*) AS cnt FROM signal_clusters WHERE dismissed=0 GROUP BY domain ORDER BY cnt DESC LIMIT 6"
+            ).fetchall()
+        return [str(r["domain"]) for r in rows if r["domain"]]
+
+    def _hydrate_cluster(self, cluster_id: str) -> dict[str, Any] | None:
+        with self.state.workspace.connection() as db:
+            row = db.execute("SELECT * FROM signal_clusters WHERE id=?", (cluster_id,)).fetchone()
+            if row is None:
+                return None
+            hydrated = self.state.briefing._hydrate_clusters(db, [row])
+            return hydrated[0] if hydrated else None
+
+    def _prepare_candidate_source_sync(self, candidate_id: str) -> ReadingSource:
+        existing = self.state.reading_sources.captured_candidate(candidate_id)
+        if existing and existing.coverage == "full_text":
+            return existing
+        candidate = self.state.reading_sources.candidate(candidate_id)
+        text = ""
+        original_hash = ""
+        try:
+            if has_pdf_attachment(candidate.url):
+                papers = DiscoveryPapers(self.state.workspace)
+                papers.download(candidate_id)
+                paper = papers.read_download(candidate_id)
+                original_hash = paper.source_hash
+                text = self.state.reading_sources.extracted_pdf_text(original_hash) or _extract_pdf_sync(paper.data)
+            else:
+                text = _fetch_web_text(candidate)
+        except Exception:
+            if not candidate.excerpt:
+                raise
+        return self.state.reading_sources.capture(candidate, text, original_hash=original_hash)
+
+    @staticmethod
+    def is_authorized(cfg: dict[str, Any], *, chat_type: str, peer_id: str) -> bool:
+        if cfg.get("dm_only", True) and chat_type != "dm":
+            return False
+        allowed = cfg.get("allowed_peers") or []
+        return bool(peer_id and peer_id in allowed)
+
+    def resolve_target_peer(self, plugin: ChannelPlugin, peer_id: str | None = None) -> str:
+        cfg = self.store.get_public_config(plugin.manifest)
+        allowed = list(cfg.get("allowed_peers") or [])
+        if peer_id:
+            if peer_id not in allowed:
+                raise WorkspaceError(f"目标 {plugin.manifest.peer_label} 不在允许的私聊白名单内", 403)
+            return peer_id
+        if not allowed:
+            raise WorkspaceError(f"请先配置至少 1 个允许私聊的 {plugin.manifest.peer_label}", 422)
+        return str(allowed[0])
+
+    def _send_text_split(self, plugin: ChannelPlugin, peer_id: str, text: str, *, reply_to: str = "") -> str:
+        last_id = ""
+        chunks = _split_text(text, plugin.manifest.capabilities.max_text_len)
+        for idx, chunk in enumerate(chunks):
+            last_id = plugin.send_text(peer_id, chunk, reply_to=reply_to if idx == 0 else "")
+        return last_id
+
+    def _to_signal_view(
+        self,
+        sig: dict[str, Any],
+        *,
+        slot: int | None = None,
+        feedback_verdict: str | None = None,
+        kept_override: bool | None = None,
+    ) -> SignalCardView:
+        base_url, remote_enabled, _ = self._remote_info()
+        members = sig.get("members") or []
+        primary = members[0] if members else {}
+        verdict = (
+            feedback_verdict
+            if feedback_verdict is not None
+            else str(sig.get("user_verdict") or "")
+        )
+        kept = bool(sig.get("kept_item_id")) if kept_override is None else kept_override
+        return SignalCardView(
+            cluster_id=str(sig.get("id") or ""),
+            candidate_id=str(primary.get("candidate_id") or ""),
+            title=str(sig.get("title") or sig.get("id") or ""),
+            domain=str(sig.get("domain") or "未分类"),
+            topic_branch=str(sig.get("topic_branch") or "").strip(),
+            latest_day=str(sig.get("latest_seen_day") or sig.get("day") or "").strip(),
+            tier=str(sig.get("tier") or "T1"),
+            depth=int(sig.get("depth") or 1),
+            score=float(sig.get("score") or 0.0),
+            is_exploration=bool(sig.get("is_exploration")),
+            evidence_level=str(sig.get("evidence_level") or ""),
+            source_title=str(primary.get("source_title") or "").strip(),
+            source_url=str(primary.get("url") or "").strip(),
+            member_count=len(members),
+            core_claim=str(sig.get("core_claim") or "").strip(),
+            summary=str(sig.get("summary") or "").strip(),
+            metrics=[str(m).strip() for m in (sig.get("metrics") or []) if str(m).strip()],
+            core_result=str(sig.get("core_result") or "").strip(),
+            why_you=str(sig.get("why_you") or "").strip(),
+            matched_probes=[str(p).strip() for p in (sig.get("matched_probes") or []) if str(p).strip()],
+            conflict_summary=str(sig.get("conflict_summary") or "").strip(),
+            user_verdict=verdict,
+            kept=kept,
+            base_url=base_url,
+            remote_enabled=remote_enabled,
+            slot=slot,
+        )
+
+    def _to_inbox_view(
+        self,
+        item: dict[str, Any],
+        *,
+        slot: int | None = None,
+        snoozed: bool = False,
+    ) -> InboxItemView:
+        base_url, remote_enabled, _ = self._remote_info()
+        category = str(item.get("category") or "")
+        restricted = category in _P01_RESTRICTED_INBOX_CATEGORIES
+        return InboxItemView(
+            item_ref=str(item.get("item_ref") or ""),
+            category=category,
+            risk=str(item.get("risk") or "low").upper(),
+            restricted=restricted,
+            title="" if restricted else str(item.get("title") or item.get("item_ref") or ""),
+            what_to_decide="" if restricted else str(item.get("what_to_decide") or ""),
+            why_you="" if restricted else str(item.get("why_you") or ""),
+            snoozed=snoozed,
+            base_url=base_url,
+            remote_enabled=remote_enabled,
+            slot=slot,
+        )
+
+    def _build_help_view(self, plugin: ChannelPlugin) -> HelpView:
+        base_url, remote_enabled, remote_status = self._remote_info()
+        return HelpView(
+            channel_name=plugin.manifest.name,
+            peer_label=plugin.manifest.peer_label,
+            interactive_cards=plugin.manifest.capabilities.interactive_cards,
+            base_url=base_url,
+            remote_enabled=remote_enabled,
+            remote_state=str(remote_status.get("state") or "off"),
+        )
+
+    def send_test(self, plugin: ChannelPlugin, peer_id: str | None = None) -> dict[str, Any]:
+        target = self.resolve_target_peer(plugin, peer_id)
+        msg_id = plugin.render_and_send_help(target, self._build_help_view(plugin))
+        self.store.log_delivery(plugin.manifest.id, target, "test", ref_id=msg_id)
+        return {"ok": True, "channel_id": plugin.manifest.id, "peer_id": target, "message_id": msg_id}
+
+    def push_today(self, plugin: ChannelPlugin, peer_id: str | None = None) -> dict[str, Any]:
+        cfg = self.store.get_public_config(plugin.manifest)
+        target = self.resolve_target_peer(plugin, peer_id)
+        limit = max(1, min(10, int(cfg.get("briefing_card_limit", 5))))
+        self.send_feed_batch(plugin, target, scope="today", domain="", unrated_only=False, offset=0, limit=limit)
+        self.store.log_delivery(plugin.manifest.id, target, "push_today", ref_id=f"limit={limit}")
+        return {"ok": True, "channel_id": plugin.manifest.id, "peer_id": target, "limit": limit, "pushed_at": _now()}
+
+    def send_feed_batch(
+        self,
+        plugin: ChannelPlugin,
+        peer_id: str,
+        *,
+        scope: str = "today",
+        domain: str = "",
+        unrated_only: bool = False,
+        offset: int = 0,
+        limit: int = 5,
+    ) -> None:
+        base_url, remote_enabled, _ = self._remote_info()
+        domains = self._active_domains()
+        cid = plugin.manifest.id
+
+        if scope == "today":
+            briefing_data = self.state.briefing.today_briefing(domain=domain)
+            if offset == 0 and not unrated_only:
+                funnel = briefing_data.get("funnel") or {}
+                today_stats = briefing_data.get("today_stats") or {}
+                header_view = BriefingHeaderView(
+                    day=str(briefing_data.get("day") or ""),
+                    synthesis=str(briefing_data.get("synthesis") or "今日暂无跨源综述。"),
+                    domain_counts=dict(briefing_data.get("domain_counts") or {}),
+                    scanned_sources=int(funnel.get("scanned_sources") or 0),
+                    noise_filtered_pct=int(funnel.get("noise_filtered_pct") or 0),
+                    distilled_count=int(funnel.get("distilled_count") or 0),
+                    today_signal_count=int(today_stats.get("signal_count") or 0),
+                    base_url=base_url,
+                    remote_enabled=remote_enabled,
+                )
+                plugin.render_and_send_briefing(peer_id, header_view)
+            items = list(briefing_data.get("signals") or [])
+            if not items:
+                items = list(self.state.briefing.radar_clusters(domain=domain).get("clusters") or [])
+                scope = "radar"
+        else:
+            items = list(self.state.briefing.radar_clusters(domain=domain).get("clusters") or [])
+
+        if unrated_only:
+            items = [s for s in items if not s.get("user_verdict")]
+
+        total = len(items)
+        batch = items[offset : offset + limit]
+        if not batch:
+            tip = "当前筛选条件下没有更多信号卡片。" if offset > 0 else "当前筛选条件下暂无信号卡片。"
+            plugin.send_text(peer_id, tip)
+            plugin.render_and_send_nav(
+                peer_id,
+                FeedNavView(
+                    scope=scope,
+                    domain=domain,
+                    unrated_only=unrated_only,
+                    offset=0,
+                    shown=0,
+                    total=total,
+                    domains=domains,
+                    base_url=base_url,
+                    remote_enabled=remote_enabled,
+                ),
+            )
+            return
+
+        slots: list[dict[str, Any]] = []
+        for idx, sig in enumerate(batch, start=1):
+            view = self._to_signal_view(sig, slot=idx)
+            msg_id = plugin.render_and_send_signal(peer_id, view)
+            target_type = "candidate" if view.candidate_id else "signal_cluster"
+            target_id = view.candidate_id or view.cluster_id
+            if msg_id and target_id:
+                self.store.save_message_context(
+                    cid,
+                    message_id=msg_id,
+                    root_id=msg_id,
+                    peer_id=peer_id,
+                    target_type=target_type,
+                    target_id=target_id,
+                    visibility="public_source",
+                    title=view.title,
+                )
+            slots.append(
+                {
+                    "slot": idx,
+                    "kind": "signal",
+                    "cluster_id": view.cluster_id,
+                    "candidate_id": view.candidate_id,
+                    "target_type": target_type,
+                    "target_id": target_id,
+                    "visibility": "public_source",
+                    "title": view.title,
+                    "source_url": view.source_url,
+                }
+            )
+
+        self.store.save_peer_state(
+            cid,
+            peer_id,
+            {
+                "slots": slots,
+                "feed": {
+                    "scope": scope,
+                    "domain": domain,
+                    "unrated_only": unrated_only,
+                    "next_offset": offset + len(batch),
+                    "total": total,
+                },
+            },
+        )
+
+        plugin.render_and_send_nav(
+            peer_id,
+            FeedNavView(
+                scope=scope,
+                domain=domain,
+                unrated_only=unrated_only,
+                offset=offset,
+                shown=len(batch),
+                total=total,
+                domains=domains,
+                base_url=base_url,
+                remote_enabled=remote_enabled,
+            ),
+        )
+
+    def send_inbox(self, plugin: ChannelPlugin, peer_id: str) -> None:
+        res = self.state.inbox.list_items(limit=5)
+        items = res.get("items") or []
+        if not items:
+            plugin.send_text(peer_id, "待审收件箱当前为空。")
+            return
+        slots: list[dict[str, Any]] = []
+        for idx, item in enumerate(items, start=1):
+            view = self._to_inbox_view(item, slot=idx)
+            plugin.render_and_send_inbox(peer_id, view)
+            slots.append(
+                {
+                    "slot": idx,
+                    "kind": "inbox",
+                    "item_ref": view.item_ref,
+                    "restricted": view.restricted,
+                    "title": view.title or "受限本地待审事项",
+                }
+            )
+        self.store.save_peer_state(plugin.manifest.id, peer_id, {"slots": slots})
+
+    def _run_reading_job(
+        self,
+        plugin: ChannelPlugin,
+        peer_id: str,
+        cluster_id: str,
+        candidate_id: str,
+        *,
+        slot: int | None = None,
+    ) -> None:
+        try:
+            target_id = candidate_id
+            if not target_id and cluster_id:
+                sig = self._hydrate_cluster(cluster_id)
+                members = (sig or {}).get("members") or []
+                if members:
+                    target_id = str(members[0].get("candidate_id") or "")
+            if not target_id:
+                plugin.send_text(peer_id, "该条信号暂未关联可精读的公开原文。")
+                return
+
+            source = self._prepare_candidate_source_sync(target_id)
+            if source.visibility != "public_source":
+                plugin.send_text(peer_id, "依据 P01 隐私红线，私有资料禁止通过外部 IM 生成与外发精读。")
+                return
+            result = self.state.reading_reports.generate(source)
+            md = str(result.get("markdown") or "")
+            if result.get("status") == "ready" and md:
+                cand = self.state.reading_sources.candidate(target_id)
+                self.state.usage.record_reading_completed(
+                    "candidate",
+                    target_id,
+                    visibility="public_source",
+                    release_id=str(cand.material_revision),
+                )
+            base_url, remote_enabled, _ = self._remote_info()
+            report_view = ReadingReportView(
+                candidate_id=target_id,
+                title=source.title,
+                domain="",
+                markdown=md,
+                source_url=source.url,
+                base_url=base_url,
+                remote_enabled=remote_enabled,
+                slot=slot,
+            )
+            msg_id = plugin.render_and_send_report(peer_id, report_view)
+            if msg_id:
+                self.store.save_message_context(
+                    plugin.manifest.id,
+                    message_id=msg_id,
+                    root_id=msg_id,
+                    peer_id=peer_id,
+                    target_type="candidate",
+                    target_id=target_id,
+                    visibility="public_source",
+                    title=source.title,
+                )
+            self.store.save_peer_state(
+                plugin.manifest.id,
+                peer_id,
+                {
+                    "active_reading": {
+                        "target_type": "candidate",
+                        "target_id": target_id,
+                        "visibility": "public_source",
+                        "title": source.title,
+                    }
+                },
+            )
+        except Exception as exc:
+            LOGGER.warning("通道 %s 后台精读失败: %s", plugin.manifest.id, exc)
+            plugin.send_text(peer_id, f"AI 精读失败：{exc}")
+
+    def _apply_feedback(self, cluster_id: str, verdict: str) -> tuple[str, SignalCardView | None]:
+        res = self.state.briefing.submit_feedback(cluster_id, verdict=verdict)
+        sig = self._hydrate_cluster(cluster_id)
+        final_verdict = str(res.get("verdict") or verdict)
+        view = self._to_signal_view(sig, feedback_verdict=final_verdict) if sig else None
+        label = VERDICT_LABELS.get(verdict, verdict)
+        return f"已标记为「{label}」", view
+
+    def _apply_restore(self, cluster_id: str) -> tuple[str, SignalCardView | None]:
+        self.state.briefing.restore_signal(cluster_id)
+        sig = self._hydrate_cluster(cluster_id)
+        view = self._to_signal_view(sig, feedback_verdict="") if sig else None
+        return "已撤销评价", view
+
+    def _apply_keep(self, cluster_id: str) -> tuple[str, SignalCardView | None]:
+        res = self.state.briefing.keep_signal(cluster_id)
+        self.state.reading_sources.link_kept_item("signal_cluster", cluster_id, res["item"])
+        cand_id = res.pop("reading_candidate_id", None)
+        mat_rev = res.pop("reading_material_revision", None)
+        if not res.get("already_kept") and cand_id:
+            self.state.usage.record_candidate_kept(cand_id, material_revision=mat_rev)
+        sig = self._hydrate_cluster(cluster_id)
+        view = self._to_signal_view(sig, kept_override=True) if sig else None
+        msg = "此前已收入智库" if res.get("already_kept") else "已锚定并收入智库"
+        return msg, view
+
+    def _apply_snooze(self, item_ref: str) -> tuple[str, InboxItemView | None]:
+        all_items = self.state.inbox.list_items(limit=5, show_all=True).get("items") or []
+        matched = next((x for x in all_items if x.get("item_ref") == item_ref), None)
+        self.state.inbox.snooze(item_ref, hours=24)
+        view = self._to_inbox_view(matched, snoozed=True) if matched else None
+        return "已延后 24 小时提醒", view
+
+    def _ask_single_target(
+        self,
+        plugin: ChannelPlugin,
+        peer_id: str,
+        *,
+        target_type: str,
+        target_id: str,
+        visibility: str,
+        title: str,
+        root_id: str,
+        question: str,
+        reply_to: str = "",
+    ) -> None:
+        if visibility != "public_source":
+            plugin.send_text(peer_id, "依据 P01 隐私红线，私有资料禁止通过外部 IM 伴读追问。", reply_to=reply_to)
+            return
+        active_profile = self.state.profiles.current()
+        self.state.usage.record_reader_followup(target_type, target_id, question)
+        res = self.state.reader.ask(
+            target_type,
+            target_id,
+            message=question,
+            active_profile=active_profile,
+        )
+        reply_text = (res.get("assistant_message") or {}).get("content") or "（未生成有效回复）"
+        sent_id = self._send_text_split(plugin, peer_id, reply_text, reply_to=reply_to)
+        if sent_id:
+            self.store.save_message_context(
+                plugin.manifest.id,
+                message_id=sent_id,
+                root_id=root_id or reply_to or sent_id,
+                peer_id=peer_id,
+                target_type=target_type,
+                target_id=target_id,
+                visibility=visibility,
+                title=title,
+            )
+
+    def _find_slot(self, channel_id: str, peer_id: str, slot_num: int) -> dict[str, Any] | None:
+        peer_state = self.store.get_peer_state(channel_id, peer_id)
+        for entry in peer_state.get("slots") or []:
+            if isinstance(entry, dict) and int(entry.get("slot") or 0) == slot_num:
+                return entry
+        return None
+
+    def _toggle_typing(self, plugin: ChannelPlugin, peer_id: str, typing: bool) -> None:
+        if plugin.manifest.capabilities.typing_indicator and hasattr(plugin, "send_typing"):
+            try:
+                plugin.send_typing(peer_id, typing=typing)
+            except Exception:
+                pass
+
+    def handle_message(self, msg: InboundMessage) -> None:
+        plugin = self.hub.get_plugin(msg.channel_id)
+        if plugin is None:
+            return
+        if msg.event_id and not self.store.claim_event(msg.channel_id, msg.event_id):
+            return
+
+        cfg = self.store.get_public_config(plugin.manifest)
+        if not cfg.get("enabled"):
+            return
+        if not self.is_authorized(cfg, chat_type=msg.chat_type, peer_id=msg.peer_id):
+            self.hub.record_rejected(msg.channel_id, peer_id=msg.peer_id, chat_type=msg.chat_type)
+            return
+
+        if msg.context_token:
+            self.store.save_peer_state(msg.channel_id, msg.peer_id, {"context_token": msg.context_token})
+
+        self.hub.touch_event(msg.channel_id)
+        if msg.msg_type != "text":
+            self.hub.submit(
+                plugin.send_text,
+                msg.peer_id,
+                "目前仅支持文本指令；发送「帮助」查看可用命令。",
+                reply_to=msg.message_id,
+            )
+            return
+
+        text = msg.text.strip()
+        if not text:
+            return
+
+        self.hub.submit(self._process_message_safe, plugin, msg, cfg)
+
+    def _process_message_safe(self, plugin: ChannelPlugin, msg: InboundMessage, cfg: dict[str, Any]) -> None:
+        try:
+            self._dispatch_message(plugin, msg, cfg)
+        except WorkspaceError as exc:
+            plugin.send_text(msg.peer_id, f"操作未完成：{exc}", reply_to=msg.message_id)
+        except Exception as exc:
+            LOGGER.exception("通道 %s 消息处理异常", plugin.manifest.id)
+            plugin.send_text(msg.peer_id, f"处理异常：{type(exc).__name__}", reply_to=msg.message_id)
+
+    def _dispatch_message(self, plugin: ChannelPlugin, msg: InboundMessage, cfg: dict[str, Any]) -> None:
+        cid = plugin.manifest.id
+        limit = max(1, min(10, int(cfg.get("briefing_card_limit", 5))))
+        intent, params = classify_intent(text=msg.text, known_domains=self._active_domains())
+
+        if intent == "help":
+            plugin.render_and_send_help(msg.peer_id, self._build_help_view(plugin), reply_to=msg.message_id)
+            return
+
+        if intent == "url":
+            base_url, remote_enabled, remote_status = self._remote_info()
+            if remote_enabled:
+                err = remote_status.get("error")
+                plugin.send_text(
+                    msg.peer_id,
+                    f"手机私有访问地址（A2 EasyTier）：{base_url}\n桥接状态：{remote_status.get('state', '-')}"
+                    + (f"（{err}）" if err else ""),
+                    reply_to=msg.message_id,
+                )
+            else:
+                plugin.send_text(
+                    msg.peer_id,
+                    f"当前未启用 A2 EasyTier 远程访问，本机默认地址为 {base_url}。可在 Mica 设置页「手机」菜单中开启。",
+                    reply_to=msg.message_id,
+                )
+            return
+
+        if intent == "inbox":
+            self.send_inbox(plugin, msg.peer_id)
+            return
+
+        fast_cmd = self.control.parse_fast(msg.text, cid, peer_id=msg.peer_id)
+        if fast_cmd is not None:
+            reply = self.control.execute(
+                fast_cmd[0], fast_cmd[1], current_channel_id=cid, peer_id=msg.peer_id
+            )
+            self._send_text_split(plugin, msg.peer_id, reply, reply_to=msg.message_id)
+            return
+
+        if intent == "today":
+            self.send_feed_batch(
+                plugin,
+                msg.peer_id,
+                scope="today",
+                domain=str(params.get("domain") or ""),
+                unrated_only=False,
+                offset=0,
+                limit=limit,
+            )
+            return
+
+        if intent == "feed":
+            self.send_feed_batch(
+                plugin,
+                msg.peer_id,
+                scope="radar",
+                domain=str(params.get("domain") or ""),
+                unrated_only=bool(params.get("unrated_only")),
+                offset=0,
+                limit=limit,
+            )
+            return
+
+        if intent == "page_next":
+            peer_state = self.store.get_peer_state(cid, msg.peer_id)
+            feed = peer_state.get("feed") or {}
+            next_offset = int(feed.get("next_offset") or 0)
+            total = int(feed.get("total") or 0)
+            if total and next_offset >= total:
+                plugin.send_text(msg.peer_id, "已经是最后一批了，发送「今日简报」或「信息流」重新查看。", reply_to=msg.message_id)
+                return
+            self.send_feed_batch(
+                plugin,
+                msg.peer_id,
+                scope=str(feed.get("scope") or "radar"),
+                domain=str(feed.get("domain") or ""),
+                unrated_only=bool(feed.get("unrated_only")),
+                offset=next_offset,
+                limit=limit,
+            )
+            return
+
+        if intent == "read":
+            plugin.send_text(msg.peer_id, "正在准备原文并生成 AI 精读报告…", reply_to=msg.message_id)
+            self._toggle_typing(plugin, msg.peer_id, True)
+            try:
+                self._run_reading_job(plugin, msg.peer_id, "", str(params.get("candidate_id") or ""))
+            finally:
+                self._toggle_typing(plugin, msg.peer_id, False)
+            return
+
+        # 编号槽位操作（适用于微信等纯文本端，亦兼容飞书）
+        if intent.startswith("slot_"):
+            slot_num = int(params.get("slot") or 0)
+            entry = self._find_slot(cid, msg.peer_id, slot_num)
+            if entry is None:
+                plugin.send_text(
+                    msg.peer_id,
+                    f"未找到编号 [{slot_num}] 对应的近期项目；请先发送「今日简报」「信息流」或「待审」。",
+                    reply_to=msg.message_id,
+                )
+                return
+
+            if entry.get("kind") == "inbox":
+                if intent == "slot_snooze":
+                    if entry.get("restricted"):
+                        plugin.send_text(msg.peer_id, "受限本地待审事项请直接在 Mica 网页工作区处理。", reply_to=msg.message_id)
+                        return
+                    notice, _ = self._apply_snooze(str(entry.get("item_ref") or ""))
+                    plugin.send_text(msg.peer_id, f"[{slot_num}] {notice}", reply_to=msg.message_id)
+                else:
+                    plugin.send_text(msg.peer_id, f"[{slot_num}] 为待审收件箱条目，支持指令：「{slot_num} 延后」。", reply_to=msg.message_id)
+                return
+
+            cluster_id = str(entry.get("cluster_id") or "")
+            candidate_id = str(entry.get("candidate_id") or "")
+            title = str(entry.get("title") or "")
+            if intent == "slot_url":
+                url = str(entry.get("source_url") or "")
+                reply = f"[{slot_num}] {title}\n原文链接：{url}" if url else f"[{slot_num}] {title}\n暂无可用原文链接。"
+                plugin.send_text(msg.peer_id, reply, reply_to=msg.message_id)
+                return
+            if intent == "slot_feedback":
+                notice, _ = self._apply_feedback(cluster_id, str(params.get("verdict") or ""))
+                plugin.send_text(msg.peer_id, f"[{slot_num}] {notice}（{title}）", reply_to=msg.message_id)
+                return
+            if intent == "slot_restore":
+                notice, _ = self._apply_restore(cluster_id)
+                plugin.send_text(msg.peer_id, f"[{slot_num}] {notice}（{title}）", reply_to=msg.message_id)
+                return
+            if intent == "slot_keep":
+                notice, _ = self._apply_keep(cluster_id)
+                plugin.send_text(msg.peer_id, f"[{slot_num}] {notice}（{title}）", reply_to=msg.message_id)
+                return
+            if intent == "slot_read":
+                plugin.send_text(msg.peer_id, f"正在为 [{slot_num}]《{title}》生成 AI 精读报告…", reply_to=msg.message_id)
+                self._toggle_typing(plugin, msg.peer_id, True)
+                try:
+                    self._run_reading_job(plugin, msg.peer_id, cluster_id, candidate_id, slot=slot_num)
+                finally:
+                    self._toggle_typing(plugin, msg.peer_id, False)
+                return
+            if intent == "slot_ask":
+                self._toggle_typing(plugin, msg.peer_id, True)
+                try:
+                    self._ask_single_target(
+                        plugin,
+                        msg.peer_id,
+                        target_type=str(entry.get("target_type") or "signal_cluster"),
+                        target_id=str(entry.get("target_id") or cluster_id),
+                        visibility=str(entry.get("visibility") or "public_source"),
+                        title=title,
+                        root_id=msg.message_id,
+                        question=str(params.get("question") or ""),
+                        reply_to=msg.message_id,
+                    )
+                finally:
+                    self._toggle_typing(plugin, msg.peer_id, False)
+                return
+
+        # 检查是否引用回复了之前的信号/精读卡片
+        ctx = self.store.lookup_message_context(cid, msg.reply_to_id) or self.store.lookup_message_context(
+            cid, msg.root_id
+        )
+        if ctx is not None:
+            self._toggle_typing(plugin, msg.peer_id, True)
+            try:
+                self._ask_single_target(
+                    plugin,
+                    msg.peer_id,
+                    target_type=str(ctx["target_type"]),
+                    target_id=str(ctx["target_id"]),
+                    visibility=str(ctx["visibility"]),
+                    title=str(ctx["title"]),
+                    root_id=str(ctx["root_id"] or msg.message_id),
+                    question=msg.text,
+                    reply_to=msg.message_id,
+                )
+            finally:
+                self._toggle_typing(plugin, msg.peer_id, False)
+            return
+
+        # 自然语言配置调度兜底（仅命中配置意图关键词时触发结构化解析）
+        if self.control.looks_like_control(msg.text):
+            self._toggle_typing(plugin, msg.peer_id, True)
+            try:
+                llm_cmd = self.control.parse_llm(msg.text, cid)
+                if llm_cmd is not None:
+                    reply = self.control.execute(
+                        llm_cmd[0], llm_cmd[1], current_channel_id=cid, peer_id=msg.peer_id
+                    )
+                    self._send_text_split(plugin, msg.peer_id, reply, reply_to=msg.message_id)
+                    return
+            finally:
+                self._toggle_typing(plugin, msg.peer_id, False)
+
+        # 自由提问：严格限定 public_source 全库有据问答（独立通道会话 `im:{cid}`）
+        self._toggle_typing(plugin, msg.peer_id, True)
+        try:
+            active_profile = self.state.profiles.current()
+            res = self.state.chat.send_message(
+                f"im:{cid}",
+                text=str(params.get("question") or msg.text),
+                active_profile=active_profile,
+                public_only=True,
+            )
+            assistant_msg = res.get("assistant_message") or {}
+            reply = str(assistant_msg.get("content") or "（当前公开智库未找到相关证据）")
+            citations = res.get("citations") or []
+            if citations:
+                refs = "\n".join(f"[{c['index']}] {c['title']}" for c in citations[:5])
+                reply = f"{reply}\n\n参考来源：\n{refs}"
+            else:
+                reply = f"{reply}\n\n提示：如需浏览今日订阅简报或信号流，可直接回复「今日简报」或「信息流」。"
+            self._send_text_split(plugin, msg.peer_id, reply, reply_to=msg.message_id)
+        finally:
+            self._toggle_typing(plugin, msg.peer_id, False)
+
+    def handle_action(self, act: InboundAction) -> ActionResult:
+        plugin = self.hub.get_plugin(act.channel_id)
+        if plugin is None:
+            return ActionResult("error", "未找到对应通道插件")
+
+        cfg = self.store.get_public_config(plugin.manifest)
+        if not act.peer_id or act.peer_id not in (cfg.get("allowed_peers") or []):
+            self.hub.record_rejected(act.channel_id, peer_id=act.peer_id, chat_type="card")
+            return ActionResult("error", f"未授权的 {plugin.manifest.peer_label} 操作")
+
+        self.hub.touch_event(act.channel_id)
+        limit = max(1, min(10, int(cfg.get("briefing_card_limit", 5))))
+        payload = act.payload or {}
+
+        try:
+            if act.action == "cmd":
+                cmd = str(payload.get("cmd") or "")
+                if cmd == "inbox":
+                    self.hub.submit(self.send_inbox, plugin, act.peer_id)
+                else:
+                    self.hub.submit(
+                        self.send_feed_batch,
+                        plugin,
+                        act.peer_id,
+                        scope="today",
+                        domain="",
+                        unrated_only=False,
+                        offset=0,
+                        limit=limit,
+                    )
+                return ActionResult("info", "正在下发内容到当前私聊…")
+
+            if act.action == "feed":
+                self.hub.submit(
+                    self.send_feed_batch,
+                    plugin,
+                    act.peer_id,
+                    scope=str(payload.get("scope") or "radar"),
+                    domain=str(payload.get("domain") or ""),
+                    unrated_only=bool(payload.get("unrated_only")),
+                    offset=int(payload.get("offset") or 0),
+                    limit=limit,
+                )
+                return ActionResult("info", "正在加载信号流卡片…")
+
+            if act.action == "feedback":
+                cid = str(payload.get("cluster_id") or "")
+                verdict = str(payload.get("verdict") or "")
+                notice, view = self._apply_feedback(cid, verdict)
+                return ActionResult("success", notice, updated_view=view)
+
+            if act.action == "restore":
+                cid = str(payload.get("cluster_id") or "")
+                notice, view = self._apply_restore(cid)
+                return ActionResult("info", notice, updated_view=view)
+
+            if act.action == "keep":
+                cid = str(payload.get("cluster_id") or "")
+                notice, view = self._apply_keep(cid)
+                return ActionResult("success", notice, updated_view=view)
+
+            if act.action == "snooze":
+                item_ref = str(payload.get("item_ref") or "")
+                notice, view = self._apply_snooze(item_ref)
+                return ActionResult("info", notice, updated_view=view)
+
+            if act.action == "read":
+                cid = str(payload.get("cluster_id") or "")
+                cand_id = str(payload.get("candidate_id") or "")
+                self.hub.submit(self._run_reading_job, plugin, act.peer_id, cid, cand_id)
+                return ActionResult("info", "正在准备原文并生成 AI 精读报告，稍后发给你…")
+
+            return ActionResult("warning", "未知卡片操作")
+        except WorkspaceError as exc:
+            return ActionResult("error", str(exc))
+        except Exception as exc:
+            LOGGER.exception("通道 %s 卡片回调处理异常", act.channel_id)
+            return ActionResult("error", f"执行失败：{type(exc).__name__}")

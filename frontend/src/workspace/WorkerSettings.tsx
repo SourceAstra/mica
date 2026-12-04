@@ -77,7 +77,7 @@ export function WorkerSettings({ onChanged }: { onChanged: () => void }) {
   return (
     <form className="settings-panel workspace-form" onSubmit={save} noValidate>
       <h2>后台任务参数</h2>
-      <p className="workspace-note">调整后台处理节奏、送达与知识摘要规模。默认值沿用当前行为；已生成的摘要保持原有内容，重新生成时使用新参数。</p>
+      <p className="workspace-note">调整后台处理节奏、推送与知识摘要规模。默认值沿用当前行为；已生成的摘要保持原有内容，重新生成时使用新参数。</p>
       {groups.map((group, index) => <details className="settings-search-details" key={group} open={index === 0 ? true : undefined}>
         <summary>{group}</summary>
         <div className="workspace-form">

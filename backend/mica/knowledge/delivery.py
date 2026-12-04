@@ -18,6 +18,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
+from mica.remote import public_base_url
 from mica.knowledge.sources import public_url
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
@@ -217,7 +218,7 @@ class DeliveryStore:
         if not name or len(name) > 200:
             raise WorkspaceError("渠道名称须为1至200字符", 422)
         if adapter not in CHANNEL_ADAPTERS:
-            raise WorkspaceError("不支持的送达渠道类型", 422)
+            raise WorkspaceError("不支持的推送渠道类型", 422)
         if template not in WEBHOOK_TEMPLATES:
             raise WorkspaceError("不支持的 Webhook 模板", 422)
         if privacy not in ("summary", "full", "generic_only"):
@@ -262,7 +263,7 @@ class DeliveryStore:
         with self.workspace.connection(write=True) as db:
             cur = db.execute("DELETE FROM delivery_channels WHERE id=?", (channel_id,))
             if cur.rowcount == 0:
-                raise WorkspaceError("送达渠道不存在", 404)
+                raise WorkspaceError("推送渠道不存在", 404)
         return {"deleted": True, "id": channel_id}
 
     def create_feedback_token(
@@ -359,17 +360,18 @@ class DeliveryStore:
     def _render_payload(self, item: dict[str, Any], channel: dict[str, Any]) -> tuple[str, str]:
         """P01 受限通知去敏：local_only 严禁向第三方渠道发送敏感标题、摘要或私人相关性。"""
         words = workspace_words(self.workspace)
+        base_url = public_base_url(self.workspace)
         is_external = channel["adapter"] in ("webhook", "smtp")
         if bool(item["is_restricted"]) and is_external:
             title = "Mica " + words["change"]
-            body = f"{words['scope_local']} ({item['tier']} / {item['rule_id']})\nhttp://127.0.0.1:8961/#library"
+            body = f"{words['scope_local']} ({item['tier']} / {item['rule_id']})\n{base_url}/#library"
             return title, body
 
         title = f"[{item['tier']} · {item['rule_id']}] {item['title']}"
         lines = [item["summary"]]
         if item.get("gap_hint"):
             lines.append(f"{words['context']}: {item['gap_hint']}")
-        lines.append("http://127.0.0.1:8961/#library")
+        lines.append(f"{base_url}/#library")
         return title, "\n".join(lines)
 
     def _send_to_channel(
@@ -712,11 +714,11 @@ class DeliveryStore:
     def test_channel(self, channel_id: str) -> dict[str, Any]:
         ch = next((c for c in self.list_channels() if c["id"] == channel_id), None)
         if ch is None:
-            raise WorkspaceError("送达渠道不存在", 404)
+            raise WorkspaceError("推送渠道不存在", 404)
         idem = f"test-{channel_id}-{_id()}"
         state, detail = self._send_to_channel(
             ch,
-            "Mica 送达渠道测试",
+            "Mica 推送渠道测试",
             "这是一条由本机 Mica 工作区发起的测试通知，不含任何业务或私有内容。",
             idem,
         )

@@ -153,6 +153,7 @@ class ResearchChatService:
         scope_domain: str = "",
         *,
         limit: int = 7,
+        public_only: bool = False,
     ) -> list[dict[str, Any]]:
         q = query.strip()
         if not q:
@@ -278,6 +279,8 @@ class ResearchChatService:
         seen_keys: set[str] = set()
 
         for page in pages_by_id.values():
+            if public_only and (page.get("visibility") or "local_only") != "public_source":
+                continue
             sid = page.get("source_item_id") or ""
             p_topics = catalog.merge_topics(
                 page.get("domain") or "",
@@ -324,6 +327,8 @@ class ResearchChatService:
 
         for iid, (meta, text_hash) in cand_items.items():
             if iid in pages_by_source:
+                continue
+            if public_only and (meta.get("visibility") or "local_only") != "public_source":
                 continue
             title = meta.get("title") or ""
             summary = meta.get("summary") or meta.get("excerpt") or ""
@@ -399,6 +404,7 @@ class ResearchChatService:
         scope_domain: str = "",
         model_uid: str = "",
         active_profile: dict[str, Any] | None = None,
+        public_only: bool = False,
     ) -> dict[str, Any]:
         query = text.strip()
         if not query or len(query) > 4000:
@@ -411,13 +417,13 @@ class ResearchChatService:
                 "SELECT * FROM research_chat_sessions WHERE id=?", (session_id,)
             ).fetchone()
             if sess is None:
-                if session_id == "default":
+                if session_id in ("default", "feishu-dm") or session_id.startswith("im:"):
                     db.execute(
                         "INSERT INTO research_chat_sessions(id,title,scope_domain,created_at,updated_at) VALUES (?,?,?,?,?)",
-                        ("default", query[:28], clean_domain, ts, ts),
+                        (session_id, query[:28], clean_domain, ts, ts),
                     )
                     sess = db.execute(
-                        "SELECT * FROM research_chat_sessions WHERE id='default'"
+                        "SELECT * FROM research_chat_sessions WHERE id=?", (session_id,)
                     ).fetchone()
                 else:
                     raise WorkspaceError("对话会话不存在", 404)
@@ -427,7 +433,7 @@ class ResearchChatService:
                 (session_id,),
             ).fetchall()
 
-        retrieved = self._retrieve_context(query, clean_domain, limit=7)
+        retrieved = self._retrieve_context(query, clean_domain, limit=7, public_only=public_only)
         citations = [
             {
                 "index": idx + 1,

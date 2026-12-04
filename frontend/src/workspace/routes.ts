@@ -12,12 +12,13 @@ export const settingsTabs = [
   { id: "models", label: "模型与预算", group: "日常设置" },
   { id: "studio", label: "创作台", group: "日常设置" },
   { id: "language", label: "输出语言", group: "日常设置" },
-  { id: "prompts", label: "领域策略", group: "规则与送达" },
-  { id: "delivery", label: "送达", group: "规则与送达" },
-  { id: "autonomy", label: "自治", group: "规则与送达" },
+  { id: "prompts", label: "领域策略", group: "规则与连接" },
+  { id: "delivery", label: "手机", group: "规则与连接" },
+  { id: "autonomy", label: "自治", group: "规则与连接" },
   { id: "workers", label: "后台任务", group: "系统管理" },
   { id: "mcp", label: "MCP", group: "系统管理" },
   { id: "storage", label: "存储与备份", group: "系统管理" },
+  { id: "about", label: "关于", group: "系统管理" },
 ] as const;
 
 export const discoverySettingsTabs = [
