@@ -20,6 +20,12 @@
 
 **Built for: R&D engineers · architects · independent researchers · knowledge creators** — anyone who follows a technical field and needs every judgment backed by retrievable evidence.
 
+<p align="center">
+  <img src="docs/screenshots/mica-hero-15s.gif" alt="Mica 15-second silent demo: Daily Briefing → Taste Model → Reading Companion → Studio" width="100%" />
+  <br />
+  <sub>▲ <b>15-second silent quick tour</b> · Full 60s narrated demo in the section below</sub>
+</p>
+
 ---
 
 ## Why Not RSS + Obsidian + ChatGPT?
@@ -33,7 +39,6 @@ If you are an R&D engineer, architect, independent researcher, or knowledge crea
 | Saved articles rot in folders; when writing an RFC, you still hunt for primary sources from scratch | One-click ingestion fetches full text and **anchors exact start/end line numbers** for every citation |
 | Generic AI forgets your context—and you can't leak internal specs or private benchmarks to cloud chats | **Runs locally on SQLite; `local_only` files never leave your machine**, exposed via native MCP to Cursor & Claude |
 
-<!-- Tip: Replace with a 15-second silent looping MP4 (drag-and-drop into GitHub) for maximum Star conversion -->
 <p align="center">
   <img src="docs/screenshots/01-today.png" alt="Mica Daily Briefing: cross-source synthesis, 5-factor score breakdown, knowledge conflict alert, and question probes" width="100%" />
   <br />
