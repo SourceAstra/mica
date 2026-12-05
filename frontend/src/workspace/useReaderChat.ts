@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, message, streamSse } from "./api";
+import { newAiOperation, stopAiOperation } from "./aiOperation";
+import type { AiOperation } from "./aiOperation";
 import type { ModelPoolEntry, ModelPoolResponse, ReaderChatMessage } from "./types";
 
 export type ReaderPreset = { id: string; label: string; followup?: boolean };
@@ -37,7 +39,7 @@ export function useReaderChat({
   const [streamingUser, setStreamingUser] = useState("");
   const [streamingReply, setStreamingReply] = useState("");
   const [error, setError] = useState("");
-  const abortRef = useRef<AbortController | null>(null);
+  const abortRef = useRef<AiOperation | null>(null);
   const base = `/reader/${encodeURIComponent(targetType)}/${encodeURIComponent(targetId)}`;
 
   useEffect(() => {
@@ -80,17 +82,18 @@ export function useReaderChat({
     };
   }, [visibility]);
 
-  // 卸载时中止进行中的流式回答
-  useEffect(() => () => abortRef.current?.abort(), []);
+  // 卸载时连服务端一起停止进行中的流式回答
+  useEffect(() => () => stopAiOperation(abortRef.current), []);
 
   const ask = useCallback(
     async (opts: { preset?: string; text?: string }) => {
       if (streaming || !modelUid) return;
       const msgText = (opts.text ?? "").trim();
       if (!opts.preset && !msgText) return;
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
+      stopAiOperation(abortRef.current);
+      const op = newAiOperation();
+      abortRef.current = op;
+      const controller = op.controller;
       setStreaming(true);
       setError("");
       const presetLabel = presets.find((p) => p.id === opts.preset)?.label || "";
@@ -103,6 +106,7 @@ export function useReaderChat({
           { preset: opts.preset || "", message: msgText, model_uid: modelUid },
           {
             signal: controller.signal,
+            operation: op.operation,
             onEvent: (event, data) => {
               if (event === "meta") {
                 if (typeof data.user_display === "string" && data.user_display) {
@@ -128,7 +132,7 @@ export function useReaderChat({
         setStreamingUser("");
         setStreamingReply("");
       } finally {
-        if (abortRef.current === controller) {
+        if (abortRef.current === op) {
           abortRef.current = null;
           setStreaming(false);
         }
@@ -137,8 +141,9 @@ export function useReaderChat({
     [base, modelUid, presets, streaming],
   );
 
+  // 停止追问输出：通知后端关掉上游流，再中止本地读取。
   const stop = useCallback(() => {
-    abortRef.current?.abort();
+    stopAiOperation(abortRef.current);
   }, []);
 
   const clear = useCallback(async () => {

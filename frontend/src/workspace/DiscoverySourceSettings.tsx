@@ -3,6 +3,9 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { ChevronDown, Database, Filter, FlaskConical, Plus, Radar, Radio, Search, Sparkles } from "lucide-react";
 import { api, message } from "./api";
+import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
+import type { AiOperation } from "./aiOperation";
+import { AiStopButton } from "./AiStopButton";
 import { adapterLabels, discoveryDate, SourceStatus, SourceTierBadge, SourceValueBadge } from "./discoveryDisplay";
 import { ProfessionalSourcePanel } from "./ProfessionalSourcePanel";
 import type { ProfessionalSourceInput } from "./ProfessionalSourcePanel";
@@ -52,6 +55,7 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const editor = useRef<HTMLInputElement>(null);
+  const aiOp = useRef<AiOperation | null>(null);
   const editorOpen = Boolean(draft);
   const draftDomains = draft ? [...new Set([...domains, draft.domain])] : domains;
 
@@ -333,32 +337,96 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
     });
   };
 
+  // AI 推荐与高级降噪重筛是模型调用：带操作 id，进行中点击按钮即停止。
   const findSources = (catalog: boolean) =>
     run(catalog ? "catalog" : "recommend", async () => {
-      const result = await api<{ sources: SourceSuggestion[]; preset_keywords?: string[]; model_uid?: string }>(
-        catalog ? "/catalog/match" : "/sources/recommend",
-        { method: "POST", body: JSON.stringify(catalog ? { domains } : {}), timeoutMs: 90000 },
-      );
-      setSuggestions(result.sources);
-      setKeywords(result.preset_keywords || []);
-      setUnselected(result.sources.filter((source) => !source.selected).map((source) => source.url));
-      setNotice(result.sources.length
-        ? `找到 ${result.sources.length} 个候选来源，请确认后登记。`
-        : "暂未找到新的候选来源。");
+      const op = newAiOperation();
+      if (!catalog) aiOp.current = op;
+      try {
+        const result = await api<{ sources: SourceSuggestion[]; preset_keywords?: string[]; model_uid?: string }>(
+          catalog ? "/catalog/match" : "/sources/recommend",
+          {
+            method: "POST",
+            body: JSON.stringify(catalog ? { domains } : {}),
+            timeoutMs: 90000,
+            signal: catalog ? undefined : op.controller.signal,
+            operation: catalog ? undefined : op.operation,
+          },
+        );
+        setSuggestions(result.sources);
+        setKeywords(result.preset_keywords || []);
+        setUnselected(result.sources.filter((source) => !source.selected).map((source) => source.url));
+        setNotice(result.sources.length
+          ? `找到 ${result.sources.length} 个候选来源，请确认后登记。`
+          : "暂未找到新的候选来源。");
+      } catch (e) {
+        if (!catalog && isStopped(op)) {
+          setNotice("已停止 AI 推荐。");
+          return;
+        }
+        throw e;
+      } finally {
+        if (aiOp.current === op) aiOp.current = null;
+      }
     });
 
   const rescreenRecent = () =>
     run("rescreen", async () => {
-      if (!window.confirm("将使用 V5.4 0-Token 规则 + 严苛证据分级重新筛选近 14 天未收录条目，并重构今日简报。是否继续？")) {
+      if (!window.confirm("将按最新规则在本地重判近 14 天未收录的条目。已有裁决会复用，只有新放行且尚未完成模型筛选的条目和待补齐结果的条目会调用模型。是否继续？")) {
         return;
       }
-      const res = await api<{ processed: number; generated: number; filtered: number; cleared_previous?: number }>(
-        "/discovery/rescreen",
-        { method: "POST", body: JSON.stringify({ days: 14, include_unscored: true }), timeoutMs: 120000 },
-      );
-      setNotice(
-        `高级降噪重筛完成：清理旧记录 ${res.cleared_previous ?? 0} 条，本轮处理 ${res.processed} 条（保留 ${res.generated} 条，过滤 ${res.filtered} 条）。`,
-      );
+      const op = newAiOperation();
+      aiOp.current = op;
+      try {
+        const res = await api<{
+          model_processed?: number;
+          pending?: number;
+          started?: boolean;
+          running?: boolean;
+          interrupted?: boolean;
+          budget_exhausted?: boolean;
+          waiting_for_model?: boolean;
+          error?: string | null;
+          local_rejudged?: number;
+          local_filtered?: number;
+          local_restored?: number;
+        }>(
+          "/discovery/rescreen",
+          {
+            method: "POST",
+            body: JSON.stringify({ days: 14, include_unscored: true }),
+            timeoutMs: 120000,
+            signal: op.controller.signal,
+            operation: op.operation,
+          },
+        );
+        if (res.running) {
+          setNotice("已有筛选任务在运行，请在该任务结束后重筛。");
+          return;
+        }
+        if (res.started === false) {
+          setNotice("筛选配置已变更，请重新发起重筛。");
+          return;
+        }
+        const rejudged = res.local_rejudged ?? 0;
+        const localFiltered = res.local_filtered ?? 0;
+        const localRestored = res.local_restored ?? 0;
+        const status = res.interrupted ? "高级降噪重筛已中断"
+          : res.error ? `本轮高级降噪重筛未完成（${res.error}）`
+          : res.budget_exhausted ? "模型预算已用尽"
+          : res.waiting_for_model ? "剩余条目等待筛选模型"
+          : "本轮高级降噪重筛完成";
+        const remaining = res.pending ? `还有 ${res.pending} 条等待补筛。` : "";
+        setNotice(`${status}。本地 0-Token 重判 ${rejudged} 条，新增过滤 ${localFiltered} 条，恢复 ${localRestored} 条。模型完成补筛 ${res.model_processed ?? 0} 条。${remaining}`);
+      } catch (e) {
+        if (isStopped(op)) {
+          setNotice("已停止高级降噪重筛，已筛完的结果保留。");
+          return;
+        }
+        throw e;
+      } finally {
+        if (aiOp.current === op) aiOp.current = null;
+      }
       await load();
       onChanged();
     });
@@ -485,15 +553,30 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
             <details className="settings-disclosure discovery-source-more">
               <summary>更多操作 <ChevronDown size={15} aria-hidden="true" /></summary>
               <div className="discovery-source-actions">
-                <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void findSources(false)}>
-                  <Sparkles size={15} aria-hidden="true" /> {busy === "recommend" ? "推荐中…" : "AI 推荐"}
-                </button>
+                <AiStopButton
+                  className="workspace-btn"
+                  busy={busy === "recommend"}
+                  busyLabel="推荐中…"
+                  onStop={() => stopAiOperation(aiOp.current)}
+                  onClick={() => void findSources(false)}
+                  disabled={Boolean(busy)}
+                  icon={<Sparkles size={15} aria-hidden="true" />}
+                >
+                  AI 推荐
+                </AiStopButton>
                 <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void findSources(true)}>
                   {busy === "catalog" ? "匹配中…" : "匹配精选来源"}
                 </button>
-                <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void rescreenRecent()}>
-                  {busy === "rescreen" ? "重筛中…" : "高级降噪重筛"}
-                </button>
+                <AiStopButton
+                  className="workspace-btn"
+                  busy={busy === "rescreen"}
+                  busyLabel="重筛中…"
+                  onStop={() => stopAiOperation(aiOp.current)}
+                  onClick={() => void rescreenRecent()}
+                  disabled={Boolean(busy)}
+                >
+                  高级降噪重筛
+                </AiStopButton>
               </div>
             </details>
           </div>

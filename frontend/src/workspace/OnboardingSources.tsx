@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { AlertCircle, CheckCircle2, FlaskConical, Globe, Plus, Radar, Sparkles, Trash2 } from "lucide-react";
 import { api, message } from "./api";
+import { AiStopButton } from "./AiStopButton";
 import { adapterLabels, SourceTierBadge } from "./discoveryDisplay";
 import { buildTopicStreamUrl, isHttpsSourceUrl, topicEngines } from "./sourceQuickAdd";
 import type { TopicEngine } from "./sourceQuickAdd";
@@ -33,6 +34,8 @@ type OnboardingSourcesProps = {
   suggestBusy: boolean;
   hasEnabledModels: boolean;
   onSuggestSources: () => Promise<void>;
+  /** AI 寻源进行中时点击按钮即停止。 */
+  onStopSuggest: () => void;
   presetKeywords: string[];
   selectedKeywords: string[];
   onKeywordsChange: (keywords: string[]) => void;
@@ -73,6 +76,7 @@ export function OnboardingSources({
   suggestBusy,
   hasEnabledModels,
   onSuggestSources,
+  onStopSuggest,
   presetKeywords,
   selectedKeywords,
   onKeywordsChange,
@@ -392,11 +396,16 @@ export function OnboardingSources({
               <Radar size={16} aria-hidden="true" />
               {batchProbing ? "探针验真中…" : "验真当前候选并预览样本"}
             </button>
-            <button type="button" disabled={disabled || !hasEnabledModels || sources.length >= candidateLimit}
-              onClick={() => void onSuggestSources()}>
-              <Sparkles size={16} aria-hidden="true" />
-              {suggestBusy ? "AI 寻源并验真中…" : "AI 探针寻源（自动剔除失效链接）"}
-            </button>
+            <AiStopButton
+              busy={suggestBusy}
+              busyLabel="AI 寻源并验真中…"
+              onStop={onStopSuggest}
+              onClick={() => void onSuggestSources()}
+              disabled={disabled || !hasEnabledModels || sources.length >= candidateLimit}
+              icon={<Sparkles size={16} aria-hidden="true" />}
+            >
+              AI 探针寻源（自动剔除失效链接）
+            </AiStopButton>
           </div>
 
           <div className="onb-src-filters">

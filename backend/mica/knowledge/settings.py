@@ -28,6 +28,7 @@ from mica.knowledge.licensed_sources import Credentials, provider_for
 from . import budgets, model_pricing, model_usage
 from . import runlog
 from .domain_policy import domain_key, policy_difference, policy_for
+from .cancellation import check_cancelled
 from ..platform_compat import file_lock
 from .output_language import DEFAULT as DEFAULT_OUTPUT_LANGUAGE, OPTIONS as OUTPUT_LANGUAGES, instruction as language_instruction, read_value as read_language_value, template_words
 
@@ -91,6 +92,15 @@ PROVIDER_PRESETS: list[dict[str, str]] = [
         "default_env": "DASHSCOPE_API_KEY",
     },
     {
+        "id": "qwen_coding",
+        "name": "通义百炼 Coding Plan",
+        "provider": "qwen_coding",
+        "protocol": "anthropic",
+        "base_url": "https://coding.dashscope.aliyuncs.com/apps/anthropic",
+        "default_env": "DASHSCOPE_API_KEY",
+        "default_user_agent": "claude-cli/1.0.0",
+    },
+    {
         "id": "kimi",
         "name": "Moonshot Kimi",
         "provider": "kimi",
@@ -99,12 +109,53 @@ PROVIDER_PRESETS: list[dict[str, str]] = [
         "default_env": "MOONSHOT_API_KEY",
     },
     {
+        "id": "kimi_coding",
+        "name": "Kimi For Coding",
+        "provider": "kimi_coding",
+        "protocol": "anthropic",
+        "base_url": "https://api.kimi.com/coding/v1",
+        "default_env": "KIMI_CODING_API_KEY",
+        "default_user_agent": "claude-cli/1.0.0",
+    },
+    {
         "id": "ark",
         "name": "火山方舟 Ark",
         "provider": "ark",
         "protocol": "openai",
         "base_url": "https://ark.cn-beijing.volces.com/api/v3",
         "default_env": "ARK_API_KEY",
+    },
+    {
+        "id": "ark_coding",
+        "name": "火山方舟 Coding Plan",
+        "provider": "ark_coding",
+        "protocol": "openai",
+        "base_url": "https://ark.cn-beijing.volces.com/api/coding/v3",
+        "default_env": "ARK_API_KEY",
+    },
+    {
+        "id": "minimax",
+        "name": "MiniMax (Anthropic)",
+        "provider": "minimax",
+        "protocol": "anthropic",
+        "base_url": "https://api.minimaxi.com/anthropic",
+        "default_env": "MINIMAX_API_KEY",
+    },
+    {
+        "id": "qianfan",
+        "name": "百度千帆 Qianfan",
+        "provider": "qianfan",
+        "protocol": "openai",
+        "base_url": "https://qianfan.baidubce.com/v2",
+        "default_env": "QIANFAN_API_KEY",
+    },
+    {
+        "id": "qianfan_coding",
+        "name": "百度千帆 Coding Plan",
+        "provider": "qianfan_coding",
+        "protocol": "anthropic",
+        "base_url": "https://qianfan.baidubce.com/anthropic/coding",
+        "default_env": "QIANFAN_API_KEY",
     },
     {
         "id": "siliconflow",
@@ -386,6 +437,9 @@ def detect_protocol(base_url: str, protocol: str = "") -> str:
     return "openai"
 
 
+_COMPAT_USER_AGENTS: tuple[str, ...] = ("claude-cli/1.0.0", "KimiCLI/1.0")
+
+
 def _extract_env_name(raw: str) -> str:
     s = (raw or "").strip()
     if s.startswith("${") and s.endswith("}") and len(s) > 3:
@@ -412,6 +466,39 @@ def _build_http_client(timeout: float, *, target_url: str = "") -> httpx.Client:
         timeout=float(timeout),
         follow_redirects=False,
     )
+
+
+def _normalize_base_url(base_url: str) -> str:
+    """规范化模型服务 Base URL：去首尾空白与末尾斜杠，并剥离误贴的终结点后缀。"""
+    raw = (base_url or "").strip().rstrip("/")
+    for suffix in ("/chat/completions", "/messages", "/responses", "/api/tags", "/models"):
+        if raw.endswith(suffix):
+            raw = raw[: -len(suffix)].rstrip("/")
+            break
+    return raw
+
+
+def _normalize_user_agent(user_agent: str) -> str:
+    """规范化可选的自定义 User-Agent：清理换行防 Header 注入并限制长度。"""
+    return (user_agent or "").replace("\r", "").replace("\n", "").strip()[:200]
+
+
+def _extract_provider_error(payload: Any) -> str:
+    """从通用网关错误响应体中提取可读错误摘要。"""
+    if not isinstance(payload, dict):
+        return ""
+    err = payload.get("error")
+    if isinstance(err, dict):
+        msg = err.get("message") or err.get("msg") or err.get("detail")
+        if isinstance(msg, str) and msg.strip():
+            return msg.strip()
+    elif isinstance(err, str) and err.strip():
+        return err.strip()
+    for key in ("msg", "message", "detail"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip() and val.strip().lower() not in ("success", "ok"):
+            return val.strip()
+    return ""
 
 
 def _extract_model_ids(payload: Any) -> list[str]:
@@ -830,6 +917,7 @@ class SettingsStore:
                 {
                     **m,
                     "protocol": proto,
+                    "user_agent": _normalize_user_agent(str(m.get("user_agent") or "")),
                     "max_output_tokens": int(m.get("max_output_tokens") or 4096),
                     "timeout_seconds": int(m.get("timeout_seconds") or 120),
                     "api_key_configured": bool(raw_val) or proto == "ollama",
@@ -900,6 +988,7 @@ class SettingsStore:
             if parts.hostname in ("127.0.0.1", "localhost", "::1"):
                 is_private = bool(item.get("is_private_boundary", True))
             custom_pricing = model_pricing.normalize_custom_pricing(item.get("pricing"))
+            user_agent = _normalize_user_agent(str(item.get("user_agent") or ""))
             entry_dict: dict[str, Any] = {
                 "uid": uid,
                 "label": str(item.get("label") or model_id).strip()[:120],
@@ -913,6 +1002,8 @@ class SettingsStore:
                 "timeout_seconds": max(5, min(int(item.get("timeout_seconds") or 180), 600)),
                 "enabled": bool(item.get("enabled", True)),
             }
+            if user_agent:
+                entry_dict["user_agent"] = user_agent
             if custom_pricing is not None:
                 entry_dict["pricing"] = custom_pricing
             candidates.append((entry_dict, new_key))
@@ -1016,9 +1107,10 @@ class SettingsStore:
         api_key: str = "",
         api_key_env: str = "",
         existing_uid: str = "",
+        user_agent: str = "",
     ) -> dict[str, Any]:
         """探测 OpenAI / Anthropic / Ollama 兼容端点的可用模型列表（禁止 3xx 泄露密钥）。"""
-        raw_url = (base_url or "").strip().rstrip("/")
+        raw_url = _normalize_base_url(base_url)
         parsed = urlsplit(raw_url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return {"ok": False, "models": [], "error": "请填写合法的 HTTP(S) 服务地址 (Base URL)"}
@@ -1031,68 +1123,103 @@ class SettingsStore:
         proto = detect_protocol(raw_url, protocol)
         if proto == "ollama":
             paths = ["/api/tags", "/v1/models", "/models"]
+        elif raw_url.endswith("/v1"):
+            paths = ["/models"]
+        elif not parsed.path.strip("/"):
+            # 纯域名优先探测标准 /v1/models，再回退 /models
+            paths = ["/v1/models", "/models"]
         else:
-            paths = ["/models"] + ([] if raw_url.endswith("/v1") else ["/v1/models"])
+            paths = ["/models", "/v1/models"]
 
         headers: dict[str, str] = {}
         if key:
             headers["Authorization"] = f"Bearer {key}"
             headers["x-api-key"] = key
             headers["anthropic-version"] = "2023-06-01"
+        explicit_ua = _normalize_user_agent(user_agent)
+        if explicit_ua:
+            headers["User-Agent"] = explicit_ua
 
-        last_err = ""
+        # 优先级记录错误，避免高价值错误（如 401/403）被后续候选路径的 404 覆盖
+        best_err: tuple[int, str] = (-1, "")
+
+        def record_err(priority: int, msg: str) -> None:
+            nonlocal best_err
+            if priority >= best_err[0]:
+                best_err = (priority, msg)
+
         with _build_http_client(15.0, target_url=raw_url) as client:
             for suffix in paths:
-                try:
-                    resp = client.get(f"{raw_url}{suffix}", headers=headers)
-                except Exception as exc:
-                    last_err = f"请求失败: {exc}"
-                    continue
+                active_ua = explicit_ua
+                compat_idx = 0
+                req_headers = dict(headers)
+                while True:
+                    try:
+                        resp = client.get(f"{raw_url}{suffix}", headers=req_headers)
+                    except Exception as exc:
+                        record_err(1, f"请求失败: {exc}")
+                        break
 
-                if 300 <= resp.status_code < 400:
-                    return {
-                        "ok": False,
-                        "models": [],
-                        "error": f"发现接口返回重定向（HTTP {resp.status_code}），已拒绝跟随以保护 API Key，请填写最终地址。",
-                    }
-                if resp.status_code in (401, 403):
-                    last_err = f"身份验证失败 (HTTP {resp.status_code})：请检查 API Key 或环境变量是否有效"
-                    continue
-                if resp.status_code >= 400:
-                    last_err = f"接口返回 HTTP {resp.status_code}"
-                    continue
+                    if 300 <= resp.status_code < 400:
+                        return {
+                            "ok": False,
+                            "models": [],
+                            "error": f"发现接口返回重定向（HTTP {resp.status_code}），已拒绝跟随以保护 API Key，请填写最终地址。",
+                        }
 
-                try:
-                    body = resp.json()
-                except ValueError:
-                    last_err = "接口返回非 JSON 格式内容"
-                    continue
+                    # 自动模式下遇到 403 客户端拦截，依次尝试通用兼容客户端标识（不绑定具体厂商域名）
+                    if resp.status_code == 403 and not explicit_ua and compat_idx < len(_COMPAT_USER_AGENTS):
+                        active_ua = _COMPAT_USER_AGENTS[compat_idx]
+                        compat_idx += 1
+                        req_headers["User-Agent"] = active_ua
+                        continue
 
-                if isinstance(body, dict) and (
-                    body.get("success") is False
-                    or (body.get("msg") and body.get("msg") not in ("success", "ok"))
-                ):
-                    last_err = str(
-                        body.get("msg")
-                        or body.get("message")
-                        or body.get("detail")
-                        or "端点拒绝请求"
-                    )
-                    continue
+                    body: Any = None
+                    try:
+                        body = resp.json()
+                    except ValueError:
+                        body = None
 
-                found = _extract_model_ids(body)
-                if found:
-                    return {"ok": True, "models": found, "protocol": proto}
+                    if resp.status_code in (401, 403):
+                        detail = _extract_provider_error(body)
+                        hint = "（如使用 Coding 订阅网关，请在高级/自定义连接切换其他客户端标识）" if resp.status_code == 403 else ""
+                        msg = f"身份验证失败 (HTTP {resp.status_code})：{detail or '请检查 API Key 或环境变量是否有效'}{hint}"
+                        record_err(3, msg)
+                        break
+                    if resp.status_code >= 400:
+                        detail = _extract_provider_error(body)
+                        prio = 0 if resp.status_code == 404 else 2
+                        record_err(prio, f"接口返回 HTTP {resp.status_code}" + (f"：{detail}" if detail else ""))
+                        break
 
-        if not last_err:
-            last_err = "端点未返回模型列表（部分网关关闭了 /models，可直接在下方手动添加模型 ID）"
+                    if body is None:
+                        record_err(2, "接口返回非 JSON 格式内容")
+                        break
+
+                    if isinstance(body, dict) and (
+                        body.get("success") is False
+                        or (body.get("msg") and str(body.get("msg")).lower() not in ("success", "ok"))
+                        or (body.get("error") is not None and not body.get("data") and not body.get("models"))
+                    ):
+                        record_err(2, _extract_provider_error(body) or "端点拒绝请求")
+                        break
+
+                    found = _extract_model_ids(body)
+                    if found:
+                        res: dict[str, Any] = {"ok": True, "models": found, "protocol": proto}
+                        if active_ua:
+                            res["user_agent"] = active_ua
+                        return res
+                    break
+
+        last_err = best_err[1] or "端点未返回模型列表（部分网关关闭了 /models，可直接在下方手动添加模型 ID）"
         return {"ok": False, "models": [], "error": last_err, "protocol": proto}
 
     def test_model_entry(self, body: dict[str, Any]) -> dict[str, Any]:
         t0 = time.monotonic()
         uid = str(body.get("uid") or "").strip()
         model_id = str(body.get("model_id") or "").strip()
-        base_url = str(body.get("base_url") or "").strip().rstrip("/")
+        base_url = _normalize_base_url(str(body.get("base_url") or ""))
         proto = detect_protocol(base_url, str(body.get("protocol") or ""))
         parsed = urlsplit(base_url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc or not model_id:
@@ -1118,10 +1245,13 @@ class SettingsStore:
                 "category": "auth",
                 "error": "未配置 API Key 或环境变量为空",
             }
-        try:
-            reply = self._invoke_chat(
+        explicit_ua = _normalize_user_agent(str(body.get("user_agent") or ""))
+        pricing = body.get("pricing") if isinstance(body.get("pricing"), dict) else None
+
+        def run_probe(probe_proto: str, probe_ua: str) -> str:
+            return self._invoke_chat(
                 base_url=base_url,
-                protocol=proto,
+                protocol=probe_proto,
                 model_id=model_id,
                 api_key=key,
                 system="You are a connectivity test.",
@@ -1129,25 +1259,49 @@ class SettingsStore:
                 usage_app="connection_test",
                 max_tokens=128,
                 timeout=30,
-                custom_pricing=body.get("pricing") if isinstance(body.get("pricing"), dict) else None,
+                custom_pricing=pricing,
+                user_agent=probe_ua,
             )
-            return {
-                "ok": True,
-                "model": model_id,
-                "protocol": proto,
-                "latency_ms": int((time.monotonic() - t0) * 1000),
-                "reply": reply[:80],
-                "category": "connected",
-            }
-        except WorkspaceError as exc:
-            return {
-                "ok": False,
-                "model": model_id,
-                "protocol": proto,
-                "latency_ms": int((time.monotonic() - t0) * 1000),
-                "category": "provider_error",
-                "error": str(exc),
-            }
+
+        tried: set[tuple[str, str]] = set()
+        queue: list[tuple[str, str]] = [(proto, explicit_ua)]
+        last_exc: WorkspaceError | None = None
+        while queue:
+            probe_proto, probe_ua = queue.pop(0)
+            if (probe_proto, probe_ua) in tried:
+                continue
+            tried.add((probe_proto, probe_ua))
+            try:
+                reply = run_probe(probe_proto, probe_ua)
+                out: dict[str, Any] = {
+                    "ok": True,
+                    "model": model_id,
+                    "protocol": probe_proto,
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                    "reply": reply[:80],
+                    "category": "connected",
+                }
+                if probe_ua:
+                    out["user_agent"] = probe_ua
+                return out
+            except WorkspaceError as exc:
+                last_exc = exc
+                err_text = str(exc)
+                if "HTTP 403" in err_text and not explicit_ua:
+                    for compat_ua in _COMPAT_USER_AGENTS:
+                        queue.append((probe_proto, compat_ua))
+                elif "HTTP 404" in err_text and probe_proto in ("openai", "anthropic"):
+                    alt_proto = "anthropic" if probe_proto == "openai" else "openai"
+                    queue.append((alt_proto, probe_ua))
+
+        return {
+            "ok": False,
+            "model": model_id,
+            "protocol": proto,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "category": "provider_error",
+            "error": str(last_exc) if last_exc else "测试失败",
+        }
 
     def _prepare_chat_request(
         self,
@@ -1161,9 +1315,13 @@ class SettingsStore:
         max_tokens: int = 4096,
         thinking: str = "default",
         reasoning_effort: str = "default",
+        user_agent: str = "",
     ) -> tuple[str, str, dict[str, str], dict[str, Any]]:
-        url = base_url.rstrip("/")
+        url = _normalize_base_url(base_url)
         headers = {"Content-Type": "application/json"}
+        ua = _normalize_user_agent(user_agent)
+        if ua:
+            headers["User-Agent"] = ua
         payload: dict[str, Any] = {"model": model_id, "max_tokens": max_tokens}
         if protocol == "anthropic":
             endpoint = url if url.endswith("/messages") else (f"{url}/messages" if url.endswith("/v1") else f"{url}/v1/messages")
@@ -1175,12 +1333,14 @@ class SettingsStore:
                 budget = min(max(1024, max_tokens // 2), max_tokens - 512)
                 payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
         else:
+            has_path = bool(urlsplit(url).path.strip("/"))
             endpoint = (
                 url
                 if url.endswith("/chat/completions")
                 else (
                     f"{url}/v1/chat/completions"
-                    if protocol == "ollama" and not url.endswith("/v1") and "/v1/" not in url
+                    if (protocol == "ollama" and not url.endswith("/v1") and "/v1/" not in url)
+                    or (protocol != "ollama" and not has_path)
                     else f"{url}/chat/completions"
                 )
             )
@@ -1268,6 +1428,7 @@ class SettingsStore:
         usage_result: dict[str, Any] | None = None,
         max_payload_bytes: int = 0,
         custom_pricing: dict[str, Any] | None = None,
+        user_agent: str = "",
     ) -> str:
         url, endpoint, headers, payload = self._prepare_chat_request(
             base_url=base_url,
@@ -1279,6 +1440,7 @@ class SettingsStore:
             max_tokens=max_tokens,
             thinking=thinking,
             reasoning_effort=reasoning_effort,
+            user_agent=user_agent,
         )
         if max_payload_bytes:
             # ASCII 转义及默认分隔符比传输 JSON 更保守；这不是供应商 tokenizer 的物理上界。
@@ -1287,6 +1449,7 @@ class SettingsStore:
                 raise WorkspaceError("睡梦复盘输入超过封装字节预算", 422)
             if usage_result is not None:
                 usage_result["estimated_input_tokens"] = estimated
+        check_cancelled()
         data = None
         day = _now()[:10]
         try:
@@ -1311,6 +1474,8 @@ class SettingsStore:
                 usage_app=usage_app,
                 custom_pricing=custom_pricing,
             )
+        # 调用期间用户点了停止：这次结果作废，不让后续流程拿去落库（用量已在上面照常记账）。
+        check_cancelled()
         return self._extract_nonstream_reply(protocol, data)
 
     def _invoke_chat_stream(
@@ -1328,6 +1493,7 @@ class SettingsStore:
         thinking: str = "default",
         reasoning_effort: str = "default",
         custom_pricing: dict[str, Any] | None = None,
+        user_agent: str = "",
     ) -> Iterator[str]:
         url, endpoint, headers, payload = self._prepare_chat_request(
             base_url=base_url,
@@ -1339,12 +1505,14 @@ class SettingsStore:
             max_tokens=max_tokens,
             thinking=thinking,
             reasoning_effort=reasoning_effort,
+            user_agent=user_agent,
         )
         stream_payload: dict[str, Any] = {**payload, "stream": True}
         if protocol == "openai":
             stream_payload["stream_options"] = {"include_usage": True}
         day = _now()[:10]
         usage_acc: dict[str, Any] = {}
+        check_cancelled()
         try:
             with _build_http_client(float(timeout), target_url=url) as client:
                 active_payload = stream_payload
@@ -1375,6 +1543,8 @@ class SettingsStore:
                                 yield full
                             return
                         for raw_line in resp.iter_lines():
+                            # 逐块检查停止：一旦取消就关掉上游连接，模型不再继续生成。
+                            check_cancelled()
                             line = raw_line.strip()
                             if not line or line.startswith(":"):
                                 continue
@@ -1533,6 +1703,7 @@ class SettingsStore:
                 timeout=int(app_cfg.get("timeout_seconds") or 0) or chosen["timeout_seconds"],
                 thinking="off", usage_result=result, max_payload_bytes=max_input_tokens, usage_app="sleep",
                 custom_pricing=chosen.get("pricing"),
+                user_agent=str(chosen.get("user_agent") or ""),
             )
         finally:
             with self._pool_lock:
@@ -1571,6 +1742,7 @@ class SettingsStore:
                     if index == len(candidates) - 1 and attempt == retries:
                         raise WorkspaceError(last_error, 409)
                     continue
+                check_cancelled()
                 self.consume_budget("model", 1)
                 t0 = time.monotonic()
                 max_tokens = int(app_cfg.get("max_output_tokens") or 0) or chosen["max_output_tokens"]
@@ -1595,6 +1767,7 @@ class SettingsStore:
                         thinking=thinking,
                         reasoning_effort=reasoning_effort,
                         custom_pricing=chosen.get("pricing"),
+                        user_agent=str(chosen.get("user_agent") or ""),
                     )
                 except (httpx.HTTPError, WorkspaceError) as exc:
                     if getattr(exc, "status", 0) in (403, 409, 429):
@@ -1659,6 +1832,7 @@ class SettingsStore:
                     if index == len(candidates) - 1 and attempt == retries:
                         raise WorkspaceError(last_error, 409)
                     continue
+                check_cancelled()
                 self.consume_budget("model", 1)
                 t0 = time.monotonic()
                 max_tokens = int(app_cfg.get("max_output_tokens") or 0) or chosen["max_output_tokens"]
@@ -1688,6 +1862,7 @@ class SettingsStore:
                         thinking=thinking,
                         reasoning_effort=reasoning_effort,
                         custom_pricing=chosen.get("pricing"),
+                        user_agent=str(chosen.get("user_agent") or ""),
                     ):
                         if not emitted_any:
                             emitted_any = True

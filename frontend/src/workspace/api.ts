@@ -33,11 +33,17 @@ export function parseApiKey(input: string) {
   return { api_key_env: env.trim(), api_key: "" };
 }
 
+/** X-Mica-Operation 请求头：后端据此找到这次调用的取消令牌；没有操作 id 时不带。 */
+function operationHeader(operation?: string): Record<string, string> {
+  return operation ? { "X-Mica-Operation": operation } : {};
+}
+
 export async function api<T>(
   path: string,
-  init?: RequestInit & { timeoutMs?: number },
+  // operation：可停止的 AI 调用传操作 id（随 X-Mica-Operation 请求头发给后端），见 aiOperation.ts。
+  init?: RequestInit & { timeoutMs?: number; operation?: string },
 ): Promise<T> {
-  const { timeoutMs = 30000, ...request } = init || {};
+  const { timeoutMs = 30000, operation, ...request } = init || {};
   const controller = new AbortController();
   const cancel = () => controller.abort();
   init?.signal?.addEventListener("abort", cancel, { once: true });
@@ -50,8 +56,8 @@ export async function api<T>(
       signal: controller.signal,
       headers:
         init?.body instanceof FormData
-          ? undefined
-          : { "Content-Type": "application/json", ...init?.headers },
+          ? (operation ? operationHeader(operation) : undefined)
+          : { "Content-Type": "application/json", ...init?.headers, ...operationHeader(operation) },
     });
     const data = await res.json().catch(() => null);
     if (!res.ok || data?.ok === false) {
@@ -80,6 +86,8 @@ export async function streamSse(
   body: Record<string, unknown>,
   opts: {
     signal?: AbortSignal;
+    /** 可停止的流式调用传操作 id，点「停止」时后端会立刻关掉上游连接。 */
+    operation?: string;
     onEvent: (event: string, data: Record<string, unknown>) => void;
   },
 ): Promise<void> {
@@ -90,6 +98,7 @@ export async function streamSse(
     headers: {
       "Content-Type": "application/json",
       Accept: "text/event-stream",
+      ...operationHeader(opts.operation),
     },
     body: JSON.stringify(body),
   });

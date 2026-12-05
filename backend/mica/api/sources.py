@@ -147,6 +147,12 @@ async def discovery_processing_status(request: Request) -> JSONResponse:
     return JSONResponse(await run_in_threadpool(request.app.state.discovery.screening_status))
 
 
+async def stop_discovery(request: Request) -> JSONResponse:
+    """用户主动停止正在进行的 AI 萃取；当前没有任务在跑时原样返回状态。"""
+    await _object_body(request)
+    return JSONResponse(await run_in_threadpool(request.app.state.discovery.stop_screening))
+
+
 async def collect_discovery_now(request: Request) -> JSONResponse:
     """对全部启用信源立即各采集一轮（忽略调度到期时间），并返回逐源结果。"""
     await _object_body(request)
@@ -592,6 +598,7 @@ def source_routes() -> list[Route]:
         Route("/api/v1/discovery/collect", collect_discovery_now, methods=["POST"]),
         Route("/api/v1/discovery/process", discovery_processing_status, methods=["GET"]),
         Route("/api/v1/discovery/process", process_discovery, methods=["POST"]),
+        Route("/api/v1/discovery/stop", stop_discovery, methods=["POST"]),
         Route("/api/v1/discovery/rescreen", rescreen_discovery, methods=["POST"]),
         Route("/api/v1/deep-intel", list_deep_intel, methods=["GET"]),
         Route("/api/v1/deep-intel/run", run_deep_intel, methods=["POST"]),

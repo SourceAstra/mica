@@ -13,6 +13,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from mica.api.workspace import _field, _object_body, _source_text
+from mica.knowledge.cancellation import OperationCancelled, adopt_token, current_token
+from mica.knowledge import runlog
 from mica.knowledge.discovery_papers import DiscoveryPapers, has_pdf_attachment
 from mica.knowledge.reading_reports import ReadingSource, all_passages
 from mica.knowledge.reading_sources import ExternalReadingBound, ReadingCandidate
@@ -273,8 +275,13 @@ def _sse_format(event: str, data: dict[str, Any]) -> bytes:
 
 def _sse_stream(
     sync_iter_factory: Callable[[], Iterator[dict[str, Any]]],
-    *, on_read: Callable[[], Any] | None = None,
+    *,
+    on_read: Callable[[], Any] | None = None,
+    task: str = "READ",
 ) -> StreamingResponse:
+    # 取消令牌要在这里同步取出并显式带进工作线程：线程不继承上下文，流式阶段也已不在请求的上下文里。
+    token = current_token()
+
     async def event_gen():
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
@@ -282,6 +289,7 @@ def _sse_stream(
 
         def worker() -> None:
             gen = None
+            adopt_token(token)
             try:
                 gen = sync_iter_factory()
                 for item in gen:
@@ -289,6 +297,9 @@ def _sse_stream(
                         break
                     ev_type = str(item.get("type") or "delta")
                     loop.call_soon_threadsafe(queue.put_nowait, (ev_type, item))
+            except OperationCancelled:
+                # 用户已停止：上游连接随生成器一起关掉，不再向已断开的客户端推送。
+                runlog.log(task, "STREAM", "stopped")
             except WorkspaceError as exc:
                 loop.call_soon_threadsafe(queue.put_nowait, ("error", {"error": str(exc), "status": exc.status}))
             except Exception as exc:

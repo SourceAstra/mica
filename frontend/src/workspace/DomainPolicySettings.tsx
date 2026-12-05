@@ -1,6 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { api, message } from "./api";
+import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
+import type { AiOperation } from "./aiOperation";
+import { AiStopButton } from "./AiStopButton";
 import { SettingsSaveBar } from "./SettingsLayout";
 import type { DomainPolicyConfig, DomainPromptsConfig } from "./types";
 import { Tabs } from "./ui";
@@ -56,6 +59,7 @@ export function DomainPolicySettings({ active, domains, section: promptsTab, onS
   const [notice, setNotice] = useState("");
   const [saving, setSaving] = useState(false);
   const [generating, setGenerating] = useState(false);
+  const generateOp = useRef<AiOperation | null>(null);
   const domain = domains.includes(chosen) ? chosen : "";
   const query = domain ? "?domain=" + encodeURIComponent(domain) : "";
   const record = saved?.domain === domain ? saved.record : null;
@@ -152,15 +156,21 @@ export function DomainPolicySettings({ active, domains, section: promptsTab, onS
     if (!domain || busy) return;
     setGenerating(true);
     setError("");
+    const op = newAiOperation();
+    generateOp.current = op;
     try {
       const next = await api<{ value: PolicyValue }>("/settings/prompts/generate" + query, {
         method: "POST", body: "{}", timeoutMs: 90000,
+        signal: op.controller.signal, operation: op.operation,
       });
       setDraft(draftFrom(next.value));
       setNotice("已生成 " + domain + " 的草稿。确认后保存。");
     } catch (reason) {
-      setError(message(reason));
+      // 用户点了停止：草稿保持原样，不写入半成品。
+      if (isStopped(op)) setNotice("已停止生成本领域策略草稿。");
+      else setError(message(reason));
     } finally {
+      if (generateOp.current === op) generateOp.current = null;
       setGenerating(false);
     }
   };
@@ -176,9 +186,13 @@ export function DomainPolicySettings({ active, domains, section: promptsTab, onS
               : "适用于未指定画像领域，以及同时涉及多个领域的任务。"}
           </p>
           <div className="settings-link-row">
-            {domain && <button type="button" className="workspace-btn" disabled={busy} onClick={() => { void generate(); }}>
-              {generating ? "正在生成…" : "生成本领域草稿"}
-            </button>}
+            {domain && <AiStopButton
+              className="workspace-btn" busy={generating} busyLabel="正在生成…"
+              onStop={() => stopAiOperation(generateOp.current)}
+              onClick={() => { void generate(); }} disabled={busy}
+            >
+              生成本领域草稿
+            </AiStopButton>}
             <button type="button" className="workspace-text" disabled={busy}
               onClick={() => patch(draftFrom(record.fallback))}>{domain ? "恢复继承" : "恢复内置默认"}</button>
           </div>

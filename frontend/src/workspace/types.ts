@@ -596,6 +596,8 @@ export type DiscoveryProcessingResult = {
   supplemented: number; failed: number; started: boolean; running: boolean;
   error: string | null; retry_at: string | null; reason?: string;
   model_uid?: string; interrupted?: boolean; waiting_for_model?: boolean; budget_exhausted?: boolean;
+  /** 用户主动停止了本轮萃取（区别于租约丢失等被动中断）。 */
+  cancelled?: boolean;
   pending?: number; has_more?: boolean; manual?: boolean; progress?: DiscoveryScreeningProgress;
   finished_at?: string; next_material_retry_at?: string | null;
 };
@@ -879,6 +881,7 @@ export type ProviderPreset = {
   protocol: "openai" | "anthropic" | "ollama";
   base_url: string;
   default_env: string;
+  default_user_agent?: string;
 };
 
 export type EnvKeyInfo = {
@@ -902,6 +905,7 @@ export type ModelPoolEntry = {
   provider: string;
   protocol: "openai" | "anthropic" | "ollama";
   base_url: string;
+  user_agent?: string;
   api_key_env: string;
   api_key_configured?: boolean;
   api_key_masked?: string;
@@ -941,6 +945,8 @@ export type ModelPoolResponse = {
 export type ModelTestResult = {
   ok: boolean;
   uid?: string;
+  protocol?: ModelPoolEntry["protocol"];
+  user_agent?: string;
   latency_ms?: number;
   reply_preview?: string;
   error?: string;

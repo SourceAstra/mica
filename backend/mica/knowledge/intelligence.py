@@ -5,11 +5,12 @@ from __future__ import annotations
 import concurrent.futures
 import re
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 
 from .budgets import BudgetExhausted
+from .cancellation import copy_token_context
 from .discovery_preferences import PROFILE_EXCLUDED_REASON, assess_candidate
 from .domain_policy import domain_key, policy_for
 from . import runlog
@@ -63,15 +64,25 @@ _GIT_TRAILER = re.compile(
 )
 
 BRIEF_VERSION = 5
-BRIEF_READY_SQL = """COALESCE(json_extract(f.brief_json,'$.version') IN (2, 3, 4, 5)
-    AND json_extract(f.brief_json,'$.language')=:language, 0)"""
-LEGACY_TASTE_FILTER_PATTERN = "画像降噪 · 命中「%"
+BRIEF_RETRY_REASON = "标题或摘要未通过校验，等待重新生成"
+ISOLATED_RETRY_REASON = "单条筛选输出异常，已延后重试"
+# 输出语言在生成时固定，已有简报随材料版本复用。
+BRIEF_READY_SQL = """CASE WHEN json_valid(f.brief_json) THEN COALESCE(
+    json_extract(f.brief_json,'$.version') IN (2, 3, 4, 5)
+    AND trim(json_extract(f.brief_json,'$.title'))<>''
+    AND trim(json_extract(f.brief_json,'$.summary'))<>'', 0) ELSE 0 END"""
+LEGACY_TASTE_FILTER_PREFIX = "画像降噪 · 命中「"
+LEGACY_TASTE_FILTER_PATTERN = LEGACY_TASTE_FILTER_PREFIX + "%"
 LEGACY_TASTE_FILTER_SQL = f"(f.decision='filtered' AND f.reason LIKE '{LEGACY_TASTE_FILTER_PATTERN}')"
 SCREENING_FILTERED_SQL = f"COALESCE(f.decision='filtered' AND NOT {LEGACY_TASTE_FILTER_SQL}, 0)"
-SCREENING_PENDING_SQL = f"""(f.candidate_id IS NULL OR (f.decision='selected' AND NOT {BRIEF_READY_SQL})
-    OR {LEGACY_TASTE_FILTER_SQL}
-    OR (f.reason='{PROFILE_EXCLUDED_REASON}' AND :profile_revision IS NOT NULL
-        AND f.profile_revision_id IS NOT :profile_revision))"""
+SCREENING_INCOMPLETE_SQL = f"""(f.decision='selected' AND NOT {BRIEF_READY_SQL}
+    AND ((f.model_uid='' AND f.brief_json IS NULL) OR f.reason='{BRIEF_RETRY_REASON}'
+         OR f.reason LIKE '{ISOLATED_RETRY_REASON}%'))"""
+SCREENING_PENDING_SQL = f"""(f.candidate_id IS NULL OR {SCREENING_INCOMPLETE_SQL}
+    OR (({LEGACY_TASTE_FILTER_SQL}
+         OR (f.reason='{PROFILE_EXCLUDED_REASON}' AND :profile_revision IS NOT NULL
+             AND f.profile_revision_id IS NOT :profile_revision))
+        AND (f.model_uid='' OR {BRIEF_READY_SQL})))"""
 
 SIGNAL_TYPES = ("breaking_change", "benchmark", "deep_dive", "contradiction", "trend", "routine")
 EVIDENCE_LEVELS = ("primary", "secondary", "noise")
@@ -111,6 +122,13 @@ class PreprocessedEntry:
     reason: str
     brief: IntelligenceBrief | None
     model_uid: str = ""
+
+
+class PartialScreeningFailure(Exception):
+    def __init__(self, error: WorkspaceError, entries: list[PreprocessedEntry]):
+        super().__init__(str(error))
+        self.error = error
+        self.entries = entries
 
 
 def _field(value: Any, limit: int) -> str:
@@ -396,6 +414,14 @@ def _screen_shard(
 TASTE_SUPPRESSION_REASON = "手动概念排除"
 
 
+def l1_can_reopen(reason: str) -> bool:
+    """识别可随画像或领域策略变化而放行的历史前置拒绝。"""
+    return reason == PROFILE_EXCLUDED_REASON or reason.startswith((
+        TASTE_SUPPRESSION_REASON + " · ", LEGACY_TASTE_FILTER_PREFIX,
+        "命中排除词「", "未命中活跃专题或核心关注词",
+    ))
+
+
 def taste_suppression(row: Any, context: dict[str, Any]) -> str:
     text = f"{row['title']} {row['excerpt'] or ''}".casefold()
     term = next((rule["term"] for rule in context.get("hard_suppressions", [])
@@ -417,6 +443,119 @@ def screening_taste_meta(row: Any, brief: dict[str, Any], profile: dict[str, Any
     return {"taste_revision": context.get("revision"), "direction_id": direction_id,
             "direction_status": fit.status, "direction_reason": fit.reason,
             "direction_weight": fit.weight, "feedback_refs": refs}
+
+
+def screening_score(row: Any, brief: dict[str, Any], profile: dict[str, Any],
+                    context: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **{key: brief[key] for key in (
+            "relevance", "novelty", "depth", "signal_type", "why_you", "metrics",
+            "evidence_level", "topic_branch", "knowledge_delta",
+        ) if key in brief},
+        **screening_taste_meta(row, brief, profile, context),
+    }
+
+
+def evaluate_l1_noise(
+    row: Any,
+    config: dict[str, Any],
+    *,
+    taste_context: dict[str, Any] | None = None,
+    discovery_profile: dict[str, Any] | None = None,
+) -> tuple[str | None, Any]:
+    """L1 0-Token 前置降噪原语（SSOT）：返回 (拦截原因或 None, assess_candidate 结果)。"""
+    taste_context = taste_context or {}
+    title, excerpt = row["title"], row["excerpt"]
+    row_keys = row.keys() if hasattr(row, "keys") else ()
+    adapter = row["adapter"] if "adapter" in row_keys else ""
+    url = row["url"] if "url" in row_keys else ""
+    domain = row["domain"]
+    policy = config.get("policy") or {}
+    excludes = [word.casefold() for word in (config.get("exclude_keywords") or [])]
+    high_kws = list(config.get("high_keywords") or [])
+    gate_mode = str(policy.get("positive_gate_mode") or "broad_sources")
+    broad_patterns = [str(p).strip().lower() for p in (policy.get("broad_source_patterns") or []) if str(p).strip()]
+    head_lower = f"{title} {excerpt[:400]}".casefold()
+
+    fit = assess_candidate(row, discovery_profile or {})
+    if fit.status == "excluded":
+        return fit.reason, fit
+    confirmed_focus = bool(fit.direction_id)
+
+    # L1 闸门 1：Git 补丁与构建噪音
+    if adapter == "git_releases" and url:
+        rel_reason = release_noise_reason(url, excerpt, title)
+        if rel_reason:
+            return rel_reason, fit
+
+    # L1 闸门 2：中英双语负向词 + 明确抑制概念 + 跨行业通用商业/非正文噪音
+    hit = next((word for word in excludes if _match_term(word, head_lower)), None)
+    if hit:
+        return f"命中排除词「{hit}」（0-Token 前置降噪）", fit
+    suppression = taste_suppression(row, taste_context)
+    if suppression:
+        return suppression, fit
+    gen_hit = next((pat.search(head_lower) for pat in _UNIVERSAL_NOISE_PATTERNS if pat.search(head_lower)), None)
+    if gen_hit:
+        return f"命中通用营销/招聘/公告噪音「{gen_hit.group(0)}」（0-Token 前置降噪）", fit
+
+    # L1 闸门 3：可配置正向专题相关性门禁（默认仅对宽泛综合源或用户配置的泛源域名生效）
+    url_low = str(url).lower()
+    is_broad_source = (
+        adapter in ("rss", "web")
+        or any(pat in url_low for pat in broad_patterns)
+    )
+    apply_pos_gate = (gate_mode == "all") or (gate_mode == "broad_sources" and is_broad_source)
+    scoped_taste = {
+        **taste_context,
+        "branches": [branch for branch in (taste_context.get("branches") or [])
+                     if domain_key(branch.get("domain")) == domain_key(domain)],
+    }
+    positive_terms = _extract_positive_terms(high_kws, scoped_taste)
+    if apply_pos_gate and not confirmed_focus and len(positive_terms) >= 4:
+        probe_text = f"{title} {excerpt[:600]}".casefold()
+        domain_tokens = [
+            t for t in re.findall(r"[a-zA-Z0-9]{2,}|[\u4e00-\u9fff]{2,6}", str(domain))
+            if t.casefold() not in _STOP_BRANCH_WORDS
+        ]
+        if not any(_match_term(t, probe_text) for t in positive_terms) and not any(
+            _match_term(t, probe_text) for t in domain_tokens
+        ):
+            return "未命中活跃专题或核心关注词（0-Token 前置降噪）", fit
+
+    return None, fit
+
+
+def evaluate_l2_gate(
+    brief_data: dict[str, Any],
+    policy: dict[str, Any],
+    *,
+    confirmed_focus: bool = False,
+    raw_reason: str = "",
+) -> str | None:
+    """L2 代码硬门槛原语（SSOT）：基于已提取的结构化字段做 0-Token 门槛判别。"""
+    min_rel = float(policy.get("min_relevance", 3.0))
+    min_dep = int(policy.get("min_depth", 2))
+    drop_routine = bool(policy.get("drop_routine_signals", True))
+    evidence_level = str(brief_data.get("evidence_level") or "").strip().lower()
+    try:
+        relevance = float(brief_data.get("relevance", 0.0))
+    except (TypeError, ValueError):
+        relevance = 0.0
+    try:
+        depth = int(brief_data.get("depth", 0))
+    except (TypeError, ValueError):
+        depth = 0
+    signal_type = str(brief_data.get("signal_type") or "").strip().lower()
+
+    if evidence_level == "noise":
+        suffix = f"（{raw_reason[:80]}）" if raw_reason else ""
+        return f"证据等级判定为噪音/软文，已自动过滤{suffix}"
+    if relevance < min_rel or (depth < min_dep and not confirmed_focus):
+        return f"相关性({relevance})或深度({depth})低于配置底线({min_rel}/{min_dep})"
+    if drop_routine and signal_type == "routine" and relevance < max(min_rel + 0.8, 3.8):
+        return "例行常规动态，无显著认知增量"
+    return None
 
 
 def preprocess_batch(
@@ -460,69 +599,24 @@ def preprocess_batch(
     send_model = bool(use_model and (model_uid or pooled_screening))
     for index, row in enumerate(rows):
         title, excerpt = row["title"], row["excerpt"]
-        row_keys = row.keys() if hasattr(row, "keys") else ()
-        adapter = row["adapter"] if "adapter" in row_keys else ""
-        url = row["url"] if "url" in row_keys else ""
         domain = row["domain"]
         config = policies[domain]
-        policy = config.get("policy") or {}
-        excludes = [word.casefold() for word in (config.get("exclude_keywords") or [])]
         high_kws = list(config.get("high_keywords") or [])
-        gate_mode = str(policy.get("positive_gate_mode") or "broad_sources")
-        broad_patterns = [str(p).strip().lower() for p in (policy.get("broad_source_patterns") or []) if str(p).strip()]
-        head_lower = f"{title} {excerpt[:400]}".casefold()
-        fit = assess_candidate(row, discovery_profile or {})
-        if fit.status == "excluded":
-            entries.append(PreprocessedEntry("filtered", fit.reason, None))
+        l1_reason, fit = evaluate_l1_noise(
+            row,
+            config,
+            taste_context=taste_context,
+            discovery_profile=discovery_profile,
+        )
+        if l1_reason:
+            entries.append(PreprocessedEntry("filtered", l1_reason, None))
             continue
         confirmed_focus = bool(fit.direction_id)
-
-        # L1 闸门 1：Git 补丁与构建噪音
-        if adapter == "git_releases" and url:
-            rel_reason = release_noise_reason(url, excerpt, title)
-            if rel_reason:
-                entries.append(PreprocessedEntry("filtered", rel_reason, None))
-                continue
-
-        # L1 闸门 2：中英双语负向词 + 明确抑制概念 + 跨行业通用商业/非正文噪音
-        hit = next((word for word in excludes if _match_term(word, head_lower)), None)
-        if hit:
-            entries.append(PreprocessedEntry("filtered", f"命中排除词「{hit}」（0-Token 前置降噪）", None))
-            continue
-        suppression = taste_suppression(row, taste_context)
-        if suppression:
-            entries.append(PreprocessedEntry("filtered", suppression, None))
-            continue
-        gen_hit = next((pat.search(head_lower) for pat in _UNIVERSAL_NOISE_PATTERNS if pat.search(head_lower)), None)
-        if gen_hit:
-            entries.append(PreprocessedEntry("filtered", f"命中通用营销/招聘/公告噪音「{gen_hit.group(0)}」（0-Token 前置降噪）", None))
-            continue
-
-        # L1 闸门 3：可配置正向专题相关性门禁（默认仅对宽泛综合源或用户配置的泛源域名生效）
-        url_low = str(url).lower()
-        is_broad_source = (
-            adapter in ("rss", "web")
-            or any(pat in url_low for pat in broad_patterns)
-        )
-        apply_pos_gate = (gate_mode == "all") or (gate_mode == "broad_sources" and is_broad_source)
         scoped_taste = {
             **(taste_context or {}),
             "branches": [branch for branch in ((taste_context or {}).get("branches") or [])
                          if domain_key(branch.get("domain")) == domain_key(domain)],
         }
-        positive_terms = _extract_positive_terms(high_kws, scoped_taste)
-        if apply_pos_gate and not confirmed_focus and len(positive_terms) >= 4:
-            probe_text = f"{title} {excerpt[:600]}".casefold()
-            domain_tokens = [
-                t for t in re.findall(r"[a-zA-Z0-9]{2,}|[\u4e00-\u9fff]{2,6}", str(domain))
-                if t.casefold() not in _STOP_BRANCH_WORDS
-            ]
-            if not any(_match_term(t, probe_text) for t in positive_terms) and not any(
-                _match_term(t, probe_text) for t in domain_tokens
-            ):
-                entries.append(PreprocessedEntry("filtered", "未命中活跃专题或核心关注词（0-Token 前置降噪）", None))
-                continue
-
         scoped_taste["active_anchors"] = [*(scoped_taste.get("active_anchors") or []),
                                          *(domain_anchors or {}).get(domain_key(domain), [])]
         entries.append(
@@ -641,13 +735,14 @@ def preprocess_batch(
     runlog.log("SCREEN", "BATCH", "started", rows=len(rows), to_model=len(material),
                workers=workers, shards=len(shards))
     shard_results: list[tuple[dict[int, dict[str, Any]], list[Any], str]] = []
-    budget_error: WorkspaceError | None = None
+    batch_error: WorkspaceError | None = None
     failures: list[tuple[dict[int, dict[str, Any]], WorkspaceError]] = []
     if len(shards) > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(shards))) as executor:
+            # 线程池不继承上下文：每个分片各复制一份带进去，「停止萃取」才能在分片里被模型网关看到。
             futures = {
-                executor.submit(_screen_shard, models, model_uid, shard, shard_system(shard), language,
-                                f"{i + 1}/{len(shards)}"): shard
+                executor.submit(copy_token_context().run, _screen_shard, models, model_uid, shard,
+                                shard_system(shard), language, f"{i + 1}/{len(shards)}"): shard
                 for i, shard in enumerate(shards)
             }
             for future in concurrent.futures.as_completed(futures):
@@ -656,68 +751,53 @@ def preprocess_batch(
                     parsed, used_uid = future.result()
                     shard_results.append((shard, parsed, used_uid))
                 except BudgetExhausted as exc:
-                    budget_error = budget_error or exc
+                    batch_error = batch_error or exc
                 except WorkspaceError as exc:
                     failures.append((shard, exc))
     else:
         try:
             parsed, used_uid = _screen_shard(models, model_uid, shards[0], shard_system(shards[0]), language, "1/1")
             shard_results.append((shards[0], parsed, used_uid))
+        except BudgetExhausted as exc:
+            batch_error = exc
         except WorkspaceError as exc:
             failures.append((shards[0], exc))
-    if budget_error is not None:
-        runlog.log("SCREEN", "BATCH", "✗", error="预算耗尽", dur=f"{time.monotonic() - batch_t0:.1f}s")
-        raise budget_error
     # 失败分片按配置的 retries 进行隔离拆条重试，避免单条坏数据拖垮整批。
     isolated_failures: dict[int, str] = {}
     first_fatal: WorkspaceError | None = None
     for shard, last_exc in failures:
+        if batch_error is not None:
+            break
         if retries <= 0:
-            runlog.log("SCREEN", "BATCH", "✗", error=str(last_exc)[:120],
-                       dur=f"{time.monotonic() - batch_t0:.1f}s")
-            raise last_exc
-        if len(shard) > 1:
-            for item_idx, item_val in shard.items():
-                single_shard = {item_idx: item_val}
-                item_exc: WorkspaceError | None = None
-                for att in range(retries):
-                    try:
-                        parsed, used_uid = _screen_shard(models, model_uid, single_shard, shard_system(single_shard), language, "retry")
-                        shard_results.append((single_shard, parsed, used_uid))
-                        item_exc = None
-                        break
-                    except WorkspaceError as exc:
-                        if isinstance(exc, BudgetExhausted):
-                            raise
-                        item_exc = exc
-                if item_exc is not None:
-                    first_fatal = first_fatal or item_exc
-                    isolated_failures[item_idx] = str(item_exc)[:120]
-        else:
-            item_idx = next(iter(shard))
-            item_exc = last_exc
-            for att in range(retries):
+            batch_error = last_exc
+            break
+        for item_idx, item in shard.items():
+            single_shard = {item_idx: item}
+            item_exc: WorkspaceError | None = last_exc
+            for _ in range(retries):
                 try:
-                    parsed, used_uid = _screen_shard(models, model_uid, shard, shard_system(shard), language, "retry")
-                    shard_results.append((shard, parsed, used_uid))
+                    parsed, used_uid = _screen_shard(models, model_uid, single_shard, shard_system(single_shard), language, "retry")
+                    shard_results.append((single_shard, parsed, used_uid))
                     item_exc = None
                     break
+                except BudgetExhausted as exc:
+                    batch_error = exc
+                    break
                 except WorkspaceError as exc:
-                    if isinstance(exc, BudgetExhausted):
-                        raise
                     item_exc = exc
+            if batch_error is not None:
+                break
             if item_exc is not None:
                 first_fatal = first_fatal or item_exc
                 isolated_failures[item_idx] = str(item_exc)[:120]
 
-    if not shard_results and first_fatal is not None:
-        runlog.log("SCREEN", "BATCH", "✗", error=str(first_fatal)[:120],
-                   dur=f"{time.monotonic() - batch_t0:.1f}s")
-        raise first_fatal
+    if not shard_results and (error := batch_error or first_fatal) is not None:
+        runlog.log("SCREEN", "BATCH", "✗", error=str(error)[:120], dur=f"{time.monotonic() - batch_t0:.1f}s")
+        raise error
     for item_idx, err_msg in isolated_failures.items():
         entries[item_idx] = PreprocessedEntry(
             "selected",
-            f"单条筛选输出异常，已延后重试（{err_msg[:80]}）",
+            f"{ISOLATED_RETRY_REASON}（{err_msg[:80]}）",
             None,
             model_uid or "__retry__",
         )
@@ -737,32 +817,30 @@ def preprocess_batch(
             if brief:
                 brief = replace(brief, language=language, language_mode="model")
                 policy = policies[source["domain"]].get("policy") or {}
-                min_rel = float(policy.get("min_relevance", 3.0))
-                min_dep = int(policy.get("min_depth", 2))
-                drop_routine = bool(policy.get("drop_routine_signals", True))
-                # L2 代码硬门槛：按可配置阈值拦截噪音、过浅、低相关或无增量例行更新的条目
-                if brief.evidence_level == "noise":
+                # L2 代码硬门槛：命中拦截时保留 brief/score 资产以便未来调松阈值时 0-Token 恢复
+                l2_reason = evaluate_l2_gate(
+                    asdict(brief),
+                    policy,
+                    confirmed_focus=bool(source.get("matches_confirmed_focus")),
+                    raw_reason=reason,
+                )
+                if l2_reason:
                     final_decision = "filtered"
-                    reason = f"证据等级判定为噪音/软文，已自动过滤（{reason[:80]}）"
-                    brief = None
-                elif brief.relevance < min_rel or (brief.depth < min_dep and not source.get("matches_confirmed_focus")):
-                    final_decision = "filtered"
-                    reason = f"相关性({brief.relevance})或深度({brief.depth})低于配置底线({min_rel}/{min_dep})"
-                    brief = None
-                elif drop_routine and brief.signal_type == "routine" and brief.relevance < max(min_rel + 0.8, 3.8):
-                    final_decision = "filtered"
-                    reason = "例行常规动态，无显著认知增量"
-                    brief = None
+                    reason = l2_reason
             elif keep:
                 ev_raw = str(result.get("evidence_level") or "").strip().lower()
                 if ev_raw == "noise":
                     final_decision = "filtered"
                     reason = "证据等级判定为噪音/软文，已自动过滤"
                 else:
-                    reason = "标题或摘要未通过校验，等待重新生成"
+                    reason = BRIEF_RETRY_REASON
             entries[index] = PreprocessedEntry(final_decision, reason, brief, used_uid)
         if shard:
             raise invalid
+    if batch_error is not None:
+        runlog.log("SCREEN", "BATCH", "partial", error=str(batch_error)[:120],
+                   dur=f"{time.monotonic() - batch_t0:.1f}s")
+        raise PartialScreeningFailure(batch_error, entries)
     runlog.log("SCREEN", "BATCH", "ok", selected=sum(1 for e in entries if e.decision == "selected"),
                filtered=sum(1 for e in entries if e.decision == "filtered"),
                models="、".join(dict.fromkeys(r[2] for r in shard_results if r[2])) or "?",

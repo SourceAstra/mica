@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
-import { ArrowRight, CheckCircle2, Clock3, Cpu, Rss } from "lucide-react";
+import { ArrowRight, CheckCircle2, Clock3, Cpu, Rss, Square } from "lucide-react";
 import type { DiscoveryDirection } from "./DiscoveryProfileEditor";
+import { HelpView } from "./HelpView";
 import { OnboardingIdentity } from "./OnboardingIdentity";
 import { OnboardingSourceProgress } from "./OnboardingSourceProgress";
 import type { SourceStartup } from "./OnboardingSourceProgress";
 import { OnboardingSources } from "./OnboardingSources";
 import { api, itemStatusLabels, message, parseApiKey } from "./api";
-import { defaultPoolModel, findPoolModel, importPoolModels, modelChoiceLabel, modelConnection, modelKeyStatusLabel } from "./modelPool";
+import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
+import type { AiOperation } from "./aiOperation";
+import { clientProfileMode, CUSTOM_USER_AGENT_MODE, defaultPoolModel, findPoolModel, importPoolModels, modelChoiceLabel, modelConnection, modelKeyStatusLabel, USER_AGENT_PRESETS } from "./modelPool";
 import { settingsLocation } from "./routes";
 import type {
   CatalogDomain,
@@ -113,15 +116,16 @@ const steps = [
 type Step = typeof steps[number]["id"];
 const statuses: Record<string, string> = itemStatusLabels;
 
-async function llmPost<T>(path: string, body: unknown): Promise<T> {
-  const controller = new AbortController();
+// op：可停止的 AI 调用（AI 提取 / AI 寻源）带上操作 id，用户点「停止」时后端在检查点中止。
+async function llmPost<T>(path: string, body: unknown, op?: AiOperation): Promise<T> {
+  const controller = op?.controller ?? new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 90000);
   try {
     const res = await fetch("/api/v1" + path, {
       method: "POST",
       credentials: "same-origin",
       signal: controller.signal,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(op ? { "X-Mica-Operation": op.operation } : {}) },
       body: JSON.stringify(body),
     });
     const data = await res.json().catch(() => null);
@@ -130,7 +134,7 @@ async function llmPost<T>(path: string, body: unknown): Promise<T> {
     }
     return data as T;
   } catch (e) {
-    if (e instanceof DOMException && e.name === "AbortError") {
+    if (e instanceof DOMException && e.name === "AbortError" && !(op && isStopped(op))) {
       throw new Error("大模型响应超时，请重试或切换响应更快的模型");
     }
     throw e;
@@ -145,6 +149,7 @@ export function WorkspaceEntry({
   children: (entry: WorkspaceEntryState) => ReactNode;
 }) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [helpOpen, setHelpOpen] = useState(() => window.location.hash.startsWith("#help"));
   const [editing, setEditing] = useState(false);
   const [querySuggestion, setQuerySuggestion] = useState<DiscoveryQuerySuggestion>();
   const [step, setStep] = useState<Step>("model");
@@ -165,6 +170,14 @@ export function WorkspaceEntry({
     }
   });
 
+  // 「使用指南」在同窗口切换到 #help：门禁必须响应 hashchange，
+  // 否则点击后组件不重渲染，用户会被留在引导页（App 的监听在这里没挂载）。
+  useEffect(() => {
+    const onHash = () => setHelpOpen(window.location.hash.startsWith("#help"));
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
   // 可选的模型配置
   const [poolModels, setPoolModels] = useState<ModelPoolEntry[]>([]);
   const [activeModelUid, setActiveModelUid] = useState("");
@@ -172,6 +185,9 @@ export function WorkspaceEntry({
   const [discProvider, setDiscProvider] = useState("bigmodel");
   const [discProtocol, setDiscProtocol] = useState<"" | "openai" | "anthropic" | "ollama">("");
   const [discBaseUrl, setDiscBaseUrl] = useState("https://open.bigmodel.cn/api/anthropic");
+  const [discUserAgent, setDiscUserAgent] = useState("");
+  const [discAutoUserAgent, setDiscAutoUserAgent] = useState("");
+  const [discCustomUa, setDiscCustomUa] = useState(false);
   const [discKeyInput, setDiscKeyInput] = useState("");
   const [discovered, setDiscovered] = useState<string[]>([]);
   const [discBusy, setDiscBusy] = useState(false);
@@ -183,6 +199,9 @@ export function WorkspaceEntry({
   const [workspaceKeywords, setWorkspaceKeywords] = useState<string[]>([]);
   const [keywordOverride, setKeywordOverride] = useState<string[] | null>(null);
   const [suggestBusy, setSuggestBusy] = useState(false);
+  // AI 提取 / AI 寻源的停止句柄；extracting 用来在页脚露出「停止」按钮（表单在忙碌时整体禁用）。
+  const [extracting, setExtracting] = useState(false);
+  const aiOp = useRef<AiOperation | null>(null);
 
   const toggleTheme = () => setLight((theme) => !theme);
 
@@ -312,7 +331,7 @@ export function WorkspaceEntry({
   const canSchedule = !snapshot?.active && selectedSources.length > 0;
   const exceedsCapacity = sourcePlan?.available_slots != null && selectedSources.length > sourcePlan.available_slots;
 
-  const connection = modelConnection(discProvider, discProtocol, discBaseUrl, discKeyInput);
+  const connection = modelConnection(discProvider, discProtocol, discBaseUrl, discKeyInput, discUserAgent || discAutoUserAgent);
 
   const discoverModels = async () => {
     if (!discBaseUrl.trim()) {
@@ -324,7 +343,7 @@ export function WorkspaceEntry({
     setNotice("");
     try {
       const k = parseApiKey(discKeyInput);
-      const res = await api<{ ok: boolean; models: string[]; error?: string }>(
+      const res = await api<{ ok: boolean; models: string[]; user_agent?: string; error?: string }>(
         "/models/discover",
         {
           method: "POST",
@@ -333,14 +352,17 @@ export function WorkspaceEntry({
             protocol: discProtocol,
             api_key: k.api_key,
             api_key_env: k.api_key_env,
+            user_agent: discUserAgent.trim(),
           }),
         },
       );
       if (!res.ok) {
         setError(res.error || "探测可用模型失败");
         setDiscovered([]);
+        setDiscAutoUserAgent("");
         return;
       }
+      setDiscAutoUserAgent(res.user_agent || "");
       setDiscovered(res.models || []);
       setNotice(`发现 ${res.models.length} 个可用模型，请点击模型名称加入并保存。`);
     } catch (e) {
@@ -374,8 +396,20 @@ export function WorkspaceEntry({
           protocol: m.protocol,
           api_key_env: m.api_key_env,
           api_key: m.new_api_key || "",
+          user_agent: m.user_agent || "",
         }),
       });
+      if (res.ok) {
+        const nextProto = res.protocol && res.protocol !== m.protocol ? res.protocol : undefined;
+        const nextUa = res.user_agent && res.user_agent !== (m.user_agent || "") ? res.user_agent : undefined;
+        if (nextProto || nextUa) {
+          setPoolModels((current) => current.map((item) => item.uid === m.uid ? {
+            ...item,
+            ...(nextProto ? { protocol: nextProto } : {}),
+            ...(nextUa ? { user_agent: nextUa } : {}),
+          } : item));
+        }
+      }
       setModelTestMsg(
         res.ok
           ? `✓ 连通正常 (${res.latency_ms ?? 0}ms)：${res.reply_preview || "OK"}`
@@ -419,11 +453,13 @@ export function WorkspaceEntry({
     setSuggestBusy(true);
     setError("");
     setNotice("");
+    const op = newAiOperation();
+    aiOp.current = op;
     try {
       const data = await llmPost<Snapshot>("/onboarding/suggest-sources", {
         revision_id: revision,
         sources: candidateSources,
-      });
+      }, op);
       adopt(data, { keepStep: true });
       const dropped = data.suggest_meta?.dropped_unverified_count ?? 0;
       const verified = data.suggest_meta?.verified_count ?? 0;
@@ -433,8 +469,11 @@ export function WorkspaceEntry({
           `，当前候选共 ${data.recommended_sources?.length ?? 0} 个。`,
       );
     } catch (e) {
-      setError(message(e));
+      // 用户点了停止：已验真的候选保留，只是不再继续找。
+      if (isStopped(op)) setNotice("已停止 AI 寻源，已验真的候选来源已保留。");
+      else setError(message(e));
     } finally {
+      if (aiOp.current === op) aiOp.current = null;
       setSuggestBusy(false);
     }
   };
@@ -447,20 +486,35 @@ export function WorkspaceEntry({
   });
 
   async function interpretProfile() {
-    const data = await llmPost<Snapshot>("/onboarding/interpret", {
-      description: profile.description,
-      calibration_context: profile.calibration_context || "",
-      calibration_question: profile.calibration_question || "",
-      calibration_answer: profile.calibration_answer || "",
-      revision_id: revision,
-      use_model: true,
-      merge_suggested_domains: true,
-      profile: draftProfile(),
-    });
-    adopt(data, { keepSourceChoices: true });
-    setNotice(data.interpret_meta?.mode === "llm"
-      ? "已整理主题与研究方向，可以在下方核对并修改。"
-      : data.interpret_meta?.reason || "草案已保存，可以手动调整主题。");
+    const op = newAiOperation();
+    aiOp.current = op;
+    setExtracting(true);
+    try {
+      const data = await llmPost<Snapshot>("/onboarding/interpret", {
+        description: profile.description,
+        calibration_context: profile.calibration_context || "",
+        calibration_question: profile.calibration_question || "",
+        calibration_answer: profile.calibration_answer || "",
+        revision_id: revision,
+        use_model: true,
+        merge_suggested_domains: true,
+        profile: draftProfile(),
+      }, op);
+      adopt(data, { keepSourceChoices: true });
+      setNotice(data.interpret_meta?.mode === "llm"
+        ? "已整理主题与研究方向，可以在下方核对并修改。"
+        : data.interpret_meta?.reason || "草案已保存，可以手动调整主题。");
+    } catch (e) {
+      // 用户点了停止：主题与研究方向保持原样。
+      if (isStopped(op)) {
+        setNotice("已停止 AI 提取，主题与研究方向保持原样。");
+        return;
+      }
+      throw e;
+    } finally {
+      if (aiOp.current === op) aiOp.current = null;
+      setExtracting(false);
+    }
   }
 
   const openCollected = () => {
@@ -542,6 +596,11 @@ export function WorkspaceEntry({
     });
   };
 
+  // 「使用指南」在同窗口打开（/#help）。未激活画像时整个工作区被本组件的门禁挡住，
+  // 这里放行 #help，直接渲染无 shell 的帮助页（零 API 调用）；返回引导由帮助页跳回 / 完成。
+  // 已激活画像的用户（含在 #help 上刷新）不受影响：走下方 children，由 App 渲染壳内帮助页。
+  if (helpOpen && !snapshot?.active) return <HelpView standalone />;
+
   if (snapshot?.active && !editing)
     return (
       <>
@@ -578,9 +637,14 @@ export function WorkspaceEntry({
           <span className="onb-brand-name">mica</span>
           <span className="onb-brand-sub">Personal AI Think Tank</span>
         </a>
-        <button type="button" onClick={toggleTheme}>
-          {light ? "深色模式" : "浅色模式"}
-        </button>
+        <div className="onb-header-tools">
+          <a className="onb-guide-link" href="/#help">
+            使用指南
+          </a>
+          <button type="button" onClick={toggleTheme}>
+            {light ? "深色模式" : "浅色模式"}
+          </button>
+        </div>
       </header>
       <main className={(step === "identity" || step === "sources") && !activatedWithSources ? "onb-main onb-main-topics" : "onb-main"}>
         <div className="onb-intro">
@@ -642,6 +706,7 @@ export function WorkspaceEntry({
                   suggestBusy={suggestBusy}
                   hasEnabledModels={enabledModels.length > 0}
                   onSuggestSources={suggestSources}
+                  onStopSuggest={() => stopAiOperation(aiOp.current)}
                   presetKeywords={presetKeywords}
                   selectedKeywords={selectedKeywords}
                   onKeywordsChange={(kws) => setKeywordOverride(kws)}
@@ -678,10 +743,10 @@ export function WorkspaceEntry({
                       <details className="onb-optional" open={activeModel ? undefined : true}>
                         <summary>{activeModel ? "调整模型连接" : "设置模型连接"}</summary>
                         <div className="onb-optional-content">
-                          {presets.length > 0 && (
+                          {presets.some((p) => p.base_url) && (
                             <div className="onb-chiprow">
                               <span className="onb-muted">厂商预设</span>
-                              {presets.slice(0, 6).map((p) => (
+                              {presets.filter((p) => p.base_url).map((p) => (
                                 <button
                                   key={p.id}
                                   type="button"
@@ -691,6 +756,9 @@ export function WorkspaceEntry({
                                     setDiscProvider(p.provider);
                                     setDiscProtocol(p.protocol);
                                     setDiscBaseUrl(p.base_url);
+                                    setDiscUserAgent(p.default_user_agent ?? "");
+                                    setDiscAutoUserAgent("");
+                                    setDiscCustomUa(false);
                                     setDiscovered([]);
                                   }}
                                 >
@@ -709,6 +777,9 @@ export function WorkspaceEntry({
                                   setDiscBaseUrl(e.target.value);
                                   setDiscProvider("custom");
                                   setDiscProtocol("");
+                                  setDiscUserAgent("");
+                                  setDiscAutoUserAgent("");
+                                  setDiscCustomUa(false);
                                   setDiscovered([]);
                                 }}
                                 placeholder="https://open.bigmodel.cn/api/anthropic 或 http://127.0.0.1:11434"
@@ -724,6 +795,68 @@ export function WorkspaceEntry({
                               />
                             </label>
                           </div>
+
+                          <details className="onb-optional" style={{ marginBottom: 12 }}>
+                            <summary>高级连接（协议 / 客户端标识）</summary>
+                            <div className="onb-optional-content">
+                              <div className="onb-grid">
+                                <label>
+                                  协议
+                                  <select
+                                    value={discProtocol}
+                                    onChange={(e) => {
+                                      setDiscProtocol(e.target.value as typeof discProtocol);
+                                      setDiscovered([]);
+                                    }}
+                                  >
+                                    <option value="">自动识别</option>
+                                    <option value="openai">OpenAI 兼容</option>
+                                    <option value="anthropic">Anthropic</option>
+                                    <option value="ollama">本地 Ollama</option>
+                                  </select>
+                                </label>
+                                <label>
+                                  客户端标识
+                                  <select
+                                    value={discCustomUa ? CUSTOM_USER_AGENT_MODE : clientProfileMode(discUserAgent)}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      if (val === CUSTOM_USER_AGENT_MODE) {
+                                        setDiscCustomUa(true);
+                                      } else {
+                                        setDiscCustomUa(false);
+                                        setDiscUserAgent(val);
+                                      }
+                                      setDiscovered([]);
+                                    }}
+                                  >
+                                    <option value="">自动（Coding 网关自动适配）</option>
+                                    {USER_AGENT_PRESETS.map((item) => (
+                                      <option key={item.value} value={item.value}>{item.label}</option>
+                                    ))}
+                                    <option value={CUSTOM_USER_AGENT_MODE}>自定义…</option>
+                                  </select>
+                                </label>
+                              </div>
+                              {(discCustomUa || clientProfileMode(discUserAgent) === CUSTOM_USER_AGENT_MODE) && (
+                                <label style={{ display: "block", marginBottom: 8 }}>
+                                  自定义 User-Agent
+                                  <input
+                                    value={discUserAgent}
+                                    maxLength={200}
+                                    onChange={(e) => {
+                                      setDiscUserAgent(e.target.value);
+                                      setDiscovered([]);
+                                    }}
+                                    placeholder="输入自定义 User-Agent"
+                                  />
+                                </label>
+                              )}
+                              <p className="onb-muted" style={{ margin: 0 }}>
+                                普通 API 保持默认即可；仅 Kimi / 百炼 Coding 等订阅网关报 403 时切换客户端标识。
+                              </p>
+                            </div>
+                          </details>
 
                           <div className="onb-inlinebtns" style={{ marginBottom: 16 }}>
                             <button
@@ -903,7 +1036,7 @@ export function WorkspaceEntry({
                     <button className="onb-primary" type="submit"
                       disabled={suggestBusy || (step === "model" && (discBusy || (!activeModel && (!poolRevision || !modelEdited)))) ||
                         (step === "identity" && !profile.domains.length) || (step === "sources" && exceedsCapacity)}>
-                      {busy ? "正在保存…" : submitLabel[step]}
+                      {extracting ? "AI 提取中…（可在页脚停止）" : busy ? "正在保存…" : submitLabel[step]}
                       {!busy && <ArrowRight size={16} aria-hidden="true" />}
                     </button>
                   </div>
@@ -913,6 +1046,12 @@ export function WorkspaceEntry({
           )}
         </section>
         <footer className="onb-footer">
+          {/* 表单在 AI 提取期间整体禁用，「停止」放在表单外的页脚 */}
+          {extracting && (
+            <button type="button" onClick={() => stopAiOperation(aiOp.current)}>
+              <Square size={13} aria-hidden="true" /> 停止 AI 提取
+            </button>
+          )}
           {snapshot?.draft && <span>草案已保存在本机</span>}
           {snapshot?.active && (
             <button type="button" disabled={busy} onClick={() => setEditing(false)}>

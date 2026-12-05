@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import logging
+import re
+import threading
+import time
 from typing import Any
 
 from mica.api.reading_reports import _fetch_web_text
@@ -40,6 +43,13 @@ _P01_RESTRICTED_INBOX_CATEGORIES = frozenset(
     {"pending_review_item", "impact_notice", "disputed_knowledge"}
 )
 
+_REPORT_PART_CHARS = 3000  # 单条精读消息的正文预算（字符）
+_REPORT_PART_OVERHEAD = 600  # 每条消息里标题、链接、操作提示等固定开销的预留
+_READING_WAIT_SECONDS = 180.0  # 等待别处持有的精读生成租约的上限
+_READING_POLL_SECONDS = 3.0  # 等待期间检查生成结果的间隔
+_PEER_SLOT_KEEP = 20  # 每个对端保留的编号槽位条数
+_HEADING_LINE_RE = re.compile(r"#{1,6}\s+\S")
+
 
 def _extract_pdf_sync(data: bytes) -> str:
     from mica.api.workspace import _pdf_text_python
@@ -67,12 +77,100 @@ def _split_text(text: str, limit: int) -> list[str]:
     return chunks
 
 
+def _split_report(md: str, *, budget: int, max_tables: int = 0) -> list[str]:
+    """把精读 Markdown 切成多条消息：优先在小节标题处断开，不切断表格与代码块。
+
+    `budget` 是单条正文的字符预算；`max_tables` 是单条消息的表格数上限（0 表示不限制）。
+    """
+    clean = (md or "").replace("\r", "").strip()
+    if not clean:
+        return []
+
+    # 先按小节标题切块（代码围栏内的 # 不算标题）
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    in_fence = False
+    for line in clean.split("\n"):
+        if line.lstrip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+        if current and not in_fence and _HEADING_LINE_RE.match(line):
+            blocks.append(current)
+            current = []
+        current.append(line)
+    if current:
+        blocks.append(current)
+
+    # 超出预算的块再按空行（段落）拆；仍超出的按行硬切
+    pieces: list[list[str]] = []
+    for block in blocks:
+        text = "\n".join(block)
+        if len(text) <= budget:
+            pieces.append(block)
+            continue
+        paragraphs: list[list[str]] = []
+        chunk: list[str] = []
+        for line in block:
+            chunk.append(line)
+            if not line.strip():
+                paragraphs.append(chunk)
+                chunk = []
+        if chunk:
+            paragraphs.append(chunk)
+        for para in paragraphs:
+            while len("\n".join(para)) > budget:
+                joined = "\n".join(para)
+                newline = joined.rfind("\n", 0, budget)
+                cut = newline if newline > budget // 2 else budget
+                pieces.append(joined[:cut].split("\n"))
+                para = joined[cut:].lstrip("\n").split("\n") if joined[cut:].lstrip("\n") else []
+            if para and any(line.strip() for line in para):
+                pieces.append(para)
+
+    def count_tables(part: list[str]) -> int:
+        runs, prev_is_row = 0, False
+        for line in part:
+            is_row = line.lstrip().startswith("|")
+            if is_row and not prev_is_row:
+                runs += 1
+            prev_is_row = is_row
+        return runs
+
+    parts: list[str] = []
+    buffer: list[str] = []
+    size = 0
+    tables = 0
+    for piece in pieces:
+        text = "\n".join(piece)
+        piece_tables = count_tables(piece)
+        too_long = size + 1 + len(text) > budget
+        too_many_tables = bool(max_tables) and tables + piece_tables > max_tables
+        if buffer and (too_long or too_many_tables):
+            parts.append("\n".join(buffer))
+            buffer, size, tables = [], 0, 0
+        buffer.extend(piece)
+        size += 1 + len(text)
+        tables += piece_tables
+    if buffer:
+        parts.append("\n".join(buffer))
+    return [part.strip() for part in parts if part.strip()]
+
+
+def _report_budget(plugin: ChannelPlugin) -> int:
+    """单条精读消息的正文预算：不超过通用分段上限，并为标题、链接等固定开销留出余量。"""
+    cap = int(plugin.manifest.capabilities.max_text_len or 0)
+    if cap <= 0:
+        return _REPORT_PART_CHARS
+    return max(800, min(_REPORT_PART_CHARS, cap - _REPORT_PART_OVERHEAD))
+
+
 class ChannelEngine:
     def __init__(self, app_state: Any, store: ChannelStore, hub: Any):
         self.state = app_state
         self.store = store
         self.hub = hub
         self.control = ChannelController(app_state, store, hub)
+        self._reading_lock = threading.Lock()
+        self._reading_inflight: set[tuple[str, str, str]] = set()
 
     def _remote_info(self) -> tuple[str, bool, dict[str, Any]]:
         base_url = public_base_url(self.state.workspace)
@@ -249,7 +347,9 @@ class ChannelEngine:
         unrated_only: bool = False,
         offset: int = 0,
         limit: int = 5,
-    ) -> None:
+        exclude_cluster_ids: set[str] | None = None,
+    ) -> list[str]:
+        """下发一页信号卡；返回本页实际发出的信号簇 id，供主动推送做跨类型去重。"""
         base_url, remote_enabled, _ = self._remote_info()
         domains = self._active_domains()
         cid = plugin.manifest.id
@@ -278,12 +378,47 @@ class ChannelEngine:
         else:
             items = list(self.state.briefing.radar_clusters(domain=domain).get("clusters") or [])
 
-        if unrated_only:
-            items = [s for s in items if not s.get("user_verdict")]
+        excluded = {str(i) for i in (exclude_cluster_ids or ()) if i}
+        if excluded:
+            items = [s for s in items if str(s.get("id") or "") not in excluded]
 
-        total = len(items)
-        batch = items[offset : offset + limit]
+        # 续翻同一浏览会话时按会话开始时的快照定位：评价、过滤或列表重排都不会让后面的条目前移
+        peer_feed = self.store.get_peer_state(cid, peer_id).get("feed") or {}
+        snapshot: list[str] | None = None
+        if (
+            offset > 0
+            and not excluded
+            and peer_feed.get("scope") == scope
+            and peer_feed.get("domain") == domain
+            and bool(peer_feed.get("unrated_only")) == unrated_only
+            and isinstance(peer_feed.get("ids"), list)
+        ):
+            snapshot = [str(i) for i in peer_feed["ids"]]
+        if snapshot is None:
+            if unrated_only:
+                items = [s for s in items if not s.get("user_verdict")]
+            snapshot = [str(s.get("id") or "") for s in items]
+
+        by_id = {str(s.get("id") or ""): s for s in items}
+        total = len(snapshot)
+        batch: list[dict[str, Any]] = []
+        consumed = 0
+        while True:
+            page_ids = snapshot[offset + consumed : offset + consumed + limit]
+            if not page_ids:
+                break
+            consumed += len(page_ids)
+            for ident in page_ids:
+                sig = by_id.get(ident) or self._hydrate_overlooked(ident)
+                if sig is None or (unrated_only and sig.get("user_verdict")):
+                    continue
+                batch.append(sig)
+            if batch:
+                break
+
         if not batch:
+            if excluded and offset == 0:
+                return []  # 主动日报：头条已全部即时推送过，只保留简报头卡
             tip = "当前筛选条件下没有更多信号卡片。" if offset > 0 else "当前筛选条件下暂无信号卡片。"
             plugin.send_text(peer_id, tip)
             plugin.render_and_send_nav(
@@ -300,38 +435,35 @@ class ChannelEngine:
                     remote_enabled=remote_enabled,
                 ),
             )
-            return
+            return []
 
         slots: list[dict[str, Any]] = []
+        sent_ids: list[str] = []
+        self.store.save_peer_state(cid, peer_id, {"slots": []})
         for idx, sig in enumerate(batch, start=1):
             view = self._to_signal_view(sig, slot=idx)
-            msg_id = plugin.render_and_send_signal(peer_id, view)
-            target_type = "candidate" if view.candidate_id else "signal_cluster"
-            target_id = view.candidate_id or view.cluster_id
-            if msg_id and target_id:
+            entry = self._signal_slot_entry(view, idx)
+            # 先登记槽位再发卡：一批中途失败时，已送达的卡片仍可按编号操作
+            slots.append(entry)
+            self.store.save_peer_state(cid, peer_id, {"slots": list(slots)})
+            try:
+                msg_id = plugin.render_and_send_signal(peer_id, view)
+            except Exception:
+                slots.pop()
+                self.store.save_peer_state(cid, peer_id, {"slots": list(slots)})
+                raise
+            sent_ids.append(view.cluster_id)
+            if msg_id and entry["target_id"]:
                 self.store.save_message_context(
                     cid,
                     message_id=msg_id,
                     root_id=msg_id,
                     peer_id=peer_id,
-                    target_type=target_type,
-                    target_id=target_id,
+                    target_type=entry["target_type"],
+                    target_id=entry["target_id"],
                     visibility="public_source",
                     title=view.title,
                 )
-            slots.append(
-                {
-                    "slot": idx,
-                    "kind": "signal",
-                    "cluster_id": view.cluster_id,
-                    "candidate_id": view.candidate_id,
-                    "target_type": target_type,
-                    "target_id": target_id,
-                    "visibility": "public_source",
-                    "title": view.title,
-                    "source_url": view.source_url,
-                }
-            )
 
         self.store.save_peer_state(
             cid,
@@ -342,8 +474,9 @@ class ChannelEngine:
                     "scope": scope,
                     "domain": domain,
                     "unrated_only": unrated_only,
-                    "next_offset": offset + len(batch),
+                    "next_offset": offset + consumed,
                     "total": total,
+                    "ids": snapshot,
                 },
             },
         )
@@ -355,13 +488,14 @@ class ChannelEngine:
                 domain=domain,
                 unrated_only=unrated_only,
                 offset=offset,
-                shown=len(batch),
+                shown=consumed,
                 total=total,
                 domains=domains,
                 base_url=base_url,
                 remote_enabled=remote_enabled,
             ),
         )
+        return sent_ids
 
     def send_inbox(self, plugin: ChannelPlugin, peer_id: str) -> None:
         res = self.state.inbox.list_items(limit=5)
@@ -369,20 +503,99 @@ class ChannelEngine:
         if not items:
             plugin.send_text(peer_id, "待审收件箱当前为空。")
             return
+        cid = plugin.manifest.id
         slots: list[dict[str, Any]] = []
+        self.store.save_peer_state(cid, peer_id, {"slots": []})
         for idx, item in enumerate(items, start=1):
             view = self._to_inbox_view(item, slot=idx)
-            plugin.render_and_send_inbox(peer_id, view)
-            slots.append(
-                {
-                    "slot": idx,
-                    "kind": "inbox",
-                    "item_ref": view.item_ref,
-                    "restricted": view.restricted,
-                    "title": view.title or "受限本地待审事项",
-                }
-            )
-        self.store.save_peer_state(plugin.manifest.id, peer_id, {"slots": slots})
+            entry = {
+                "slot": idx,
+                "kind": "inbox",
+                "item_ref": view.item_ref,
+                "restricted": view.restricted,
+                "title": view.title or "受限本地待审事项",
+            }
+            # 先登记槽位再发卡：一批中途失败时，已送达的卡片仍可按编号操作
+            slots.append(entry)
+            self.store.save_peer_state(cid, peer_id, {"slots": list(slots)})
+            try:
+                plugin.render_and_send_inbox(peer_id, view)
+            except Exception:
+                slots.pop()
+                self.store.save_peer_state(cid, peer_id, {"slots": list(slots)})
+                raise
+
+    def _hydrate_overlooked(self, cluster_id: str) -> dict[str, Any] | None:
+        """补取快照里已掉出当前列表的信号（如日报重排后让出头条）；已过滤的不再返回。"""
+        with self.state.workspace.connection() as db:
+            row = db.execute("SELECT * FROM signal_clusters WHERE id=? AND dismissed=0", (cluster_id,)).fetchone()
+            if row is None:
+                return None
+            hydrated = self.state.briefing._hydrate_clusters(db, [row])
+        return hydrated[0] if hydrated else None
+
+    @staticmethod
+    def _signal_slot_entry(view: SignalCardView, slot: int) -> dict[str, Any]:
+        target_type = "candidate" if view.candidate_id else "signal_cluster"
+        return {
+            "slot": slot,
+            "kind": "signal",
+            "cluster_id": view.cluster_id,
+            "candidate_id": view.candidate_id,
+            "target_type": target_type,
+            "target_id": view.candidate_id or view.cluster_id,
+            "visibility": "public_source",
+            "title": view.title,
+            "source_url": view.source_url,
+        }
+
+    def _peer_slots(self, channel_id: str, peer_id: str) -> list[dict[str, Any]]:
+        return [e for e in (self.store.get_peer_state(channel_id, peer_id).get("slots") or []) if isinstance(e, dict)]
+
+    def allocate_push_slot(self, plugin: ChannelPlugin, peer_id: str) -> int | None:
+        """主动推送的信号卡在没有交互卡片的通道上要有编号才能评价、入库、精读。"""
+        if plugin.manifest.capabilities.interactive_cards:
+            return None
+        return max((int(e.get("slot") or 0) for e in self._peer_slots(plugin.manifest.id, peer_id)), default=0) + 1
+
+    def register_signal_slot(self, plugin: ChannelPlugin, peer_id: str, view: SignalCardView, slot: int) -> None:
+        """把一张已送达的信号卡追加到对端的编号槽位（沿用现有编号，只保留最近若干条）。"""
+        cid = plugin.manifest.id
+        slots = [*self._peer_slots(cid, peer_id), self._signal_slot_entry(view, slot)]
+        self.store.save_peer_state(cid, peer_id, {"slots": slots[-_PEER_SLOT_KEEP:]})
+
+    def _claim_reading(self, key: tuple[str, str, str]) -> bool:
+        with self._reading_lock:
+            if key in self._reading_inflight:
+                return False
+            self._reading_inflight.add(key)
+            return True
+
+    def _release_reading(self, key: tuple[str, str, str]) -> None:
+        with self._reading_lock:
+            self._reading_inflight.discard(key)
+
+    def _await_reading_report(
+        self,
+        source: ReadingSource,
+        *,
+        max_wait: float | None = None,
+        interval: float | None = None,
+    ) -> str:
+        """等待别处持有的精读生成租约落库；租约已失效且没有结果时由本次任务重新生成。"""
+        deadline = time.monotonic() + (_READING_WAIT_SECONDS if max_wait is None else max_wait)
+        pause = _READING_POLL_SECONDS if interval is None else interval
+        while True:
+            view = self.state.reading_reports.get(source)
+            md = str(view.get("markdown") or "")
+            if view.get("status") == "ready" and md:
+                return md
+            if view.get("status") != "generating":
+                retry = self.state.reading_reports.generate(source)
+                return str(retry.get("markdown") or "") if retry.get("status") == "ready" else ""
+            if time.monotonic() >= deadline:
+                return ""
+            time.sleep(pause)
 
     def _run_reading_job(
         self,
@@ -393,6 +606,7 @@ class ChannelEngine:
         *,
         slot: int | None = None,
     ) -> None:
+        inflight: tuple[str, str, str] | None = None
         try:
             target_id = candidate_id
             if not target_id and cluster_id:
@@ -404,43 +618,65 @@ class ChannelEngine:
                 plugin.send_text(peer_id, "该条信号暂未关联可精读的公开原文。")
                 return
 
+            # 同一端对同一篇的精读请求在途时不重复下发：连点「精读」只会收到一份报告
+            key = (plugin.manifest.id, peer_id, target_id)
+            if not self._claim_reading(key):
+                return
+            inflight = key
+
             source = self._prepare_candidate_source_sync(target_id)
             if source.visibility != "public_source":
                 plugin.send_text(peer_id, "依据 P01 隐私红线，私有资料禁止通过外部 IM 生成与外发精读。")
                 return
             result = self.state.reading_reports.generate(source)
             md = str(result.get("markdown") or "")
-            if result.get("status") == "ready" and md:
-                cand = self.state.reading_sources.candidate(target_id)
-                self.state.usage.record_reading_completed(
-                    "candidate",
-                    target_id,
-                    visibility="public_source",
-                    release_id=str(cand.material_revision),
-                )
-            base_url, remote_enabled, _ = self._remote_info()
-            report_view = ReadingReportView(
-                candidate_id=target_id,
-                title=source.title,
-                domain="",
-                markdown=md,
-                source_url=source.url,
-                base_url=base_url,
-                remote_enabled=remote_enabled,
-                slot=slot,
+            if result.get("status") != "ready":
+                # 别处（如网页伴读）正持有生成租约：等它落库再下发，不把「生成中」当成空报告
+                md = self._await_reading_report(source)
+            if not md:
+                plugin.send_text(peer_id, "这篇精读仍在生成中，请稍后重试，或先在 Mica 中打开原文查看。")
+                return
+            cand = self.state.reading_sources.candidate(target_id)
+            self.state.usage.record_reading_completed(
+                "candidate",
+                target_id,
+                visibility="public_source",
+                release_id=str(cand.material_revision),
             )
-            msg_id = plugin.render_and_send_report(peer_id, report_view)
-            if msg_id:
-                self.store.save_message_context(
-                    plugin.manifest.id,
-                    message_id=msg_id,
-                    root_id=msg_id,
-                    peer_id=peer_id,
-                    target_type="candidate",
-                    target_id=target_id,
-                    visibility="public_source",
+            base_url, remote_enabled, _ = self._remote_info()
+            parts = _split_report(
+                md,
+                budget=_report_budget(plugin),
+                max_tables=plugin.manifest.capabilities.max_tables_per_card,
+            ) or [md]
+            root_id = ""
+            for idx, part_md in enumerate(parts, start=1):
+                report_view = ReadingReportView(
+                    candidate_id=target_id,
                     title=source.title,
+                    domain="",
+                    markdown=part_md,
+                    source_url=source.url,
+                    base_url=base_url,
+                    remote_enabled=remote_enabled,
+                    slot=slot,
+                    part=idx,
+                    parts_total=len(parts),
                 )
+                msg_id = plugin.render_and_send_report(peer_id, report_view)
+                if msg_id:
+                    # 各段挂在同一条根消息下：引用回复任意一段都能定位到这篇
+                    root_id = root_id or msg_id
+                    self.store.save_message_context(
+                        plugin.manifest.id,
+                        message_id=msg_id,
+                        root_id=root_id,
+                        peer_id=peer_id,
+                        target_type="candidate",
+                        target_id=target_id,
+                        visibility="public_source",
+                        title=source.title,
+                    )
             self.store.save_peer_state(
                 plugin.manifest.id,
                 peer_id,
@@ -456,6 +692,9 @@ class ChannelEngine:
         except Exception as exc:
             LOGGER.warning("通道 %s 后台精读失败: %s", plugin.manifest.id, exc)
             plugin.send_text(peer_id, f"AI 精读失败：{exc}")
+        finally:
+            if inflight is not None:
+                self._release_reading(inflight)
 
     def _apply_feedback(self, cluster_id: str, verdict: str) -> tuple[str, SignalCardView | None]:
         res = self.state.briefing.submit_feedback(cluster_id, verdict=verdict)
@@ -584,10 +823,42 @@ class ChannelEngine:
             LOGGER.exception("通道 %s 消息处理异常", plugin.manifest.id)
             plugin.send_text(msg.peer_id, f"处理异常：{type(exc).__name__}", reply_to=msg.message_id)
 
+    def _run_control(self, plugin: ChannelPlugin, msg: InboundMessage, cmd: tuple[str, dict[str, Any]]) -> None:
+        reply = self.control.execute(cmd[0], cmd[1], current_channel_id=plugin.manifest.id, peer_id=msg.peer_id)
+        self._send_text_split(plugin, msg.peer_id, reply, reply_to=msg.message_id)
+
     def _dispatch_message(self, plugin: ChannelPlugin, msg: InboundMessage, cfg: dict[str, Any]) -> None:
         cid = plugin.manifest.id
         limit = max(1, min(10, int(cfg.get("briefing_card_limit", 5))))
         intent, params = classify_intent(text=msg.text, known_domains=self._active_domains())
+        fast_cmd = self.control.parse_fast(msg.text, cid, peer_id=msg.peer_id)
+
+        # 高危二次确认与取消永远最先处理
+        if fast_cmd is not None and fast_cmd[0] in ("ops.confirm", "ops.cancel"):
+            self._run_control(plugin, msg, fast_cmd)
+            return
+
+        # 引用回复已登记的信号/精读卡片：除显式编号指令与「帮助」外一律按单篇追问处理，不被关键词指令抢走
+        ctx = self.store.lookup_message_context(cid, msg.reply_to_id) or self.store.lookup_message_context(
+            cid, msg.root_id
+        )
+        if ctx is not None and intent != "help" and not intent.startswith("slot_"):
+            self._toggle_typing(plugin, msg.peer_id, True)
+            try:
+                self._ask_single_target(
+                    plugin,
+                    msg.peer_id,
+                    target_type=str(ctx["target_type"]),
+                    target_id=str(ctx["target_id"]),
+                    visibility=str(ctx["visibility"]),
+                    title=str(ctx["title"]),
+                    root_id=str(ctx["root_id"] or msg.message_id),
+                    question=msg.text,
+                    reply_to=msg.message_id,
+                )
+            finally:
+                self._toggle_typing(plugin, msg.peer_id, False)
+            return
 
         if intent == "help":
             plugin.render_and_send_help(msg.peer_id, self._build_help_view(plugin), reply_to=msg.message_id)
@@ -615,12 +886,8 @@ class ChannelEngine:
             self.send_inbox(plugin, msg.peer_id)
             return
 
-        fast_cmd = self.control.parse_fast(msg.text, cid, peer_id=msg.peer_id)
         if fast_cmd is not None:
-            reply = self.control.execute(
-                fast_cmd[0], fast_cmd[1], current_channel_id=cid, peer_id=msg.peer_id
-            )
-            self._send_text_split(plugin, msg.peer_id, reply, reply_to=msg.message_id)
+            self._run_control(plugin, msg, fast_cmd)
             return
 
         if intent == "today":
@@ -743,28 +1010,6 @@ class ChannelEngine:
                 finally:
                     self._toggle_typing(plugin, msg.peer_id, False)
                 return
-
-        # 检查是否引用回复了之前的信号/精读卡片
-        ctx = self.store.lookup_message_context(cid, msg.reply_to_id) or self.store.lookup_message_context(
-            cid, msg.root_id
-        )
-        if ctx is not None:
-            self._toggle_typing(plugin, msg.peer_id, True)
-            try:
-                self._ask_single_target(
-                    plugin,
-                    msg.peer_id,
-                    target_type=str(ctx["target_type"]),
-                    target_id=str(ctx["target_id"]),
-                    visibility=str(ctx["visibility"]),
-                    title=str(ctx["title"]),
-                    root_id=str(ctx["root_id"] or msg.message_id),
-                    question=msg.text,
-                    reply_to=msg.message_id,
-                )
-            finally:
-                self._toggle_typing(plugin, msg.peer_id, False)
-            return
 
         # 自然语言配置调度兜底（仅命中配置意图关键词时触发结构化解析）
         if self.control.looks_like_control(msg.text):

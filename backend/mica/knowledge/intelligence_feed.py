@@ -12,7 +12,6 @@ from zoneinfo import ZoneInfo
 
 from .discovery_papers import _ARXIV_VERSION, arxiv_id, paper_state
 from .intelligence import BRIEF_READY_SQL, LEGACY_TASTE_FILTER_SQL, SCREENING_FILTERED_SQL
-from .output_language import read_value as read_output_language
 from .usage import UsageStore, canonical_article_key
 from .workspace import WorkspaceError, WorkspaceStore
 
@@ -271,7 +270,6 @@ def read_pipeline_funnel(
         "start": start,
         "end": end,
         "query": "",
-        "language": read_output_language(db)["language"],
     }
     entries_sql = _entries_sql(_has_table(db, "feedback_records"))
     counts = dict.fromkeys(_VIEWS, 0)
@@ -334,7 +332,6 @@ def read_intelligence_feed(
     params = {
         "domain": domain, "source_id": source_id, "start": start, "end": end,
         "query": query.strip()[:160], "status": status, "offset": offset, "limit": PAGE_SIZE + 1,
-        "language": read_output_language(db)["language"],
     }
     has_feedback = _has_table(db, "feedback_records")
     entries_sql = _entries_sql(has_feedback)

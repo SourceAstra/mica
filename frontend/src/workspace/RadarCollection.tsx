@@ -1,6 +1,9 @@
 import { useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { ArrowRight, CalendarDays, ChevronDown, ChevronUp, Radio, RefreshCw, Sparkles, X } from "lucide-react";
+import {
+  ArrowRight, CalendarDays, ChevronDown, ChevronUp, Radio, RefreshCw, Sparkles, Square, X,
+} from "lucide-react";
+import { AiStopButton } from "./AiStopButton";
 import { discoveryDate, formatShortDayChip } from "./discoveryDisplay";
 import type { DiscoveryCollectionToday, DiscoveryDateRange, DiscoveryFunnel } from "./types";
 
@@ -155,6 +158,7 @@ export function RadarCollection({
   activeStage,
   onSelectStage,
   onAnalyzeNow,
+  onStop,
   onCollectNow,
   collecting,
   children,
@@ -165,6 +169,8 @@ export function RadarCollection({
   activeStage: RadarPipelineStage | "none";
   onSelectStage: (stage: RadarPipelineStage) => void;
   onAnalyzeNow: () => void;
+  /** 萃取进行中时点击按钮即停止本轮萃取。 */
+  onStop: () => void;
   onCollectNow: () => void;
   collecting: boolean;
   children?: ReactNode;
@@ -181,7 +187,7 @@ export function RadarCollection({
   const exploreClusters = funnel?.explore_clusters ?? 0;
 
   const showAnalyzeButton = unprocessed > 0 || analyzing || canContinueScreening;
-  const analyzeLabel = analyzing ? "萃取中…" : canContinueScreening ? "继续萃取" : "AI 萃取";
+  const analyzeLabel = canContinueScreening ? "继续萃取" : "AI 萃取";
 
   const steps: {
     id: RadarPipelineStage;
@@ -251,15 +257,16 @@ export function RadarCollection({
             </span>
           ))}
           {showAnalyzeButton && (
-            <button
-              type="button"
-              className={`radar-strip-analyze${analyzing ? " busy" : ""}`}
-              disabled={analyzing}
+            <AiStopButton
+              className="radar-strip-analyze"
+              busy={analyzing}
+              busyLabel="萃取中…"
+              onStop={onStop}
               onClick={onAnalyzeNow}
+              icon={<Sparkles size={12} aria-hidden="true" />}
             >
-              <Sparkles size={12} className={analyzing ? "radar-spin" : undefined} aria-hidden="true" />
               {analyzeLabel}
-            </button>
+            </AiStopButton>
           )}
           <button
             type="button"
@@ -317,23 +324,27 @@ export function RadarCollection({
                   {item.id === "unprocessed" && showAnalyzeButton && (
                     <span
                       role="button"
-                      tabIndex={analyzing ? -1 : 0}
-                      className={`radar-funnel-collect${analyzing ? " busy" : ""}`}
-                      aria-disabled={analyzing}
+                      tabIndex={0}
+                      className={`radar-funnel-collect${analyzing ? " busy stoppable" : ""}`}
+                      aria-label={analyzing ? "停止萃取" : undefined}
+                      title={analyzing ? "萃取进行中，点击停止" : undefined}
                       onClick={(e) => {
                         e.stopPropagation();
-                        if (!analyzing) onAnalyzeNow();
+                        if (analyzing) onStop();
+                        else onAnalyzeNow();
                       }}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" || e.key === " ") {
                           e.stopPropagation();
                           e.preventDefault();
-                          if (!analyzing) onAnalyzeNow();
+                          if (analyzing) onStop();
+                          else onAnalyzeNow();
                         }
                       }}
                     >
                       <Sparkles size={12} className={analyzing ? "radar-spin" : undefined} aria-hidden="true" />
-                      {analyzeLabel}
+                      {analyzing ? "萃取中…" : analyzeLabel}
+                      {analyzing && <Square size={10} className="ai-stop-glyph" aria-hidden="true" />}
                     </span>
                   )}
                 </button>

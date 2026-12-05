@@ -20,7 +20,7 @@ from starlette.routing import BaseRoute, Mount
 from starlette.staticfiles import StaticFiles
 
 from mica import __version__
-from mica.api import Route
+from mica.api import Route, cancel_operation
 from mica.api.briefing import briefing_routes
 from mica.api.connectors import connector_routes
 from mica.api.delivery import delivery_routes
@@ -108,6 +108,8 @@ class LocalWorkspaceAccess(BaseHTTPMiddleware):
                 path.startswith(f"{WORKSPACE_API}/delivery/rss/")
                 or path.startswith(f"{WORKSPACE_API}/f/")
             )
+            # 停止 AI 操作的取消指令：首次配置向导里也会发起 AI 调用，画像启用前必须能停止。
+            is_operation_control = path.startswith(f"{WORKSPACE_API}/operations/")
             is_bootstrap_config = (
                 path.startswith(f"{WORKSPACE_API}/models/")
                 or path.startswith(f"{WORKSPACE_API}/search/tavily/")
@@ -122,7 +124,8 @@ class LocalWorkspaceAccess(BaseHTTPMiddleware):
                     f"{WORKSPACE_API}/autonomy",
                 )
             )
-            if not is_setup and not is_import and not is_token_endpoint and not is_bootstrap_config:
+            if (not is_setup and not is_import and not is_token_endpoint
+                    and not is_operation_control and not is_bootstrap_config):
                 active = await run_in_threadpool(request.app.state.profiles.current)
                 if active is None:
                     return JSONResponse(
@@ -367,6 +370,7 @@ def create_app() -> Starlette:
 
     routes: list[BaseRoute] = [
         Route("/api/v1/health", health, methods=["GET"]),
+        Route(f"{WORKSPACE_API}/operations/{{operation_id}}/cancel", cancel_operation, methods=["POST"]),
         # /library 的固定入口优先匹配，随后才匹配 /library/{item_id}。
         *knowledge_routes(),
         *workspace_routes(),

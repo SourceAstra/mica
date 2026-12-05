@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
+import type { AiOperation } from "./aiOperation";
 import type { DiscoveryProcessingResult, DiscoveryScreeningStatus } from "./types";
 
 const processPath = "/discovery/process";
+const stopPath = "/discovery/stop";
 
 export function useScreeningStatus({ active = true, requestModel = true, refreshKey = 0 } = {}) {
   const [status, setStatus] = useState<DiscoveryScreeningStatus | null>(null);
@@ -12,6 +15,7 @@ export function useScreeningStatus({ active = true, requestModel = true, refresh
   const [completion, setCompletion] = useState("");
   const latestRun = useRef<string | null>(null);
   const requestInFlight = useRef(false);
+  const startOperation = useRef<AiOperation | null>(null);
 
   useEffect(() => {
     if (!active) return;
@@ -62,6 +66,8 @@ export function useScreeningStatus({ active = true, requestModel = true, refresh
   const start = async () => {
     if (requestInFlight.current || status?.screening?.running) return null;
     requestInFlight.current = true;
+    const op = newAiOperation();
+    startOperation.current = op;
     setSubmitting(true);
     setSubmissionNote("");
     try {
@@ -69,6 +75,8 @@ export function useScreeningStatus({ active = true, requestModel = true, refresh
         method: "POST",
         body: JSON.stringify(requestModel ? { use_model: true } : {}),
         timeoutMs: 1200000,
+        signal: op.controller.signal,
+        operation: op.operation,
       });
       if (!result.started && !result.running) {
         setSubmissionNote(result.reason === "configuration_changed"
@@ -79,13 +87,30 @@ export function useScreeningStatus({ active = true, requestModel = true, refresh
       if (finished) setCompletion((current) => finished > current ? finished : current);
       return result;
     } catch {
-      setSubmissionNote("启动请求未收到确认，请查看任务状态。");
+      // 被停止的请求不算异常，任务状态以停止接口和轮询为准。
+      if (!isStopped(op)) setSubmissionNote("启动请求未收到确认，请查看任务状态。");
       return null;
     } finally {
       requestInFlight.current = false;
       setSubmitting(false);
+      if (startOperation.current === op) startOperation.current = null;
     }
   };
 
-  return { status, unavailable, submitting, submissionNote, completion, busy, start };
+  /**
+   * 停止本轮萃取：后端撤销任务租约并作废在途的模型调用，同时中止本地还在等待的启动请求。
+   * 定时发起的萃取同样可以停；没有任务在跑时后端原样返回当前状态。
+   */
+  const stop = async () => {
+    stopAiOperation(startOperation.current);
+    try {
+      const next = await api<DiscoveryScreeningStatus>(stopPath, { method: "POST", body: "{}", timeoutMs: 15000 });
+      setStatus((current) => JSON.stringify(next) === JSON.stringify(current) ? current : next);
+      setUnavailable(false);
+    } catch {
+      // 停止指令没送达：轮询会继续反映真实状态，不打断用户。
+    }
+  };
+
+  return { status, unavailable, submitting, submissionNote, completion, busy, start, stop };
 }

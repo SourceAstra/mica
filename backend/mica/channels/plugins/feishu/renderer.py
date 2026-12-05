@@ -22,6 +22,8 @@ CARD_VERDICT_LABELS: dict[str, str] = {
     "irrelevant": "✕ 已过滤",
 }
 
+_REPORT_BODY_CAP = 20000  # 仅防异常超大正文撑爆卡片；正常精读由引擎分段，不会触及
+
 
 def _clip(text: str, limit: int = 360) -> str:
     clean = (text or "").strip()
@@ -375,24 +377,38 @@ def render_feed_nav(view: FeedNavView) -> dict[str, Any]:
 
 
 def render_reading_report(view: ReadingReportView) -> dict[str, Any]:
-    body_text = _clip(_clean_md(view.markdown), 3400) or "（暂无精读内容）"
+    multi = view.parts_total > 1
+    part = view.part if multi else 1
+    is_last = not multi or part >= view.parts_total
+
+    # 正文由引擎按小节分段（见 engine._split_report），这里的上限只是异常输入的兜底
+    body_text = _clean_md(view.markdown).strip()[:_REPORT_BODY_CAP] or "（暂无精读内容）"
     elements: list[dict[str, Any]] = [{"tag": "markdown", "content": body_text}]
 
     btns: list[dict[str, Any]] = []
-    if view.source_url.startswith(("http://", "https://")):
-        btns.append(_btn_url("🔗 查看原文", view.source_url, btn_type="primary_filled"))
-    if view.remote_enabled and view.base_url:
-        btns.append(_btn_url("🖥️ 在 Mica 伴读", f"{view.base_url}/#discover"))
+    if is_last:
+        if view.source_url.startswith(("http://", "https://")):
+            btns.append(_btn_url("🔗 查看原文", view.source_url, btn_type="primary_filled"))
+        if view.remote_enabled and view.base_url:
+            btns.append(_btn_url("🖥️ 在 Mica 伴读", f"{view.base_url}/#discover"))
     if btns:
         elements.append({"tag": "hr"})
         elements.append(_button_row(btns))
 
+    title = f"📖 AI 精读 · {view.title}"
+    if multi:
+        # 分段标记放在标题前部，避免被标题长度截掉
+        title = f"📖 AI 精读（{part}/{view.parts_total}）· {view.title}"
     return _card_2(
-        f"📖 AI 精读 · {view.title}",
+        title,
         elements,
         template="green",
         subtitle=view.domain or "公开信息流",
-        footer_note="长按引用本精读卡片直接回复问题，可继续基于原文单篇追问。",
+        footer_note=(
+            "长按引用本精读卡片直接回复问题，可继续基于原文单篇追问。"
+            if is_last
+            else "内容未完，接下一条消息。"
+        ),
     )
 
 

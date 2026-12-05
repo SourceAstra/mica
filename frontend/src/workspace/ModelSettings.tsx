@@ -6,6 +6,8 @@ import { ModelTokenUsage } from "./ModelTokenUsage";
 import { SearchProviderSettings } from "./SearchProviderSettings";
 import { SettingsSaveBar } from "./SettingsLayout";
 import {
+  clientProfileMode,
+  CUSTOM_USER_AGENT_MODE,
   defaultPoolModel,
   findDuplicateModelAlias,
   findPoolModel,
@@ -13,6 +15,7 @@ import {
   modelChoiceLabel,
   modelConnection,
   modelKeyStatusLabel,
+  USER_AGENT_PRESETS,
 } from "./modelPool";
 import { modelSettingsTabs } from "./routes";
 import type { ModelSettingsTab } from "./routes";
@@ -295,9 +298,23 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
         body: JSON.stringify({
           uid: model.uid, model_id: model.model_id, base_url: model.base_url, protocol: model.protocol,
           api_key_env: model.api_key_env, api_key: model.new_api_key || "",
+          user_agent: model.user_agent || "",
         }),
       });
       setTestResults((current) => ({ ...current, [model.uid]: result }));
+      if (result.ok) {
+        const nextProto = result.protocol && result.protocol !== model.protocol ? result.protocol : undefined;
+        const nextUa = result.user_agent && result.user_agent !== (model.user_agent || "") ? result.user_agent : undefined;
+        if (nextProto || nextUa) {
+          patch((current) => ({
+            models: current.models.map((item) => item.uid === model.uid ? {
+              ...item,
+              ...(nextProto ? { protocol: nextProto } : {}),
+              ...(nextUa ? { user_agent: nextUa } : {}),
+            } : item),
+          }));
+        }
+      }
     } catch (error) {
       setTestResults((current) => ({ ...current, [model.uid]: { ok: false, error: message(error) } }));
     } finally {
@@ -622,6 +639,10 @@ function ModelInventory({
                       <input maxLength={120} value={model.label} disabled={busy} placeholder={model.model_id}
                         onChange={(event) => editModel(model.uid, { label: event.target.value })} />
                     </label>
+                    <label>User-Agent（可选，Coding 订阅专用）
+                      <input maxLength={200} value={model.user_agent ?? ""} disabled={busy} placeholder="默认留空"
+                        onChange={(event) => editModel(model.uid, { user_agent: event.target.value })} />
+                    </label>
                     <NumberInputs fields={modelNumbers} values={model} drafts={draft.modelValues[model.uid]} disabled={busy}
                       onChange={(key, value) => patch((current) => ({
                         modelValues: { ...current.modelValues, [model.uid]: { ...current.modelValues[model.uid], [key]: value } },
@@ -766,30 +787,38 @@ function ConnectModel({ active, presets, models, busy, back, onImport }: {
   const [provider, setProvider] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [protocol, setProtocol] = useState<ProviderPreset["protocol"] | "">("");
+  const [userAgent, setUserAgent] = useState("");
+  const [customUa, setCustomUa] = useState(false);
   const [key, setKey] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [modelId, setModelId] = useState("");
-  const [discovered, setDiscovered] = useState<{ models: string[]; protocol?: ProviderPreset["protocol"] } | null>(null);
+  const [discovered, setDiscovered] = useState<{ models: string[]; protocol?: ProviderPreset["protocol"]; user_agent?: string } | null>(null);
   const [filter, setFilter] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
   if (!active) return null;
   const disabled = busy || loading;
-  const connection = modelConnection(provider, protocol || discovered?.protocol || "", baseUrl, key);
+  const connection = modelConnection(provider, protocol || discovered?.protocol || "", baseUrl, key, userAgent || discovered?.user_agent || "");
   const visible = discovered?.models.filter((id) => id.toLowerCase().includes(filter.trim().toLowerCase())) ?? [];
   const discover = async () => {
     setLoading(true);
     setError("");
     try {
-      const result = await api<{ models: string[]; protocol?: ProviderPreset["protocol"] }>("/models/discover", {
+      const result = await api<{ ok?: boolean; models: string[]; protocol?: ProviderPreset["protocol"]; user_agent?: string; error?: string }>("/models/discover", {
         method: "POST",
         body: JSON.stringify({
           base_url: connection.base_url, protocol,
           api_key: connection.api_key, api_key_env: connection.api_key_env,
+          user_agent: userAgent.trim(),
         }),
       });
-      setDiscovered({ models: result.models ?? [], protocol: result.protocol });
+      if (result.ok === false) {
+        setDiscovered(null);
+        setError(result.error || "探测可用模型失败");
+        return;
+      }
+      setDiscovered({ models: result.models ?? [], protocol: result.protocol, user_agent: result.user_agent });
       setFilter("");
     } catch (error) {
       setDiscovered(null);
@@ -804,6 +833,8 @@ function ConnectModel({ active, presets, models, busy, back, onImport }: {
     setProvider(chosen?.provider ?? "");
     setProtocol(chosen?.protocol ?? "");
     setBaseUrl(chosen?.base_url ?? "");
+    setUserAgent(chosen?.default_user_agent ?? "");
+    setCustomUa(false);
     setKey("");
     setDiscovered(null);
     setError("");
@@ -853,7 +884,38 @@ function ConnectModel({ active, presets, models, busy, back, onImport }: {
             <label>服务商标识
               <input value={provider} disabled={disabled} onChange={(event) => setProvider(event.target.value)} placeholder="如 ollama" />
             </label>
+            <label>客户端标识
+              <select
+                value={customUa ? CUSTOM_USER_AGENT_MODE : clientProfileMode(userAgent)}
+                disabled={disabled}
+                onChange={(event) => {
+                  const val = event.target.value;
+                  if (val === CUSTOM_USER_AGENT_MODE) {
+                    setCustomUa(true);
+                  } else {
+                    setCustomUa(false);
+                    setUserAgent(val);
+                  }
+                  setDiscovered(null);
+                }}
+              >
+                <option value="">自动（Coding 网关自动适配）</option>
+                {USER_AGENT_PRESETS.map((item) => (
+                  <option key={item.value} value={item.value}>{item.label}</option>
+                ))}
+                <option value={CUSTOM_USER_AGENT_MODE}>自定义…</option>
+              </select>
+            </label>
+            {(customUa || clientProfileMode(userAgent) === CUSTOM_USER_AGENT_MODE) && (
+              <label>自定义 User-Agent
+                <input value={userAgent} disabled={disabled} maxLength={200} placeholder="输入自定义 User-Agent"
+                  onChange={(event) => { setUserAgent(event.target.value); setDiscovered(null); }} />
+              </label>
+            )}
           </div>
+          <p className="workspace-note">
+            普通 API 保持默认即可；仅 Kimi / 百炼 Coding 等订阅网关报 403 时切换客户端标识。
+          </p>
           <div className="settings-link-row">
             <label className="settings-manual-id">手动输入模型 ID
               <input value={modelId} disabled={disabled} onChange={(event) => setModelId(event.target.value)} />

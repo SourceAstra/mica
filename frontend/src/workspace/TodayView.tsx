@@ -10,6 +10,7 @@ import {
   PenLine,
   Sparkles,
 } from "lucide-react";
+import { AiStopButton } from "./AiStopButton";
 import { api, date, kinds, message } from "./api";
 import { formatPublishedDate, formatRelativeDay } from "./discoveryDisplay";
 import { SignalCard } from "./SignalCard";
@@ -366,9 +367,16 @@ export function TodayView({
                       <Compass size={15} aria-hidden="true" /> {(todayStats?.raw_count ?? 0) > 0 ? "查看原文动态" : "查看采集进度"}
                     </a>
                     {((todayStats?.pending_count ?? 0) > 0 || screening.busy) && (
-                      <button type="button" className="v5-btn" disabled={screening.busy} onClick={extractSignals}>
-                        <Sparkles size={14} aria-hidden="true" /> {screening.busy ? "AI 萃取中…" : "AI 萃取"}
-                      </button>
+                      <AiStopButton
+                        className="v5-btn"
+                        busy={screening.busy}
+                        busyLabel="AI 萃取中…"
+                        onStop={() => void screening.stop()}
+                        onClick={extractSignals}
+                        icon={<Sparkles size={14} aria-hidden="true" />}
+                      >
+                        AI 萃取
+                      </AiStopButton>
                     )}
                   </div>
                 </section>

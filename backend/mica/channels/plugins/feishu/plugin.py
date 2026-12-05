@@ -43,6 +43,7 @@ FEISHU_MANIFEST = ChannelManifest(
         qr_login=False,
         typing_indicator=False,
         max_text_len=3800,
+        max_tables_per_card=4,  # 飞书富文本组件单个最多放 4 个表格
     ),
     config_schema=(
         FieldSpec("enabled", "启用飞书长连接", "boolean", default=False),

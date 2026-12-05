@@ -19,6 +19,8 @@ import {
   X,
 } from "lucide-react";
 import { api, message, streamSse } from "./api";
+import { newAiOperation, stopAiOperation } from "./aiOperation";
+import type { AiOperation } from "./aiOperation";
 import {
   EVALUATION_OPTIONS,
   EvaluationBadge,
@@ -582,7 +584,7 @@ function TechnicalReadingWorkbench({
 
   // 入口只自动判定一次：之后用户按「返回伴读方式」是主动选择，不再被跳转。
   const autoOpenRef = useRef(true);
-  const reportAbortRef = useRef<AbortController | null>(null);
+  const reportAbortRef = useRef<AiOperation | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const aiScrollRef = useRef<HTMLDivElement | null>(null);
   const requestCloseRef = useRef<() => void>(() => {});
@@ -603,7 +605,7 @@ function TechnicalReadingWorkbench({
     return () => {
       document.body.style.overflow = prevOverflow;
       window.removeEventListener("keydown", onKey);
-      reportAbortRef.current?.abort();
+      stopAiOperation(reportAbortRef.current);
       if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
     };
   }, []);
@@ -677,8 +679,9 @@ function TechnicalReadingWorkbench({
   async function startReadingStream(force: boolean) {
     if (mode !== "internal" || !ws || !canStart || reportAbortRef.current) return;
     const previous = ws.report.status === "ready" && ws.report.markdown ? ws.report : null;
-    const controller = new AbortController();
-    reportAbortRef.current = controller;
+    const op = newAiOperation();
+    reportAbortRef.current = op;
+    const controller = op.controller;
     setStreaming(true);
     setError("");
     setNotice("");
@@ -699,6 +702,7 @@ function TechnicalReadingWorkbench({
         { model_uid: modelUid, force },
         {
           signal: controller.signal,
+          operation: op.operation,
           onEvent: (event, data) => {
             if (event === "meta") {
               if (typeof data.model_uid === "string") setReportModel(data.model_uid);
@@ -727,7 +731,7 @@ function TechnicalReadingWorkbench({
         setError(message(e));
       }
     } finally {
-      if (reportAbortRef.current === controller) {
+      if (reportAbortRef.current === op) {
         if (previous && !receivedReport) applyReport(previous);
         reportAbortRef.current = null;
         setStreaming(false);
@@ -864,7 +868,7 @@ function TechnicalReadingWorkbench({
       requestClose();
       return;
     }
-    reportAbortRef.current?.abort();
+    stopAiOperation(reportAbortRef.current);
     stopChat();
     setMode("choose");
     setError("");
@@ -1111,7 +1115,7 @@ function TechnicalReadingWorkbench({
                       <button
                         type="button"
                         className="tr-stop-btn"
-                        onClick={() => reportAbortRef.current?.abort()}
+                        onClick={() => stopAiOperation(reportAbortRef.current)}
                       >
                         <Square size={11} aria-hidden="true" /> 停止生成
                       </button>

@@ -223,6 +223,7 @@ class ChannelPushScheduler:
             today_briefing_cache: dict[str, Any] | None = None
             inbox_items_cache: list[dict[str, Any]] | None = None
             weekly_text_cache: str | None = None
+            daily_sent: dict[tuple[str, str], set[str]] = {}  # 本周期随日报下发的信号簇，供 T0 即时推送去重
 
             for cid, plugin in self.hub._plugins.items():
                 cfg = self.store.get_public_config(plugin.manifest)
@@ -243,9 +244,24 @@ class ChannelPushScheduler:
                         if has_signals or not policy["skip_empty_daily"]:
                             for peer in pending_peers:
                                 try:
-                                    self.engine.send_feed_batch(
-                                        plugin, peer, scope="today", domain="", unrated_only=False, offset=0, limit=limit
+                                    # 当天已即时推送（T0）过的信号不在日报里重复下发
+                                    pushed = {
+                                        ref.split(":", 1)[1]
+                                        for ref in self.store.list_delivery_refs_since(cid, peer, "auto_t0", local_day_start_utc)
+                                        if ref.startswith("cluster:") and ":" in ref
+                                    }
+                                    delivered = self.engine.send_feed_batch(
+                                        plugin,
+                                        peer,
+                                        scope="today",
+                                        domain="",
+                                        unrated_only=False,
+                                        offset=0,
+                                        limit=limit,
+                                        exclude_cluster_ids=pushed,
                                     )
+                                    if delivered:
+                                        daily_sent[(cid, peer)] = set(delivered)
                                     self.store.log_delivery(cid, peer, "auto_daily", ref_id=daily_ref, status="ok")
                                     sent += 1
                                 except Exception as exc:
@@ -266,9 +282,16 @@ class ChannelPushScheduler:
                                 break
                             cluster_id = str(sig.get("id") or "")
                             ref_id = f"cluster:{cluster_id}"
-                            if not cluster_id or self.store.has_delivery(cid, peer, "auto_t0", ref_id):
+                            # 本周期刚随日报下发的信号不再即时推送（日报在前、T0 在后，微信编号才能接续）
+                            if (
+                                not cluster_id
+                                or cluster_id in daily_sent.get((cid, peer), ())
+                                or self.store.has_delivery(cid, peer, "auto_t0", ref_id)
+                            ):
                                 continue
-                            view = self.engine._to_signal_view(sig)
+                            # 没有交互卡片的通道（微信）靠编号操作，即时推送的信号也要占一个编号
+                            slot = self.engine.allocate_push_slot(plugin, peer)
+                            view = self.engine._to_signal_view(sig, slot=slot)
                             try:
                                 msg_id = plugin.render_and_send_signal(peer, view)
                                 target_type = "candidate" if view.candidate_id else "signal_cluster"
@@ -284,6 +307,8 @@ class ChannelPushScheduler:
                                         visibility="public_source",
                                         title=view.title,
                                     )
+                                    if slot is not None:
+                                        self.engine.register_signal_slot(plugin, peer, view, slot)
                                 self.store.log_delivery(cid, peer, "auto_t0", ref_id=ref_id, status="ok")
                                 sent += 1
                                 remaining -= 1

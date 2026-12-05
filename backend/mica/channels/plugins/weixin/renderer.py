@@ -112,12 +112,19 @@ def render_feed_nav(view: FeedNavView) -> str:
 
 
 def render_reading_report(view: ReadingReportView) -> str:
-    lines = [f"📖 AI 精读 · {view.title}"]
-    if view.source_url.startswith(("http://", "https://")):
-        lines.append(f"原文：{view.source_url}")
-    lines.append("")
+    multi = view.parts_total > 1
+    part = view.part if multi else 1
+    lines: list[str] = []
+    if part <= 1:
+        lines.append(f"📖 AI 精读 · {view.title}")
+        if view.source_url.startswith(("http://", "https://")):
+            lines.append(f"原文：{view.source_url}")
+        lines.append("")
     lines.append(markdown_to_plain_text(view.markdown) or "（暂无精读内容）")
-    if view.slot:
+    if multi and part < view.parts_total:
+        lines.append("")
+        lines.append("（内容未完，接下一条）")
+    elif view.slot:
         lines.append("")
         lines.append(f"可继续回复「{view.slot} 你的问题」基于本文追问。")
     return "\n".join(lines)

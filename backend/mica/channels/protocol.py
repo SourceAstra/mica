@@ -42,6 +42,7 @@ class ChannelCapabilities:
     qr_login: bool = False
     typing_indicator: bool = False
     max_text_len: int = 3800
+    max_tables_per_card: int = 0  # 单条消息内 Markdown 表格数上限；0 表示不限制
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +52,7 @@ class ChannelCapabilities:
             "qr_login": self.qr_login,
             "typing_indicator": self.typing_indicator,
             "max_text_len": self.max_text_len,
+            "max_tables_per_card": self.max_tables_per_card,
         }
 
 
@@ -183,6 +185,8 @@ class ReadingReportView:
     base_url: str
     remote_enabled: bool
     slot: int | None = None
+    part: int = 0  # 分段下发时的序号，从 1 起；parts_total 为 0 表示整篇一条
+    parts_total: int = 0
 
 
 @dataclass(slots=True)

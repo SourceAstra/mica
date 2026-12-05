@@ -1,7 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { BookmarkPlus, HelpCircle, Layers, Lock, Radar, Trash2, Unlock, X } from "lucide-react";
 import { api, message } from "./api";
+import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
+import type { AiOperation } from "./aiOperation";
+import { AiStopButton } from "./AiStopButton";
 import { KeepTopicsModal } from "./TopicTagsModal";
 import type { DeepIntelFinding, DomainBranch, Item, QuestionProbe, WatchTarget } from "./types";
 import { Card, Empty, StatusPill } from "./ui";
@@ -26,6 +29,7 @@ export function DiscoveryFocus({
   const [deepFindings, setDeepFindings] = useState<DeepIntelFinding[]>([]);
   const [keepTarget, setKeepTarget] = useState<DeepIntelFinding | null>(null);
   const [huntingTarget, setHuntingTarget] = useState("");
+  const huntOp = useRef<AiOperation | null>(null);
   const [questions, setQuestions] = useState<QuestionProbe[]>([]);
   const [focusReview, setFocusReview] = useState<FocusReview | null>(null);
   const [error, setError] = useState("");
@@ -135,6 +139,8 @@ export function DiscoveryFocus({
     setHuntingTarget(scope === "featured" ? "featured" : targetId);
     setError("");
     setNotice("");
+    const op = newAiOperation();
+    huntOp.current = op;
     try {
       const res = await api<{ found?: number; total_found?: number; scanned?: number; message?: string }>(
         "/deep-intel/run",
@@ -146,6 +152,8 @@ export function DiscoveryFocus({
               : { target_type: "branch", target_id: targetId },
           ),
           timeoutMs: 120000,
+          signal: op.controller.signal,
+          operation: op.operation,
         },
       );
       if (scope === "featured") {
@@ -157,8 +165,11 @@ export function DiscoveryFocus({
       }
       loadAll();
     } catch (e) {
-      setError(message(e));
+      // 用户点了停止：已完成的专题结果保留，只是不再继续往下挖。
+      if (isStopped(op)) setNotice("已停止定向深挖。");
+      else setError(message(e));
     } finally {
+      if (huntOp.current === op) huntOp.current = null;
       setHuntingTarget("");
     }
   };
@@ -173,14 +184,17 @@ export function DiscoveryFocus({
         <div className="discovery-access-grid">
           <Card title="领域分支与专题深挖" icon={Layers} className="discovery-source-list" action={
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button
-                type="button"
+              <AiStopButton
                 className="workspace-primary"
-                disabled={Boolean(huntingTarget)}
+                busy={huntingTarget === "featured"}
+                busyLabel="深挖中…"
+                onStop={() => stopAiOperation(huntOp.current)}
                 onClick={() => void runBranchHunt("", "featured")}
+                disabled={Boolean(huntingTarget)}
+                icon={<Radar size={15} aria-hidden="true" />}
               >
-                <Radar size={15} /> {huntingTarget === "featured" ? "深挖中…" : "重点专题深挖"}
-              </button>
+                重点专题深挖
+              </AiStopButton>
               <button type="button" className="workspace-btn" aria-expanded={showBaseline} onClick={() => setShowBaseline((value) => !value)}>
                 {showBaseline ? "收起表单" : "建立基线"}
               </button>
@@ -294,14 +308,17 @@ export function DiscoveryFocus({
                       {b.locked ? "重点追踪（已锁定）" : "常规分支"}
                     </small>
                   </span>
-                  <button
-                    type="button"
+                  <AiStopButton
                     className="workspace-btn"
-                    disabled={Boolean(huntingTarget)}
+                    busy={huntingTarget === b.id}
+                    busyLabel="深挖中…"
+                    onStop={() => stopAiOperation(huntOp.current)}
                     onClick={() => void runBranchHunt(b.id)}
+                    disabled={Boolean(huntingTarget)}
+                    icon={<Radar size={14} aria-hidden="true" />}
                   >
-                    <Radar size={14} /> {huntingTarget === b.id ? "深挖中…" : "定向深挖"}
-                  </button>
+                    定向深挖
+                  </AiStopButton>
                   <button
                     className="workspace-icon"
                     onClick={async () => {

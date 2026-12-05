@@ -210,7 +210,7 @@ export function AboutSettings() {
             <dt>作者交流</dt>
             <dd>
               <span>
-                微信号 <code>{info.wechat ?? ""}</code>（加微信探讨）
+                微信号 <code>{info.wechat ?? ""}</code>
               </span>
               {info.wechat && (
                 <button type="button" className="workspace-btn about-copy-btn" onClick={copyWechat}>

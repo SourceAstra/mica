@@ -12,10 +12,13 @@ import {
   Plus,
   Search,
   Sparkles,
+  Square,
   Trash2,
   X,
 } from "lucide-react";
 import { api, date, message } from "./api";
+import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
+import type { AiOperation } from "./aiOperation";
 import { MarkdownView } from "./MarkdownView";
 import { modelChoiceLabel } from "./modelPool";
 import { MicaLogoMark } from "./ui";
@@ -82,6 +85,7 @@ export function SearchChatView({
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const askOp = useRef<AiOperation | null>(null);
 
   const scopeOptions = useMemo(() => {
     const seen = new Set<string>();
@@ -245,6 +249,8 @@ export function SearchChatView({
     if (rawText === undefined) setInput("");
     setPendingPrompt(text);
     setSending(true);
+    const op = newAiOperation();
+    askOp.current = op;
     try {
       const res = await api<{
         session: ResearchChatSession;
@@ -253,6 +259,8 @@ export function SearchChatView({
       }>(`/chat/sessions/${encodeURIComponent(sessionId)}/messages`, {
         method: "POST",
         timeoutMs: 180000,
+        signal: op.controller.signal,
+        operation: op.operation,
         body: JSON.stringify({
           text,
           scope_domain: scopeDomain,
@@ -266,9 +274,15 @@ export function SearchChatView({
       });
       if (sessionId !== res.session.id) setSessionId(res.session.id);
     } catch (e) {
-      setError(message(e));
-      if (rawText === undefined) setInput(text);
+      if (isStopped(op)) {
+        // 用户点了停止：这一轮问答不落消息，输入框恢复原问题。
+        if (rawText === undefined) setInput(text);
+      } else {
+        setError(message(e));
+        if (rawText === undefined) setInput(text);
+      }
     } finally {
+      if (askOp.current === op) askOp.current = null;
       setSending(false);
       setPendingPrompt("");
     }
@@ -403,15 +417,27 @@ export function SearchChatView({
             </label>
           )}
         </div>
-        <button
-          type="submit"
-          disabled={sending || !input.trim()}
-          className="v5-chat-send"
-          aria-label="发送问题"
-          title="发送"
-        >
-          <ArrowUp size={16} aria-hidden="true" />
-        </button>
+        {sending ? (
+          <button
+            type="button"
+            className="v5-chat-send"
+            onClick={() => stopAiOperation(askOp.current)}
+            aria-label="停止生成"
+            title="正在生成，点击停止"
+          >
+            <Square size={14} aria-hidden="true" />
+          </button>
+        ) : (
+          <button
+            type="submit"
+            disabled={!input.trim()}
+            className="v5-chat-send"
+            aria-label="发送问题"
+            title="发送"
+          >
+            <ArrowUp size={16} aria-hidden="true" />
+          </button>
+        )}
       </div>
     </form>
   );

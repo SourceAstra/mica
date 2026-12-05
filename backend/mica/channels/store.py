@@ -373,6 +373,14 @@ class ChannelStore:
             ).fetchone()
         return int(row["cnt"]) if row is not None else 0
 
+    def list_delivery_refs_since(self, channel_id: str, peer_id: str, kind: str, since_iso: str) -> list[str]:
+        with self.workspace.connection() as db:
+            rows = db.execute(
+                "SELECT DISTINCT ref_id FROM im_delivery_log WHERE channel_id=? AND peer_id=? AND kind=? AND status='ok' AND created_at>=?",
+                (channel_id, peer_id, kind, since_iso),
+            ).fetchall()
+        return [str(r["ref_id"]) for r in rows]
+
     def list_delivery_log(self, limit: int = 30) -> list[dict[str, Any]]:
         cap = max(1, min(100, int(limit)))
         with self.workspace.connection() as db:

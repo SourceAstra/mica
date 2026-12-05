@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Bell,
   Bookmark,
@@ -16,6 +16,9 @@ import {
   X,
 } from "lucide-react";
 import { api, date, kinds, message } from "./api";
+import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
+import type { AiOperation } from "./aiOperation";
+import { AiStopButton } from "./AiStopButton";
 import { CreateOutputModal, type CreateOutputPreset, type CreationDocType, type CreationRefItem } from "./CreateOutputModal";
 import type {
   ChannelVariant,
@@ -143,6 +146,7 @@ export function StudioView({
   const [selectedColumn, setSelectedColumn] = useState<string>("");
   const [colSearch, setColSearch] = useState<string>("");
   const [generatingCol, setGeneratingCol] = useState<string>("");
+  const columnOp = useRef<AiOperation | null>(null);
 
   // 删除工作产物确认
   const [deleteTarget, setDeleteTarget] = useState<Output | null>(null);
@@ -225,12 +229,16 @@ export function StudioView({
     setGeneratingCol(colDomain);
     setError("");
     setNotice("");
+    const op = newAiOperation();
+    columnOp.current = op;
     try {
       const res = await api<{ domain: string; mode: string; ideas: StudioIdea[] }>(
         "/studio/column-ideas",
         {
           method: "POST",
           timeoutMs: 120000,
+          signal: op.controller.signal,
+          operation: op.operation,
           body: JSON.stringify({ domain: colDomain, count: 3 }),
         },
       );
@@ -239,8 +247,10 @@ export function StudioView({
       );
       loadAll();
     } catch (e) {
-      setError(message(e));
+      if (isStopped(op)) setNotice(`已停止提炼「${colDomain}」的选题。`);
+      else setError(message(e));
     } finally {
+      if (columnOp.current === op) columnOp.current = null;
       setGeneratingCol("");
     }
   };
@@ -1047,17 +1057,16 @@ export function StudioView({
                           )}
                         </div>
                         <div className="workspace-actions" style={{ margin: 0 }}>
-                          <button
-                            type="button"
+                          <AiStopButton
                             className="v5-btn primary"
-                            disabled={Boolean(generatingCol)}
+                            busy={Boolean(generatingCol)}
+                            busyLabel="正在提炼选题…"
+                            onStop={() => stopAiOperation(columnOp.current)}
                             onClick={() => void generateColumnIdeas(activeCluster.domain)}
+                            icon={<Sparkles size={13} aria-hidden="true" />}
                           >
-                            <Sparkles size={13} aria-hidden="true" />{" "}
-                            {generatingCol === activeCluster.domain
-                              ? "正在提炼选题…"
-                              : "AI 精炼本专栏高价值选题"}
-                          </button>
+                            AI 精炼本专栏高价值选题
+                          </AiStopButton>
                           {openLibraryColumn && (
                             <button
                               type="button"

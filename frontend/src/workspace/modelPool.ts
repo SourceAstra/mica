@@ -3,16 +3,37 @@ import type { ModelPoolEntry } from "./types";
 
 type Protocol = ModelPoolEntry["protocol"];
 
-export function modelConnection(provider: string, protocol: Protocol | "", baseUrl: string, key: string) {
+export const CUSTOM_USER_AGENT_MODE = "__custom__";
+
+export const USER_AGENT_PRESETS = [
+  { label: "Claude Code 兼容（Coding 订阅常用）", value: "claude-cli/1.0.0" },
+  { label: "Kimi CLI 兼容", value: "KimiCLI/1.0" },
+  { label: "Qwen Code 兼容", value: "QwenCode/1.0" },
+] as const;
+
+export function clientProfileMode(userAgent: string): string {
+  const trimmed = userAgent.trim();
+  if (!trimmed) return "";
+  return USER_AGENT_PRESETS.some((item) => item.value === trimmed) ? trimmed : CUSTOM_USER_AGENT_MODE;
+}
+
+export function modelConnection(
+  provider: string,
+  protocol: Protocol | "",
+  baseUrl: string,
+  key: string,
+  userAgent = "",
+) {
   const base = baseUrl.trim().replace(/\/+$/, "");
   const url = base.toLowerCase();
-  const detected: Protocol = /\/anthropic|api\.anthropic\.com/.test(url)
+  const detected: Protocol = /\/anthropic|api\.anthropic\.com|api\.kimi\.com\/coding/.test(url)
     ? "anthropic"
     : /11434|ollama/.test(url) ? "ollama" : "openai";
   return {
     provider: provider.trim() || "custom",
     protocol: protocol || detected,
     base_url: base,
+    user_agent: userAgent.trim() || undefined,
     ...parseApiKey(key),
   };
 }
@@ -34,6 +55,7 @@ export function findPoolModel(models: ModelPoolEntry[], connection: ModelConnect
     entry.provider === connection.provider &&
     entry.protocol === connection.protocol &&
     entry.base_url === connection.base_url &&
+    (entry.user_agent || "") === (connection.user_agent || "") &&
     sameCredential(entry, connection),
   );
 }

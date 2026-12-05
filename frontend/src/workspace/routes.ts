@@ -46,6 +46,7 @@ type OverviewPage = "today" | "inbox" | "search";
 export type WorkspaceLocation =
   | { page: OverviewPage }
   | { page: "discover"; view?: "collected" }
+  | { page: "help"; section?: string }
   | { page: "library"; tab: LibraryTab; id?: string }
   | { page: "outputs"; id?: string }
   | { page: "settings"; tab: SettingsTab; discoveryTab: DiscoverySettingsTab; modelTab: ModelSettingsTab; modelApp?: string };
@@ -85,6 +86,8 @@ export function readWorkspaceLocation(): WorkspaceLocation {
     }
     case "discover":
       return { page, view: view === "collected" ? view : undefined };
+    case "help":
+      return { page, section: view || undefined };
     case "inbox":
     case "search":
       return { page };
@@ -107,4 +110,8 @@ export function settingsLocation(tab: SettingsTab, subtab?: SettingsSubtab, app?
 
 export function outputLocation(id: string): string {
   return `#outputs/${encodeURIComponent(id)}`;
+}
+
+export function helpLocation(section?: string): string {
+  return section ? `#help/${section}` : "#help";
 }

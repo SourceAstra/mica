@@ -1,4 +1,4 @@
-import { Activity, AlertCircle, CheckCircle2 } from "lucide-react";
+import { Activity, AlertCircle, CheckCircle2, Square } from "lucide-react";
 import { discoveryDate } from "./discoveryDisplay";
 import type { DiscoveryScreeningProgress, DiscoveryScreeningStatus } from "./types";
 import "./screeningStatus.css";
@@ -22,7 +22,9 @@ export function ScreeningStatus({ status, submitting, unavailable, submissionNot
   const progress = result?.progress;
   const running = job?.running === true;
   const requesting = submitting && !running;
-  const interrupted = Boolean(result?.interrupted || job?.error === "interrupted");
+  // 主动停止与被动中断（租约丢失等）分开呈现：停止是用户的决定，不算告警。
+  const cancelled = Boolean(result?.cancelled || job?.error === "cancelled");
+  const interrupted = !cancelled && Boolean(result?.interrupted || job?.error === "interrupted");
   const error = running ? progress?.error : job?.error;
   const rateLimited = /\bHTTP 429\b/.test(error || "");
   const quotaReset = rateLimited ? error?.match(/(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s*后可继续使用/)?.[1] : undefined;
@@ -31,11 +33,12 @@ export function ScreeningStatus({ status, submitting, unavailable, submissionNot
   const excerptRetry = result?.pending === 0 ? result.next_material_retry_at : null;
   const capped = Boolean(result?.pending && progress && progress.evaluated >= progress.round_limit);
   const warning = !requesting && Boolean(error || interrupted || budgetExhausted || awaitingModel || unavailable);
-  const Icon = warning ? AlertCircle : !requesting && job?.finished_at ? CheckCircle2 : Activity;
+  const Icon = warning ? AlertCircle : cancelled ? Square : !requesting && job?.finished_at ? CheckCircle2 : Activity;
   let state = "尚无运行记录";
   if (requesting) state = "正在提交请求";
   else if (running) state = progress?.phase === "screening" && progress.mode === "rules"
     ? "正在应用筛选规则" : (progress && phaseLabels[progress.phase]) || "本轮进行中";
+  else if (cancelled) state = "本轮已停止";
   else if (interrupted) state = "本轮中断";
   else if (rateLimited) state = "模型限流或额度受限";
   else if (error) state = "本轮处理失败";
@@ -52,7 +55,7 @@ export function ScreeningStatus({ status, submitting, unavailable, submissionNot
     unavailable && job ? "进度暂未更新，显示上次读到的状态" : "",
     !requesting && rateLimited ? "模型服务返回 HTTP 429" : "",
     !requesting && quotaReset ? `供应商提示 ${quotaReset} 后可继续使用` : "",
-    !requesting && error && !rateLimited && !interrupted ? error : "",
+    !requesting && error && !rateLimited && !interrupted && !cancelled ? error : "",
     !requesting && running && budgetExhausted ? "模型预算已用尽" : "",
     !requesting && !running && result?.pending ? `${result.pending} 条已有短摘，待筛选` : "",
     !requesting && !running && result?.missing_excerpt ? `${result.missing_excerpt} 条缺少短摘` : "",
@@ -70,6 +73,9 @@ export function ScreeningStatus({ status, submitting, unavailable, submissionNot
           : "仍有待处理线索，可手动继续");
   }
   if (submissionNote) details.push(submissionNote);
+  if (!requesting && cancelled) {
+    details.push("已筛选的结果保留，可点击「继续萃取」处理剩余线索");
+  }
 
   return (
     <section className={`screening-status${warning ? " screening-status-warn" : ""}`} aria-label="AI 萃取任务状态">

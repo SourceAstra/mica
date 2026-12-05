@@ -92,7 +92,8 @@
 
 .radar-strip-analyze:hover, .radar-strip-analyze:focus-visible { border-style: solid; border-color: var(--v5-mica); color: var(--v5-strong); }
 
-.radar-strip-analyze.busy { cursor: progress; opacity: 0.75; }
+/* 萃取进行中按钮变成停止控件：保持可点击，边框转实线提示状态变化。 */
+.radar-strip-analyze.ai-stoppable { border-style: solid; opacity: 0.9; }
 
 .radar-funnel-toggle { display: inline-flex; align-items: center; gap: 3px; margin-left: auto; padding: 4px 10px; border: none; border-radius: 8px; background: transparent; color: var(--v5-muted); font-size: 12px; cursor: pointer; transition: color 0.15s, background 0.15s; }
 
@@ -117,6 +118,9 @@
 .radar-funnel-collect:hover, .radar-funnel-collect:focus-visible { border-style: solid; border-color: var(--v5-mica); color: var(--v5-strong); background: var(--v5-mica-soft); }
 
 .radar-funnel-collect.busy { cursor: progress; opacity: 0.75; }
+
+/* 萃取进行中：同一个控件变成停止按钮（「重新采集」进行中仍不可点） */
+.radar-funnel-collect.busy.stoppable { cursor: pointer; border-style: solid; opacity: 0.9; }
 
 .radar-funnel-badge { font-size: 11px; font-weight: 600; color: var(--v5-mica-strong); }
 

@@ -1256,7 +1256,6 @@ class BriefingService:
         with self.workspace.connection() as db:
             zone = self.discovery._read(db)["value"].get("timezone", "Asia/Shanghai")
             today_start, today_end = collection_bounds(zone, date_range="today")
-            lang = read_output_language(db)["language"]
             review_service = self.discovery.sleep_review
             learning = review_service.overview(db) if review_service else None
             pending_sources = len(self.discovery.pending_recommendations(db))
@@ -1273,7 +1272,7 @@ class BriefingService:
                       ON f.candidate_id=c.id AND f.material_revision=c.material_revision
                     WHERE c.seen_at>=:start AND c.seen_at<:end
                       AND (:domain='' OR s.domain=:domain)""",
-                {"start": today_start, "end": today_end, "domain": domain, "language": lang},
+                {"start": today_start, "end": today_end, "domain": domain},
             ).fetchone()
             cluster_rows = db.execute(
                 """SELECT sc.*, m.candidate_id AS _primary_candidate_id, c.url AS _primary_url

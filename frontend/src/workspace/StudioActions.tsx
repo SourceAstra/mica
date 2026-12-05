@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { api, date, message } from "./api";
+import { newAiOperation, stopAiOperation } from "./aiOperation";
+import type { AiOperation } from "./aiOperation";
+import { AiStopButton } from "./AiStopButton";
 import { MarkdownView } from "./MarkdownView";
 import type { AuditIssue, MissingEvidence, Output, VerificationCheck } from "./types";
 import { StatusPill, Tabs } from "./ui";
@@ -131,6 +134,7 @@ export function StudioActions({
   const [notice, setNotice] = useState("");
   const [refresh, setRefresh] = useState(0);
   const mutation = useRef<AbortController | null>(null);
+  const auditOp = useRef<AiOperation | null>(null);
   const base = `/outputs/${encodeURIComponent(record.id)}`;
 
   useEffect(() => {
@@ -177,7 +181,10 @@ export function StudioActions({
   const perform = async (action: "audit" | "human_audit" | "finalize") => {
     if (disabled || busy || loading) return;
     if (action === "finalize" && !canFinalizeNow) return;
-    const controller = new AbortController();
+    // AI 审计可被用户主动停止：请求带操作 id，后端在检查点中止，不落审计结论。
+    const op = newAiOperation();
+    if (action === "audit") auditOp.current = op;
+    const controller = op.controller;
     mutation.current?.abort();
     mutation.current = controller;
     setBusy(action);
@@ -188,6 +195,7 @@ export function StudioActions({
         await api(`${base}/audit`, {
           method: "POST",
           signal: controller.signal,
+          operation: action === "audit" ? op.operation : undefined,
           timeoutMs: 120000,
           body: JSON.stringify(
             action === "audit"
@@ -241,12 +249,18 @@ export function StudioActions({
       setRefresh((value) => value + 1);
       onActionDone?.();
     } catch (e) {
-      if (!controller.signal.aborted) {
+      // 用户点了停止：请求已中止但没被更新的操作顶替（顶替时 mutation.current 已换人）。
+      const stopped = controller.signal.aborted && mutation.current === controller;
+      if (stopped) {
+        if (action === "audit") setNotice("已停止 AI 审计。");
+      } else if (!controller.signal.aborted) {
         setError(message(e));
         if (action !== "finalize") setAudit(null);
       }
     } finally {
-      if (!controller.signal.aborted) setBusy("");
+      const stopped = controller.signal.aborted && mutation.current === controller;
+      if (!controller.signal.aborted || stopped) setBusy("");
+      if (auditOp.current === op) auditOp.current = null;
     }
   };
 
@@ -336,14 +350,16 @@ export function StudioActions({
             <div className="workspace-stack">
               <div className="workspace-actions" style={{ margin: 0 }}>
                 <small className="workspace-fill">审计于 {date(audit.created_at)}</small>
-                <button
-                  type="button"
+                <AiStopButton
                   className="workspace-btn"
-                  disabled={blocked}
+                  busy={busy === "audit"}
+                  busyLabel="正在审计…"
+                  onStop={() => stopAiOperation(auditOp.current)}
                   onClick={() => void perform("audit")}
+                  disabled={blocked}
                 >
-                  {busy === "audit" ? "正在审计…" : "重新审计"}
-                </button>
+                  重新审计
+                </AiStopButton>
               </div>
 
               {audit.four_dim_scores && (() => {
@@ -481,14 +497,16 @@ export function StudioActions({
           ) : (
             <div className="workspace-stack">
               <div className="workspace-actions" style={{ margin: 0 }}>
-                <button
-                  type="button"
+                <AiStopButton
                   className="workspace-primary"
-                  disabled={blocked}
+                  busy={busy === "audit"}
+                  busyLabel="正在审计…"
+                  onStop={() => stopAiOperation(auditOp.current)}
                   onClick={() => void perform("audit")}
+                  disabled={blocked}
                 >
-                  {busy === "audit" ? "正在审计…" : "开始 AI 审计"}
-                </button>
+                  开始 AI 审计
+                </AiStopButton>
               </div>
               {audit?.scope === "local_structural" && (
                 <p className="workspace-note" style={{ margin: 0 }}>

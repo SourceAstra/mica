@@ -10,6 +10,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 from .domain_policy import policy_for
+from .cancellation import check_cancelled
 from .source_recommendations import parse_json_block
 from .sources import ArxivAdapter, fetch_pubmed_eutils, public_url
 from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
@@ -202,6 +203,8 @@ class DeepIntelService:
         extra_gaps: str = "",
         model_uid: str = "",
     ) -> dict[str, Any]:
+        # 每个专题开工前先看用户有没有点「停止」（重点专题深挖会连续调用本方法）。
+        check_cancelled()
         ctx = self._target_context(target_type, target_id, extra_gaps)
         q_search, arxiv_url = _build_public_queries(ctx["title"], ctx["domain"], ctx["gaps"])
         dp = policy_for(self.settings.get_domain_prompts(), ctx["domain"])

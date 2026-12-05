@@ -7,6 +7,7 @@ import {
 import type { Item, Output, SleepChangeLog, TasteModel, Workspace } from "./api";
 import { CreateOutputModal, type CreateOutputPreset, type CreationRefItem } from "./CreateOutputModal";
 import { DiscoverView } from "./DiscoverView";
+import { HelpView } from "./HelpView";
 import { InboxView } from "./InboxView";
 import { ItemDetailView } from "./ItemDetailView";
 import { KnowledgeDetailView, LibraryView } from "./LibraryView";
@@ -406,6 +407,7 @@ export function WorkspaceApp({
             onChanged={refresh}
           />
         )}
+        {screen.page === "help" && <HelpView section={screen.section} />}
       </WorkspaceShell>
 
       {tasteOpen && (

@@ -1458,3 +1458,24 @@ body.theme-light .onb-schedule-time input[type="time"] {
   margin-bottom: 12px;
   font-weight: 600;
 }
+
+.onb-header-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.onb-header-tools .onb-guide-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 9px 16px;
+  border: 1px solid var(--onb-line);
+  border-radius: 10px;
+  background: var(--onb-surface);
+  color: var(--onb-text);
+  text-decoration: none;
+}
+.onb-header-tools .onb-guide-link:hover {
+  border-color: var(--onb-green);
+  color: var(--onb-green);
+}

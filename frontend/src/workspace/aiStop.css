@@ -1,0 +1,10 @@
+/* 进行中可停止的 AI 按钮：图标旋转，文案后跟一个停止方块。 */
+.ai-spin { display: inline-flex; animation: ai-spin 1.1s linear infinite; }
+
+.ai-stop-glyph { flex: 0 0 auto; margin-left: 2px; }
+
+@keyframes ai-spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .ai-spin { animation: none; }
+}

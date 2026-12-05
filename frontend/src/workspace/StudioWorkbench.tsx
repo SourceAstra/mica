@@ -29,6 +29,9 @@ import {
   X,
 } from "lucide-react";
 import { api, date, kinds, message, streamSse } from "./api";
+import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
+import type { AiOperation } from "./aiOperation";
+import { AiStopButton } from "./AiStopButton";
 import { modelChoiceLabel } from "./modelPool";
 import {
   MarkdownView,
@@ -268,6 +271,8 @@ export function StudioWorkbench({
     setPptBusy(true);
     setNotice("");
     setError("");
+    const op = newAiOperation();
+    pptOp.current = op;
     try {
       if (!pptStatus) {
         const status = await api<PresentationStatus>(pptEndpoint);
@@ -276,12 +281,15 @@ export function StudioWorkbench({
         return;
       }
       const res = await api<{ message: string; decks: PresentationStatus["decks"] }>(
-        pptEndpoint, { method: "POST", body: "{}", timeoutMs: 1800000 },
+        pptEndpoint,
+        { method: "POST", body: "{}", timeoutMs: 1800000, signal: op.controller.signal, operation: op.operation },
       );
       setPptStatus({ ...pptStatus, decks: res.decks });
       showPpt();
       setNotice(res.message);
     } catch (e) {
+      // 用户点了停止：NotebookLM 子进程已被结束，没有成品也不算错误。
+      if (isStopped(op)) return;
       const msg = message(e);
       // 未接入 / 未登录：引导去设置页的三步向导，而不是只甩一句报错
       if (/尚未接入|未找到 notebooklm|未启用/.test(msg)) {
@@ -290,6 +298,7 @@ export function StudioWorkbench({
         setError(msg);
       }
     } finally {
+      if (pptOp.current === op) pptOp.current = null;
       setPptBusy(false);
     }
   };
@@ -329,7 +338,11 @@ export function StudioWorkbench({
   const mdImportRef = useRef<HTMLInputElement | null>(null);
   const figImportRef = useRef<HTMLInputElement | null>(null);
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
-  const streamAbortRef = useRef<AbortController | null>(null);
+  // 工坊里几条 AI 调用各自的停止句柄：流水线（撰稿流 + 审计）、改稿对话、定向深挖、演讲 PPT。
+  const pipelineOp = useRef<AiOperation | null>(null);
+  const chatOp = useRef<AiOperation | null>(null);
+  const deepOp = useRef<AiOperation | null>(null);
+  const pptOp = useRef<AiOperation | null>(null);
   const aiAutoStartedRef = useRef<string>("");
 
   const outputId = output.id;
@@ -342,9 +355,7 @@ export function StudioWorkbench({
   const hasPpt = Boolean(pptStatus?.decks.length);
   const showPptAction = !pptStatus || hasPpt || pptStatus.generation_enabled;
   const pptActionDisabled = pptBusy || (!hasPpt && Boolean(pptStatus) && (isAiLocked || isAiBusy));
-  const pptActionLabel = hasPpt ? "查看 PPT" : pptStatus
-    ? (pptBusy ? "PPT 生成中…" : "生成 PPT")
-    : "检查演讲 PPT";
+  const pptActionLabel = hasPpt ? "查看 PPT" : pptStatus ? "生成 PPT" : "检查演讲 PPT";
   // 审计严格度与定稿范围按文档用途自动判定，与 AI 流水线同一条规则（公众号类 = 对外）
   const outlet = brief?.doc_type === "wechat_article" ? "external" : "internal";
 
@@ -453,6 +464,8 @@ export function StudioWorkbench({
       ].join("\n");
       setAiPhase("auditing");
       setNotice("AI 撰稿已完成，正在自动推进至「3.审计」执行独立隔离审计…");
+      const op = newAiOperation();
+      pipelineOp.current = op;
       try {
         const auditRes = await api<{
           audit: {
@@ -464,6 +477,8 @@ export function StudioWorkbench({
         }>(`/outputs/${encodeURIComponent(outputId)}/audit`, {
           method: "POST",
           timeoutMs: 120000,
+          signal: op.controller.signal,
+          operation: op.operation,
           body: JSON.stringify({
             revision_id: targetOutput.revision_id,
             outlet,
@@ -514,10 +529,18 @@ export function StudioWorkbench({
           );
         }
       } catch (e) {
+        if (isStopped(op)) {
+          // 用户主动停止审计：不落审计结论，初稿保留，可从「审计」阶段重新发起。
+          setAiPhase("idle");
+          setNotice("已停止 AI 审计，可稍后在「审计」阶段重新发起。");
+          return;
+        }
         setAiPhase("error");
         setAiPipelineError(message(e));
         setError(message(e));
         setCanvasView("stage_audit");
+      } finally {
+        if (pipelineOp.current === op) pipelineOp.current = null;
       }
     },
     [loadOutputBundle, outputId, pinnedRefs, updated],
@@ -529,9 +552,10 @@ export function StudioWorkbench({
       targetBoundRefs: OutputReference[],
       modelUidArg: string,
     ) => {
-      streamAbortRef.current?.abort();
-      const controller = new AbortController();
-      streamAbortRef.current = controller;
+      stopAiOperation(pipelineOp.current);
+      const op = newAiOperation();
+      pipelineOp.current = op;
+      const controller = op.controller;
       setAiPhase("drafting");
       setAiPipelineError("");
       setError("");
@@ -548,6 +572,7 @@ export function StudioWorkbench({
           instructions: targetBrief?.instructions || "",
         }, {
           signal: controller.signal,
+          operation: op.operation,
           onEvent: (eventName, data) => {
             if (eventName === "start") {
               setAiStreamModel(String(data.model_uid || ""));
@@ -586,6 +611,8 @@ export function StudioWorkbench({
         const msg = message(e);
         setAiPipelineError(msg);
         setError(msg);
+      } finally {
+        if (pipelineOp.current === op) pipelineOp.current = null;
       }
     },
     [loadOutputBundle, outputId, runAuditAndFinalizePipeline, updated],
@@ -610,7 +637,8 @@ export function StudioWorkbench({
       }
     });
     return () => {
-      streamAbortRef.current?.abort();
+      // 离开工坊时连服务端一起停：在途的撰稿/审计不再烧 Token。
+      stopAiOperation(pipelineOp.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [outputId]);
@@ -721,6 +749,8 @@ export function StudioWorkbench({
     if (deepHunting) return;
     setDeepHunting(true);
     setError("");
+    const op = newAiOperation();
+    deepOp.current = op;
     try {
       const res = await api<{ found?: number; message?: string }>("/deep-intel/run", {
         method: "POST",
@@ -731,6 +761,8 @@ export function StudioWorkbench({
           model_uid: selectedModelUid,
         }),
         timeoutMs: 120000,
+        signal: op.controller.signal,
+        operation: op.operation,
       });
       const listRes = await api<{ findings: DeepIntelFinding[] }>(
         `/deep-intel?target_type=output&target_id=${encodeURIComponent(outputId)}`,
@@ -742,8 +774,10 @@ export function StudioWorkbench({
           : res.message || "未检索到新证据增量，已静默跳过。",
       );
     } catch (e) {
-      setError(message(e));
+      if (isStopped(op)) setNotice("已停止定向深挖。");
+      else setError(message(e));
     } finally {
+      if (deepOp.current === op) deepOp.current = null;
       setDeepHunting(false);
     }
   };
@@ -1137,16 +1171,21 @@ export function StudioWorkbench({
     }
     setChatBusy(true);
     setError("");
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 180000);
+    const op = newAiOperation();
+    chatOp.current = op;
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      op.controller.abort();
+    }, 180000);
     try {
       const res = await fetch(
         `/api/v1/outputs/${encodeURIComponent(outputId)}/chat`,
         {
           method: "POST",
           credentials: "same-origin",
-          signal: controller.signal,
-          headers: { "Content-Type": "application/json" },
+          signal: op.controller.signal,
+          headers: { "Content-Type": "application/json", "X-Mica-Operation": op.operation },
           body: JSON.stringify({
             message: text,
             model_uid: selectedModelUid,
@@ -1191,9 +1230,12 @@ export function StudioWorkbench({
         }
       }
     } catch (e) {
-      setError(message(e));
+      // 用户点了停止：这轮讨论/改稿不落任何消息与版本。
+      if (timedOut) setError("模型响应超时，请重试或切换响应更快的模型");
+      else if (!isStopped(op)) setError(message(e));
     } finally {
       window.clearTimeout(timer);
+      if (chatOp.current === op) chatOp.current = null;
       setChatBusy(false);
     }
   };
@@ -1488,12 +1530,19 @@ export function StudioWorkbench({
                       <Send size={14} /> 公众号
                     </button>
                     {showPptAction && (
-                      <button type="button" role="menuitem" className="workspace-btn"
-                        disabled={pptActionDisabled}
+                      <AiStopButton
+                        role="menuitem"
+                        className="workspace-btn"
+                        busy={pptBusy}
+                        busyLabel="PPT 生成中…"
+                        onStop={() => stopAiOperation(pptOp.current)}
                         onClick={() => { setMoreOpen(false); void openPpt(); }}
-                        title={!hasPpt && isAiLocked ? "定稿后可生成演讲 PPT" : undefined}>
-                        <Presentation size={14} /> {pptActionLabel}
-                      </button>
+                        disabled={pptActionDisabled}
+                        title={!hasPpt && isAiLocked ? "定稿后可生成演讲 PPT" : undefined}
+                        icon={<Presentation size={14} aria-hidden="true" />}
+                      >
+                        {pptActionLabel}
+                      </AiStopButton>
                     )}
                   </div>
                 )}
@@ -1586,11 +1635,11 @@ export function StudioWorkbench({
             </div>
 
             <div className="studio-flowactions">
-              {aiPhase === "drafting" && (
+              {(aiPhase === "drafting" || aiPhase === "auditing") && (
                 <button
                   type="button"
                   className="workspace-btn"
-                  onClick={() => streamAbortRef.current?.abort()}
+                  onClick={() => stopAiOperation(pipelineOp.current)}
                 >
                   <Square size={12} aria-hidden="true" /> 停止
                 </button>
@@ -2090,16 +2139,19 @@ export function StudioWorkbench({
                           <button type="button" className="workspace-btn" onClick={downloadMarkdown}>
                             <Download size={14} /> 导出 Markdown (.md)
                           </button>
-                          {showPptAction && (
-                            <button
-                              type="button"
-                              className="workspace-btn"
-                              disabled={pptActionDisabled}
-                              onClick={() => void openPpt()}
-                            >
-                              <Presentation size={14} /> {pptActionLabel}
-                            </button>
-                          )}
+                        {showPptAction && (
+                          <AiStopButton
+                            className="workspace-btn"
+                            busy={pptBusy}
+                            busyLabel="PPT 生成中…"
+                            onStop={() => stopAiOperation(pptOp.current)}
+                            onClick={() => void openPpt()}
+                            disabled={pptActionDisabled}
+                            icon={<Presentation size={14} aria-hidden="true" />}
+                          >
+                            {pptActionLabel}
+                          </AiStopButton>
+                        )}
                         </div>
                       </div>
 
@@ -2409,15 +2461,17 @@ export function StudioWorkbench({
                   <span style={{ fontSize: 12.5, color: "var(--v5-muted)" }}>
                     全库召回 {filteredDockRelated.length} 篇强关联资料
                   </span>
-                  <button
-                    type="button"
+                  <AiStopButton
                     className="v5-btn primary"
                     style={{ padding: "4px 10px", fontSize: 11 }}
-                    disabled={deepHunting}
+                    busy={deepHunting}
+                    busyLabel="深挖补证中…"
+                    onStop={() => stopAiOperation(deepOp.current)}
                     onClick={() => void huntOutputGaps()}
+                    icon={<Radar size={13} aria-hidden="true" />}
                   >
-                    <Radar size={13} /> {deepHunting ? "深挖补证中…" : "针对本文缺口深挖"}
-                  </button>
+                    针对本文缺口深挖
+                  </AiStopButton>
                 </div>
 
                 {deepFindings.filter((f) => f.status !== "dismissed").length > 0 && (
@@ -2747,16 +2801,19 @@ export function StudioWorkbench({
                     ))
                   )}
                 </select>
-                <button
-                  type="button"
+                <AiStopButton
                   className="workspace-primary"
-                  disabled={chatBusy || !chatInput.trim()}
+                  busy={chatBusy}
+                  busyLabel="生成中…"
+                  onStop={() => stopAiOperation(chatOp.current)}
                   onClick={() => void sendChat(undefined, "discuss")}
-                  aria-label={chatBusy ? "生成中" : "发送讨论"}
-                  title={chatBusy ? "生成中…" : "发送讨论（不改动正文）"}
+                  disabled={!chatInput.trim()}
+                  aria-label={chatBusy ? "停止生成" : "发送讨论"}
+                  title="发送讨论（不改动正文）"
+                  icon={<Send size={13} aria-hidden="true" />}
                 >
-                  <Send size={13} aria-hidden="true" /> 讨论
-                </button>
+                  讨论
+                </AiStopButton>
                 <button
                   type="button"
                   className="workspace-btn"

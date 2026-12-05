@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, Plus, Search, Sparkles, X } from "lucide-react";
+import { AiStopButton } from "./AiStopButton";
 import { api, message } from "./api";
 import { DiscoveryFeed } from "./DiscoveryFeed";
 import { DiscoveryFocus } from "./DiscoveryFocus";
@@ -468,6 +469,7 @@ export function DiscoverView({
           activeStage={stage}
           onSelectStage={chooseStage}
           onAnalyzeNow={() => void runAnalyzeNow()}
+          onStop={() => void screening.stop()}
           onCollectNow={() => void collectAllNow()}
           collecting={collectAllBusy}
         >
@@ -610,9 +612,16 @@ export function DiscoverView({
               </Empty>
               <div className="workspace-actions" style={{ marginTop: 10 }}>
                 {(funnel?.unprocessed ?? 0) > 0 && (
-                  <button type="button" className="workspace-primary" disabled={screening.busy} onClick={() => void runAnalyzeNow()}>
-                    <Sparkles size={14} aria-hidden="true" /> {screening.busy ? "AI 萃取中…" : "AI 萃取"}
-                  </button>
+                  <AiStopButton
+                    className="workspace-primary"
+                    busy={screening.busy}
+                    busyLabel="AI 萃取中…"
+                    onStop={() => void screening.stop()}
+                    onClick={() => void runAnalyzeNow()}
+                    icon={<Sparkles size={14} aria-hidden="true" />}
+                  >
+                    AI 萃取
+                  </AiStopButton>
                 )}
                 {radarScope === "discover" && (
                   <button type="button" className="workspace-btn" onClick={() => setRadarScope("all")}>
@@ -650,15 +659,16 @@ export function DiscoverView({
                 以下 <strong>{funnel?.unprocessed}</strong> 条为可直接阅读的原文动态。
                 {overview?.value.screening.enabled ? "已开启定时 AI 筛选。" : "可以按需使用 AI 筛选。"}
               </span>
-              <button
-                type="button"
+              <AiStopButton
                 className="workspace-primary"
-                disabled={screening.busy}
+                busy={screening.busy}
+                busyLabel="AI 萃取中…"
+                onStop={() => void screening.stop()}
                 onClick={() => void runAnalyzeNow()}
+                icon={<Sparkles size={14} aria-hidden="true" />}
               >
-                <Sparkles size={14} aria-hidden="true" />
-                {screening.busy ? "AI 萃取中…" : "AI 萃取"}
-              </button>
+                AI 萃取
+              </AiStopButton>
             </div>
           )}
 

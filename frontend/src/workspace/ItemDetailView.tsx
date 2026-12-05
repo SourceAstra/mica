@@ -1,7 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Download, ExternalLink, Tag, Trash2 } from "lucide-react";
 import { api, itemStatusLabels, message } from "./api";
+import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
+import type { AiOperation } from "./aiOperation";
+import { AiStopButton } from "./AiStopButton";
 import { DocumentReadingToolbar, type DocumentSidePanel } from "./DocumentReadingToolbar";
 import { MarkdownView } from "./MarkdownView";
 import { RelatedDocsPanel } from "./RelatedDocsPanel";
@@ -47,12 +50,14 @@ export function ItemDetailView({
     [showWithdraw, setShowWithdraw] = useState(false),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
+    [localizing, setLocalizing] = useState(false),
     [retry, setRetry] = useState(0),
     [sideTab, setSideTab] = useState<DocumentSidePanel>("details"),
     [sideCollapsed, setSideCollapsed] = useState(false),
     [showSource, setShowSource] = useState(false),
     [topicsOpen, setTopicsOpen] = useState(false),
     [confirmDelete, setConfirmDelete] = useState(false);
+  const localizeOp = useRef<AiOperation | null>(null);
   const item = data?.item;
   const itemPath = `/library/${encodeURIComponent(itemId)}`;
   const isMarkdown = item?.media_type === "text/markdown" || /\.(md|markdown)$/i.test(item?.filename ?? "");
@@ -143,19 +148,27 @@ export function ItemDetailView({
   const generateInLanguage = async () => {
     if (!data) return;
     setBusy(true);
+    setLocalizing(true);
     setError("");
+    const op = newAiOperation();
+    localizeOp.current = op;
     try {
       const result = await api<{ item: Item }>(`${itemPath}/language`, {
         method: "POST",
         body: JSON.stringify({ revision_id: data.item.revision_id }),
         timeoutMs: 120000,
+        signal: op.controller.signal,
+        operation: op.operation,
       });
       setData((current) => current && { ...current, item: result.item });
       setPubTitle((current) => current === data.item.title ? result.item.title : current);
       updated();
     } catch (e) {
-      setError(message(e));
+      // 用户点了停止：原文提要保持不变，不写入半截译文。
+      if (!isStopped(op)) setError(message(e));
     } finally {
+      if (localizeOp.current === op) localizeOp.current = null;
+      setLocalizing(false);
       setBusy(false);
     }
   };
@@ -371,9 +384,16 @@ export function ItemDetailView({
                   {data.item.material.language_note && <p className="workspace-note">{data.item.material.language_note}</p>}
                   {data.item.material.target_language && data.item.material.target_language !== "source" && !localized && (
                     <div className="workspace-actions">
-                      <button className="workspace-btn" type="button" disabled={busy} onClick={() => void generateInLanguage()}>
+                      <AiStopButton
+                        className="workspace-btn"
+                        busy={localizing}
+                        busyLabel="生成中…"
+                        onStop={() => stopAiOperation(localizeOp.current)}
+                        onClick={() => void generateInLanguage()}
+                        disabled={busy}
+                      >
                         按所选语言生成
-                      </button>
+                      </AiStopButton>
                       <a className="workspace-text" href={settingsLocation("language")}>语言设置</a>
                     </div>
                   )}

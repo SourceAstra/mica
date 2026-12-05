@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
+  CircleHelp,
   Compass,
   Home,
   Inbox,
@@ -317,6 +318,15 @@ export function WorkspaceShell({
               >
                 {light ? <Moon size={16} aria-hidden="true" /> : <Sun size={16} aria-hidden="true" />}
               </button>
+              <a
+                href="#help"
+                className="v5-topbar-icon"
+                aria-current={route === "help" ? "page" : undefined}
+                aria-label="使用指南"
+                title="使用指南"
+              >
+                <CircleHelp size={16} aria-hidden="true" />
+              </a>
             </div>
           </div>
         </header>
@@ -343,6 +353,9 @@ export function WorkspaceShell({
             <button type="button" className="workspace-icon" aria-label="全局检索" onClick={openSearch}>
               <Search size={20} aria-hidden="true" />
             </button>
+            <a href="#help" className="workspace-icon" aria-label="使用指南" title="使用指南">
+              <CircleHelp size={19} aria-hidden="true" />
+            </a>
           </div>
         </header>
         <main id="workspace-content" className="workspace-main" tabIndex={-1} ref={main}>

@@ -19,6 +19,7 @@ from mica.api.workspace import (
     _upload_form,
 )
 from mica.knowledge import runlog
+from mica.knowledge.cancellation import is_cancelled
 from mica.knowledge.domain_policy import policy_for, single_policy_domain
 from mica.knowledge.notebooklm_cli import run_notebooklm
 from mica.knowledge.source_recommendations import parse_json_block
@@ -1363,7 +1364,7 @@ async def stream_output_draft(request: Request) -> StreamingResponse:
             else:
                 yield ev
 
-    return _sse_stream(_stream)
+    return _sse_stream(_stream, task="STUDIO")
 
 
 async def synthesize_output(request: Request) -> JSONResponse:
@@ -1693,7 +1694,7 @@ async def generate_output_ppt(request: Request) -> JSONResponse:
 
         def run_cli(args: list[str], timeout: int) -> str:
             try:
-                proc = run_notebooklm(cli, args, timeout=timeout)
+                proc = run_notebooklm(cli, args, timeout=timeout, cancelled=is_cancelled)
             except subprocess.TimeoutExpired as exc:
                 raise WorkspaceError("NotebookLM 命令执行超时，请稍后重试", 504) from exc
             except OSError as exc:
