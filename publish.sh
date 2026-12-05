@@ -75,18 +75,22 @@ notes_file() {
 # ---- CI 产物获取：等 tag 触发的受保护构建成功 → 下载 → 解包 → 包装 Setup.zip ----
 fetch_linux_debs() {
     # GitHub Release 附带 Linux 双架构 .deb；Gitee 仅 win32（用户拍板），deb 不上 Gitee。
-    local wf="build-linux.yml" run_id
+    local wf="build-linux.yml" run_id head_sha
+    head_sha="$(git -C "$MICA_ROOT" rev-parse HEAD)"
     printf '==> 等待 Linux 双架构 CI（%s）...\n' "$wf"
     for _ in $(seq 1 60); do
-        run_id="$(gh run list -R "$CI_REPO" -L 30 --workflow "$wf" --json databaseId,headBranch \
-            --jq ".[] | select(.headBranch==\"$TAG\") | .databaseId" 2>/dev/null | head -n1 || true)"
+        run_id="$(gh run list -R "$CI_REPO" -L 30 --workflow "$wf" --json databaseId,headBranch,headSha \
+            --jq ".[] | select(.headBranch==\"$TAG\" and .headSha==\"$head_sha\") | .databaseId" 2>/dev/null | head -n1 || true)"
         [[ -n "$run_id" ]] && break
         sleep 15
     done
     [[ -n "$run_id" ]] || { printf '[提示] 没找到 Linux CI run，跳过 deb 附件\n'; return 0; }
-    until [ "$(gh run view "$run_id" -R "$CI_REPO" --json status,conclusion -q '.status + ":" + (.conclusion // "pending")')" = "completed:success" ]; do
+    while true; do
         st="$(gh run view "$run_id" -R "$CI_REPO" --json status,conclusion -q '.status + ":" + (.conclusion // "pending")')"
-        case "$st" in completed:*) printf '[提示] Linux CI 未成功: %s，deb 附件跳过\n' "$st"; return 0 ;; esac
+        if [ "$st" = "completed:success" ]; then break; fi
+        case "$st" in
+            completed:*) printf '[提示] Linux CI 未成功: %s，deb 附件跳过\n' "$st"; return 0 ;;
+        esac
         sleep 20
     done
     gh run download "$run_id" -R "$CI_REPO" -D "$ASSET_DIR/linux-raw" >/dev/null 2>&1 || { printf '[提示] deb 下载失败，跳过\n'; return 0; }
@@ -137,18 +141,25 @@ ensure_tag_pushed() {
 ci_fetch_artifact() {
     command -v gh >/dev/null || { printf '错误: --ci 需要 gh CLI\n' >&2; return 1; }
     mkdir -p "$ASSET_DIR"
-    local run_id
-    printf '==> 等待 CI（%s @ %s）...\n' "build-win32.yml" "$TAG"
+    local run_id head_sha
+    head_sha="$(git -C "$MICA_ROOT" rev-parse HEAD)"
+    printf '==> 等待 CI（%s @ %s = %s）...\n' "build-win32.yml" "$TAG" "${head_sha:0:8}"
     for _ in $(seq 1 60); do   # 最多等 15 分钟
-        run_id="$(gh run list -R "$CI_REPO" -L 30 --json databaseId,headBranch,status,conclusion \
-            --jq ".[] | select(.headBranch==\"$TAG\") | .databaseId" 2>/dev/null | head -n1 || true)"
+        # 按 commit sha 精确匹配本次发版的 run——同 tag 的历史 run（旧代码）绝不误取
+        run_id="$(gh run list -R "$CI_REPO" -L 30 --json databaseId,headBranch,headSha \
+            --jq ".[] | select(.headBranch==\"$TAG\" and .headSha==\"$head_sha\") | .databaseId" 2>/dev/null | head -n1 || true)"
         [[ -n "$run_id" ]] && break
         sleep 15
     done
-    [[ -n "$run_id" ]] || { printf '错误: 没找到 %s 触发的 CI run（tag 推了吗？）\n' "$TAG" >&2; return 1; }
-    until [ "$(gh run view "$run_id" -R "$CI_REPO" --json status,conclusion -q '.status + ":" + (.conclusion // "pending")')" = "completed:success" ]; do
+    [[ -n "$run_id" ]] || { printf '错误: 没找到 %s（%s）触发的 CI run（tag 推了吗？）\n' "$TAG" "${head_sha:0:8}" >&2; return 1; }
+    # 只认「完成且成功」；完成但失败/取消才报错。不在 until 条件里二次查询——那次查询
+    # 与循环体之间存在竞态（查询瞬间运行中、循环体瞬间完成成功会被误判失败）。
+    while true; do
         st="$(gh run view "$run_id" -R "$CI_REPO" --json status,conclusion -q '.status + ":" + (.conclusion // "pending")')"
-        case "$st" in completed:*) printf 'CI 未成功: %s\n' "$st" >&2; return 1 ;; esac
+        if [ "$st" = "completed:success" ]; then break; fi
+        case "$st" in
+            completed:*) printf 'CI 未成功: %s\n' "$st" >&2; return 1 ;;
+        esac
         sleep 20
     done
     printf 'CI 成功（run %s），下载产物...\n' "$run_id"
