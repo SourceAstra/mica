@@ -83,6 +83,12 @@ ASSET_DIR="$MICA_ROOT/dist"
 
 ensure_release_is_on_master
 
+# --dry-run = 只跑守卫与预演，绝不做任何推送/发布（此前该开关只被赋值从未被读取，--dry-run 实际全量推送过）。
+if [[ "$DRY_RUN" == true ]]; then
+    printf '[dry-run] 守卫通过。将执行：推 master 源码到 GitHub → 打 tag %s（master 直推）→ GitHub Release v%s（4 资产）→ Gitee 快照+Release（win32）→ 更新 latest.json。\n[dry-run] 本次未做任何改动。\n' "$TAG" "$VERSION"
+    exit 0
+fi
+
 ensure_remotes() {
     git -C "$MICA_ROOT" remote get-url "$GITHUB_REMOTE" >/dev/null 2>&1 || \
         git -C "$MICA_ROOT" remote add "$GITHUB_REMOTE" "ssh://git@ssh.github.com:443/$GITHUB_OWNER_REPO.git"
