@@ -451,12 +451,23 @@ install_payload:
   WriteRegStr HKCU "Software\\Mica" "InstallDir" "\$INSTDIR"
   WriteUninstaller "\$INSTDIR\\Uninstall Mica.exe"
   SetOutPath "\$INSTDIR"
-  StrCpy \$MicaLauncher "\$INSTDIR\\runtime\\python\\pythonw.exe"
   StrCpy \$MicaLaunchArgs "-m mica.__main__ --port 8961 --open --data-dir .data --frontend-dir app\\frontend\\build"
-  IfFileExists "\$MicaLauncher" create_mica_shortcuts
-    StrCpy \$MicaLauncher "\$INSTDIR\\Mica.bat"
-    StrCpy \$MicaLaunchArgs ""
-create_mica_shortcuts:
+  IfFileExists "\$INSTDIR\\runtime\\python\\Mica.exe" use_mica_exe use_mica_batch
+use_mica_exe:
+  StrCpy \$MicaLauncher "\$INSTDIR\\runtime\\python\\Mica.exe"
+  Goto register_mica
+use_mica_batch:
+  StrCpy \$MicaLauncher "\$INSTDIR\\Mica.bat"
+  StrCpy \$MicaLaunchArgs ""
+register_mica:
+  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Mica" "DisplayName" "Mica"
+  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Mica" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Mica" "Publisher" "Mica"
+  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Mica" "InstallLocation" "\$INSTDIR"
+  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Mica" "DisplayIcon" "$\"\$INSTDIR\\mica.ico$\""
+  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Mica" "UninstallString" "$\"\$INSTDIR\\Uninstall Mica.exe$\""
+  WriteRegDWORD HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Mica" "NoModify" 1
+  WriteRegDWORD HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Mica" "NoRepair" 1
   CreateDirectory "\$SMPROGRAMS\\Mica"
   CreateShortCut "\$SMPROGRAMS\\Mica\\Mica.lnk" "\$MicaLauncher" "\$MicaLaunchArgs" "\$INSTDIR\\mica.ico"
   CreateShortCut "\$SMPROGRAMS\\Mica\\卸载 Mica.lnk" "\$INSTDIR\\Uninstall Mica.exe" "" "\$INSTDIR\\mica.ico"
@@ -494,6 +505,7 @@ Section "Uninstall"
   ClearErrors
   DeleteRegValue HKCU "Software\\Mica" "InstallDir"
   IfErrors uninstall_failed
+  DeleteRegKey HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Mica"
 remove_uninstaller:
   ClearErrors
   Delete "\$INSTDIR\\Uninstall Mica.exe"
@@ -771,6 +783,7 @@ if "%PORT%"=="" set "PORT=8961"
 
 set "VENV_PY=%APP_DIR%\.venv\Scripts\python.exe"
 if exist "%APP_DIR%\runtime\python\python.exe" set "VENV_PY=%APP_DIR%\runtime\python\python.exe"
+if exist "%APP_DIR%\runtime\python\Mica.exe" set "VENV_PY=%APP_DIR%\runtime\python\Mica.exe"
 if not exist "%VENV_PY%" (
     echo [错误] 未找到 Python 运行环境，请先运行 install.bat 完成安装。
     pause
@@ -950,6 +963,7 @@ write_linux_deb_payload() {
     # app 与 runtime 归位到 /opt/mica
     cp -R "$stage/app" "$debroot/opt/mica/app"
     cp -R "$stage/opt/mica/runtime" "$debroot/opt/mica/runtime"
+    cp "$MICA_ROOT/scripts/linux/run_mica.py" "$debroot/opt/mica/run_mica.py"
     [[ -f "$MICA_ROOT/LICENSE" ]] && cp "$MICA_ROOT/LICENSE" "$debroot/opt/mica/LICENSE"
     [[ -f "$MICA_ROOT/README.md" ]] && cp "$MICA_ROOT/README.md" "$debroot/opt/mica/README.md"
 
@@ -969,7 +983,7 @@ PY="$APP_HOME/runtime/python/bin/python3.12"
 if [[ ! -x "$PY" ]]; then
     PY="$(command -v python3 || command -v python)"
 fi
-exec "$PY" -m mica "$@"
+exec "$PY" "$APP_HOME/run_mica.py" "$@"
 EOF
     chmod +x "$debroot/opt/mica/mica.sh"
 
@@ -1036,8 +1050,10 @@ mica_processes() {
             */python|*/python3|*/python3.*)
                 # 旧启动器可回退到系统 Python，必须同时匹配包内模块路径和启动参数。
                 grep -zqsE '^PYTHONPATH=/opt/mica/app/backend(:|$)' "$proc/environ" || continue
-                args=$(tr '\000' '\n' < "$proc/cmdline" | sed -n '2,3p;3q')
-                [ "$args" = "$(printf '%s\n' -m mica)" ] || continue
+                if ! grep -zqsF /opt/mica/run_mica.py "$proc/cmdline"; then
+                    args=$(tr '\000' '\n' < "$proc/cmdline" | sed -n '2,3p;3q')
+                    [ "$args" = "$(printf '%s\n' -m mica)" ] || continue
+                fi
                 ;;
             *) continue ;;
         esac
@@ -1096,7 +1112,10 @@ package_platform() {
                 printf '  [提示] --offline 模式不构建内嵌运行时，包回退为「目标机需 Python 3.12+」模式。\n'
                 download_wheels "$platform_key" "$stage/wheels"
             elif prepare_win_runtime "$stage"; then
-                : # 内嵌运行时已预装全部依赖，无需 wheels 目录
+                if [[ -f "$stage/runtime/python/pythonw.exe" ]]; then
+                    cp "$stage/runtime/python/pythonw.exe" "$stage/runtime/python/Mica.exe"
+                fi
+                # 内嵌运行时已预装全部依赖，无需 wheels 目录
             else
                 download_wheels "$platform_key" "$stage/wheels"
             fi

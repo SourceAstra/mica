@@ -11,12 +11,13 @@ try {
     $runtime = Join-Path $root 'runtime\python'
     $venv = Join-Path $root '.venv\Scripts'
     $executables = @($runtime, $venv) | ForEach-Object {
+        Join-Path $_ 'Mica.exe'
         Join-Path $_ 'python.exe'
         Join-Path $_ 'pythonw.exe'
     }
 
     function Get-MicaProcess {
-        $processes = Get-CimInstance -ClassName Win32_Process -OperationTimeoutSec 8 -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'"
+        $processes = Get-CimInstance -ClassName Win32_Process -OperationTimeoutSec 8 -Filter "Name = 'Mica.exe' OR Name = 'python.exe' OR Name = 'pythonw.exe'"
         $owned = $processes | Where-Object {
             $_.ExecutablePath -in $executables -and
             ($Port -eq 0 -or $_.CommandLine -match "(?:^|\s)--port\s+$Port(?:\s|$)")
