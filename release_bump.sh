@@ -111,33 +111,53 @@ PY
     changed=$((changed+1))
 fi
 
-# ---- 6. docs/releases/<vX.Y.Z>.md 发布说明模板 ----
+# ---- 6. docs/releases/<vX.Y.Z>.md 发布说明（草稿自动从 git 提交历史生成） ----
 f="$MICA_ROOT/docs/releases/${VERSION_RAW}.md"
 if [[ ! -f "$f" ]]; then
     mkdir -p "$MICA_ROOT/docs/releases"
-    cat >"$f" <<EOF
-# Mica ${VERSION_RAW} 发布说明
-
-> 发布日期：${TODAY}　|　本文件是 GitHub / Gitee Release 正文（publish.sh 自动读取）
-
-## 亮点
-
-- 
-
-## 新增
-
-- 
-
-## 修复
-
-- 
-
-## 下载
-
-- **GitHub**：https://github.com/SourceAstra/mica/releases/tag/${VERSION_RAW}
-- **国内（Gitee）**：https://gitee.com/chris_huo/mica/releases/download/${VERSION_RAW}/Mica-Setup-${VERSION}-x64.zip（解压运行 Setup.exe；升级/卸载不影响 .data）
-EOF
-    printf '  ✔ docs/releases/%s.md 模板已生成\n' "$VERSION_RAW"
+    # 草稿素材：上个 tag 以来的提交（英文一行式），按类型映射到草稿节，省去人工/AI 重新分析 diff。
+    declare -A DRAFT=(["新增"]="" ["修复"]="" ["优化"]="" ["调整"]="")
+    last_tag="$(git -C "$MICA_ROOT" describe --tags --abbrev=0 2>/dev/null || true)"
+    if [[ -n "$last_tag" ]]; then
+        range="$last_tag..HEAD"
+    else
+        range="HEAD"
+    fi
+    # bash 的 =~ 正则含括号时必须经变量传递，内联写会触发条件表达式语法错误
+    commit_re='^[a-f0-9]+ ([a-z]+)(\([^)]*\))?: (.*)$'
+    while IFS= read -r line; do
+        [[ "$line" =~ $commit_re ]] || continue
+        type="${BASH_REMATCH[1]}"; desc="${BASH_REMATCH[3]}"
+        case "$type" in
+            feat)  DRAFT[新增]+="- ${desc}"$'\n' ;;
+            fix)   DRAFT[修复]+="- ${desc}"$'\n' ;;
+            perf)  DRAFT[优化]+="- ${desc}"$'\n' ;;
+            refactor|chore|build) DRAFT[调整]+="- ${desc}"$'\n' ;;
+            *) : ;;  # docs/test/ci/style 等不入用户视角的草稿
+        esac
+    done < <(git -C "$MICA_ROOT" log --oneline "$range" 2>/dev/null | head -60)
+    {
+        echo "# Mica ${VERSION_RAW} 发布说明"
+        echo
+        echo "> 发布日期：${TODAY}　|　本文件是 GitHub / Gitee Release 正文，也是 CHANGELOG 与关于页更新卡的唯一事实源（release_sync.sh 派生）"
+        echo
+        echo "## 亮点"
+        echo
+        echo "- （一句话说清本版最大卖点）"
+        echo
+        for sec in 新增 修复 优化 调整; do
+            [[ -n "${DRAFT[$sec]}" ]] || continue
+            echo "## ${sec}"
+            echo
+            printf '%s' "${DRAFT[$sec]}"
+            echo
+        done
+        echo "## 下载"
+        echo
+        echo "- **GitHub**：https://github.com/SourceAstra/mica/releases/tag/${VERSION_RAW}"
+        echo "- **国内（Gitee）**：https://gitee.com/chris_huo/mica/releases/download/${VERSION_RAW}/Mica-Setup-${VERSION}-x64.zip（解压运行 Setup.exe；升级/卸载不影响 .data）"
+    } >"$f"
+    printf '  ✔ docs/releases/%s.md 已生成（含 git 提交历史草稿）\n' "$VERSION_RAW"
     changed=$((changed+1))
 fi
 

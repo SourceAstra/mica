@@ -14,12 +14,15 @@
 
 脚本自动完成 6 处：`__init__.py __version__`（唯一事实源）、`pyproject.toml`、
 `package.json`、`settings.py RELEASE_NOTES` version/date、CHANGELOG 脚手架节、
-`docs/releases/v0.1.3.md` 发布说明模板。
+`docs/releases/v0.1.3.md` 发布说明草稿（**自动从上个 tag 以来的 git 提交生成初稿**）。
 
-随后人工补三处内容性文本（脚本只搭架子）：
-- `CHANGELOG.md` v0.1.3 节正文
-- `backend/mica/api/settings.py` 的 RELEASE_NOTES sections（与 CHANGELOG 双处同步——关于页更新说明卡读这里）
-- `docs/releases/v0.1.3.md` 正文（GitHub/Gitee Release 共用，publish.sh 自动读取）
+随后只需润色一份文件：`docs/releases/v0.1.3.md`（亮点行 + 调整措辞），然后：
+
+```bash
+./release_sync.sh v0.1.3    # 由发布说明派生 CHANGELOG 节与关于页 RELEASE_NOTES（幂等）
+```
+
+CHANGELOG 与关于页更新卡不再手写——发布说明是唯一事实源，一处润色三处生效。
 
 ### 第 2 步 · 提交并打 tag（触发 CI 受保护构建）
 
