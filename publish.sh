@@ -27,6 +27,42 @@ DRY_RUN=false
 REPUSH_ONLY=false
 TAG=""
 
+# ── 发布守卫（2026-12-05 教训）───────────────────────────────
+# publish 一律从 refs/heads/master 派生（绝不碰 HEAD——HEAD 通常停在 private-main
+# 工作分支）。首次 v0.1.0 发布即因 master 缺发布提交，推出去一个旧代码的 tag，
+# 且输出 "Everything up-to-date" 极具误导性。此守卫在任何网络动作之前拒发：
+ensure_release_is_on_master() {
+    local fail=0
+    # 1) 工作树必须干净（发布内容 = 已提交代码）
+    if ! git -C "$MICA_ROOT" diff --quiet || ! git -C "$MICA_ROOT" diff --cached --quiet; then
+        printf '✗ 拒发：工作区有未提交改动（发布内容必须先提交）\n' >&2
+        git -C "$MICA_ROOT" status --short | head -10 >&2
+        fail=1
+    fi
+    # 2) master 上必须是这个版本
+    local master_version
+    master_version="$(git -C "$MICA_ROOT" show "refs/heads/master:backend/mica/__init__.py" 2>/dev/null \
+        | python3 -c "import re,sys; m=re.search(r'__version__\s*=\s*\"([^\"]+)\"', sys.stdin.read()); print(m.group(1) if m else '')")" || true
+    if [[ "$master_version" != "$VERSION" ]]; then
+        printf '✗ 拒发：master 上的版本是 %s，不是要发布的 %s。\n' "${master_version:-<读取失败>}" "$VERSION" >&2
+        printf '  发布一律从 refs/heads/master 派生。请先把发布提交合入 master，例如：\n' >&2
+        printf '    git checkout master && git cherry-pick <发布提交…> && git checkout private-main\n' >&2
+        fail=1
+    fi
+    # 3) 发行说明必须在公开线上
+    if ! git -C "$MICA_ROOT" cat-file -e "refs/heads/master:docs/releases/$TAG.md" 2>/dev/null; then
+        printf '✗ 拒发：master 上没有 docs/releases/%s.md（发行说明也要在公开线）\n' "$TAG" >&2
+        fail=1
+    fi
+    # 4) 分支提示（不拦：在 private-main 上工作是常态，但要让人知道派生源是 master）
+    local branch
+    branch="$(git -C "$MICA_ROOT" branch --show-current)"
+    if [[ "$branch" != "master" ]]; then
+        printf 'ℹ 当前分支 %s；tag 与 Gitee 快照将从 refs/heads/master 派生（版本一致性已校验通过）\n' "$branch" >&2
+    fi
+    [[ "$fail" -eq 0 ]] || exit 1
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run) DRY_RUN=true ;;
@@ -44,6 +80,8 @@ if [[ -z "$TAG" ]]; then
 fi
 VERSION="${TAG#v}"
 ASSET_DIR="$MICA_ROOT/dist"
+
+ensure_release_is_on_master
 
 ensure_remotes() {
     git -C "$MICA_ROOT" remote get-url "$GITHUB_REMOTE" >/dev/null 2>&1 || \

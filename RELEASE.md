@@ -31,6 +31,8 @@ Gitee 镜像快照（**不含后端源码**，README 带镜像提示）→ Gitee
 latest.json（关于页更新检查 Gitee 优先直连）。
 
 只验不发：`./publish.sh --dry-run`；只重推：`--repush-only`。
+> ⚠️ 发布守卫（2026-12-05）：publish.sh 在任何网络动作前校验——①工作区必须干净；②`refs/heads/master` 上的 `backend/mica/__init__.py` 必须就是要发布的版本；③发行说明 `docs/releases/<tag>.md` 必须在 master 上。任一不满足直接拒发。
+> 原因：publish 一律从 `refs/heads/master` 派生（绝不碰 HEAD），而日常工作在 private-main——发布提交若没合入 master，会推出去一个旧代码的 tag（v0.1.0 首发即踩中）。
 
 ## 注意
 
