@@ -65,8 +65,29 @@ notes_file() {
 }
 
 # ---- CI 产物获取：等 tag 触发的受保护构建成功 → 下载 → 解包 → 包装 Setup.zip ----
-ci_fetch_artifact() {
-    command -v gh >/dev/null || { printf '错误: --ci 需要 gh CLI\n' >&2; return 1; }
+fetch_linux_debs() {
+    # GitHub Release 附带 Linux 双架构 .deb；Gitee 仅 win32（用户拍板），deb 不上 Gitee。
+    local wf="build-linux.yml" run_id
+    printf '==> 等待 Linux 双架构 CI（%s）...\n' "$wf"
+    for _ in $(seq 1 60); do
+        run_id="$(gh run list -R "$CI_REPO" -L 30 --workflow "$wf" --json databaseId,headBranch \
+            --jq ".[] | select(.headBranch==\"$TAG\") | .databaseId" 2>/dev/null | head -n1 || true)"
+        [[ -n "$run_id" ]] && break
+        sleep 15
+    done
+    [[ -n "$run_id" ]] || { printf '[提示] 没找到 Linux CI run，跳过 deb 附件\n'; return 0; }
+    until [ "$(gh run view "$run_id" -R "$CI_REPO" --json status,conclusion -q '.status + ":" + (.conclusion // "pending")')" = "completed:success" ]; do
+        st="$(gh run view "$run_id" -R "$CI_REPO" --json status,conclusion -q '.status + ":" + (.conclusion // "pending")')"
+        case "$st" in completed:*) printf '[提示] Linux CI 未成功: %s，deb 附件跳过\n' "$st"; return 0 ;; esac
+        sleep 20
+    done
+    gh run download "$run_id" -R "$CI_REPO" -D "$ASSET_DIR/linux-raw" >/dev/null 2>&1 || { printf '[提示] deb 下载失败，跳过\n'; return 0; }
+    find "$ASSET_DIR/linux-raw" -type f \( -name "*.deb" -o -name "*.sha256" \) -exec mv {} "$ASSET_DIR/" \;
+    rm -rf "$ASSET_DIR/linux-raw"
+    printf '    Linux deb 附件就绪: %s\n' "$(ls "$ASSET_DIR"/mica_*_"${VERSION}"_*.deb "$ASSET_DIR"/mica_*_*.deb 2>/dev/null | sort -u | xargs -n1 basename 2>/dev/null | tr '\n' ' ')"
+}
+
+ci_fetch_artifact() {    command -v gh >/dev/null || { printf '错误: --ci 需要 gh CLI\n' >&2; return 1; }
     mkdir -p "$ASSET_DIR"
     local run_id
     printf '==> 等待 CI（%s @ %s）...\n' "build-win32.yml" "$TAG"
@@ -87,6 +108,7 @@ ci_fetch_artifact() {
     # artifact 里：mica-<v>-win32.zip / Mica-Setup-<v>-x64.exe（裸 exe，需包装）+ 各自 sha256
     find "$ASSET_DIR/raw" -type f \( -name "*.zip" -o -name "*.exe" -o -name "*.sha256" \) -exec mv {} "$ASSET_DIR/" \;
     rm -rf "$ASSET_DIR/raw"
+    fetch_linux_debs
     local setup_exe="$ASSET_DIR/Mica-Setup-${VERSION}-x64.exe"
     if [[ -s "$setup_exe" && ! -s "$ASSET_DIR/Mica-Setup-${VERSION}-x64.zip" ]]; then
         # 发行资产形态：Setup.exe 外包一层 zip（裸 exe 勿直接发）
@@ -146,10 +168,16 @@ github_release() {
     local notes; notes="$(notes_file || true)"
     [[ -n "$notes" ]] || { printf '未找到 %s 发布说明（GitHub Release 用简洁标题）\n' "$TAG"; }
     printf '==> GitHub Release %s（资产: %s）...\n' "$TAG" "$ASSET_DIR"
+    # Gitee 仅 win32；GitHub 额外附带 Linux 双架构 .deb（如有）
+    local -a assets=("$ASSET_DIR/Mica-Setup-${VERSION}-x64.zip" "$ASSET_DIR/Mica-Setup-${VERSION}-x64.zip.sha256")
+    local d
+    for d in "$ASSET_DIR"/mica_*_*.deb; do
+        [[ -e "$d" ]] || continue
+        assets+=("$d" "$d.sha256")
+    done
     gh release create "$TAG" -R SourceAstra/mica --target master \
         --title "Mica ${TAG}" ${notes:+--notes-file "$notes"} \
-        "$ASSET_DIR/Mica-Setup-${VERSION}-x64.zip" \
-        "$ASSET_DIR/Mica-Setup-${VERSION}-x64.zip.sha256" \
+        "${assets[@]}" \
         || printf '[提示] Release 可能已存在，跳过创建。\n'
 }
 
