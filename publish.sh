@@ -11,6 +11,12 @@
 
 set -euo pipefail
 
+# 下载统一走本机 Clash（7890）：GitHub 直连路由实测仅 ~22KB/s，Clash 实测 ~1.67MB/s。
+# Gitee 是国内站，显式绕开代理（no_proxy）。已有环境变量时尊重用户设置。
+export HTTPS_PROXY="${HTTPS_PROXY:-http://127.0.0.1:7890}"
+export HTTP_PROXY="${HTTP_PROXY:-http://127.0.0.1:7890}"
+export NO_PROXY="${NO_PROXY:-gitee.com,.gitee.com,localhost,127.0.0.1}"
+
 MICA_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 PUBLIC_REMOTE_NAME="${PUBLIC_REMOTE_NAME:-public}"          # GitHub：SourceAstra/mica（ssh URL）
 GITEE_REMOTE_NAME="${GITEE_REMOTE_NAME:-gitee}"             # Gitee：git@gitee.com:chris_huo/mica.git
