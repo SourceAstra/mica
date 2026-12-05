@@ -29,11 +29,12 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Setup Python 3.12.10
+      - name: Setup Python 3.12
         id: setup-python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12.10"
+          # 不能钉 3.12.10：runner 镜像升级（Ubuntu 26.04）后旧补丁版本会从工具缓存消失。
+          python-version: "3.12"
 
       - name: Install Cython build dependencies
         run: |
