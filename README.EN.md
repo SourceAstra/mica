@@ -18,11 +18,13 @@
 > **"Known ≠ Not Interested" · "AI Summaries Without Line Numbers Are Just New Noise" · "Your Private Docs Shouldn't Train Cloud Chats"**  
 > A 100% local-first Personal AI Think Tank — zero Docker, single-machine SQLite, and **< $0.01/day** in LLM screening costs.
 
+**Built for: R&D engineers · architects · independent researchers · knowledge creators** — anyone who follows a technical field and needs every judgment backed by retrievable evidence.
+
 ---
 
 ## Why Not RSS + Obsidian + ChatGPT?
 
-If you are an engineer, researcher, or technical writer, your current workflow probably drains you in four ways:
+If you are an R&D engineer, architect, independent researcher, or knowledge creator, your current workflow probably drains you in four ways:
 
 | Your Daily Grind | With Mica |
 | :--- | :--- |

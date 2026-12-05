@@ -344,12 +344,13 @@ build_win_installer() {
     local out_exe="$DIST_DIR/Mica-Setup-${VERSION}-x64.exe"
     local nsi="$stage_root/mica-setup.nsi"
     local icon="$MICA_ROOT/docs/assets/mica.ico"
-    local nsi_icon nsi_out_exe nsi_pkg_dir nsi_stage_dir nsi_path
+    local nsi_icon nsi_out_exe nsi_pkg_dir nsi_stage_dir nsi_path nsi_stop_script
     nsi_icon="$(to_native_path "$icon")"
     nsi_out_exe="$(to_native_path "$out_exe")"
     nsi_pkg_dir="$(to_native_path "$stage_root/$pkg_name")"
     nsi_stage_dir="$(to_native_path "$stage_root")"
     nsi_path="$(to_native_path "$nsi")"
+    nsi_stop_script="$(to_native_path "$stage_root/$pkg_name/Stop-Mica.ps1")"
     cat >"$nsi" <<NSI
 Unicode true
 !include "MUI2.nsh"
@@ -366,7 +367,9 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 ManifestDPIAware true
 SpaceTexts none
-ShowInstDetails show
+ShowInstDetails nevershow
+ShowUninstDetails nevershow
+AllowSkipFiles off
 
 Var MicaLauncher
 Var MicaLaunchArgs
@@ -381,6 +384,33 @@ Var MicaLaunchArgs
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
+!macro MicaStatus text
+  SetDetailsPrint textonly
+  DetailPrint "\${text}"
+  SetDetailsPrint none
+!macroend
+
+!macro StopMica
+  IfFileExists "\$INSTDIR\\runtime\\*.*" stop_mica
+  IfFileExists "\$INSTDIR\\.venv\\*.*" stop_mica mica_stopped
+stop_mica:
+  InitPluginsDir
+  File /oname=\$PLUGINSDIR\\Stop-Mica.ps1 "$nsi_stop_script"
+  nsExec::Exec /TIMEOUT=30000 '"\$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "\$PLUGINSDIR\\Stop-Mica.ps1" -InstallDir "\$INSTDIR"'
+  Pop \$0
+  StrCmp \$0 "0" mica_stopped
+  MessageBox MB_OK|MB_ICONSTOP "无法停止此安装目录中的 Mica 后台服务。请关闭 Mica 后重新运行本程序。" /SD IDOK
+  SetErrorLevel 1
+  Abort
+mica_stopped:
+!macroend
+
+!macro RemoveMicaDirectory name
+  IfFileExists "\$INSTDIR\\\${name}\\*.*" 0 +3
+  RMDir /r "\$INSTDIR\\\${name}"
+  IfErrors uninstall_failed
+!macroend
+
 Function .onInit
   ReadRegStr \$R0 HKCU "Software\\Mica" "InstallDir"
   StrCmp \$R0 "" +2 0
@@ -392,11 +422,15 @@ Function LaunchMica
 FunctionEnd
 
 Section "Mica"
+  !insertmacro MicaStatus "正在准备安装…"
+  !insertmacro StopMica
+  !insertmacro MicaStatus "正在安装 Mica…"
   SetOutPath "\$INSTDIR"
-  ; 升级=原地覆盖（File /r 只增改不删旧），绝不整目录清空——保 .data 万无一失
+  ; 安装包只覆盖程序文件，用户数据目录不参与写入。
   !cd "$nsi_pkg_dir"
   File /r *
   !cd "$nsi_stage_dir"
+  !insertmacro MicaStatus "正在创建快捷方式…"
   WriteRegStr HKCU "Software\\Mica" "InstallDir" "\$INSTDIR"
   WriteUninstaller "\$INSTDIR\\Uninstall Mica.exe"
   SetOutPath "\$INSTDIR"
@@ -413,14 +447,48 @@ create_mica_shortcuts:
 SectionEnd
 
 Section "Uninstall"
-  ; 保留用户数据：.data 与密钥移到 %LOCALAPPDATA%\Mica_data_backup
-  IfFileExists "\$INSTDIR\\.data" 0 skip_un_data
-    Rename "\$INSTDIR\\.data" "\$LOCALAPPDATA\\Mica_data_backup"
-  skip_un_data:
+  !insertmacro MicaStatus "正在关闭 Mica…"
+  !insertmacro StopMica
+  !insertmacro MicaStatus "正在移除程序文件…"
+  SetOutPath "\$TEMP"
+  ClearErrors
+  ; 仅移除程序目录和随包文件，.data 和运行日志留在原处。
+  !insertmacro RemoveMicaDirectory "runtime"
+  !insertmacro RemoveMicaDirectory ".venv"
+  !insertmacro RemoveMicaDirectory "app"
+  !insertmacro RemoveMicaDirectory "wheels"
+  Delete "\$INSTDIR\\Mica.bat"
+  Delete "\$INSTDIR\\Stop-Mica.bat"
+  Delete "\$INSTDIR\\Stop-Mica.ps1"
+  Delete "\$INSTDIR\\Uninstall-Mica.bat"
+  Delete "\$INSTDIR\\install.bat"
+  Delete "\$INSTDIR\\mica.ico"
+  Delete "\$INSTDIR\\说明.txt"
+  Delete "\$INSTDIR\\LICENSE"
+  Delete "\$INSTDIR\\README.md"
+  IfErrors uninstall_failed
+  ReadRegStr \$0 HKCU "Software\\Mica" "InstallDir"
+  StrCmp \$0 "\$INSTDIR" 0 remove_uninstaller
   Delete "\$DESKTOP\\Mica.lnk"
-  RMDir /r "\$SMPROGRAMS\\Mica"
-  RMDir /r "\$INSTDIR"
-  DeleteRegKey HKCU "Software\\Mica"
+  Delete "\$SMPROGRAMS\\Mica\\Mica.lnk"
+  Delete "\$SMPROGRAMS\\Mica\\卸载 Mica.lnk"
+  IfErrors uninstall_failed
+  RMDir "\$SMPROGRAMS\\Mica"
+  ClearErrors
+  DeleteRegValue HKCU "Software\\Mica" "InstallDir"
+  IfErrors uninstall_failed
+remove_uninstaller:
+  ClearErrors
+  Delete "\$INSTDIR\\Uninstall Mica.exe"
+  IfErrors uninstall_failed
+  RMDir "\$INSTDIR"
+  ClearErrors
+  Goto uninstall_done
+uninstall_failed:
+  MessageBox MB_OK|MB_ICONSTOP "部分 Mica 程序文件无法移除。请关闭占用文件的程序后重试。用户数据仍在原位置。" /SD IDOK
+  SetErrorLevel 1
+  Abort
+uninstall_done:
 SectionEnd
 NSI
     # nsi 统一转 UTF-16LE + BOM + CRLF：NSIS 的规范 Unicode 输入。UTF-8 无 BOM 在
@@ -540,6 +608,7 @@ PY
 
 write_win32_scripts() {
     local stage="$1"
+    cp "$MICA_ROOT/scripts/windows/Stop-Mica.ps1" "$stage/Stop-Mica.ps1"
     cat >"$stage/install.bat" <<'BAT'
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
@@ -554,15 +623,21 @@ echo   Mica 个人 AI 智库 - Windows 安装程序
 echo ==================================================
 echo 安装目录: "%INSTALL_DIR%"
 
+if not exist "%INSTALL_DIR%\runtime" if not exist "%INSTALL_DIR%\.venv" goto prepare_install
+echo 正在关闭 Mica 后台服务...
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%SRC_DIR%\Stop-Mica.ps1" -InstallDir "%INSTALL_DIR%" || goto install_failed
+
+:prepare_install
 if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
 if not exist "%INSTALL_DIR%\.data" mkdir "%INSTALL_DIR%\.data"
 if not exist "%INSTALL_DIR%\logs" mkdir "%INSTALL_DIR%\logs"
+copy /Y "%SRC_DIR%\Stop-Mica.ps1" "%INSTALL_DIR%\Stop-Mica.ps1" >nul || goto install_failed
 
 if not exist "%SRC_DIR%\runtime\python\python.exe" goto legacy_install
 
 echo [1/3] 复制应用程序文件（保留已有 .data）...
-if exist "%INSTALL_DIR%\app" rmdir /s /q "%INSTALL_DIR%\app"
-xcopy "%SRC_DIR%\app" "%INSTALL_DIR%\app\" /E /I /Y /Q >nul
+if exist "%INSTALL_DIR%\app" (rmdir /s /q "%INSTALL_DIR%\app" || goto install_failed)
+xcopy "%SRC_DIR%\app" "%INSTALL_DIR%\app\" /E /I /Y /Q >nul || goto install_failed
 if exist "%SRC_DIR%\LICENSE" copy /Y "%SRC_DIR%\LICENSE" "%INSTALL_DIR%\LICENSE" >nul
 if exist "%SRC_DIR%\README.md" copy /Y "%SRC_DIR%\README.md" "%INSTALL_DIR%\README.md" >nul
 copy /Y "%SRC_DIR%\Mica.bat" "%INSTALL_DIR%\Mica.bat" >nul
@@ -570,8 +645,8 @@ copy /Y "%SRC_DIR%\Stop-Mica.bat" "%INSTALL_DIR%\Stop-Mica.bat" >nul
 copy /Y "%SRC_DIR%\Uninstall-Mica.bat" "%INSTALL_DIR%\Uninstall-Mica.bat" >nul
 
 echo [2/3] 复制内置 Python 运行时（目标机无需安装 Python）...
-if exist "%INSTALL_DIR%\runtime" rmdir /s /q "%INSTALL_DIR%\runtime"
-xcopy "%SRC_DIR%\runtime" "%INSTALL_DIR%\runtime\" /E /I /Y /Q >nul
+if exist "%INSTALL_DIR%\runtime" (rmdir /s /q "%INSTALL_DIR%\runtime" || goto install_failed)
+xcopy "%SRC_DIR%\runtime" "%INSTALL_DIR%\runtime\" /E /I /Y /Q >nul || goto install_failed
 
 echo [3/3] 创建桌面与开始菜单快捷方式...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
@@ -609,8 +684,8 @@ if "%PY_CMD%"=="" (
 )
 
 echo [1/4] 复制应用程序文件（保留已有 .data）...
-if exist "%INSTALL_DIR%\app" rmdir /s /q "%INSTALL_DIR%\app"
-xcopy "%SRC_DIR%\app" "%INSTALL_DIR%\app\" /E /I /Y /Q >nul
+if exist "%INSTALL_DIR%\app" (rmdir /s /q "%INSTALL_DIR%\app" || goto install_failed)
+xcopy "%SRC_DIR%\app" "%INSTALL_DIR%\app\" /E /I /Y /Q >nul || goto install_failed
 if exist "%SRC_DIR%\LICENSE" copy /Y "%SRC_DIR%\LICENSE" "%INSTALL_DIR%\LICENSE" >nul
 if exist "%SRC_DIR%\README.md" copy /Y "%SRC_DIR%\README.md" "%INSTALL_DIR%\README.md" >nul
 copy /Y "%SRC_DIR%\Mica.bat" "%INSTALL_DIR%\Mica.bat" >nul
@@ -660,6 +735,12 @@ echo 安装完成！可双击桌面「Mica」快捷方式启动，或直接运�
 :finish
 echo   "%INSTALL_DIR%\Mica.bat"
 pause
+exit /b 0
+
+:install_failed
+echo [错误] 未能关闭 Mica 或写入程序文件。请关闭占用程序并重试。
+pause
+exit /b 1
 BAT
 
     cat >"$stage/Mica.bat" <<'BAT'
@@ -684,13 +765,7 @@ set "MICA_FRONTEND_DIR=%APP_DIR%\app\frontend\build"
 if not exist "%MICA_DATA_DIR%" mkdir "%MICA_DATA_DIR%"
 if not exist "%APP_DIR%\logs" mkdir "%APP_DIR%\logs"
 
-"%VENV_PY%" -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:%PORT%/api/v1/health', timeout=1).read()" >nul 2>nul
-if not errorlevel 1 (
-    "%VENV_PY%" -m mica.browser "http://127.0.0.1:%PORT%/"
-    exit /b 0
-)
-
-start "Mica Server" /B cmd /c ""%VENV_PY%" -m mica --port %PORT% --open > "%APP_DIR%\logs\mica.log" 2>&1"
+start "Mica Server" /B cmd /c ""%VENV_PY%" -m mica --port %PORT% --open >> "%APP_DIR%\logs\mica.log" 2>&1"
 echo Mica 正在后台启动 (http://127.0.0.1:%PORT%/)，日志: "%APP_DIR%\logs\mica.log"
 BAT
 
@@ -698,11 +773,13 @@ BAT
 @echo off
 setlocal EnableExtensions
 set "PORT=%~1"
-if "%PORT%"=="" set "PORT=8961"
+if "%PORT%"=="" set "PORT=0"
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'mica(\.__main__|\.main)' -and ($_.CommandLine -match '--port\s+%PORT%' -or '%PORT%' -eq '8961') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-echo 已尝试停止端口 %PORT% 的 Mica 服务。
+set "APP_DIR=%~dp0"
+if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%APP_DIR%\Stop-Mica.ps1" -InstallDir "%APP_DIR%" -Port "%PORT%"
+if errorlevel 1 exit /b 1
+echo 已停止此安装目录中的 Mica 后台服务。
 BAT
 
     cat >"$stage/Uninstall-Mica.bat" <<'BAT'
@@ -712,16 +789,24 @@ setlocal EnableExtensions
 set "APP_DIR=%~dp0"
 if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"
 
-call "%APP_DIR%\Stop-Mica.bat" >nul 2>nul
+call "%APP_DIR%\Stop-Mica.bat" || goto uninstall_failed
+if exist "%APP_DIR%\runtime" (rmdir /s /q "%APP_DIR%\runtime" || goto uninstall_failed)
+if exist "%APP_DIR%\.venv" (rmdir /s /q "%APP_DIR%\.venv" || goto uninstall_failed)
+if exist "%APP_DIR%\app" (rmdir /s /q "%APP_DIR%\app" || goto uninstall_failed)
+
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$d = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Mica.lnk'; if (Test-Path $d) { Remove-Item -Force $d }; " ^
   "$sm = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Mica'; if (Test-Path $sm) { Remove-Item -Recurse -Force $sm }"
 
-if exist "%APP_DIR%\app" rmdir /s /q "%APP_DIR%\app"
-if exist "%APP_DIR%\runtime" rmdir /s /q "%APP_DIR%\runtime"
-if exist "%APP_DIR%\.venv" rmdir /s /q "%APP_DIR%\.venv"
+if errorlevel 1 goto uninstall_failed
 echo 已卸载 Mica 程序文件与快捷方式。你的智库数据保留在: "%APP_DIR%\.data"
 pause
+exit /b 0
+
+:uninstall_failed
+echo [错误] 未能关闭 Mica 或移除程序文件。请关闭占用程序并重试。
+pause
+exit /b 1
 BAT
 
     cat >"$stage/说明.txt" <<'TXT'
@@ -856,6 +941,12 @@ write_linux_deb_payload() {
 set -euo pipefail
 APP_HOME="${MICA_HOME:-/opt/mica}"
 DATA_DIR="${MICA_DATA_DIR:-$HOME/.local/share/mica/.data}"
+LEGACY_DATA_DIR="$APP_HOME/app/.data"
+if [[ -z "${MICA_DATA_DIR:-}" && ! -e "$DATA_DIR" && -O "$LEGACY_DATA_DIR/runtime.sqlite" ]]; then
+    # 旧包未导出数据路径。仅首次查找时沿用当前用户已有的工作区。
+    DATA_DIR="$LEGACY_DATA_DIR"
+fi
+export MICA_DATA_DIR="$DATA_DIR"
 export PYTHONPATH="$APP_HOME/app/backend${PYTHONPATH:+:$PYTHONPATH}"
 PY="$APP_HOME/runtime/python/bin/python3.12"
 if [[ ! -x "$PY" ]]; then
@@ -907,13 +998,56 @@ fi
 echo "mica 安装完成：命令 mica（如 mica --open 启动并打开界面）；数据目录 ~/.local/share/mica/.data"
 EOF
 
-    cat >"$debroot/DEBIAN/prerm" <<'EOF'
+    # 既要覆盖当前包卸载，也要覆盖没有停止逻辑的旧包升级。
+    cat >"$debroot/DEBIAN/preinst" <<'EOF'
 #!/bin/sh
-# 用户数据 ~/.local/share/mica/.data 不随卸载/升级删除。
-exit 0
+set -e
+case "${1:-}" in
+    install|upgrade|remove) ;;
+    *) exit 0 ;;
+esac
+
+[ -z "${DPKG_ROOT:-}" ] || exit 0
+MICA_PY=/opt/mica/runtime/python/bin/python3.12
+
+mica_processes() {
+    for proc in /proc/[0-9]*; do
+        [ "$proc/root" -ef / ] || continue
+        exe=$(readlink "$proc/exe" 2>/dev/null) || continue
+        case "$exe" in
+            "$MICA_PY"|"$MICA_PY (deleted)") ;;
+            */python|*/python3|*/python3.*)
+                # 旧启动器可回退到系统 Python，必须同时匹配包内模块路径和启动参数。
+                grep -zqsE '^PYTHONPATH=/opt/mica/app/backend(:|$)' "$proc/environ" || continue
+                args=$(tr '\000' '\n' < "$proc/cmdline" | sed -n '2,3p;3q')
+                [ "$args" = "$(printf '%s\n' -m mica)" ] || continue
+                ;;
+            *) continue ;;
+        esac
+        printf '%s\n' "${proc##*/}"
+    done
+}
+
+pids=$(mica_processes)
+[ -n "$pids" ] || exit 0
+printf '%s\n' '正在停止 Mica 后台服务…'
+for pid in $pids; do
+    kill -TERM "$pid" 2>/dev/null || true
+done
+
+remaining=15
+while [ "$remaining" -gt 0 ]; do
+    [ -n "$(mica_processes)" ] || exit 0
+    sleep 1
+    remaining=$((remaining - 1))
+done
+[ -n "$(mica_processes)" ] || exit 0
+printf '%s\n' 'Mica 后台服务仍在运行，请关闭后重试。' >&2
+exit 1
 EOF
+    cp "$debroot/DEBIAN/preinst" "$debroot/DEBIAN/prerm"
     # dpkg-deb 要求维护者脚本权限位在 0555-0775
-    chmod 0755 "$debroot/DEBIAN/postinst" "$debroot/DEBIAN/prerm"
+    chmod 0755 "$debroot/DEBIAN/preinst" "$debroot/DEBIAN/postinst" "$debroot/DEBIAN/prerm"
 }
 
 build_linux_deb() {

@@ -12,6 +12,8 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
+from mica import __version__
+
 
 def _open_browser_when_ready(url: str, attempts: int = 40) -> bool:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -20,7 +22,12 @@ def _open_browser_when_ready(url: str, attempts: int = 40) -> bool:
         try:
             with opener.open(health_url, timeout=1.0) as resp:
                 health = json.loads(resp.read(4096))
-                if isinstance(health, dict) and health.get("app") == "mica":
+                if (
+                    isinstance(health, dict)
+                    and health.get("ok") is True
+                    and health.get("app") == "mica"
+                    and health.get("version") == __version__
+                ):
                     webbrowser.open(f"{url}/")
                     return True
         except (OSError, ValueError):
@@ -49,9 +56,10 @@ def main(argv: list[str] | None = None) -> int:
         browser_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
         url = f"http://{browser_host}:{args.port}"
 
+    if sys.platform == "win32" and url and _open_browser_when_ready(url, attempts=1):
+        return 0
+
     if sys.platform == "win32" and (sys.stdout is None or sys.stderr is None):
-        if url and _open_browser_when_ready(url, attempts=1):
-            return 0
         data_dir = os.environ.get("MICA_DATA_DIR", "").strip()
         install_dir = Path(data_dir).expanduser().resolve().parent if data_dir else Path(__file__).resolve().parents[2]
         log_dir = install_dir / "logs"

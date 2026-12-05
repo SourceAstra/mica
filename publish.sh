@@ -91,9 +91,16 @@ fetch_linux_debs() {
 
 ensure_tag_pushed() {
     # 上云开关：tag 未推私有仓则自动创建并推送（唯一会触发云构建的动作）。
+    # 重发同版本（覆盖旧 image）：远端 tag 指向旧提交时强制重指到当前 HEAD，重新触发构建。
     [[ -n "$TAG" ]] || return 0
-    if git -C "$MICA_ROOT" ls-remote --tags origin "refs/tags/$TAG" 2>/dev/null | grep -q "refs/tags/$TAG"; then
-        printf 'tag %s 已在私有仓，等待其 CI...\n' "$TAG"
+    local local_head remote_peeled
+    local_head="$(git -C "$MICA_ROOT" rev-parse HEAD)"
+    remote_peeled="$(git -C "$MICA_ROOT" ls-remote origin "refs/tags/$TAG^{}" 2>/dev/null | awk '{print $1}')"
+    if [[ -z "$remote_peeled" ]]; then
+        remote_peeled="$(git -C "$MICA_ROOT" ls-remote origin "refs/tags/$TAG" 2>/dev/null | awk '{print $1}')"
+    fi
+    if [[ -n "$remote_peeled" && "$remote_peeled" == "$local_head" ]]; then
+        printf 'tag %s 已在私有仓且指向当前代码，等待其 CI...\n' "$TAG"
         return 0
     fi
     # 云上构建用的是「已提交的代码」：工作区有未提交改动直接拒绝，防止发布出旧逻辑。
@@ -102,8 +109,7 @@ ensure_tag_pushed() {
         git -C "$MICA_ROOT" status --short | head -8 >&2
         exit 1
     fi
-    local local_head remote_master
-    local_head="$(git -C "$MICA_ROOT" rev-parse HEAD)"
+    local remote_master
     remote_master="$(git -C "$MICA_ROOT" rev-parse origin/master 2>/dev/null || true)"
     if [[ "$local_head" != "$remote_master" ]]; then
         printf '==> 本地领先私有仓，先推送 master...\n'
@@ -111,6 +117,10 @@ ensure_tag_pushed() {
         git -C "$MICA_ROOT" fetch origin master -q 2>/dev/null || true
         remote_master="$(git -C "$MICA_ROOT" rev-parse origin/master 2>/dev/null || true)"
         [[ "$local_head" == "$remote_master" ]] || { printf '错误: master 推送后仍不一致，取消发版\n' >&2; exit 1; }
+    fi
+    if [[ -n "$remote_peeled" ]]; then
+        printf '==> 重发同版本：tag %s 从 %s 重指到 %s（旧 CI 产物将被新构建覆盖）...\n' \
+            "$TAG" "${remote_peeled:0:8}" "${local_head:0:8}"
     fi
     # 本地 -f 对齐 HEAD 是私有仓语义（该 tag 若指向更早位置，说明上次发版中断）；公有仓 tag 不走这里，无泄露风险。
     git -C "$MICA_ROOT" tag -f "$TAG" -m "Mica $TAG"
@@ -230,7 +240,6 @@ push_tag() {
 
 github_release() {
     local notes; notes="$(notes_file || true)"
-    [[ -n "$notes" ]] || { printf '未找到 %s 发布说明（GitHub Release 用简洁标题）\n' "$TAG"; }
     printf '==> GitHub Release %s（资产: %s）...\n' "$TAG" "$ASSET_DIR"
     # Gitee 仅 win32；GitHub 额外附带 Linux 双架构 .deb（如有）
     local -a assets=("$ASSET_DIR/Mica-Setup-${VERSION}-x64.zip" "$ASSET_DIR/Mica-Setup-${VERSION}-x64.zip.sha256")
@@ -239,6 +248,13 @@ github_release() {
         [[ -e "$d" ]] || continue
         assets+=("$d" "$d.sha256")
     done
+    if gh release view "$TAG" -R SourceAstra/mica >/dev/null 2>&1; then
+        # 重发覆盖：更新正文 + --clobber 覆盖同名资产
+        gh release edit "$TAG" -R SourceAstra/mica ${notes:+--notes-file "$notes"} >/dev/null 2>&1 || true
+        gh release upload "$TAG" -R SourceAstra/mica --clobber "${assets[@]}" && \
+            printf '    已覆盖上传 %s 个资产\n' "${#assets[@]}"
+        return 0
+    fi
     gh release create "$TAG" -R SourceAstra/mica --target master \
         --title "Mica ${TAG}" ${notes:+--notes-file "$notes"} \
         "${assets[@]}" \
@@ -246,13 +262,24 @@ github_release() {
 }
 
 gitee_release_api() {
+    [[ -n "$TAG" ]] || { printf '[gitee] 未指定 --tag，跳过 API 发行版\n'; return 1; }
     local notes; notes="$(notes_file || echo '')"
     local token; token="$(gitee_token)"
     if [[ -z "$token" ]]; then return 1; fi
-    [[ -n "$TAG" ]] || { printf '[gitee] 未指定 --tag，跳过 API 发行版\n'; return 1; }
     printf '==> Gitee API 创建发行版 %s ...\n' "$TAG"
-    local resp release_id
+    # 重发覆盖：旧发行版（含旧附件）整体删除后重建
+    local old_id
+    old_id="$(curl --noproxy '*' -sS -m 20 "https://gitee.com/api/v5/repos/$GITEE_OWNER_REPO/releases/tags/${TAG}?access_token=${token}" \
+        | python3 -c 'import json,sys
+try: print(json.load(sys.stdin)["id"])
+except Exception: print("")' 2>/dev/null)" || old_id=""
+    if [[ -n "$old_id" ]]; then
+        printf '    旧发行版 id=%s 存在，删除后重建（覆盖旧 image）...\n' "$old_id"
+        curl --noproxy '*' -sS -m 30 -X DELETE \
+            "https://gitee.com/api/v5/repos/$GITEE_OWNER_REPO/releases/${old_id}?access_token=${token}" >/dev/null 2>&1 || true
+    fi
     # ⚠️ 令牌必须走 query 参数：放 JSON 体里 Gitee 会报误导性的 40001「登录失效」。
+    local resp release_id
     resp="$(curl --noproxy '*' -sS -m 60 -X POST "https://gitee.com/api/v5/repos/$GITEE_OWNER_REPO/releases?access_token=${token}" \
         -H "Content-Type: application/json" \
         -d "$(NOTES="$notes" python3 - "$TAG" <<'PY'
