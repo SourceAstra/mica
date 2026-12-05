@@ -85,8 +85,11 @@ def _check_github_release() -> dict[str, object]:
     """检查更新：优先 Gitee 版本清单（国内直连快），不可达再降级 GitHub API。"""
     import httpx
 
+    err_gitee = ""
     try:
-        with httpx.Client(timeout=5.0, follow_redirects=True) as client:
+        # Gitee 是国内站：必须禁用环境代理直连——trust_env=True 会吃终端里的
+        # HTTP(S)_PROXY，请求绕道代理后拿到的非 JSON 会被误报成网络故障。
+        with httpx.Client(timeout=5.0, follow_redirects=True, trust_env=False) as client:
             resp = client.get(GITEE_LATEST_JSON, headers={"User-Agent": "mica-updates"})
         if resp.status_code == 200:
             data = resp.json()
@@ -100,8 +103,9 @@ def _check_github_release() -> dict[str, object]:
                     "release_url": str(data.get("download_url") or GITEE_RELEASES_PAGE),
                     "source": "gitee",
                 }
-    except Exception:
-        pass  # Gitee 不可达：降级走 GitHub
+        err_gitee = f"HTTP {resp.status_code}"
+    except Exception as exc:
+        err_gitee = f"{type(exc).__name__}: {exc}"
 
     try:
         with httpx.Client(timeout=6.0, follow_redirects=True) as client:
@@ -114,8 +118,11 @@ def _check_github_release() -> dict[str, object]:
         tag = str(resp.json().get("tag_name") or "").strip()
         if not tag:
             return {"state": "unavailable", "reason": "GitHub 响应缺少 tag_name"}
-    except Exception as exc:  # 网络超时/代理失败：静默降级为未知
-        return {"state": "unavailable", "reason": f"网络不可达：{type(exc).__name__}"}
+    except Exception as exc:  # 网络超时/代理失败：如实报告两条链路的失败原因
+        return {
+            "state": "unavailable",
+            "reason": f"网络不可达：{type(exc).__name__}（Gitee 直连失败：{err_gitee or '未到达'}）",
+        }
 
     latest = tag.lstrip("vV")
     has_update = _version_tuple(latest) > _version_tuple(__version__)
