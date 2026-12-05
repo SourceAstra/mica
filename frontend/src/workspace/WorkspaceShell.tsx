@@ -49,6 +49,7 @@ export function WorkspaceShell({
   inboxCount,
   tasteRevision,
   unseenSleepUpdate,
+  updateAvailable,
   openSearch,
   openTaste,
   openSettings,
@@ -60,6 +61,7 @@ export function WorkspaceShell({
   inboxCount: number;
   tasteRevision?: number;
   unseenSleepUpdate?: SleepChangeLog | null;
+  updateAvailable?: string | null;
   openSearch: () => void;
   openTaste: () => void;
   openSettings: () => void;
@@ -208,10 +210,13 @@ export function WorkspaceShell({
             <span className="workspace-side-label">待办</span>
             {inboxCount > 0 && <span className="workspace-side-count" aria-hidden="true">{inboxCount > 99 ? "99+" : inboxCount}</span>}
           </a>
-          <button type="button" className="workspace-side-item" onClick={() => launch(openSettings)} aria-label="设置" title="设置"
+          <button type="button" className="workspace-side-item" onClick={() => launch(openSettings)}
+            aria-label={updateAvailable ? `设置 · 新版本 v${updateAvailable} 可更新` : "设置"}
+            title={updateAvailable ? `设置 · 新版本 v${updateAvailable} 可更新` : "设置"}
             aria-current={route === "settings" ? "page" : undefined}>
             <Settings size={19} aria-hidden="true" />
             <span className="workspace-side-label">设置</span>
+            {updateAvailable && <span className="v5-taste-dot" aria-hidden="true" />}
           </button>
           <button type="button" className="workspace-side-item" onClick={toggleTheme} aria-label={themeLabel} title={themeLabel}>
             {light ? <Moon size={19} aria-hidden="true" /> : <Sun size={19} aria-hidden="true" />}
@@ -297,10 +302,11 @@ export function WorkspaceShell({
                 className="v5-topbar-icon"
                 onClick={openSettings}
                 aria-current={route === "settings" ? "page" : undefined}
-                aria-label="设置"
-                title="设置"
+                aria-label={updateAvailable ? `设置 · 新版本 v${updateAvailable} 可更新` : "设置"}
+                title={updateAvailable ? `设置 · 新版本 v${updateAvailable} 可更新` : "设置"}
               >
                 <Settings size={16} aria-hidden="true" />
+                {updateAvailable && <span className="v5-taste-dot" aria-hidden="true" />}
               </button>
               <button
                 type="button"

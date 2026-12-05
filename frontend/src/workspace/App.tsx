@@ -24,6 +24,13 @@ import { WorkspaceShell } from "./WorkspaceShell";
 import "./styles.css";
 import "./v5.css";
 
+type UpdateCheckBadge = {
+  latest?: string;
+  has_update?: boolean;
+};
+
+const UPDATE_SEEN_KEY = "mica-update-seen-version";
+
 export function WorkspaceApp({
   configuration,
   openProfile,
@@ -198,6 +205,26 @@ export function WorkspaceApp({
     window.scrollTo(0, 0);
   }, [screen]);
 
+  // 新版本徽标：挂载时做一次最佳努力检查（服务端有 1h 缓存，失败静默）。
+  // 打开设置即标记已读（localStorage 记版本号），同版本不再提示。
+  const [updateLatest, setUpdateLatest] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    api<UpdateCheckBadge>("/updates/check")
+      .then((data) => {
+        if (!alive || !data.has_update || !data.latest) return;
+        let seen: string | null = null;
+        try {
+          seen = localStorage.getItem(UPDATE_SEEN_KEY);
+        } catch {
+          // 浏览器限制存储时按未读处理
+        }
+        if (seen !== data.latest) setUpdateLatest(data.latest);
+      })
+      .catch(() => { /* 离线/清单不可达时不打扰 */ });
+    return () => { alive = false; };
+  }, []);
+
   const detailId = screen.page === "library" || screen.page === "outputs" ? screen.id : undefined;
   useEffect(() => {
     document.getElementById("workspace-content")?.focus({ preventScroll: true });
@@ -213,6 +240,7 @@ export function WorkspaceApp({
         inboxCount={inboxCount}
         tasteRevision={tasteRevision}
         unseenSleepUpdate={unseenSleepUpdate}
+        updateAvailable={updateLatest}
         openSearch={() => {
           go("search");
           window.setTimeout(() => {
@@ -221,6 +249,14 @@ export function WorkspaceApp({
         }}
         openTaste={() => setTasteOpen(true)}
         openSettings={() => {
+          if (updateLatest) {
+            setUpdateLatest(null);
+            try {
+              localStorage.setItem(UPDATE_SEEN_KEY, updateLatest);
+            } catch {
+              // 浏览器限制存储时，本次会话内也已读
+            }
+          }
           if (route !== "settings") openSettings(route === "discover" ? "discovery" : "models");
         }}
         toggleTheme={toggleTheme}
