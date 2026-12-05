@@ -133,7 +133,7 @@ github_release() {
         "$ASSET_DIR/Mica-Setup-${VERSION}-x64.zip.sha256"
     )
     local d
-    for d in "$ASSET_DIR"/mica_*_*.deb; do
+    for d in "$ASSET_DIR"/mica_${VERSION}_*.deb; do
         [[ -e "$d" ]] || continue
         assets+=("$d" "$d.sha256")
     done
