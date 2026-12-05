@@ -2,8 +2,8 @@
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
-from starlette.routing import Route
 
+from mica.api import Route
 from pathlib import Path
 
 from mica.knowledge.catalog import list_catalog_domains, match_workspace_catalog

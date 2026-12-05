@@ -3,8 +3,8 @@
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
-from starlette.routing import Route
 
+from mica.api import Route
 from mica.api.workspace import WORKSPACE_API, _field, _object_body
 from mica.knowledge.worker_settings import get_settings as get_worker_settings
 

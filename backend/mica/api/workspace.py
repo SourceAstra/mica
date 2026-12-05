@@ -24,8 +24,8 @@ from starlette.datastructures import FormData, UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import FileResponse, JSONResponse
-from starlette.routing import Route
 
+from mica.api import Route
 from mica.knowledge.catalog import MAX_SOURCE_CANDIDATES, match_workspace_catalog
 from mica.knowledge.discovery_lineage import query_version, record_batch, search_route, version_of
 from mica.knowledge.intelligence import preprocess_batch

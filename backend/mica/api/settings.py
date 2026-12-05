@@ -7,8 +7,8 @@ import sys
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse
-from starlette.routing import Route
 
+from mica.api import Route
 from mica import __version__
 from mica.api.workspace import WORKSPACE_API, _field, _object_body
 from mica.knowledge import worker_settings

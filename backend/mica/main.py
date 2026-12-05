@@ -16,10 +16,11 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
-from starlette.routing import BaseRoute, Mount, Route
+from starlette.routing import BaseRoute, Mount
 from starlette.staticfiles import StaticFiles
 
 from mica import __version__
+from mica.api import Route
 from mica.api.briefing import briefing_routes
 from mica.api.connectors import connector_routes
 from mica.api.delivery import delivery_routes

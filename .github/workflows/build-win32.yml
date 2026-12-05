@@ -88,6 +88,7 @@ jobs:
               assert taste_pyd, "未找到编译后的 taste*.pyd 原生扩展"
           print("Windows 产物导入与源码保护校验通过:", mica.__version__)
           PY
+          "${pkg_dir}/runtime/python/python.exe" scripts/verify-packaged-api.py
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4

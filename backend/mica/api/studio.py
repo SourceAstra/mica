@@ -8,8 +8,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from starlette.routing import Route
 
+from mica.api import Route
 from mica.api.reading_reports import _sse_stream
 from mica.api.workspace import (
     WORKSPACE_API,
