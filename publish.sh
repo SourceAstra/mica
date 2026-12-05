@@ -87,7 +87,8 @@ fetch_linux_debs() {
     printf '    Linux deb 附件就绪: %s\n' "$(ls "$ASSET_DIR"/mica_*_"${VERSION}"_*.deb "$ASSET_DIR"/mica_*_*.deb 2>/dev/null | sort -u | xargs -n1 basename 2>/dev/null | tr '\n' ' ')"
 }
 
-ci_fetch_artifact() {    command -v gh >/dev/null || { printf '错误: --ci 需要 gh CLI\n' >&2; return 1; }
+ci_fetch_artifact() {
+    command -v gh >/dev/null || { printf '错误: --ci 需要 gh CLI\n' >&2; return 1; }
     mkdir -p "$ASSET_DIR"
     local run_id
     printf '==> 等待 CI（%s @ %s）...\n' "build-win32.yml" "$TAG"
