@@ -405,10 +405,10 @@ stop_mica:
 mica_stopped:
 !macroend
 
-!macro RemoveMicaDirectory name
+!macro RemoveMicaDirectory name on_error
   IfFileExists "\$INSTDIR\\\${name}\\*.*" 0 +3
   RMDir /r "\$INSTDIR\\\${name}"
-  IfErrors uninstall_failed
+  IfErrors \${on_error}
 !macroend
 
 Function .onInit
@@ -424,9 +424,26 @@ FunctionEnd
 Section "Mica"
   !insertmacro MicaStatus "正在准备安装…"
   !insertmacro StopMica
+  IfFileExists "\$INSTDIR\\app" 0 install_payload
+  IfFileExists "\$INSTDIR\\app\\backend\\mica\\__init__.py" replace_old_app
+  ReadRegStr \$0 HKCU "Software\\Mica" "InstallDir"
+  StrCmp \$0 "\$INSTDIR" replace_old_app
+  MessageBox MB_OK|MB_ICONSTOP "所选位置已有无法识别的 app 目录。请选择其他安装位置。" /SD IDOK
+  SetErrorLevel 1
+  Abort
+replace_old_app:
+  ; 整个替换程序目录，避免旧 .pyd 覆盖同名新 .py 的导入。
+  ClearErrors
+  !insertmacro RemoveMicaDirectory "app" install_cleanup_failed
+  IfFileExists "\$INSTDIR\\app" install_cleanup_failed install_payload
+install_cleanup_failed:
+  MessageBox MB_OK|MB_ICONSTOP "无法移除旧版 Mica 程序文件。请关闭占用文件的程序后重试。" /SD IDOK
+  SetErrorLevel 1
+  Abort
+install_payload:
   !insertmacro MicaStatus "正在安装 Mica…"
   SetOutPath "\$INSTDIR"
-  ; 安装包只覆盖程序文件，用户数据目录不参与写入。
+  ; .data 与 app 同级，安装包只写入程序文件。
   !cd "$nsi_pkg_dir"
   File /r *
   !cd "$nsi_stage_dir"
@@ -453,10 +470,10 @@ Section "Uninstall"
   SetOutPath "\$TEMP"
   ClearErrors
   ; 仅移除程序目录和随包文件，.data 和运行日志留在原处。
-  !insertmacro RemoveMicaDirectory "runtime"
-  !insertmacro RemoveMicaDirectory ".venv"
-  !insertmacro RemoveMicaDirectory "app"
-  !insertmacro RemoveMicaDirectory "wheels"
+  !insertmacro RemoveMicaDirectory "runtime" uninstall_failed
+  !insertmacro RemoveMicaDirectory ".venv" uninstall_failed
+  !insertmacro RemoveMicaDirectory "app" uninstall_failed
+  !insertmacro RemoveMicaDirectory "wheels" uninstall_failed
   Delete "\$INSTDIR\\Mica.bat"
   Delete "\$INSTDIR\\Stop-Mica.bat"
   Delete "\$INSTDIR\\Stop-Mica.ps1"
