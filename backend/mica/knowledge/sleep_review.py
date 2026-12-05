@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .discovery_lineage import approved_search_scope, profile_query, query_version, search_route, version_of
 from .discovery_preferences import assess_candidate
+from .intelligence import LEGACY_TASTE_FILTER_SQL
 from .profile import ProfileStore
 from .source_recommendations import parse_json_block
 from .taste import extract_concepts, normalize_concept
@@ -32,7 +33,6 @@ _PROMPT = (
     'Return JSON {"reviews":[[id,"high_value|medium_value|no_value",deeper_bool]],'
     '"searches":[{"query":"keywords","refs":[id],"reason":"short"}],'
     '"taste_updates":{"prefer_concepts":[{"term":"term","refs":[id]}],'
-    '"suppress_concepts":[{"term":"term","refs":[id]}],'
     '"depth_adjustments":[{"refs":[id],"delta":0.3,"reason":"short"}],'
     '"editorial_rules":[{"refs":[id,id],"polarity":"prefer|suppress","text":"rule"}]}}. '
     'Review every ID. no_value/irrelevant NEVER deeper and NEVER spawn searches. '
@@ -184,7 +184,7 @@ class SleepReview:
         since = (datetime.fromisoformat(cutoff) - timedelta(days=30)).isoformat(timespec="microseconds")
         with self.workspace.connection() as db:
             rows = db.execute(
-                """WITH supplemental AS (
+                f"""WITH supplemental AS (
                     SELECT DISTINCT hit.value AS id FROM supplemental_searches s
                     JOIN json_each(s.candidate_ids_json) hit WHERE hit.type='text'
                 ), screened AS (
@@ -193,6 +193,7 @@ class SleepReview:
                     FROM feed_candidates c JOIN discovery_screenings f
                       ON f.candidate_id=c.id AND f.material_revision=c.material_revision
                     WHERE c.seen_at>=? AND c.seen_at<?
+                      AND NOT {LEGACY_TASTE_FILTER_SQL}
                       AND NOT EXISTS (SELECT 1 FROM supplemental p WHERE p.id=c.id)
                 ), totals AS (
                     SELECT source_id,SUM(NOT duplicate) AS judged,SUM(duplicate) AS duplicates,
@@ -297,12 +298,12 @@ class SleepReview:
         item.update(source_id=source["id"], windows=windows)
         reasons: Counter[str] = Counter()
         seen = set()
-        rows = db.execute("""SELECT c.id,c.url,c.title,c.excerpt,b.collected_at AS seen_at,c.material_revision,
+        rows = db.execute(f"""SELECT c.id,c.url,c.title,c.excerpt,b.collected_at AS seen_at,c.material_revision,
                    b.domain,h.article_key,b.id AS batch_id,f.decision,f.brief_json,f.reason
             FROM discovery_collection_batches b JOIN discovery_collection_materials h ON h.batch_id=b.id
             JOIN feed_candidates c ON c.id=h.candidate_id AND c.material_revision=h.material_revision
             LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
-                AND f.screened_at<?
+                AND f.screened_at<? AND NOT {LEGACY_TASTE_FILTER_SQL}
             WHERE b.direction_id=? AND b.query_version=? AND b.source_id=? AND b.kind='collection'
               AND b.collected_at>=? AND b.collected_at<?
             ORDER BY b.collected_at,c.id""", (cutoff, item["direction_id"], item["query_version"], source["id"], since, cutoff)).fetchall()
@@ -776,7 +777,6 @@ class SleepReview:
             return reviews, plans, {"contributions": contributions}
         for field, kind, polarity, allowed, limit in (
             ("prefer_concepts", "concept", "prefer", {"high_value", "useful", "known"}, 10),
-            ("suppress_concepts", "concept", "suppress", {"irrelevant"}, 10),
             ("depth_adjustments", "depth", "", {"too_shallow", "known", "high_value"}, 6),
             ("editorial_rules", "rule", "", set(ARTICLE_VERDICTS), 4),
         ):

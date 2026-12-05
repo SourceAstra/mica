@@ -6,7 +6,7 @@
 目录数据不在本模块硬编码：
 - 内置层：backend/mica/knowledge/catalog.d/*.toml（随包分发，CI 强校验）
 - 用户层：<工作区根>/catalog.d/*.toml（加领域/补源/覆盖/停用，坏文件跳过）
-合并语义见 docs/mica_catalog_config_design.md §6；密钥只允许按 provider 名引用
+合并语义见 docs/mica_catalog_design.md §6；密钥只允许按 provider 名引用
 （key_provider），密钥值永不进入目录数据，实际读取走 SettingsStore。
 """
 

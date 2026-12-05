@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 
 from .budgets import reserve_feed
 from .discovery_limits import JOB_LEASE, backoff_minutes, stage_limits
+from .intelligence import SCREENING_FILTERED_SQL
 from .source_excerpt import candidate_page_excerpt
 from .sources import _https_get
 from .workspace import WorkspaceError, _now
@@ -32,11 +33,11 @@ class CandidateExcerpts:
                 ).rowcount
                 if not renewed:
                     break
-                row = db.execute("""SELECT c.*,COALESCE(a.attempts,0) AS attempts
+                row = db.execute(f"""SELECT c.*,COALESCE(a.attempts,0) AS attempts
                     FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id
                     LEFT JOIN discovery_excerpt_attempts a ON a.candidate_id=c.id
                     LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
-                    WHERE (f.decision IS NULL OR f.decision<>'filtered') AND c.excerpt='' AND s.status<>'paused' AND COALESCE(a.attempts,0)<?
+                    WHERE NOT {SCREENING_FILTERED_SQL} AND c.excerpt='' AND s.status<>'paused' AND COALESCE(a.attempts,0)<?
                       AND (a.next_attempt_at IS NULL OR a.next_attempt_at<=?)
                       AND EXISTS(SELECT 1 FROM discovery_jobs WHERE stage='screening' AND token=? AND lease_until>?)
                     ORDER BY COALESCE(a.attempts,0),c.seen_at,c.id LIMIT 1""", (stage["excerpt_attempts"], now, token, now)).fetchone()

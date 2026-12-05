@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter, defaultdict
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -13,11 +14,14 @@ from typing import Any
 from mica.knowledge.profile import ProfileStore
 from mica.knowledge.questions import QuestionStore
 from mica.knowledge.discovery_preferences import DEPTH_LEVELS, is_confirmed_domain
-from mica.knowledge.usage import ARTICLE_VERDICTS, UsageStore, canonical_verdict
+from mica.knowledge.usage import ARTICLE_VERDICTS, UsageStore, canonical_article_key, canonical_verdict
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
 HALF_LIFE_DAYS = 30.0
 DECAY_LAMBDA = math.log(2.0) / HALF_LIFE_DAYS
+TASTE_PROJECTION_VERSION = 2
+KEYWORD_MIN_ARTICLES = 3
+KEYWORD_MAX_PENALTY = 0.16
 
 DEPTH_LABELS = {
     1: "L1 概览与新闻",
@@ -124,7 +128,7 @@ _VERDICT_WEIGHTS: dict[str, dict[str, Any]] = {
         "aff": 0.03, "depth": 0.0, "known_inc": 0, "streak_aff": False,
     },
     "irrelevant": {
-        "c_pos": 0.0, "c_neg": 1.0, "t_pos": 0.0, "t_neg": 0.6,
+        "c_pos": 0.0, "c_neg": 0.0, "t_pos": 0.0, "t_neg": 0.6,
         "aff": -0.03, "depth": 0.0, "known_inc": 0, "streak_aff": True,
     },
     "retract": {
@@ -201,7 +205,7 @@ def normalize_concept(term: str) -> str:
     return cleaned
 
 
-def extract_concepts(text: str, *, limit: int = 8) -> list[str]:
+def extract_concepts(text: str, *, limit: int | None = 8) -> list[str]:
     """从标题与摘要中提取去停用词后的高区分度英文/中文技术概念，保留出现顺序。"""
     if not text:
         return []
@@ -220,7 +224,7 @@ def extract_concepts(text: str, *, limit: int = 8) -> list[str]:
         if token not in seen:
             seen.add(token)
             out.append(token)
-            if len(out) >= limit:
+            if limit is not None and len(out) >= limit:
                 return out
     # 英文技术词/缩写与带连字符术语
     for raw in re.findall(r"[a-zA-Z][a-zA-Z0-9_+-]{1,24}", cleaned):
@@ -230,7 +234,7 @@ def extract_concepts(text: str, *, limit: int = 8) -> list[str]:
         if token not in seen:
             seen.add(token)
             out.append(token)
-            if len(out) >= limit:
+            if limit is not None and len(out) >= limit:
                 return out
     # 中文技术片段：仅在连续汉字中提取有区分度的实词，先去掉首尾单字连接虚词而不是把常用动词/介词一刀切
     zh_chunks = re.findall(r"[\u4e00-\u9fff]{2,12}", cleaned)
@@ -246,7 +250,7 @@ def extract_concepts(text: str, *, limit: int = 8) -> list[str]:
             if term not in seen:
                 seen.add(term)
                 out.append(term)
-                if len(out) >= limit:
+            if limit is not None and len(out) >= limit:
                     return out
     return out
 
@@ -603,7 +607,6 @@ class TasteModelService:
     def _base_payload_from_state(self, state: dict[str, Any]) -> dict[str, Any]:
         return {
             "projection_version": state.get("projection_version", 0),
-            "screening_suppressions": list(state.get("screening_suppressions") or []),
             "exploration_quota": state.get("exploration_quota", 0.1),
             "topics": [dict(t) for t in state.get("topics") or []],
             "concept_weights": {k: dict(v) for k, v in (state.get("concept_weights") or {}).items()},
@@ -760,7 +763,9 @@ class TasteModelService:
             return f"已按有用轻度强化「{terms_preview}」"
         if verdict == "kept_to_vault":
             return f"已沉淀智库并轻度强化「{terms_preview}」（待精读评价确认）"
-        if verdict in ("no_value", "irrelevant", "retract", "archive_cleanup", "deep_intel_dismiss", "question_dismiss"):
+        if verdict in ("no_value", "irrelevant"):
+            return "已记录单篇负评，关键词按同方向的多篇评价校准"
+        if verdict in ("retract", "archive_cleanup", "deep_intel_dismiss", "question_dismiss"):
             return f"已记录负向纠偏并下调非保护概念「{terms_preview}」"
         if verdict == "known":
             return f"未降热度，已强化「{terms_preview}」兴趣并将深度底线抬至 {depth_label}"
@@ -841,7 +846,7 @@ class TasteModelService:
             if key not in new_sleep.get("depth", {}):
                 affected_ids.add(previous.get("direction_id") or "")
                 affected_topics.add(previous.get("domain") or previous.get("topic"))
-        if state.get("projection_version") == 1:
+        if state.get("projection_version") == TASTE_PROJECTION_VERSION:
             for field, keys in (("concept_weights", affected_concepts), ("signal_type_weights", affected_types)):
                 payload[field] = {**{key: value for key, value in state[field].items() if key not in keys},
                                   **{key: value for key, value in payload[field].items() if key in keys}}
@@ -1053,6 +1058,63 @@ class TasteModelService:
             source="manual_edit", expected_revision=state["revision"],
         )
 
+    def _keyword_feedback(
+        self, feedbacks: list[dict[str, Any]], directions: dict[str, Any],
+        protected: set[str], manual_concepts: dict[str, Any], forgotten_concepts: dict[str, str],
+    ) -> list[dict[str, Any]]:
+        """对照同方向的已评价文章，记录关键词相关的重复反馈。"""
+        scope_votes: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+        mentions: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+        seen_articles: set[str] = set()
+        for row in feedbacks:
+            evidence = row["evidence"]
+            url, candidate_id = evidence.get("url"), evidence.get("candidate_id")
+            if not url or not candidate_id or type(evidence.get("material_revision")) is not int:
+                continue
+            article = canonical_article_key(url=url, target_type="candidate", target_id=candidate_id)
+            if article in seen_articles:
+                continue
+            seen_articles.add(article)
+            domain, direction = evidence.get("domain") or "", evidence.get("direction_id") or ""
+            if not domain or (direction and (directions.get(direction) or {}).get("domain") != domain):
+                continue
+            text = f"{evidence.get('title') or ''} {evidence.get('excerpt') or ''}"
+            # 各评价使用完整的存档标题和摘要。拆出连字符词的组成部分，保留同词反例。
+            words = extract_concepts(text, limit=None)
+            terms = {normalize_concept(term) for word in words for term in (word, *re.split(r"[-_]", word))
+                     if term not in _EN_STOPWORDS} - {""}
+            if not terms:
+                continue
+            scope_votes[domain, direction][row["verdict"]] += 1
+            for term in terms:
+                mentions[domain, direction, term].append(row)
+
+        findings = []
+        for (domain, direction, term), hits in mentions.items():
+            count, verdict = len(hits), hits[0]["verdict"]
+            if count < KEYWORD_MIN_ARTICLES or verdict not in ("irrelevant", "too_shallow"):
+                continue
+            if any(row["verdict"] != verdict or row["at"] <= forgotten_concepts.get(term, "") for row in hits):
+                continue
+            totals = scope_votes[domain, direction]
+            if not (totals["high_value"] or totals["useful"]):
+                continue  # 整个范围都缺少正例时，无法归因到这个词。
+            comparison_count = totals.total() - count
+            comparison_same_verdict = totals[verdict] - count
+            lift = 1.0 - comparison_same_verdict / comparison_count
+            penalty = 0.0
+            if verdict == "irrelevant" and term not in manual_concepts and not self._is_protected(term, protected):
+                penalty = round(KEYWORD_MAX_PENALTY * lift * count / (count + 2), 3)
+            findings.append({
+                "term": term, "domain": domain, "direction_id": direction, "verdict": verdict,
+                "articles": count, "comparison_articles": comparison_count,
+                "comparison_same_verdict": comparison_same_verdict, "weight": -penalty,
+                "feedback_ids": sorted(row["id"] for row in hits),
+                "latest_vote_at": max(row["at"] for row in hits),
+            })
+        findings.sort(key=lambda row: (-row["articles"], row["domain"], row["direction_id"], row["term"]))
+        return findings[:24]
+
     def _recompute_from_ledger(
         self,
         state: dict[str, Any],
@@ -1146,7 +1208,7 @@ class TasteModelService:
         for entry in evaluations:
             if entry["article_key"] not in latest:
                 ledger_items.append({
-                    "at": entry["updated_at"], "id": entry["article_key"], "article_key": entry["article_key"],
+                    "at": entry["updated_at"], "id": entry["article_key"],
                     "domain": entry["domain"], "topic_branch": entry["topic_branch"], "concepts": entry["concepts"],
                     "verdict": canonical_verdict(entry["rating"], entry["reason"]), "reason": entry["reason"],
                 })
@@ -1169,7 +1231,7 @@ class TasteModelService:
             entry = eval_by_key.get(article_key, {})
             screening = evidence.get("screening") or {}
             ledger_items.append({
-                "at": row["at"], "id": row["id"], "article_key": article_key,
+                "at": row["at"], "id": row["id"],
                 "domain": evidence.get("domain") or entry.get("domain") or "",
                 "topic_branch": evidence.get("topic_branch") or entry.get("topic_branch") or "",
                 "topic": evidence.get("topic") or "", "direction_id": evidence.get("direction_id") or "",
@@ -1203,7 +1265,6 @@ class TasteModelService:
         concept_weights: dict[str, dict[str, Any]] = {}
         type_weights: dict[str, dict[str, Any]] = {}
 
-        scoped_negative: dict[tuple[str, str, str], dict[str, str]] = {}
         for item in ledger_items:
             ts_str = str(item["at"])
             try:
@@ -1225,10 +1286,6 @@ class TasteModelService:
                 fallback_text=f"{item.get('title', '')} {item.get('summary', '')}",
                 limit=6,
             )
-            if item["verdict"] == "irrelevant" and item["id"] in feedback_ids and item.get("domain"):
-                for term in terms:
-                    key = (item.get("direction_id") or "", item["domain"], term)
-                    scoped_negative.setdefault(key, {})[item["article_key"]] = item["id"]
             self._apply_verdict_delta(
                 matched=matched,
                 concept_weights=concept_weights,
@@ -1268,7 +1325,8 @@ class TasteModelService:
                         and (not scope or scope in directions))
 
         concepts_by_term = {key: entry for key, entry in learned_concepts.items()
-                            if effective(entry) and entry["day"] > forgotten_concepts.get(entry.get("term", key), "")[:10]}
+                            if entry.get("polarity") == "prefer" and effective(entry)
+                            and entry["day"] > forgotten_concepts.get(entry.get("term", key), "")[:10]}
         depth_by_topic = {key: entry for key, entry in learned_depth.items() if effective(entry)}
         rules_by_text = {(rule["polarity"], rule["text"], rule.get("direction_id") or rule.get("domain", "")): rule
                          for rule in previous_rules if not rule.get("locked")
@@ -1278,7 +1336,7 @@ class TasteModelService:
                 continue
             kind = entry["kind"]
             scope = entry.get("direction_id") or entry["domain"]
-            if kind == "concept":
+            if kind == "concept" and entry["polarity"] == "prefer":
                 term = entry["term"]
                 if entry["day"] > forgotten_concepts.get(term, "")[:10]:
                     concepts_by_term[hashlib.sha256(_json([scope, term]).encode()).hexdigest()[:32]] = entry
@@ -1289,16 +1347,13 @@ class TasteModelService:
                 rule_id = hashlib.sha256(_json([scope, pol, txt]).encode()).hexdigest()[:32]
                 rules_by_text[(pol, txt, scope)] = {**entry, "id": rule_id, "locked": False}
 
-        for key, entry in list(concepts_by_term.items()):
-            term = entry["term"]
-            prefer = entry["polarity"] == "prefer"
-            if not prefer and (self._is_protected(term, protected) or
-                               (manual_concepts.get(term) or {}).get("polarity") == "prefer"):
-                concepts_by_term.pop(key, None)
-                continue
+        for key, entry in concepts_by_term.items():
             age = max(0, (now_utc.date() - datetime.fromisoformat(entry["day"]).date()).days)
-            concepts_by_term[key] = {**entry, "weight": round((0.22 if prefer else -0.16) * math.exp(-DECAY_LAMBDA * age), 3)}
-        base["sleep_learning"] = {"concepts": concepts_by_term, "depth": depth_by_topic}
+            concepts_by_term[key] = {**entry, "weight": round(0.22 * math.exp(-DECAY_LAMBDA * age), 3)}
+        keyword_feedback = self._keyword_feedback(list(latest.values()), directions, protected,
+                                                   manual_concepts, forgotten_concepts)
+        base["sleep_learning"] = {"concepts": concepts_by_term, "depth": depth_by_topic,
+                                  "keyword_feedback": keyword_feedback}
 
         for key, adjustment in depth_by_topic.items():
             matched = next((topic for topic in topics if
@@ -1402,13 +1457,7 @@ class TasteModelService:
         signal_count = len(ledger_items)
         payload = {
             **base,
-            "projection_version": 1,
-            "screening_suppressions": [
-                {"direction_id": direction, "domain": domain, "term": term, "feedback_ids": sorted(articles.values())}
-                for (direction, domain, term), articles in sorted(scoped_negative.items()) if len(articles) >= 2
-                and not self._is_protected(term, protected)
-                and (concept_weights.get(term) or {}).get("score", 0) <= -0.18
-            ],
+            "projection_version": TASTE_PROJECTION_VERSION,
             "topics": [*filter(lambda t: bool(t.get("direction_id")), topics),
                        *filter(lambda t: not t.get("direction_id"), topics)][:32],
             "concept_weights": concept_weights,
@@ -1476,9 +1525,16 @@ class TasteModelService:
         ]
 
         previous_concepts = (prev.get("sleep_learning") or {}).get("concepts") or {}
-        for key, entry in (new_payload["sleep_learning"].get("concepts") or {}).items():
+        learning = new_payload["sleep_learning"]
+        for key, entry in (learning.get("concepts") or {}).items():
             if key not in previous_concepts:
-                (concepts_added_prefer if entry["polarity"] == "prefer" else concepts_added_suppress).append(entry["term"])
+                concepts_added_prefer.append(entry["term"])
+        previous_penalties = {(entry["domain"], entry["direction_id"], entry["term"])
+                              for entry in (prev.get("sleep_learning") or {}).get("keyword_feedback", [])
+                              if entry["weight"] < 0}
+        keyword_feedback = learning["keyword_feedback"]
+        concepts_added_suppress.extend(entry["term"] for entry in keyword_feedback if entry["weight"] < 0
+                                       and (entry["domain"], entry["direction_id"], entry["term"]) not in previous_penalties)
         concepts_added_prefer = list(dict.fromkeys(concepts_added_prefer))
         concepts_added_suppress = list(dict.fromkeys(concepts_added_suppress))
 
@@ -1533,10 +1589,6 @@ class TasteModelService:
         for entry in (taste_updates or {}).get("contributions", []):
             if entry.get("domain"):
                 changed_domains.add(entry["domain"])
-        if new_payload["screening_suppressions"] != prev.get("screening_suppressions", []):
-            changed_domains.update(row["domain"] for row in (
-                *new_payload["screening_suppressions"], *(prev.get("screening_suppressions") or []),
-            ))
         change_log = {
             "sleep_day": sleep_day,
             "from_revision": prev["revision"],
@@ -1545,6 +1597,7 @@ class TasteModelService:
             "affected_domains": sorted(changed_domains),
             "concepts_added_prefer": concepts_added_prefer,
             "concepts_added_suppress": concepts_added_suppress,
+            "keyword_feedback": keyword_feedback,
             "depth_changes": depth_changes,
             "rules_added": rules_added,
             "rules_removed": rules_removed,
@@ -1856,8 +1909,13 @@ class TasteModelService:
     @staticmethod
     def scoped_concepts(state: dict[str, Any]) -> list[dict[str, Any]]:
         forbidden = (state.get("manual_overrides") or {}).get("forgotten_concepts") or {}
-        return [entry for entry in (state.get("sleep_learning", {}).get("concepts") or {}).values()
-                if entry.get("term") and entry.get("weight") and entry.get("day", "") > forbidden.get(entry["term"], "")[:10]]
+        learning = state.get("sleep_learning") or {}
+        preferred = [entry for entry in (learning.get("concepts") or {}).values()
+                     if entry.get("polarity") == "prefer" and entry.get("weight")
+                     and entry.get("day", "") > forbidden.get(entry["term"], "")[:10]]
+        rank_penalties = [entry for entry in learning.get("keyword_feedback") or [] if entry["weight"] < 0
+                          and entry["latest_vote_at"] > forbidden.get(entry["term"], "")]
+        return [*preferred, *rank_penalties]
 
     def feedback_references(self, *, connection: Any = None) -> list[dict[str, Any]]:
         now = datetime.now(timezone.utc)
@@ -1928,17 +1986,17 @@ class TasteModelService:
 
     def screening_context(self) -> dict[str, Any]:
         state = self.current()
-        public = self.public_prompt_context(state=state)
+        manual_concepts = state["manual_overrides"].get("concepts") or {}
+        approved_rules = [rule for rule in state.get("editorial_rules", [])
+                          if rule.get("origin") == "manual" or rule.get("locked")]
+        public = self.public_prompt_context(state={**state, "editorial_rules": approved_rules})
         return {
             **public,
+            "preferred_concepts": [term for term, rule in manual_concepts.items() if rule.get("polarity") == "prefer"],
             "direction_depths": {t["direction_id"]: t["depth_floor"] for t in (state.get("topics") or [])
                                  if t.get("direction_id") and not t.get("hidden")},
-            "hard_suppressions": [*(state.get("screening_suppressions") or []), *(
-                {"term": term, "manual": True} for term, override in
-                (state.get("manual_overrides", {}).get("concepts", {}) or {}).items()
-                if override.get("polarity") == "suppress"
-            )],
-            "scoped_rules": [r for r in state.get("editorial_rules", []) if r.get("domain")],
-            "scoped_concepts": self.scoped_concepts(state),
+            "hard_suppressions": [{"term": term, "manual": True} for term, rule in manual_concepts.items()
+                                  if rule.get("polarity") == "suppress"],
+            "scoped_rules": [rule for rule in approved_rules if rule.get("domain")],
             "feedback_refs": self.feedback_references(),
         }

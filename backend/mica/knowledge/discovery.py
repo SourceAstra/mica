@@ -16,7 +16,8 @@ from .discovery_limits import JOB_LEASE, backoff_minutes, limit_fields, stage_li
 from .domain_policy import domain_key, policy_for
 from .discovery_excerpt import CandidateExcerpts
 from .intelligence import (
-    BRIEF_READY_SQL, BRIEF_VERSION, SCREENING_PENDING_SQL, TASTE_SUPPRESSION_REASON,
+    BRIEF_READY_SQL, BRIEF_VERSION, LEGACY_TASTE_FILTER_PATTERN, SCREENING_FILTERED_SQL,
+    SCREENING_PENDING_SQL, TASTE_SUPPRESSION_REASON,
     preprocess_batch, release_noise_reason, screening_taste_meta, taste_suppression,
 )
 from .discovery_preferences import PROFILE_EXCLUDED_REASON
@@ -747,7 +748,7 @@ class DiscoveryService:
             for row in rows:
                 brief = json.loads(row["brief_json"] or "{}")
                 meta = screening_taste_meta(row, brief, profile.get("profile", {}), context)
-                reason = taste_suppression(row, meta["direction_id"], context)
+                reason = taste_suppression(row, context)
                 decision = "filtered" if reason else "selected"
                 score = {**json.loads(row["score_json"] or "{}"), **meta}
                 db.execute("""UPDATE discovery_screenings SET decision=?,reason=?,taste_revision=?,score_json=?
@@ -800,13 +801,20 @@ class DiscoveryService:
                     LOGGER.exception("发现后处理 hook 执行失败")
         active = (self.profile_provider() if self.profile_provider else None) or {}
         with self.workspace.connection() as db:
-            missing = db.execute("SELECT COUNT(*) FROM feed_candidates c LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision WHERE c.excerpt='' AND (f.decision IS NULL OR f.decision<>'filtered')").fetchone()[0]
+            missing = db.execute(f"""SELECT COUNT(*) FROM feed_candidates c
+                LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
+                WHERE c.excerpt='' AND NOT {SCREENING_FILTERED_SQL}""").fetchone()[0]
             pending = db.execute(f"""SELECT COUNT(*) FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id
                 LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
                 WHERE s.status<>'paused' AND c.excerpt<>'' AND {SCREENING_PENDING_SQL}""",
                 {"language": language, "profile_revision": active.get("revision_id")}).fetchone()[0]
             now = _now()
-            retry_row = db.execute("SELECT COUNT(*),MIN(COALESCE(a.next_attempt_at,?)) FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id LEFT JOIN discovery_excerpt_attempts a ON a.candidate_id=c.id LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision WHERE c.excerpt='' AND s.status<>'paused' AND COALESCE(a.attempts,0)<? AND (f.decision IS NULL OR f.decision<>'filtered')", (now, stage["excerpt_attempts"])).fetchone()
+            retry_row = db.execute(f"""SELECT COUNT(*),MIN(COALESCE(a.next_attempt_at,?)) FROM feed_candidates c
+                JOIN feed_sources s ON s.id=c.source_id
+                LEFT JOIN discovery_excerpt_attempts a ON a.candidate_id=c.id
+                LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
+                WHERE c.excerpt='' AND s.status<>'paused' AND COALESCE(a.attempts,0)<?
+                  AND NOT {SCREENING_FILTERED_SQL}""", (now, stage["excerpt_attempts"])).fetchone()
             retryable, material_retry = retry_row
             retryable = retryable if stage["excerpt_limit"] else 0
             budget = budget_usage(db, now[:10], "feed")
@@ -997,6 +1005,7 @@ class DiscoveryService:
                            profile_revision_id=excluded.profile_revision_id,taste_revision=excluded.taste_revision
                        WHERE discovery_screenings.material_revision IS NOT excluded.material_revision
                           OR discovery_screenings.decision='selected'
+                          OR discovery_screenings.reason LIKE '{LEGACY_TASTE_FILTER_PATTERN}'
                           OR (discovery_screenings.reason='{PROFILE_EXCLUDED_REASON}'
                               AND discovery_screenings.profile_revision_id IS NOT excluded.profile_revision_id)""",
                     (

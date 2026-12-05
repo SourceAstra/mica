@@ -65,7 +65,11 @@ _GIT_TRAILER = re.compile(
 BRIEF_VERSION = 5
 BRIEF_READY_SQL = """COALESCE(json_extract(f.brief_json,'$.version') IN (2, 3, 4, 5)
     AND json_extract(f.brief_json,'$.language')=:language, 0)"""
+LEGACY_TASTE_FILTER_PATTERN = "画像降噪 · 命中「%"
+LEGACY_TASTE_FILTER_SQL = f"(f.decision='filtered' AND f.reason LIKE '{LEGACY_TASTE_FILTER_PATTERN}')"
+SCREENING_FILTERED_SQL = f"COALESCE(f.decision='filtered' AND NOT {LEGACY_TASTE_FILTER_SQL}, 0)"
 SCREENING_PENDING_SQL = f"""(f.candidate_id IS NULL OR (f.decision='selected' AND NOT {BRIEF_READY_SQL})
+    OR {LEGACY_TASTE_FILTER_SQL}
     OR (f.reason='{PROFILE_EXCLUDED_REASON}' AND :profile_revision IS NOT NULL
         AND f.profile_revision_id IS NOT :profile_revision))"""
 
@@ -389,19 +393,14 @@ def _screen_shard(
         raise
 
 
-TASTE_SUPPRESSION_REASON = "画像降噪"
+TASTE_SUPPRESSION_REASON = "手动概念排除"
 
 
-def _matching_suppression(row: Any, direction_id: str, context: dict[str, Any]) -> dict[str, Any]:
+def taste_suppression(row: Any, context: dict[str, Any]) -> str:
     text = f"{row['title']} {row['excerpt'] or ''}".casefold()
-    return next((rule for rule in context.get("hard_suppressions", [])
-                 if (rule.get("manual") or (rule["domain"] == row["domain"] and rule["direction_id"] == direction_id))
-                 and _match_term(rule["term"], text)), {})
-
-
-def taste_suppression(row: Any, direction_id: str, context: dict[str, Any]) -> str:
-    hit = _matching_suppression(row, direction_id, context)
-    return f"{TASTE_SUPPRESSION_REASON} · 命中「{hit['term']}」" if hit else ""
+    term = next((rule["term"] for rule in context.get("hard_suppressions", [])
+                 if rule.get("manual") and _match_term(rule["term"], text)), "")
+    return f"{TASTE_SUPPRESSION_REASON} · 命中「{term}」" if term else ""
 
 
 def screening_taste_meta(row: Any, brief: dict[str, Any], profile: dict[str, Any],
@@ -409,14 +408,11 @@ def screening_taste_meta(row: Any, brief: dict[str, Any], profile: dict[str, Any
     fit = assess_candidate(row, profile, brief, direction_depths=context.get("direction_depths"))
     terms = {normalize_concept(term) for term in (brief.get("concepts") or [])}
     direction_id = fit.direction_id
-    suppression = _matching_suppression(row, direction_id, context)
-    basis = set(suppression.get("feedback_ids") or [])
-    refs = [
-        ref for ref in context.get("feedback_refs", []) if ref["id"] in basis or (
-            not suppression and ref["domain"] == row["domain"] and ref["candidate_id"] != row["id"]
-            and ((direction_id and ref["direction_id"] == direction_id)
-                 or (not direction_id and not ref["direction_id"] and terms.intersection(ref["concepts"])))
-        )
+    refs = [] if taste_suppression(row, context) else [
+        ref for ref in context.get("feedback_refs", [])
+        if ref["domain"] == row["domain"] and ref["candidate_id"] != row["id"]
+        and ((direction_id and ref["direction_id"] == direction_id)
+             or (not direction_id and not ref["direction_id"] and terms.intersection(ref["concepts"])))
     ][:4]
     return {"taste_revision": context.get("revision"), "direction_id": direction_id,
             "direction_status": fit.status, "direction_reason": fit.reason,
@@ -493,7 +489,7 @@ def preprocess_batch(
         if hit:
             entries.append(PreprocessedEntry("filtered", f"命中排除词「{hit}」（0-Token 前置降噪）", None))
             continue
-        suppression = taste_suppression(row, fit.direction_id, taste_context)
+        suppression = taste_suppression(row, taste_context)
         if suppression:
             entries.append(PreprocessedEntry("filtered", suppression, None))
             continue
@@ -513,8 +509,6 @@ def preprocess_batch(
             **(taste_context or {}),
             "branches": [branch for branch in ((taste_context or {}).get("branches") or [])
                          if domain_key(branch.get("domain")) == domain_key(domain)],
-            "active_anchors": [*((taste_context or {}).get("active_anchors") or []),
-                               *((domain_anchors or {}).get(domain_key(domain), []))],
         }
         positive_terms = _extract_positive_terms(high_kws, scoped_taste)
         if apply_pos_gate and not confirmed_focus and len(positive_terms) >= 4:
@@ -529,6 +523,8 @@ def preprocess_batch(
                 entries.append(PreprocessedEntry("filtered", "未命中活跃专题或核心关注词（0-Token 前置降噪）", None))
                 continue
 
+        scoped_taste["active_anchors"] = [*(scoped_taste.get("active_anchors") or []),
+                                         *(domain_anchors or {}).get(domain_key(domain), [])]
         entries.append(
             PreprocessedEntry(
                 "selected",
@@ -556,9 +552,6 @@ def preprocess_batch(
                    if confirmed_focus else {}),
                 "direction_guidance": [r["text"] for r in taste_context.get("scoped_rules", [])
                                        if r["domain"] == domain and r.get("direction_id", "") == fit.direction_id][:4],
-                "direction_concepts": [{"term": term["term"], "preference": term["polarity"]}
-                                       for term in taste_context.get("scoped_concepts", [])
-                                       if term["domain"] == domain and term.get("direction_id", "") == fit.direction_id][:6],
             }
     if not material:
         return entries
@@ -573,7 +566,6 @@ def preprocess_batch(
             f"- 活跃跟踪专题清单：{'；'.join(branch_names) or '暂未指定'}\n"
             f"- 关注主题与深度底线(1-4)：{_json(taste_context.get('topics', []))}\n"
             f"- 明确偏好技术概念：{'、'.join(taste_context.get('preferred_concepts', [])) or '无'}\n"
-            f"- 排序时弱化的概念（单独命中不作为过滤依据）：{'、'.join(taste_context.get('suppressed_concepts', [])) or '无'}\n"
             f"- 优先保留准则：{'；'.join(taste_context.get('prefer_rules', [])) or '包含实测数据、边界或源码变更'}\n"
             f"- 自动降噪准则：{'；'.join(taste_context.get('suppress_rules', [])) or '无数据科普与常规构建流水线'}\n"
             f"- 当前追踪课题与探针：{'；'.join(taste_context.get('active_anchors', [])) or '无'}\n"

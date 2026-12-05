@@ -374,7 +374,7 @@ def _seed_cluster(
 
 
 def test_01_negative_learning_protected_set_and_zero_token_gate(tmp_path: Path) -> None:
-    """Test 1: 负向学习立即入 suppressed_concepts，0-Token 闸门拦截，保护集免于扣负分。"""
+    """单篇评价独立生效，共词证据影响排序，人工排除词进入关键词闸门。"""
     env = _make_env(tmp_path)
     _activate_profile(env, domains=["光互连"])
     env.settings.update_domain_prompts({"high_keywords": ["cpo"]})
@@ -389,7 +389,7 @@ def test_01_negative_learning_protected_set_and_zero_token_gate(tmp_path: Path) 
     cluster_id, _ = _seed_cluster(
         env,
         source_id=src["id"],
-        title="Hype Buzzword with CPO and 448G-SerDes",
+        title="Hype-Buzzword with CPO and 448G-SerDes",
         url="https://example-optical.org/posts/hype-1",
         excerpt="Empty hype announcement mentioning cpo and 448g-serdes without measurements.",
         domain="光互连",
@@ -401,39 +401,22 @@ def test_01_negative_learning_protected_set_and_zero_token_gate(tmp_path: Path) 
     assert fb["dismissed"] is True
 
     state = env.taste.current()
-    cw = state["concept_weights"]
-    # 非保护词立即负分并进入 suppressed_concepts
-    assert "hype-buzzword" in cw
-    assert cw["hype-buzzword"]["neg"] > 0
-    assert cw["hype-buzzword"]["score"] <= -0.18
+    assert not state["concept_weights"]
+    assert not state["sleep_learning"]["keyword_feedback"]
 
-    # high_keywords ("cpo") 与锁定分支 ("448g-serdes") 免疫负分惩罚
-    assert cw.get("cpo", {}).get("neg", 0.0) == 0.0
-    assert cw.get("448g-serdes", {}).get("neg", 0.0) == 0.0
-
-    ctx = env.taste.public_prompt_context()
-    assert "hype-buzzword" in ctx["suppressed_concepts"]
-    assert "cpo" not in ctx["suppressed_concepts"]
-    assert "448g-serdes" not in ctx["suppressed_concepts"]
-
-    # irrelevant 同样触发负向概念抑制且免疫保护集
     cluster2_id, _ = _seed_cluster(
         env,
         source_id=src["id"],
-        title="Clickbait Noise mentioning 448G-SerDes",
+        title="Hype-Buzzword mentioning 448G-SerDes",
         url="https://example-optical.org/posts/clickbait-2",
         excerpt="Pure clickbait noise without data.",
         domain="光互连",
-        concepts=["clickbait-noise", "448g-serdes"],
+        concepts=["hype-buzzword", "448g-serdes"],
         signal_type="trend",
     )
     env.briefing.submit_feedback(cluster2_id, verdict="irrelevant", reason="偏离主题")
-    ctx = env.taste.public_prompt_context()
-    assert "clickbait-noise" in ctx["suppressed_concepts"]
-    assert env.taste.current()["concept_weights"].get("448g-serdes", {}).get("neg", 0.0) == 0.0
+    assert not env.taste.current()["sleep_learning"]["keyword_feedback"]
 
-    # P1 新语义：单篇全局负票只影响排序（suppressed_concepts），不构成硬抑制；
-    # 需第二篇独立文章同词负票，重算后才形成方向作用域的 screening_suppressions 硬闸门。
     cluster3_id, _ = _seed_cluster(
         env,
         source_id=src["id"],
@@ -445,11 +428,20 @@ def test_01_negative_learning_protected_set_and_zero_token_gate(tmp_path: Path) 
         signal_type="trend",
     )
     env.briefing.submit_feedback(cluster3_id, verdict="irrelevant", reason="仍是空谈")
+    assert not env.taste.current()["sleep_learning"]["keyword_feedback"]
+    control_id, _ = _seed_cluster(
+        env, source_id=src["id"], title="448G-SerDes feasibility backed by lab data",
+        url="https://example-optical.org/posts/measured-serdes",
+        excerpt="Measured baseline and eye diagram under four voltage settings.",
+        domain="光互连", concepts=["448g-serdes"], signal_type="benchmark",
+    )
+    env.briefing.submit_feedback(control_id, verdict="high_value")
     state = env.taste.evolve_if_due(force=True, use_model=False)
-    suppressions = state.get("screening_suppressions") or []
-    assert any(s["term"] == "hype-buzzword" for s in suppressions)
+    evidence = next(row for row in state["sleep_learning"]["keyword_feedback"] if row["term"] == "hype-buzzword")
+    assert evidence["articles"] == 3 and evidence["comparison_articles"] == 1
+    assert evidence["weight"] < 0.0
+    assert not env.taste.screening_context()["hard_suppressions"]
 
-    # 0-Token 前置闸门拦截含被抑制词的新候选（低置信正交：正文与标题都命中即拦）
     prompt_cfg = env.settings.get_domain_prompts()["value"]
     rows = [
         {
@@ -476,8 +468,23 @@ def test_01_negative_learning_protected_set_and_zero_token_gate(tmp_path: Path) 
         taste_context=env.taste.screening_context(),
         use_model=False,
     )
+    # 负票证据不影响筛选：row0 未命中任何活跃专题/关注词（0-Token 降噪照常拦），
+    # row1 命中锁定分支方向照常入选——单篇负评只有排序惩罚，没有过滤效果。
     assert results[0].decision == "filtered"
-    assert "画像降噪" in results[0].reason
+    assert "未命中活跃专题" in results[0].reason
+    assert results[1].decision == "selected"
+    env.briefing.submit_feedback(cluster3_id, verdict="useful")
+    state = env.taste.current()
+    assert all(row["term"] != "hype-buzzword" for row in state["sleep_learning"]["keyword_feedback"])
+    env.taste.update_preferences(
+        revision=state["revision"], add_concepts=[{"term": "hype-buzzword", "polarity": "suppress"}],
+    )
+    results = preprocess_batch(
+        env.settings, rows, prompt_cfg, model_uid="", language="source",
+        taste_context=env.taste.screening_context(), use_model=False,
+    )
+    assert results[0].decision == "filtered"
+    assert "手动概念排除" in results[0].reason
     assert results[1].decision == "selected"
 
 
@@ -547,7 +554,7 @@ def test_02_orthogonal_depth_calibration_preserves_concepts_and_affinity(tmp_pat
 def test_03_explicit_reading_override_reverses_kept_to_vault(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Test 3: 候选先顺手 kept_to_vault (+0.6)，伴读评价为 no_value 后对称撤销原正分并写入负分。"""
+    """精读负评覆盖收藏产生的概念正分，并保留独立的信息形态反馈。"""
     import mica.knowledge.briefing as briefing_mod
 
     monkeypatch.setattr(
@@ -595,11 +602,7 @@ def test_03_explicit_reading_override_reverses_kept_to_vault(
     assert body["taste_revision"] is not None
 
     after_eval = env.taste.current()
-    entry = after_eval["concept_weights"]["speculative-decoding"]
-    # 原 pos=0.6 被对称撤销为 0.0，同时写入统一「没兴趣」负分 neg=1.0（P0 五态互斥：no_value 与 irrelevant 同权）
-    assert entry["pos"] == pytest.approx(0.0)
-    assert entry["neg"] == pytest.approx(1.0)
-    assert entry["score"] == pytest.approx(-0.333)
+    assert "speculative-decoding" not in after_eval["concept_weights"]
     assert after_eval["signal_type_weights"]["deep_dive"]["pos"] == pytest.approx(0.0)
     assert after_eval["signal_type_weights"]["deep_dive"]["neg"] == pytest.approx(0.6)
 
@@ -908,7 +911,7 @@ def test_06_restore_signal_idempotent_rollback(tmp_path: Path) -> None:
     fb = env.briefing.submit_feedback(cluster_id, verdict="irrelevant", reason="误触剔除")
     assert fb["dismissed"] is True
     mid_taste = env.taste.current()
-    assert mid_taste["concept_weights"]["thermo-optic-shifter"]["neg"] == pytest.approx(1.0)
+    assert "thermo-optic-shifter" not in mid_taste["concept_weights"]
 
     restored = env.briefing.restore_signal(cluster_id)
     assert restored["restored"] is True
@@ -1108,7 +1111,7 @@ def test_07_sleep_review_rules_protection_changelog_and_ack(tmp_path: Path) -> N
     assert changelog["to_revision"] == taste_rev
     assert len(changelog["reviewed_articles"]) >= 3
     assert "coherent-dsp" in changelog["concepts_added_prefer"]
-    assert "press-release-fluff" in changelog["concepts_added_suppress"]
+    assert "press-release-fluff" not in changelog["concepts_added_suppress"]
     assert any(r["text"] == "睡梦新条款：优先保留含实测眼图与功耗边界的报告" for r in changelog["rules_added"])
     assert "research.goodhost.org" in changelog["hosts_promoted"]
     assert "spam.noisyhost.org" in changelog["hosts_demoted"]
@@ -1200,9 +1203,11 @@ def test_08_30d_ledger_idempotent_recomputation(tmp_path: Path) -> None:
     sig2 = _snapshot_metrics(r2)
     sig3 = _snapshot_metrics(r3)
     assert sig1 == sig2 == sig3
-    # P0 五态互斥：c1 最新票 too_shallow 覆盖 high_value，概念不再获正分
-    assert sig1[1].get("paged-attention", {}).get("pos", 0.0) == pytest.approx(0.0)
-    assert sig1[1]["weekly-fluff"][1] > 0
+    # 投影 v2：阅读评价与筛选反馈都不写概念权重——high_value+too_shallow、no_value 单篇
+    # 均不落盘（不足 3 篇的负证据也不构成关键词惩罚），概念权重只来自工坊引用。
+    assert sig1[1].get("paged-attention", {}) == {}
+    assert sig1[1].get("weekly-fluff", {}) == {}
+    assert set(sig1[1]) == {"cpo", "link-budget"}
     # 工坊引用给予最高正权重
     assert sig1[1]["cpo"][0] == pytest.approx(2.0)
     assert sig1[1]["link-budget"][0] == pytest.approx(2.0)

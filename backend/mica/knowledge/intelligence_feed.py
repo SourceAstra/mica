@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 from .discovery_papers import _ARXIV_VERSION, arxiv_id, paper_state
-from .intelligence import BRIEF_READY_SQL
+from .intelligence import BRIEF_READY_SQL, LEGACY_TASTE_FILTER_SQL, SCREENING_FILTERED_SQL
 from .output_language import read_value as read_output_language
 from .usage import UsageStore, canonical_article_key
 from .workspace import WorkspaceError, WorkspaceStore
@@ -151,14 +151,16 @@ def _entries_sql(has_feedback_table: bool) -> str:
     WITH entries AS (
         SELECT c.id,c.source_id,c.title,c.url,c.published_at,c.seen_at,c.excerpt,c.excerpt_kind,
                s.title AS source_title,s.domain,s.adapter,
-               COALESCE(f.decision,'pending') AS status,f.reason,f.screened_at,f.model_uid,f.score_json,f.taste_revision,
+               CASE WHEN {LEGACY_TASTE_FILTER_SQL} THEN 'pending' ELSE COALESCE(f.decision,'pending') END AS status,
+               CASE WHEN {LEGACY_TASTE_FILTER_SQL} THEN '画像规则已更新，等待复筛' ELSE f.reason END AS reason,
+               f.screened_at,f.model_uid,f.score_json,f.taste_revision,
                CASE WHEN f.decision='selected' AND {BRIEF_READY_SQL} THEN f.brief_json END AS brief_json,
                a.attempts AS excerpt_attempts,a.next_attempt_at AS excerpt_retry_at,
                a.last_attempt_at AS excerpt_attempted_at,a.error AS excerpt_error,a.exhausted AS excerpt_exhausted,
                CASE
-                   WHEN f.decision='filtered' THEN 'filtered'
+                   WHEN {SCREENING_FILTERED_SQL} THEN 'filtered'
                    WHEN c.excerpt='' THEN 'needs_excerpt'
-                   WHEN {BRIEF_READY_SQL} THEN 'intelligence'
+                   WHEN f.decision='selected' AND {BRIEF_READY_SQL} THEN 'intelligence'
                    ELSE 'pending'
                END AS reader_view
         FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id
