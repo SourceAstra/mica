@@ -7,6 +7,12 @@ FRONTEND_DIST="$FRONTEND_DIR/build"
 BACKEND_DIR="$MICA_ROOT/backend"
 DIST_DIR="$MICA_ROOT/dist"
 
+# ./build.sh vX.Y.Z [target ...] —— 首参为版本号时先统一升级版本信息（三处副本+脚手架）再构建。
+if [[ "${1:-}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-._a-zA-Z0-9]*)$ ]]; then
+    "$MICA_ROOT/release_bump.sh" "$1"
+    shift
+fi
+
 TARGET="all"
 SKIP_FRONTEND=false
 OFFLINE=false
@@ -19,30 +25,32 @@ CYTHON_JOBS="${MICA_CYTHON_JOBS:-}"
 
 usage() {
     cat <<'EOF'
-用法: ./build.sh [all|linux|win32|macos] [--skip-frontend] [--offline] [--native] [--protect]
+用法: ./build.sh [all|linux|win32] [--skip-frontend] [--offline] [--native] [--protect]
 
 参数说明:
-  all              生成 linux / win32 / macos 三个平台的安装包（默认）
-  linux            仅生成 Linux 安装包 (.tar.gz)
-  win32            仅生成 Windows 安装包 (.zip 便携版 + Setup.exe 安装器，需本机有 makensis；
-                   内嵌 Python 运行时免装免网，无 makensis 时自动跳过安装器)
-  macos            仅生成 macOS 安装包 (.tar.gz，含 Mica.app)
+  all              生成 linux / win32 两个平台的安装程序（默认）
+  linux            仅生成 Linux 安装包 (.deb；Ubuntu/Deepin/UOS 等 deb 系发行版，
+                   内嵌 Python 运行时免装免网；数据目录 ~/.local/share/mica/.data 卸载保留)
+  win32            仅生成 Windows 安装程序 (Setup.exe，NSIS/LZMA；内嵌 Python 运行时免装免网，
+                   需本机 makensis，无则自动跳过安装器；随附发行资产形态的 Setup.zip + sha256)
   --skip-frontend  跳过前端构建，直接复用现有的 frontend/build
-  --offline        不尝试联网预下载 Python wheels（纯离线打包代码与前端产物）
+  --offline        仅 win32：不构建内嵌运行时（回退目标机 Python 3.12+ 模式）
   --native         若当前环境已安装 PyInstaller，额外构建当前宿主 OS 原生免 Python 应用
                    （PyInstaller 不支持交叉编译：Windows .exe 必须在 Windows 上
                     用 Git Bash 运行 ./build.sh --native 构建）
   --protect        使用 Cython 3+ 将后端核心 .py 编译为宿主平台原生二进制扩展（Windows .pyd /
-                   Linux & macOS .so）并移除对应 .py 源码；不支持跨 OS 编译（Windows .pyd
+                   Linux .so）并移除对应 .py 源码；不支持跨 OS 编译（Windows .pyd
                    需在 Windows 本机或 GitHub Actions windows-latest 上构建）；失败时中止构建，
                    绝不静默回退明文；也可通过 MICA_PROTECT=1 开启，MICA_CYTHON_JOBS 指定并行度
   -h, --help       显示本帮助信息
+
+macOS 不再受支持（如需恢复请回退历史版本）。
 EOF
 }
 
 for arg in "$@"; do
     case "$arg" in
-        all|linux|win32|macos) TARGET="$arg" ;;
+        all|linux|win32) TARGET="$arg" ;;
         --skip-frontend) SKIP_FRONTEND=true ;;
         --offline) OFFLINE=true ;;
         --native) NATIVE=true ;;
@@ -243,7 +251,7 @@ protect_backend_cython() {
 错误: Cython 编译保护失败，已中止构建（拒绝静默回退明文源码）。
 排查建议:
   1. Windows 下确认已安装 Microsoft C++ Build Tools (MSVC) 与 Python 3.12；
-  2. Linux 下确认已安装 gcc / python3-dev；macOS 下确认已安装 Xcode Command Line Tools；
+  2. Linux 下确认已安装 gcc / python3-dev；
   3. 确认已安装依赖: pip install --upgrade "cython>=3.0.11" setuptools wheel。
 EOF
         exit 1
@@ -292,12 +300,6 @@ download_wheels() {
         win32)
             pkgs+=("tzdata" "PyMuPDF<2")
             plat_args=(--platform win_amd64 --python-version 3.12 --only-binary=:all:)
-            ;;
-        linux)
-            plat_args=(--platform manylinux2014_x86_64 --python-version 3.12 --only-binary=:all:)
-            ;;
-        macos)
-            plat_args=(--platform macosx_11_0_arm64 --python-version 3.12 --only-binary=:all:)
             ;;
     esac
     printf '  -> 尝试预下载 %s wheels（失败将自动降级为目标机在线安装）...\n' "$platform_key"
@@ -739,260 +741,149 @@ TXT
     to_windows_text "$stage/说明.txt"
 }
 
-write_posix_ctl() {
-    local target_file="$1"
-    local default_data_expr="$2"
-    cat >"$target_file" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
+LINUX_EMBED_VERSION="3.12.16"
+LINUX_EMBED_TAG="20261201"
+LINUX_EMBED_CACHE="$DIST_DIR/.cache/python-${LINUX_EMBED_VERSION}-standalone-linux-x64.tar.gz"
+LINUX_EMBED_URL="https://github.com/astral-sh/python-build-standalone/releases/download/${LINUX_EMBED_TAG}/cpython-${LINUX_EMBED_VERSION}%2B${LINUX_EMBED_TAG}-x86_64-unknown-linux-gnu-install_only.tar.gz"
 
-APP_HOME="\${MICA_HOME:-\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd -P)}"
-DATA_DIR="\${MICA_DATA_DIR:-$default_data_expr}"
-FRONTEND_DIR="\${MICA_FRONTEND_DIR:-\$APP_HOME/app/frontend/build}"
-LOG_DIR="\$DATA_DIR/logs"
-PID_FILE="\$LOG_DIR/mica.pid"
-LOG_FILE="\$LOG_DIR/mica.log"
-PORT="\${MICA_PORT:-8961}"
-ACTION="\${1:-start}"
-
-if [[ "\${2:-}" =~ ^[1-9][0-9]{0,4}$ ]]; then
-    PORT="\$2"
-fi
-
-VENV_PY="\$APP_HOME/.venv/bin/python"
-if [[ ! -x "\$VENV_PY" ]]; then
-    VENV_PY="\$(command -v python3 || command -v python)"
-fi
-export PYTHONPATH="\$APP_HOME/app/backend\${PYTHONPATH:+:\$PYTHONPATH}"
-
-URL="http://127.0.0.1:\${PORT}"
-
-is_healthy() {
-    curl --noproxy '*' --max-time 2 -fsS "\$URL/api/v1/health" 2>/dev/null | grep -q '"app":"mica"'
-}
-
-open_browser() {
-    "\$VENV_PY" -m mica.browser "\$URL/" >/dev/null 2>&1 || true
-}
-
-stop_mica() {
-    if [[ -f "\$PID_FILE" ]]; then
-        local pid
-        pid="\$(cat "\$PID_FILE" 2>/dev/null || true)"
-        if [[ -n "\$pid" ]] && kill -0 "\$pid" 2>/dev/null; then
-            kill "\$pid" 2>/dev/null || true
-            for _ in \$(seq 1 15); do
-                kill -0 "\$pid" 2>/dev/null || break
-                sleep 1
-            done
-        fi
-        rm -f "\$PID_FILE"
-    fi
-}
-
-case "\$ACTION" in
-    status)
-        if is_healthy; then
-            curl --noproxy '*' --max-time 2 -fsS "\$URL/api/v1/health" && printf '\n'
-            exit 0
-        fi
-        printf 'Mica 未运行 (%s)\n' "\$URL" >&2
-        exit 1
-        ;;
-    stop)
-        stop_mica
-        printf 'Mica 已停止。\n'
-        ;;
-    open)
-        if is_healthy; then
-            open_browser
-            exit 0
-        fi
-        ;&
-    start)
-        if is_healthy; then
-            printf 'Mica 已在运行: %s/\n' "\$URL"
-            open_browser
-            exit 0
-        fi
-        mkdir -p "\$DATA_DIR" "\$LOG_DIR"
-        export MICA_DATA_DIR="\$DATA_DIR"
-        export MICA_FRONTEND_DIR="\$FRONTEND_DIR"
-        nohup "\$VENV_PY" -m mica --host 127.0.0.1 --port "\$PORT" --open >"\$LOG_FILE" 2>&1 &
-        echo \$! >"\$PID_FILE"
-        for _ in \$(seq 1 20); do
-            if is_healthy; then
-                printf 'Mica 已启动: %s/\n数据目录: %s\n日志文件: %s\n' "\$URL" "\$DATA_DIR" "\$LOG_FILE"
-                exit 0
-            fi
-            sleep 1
-        done
-        printf 'Mica 启动超时，请检查日志: %s\n' "\$LOG_FILE" >&2
-        tail -n 20 "\$LOG_FILE" >&2 || true
-        exit 1
-        ;;
-    *)
-        printf '用法: %s [start|stop|status|open] [PORT]\n' "\$0" >&2
-        exit 1
-        ;;
-esac
-EOF
-    chmod +x "$target_file"
-}
-
-write_linux_installer() {
+prepare_linux_runtime() {
+    # Linux 内嵌运行时：python-build-standalone + manylinux wheels 预装（对齐 prepare_win_runtime）。
     local stage="$1"
-    write_posix_ctl "$stage/mica.sh" '$APP_HOME/.data'
+    local runtime_root="$stage/runtime"
+    mkdir -p "$runtime_root" "$DIST_DIR/.cache"
 
-    cat >"$stage/install.sh" <<'SH'
+    local ok=false attempt
+    # ⚠️ 校验必须全列表（tar tzf >/dev/null）：不能 `tar|grep -q`——pipefail 下 tar 吃 SIGPIPE
+    # 非零退出会把有效缓存误判为损坏（rm 掉后重走慢速直连）。截断包全列表也会失败，天然防截断。
+    for attempt in 1 2 3; do
+        if [[ -f "$LINUX_EMBED_CACHE" ]] && tar tzf "$LINUX_EMBED_CACHE" >/dev/null 2>&1; then
+            ok=true
+            break
+        fi
+        rm -f "$LINUX_EMBED_CACHE"
+        printf '  -> 下载 python-build-standalone %s（约 65MB，走 gh-proxy 镜像，直连兜底）...\n' "$LINUX_EMBED_VERSION"
+        curl -sSL -m 240 -C - -o "$LINUX_EMBED_CACHE" \
+            "https://gh-proxy.com/${LINUX_EMBED_URL}" || \
+            curl -sSL -m 900 --retry 3 --retry-all-errors --retry-delay 3 -C - \
+            -o "$LINUX_EMBED_CACHE" "$LINUX_EMBED_URL" || true
+        if [[ -f "$LINUX_EMBED_CACHE" ]] && tar tzf "$LINUX_EMBED_CACHE" >/dev/null 2>&1; then
+            ok=true
+            break
+        fi
+        [[ "$attempt" == 3 ]] || sleep 3
+    done
+    if [[ "$ok" != true ]]; then
+        printf '  [错误] Linux 内嵌 Python 下载失败（连续 3 次）。\n' >&2
+        return 1
+    fi
+    tar -xzf "$LINUX_EMBED_CACHE" -C "$runtime_root"
+
+    printf '  -> 预装依赖到内嵌运行时（manylinux wheels）...\n'
+    ensure_build_pip
+    local sp="$runtime_root/python/lib/python3.12/site-packages"
+    ok=false
+    for attempt in 1 2 3; do
+        if "$PIP_BIN" -m pip install --no-compile --target "$sp" \
+            --timeout 60 --retries 5 \
+            --platform manylinux2014_x86_64 --python-version 3.12 --only-binary=:all: \
+            starlette uvicorn python-multipart httpx tzdata "beautifulsoup4[html5lib]" soupsieve lark-oapi "PyMuPDF<2"; then
+            ok=true
+            break
+        fi
+        printf '  [提示] 依赖预装第 %d 次失败，重试...\n' "$attempt"
+        sleep 3
+    done
+    if [[ "$ok" != true ]]; then
+        printf '  [错误] Linux 依赖预装失败。\n' >&2
+        return 1
+    fi
+    find "$sp" -type d \( -name "__pycache__" -o -name "tests" \) -prune -exec rm -rf {} + 2>/dev/null || true
+    printf '  -> Linux 内嵌运行时就绪（目标机免装 Python、安装免联网）。\n'
+}
+
+write_linux_deb_payload() {
+    # .deb 载荷：/opt/mica（app + 内嵌运行时）+ /usr/bin/mica + 桌面入口。
+    local stage="$1"
+    local debroot="$stage/debroot"
+    mkdir -p "$debroot/DEBIAN" "$debroot/opt/mica" "$debroot/usr/bin" "$debroot/usr/share/applications"
+
+    # app 与 runtime 归位到 /opt/mica
+    cp -R "$stage/app" "$debroot/opt/mica/app"
+    cp -R "$stage/opt/mica/runtime" "$debroot/opt/mica/runtime"
+    [[ -f "$MICA_ROOT/LICENSE" ]] && cp "$MICA_ROOT/LICENSE" "$debroot/opt/mica/LICENSE"
+    [[ -f "$MICA_ROOT/README.md" ]] && cp "$MICA_ROOT/README.md" "$debroot/opt/mica/README.md"
+
+    cat >"$debroot/opt/mica/mica.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-
-SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-PREFIX="${HOME}/.local/share/mica"
-BIN_DIR="${HOME}/.local/bin"
-
-for arg in "$@"; do
-    case "$arg" in
-        --prefix=*) PREFIX="${arg#*=}" ;;
-        --bin-dir=*) BIN_DIR="${arg#*=}" ;;
-        -h|--help)
-            printf '用法: ./install.sh [--prefix=DIR] [--bin-dir=DIR]\n'
-            exit 0
-            ;;
-    esac
-done
-
-PY="$(command -v python3 || command -v python || true)"
-if [[ -z "$PY" ]] || ! "$PY" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)'; then
-    printf '错误: 需要 Python 3.12 及以上版本。\n' >&2
-    exit 1
+APP_HOME="${MICA_HOME:-/opt/mica}"
+DATA_DIR="${MICA_DATA_DIR:-$HOME/.local/share/mica/.data}"
+export PYTHONPATH="$APP_HOME/app/backend${PYTHONPATH:+:$PYTHONPATH}"
+PY="$APP_HOME/runtime/python/bin/python3.12"
+if [[ ! -x "$PY" ]]; then
+    PY="$(command -v python3 || command -v python)"
 fi
-
-mkdir -p "$PREFIX" "$PREFIX/.data" "$BIN_DIR"
-rm -rf "$PREFIX/app"
-cp -R "$SRC_DIR/app" "$PREFIX/app"
-cp "$SRC_DIR/mica.sh" "$PREFIX/mica.sh"
-chmod +x "$PREFIX/mica.sh"
-[[ -f "$SRC_DIR/LICENSE" ]] && cp "$SRC_DIR/LICENSE" "$PREFIX/LICENSE"
-[[ -f "$SRC_DIR/README.md" ]] && cp "$SRC_DIR/README.md" "$PREFIX/README.md"
-
-if [[ ! -x "$PREFIX/.venv/bin/python" ]]; then
-    "$PY" -m venv "$PREFIX/.venv"
-fi
-
-if [[ -d "$SRC_DIR/wheels" ]]; then
-    "$PREFIX/.venv/bin/pip" install --no-index --find-links "$SRC_DIR/wheels" "$PREFIX/app/backend" || \
-        "$PREFIX/.venv/bin/pip" install "$PREFIX/app/backend"
-else
-    "$PREFIX/.venv/bin/pip" install "$PREFIX/app/backend"
-fi
-
-cat >"$BIN_DIR/mica" <<EOF
-#!/usr/bin/env bash
-export MICA_HOME="$PREFIX"
-exec "$PREFIX/mica.sh" "\$@"
+exec "$PY" -m mica "$@"
 EOF
-chmod +x "$BIN_DIR/mica"
+    chmod +x "$debroot/opt/mica/mica.sh"
 
-APP_MENU_DIR="${HOME}/.local/share/applications"
-mkdir -p "$APP_MENU_DIR"
-cat >"$APP_MENU_DIR/mica.desktop" <<EOF
+    cat >"$debroot/usr/bin/mica" <<'EOF'
+#!/usr/bin/env bash
+export MICA_HOME="/opt/mica"
+exec /opt/mica/mica.sh "$@"
+EOF
+    chmod +x "$debroot/usr/bin/mica"
+
+    cat >"$debroot/usr/share/applications/mica.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=Mica
 Comment=Personal AI Knowledge Workspace
-Exec=$BIN_DIR/mica open
+Exec=/usr/bin/mica --open
 Terminal=false
 Categories=Utility;Office;
 EOF
 
-printf 'Linux 安装完成！\n启动命令: %s/mica start\n数据目录: %s/.data\n' "$BIN_DIR" "$PREFIX"
-SH
-    chmod +x "$stage/install.sh"
+    cat >"$debroot/DEBIAN/control" <<EOF
+Package: mica
+Version: ${VERSION}
+Section: utils
+Priority: optional
+Architecture: amd64
+Maintainer: chris_huo <chris_huo@noreply.gitee.com>
+Homepage: https://github.com/SourceAstra/mica
+Description: 让知识主动到来，让知识创造价值——装在自己电脑上的个人 AI 智库
+ 全流程本地闭环：人设配源、降噪精读、证据创作、PPT 配图、公众号发布、睡梦巩固。
+ 内嵌 Python 运行时，免系统依赖、安装免联网；适用 Ubuntu/Deepin/UOS 等 deb 系发行版。
+ 数据目录在 ~/.local/share/mica/.data，卸载或升级均保留。
+ 微信交流：KeyholeView
+EOF
+
+    cat >"$debroot/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+chmod +x /opt/mica/mica.sh /opt/mica/runtime/python/bin/python3.12 2>/dev/null || true
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications 2>/dev/null || true
+fi
+echo "mica 安装完成：命令 mica（如 mica --open 启动并打开界面）；数据目录 ~/.local/share/mica/.data"
+EOF
+
+    cat >"$debroot/DEBIAN/prerm" <<'EOF'
+#!/bin/sh
+# 用户数据 ~/.local/share/mica/.data 不随卸载/升级删除。
+exit 0
+EOF
+    # dpkg-deb 要求维护者脚本权限位在 0555-0775
+    chmod 0755 "$debroot/DEBIAN/postinst" "$debroot/DEBIAN/prerm"
 }
 
-write_macos_installer() {
+build_linux_deb() {
     local stage="$1"
-    write_posix_ctl "$stage/mica.sh" '${HOME}/Library/Application Support/Mica/.data'
-
-    cat >"$stage/install.sh" <<'SH'
-#!/usr/bin/env bash
-set -euo pipefail
-
-SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-APP_BUNDLE="${HOME}/Applications/Mica.app"
-RESOURCES_DIR="$APP_BUNDLE/Contents/Resources"
-MACOS_DIR="$APP_BUNDLE/Contents/MacOS"
-DATA_DIR="${HOME}/Library/Application Support/Mica/.data"
-
-PY="$(command -v python3 || command -v python || true)"
-if [[ -z "$PY" ]] || ! "$PY" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)'; then
-    printf '错误: 需要 Python 3.12 及以上版本（推荐 brew install python@3.12）。\n' >&2
-    exit 1
-fi
-
-mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$DATA_DIR"
-rm -rf "$RESOURCES_DIR/app"
-cp -R "$SRC_DIR/app" "$RESOURCES_DIR/app"
-cp "$SRC_DIR/mica.sh" "$RESOURCES_DIR/mica.sh"
-chmod +x "$RESOURCES_DIR/mica.sh"
-[[ -f "$SRC_DIR/LICENSE" ]] && cp "$SRC_DIR/LICENSE" "$RESOURCES_DIR/LICENSE"
-[[ -f "$SRC_DIR/README.md" ]] && cp "$SRC_DIR/README.md" "$RESOURCES_DIR/README.md"
-
-if [[ ! -x "$RESOURCES_DIR/.venv/bin/python" ]]; then
-    "$PY" -m venv "$RESOURCES_DIR/.venv"
-fi
-
-if [[ -d "$SRC_DIR/wheels" ]]; then
-    "$RESOURCES_DIR/.venv/bin/pip" install --no-index --find-links "$SRC_DIR/wheels" "$RESOURCES_DIR/app/backend" || \
-        "$RESOURCES_DIR/.venv/bin/pip" install "$RESOURCES_DIR/app/backend"
-else
-    "$RESOURCES_DIR/.venv/bin/pip" install "$RESOURCES_DIR/app/backend"
-fi
-
-cat >"$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleName</key>
-  <string>Mica</string>
-  <key>CFBundleDisplayName</key>
-  <string>Mica</string>
-  <key>CFBundleIdentifier</key>
-  <string>io.sourceastra.mica</string>
-  <key>CFBundleVersion</key>
-  <string>1</string>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleExecutable</key>
-  <string>Mica</string>
-  <key>LSMinimumSystemVersion</key>
-  <string>12.0</string>
-</dict>
-</plist>
-PLIST
-
-cat >"$MACOS_DIR/Mica" <<EOF
-#!/usr/bin/env bash
-export MICA_HOME="$RESOURCES_DIR"
-export MICA_DATA_DIR="$DATA_DIR"
-exec "$RESOURCES_DIR/mica.sh" open
-EOF
-chmod +x "$MACOS_DIR/Mica"
-
-cat >"$MACOS_DIR/mica-ctl" <<EOF
-#!/usr/bin/env bash
-export MICA_HOME="$RESOURCES_DIR"
-export MICA_DATA_DIR="$DATA_DIR"
-exec "$RESOURCES_DIR/mica.sh" "\$@"
-EOF
-chmod +x "$MACOS_DIR/mica-ctl"
-
-printf 'macOS 应用安装完成！\n可在访达打开: %s\n数据目录: %s\n' "$APP_BUNDLE" "$DATA_DIR"
-SH
-    chmod +x "$stage/install.sh"
+    local out_deb="$DIST_DIR/mica_${VERSION}_amd64.deb"
+    dpkg-deb --build --root-owner-group "$stage/debroot" "$out_deb" >/dev/null
+    sha256sum "$out_deb" >"$out_deb.sha256"
+    printf '  -> 已生成 %s（%s）\n' "$out_deb" "$(du -h "$out_deb" | cut -f1)"
 }
 
 package_platform() {
@@ -1034,20 +925,36 @@ PY
             printf '  -> 已生成 %s\n' "$out_zip"
             sha256sum "$out_zip" >"$out_zip.sha256"
             build_win_installer "$stage_root" "$pkg_name"
+            # 发行资产形态：Setup.exe 外包一层 zip（含同名 sha256）
+            local setup_exe="$DIST_DIR/Mica-Setup-${VERSION}-x64.exe"
+            if [[ -f "$setup_exe" ]]; then
+                "$PYTHON_BIN" - "$setup_exe" <<'PY'
+import hashlib
+import sys
+import zipfile
+from pathlib import Path
+
+exe = Path(sys.argv[1])
+out = exe.with_suffix(".zip")
+with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as zf:
+    zf.write(exe)
+Path(str(out) + ".sha256").write_text(f"{hashlib.sha256(out.read_bytes()).hexdigest()}  {out.name}\n")
+print(f"  -> 已生成 {out}（发行资产形态）")
+PY
+            fi
             ;;
         linux)
-            write_linux_installer "$stage"
-            local out_tar="$DIST_DIR/${pkg_name}.tar.gz"
-            rm -f "$out_tar"
-            tar -C "$stage_root" -czf "$out_tar" "$pkg_name"
-            printf '  -> 已生成 %s\n' "$out_tar"
-            ;;
-        macos)
-            write_macos_installer "$stage"
-            local out_tar="$DIST_DIR/${pkg_name}.tar.gz"
-            rm -f "$out_tar"
-            tar -C "$stage_root" -czf "$out_tar" "$pkg_name"
-            printf '  -> 已生成 %s\n' "$out_tar"
+            if [[ "$OFFLINE" == true ]]; then
+                printf '  [错误] linux .deb 为内嵌运行时形态，不支持 --offline。\n' >&2
+                rm -rf "$stage_root"
+                return 1
+            fi
+            if ! prepare_linux_runtime "$stage/opt/mica"; then
+                rm -rf "$stage_root"
+                return 1
+            fi
+            write_linux_deb_payload "$stage"
+            build_linux_deb "$stage"
             ;;
     esac
 
@@ -1102,9 +1009,8 @@ case "$TARGET" in
     all)
         package_platform linux
         package_platform win32
-        package_platform macos
         ;;
-    linux|win32|macos)
+    linux|win32)
         package_platform "$TARGET"
         ;;
 esac

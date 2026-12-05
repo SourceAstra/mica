@@ -3,7 +3,22 @@
 > 仓库拓扑：`origin` = SourceAstra/mica-dev（私有全源码仓）｜`public` = SourceAstra/mica（公开发行快照仓）｜`gitee` = chris_huo/mica（国内镜像）
 > 一键脚本：`build.sh`（构建+版本钩子）、`release_bump.sh`（版本信息统一升级）、`publish.sh`（快照+双仓+双 Release）
 
+
+
 ## 标准发版顺序（以 v0.1.3 为例）
+
+```bash
+# 1. 你手动点构建（版本号一带，版本信息+说明草稿全自动）
+./build.sh v0.1.3
+
+# 2. 叫我润色发布说明并发布（一句话）
+#    我只改一个文件：docs/releases/v0.1.3.md（草稿已按提交历史自动生成）
+./release_sync.sh v0.1.3   # 我来跑：CHANGELOG 和关于页更新卡自动派生
+
+# 3. 我提交+push+打 tag，然后
+./publish.sh v0.1.3
+
+```
 
 ### 第 1 步 · 发版准备（内容）
 
