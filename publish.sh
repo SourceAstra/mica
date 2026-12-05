@@ -152,17 +152,49 @@ PY
 push_branch() {
     # 快照时间线=可整体重建的独立根历史，两仓 master 由本脚本独家管理，用 --force 属预期操作。
     local remote="$1" refspec="${2:-public-dist:master}"
-    git -C "$WORKTREE" push --force "$remote" "$refspec" 2>&1 | grep -vE "^remote:|To |new branch|up to date|Everything|forced-update|^ \* " || true
+    git -C "$MICA_ROOT" push --force "$remote" "$refspec" 2>&1 | grep -vE "^remote:|To |new branch|up to date|Everything|forced-update|^ \* " || true
+}
+
+# Gitee 专用分支：public-dist + 一层「国内镜像说明」README 提交（GitHub 的 README 保持原样）。
+# 用 plumbing 组树，不动工作树、不切分支；树无变化时复用已有分支提交（幂等）。
+build_gitee_branch() {
+    local tmp_index tmp_readme base_tree readme_blob new_tree new_commit
+    tmp_index="$(mktemp "${TMPDIR:-/tmp}/mica-gitee-index.XXXXXX")"
+    tmp_readme="$(mktemp "${TMPDIR:-/tmp}/mica-gitee-readme.XXXXXX")"
+    {
+        cat <<'EOF'
+> **🇨🇳 Gitee 国内镜像**：本仓库是 Mica 的国内镜像仓，主要用于**安装包直连下载**（页面右侧 Releases）。
+> 项目主页与开源代码（前端等）在 GitHub 主仓：**https://github.com/SourceAstra/mica**，Issues / 源码浏览请移步主仓。
+> 后端以编译形态随安装包分发（GitHub 与 Gitee 两端一致），许可详见下方「许可协议」。
+
+---
+
+EOF
+        cat "$WORKTREE/README.md"
+    } >"$tmp_readme"
+    base_tree="$(git -C "$MICA_ROOT" rev-parse "public-dist^{tree}")"
+    readme_blob="$(GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" hash-object -w "$tmp_readme")"
+    GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" read-tree "$base_tree"
+    GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" update-index --cacheinfo 100644,"$readme_blob",README.md
+    new_tree="$(GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" write-tree)"
+    rm -f "$tmp_index" "$tmp_readme"
+    if [[ "$(git -C "$MICA_ROOT" rev-parse --verify -q gitee-dist^{tree} 2>/dev/null || true)" == "$new_tree" ]]; then
+        printf 'Gitee 分支已是最新（镜像说明就绪）。\n'
+        return 0
+    fi
+    new_commit="$(git -C "$MICA_ROOT" commit-tree "$new_tree" -p "$(git -C "$MICA_ROOT" rev-parse public-dist)" -m "docs: gitee mirror notice — project home and sources on GitHub")"
+    git -C "$MICA_ROOT" update-ref refs/heads/gitee-dist "$new_commit"
+    printf '已构建 Gitee 分支（镜像说明 README）: %s\n' "${new_commit:0:8}"
 }
 
 push_tag() {
     # ⚠️ 绝不推送本地 refs/tags/$tag：本地 tag 与私有开发仓共享（worktree 同 refs），
     # 指向的是含全部后端源码的私有历史——推上公开仓等于泄露源码。
-    # 只把快照分支 HEAD 推成远端轻量 tag；GitHub 侧的 Release tag 由 gh release --target master 管理，勿在此推。
+    # Gitee 侧把 gitee-dist 分支尖推成远端轻量 tag；GitHub 侧由 gh release --target master 管理，勿在此推。
     local remote="$1" tag="$2"
     [[ "$remote" == "$GITEE_REMOTE_NAME" ]] || { printf '（跳过 %s 的 tag 推送：GitHub tag 由 gh release 管理）\n' "$remote"; return 0; }
-    git -C "$WORKTREE" push "$remote" ":refs/tags/$tag" 2>/dev/null || true
-    git -C "$WORKTREE" push "$remote" "HEAD:refs/tags/$tag" 2>&1 | tail -1
+    git -C "$MICA_ROOT" push "$remote" ":refs/tags/$tag" 2>/dev/null || true
+    git -C "$MICA_ROOT" push "$remote" "refs/heads/gitee-dist:refs/tags/$tag" 2>&1 | tail -1
 }
 
 github_release() {
@@ -233,9 +265,10 @@ ensure_remotes
 
 if [[ "$REPUSH_ONLY" == true ]]; then
     [[ -e "$WORKTREE/.git" ]] || { printf '错误: 快照工作树不存在（先跑一次完整发布）\n' >&2; exit 1; }
+    build_gitee_branch
     printf '==> 重推现有快照到两仓...\n'
     push_branch "$PUBLIC_REMOTE_NAME"
-    push_branch "$GITEE_REMOTE_NAME"
+    push_branch "$GITEE_REMOTE_NAME" "gitee-dist:master"
     [[ -z "$TAG" ]] || push_tag "$GITEE_REMOTE_NAME" "$TAG"
     printf '重推完成。\n'
     exit 0
@@ -263,11 +296,12 @@ if ! git -C "$WORKTREE" diff --cached --quiet; then
     printf '已写入 latest.json（version=%s）\n' "$VERSION"
 fi
 
-# ---- 4. 推送双仓 ----
+# ---- 4. 推送双仓（Gitee 走带镜像说明的专用分支） ----
 printf '==> 推送 GitHub（%s）...\n' "$PUBLIC_REMOTE_NAME"
 push_branch "$PUBLIC_REMOTE_NAME"
+build_gitee_branch
 printf '==> 推送 Gitee（%s）...\n' "$GITEE_REMOTE_NAME"
-push_branch "$GITEE_REMOTE_NAME"
+push_branch "$GITEE_REMOTE_NAME" "gitee-dist:master"
 if [[ -n "$TAG" ]]; then
     push_tag "$GITEE_REMOTE_NAME" "$TAG"   # GitHub 的 tag/Release 由 gh release --target master 负责
 fi
