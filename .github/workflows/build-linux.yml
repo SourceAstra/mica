@@ -27,6 +27,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 后端编译缓存：key=backend/*.py 内容哈希 + 架构。精确匹配才命中（绝不部分命中——
+      # 旧缓存里的 .so 会让改过的模块被错误跳过）；未命中全量重编并在任务结束时保存。
+      - name: Backend source fingerprint
+        id: backend-hash
+        run: |
+          echo "hash=$(find backend/mica -name '*.py' -type f | sort | xargs sha256sum | awk '{print $1}' | sha256sum | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache compiled backend
+        uses: actions/cache@v4
+        with:
+          path: .backend-prebuilt
+          key: mica-backend-linux-${{ matrix.arch }}-py312-${{ steps.backend-hash.outputs.hash }}
+
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
         with:
@@ -46,6 +59,8 @@ jobs:
       - name: Build Linux .deb
         env:
           MICA_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+          MICA_BACKEND_PREBUILT: ${{ github.workspace }}/.backend-prebuilt
+          MICA_BACKEND_CACHE_OUT: ${{ github.workspace }}/.backend-prebuilt
         run: bash ./build.sh linux --protect
 
       - name: Verify Cython-protected .deb

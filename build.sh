@@ -245,6 +245,15 @@ protect_backend_cython() {
     if [[ -n "$CYTHON_JOBS" ]]; then
         cmd+=(--jobs "$CYTHON_JOBS")
     fi
+    # CI 编译缓存：backend 源码未变时复用预编译产物（MICA_BACKEND_PREBUILT 由工作流的
+    # actions/cache 按 backend/*.py 内容哈希注入），本次结果回写 MICA_BACKEND_CACHE_OUT 供下次复用。
+    if [[ -n "${MICA_BACKEND_PREBUILT:-}" && -d "$MICA_BACKEND_PREBUILT" ]]; then
+        cmd+=(--prebuilt "$MICA_BACKEND_PREBUILT")
+    fi
+    if [[ -n "${MICA_BACKEND_CACHE_OUT:-}" ]]; then
+        mkdir -p "$MICA_BACKEND_CACHE_OUT"
+        cmd+=(--cache-out "$MICA_BACKEND_CACHE_OUT")
+    fi
     printf '  -> 使用 Cython 编译保护后端核心模块（宿主=%s）...\n' "$(detect_host_os)"
     if ! "${cmd[@]}"; then
         cat >&2 <<'EOF'

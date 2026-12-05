@@ -71,7 +71,13 @@ def _copy_clean_pkg(src_pkg: Path, work_pkg: Path) -> None:
             shutil.copy2(src_file, dst_file)
 
 
-def _compile_in_sandbox(work_dir: Path, jobs: int) -> list[str]:
+def _native_exists(base: Path, stem: str) -> bool:
+    """base/stem.<abi-tag>.<ext> 形式的编译产物是否已存在。"""
+    ext = _native_ext()
+    return any(base.glob(f"{stem}.*.{ext}")) or (base / f"{stem}.{ext}").is_file()
+
+
+def _compile_in_sandbox(work_dir: Path, jobs: int, prebuilt_dir: Path | None) -> tuple[list[str], list[str]]:
     from Cython.Build import cythonize  # type: ignore[import-not-found]
     from setuptools import Distribution, Extension
     from setuptools.command.build_ext import build_ext
@@ -79,18 +85,34 @@ def _compile_in_sandbox(work_dir: Path, jobs: int) -> list[str]:
     work_pkg = work_dir / "mica"
     extensions: list[Extension] = []
     compiled_rel_stems: list[str] = []
+    all_rel_stems: list[str] = []
+    reused = 0
+
+    if prebuilt_dir is not None and prebuilt_dir.is_dir():
+        # 预编译缓存按包内相对路径镜像：先整体拷入沙盒（含白名单入口与静态资产，
+        # 随后会被源码副本覆盖同名 .py），命中缓存的模块直接跳过 Cython。
+        shutil.copytree(prebuilt_dir, work_pkg, dirs_exist_ok=True)
 
     for py_file in sorted(work_pkg.rglob("*.py")):
         rel_posix = py_file.relative_to(work_pkg).as_posix()
         if _is_whitelisted_py(rel_posix):
             continue
         rel_no_ext = rel_posix[:-3]
+        all_rel_stems.append(rel_no_ext)
+        if prebuilt_dir is not None and _native_exists(work_pkg, rel_no_ext):
+            reused += 1
+            continue
         mod_name = "mica." + rel_no_ext.replace("/", ".")
         extensions.append(Extension(mod_name, [f"mica/{rel_posix}"]))
         compiled_rel_stems.append(rel_no_ext)
 
-    if not extensions:
+    total = reused + len(compiled_rel_stems)
+    if not total:
         raise SystemExit(f"错误: 在 {work_pkg} 中未发现可编译的 Python 模块。")
+    if reused and not compiled_rel_stems:
+        print(f"后端源码无变化：全部 {reused} 个模块复用预编译产物。")
+    elif reused:
+        print(f"增量编译：复用 {reused} 个，重编 {len(compiled_rel_stems)} 个模块。")
 
     old_cwd = Path.cwd()
     try:
@@ -125,7 +147,8 @@ def _compile_in_sandbox(work_dir: Path, jobs: int) -> list[str]:
     finally:
         os.chdir(old_cwd)
 
-    return compiled_rel_stems
+    # 返回（本次重编, 全部模块）：校验与缓存输出都要覆盖预编译复用的模块。
+    return compiled_rel_stems, all_rel_stems
 
 
 def _assemble_and_verify(
@@ -217,6 +240,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--src", required=True, help="源 backend 目录（含 pyproject.toml 与 mica/）")
     parser.add_argument("--dst", required=True, help="输出目标 app/backend 目录")
     parser.add_argument("--jobs", type=int, default=(os.cpu_count() or 2), help="并行编译任务数")
+    parser.add_argument(
+        "--prebuilt",
+        default="",
+        help="预编译缓存目录（按包内相对路径镜像）：命中缓存的模块跳过 Cython，直接复用产物",
+    )
+    parser.add_argument(
+        "--cache-out",
+        default="",
+        help="构建完成后把编译产物树镜像到该目录（供下一次构建作为 --prebuilt 缓存）",
+    )
     args = parser.parse_args(argv)
 
     _ensure_prereqs()
@@ -226,16 +259,27 @@ def main(argv: list[str] | None = None) -> int:
     if not src_pkg.is_dir():
         raise SystemExit(f"错误: 找不到源码包目录: {src_pkg}")
     dst_dir = Path(args.dst).resolve()
+    prebuilt_dir = Path(args.prebuilt).resolve() if args.prebuilt else None
+    cache_out = Path(args.cache_out).resolve() if args.cache_out else None
     jobs = max(1, int(args.jobs))
 
     with tempfile.TemporaryDirectory(prefix="mica-cython-") as tmp:
         work_dir = Path(tmp)
         work_pkg = work_dir / "mica"
         _copy_clean_pkg(src_pkg, work_pkg)
-        compiled_stems = _compile_in_sandbox(work_dir, jobs=jobs)
-        _assemble_and_verify(src_dir, work_pkg, dst_dir, compiled_stems)
+        compiled_stems, all_stems = _compile_in_sandbox(
+            work_dir, jobs=jobs, prebuilt_dir=prebuilt_dir
+        )
+        # 校验覆盖全部模块：预编译复用的与本次重编的一视同仁（.py 必须消失、二进制必须在）。
+        _assemble_and_verify(src_dir, work_pkg, dst_dir, all_stems)
+        if cache_out is not None:
+            # 镜像语义（先清后拷）：缓存里不得残留已删除模块的旧产物。
+            if cache_out.exists():
+                shutil.rmtree(cache_out)
+            shutil.copytree(dst_dir / "mica", cache_out)
         print(
-            f"Cython 编译与产物校验完成：共生成 {len(compiled_stems)} 个 *.{_native_ext()} 原生模块 -> {dst_dir}"
+            f"Cython 编译与产物校验完成：本次重编 {len(compiled_stems)} 个（共 {len(all_stems)} 个）"
+            f"*.{_native_ext()} 原生模块 -> {dst_dir}"
         )
     return 0
 
