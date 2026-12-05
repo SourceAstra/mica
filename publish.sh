@@ -72,8 +72,9 @@ PY
 }
 
 push_branch() {
+    # 快照时间线=可整体重建的独立根历史，两仓 master 由本脚本独家管理，用 --force 属预期操作。
     local remote="$1" refspec="${2:-public-dist:master}"
-    git -C "$WORKTREE" push "$remote" "$refspec" 2>&1 | grep -vE "^remote:|To |new branch|up to date|Everything" || true
+    git -C "$WORKTREE" push --force "$remote" "$refspec" 2>&1 | grep -vE "^remote:|To |new branch|up to date|Everything|forced-update|^ \* " || true
 }
 
 push_tag() {
@@ -89,7 +90,7 @@ push_tag() {
 ensure_remotes
 
 if [[ "$REPUSH_ONLY" == true ]]; then
-    [[ -d "$WORKTREE/.git" ]] || { printf '错误: 快照工作树不存在（先跑一次完整发布）\n' >&2; exit 1; }
+    [[ -e "$WORKTREE/.git" ]] || { printf '错误: 快照工作树不存在（先跑一次完整发布）\n' >&2; exit 1; }
     printf '==> 重推现有快照到两仓...\n'
     push_branch "$PUBLIC_REMOTE_NAME"
     push_branch "$GITEE_REMOTE_NAME"

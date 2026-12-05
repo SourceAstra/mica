@@ -58,6 +58,7 @@ rm -rf \
     "$EXPORT_DIR/.github" \
     "$EXPORT_DIR/deploy.sh" \
     "$EXPORT_DIR/publish_public.sh" \
+    "$EXPORT_DIR/publish.sh" \
     "$EXPORT_DIR/backend/tests" \
     "$EXPORT_DIR/backend/build_cython.py" \
     "$EXPORT_DIR/backend/mica"
@@ -98,7 +99,7 @@ STRAY_TOML="$(find "$EXPORT_DIR/backend/mica" -name '*.toml' 2>/dev/null || true
 if [[ -n "$STRAY_TOML" ]]; then
     printf '防呆失败: backend/mica 下出现 .toml（提示词/目录资产不得出仓，pyproject.toml 除外）:\n%s\n' "$STRAY_TOML" >&2; FAIL=1
 fi
-for banned in build_cython.py tests .github deploy.sh publish_public.sh; do
+for banned in build_cython.py tests .github deploy.sh publish_public.sh publish.sh; do
     if [[ -e "$EXPORT_DIR/$banned" ]]; then
         printf '防呆失败: 公开树不应包含 %s\n' "$banned" >&2; FAIL=1
     fi
@@ -142,11 +143,12 @@ git -C "$WORKTREE" add -A
 if git -C "$WORKTREE" diff --cached --quiet; then
     printf '快照与上次发布无差异，无需提交。\n'
 else
-    # 防呆：快照提交必须真的包含原生二进制（曾因继承开发仓的 *.pyd 忽略规则而全部漏交）。
-    STAGED_NATIVE="$(git -C "$WORKTREE" diff --cached --name-only | grep -cE '\.(pyd|so)$' || true)"
+    # 防呆：快照必须真的包含原生二进制（曾因继承开发仓的 *.pyd 忽略规则而全部漏交）。
+    # 查「已跟踪」而非「本次新暂存」——增量快照里二进制早已在库，暂存区只有元数据小改。
+    TRACKED_NATIVE="$(git -C "$WORKTREE" ls-files backend | grep -cE '\.(pyd|so)$' || true)"
     TOTAL_NATIVE="$(find "$EXPORT_DIR/backend" \( -name '*.pyd' -o -name '*.so' \) | wc -l)"
-    if [[ "$TOTAL_NATIVE" -gt 0 && "$STAGED_NATIVE" -lt "$TOTAL_NATIVE" ]]; then
-        printf '防呆失败: 暂存区只含 %s/%s 个原生二进制（多半是忽略规则又把产物挡了）\n' "$STAGED_NATIVE" "$TOTAL_NATIVE" >&2
+    if [[ "$TOTAL_NATIVE" -gt 0 && "$TRACKED_NATIVE" -lt "$TOTAL_NATIVE" ]]; then
+        printf '防呆失败: 快照只跟踪 %s/%s 个原生二进制（多半是忽略规则又把产物挡了）\n' "$TRACKED_NATIVE" "$TOTAL_NATIVE" >&2
         exit 1
     fi
     SNAP_MSG="dist: public snapshot of ${TAG:-$(git -C "$MICA_ROOT" describe --tags --always HEAD)}"
