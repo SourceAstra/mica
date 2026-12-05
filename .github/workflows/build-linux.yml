@@ -1,0 +1,72 @@
+name: Build Linux .deb (Cython Protected)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      # Linux 构建机直接跑 bash 中文输出无碍；显式 UTF-8 防 JSON/日志歧义。
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Python 3.12.10
+        id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.10"
+
+      - name: Install Cython build dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel "cython>=3.0.11"
+
+      - name: Build Linux .deb
+        env:
+          MICA_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: bash ./build.sh linux --protect
+
+      - name: Verify Cython-protected .deb
+        run: |
+          set -euo pipefail
+          deb_file="$(ls -1 dist/mica_*_*.deb | head -n1)"
+          test -s "$deb_file"
+          stage_verify="$(mktemp -d)"
+          trap 'rm -rf "$stage_verify"' EXIT
+          dpkg-deb -x "$deb_file" "$stage_verify"
+          py="$stage_verify/opt/mica/runtime/python/bin/python3.12"
+          test -x "$py"
+          taste_py="$stage_verify/opt/mica/app/backend/mica/knowledge/taste.py"
+          if [ -e "$taste_py" ]; then
+            echo "明文源码未剔除: $taste_py" >&2
+            exit 1
+          fi
+          ls "$stage_verify"/opt/mica/app/backend/mica/knowledge/taste*.so >/dev/null
+          PYTHONPATH="$stage_verify/opt/mica/app/backend" "$py" -c "import mica, mica.main; print('deb import ok', mica.__version__)"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mica-linux-${{ matrix.arch }}-${{ github.ref_name }}
+          path: |
+            dist/mica_*_*.deb
+            dist/mica_*_*.deb.sha256
+          if-no-files-found: error

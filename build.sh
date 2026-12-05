@@ -751,8 +751,17 @@ TXT
 
 LINUX_EMBED_VERSION="3.12.16"
 LINUX_EMBED_TAG="20261201"
-LINUX_EMBED_CACHE="$DIST_DIR/.cache/python-${LINUX_EMBED_VERSION}-standalone-linux-x64.tar.gz"
-LINUX_EMBED_URL="https://github.com/astral-sh/python-build-standalone/releases/download/${LINUX_EMBED_TAG}/cpython-${LINUX_EMBED_VERSION}%2B${LINUX_EMBED_TAG}-x86_64-unknown-linux-gnu-install_only.tar.gz"
+# Linux 架构自适应：构建机是什么架构就出什么包（Cython 与二进制不可交叉编译）。
+# x86_64→amd64（deb 命名沿用 Debian 惯例；与 x64/x86_64 是同一架构，Intel 全兼容），aarch64→arm64（信创麒麟/UOS 常见）。
+LINUX_UNAME="$(uname -m)"
+case "$LINUX_UNAME" in
+    x86_64)          LINUX_ARCH="amd64" ;;
+    aarch64|arm64)   LINUX_UNAME="aarch64"; LINUX_ARCH="arm64" ;;
+    *)               LINUX_ARCH="" ;;
+esac
+LINUX_EMBED_CACHE="$DIST_DIR/.cache/python-${LINUX_EMBED_VERSION}-standalone-linux-${LINUX_UNAME}.tar.gz"
+LINUX_EMBED_URL="https://github.com/astral-sh/python-build-standalone/releases/download/${LINUX_EMBED_TAG}/cpython-${LINUX_EMBED_VERSION}%2B${LINUX_EMBED_TAG}-${LINUX_UNAME}-unknown-linux-gnu-install_only.tar.gz"
+LINUX_WHEEL_PLATFORM="manylinux2014_${LINUX_UNAME}"
 
 prepare_linux_runtime() {
     # Linux 内嵌运行时：python-build-standalone + manylinux wheels 预装（对齐 prepare_win_runtime）。
@@ -793,7 +802,7 @@ prepare_linux_runtime() {
     for attempt in 1 2 3; do
         if "$PIP_BIN" -m pip install --no-compile --target "$sp" \
             --timeout 60 --retries 5 \
-            --platform manylinux2014_x86_64 --python-version 3.12 --only-binary=:all: \
+            --platform "$LINUX_WHEEL_PLATFORM" --python-version 3.12 --only-binary=:all: \
             starlette uvicorn python-multipart httpx tzdata "beautifulsoup4[html5lib]" soupsieve lark-oapi "PyMuPDF<2"; then
             ok=true
             break
@@ -806,6 +815,27 @@ prepare_linux_runtime() {
         return 1
     fi
     find "$sp" -type d \( -name "__pycache__" -o -name "tests" \) -prune -exec rm -rf {} + 2>/dev/null || true
+
+    # 瘦身：PBS 全量 CPython 裁成「只跑 mica」的最小集（对齐 win32 内嵌包的最小哲学）。
+    # 实测未瘦身 352MB：python3.12 二进制 66MB + libpython3.12.so 114MB（都带调试符号未 strip）、
+    # pip 及其 vendor、tkinter/tcl/tk 全家、idle/lib2to3/ensurepip/pydoc/unittest 等开发件。
+    local py_root="$runtime_root/python"
+    rm -rf "$py_root/lib/python3.12/site-packages/pip" \
+           "$py_root/lib/python3.12/idlelib" "$py_root/lib/python3.12/tkinter" \
+           "$py_root/lib/python3.12/turtledemo" "$py_root/lib/python3.12/lib2to3" \
+           "$py_root/lib/python3.12/ensurepip" "$py_root/lib/python3.12/pydoc_data" \
+           "$py_root/lib/python3.12/unittest" "$py_root/lib/python3.12"/config-* \
+           "$py_root/lib/tcl9.0" "$py_root/lib/tk9.0" "$py_root/lib/tcl9" \
+           "$py_root/lib"/libtcl* "$py_root/lib"/libtk* "$py_root/lib"/thread3* \
+           "$py_root/lib"/pkgconfig "$py_root/lib"/libpython3.12.a \
+           "$py_root/include" "$py_root/share" 2>/dev/null || true
+    rm -f "$py_root/bin"/pip* "$py_root/bin"/idle* "$py_root/bin"/pydoc* \
+          "$py_root/bin"/2to3* "$py_root/bin"/python3.12-config* 2>/dev/null || true
+    if command -v strip >/dev/null 2>&1; then
+        find "$py_root" -type f \( -name "python3.12" -o -name "*.so" -o -name "*.so.*" \) -print0 |
+            xargs -0 -r strip --strip-unneeded 2>/dev/null || true
+        printf '  -> 已剥离运行时二进制调试符号并剔除 GUI/开发组件。\n'
+    fi
     printf '  -> Linux 内嵌运行时就绪（目标机免装 Python、安装免联网）。\n'
 }
 
@@ -857,7 +887,7 @@ Package: mica
 Version: ${VERSION}
 Section: utils
 Priority: optional
-Architecture: amd64
+Architecture: ${LINUX_ARCH}
 Maintainer: chris_huo <chris_huo@noreply.gitee.com>
 Homepage: https://github.com/SourceAstra/mica
 Description: 让知识主动到来，让知识创造价值——装在自己电脑上的个人 AI 智库
@@ -888,7 +918,11 @@ EOF
 
 build_linux_deb() {
     local stage="$1"
-    local out_deb="$DIST_DIR/mica_${VERSION}_amd64.deb"
+    if [[ -z "$LINUX_ARCH" ]]; then
+        printf '错误: 不支持的 Linux 架构: %s（仅支持 x86_64/amd64 与 aarch64/arm64）\n' "$LINUX_UNAME" >&2
+        return 1
+    fi
+    local out_deb="$DIST_DIR/mica_${VERSION}_${LINUX_ARCH}.deb"
     dpkg-deb --build --root-owner-group "$stage/debroot" "$out_deb" >/dev/null
     sha256sum "$out_deb" >"$out_deb.sha256"
     printf '  -> 已生成 %s（%s）\n' "$out_deb" "$(du -h "$out_deb" | cut -f1)"
