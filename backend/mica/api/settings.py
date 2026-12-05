@@ -25,7 +25,7 @@ ABOUT_META = {
     "wechat": "KeyholeView",
     "project_url": "https://github.com/SourceAstra/mica",
     "gitee_url": "https://gitee.com/chris_huo/mica",
-    "license": "MIT（前端与脚本）／后端专有",
+    "license": "MIT",
 }
 
 # 关于页「更新说明」：与 CHANGELOG.md 的当期小节保持一致（发新版本时同步改这两处）。
@@ -46,7 +46,7 @@ RELEASE_NOTES = {
             "title": "关于页与更新说明",
             "items": [
                 "新增「关于」页：版本信息、检查更新（仅提醒不自动安装）、GitHub Star 引导与本页更新说明",
-                "许可调整：前端与脚本以 MIT 开放；后端以编译形态随发行版分发（专有）",
+                "许可调整：Mica 100% 开源，全仓库（含后端源码）以 MIT 许可证发布",
             ],
         },
         {

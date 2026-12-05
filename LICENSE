@@ -24,16 +24,9 @@ SOFTWARE.
 
 Scope note / 许可范围说明
 
-The MIT license above applies to the open-source portions of this repository:
-the frontend source (frontend/), build and packaging scripts, and documentation.
+The MIT license above applies to the ENTIRE repository: the backend source
+(backend/), the frontend source (frontend/), build and packaging scripts, and
+documentation.
 
-The compiled backend runtime (backend/ — native extension modules distributed as
-.so / .pyd binaries inside official Mica releases) is proprietary software:
-Copyright (c) 2026 何志川 (SourceAstra), all rights reserved. It is licensed to
-you solely as part of an official Mica distribution, for use within Mica.
-Reverse engineering, redistribution, or use outside Mica is not permitted.
-
-上方 MIT 许可证仅覆盖本仓库的开源部分：前端源码（frontend/）、构建与打包脚本及文档。
-backend/ 目录下的后端编译产物（官方 Mica 发行版内以 .so / .pyd 原生扩展分发的二进制）
-为专有软件，版权归 何志川 (SourceAstra) 所有：仅随官方 Mica 发行版整体授权使用，
-禁止反向工程、单独再分发或在 Mica 之外使用。
+上方 MIT 许可证覆盖本仓库全部内容：后端源码（backend/）、前端源码（frontend/）、
+构建与打包脚本及文档——Mica 是 100% 开源软件。

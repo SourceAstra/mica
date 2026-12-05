@@ -17,15 +17,10 @@ TARGET="all"
 SKIP_FRONTEND=false
 OFFLINE=false
 NATIVE=false
-PROTECT=false
-if [[ "${MICA_PROTECT:-}" == "1" || "${MICA_PROTECT:-}" == "true" ]]; then
-    PROTECT=true
-fi
-CYTHON_JOBS="${MICA_CYTHON_JOBS:-}"
 
 usage() {
     cat <<'EOF'
-用法: ./build.sh [all|linux|win32] [--skip-frontend] [--offline] [--native] [--protect]
+用法: ./build.sh [all|linux|win32] [--skip-frontend] [--offline] [--native]
 
 参数说明:
   all              生成 linux / win32 两个平台的安装程序（默认）
@@ -38,10 +33,6 @@ usage() {
   --native         若当前环境已安装 PyInstaller，额外构建当前宿主 OS 原生免 Python 应用
                    （PyInstaller 不支持交叉编译：Windows .exe 必须在 Windows 上
                     用 Git Bash 运行 ./build.sh --native 构建）
-  --protect        使用 Cython 3+ 将后端核心 .py 编译为宿主平台原生二进制扩展（Windows .pyd /
-                   Linux .so）并移除对应 .py 源码；不支持跨 OS 编译（Windows .pyd
-                   需在 Windows 本机或 GitHub Actions windows-latest 上构建）；失败时中止构建，
-                   绝不静默回退明文；也可通过 MICA_PROTECT=1 开启，MICA_CYTHON_JOBS 指定并行度
   -h, --help       显示本帮助信息
 
 macOS 不再受支持（如需恢复请回退历史版本）。
@@ -54,7 +45,6 @@ for arg in "$@"; do
         --skip-frontend) SKIP_FRONTEND=true ;;
         --offline) OFFLINE=true ;;
         --native) NATIVE=true ;;
-        --protect) PROTECT=true ;;
         -h|--help)
             usage
             exit 0
@@ -171,111 +161,11 @@ to_native_path() {
     fi
 }
 
-check_cython_prereqs() {
-    local host_os
-    host_os="$(detect_host_os)"
-
-    if [[ "$TARGET" == "all" ]]; then
-        cat >&2 <<EOF
-错误: --protect（Cython 原生扩展编译）不支持一次性跨 OS 构建 all。
-当前宿主平台为: ${host_os}
-请显式指定当前宿主平台目标，例如:
-  ./build.sh ${host_os} --protect
-如需构建受保护的 Windows (.pyd) 安装包，请使用 GitHub Actions (.github/workflows/build-win32.yml)
-或在 Windows Git Bash 下运行 ./build.sh win32 --protect。
-EOF
-        exit 1
-    fi
-
-    if [[ "$TARGET" != "$host_os" ]]; then
-        cat >&2 <<EOF
-错误: --protect（Cython 原生扩展编译）生成的二进制与操作系统及 ABI 严格绑定，不支持交叉编译。
-当前宿主平台为 ${host_os}，无法构建受保护的 ${TARGET} 安装包。
-解决方式:
-  - 构建 Windows (.pyd) 保护包：触发 GitHub Actions 工作流 (.github/workflows/build-win32.yml)，
-    或在 Windows 机器安装 Visual C++ Build Tools 后用 Git Bash 执行 ./build.sh win32 --protect；
-  - 构建当前宿主平台 (${host_os}) 保护包：执行 ./build.sh ${host_os} --protect。
-EOF
-        exit 1
-    fi
-
-    if [[ "$TARGET" == "win32" ]]; then
-        local expected_mm="${PY_EMBED_VERSION%.*}"
-        if ! "$PYTHON_BIN" - "$expected_mm" <<'PY'
-import sys
-expected = sys.argv[1]
-actual = f"{sys.version_info.major}.{sys.version_info.minor}"
-if actual != expected:
-    sys.stderr.write(
-        f"错误: Cython 编译出的 .pyd 扩展与 Python 主次版本严格绑定；win32 内嵌运行时为 {expected}，"
-        f"当前构建机 Python 为 {actual}，请切换至 Python {expected} 后再执行 --protect。\n"
-    )
-    sys.exit(1)
-PY
-        then
-            exit 1
-        fi
-    fi
-
-    if ! "$PYTHON_BIN" - <<'PY'
-import sys
-try:
-    import Cython
-except ImportError:
-    sys.stderr.write('错误: 未安装 Cython。请先执行: pip install --upgrade "cython>=3.0.11" setuptools wheel\n')
-    sys.exit(1)
-major = int(str(getattr(Cython, "__version__", "0")).split(".", 1)[0] or 0)
-if major < 3:
-    sys.stderr.write(f"错误: 需要 Cython 3+ 版本，当前为 {getattr(Cython, '__version__', 'unknown')}。\n")
-    sys.exit(1)
-try:
-    import setuptools  # noqa: F401
-except ImportError:
-    sys.stderr.write('错误: 未安装 setuptools。请先执行: pip install --upgrade "cython>=3.0.11" setuptools wheel\n')
-    sys.exit(1)
-PY
-    then
-        exit 1
-    fi
-}
-
-protect_backend_cython() {
-    local dest_backend="$1"
-    local -a cmd=("$PYTHON_BIN" "$BACKEND_DIR/build_cython.py" --src "$BACKEND_DIR" --dst "$dest_backend")
-    if [[ -n "$CYTHON_JOBS" ]]; then
-        cmd+=(--jobs "$CYTHON_JOBS")
-    fi
-    # CI 编译缓存：backend 源码未变时复用预编译产物（MICA_BACKEND_PREBUILT 由工作流的
-    # actions/cache 按 backend/*.py 内容哈希注入），本次结果回写 MICA_BACKEND_CACHE_OUT 供下次复用。
-    if [[ -n "${MICA_BACKEND_PREBUILT:-}" && -d "$MICA_BACKEND_PREBUILT" ]]; then
-        cmd+=(--prebuilt "$MICA_BACKEND_PREBUILT")
-    fi
-    if [[ -n "${MICA_BACKEND_CACHE_OUT:-}" ]]; then
-        mkdir -p "$MICA_BACKEND_CACHE_OUT"
-        cmd+=(--cache-out "$MICA_BACKEND_CACHE_OUT")
-    fi
-    printf '  -> 使用 Cython 编译保护后端核心模块（宿主=%s）...\n' "$(detect_host_os)"
-    if ! "${cmd[@]}"; then
-        cat >&2 <<'EOF'
-错误: Cython 编译保护失败，已中止构建（拒绝静默回退明文源码）。
-排查建议:
-  1. Windows 下确认已安装 Microsoft C++ Build Tools (MSVC) 与 Python 3.12；
-  2. Linux 下确认已安装 gcc / python3-dev；
-  3. 确认已安装依赖: pip install --upgrade "cython>=3.0.11" setuptools wheel。
-EOF
-        exit 1
-    fi
-}
-
 copy_app_payload() {
     local dest="$1"
     local platform_key="${2:-}"
     mkdir -p "$dest/app/backend" "$dest/app/frontend"
-    if [[ "$PROTECT" == true ]]; then
-        protect_backend_cython "$dest/app/backend"
-    else
-        printf '  [提示] 未启用 --protect，当前打包包含明文 Python 源码（仅适合开发调试；正式发版请加 --protect）。\n'
-        "$PYTHON_BIN" - "$BACKEND_DIR" "$dest/app/backend" <<'PY'
+    "$PYTHON_BIN" - "$BACKEND_DIR" "$dest/app/backend" <<'PY'
 import shutil, sys
 from pathlib import Path
 
@@ -286,7 +176,6 @@ ignore = shutil.ignore_patterns(
 )
 shutil.copytree(src, dst, ignore=ignore, dirs_exist_ok=True)
 PY
-    fi
     cp -R "$FRONTEND_DIST" "$dest/app/frontend/build"
     [[ -f "$MICA_ROOT/LICENSE" ]] && cp "$MICA_ROOT/LICENSE" "$dest/LICENSE"
     [[ -f "$MICA_ROOT/README.md" ]] && cp "$MICA_ROOT/README.md" "$dest/README.md"
@@ -875,7 +764,7 @@ TXT
 
 LINUX_EMBED_VERSION="3.12.16"
 LINUX_EMBED_TAG="20261201"
-# Linux 架构自适应：构建机是什么架构就出什么包（Cython 与二进制不可交叉编译）。
+# Linux 架构自适应：构建机是什么架构就出什么包。
 # x86_64→amd64（deb 命名沿用 Debian 惯例；与 x64/x86_64 是同一架构，Intel 全兼容），aarch64→arm64（信创麒麟/UOS 常见）。
 LINUX_UNAME="$(uname -m)"
 case "$LINUX_UNAME" in
@@ -1183,9 +1072,6 @@ PY
 }
 
 build_native() {
-    if [[ "$PROTECT" == true ]]; then
-        printf '  [提示] --protect 仅作用于发行安装包（zip / Setup.exe / tar.gz）；--native（PyInstaller）仍直接打包源码。\n'
-    fi
     if ! "$PYTHON_BIN" -m PyInstaller --version >/dev/null 2>&1; then
         printf '[提示] 当前环境未安装 PyInstaller，跳过 --native 原生二进制打包（可执行 pip install pyinstaller 后重试）。\n'
         return
@@ -1221,9 +1107,6 @@ build_native() {
 }
 
 mkdir -p "$DIST_DIR"
-if [[ "$PROTECT" == true ]]; then
-    check_cython_prereqs
-fi
 build_frontend
 
 case "$TARGET" in

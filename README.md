@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20%2B%20Proprietary%20Backend-2d6a4f?style=flat-square" alt="MIT + Proprietary Backend" /></a>&nbsp;<img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square" alt="Python 3.12+" />&nbsp;<img src="https://img.shields.io/badge/React-19-20232A?style=flat-square" alt="React 19" />&nbsp;<img src="https://img.shields.io/badge/Storage-SQLite%20WAL-003B57?style=flat-square" alt="SQLite WAL" />&nbsp;<img src="https://img.shields.io/badge/MCP-6%20Primitives-2d6a4f?style=flat-square" alt="MCP Native" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2d6a4f?style=flat-square" alt="MIT" /></a>&nbsp;<img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square" alt="Python 3.12+" />&nbsp;<img src="https://img.shields.io/badge/React-19-20232A?style=flat-square" alt="React 19" />&nbsp;<img src="https://img.shields.io/badge/Storage-SQLite%20WAL-003B57?style=flat-square" alt="SQLite WAL" />&nbsp;<img src="https://img.shields.io/badge/MCP-6%20Primitives-2d6a4f?style=flat-square" alt="MCP Native" />
 </p>
 
 <p align="center">
@@ -162,9 +162,7 @@ pip install -e backend
 
 ## 许可协议
 
-本仓库开源部分（前端源码 `frontend/`、构建与打包脚本、文档）基于 [MIT 许可证](LICENSE) 开放，可自由使用、修改与再分发。
-
-后端核心（`backend/`）以编译后的原生二进制（.so / .pyd）随官方 Mica 发行版（[Releases](https://github.com/SourceAstra/mica/releases)）分发，为专有软件：仅可随 Mica 整体安装使用，禁止反向工程、单独再分发或在 Mica 之外使用。
+Mica 100% 开源：后端源码（`backend/`）、前端源码（`frontend/`）、构建与打包脚本、文档全部基于 [MIT 许可证](LICENSE) 开放——可自由使用、修改、再分发与商用。
 
 ---
 
