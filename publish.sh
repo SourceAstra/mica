@@ -173,21 +173,30 @@ build_gitee_snapshot() {
 EOF
         cat "$MICA_ROOT/README.md"
     } >"$tmp_readme"
-    base_tree="$(git -C "$MICA_ROOT" rev-parse "HEAD^{tree}")"
+    # ⚠️ 从公开线 refs/heads/master 派生（绝不碰 HEAD——HEAD 可能停在含私有资料的 private-main）
+    base_tree="$(git -C "$MICA_ROOT" rev-parse "refs/heads/master^{tree}")"
     readme_blob="$(GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" hash-object -w "$tmp_readme")"
     GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" read-tree "$base_tree"
     # 剔除后端源码（backend/mica/**.py、backend/tests、构建器），保留 pyproject 与文档。
     GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" rm -r --cached --quiet backend/mica backend/tests >/dev/null 2>&1 || true
     GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" rm --cached --quiet backend/build_cython.py >/dev/null 2>&1 || true
-    readme_old_blob="$(GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" rev-parse HEAD:README.md 2>/dev/null || true)"
     GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" update-index --cacheinfo 100644,"$readme_blob",README.md
+    # latest.json 直注（检查更新 Gitee 优先读 raw/master/latest.json，与提交所在分支无关）
+    if [[ -s "$MICA_ROOT/latest.json" ]]; then
+        local lj_blob
+        lj_blob="$(GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" hash-object -w "$MICA_ROOT/latest.json")"
+        GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" update-index --cacheinfo 100644,"$lj_blob",latest.json
+    fi
     new_tree="$(GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" write-tree)"
     rm -f "$tmp_index" "$tmp_readme"
     if [[ "$(git -C "$MICA_ROOT" rev-parse --verify -q gitee-dist^{tree} 2>/dev/null || true)" == "$new_tree" ]]; then
         printf 'Gitee 快照已是最新。\n'
         return 0
     fi
-    new_commit="$(git -C "$MICA_ROOT" commit-tree "$new_tree" -p "$(git -C "$MICA_ROOT" rev-parse HEAD)" -m "dist: gitee mirror snapshot of ${TAG} (no backend source — see GitHub)")"
+    local pub_tip
+    pub_tip="$(git -C "$MICA_ROOT" ls-remote "$GITHUB_REMOTE" refs/heads/master 2>/dev/null | awk '{print $1}')"
+    pub_tip="${pub_tip:-$(git -C "$MICA_ROOT" rev-parse refs/heads/master)}"
+    new_commit="$(git -C "$MICA_ROOT" commit-tree "$new_tree" -p "$pub_tip" -m "dist: gitee mirror snapshot of ${TAG} (no backend source — see GitHub)")"
     git -C "$MICA_ROOT" update-ref refs/heads/gitee-dist "$new_commit"
 }
 
@@ -230,12 +239,13 @@ fi
 
 # ---- 2. 推全源码到 GitHub（tag 一并推，Release 挂在它上面） ----
 printf '==> 推送全源码到 GitHub...\n'
+# ⚠️ tag 以远端 master 尖为准（refs/heads/master:refs/tags/...），绝不创建/推送本地 HEAD tag——
+# HEAD 可能停在 private-main（含私有资料的分支），推它=把私有资料泄进公开仓。
+git -C "$MICA_ROOT" push origin master
 if git -C "$MICA_ROOT" ls-remote --tags origin "refs/tags/$TAG" | grep -q "refs/tags/$TAG"; then
-    git -C "$MICA_ROOT" tag -f "$TAG" -m "Mica ${TAG}"
-    git -C "$MICA_ROOT" push --force origin master "refs/tags/$TAG"
+    git -C "$MICA_ROOT" push --force origin "refs/heads/master:refs/tags/$TAG"
 else
-    git -C "$MICA_ROOT" tag "$TAG" -m "Mica ${TAG}"
-    git -C "$MICA_ROOT" push origin master "refs/tags/$TAG"
+    git -C "$MICA_ROOT" push origin "refs/heads/master:refs/tags/$TAG"
 fi
 
 # ---- 3. GitHub Release ----
