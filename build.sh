@@ -388,7 +388,7 @@ Function .onInit
 FunctionEnd
 
 Function LaunchMica
-  ExecShell "" "\$SMPROGRAMS\\Mica\\Mica.lnk"
+  ExecShell "open" "\$SMPROGRAMS\\Mica\\Mica.lnk"
 FunctionEnd
 
 Section "Mica"
@@ -423,6 +423,14 @@ Section "Uninstall"
   DeleteRegKey HKCU "Software\\Mica"
 SectionEnd
 NSI
+    # nsi 统一转 UTF-16LE + BOM + CRLF：NSIS 的规范 Unicode 输入。UTF-8 无 BOM 在
+    # Windows makensis（按 ANSI/GBK 读）下中文必乱码——勾选框文案曾因此出乱码。
+    "$PYTHON_BIN" - "$nsi_path" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text("utf-8").replace("\r\n", "\n").replace("\n", "\r\n")
+p.write_bytes(b"\xff\xfe" + text.encode("utf-16-le"))
+PY
     printf '  -> 生成 Windows 安装器（NSIS/LZMA，约 1-3 分钟）...\n'
     if "$makensis_bin" "$nsi_path" >"$stage_root/makensis.log" 2>&1; then
         printf '  -> 已生成 %s\n' "$out_exe"
