@@ -139,12 +139,71 @@ if [[ "$DO_RELEASE" == true && -n "$TAG" ]]; then
         || printf '[提示] Release 可能已存在，跳过创建。\n'
 fi
 
-# ---- 5. Gitee 手动待办提示 ----
-cat <<EOF
+# ---- 5. Gitee Release（有令牌全自动，无令牌打印手动待办） ----
+# 令牌来源：环境变量 GITEE_TOKEN，或文件 ~/.config/mica/gitee_token（600 权限）。
+# 网页生成入口：Gitee → 设置 → 安全设置 → 私人令牌 → 勾选 projects + releases。
+GITEE_TOKEN="${GITEE_TOKEN:-}"
+if [[ -z "$GITEE_TOKEN" && -s "${MICA_GITEE_TOKEN_FILE:-$HOME/.config/mica/gitee_token}" ]]; then
+    GITEE_TOKEN="$(head -n1 "${MICA_GITEE_TOKEN_FILE:-$HOME/.config/mica/gitee_token}" | tr -d '[:space:]')"
+fi
+VERSION="${VERSION:-${TAG#v}}"
 
-发布完成。Gitee 尚需网页手动操作（无 API 令牌）：
-  1. 打开 https://gitee.com/chris_huo/mica/releases → 新建发行版 $TAG
-  2. 上传附件：Mica-Setup-${VERSION}-x64.zip 与 .sha256
-     （文件名一致后 latest.json 的 download_url 即自动生效）
-  3. 校验: https://gitee.com/chris_huo/mica/raw/master/latest.json
+gitee_release_api() {
+    [[ -n "$TAG" ]] || { printf '[gitee] 未指定 --tag，跳过 API 发行版\n'; return 1; }
+    local notes="$BACKUP_META/release-body-${TAG}.md"
+    [[ -f "$notes" ]] || notes="/dev/null"
+    printf '==> Gitee API 创建发行版 %s ...\n' "$TAG"
+    local resp release_id
+    resp="$(curl --noproxy '*' -sS -m 60 -X POST "https://gitee.com/api/v5/repos/chris_huo/mica/releases" \
+        -H "Content-Type: application/json" \
+        -d "$(python3 - "$TAG" "$notes" <<'PY'
+import json, sys
+tag, notes_path = sys.argv[1], sys.argv[2]
+try:
+    body = open(notes_path, encoding="utf-8").read()
+except OSError:
+    body = ""
+print(json.dumps({"tag_name": tag, "name": f"Mica {tag}", "body": body,
+                  "prerelease": False, "target_commitish": "master"}))
+PY
+)" 2>&1)" || { printf '[gitee] 创建请求失败: %s\n' "$resp" | cut -c1-200; return 1; }
+    release_id="$(printf '%s' "$resp" | python3 -c 'import json,sys
+try: print(json.load(sys.stdin)["id"])
+except Exception: print("")' 2>/dev/null)" || release_id=""
+    if [[ -z "$release_id" ]]; then
+        printf '[gitee] 发行版创建未成功（可能已存在或令牌权限不足）: %s\n' "$(printf '%s' "$resp" | head -c 200)"
+        return 1
+    fi
+    printf '    发行版 id=%s，上传附件...\n' "$release_id"
+    local ok=true
+    for asset in "Mica-Setup-${VERSION}-x64.zip" "Mica-Setup-${VERSION}-x64.zip.sha256"; do
+        local f="${MICA_RELEASE_ASSETS:-$HOME/mica-release-backup/ci-artifact-v0.1.2}/$asset"
+        if [[ -s "$f" ]] && curl --noproxy '*' -sS -m 900 -X POST \
+            "https://gitee.com/api/v5/repos/chris_huo/mica/releases/${release_id}/attach_files" \
+            -H "Content-Type: multipart/form-data" \
+            -F "access_token=${GITEE_TOKEN}" -F "file=@${f}" >/dev/null 2>&1; then
+            printf '    已上传 %s\n' "$asset"
+        else
+            printf '    [失败] %s 上传失败（大小/网络/权限），走手动兜底\n' "$asset"; ok=false
+        fi
+    done
+    curl --noproxy '*' -fsS -m 20 "https://gitee.com/api/v5/repos/chris_huo/mica/releases/tags/${TAG}" >/dev/null 2>&1 \
+        && printf '    校验通过: https://gitee.com/chris_huo/mica/releases/tag/%s\n' "$TAG" \
+        || { [[ "$ok" == true ]] && printf '    [提示] 校验读取失败，请网页确认附件\n'; }
+    $ok
+}
+
+if gitee_release_api; then
+    printf 'Gitee 发行版全自动完成。\n'
+else
+    cat <<EOF
+
+[Gitee 手动兜底] 无令牌或 API 失败，网页操作（约 1 分钟）：
+  1. https://gitee.com/chris_huo/mica/releases → 新建发行版 $TAG
+  2. 上传 ~/mica-release-backup/ci-artifact-v0.1.2/ 下的
+     Mica-Setup-${VERSION}-x64.zip 与 Mica-Setup-${VERSION}-x64.zip.sha256
+  3. 想全自动：Gitee 网页生成私人令牌（勾选 projects + releases），
+     存到 ~/.config/mica/gitee_token（chmod 600）或 export GITEE_TOKEN=...
+     校验: https://gitee.com/chris_huo/mica/raw/master/latest.json
 EOF
+fi
