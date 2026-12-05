@@ -19,14 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Scope note / 许可范围说明
-
-The MIT license above applies to the ENTIRE repository: the backend source
-(backend/), the frontend source (frontend/), build and packaging scripts, and
-documentation.
-
-上方 MIT 许可证覆盖本仓库全部内容：后端源码（backend/）、前端源码（frontend/）、
-构建与打包脚本及文档——Mica 是 100% 开源软件。
