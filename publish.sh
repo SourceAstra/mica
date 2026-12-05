@@ -140,12 +140,14 @@ if [[ "$DO_RELEASE" == true && -n "$TAG" ]]; then
 fi
 
 # ---- 5. Gitee Release（有令牌全自动，无令牌打印手动待办） ----
-# 令牌来源：环境变量 GITEE_TOKEN，或文件 ~/.config/mica/gitee_token（600 权限）。
-# 网页生成入口：Gitee → 设置 → 安全设置 → 私人令牌 → 勾选 projects + releases。
+# 令牌来源（按序）：环境变量 GITEE_TOKEN → ~/.config/gitee/token（跨项目共享，600 权限）
+# → ~/.config/mica/gitee_token（mica 专用）。网页生成：设置 → 安全设置 → 私人令牌，勾 projects + releases。
 GITEE_TOKEN="${GITEE_TOKEN:-}"
-if [[ -z "$GITEE_TOKEN" && -s "${MICA_GITEE_TOKEN_FILE:-$HOME/.config/mica/gitee_token}" ]]; then
-    GITEE_TOKEN="$(head -n1 "${MICA_GITEE_TOKEN_FILE:-$HOME/.config/mica/gitee_token}" | tr -d '[:space:]')"
-fi
+for _tf in "${MICA_GITEE_TOKEN_FILE:-$HOME/.config/mica/gitee_token}" "$HOME/.config/gitee/token"; do
+    if [[ -z "$GITEE_TOKEN" && -s "$_tf" ]]; then
+        GITEE_TOKEN="$(head -n1 "$_tf" | tr -d '[:space:]')"
+    fi
+done
 VERSION="${VERSION:-${TAG#v}}"
 
 gitee_release_api() {
@@ -154,7 +156,8 @@ gitee_release_api() {
     [[ -f "$notes" ]] || notes="/dev/null"
     printf '==> Gitee API 创建发行版 %s ...\n' "$TAG"
     local resp release_id
-    resp="$(curl --noproxy '*' -sS -m 60 -X POST "https://gitee.com/api/v5/repos/chris_huo/mica/releases" \
+    # ⚠️ 令牌必须走 query 参数：放 JSON 体里 Gitee 会报误导性的 40001「登录失效」。
+    resp="$(curl --noproxy '*' -sS -m 60 -X POST "https://gitee.com/api/v5/repos/chris_huo/mica/releases?access_token=${GITEE_TOKEN}" \
         -H "Content-Type: application/json" \
         -d "$(python3 - "$TAG" "$notes" <<'PY'
 import json, sys
@@ -179,9 +182,9 @@ except Exception: print("")' 2>/dev/null)" || release_id=""
     for asset in "Mica-Setup-${VERSION}-x64.zip" "Mica-Setup-${VERSION}-x64.zip.sha256"; do
         local f="${MICA_RELEASE_ASSETS:-$HOME/mica-release-backup/ci-artifact-v0.1.2}/$asset"
         if [[ -s "$f" ]] && curl --noproxy '*' -sS -m 900 -X POST \
-            "https://gitee.com/api/v5/repos/chris_huo/mica/releases/${release_id}/attach_files" \
+            "https://gitee.com/api/v5/repos/chris_huo/mica/releases/${release_id}/attach_files?access_token=${GITEE_TOKEN}" \
             -H "Content-Type: multipart/form-data" \
-            -F "access_token=${GITEE_TOKEN}" -F "file=@${f}" >/dev/null 2>&1; then
+            -F "file=@${f}" >/dev/null 2>&1; then
             printf '    已上传 %s\n' "$asset"
         else
             printf '    [失败] %s 上传失败（大小/网络/权限），走手动兜底\n' "$asset"; ok=false
