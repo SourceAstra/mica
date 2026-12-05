@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# 一键发布：等 CI → 取产物 → 快照 → GitHub + Gitee 双仓 → 双 Release。一条命令全干完：
+# 一键发布（也是唯一会触发云构建的动作）：自动打 tag 上云 → 等 CI → 取产物 → 快照 → 双仓 → 双 Release。
 #
 #   ./publish.sh v0.1.3        # 发布指定版本（推荐）
 #   ./publish.sh               # 发布当前版本（自动读 backend/mica/__init__.py）
 #
-# 少用到的可选项：--dry-run 只验不发；--repush-only 只重推双仓；--win32-zip <包> 跳过 CI 手动给包；
-# --assets-dir <目录>；--skip-release 不发 Release。Gitee 令牌读 ~/.config/gitee/token。
+# 机制：tag 未推私有仓时自动创建并推送——只有这一下会触发云上受保护构建；
+# 工作区有未提交改动会拒绝发版（云上只编已提交代码）。
+# 少用到的可选项：--dry-run 只验快照不上云；--repush-only 只重推双仓；--win32-zip <包> 跳过云构建
+# 手动给包；--assets-dir <目录>；--skip-release 不发 Release。Gitee 令牌读 ~/.config/gitee/token。
 
 set -euo pipefail
 
@@ -85,6 +87,35 @@ fetch_linux_debs() {
     find "$ASSET_DIR/linux-raw" -type f \( -name "*.deb" -o -name "*.sha256" \) -exec mv {} "$ASSET_DIR/" \;
     rm -rf "$ASSET_DIR/linux-raw"
     printf '    Linux deb 附件就绪: %s\n' "$(ls "$ASSET_DIR"/mica_*_"${VERSION}"_*.deb "$ASSET_DIR"/mica_*_*.deb 2>/dev/null | sort -u | xargs -n1 basename 2>/dev/null | tr '\n' ' ')"
+}
+
+ensure_tag_pushed() {
+    # 上云开关：tag 未推私有仓则自动创建并推送（唯一会触发云构建的动作）。
+    [[ -n "$TAG" ]] || return 0
+    if git -C "$MICA_ROOT" ls-remote --tags origin "refs/tags/$TAG" 2>/dev/null | grep -q "refs/tags/$TAG"; then
+        printf 'tag %s 已在私有仓，等待其 CI...\n' "$TAG"
+        return 0
+    fi
+    # 云上构建用的是「已提交的代码」：工作区有未提交改动直接拒绝，防止发布出旧逻辑。
+    if ! git -C "$MICA_ROOT" diff --quiet || ! git -C "$MICA_ROOT" diff --cached --quiet; then
+        printf '错误: 工作区有未提交改动——云上构建只编已提交代码，先提交再发布。\n' >&2
+        git -C "$MICA_ROOT" status --short | head -8 >&2
+        exit 1
+    fi
+    local local_head remote_master
+    local_head="$(git -C "$MICA_ROOT" rev-parse HEAD)"
+    remote_master="$(git -C "$MICA_ROOT" rev-parse origin/master 2>/dev/null || true)"
+    if [[ "$local_head" != "$remote_master" ]]; then
+        printf '==> 本地领先私有仓，先推送 master...\n'
+        git -C "$MICA_ROOT" push origin master 2>&1 | tail -1
+        git -C "$MICA_ROOT" fetch origin master -q 2>/dev/null || true
+        remote_master="$(git -C "$MICA_ROOT" rev-parse origin/master 2>/dev/null || true)"
+        [[ "$local_head" == "$remote_master" ]] || { printf '错误: master 推送后仍不一致，取消发版\n' >&2; exit 1; }
+    fi
+    # 本地 -f 对齐 HEAD 是私有仓语义（该 tag 若指向更早位置，说明上次发版中断）；公有仓 tag 不走这里，无泄露风险。
+    git -C "$MICA_ROOT" tag -f "$TAG" -m "Mica $TAG"
+    git -C "$MICA_ROOT" push -f origin "refs/tags/$TAG" 2>&1 | tail -1
+    printf '==> tag %s 已推送——云上受保护构建已触发（win32 + linux 双架构）。\n' "$TAG"
 }
 
 ci_fetch_artifact() {
@@ -274,14 +305,16 @@ if [[ "$REPUSH_ONLY" == true ]]; then
     exit 0
 fi
 
-# ---- 1. 准备 win32 受保护包 ----
-if [[ "$USE_CI" == true && -z "$WIN32_ZIP" ]]; then
-    ci_fetch_artifact
-    WIN32_ZIP="$ASSET_DIR/mica-${VERSION}-win32.zip"
-fi
+# ---- 1. 上云开关与产物获取 ----
 if [[ "$DRY_RUN" == true ]]; then
+    # dry-run 只验快照，绝不打 tag、绝不触发云构建。
     "$MICA_ROOT/publish_public.sh" --dry-run ${WIN32_ZIP:+--win32-zip "$WIN32_ZIP"}
     exit 0
+fi
+if [[ "$USE_CI" == true && -z "$WIN32_ZIP" ]]; then
+    ensure_tag_pushed
+    ci_fetch_artifact
+    WIN32_ZIP="$ASSET_DIR/mica-${VERSION}-win32.zip"
 fi
 [[ -n "$WIN32_ZIP" && -s "$WIN32_ZIP" ]] || { printf '错误: 未找到受保护 win32 包: %s\n' "${WIN32_ZIP:-<空>}" >&2; exit 1; }
 
