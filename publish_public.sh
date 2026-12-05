@@ -59,6 +59,8 @@ rm -rf \
     "$EXPORT_DIR/deploy.sh" \
     "$EXPORT_DIR/publish_public.sh" \
     "$EXPORT_DIR/publish.sh" \
+    "$EXPORT_DIR/release_bump.sh" \
+    "$EXPORT_DIR/RELEASE.md" \
     "$EXPORT_DIR/backend/tests" \
     "$EXPORT_DIR/backend/build_cython.py" \
     "$EXPORT_DIR/backend/mica"
@@ -99,7 +101,7 @@ STRAY_TOML="$(find "$EXPORT_DIR/backend/mica" -name '*.toml' 2>/dev/null || true
 if [[ -n "$STRAY_TOML" ]]; then
     printf '防呆失败: backend/mica 下出现 .toml（提示词/目录资产不得出仓，pyproject.toml 除外）:\n%s\n' "$STRAY_TOML" >&2; FAIL=1
 fi
-for banned in build_cython.py tests .github deploy.sh publish_public.sh publish.sh; do
+for banned in build_cython.py tests .github deploy.sh publish_public.sh publish.sh release_bump.sh RELEASE.md; do
     if [[ -e "$EXPORT_DIR/$banned" ]]; then
         printf '防呆失败: 公开树不应包含 %s\n' "$banned" >&2; FAIL=1
     fi
