@@ -32,14 +32,12 @@ git tag v0.1.3 && git push origin v0.1.3     # tag push 自动触发 build-win32
 ### 第 3 步 · 一键发布
 
 ```bash
-./publish.sh --tag v0.1.3 --ci --release
+./publish.sh v0.1.3     # 就这一条。等 CI → 取产物 → 快照 → 推 GitHub+Gitee → 双仓 Release+附件
+./publish.sh            # 甚至版本号都可以不写（自动读当前版本）
 ```
 
-自动完成：等 CI 成功 → 下载产物 → 裸 Setup.exe 包装成发行 zip（+sha256）→
-构建公开快照（backend 仅二进制，多重防呆）→ 推 GitHub + Gitee →
-写 `latest.json`（关于页更新检查 Gitee 优先直连）→ 双仓 Release + 附件全自动。
-
-只想验证不发：`./publish.sh --tag v0.1.3 --ci --dry-run`；只重推：`--repush-only`。
+可选项（几乎用不到）：`--dry-run` 只验不发；`--repush-only` 只重推双仓；
+`--win32-zip <包>` 跳过 CI 手动给包；`--skip-release` 不发 Release。
 
 ## 硬约束与铁律
 

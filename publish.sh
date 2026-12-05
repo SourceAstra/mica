@@ -1,18 +1,11 @@
 #!/usr/bin/env bash
-# 一键发布：构建公开快照 → GitHub（SourceAstra/mica）+ Gitee（chris_huo/mica）双仓同步 + 双仓 Release。
+# 一键发布：等 CI → 取产物 → 快照 → GitHub + Gitee 双仓 → 双 Release。一条命令全干完：
 #
-# 常规发布三步（详见仓库根 RELEASE.md）:
-#   1. 写发布说明 docs/releases/vX.Y.Z.md，改版本号（release_bump.sh 可代劳 3 处），补 CHANGELOG/RELEASE_NOTES，提交并打 tag 推私有仓
-#   2. 等 CI（tag push 自动触发受保护 win32 构建）
-#   3. ./publish.sh --tag vX.Y.Z --ci --release     # 自动取 CI 产物→快照→双仓→双 Release
+#   ./publish.sh v0.1.3        # 发布指定版本（推荐）
+#   ./publish.sh               # 发布当前版本（自动读 backend/mica/__init__.py）
 #
-# 用法:
-#   ./publish.sh --tag v0.1.3 --ci --release          # 全自动：取 CI 产物 + 推双仓 + 发双仓 Release
-#   ./publish.sh --tag v0.1.3 --win32-zip <包>        # 手动给包（不 --release 则不发 Release）
-#   ./publish.sh --repush-only                        # 重推现有快照
-#   ./publish.sh --dry-run                            # 只构建+防呆
-#
-# 令牌: Gitee 用 ~/.config/gitee/token（跨项目共享）；GitHub 用 gh 登录态。
+# 少用到的可选项：--dry-run 只验不发；--repush-only 只重推双仓；--win32-zip <包> 跳过 CI 手动给包；
+# --assets-dir <目录>；--skip-release 不发 Release。Gitee 令牌读 ~/.config/gitee/token。
 
 set -euo pipefail
 
@@ -26,9 +19,10 @@ WORKTREE="${MICA_PUBLIC_WORKTREE:-$HOME/mica-public}"
 BACKUP_META="${MICA_RELEASE_BACKUP:-$HOME/mica-release-backup}/meta"
 
 DRY_RUN=false
-DO_RELEASE=false
+DO_RELEASE=true
 REPUSH_ONLY=false
-USE_CI=false
+SKIP_RELEASE=false
+USE_CI=true
 WIN32_ZIP=""
 TAG=""
 ASSET_DIR=""
@@ -36,13 +30,12 @@ ASSET_DIR=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run) DRY_RUN=true ;;
-        --release) DO_RELEASE=true ;;
         --repush-only) REPUSH_ONLY=true ;;
-        --ci) USE_CI=true ;;
-        --win32-zip) WIN32_ZIP="${2:?}"; shift ;;
+        --skip-release) SKIP_RELEASE=true; DO_RELEASE=false ;;
+        --win32-zip) WIN32_ZIP="${2:?}"; USE_CI=false; shift ;;
         --assets-dir) ASSET_DIR="${2:?}"; shift ;;
-        --tag) TAG="${2:?}"; shift ;;
-        *) printf '未知参数: %s\n' "$1" >&2; exit 1 ;;
+        v[0-9]*|[0-9]*) TAG="$1" ;;
+        *) printf '未知参数: %s\n用法: ./publish.sh [vX.Y.Z]\n' "$1" >&2; exit 1 ;;
     esac
     shift
 done
@@ -55,9 +48,12 @@ ensure_remotes() {
     [[ -n "$url" ]] || git -C "$MICA_ROOT" remote add "$GITEE_REMOTE_NAME" "$GITEE_URL"
 }
 
+# 未给版本号 → 读当前版本（__version__ 是唯一事实源）
+if [[ -z "$TAG" ]]; then
+    TAG="v$(python3 -c "import re,pathlib; t=pathlib.Path('$MICA_ROOT/backend/mica/__init__.py').read_text(); print(re.search(r'__version__\s*=\s*\"([^\"]+)\"', t).group(1))")"
+fi
 VERSION="${TAG#v}"
-[[ -n "$VERSION" ]] || VERSION="$(python3 -c "import re,pathlib; t=pathlib.Path('$MICA_ROOT/backend/mica/__init__.py').read_text(); print(re.search(r'__version__\s*=\s*\"([^\"]+)\"', t).group(1))")"
-[[ -n "$TAG" ]] && ASSET_DIR="${ASSET_DIR:-$HOME/mica-release-backup/ci-artifacts/$TAG}"
+ASSET_DIR="${ASSET_DIR:-$HOME/mica-release-backup/ci-artifacts/$TAG}"
 
 # ---- 发布说明文件：优先仓库 docs/releases/<TAG>.md（随版入库），回退备份目录 ----
 notes_file() {
@@ -217,16 +213,15 @@ if [[ "$REPUSH_ONLY" == true ]]; then
 fi
 
 # ---- 1. 准备 win32 受保护包 ----
-if [[ "$USE_CI" == true ]]; then
+if [[ "$USE_CI" == true && -z "$WIN32_ZIP" ]]; then
     ci_fetch_artifact
-    [[ -z "$WIN32_ZIP" ]] && WIN32_ZIP="$ASSET_DIR/mica-${VERSION}-win32.zip"
+    WIN32_ZIP="$ASSET_DIR/mica-${VERSION}-win32.zip"
 fi
 if [[ "$DRY_RUN" == true ]]; then
     "$MICA_ROOT/publish_public.sh" --dry-run ${WIN32_ZIP:+--win32-zip "$WIN32_ZIP"}
     exit 0
 fi
-[[ -n "$WIN32_ZIP" ]] || { printf '错误: 需要 --ci 或 --win32-zip 指定受保护 win32 包\n' >&2; exit 1; }
-[[ -s "$WIN32_ZIP" ]] || { printf '错误: 包不存在: %s\n' "$WIN32_ZIP" >&2; exit 1; }
+[[ -n "$WIN32_ZIP" && -s "$WIN32_ZIP" ]] || { printf '错误: 未找到受保护 win32 包: %s\n' "${WIN32_ZIP:-<空>}" >&2; exit 1; }
 
 # ---- 2. 构建快照（导出/剔除/注入/防呆/提交）并推 GitHub ----
 "$MICA_ROOT/publish_public.sh" --win32-zip "$WIN32_ZIP" ${TAG:+--tag "$TAG"}
@@ -261,5 +256,4 @@ EOF
     fi
 fi
 
-printf '\n发布完成：%s\n  GitHub: https://github.com/SourceAstra/mica (Release %s)\n  Gitee:  https://gitee.com/%s (Release %s)\n' \
-    "$TAG" "${DO_RELEASE:+$TAG}" "$GITEE_OWNER_REPO" "${DO_RELEASE:+$TAG}"
+printf '\n发布完成：%s\n  GitHub: https://github.com/SourceAstra/mica\n  Gitee:  https://gitee.com/%s\n' "$TAG" "$GITEE_OWNER_REPO"

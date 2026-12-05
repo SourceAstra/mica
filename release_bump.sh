@@ -148,5 +148,5 @@ cat <<EOF
   □ backend/mica/api/settings.py RELEASE_NOTES sections（与 CHANGELOG 同步）
   □ docs/releases/${VERSION_RAW}.md 正文（GitHub/Gitee Release 共用）
 之后：git commit → push 私有仓 → git tag ${VERSION_RAW} + push tag（触发 CI 受保护构建）
-      → ./publish.sh --tag ${VERSION_RAW} --ci --release
+      → ./publish.sh ${VERSION_RAW}
 EOF
