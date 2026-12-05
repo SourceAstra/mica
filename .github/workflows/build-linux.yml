@@ -12,9 +12,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-latest
+          # 钉最老的可用 runner：Cython .so 在构建机上链接 glibc，构建机越新产物对用户
+          # 系统 glibc 要求越高（ubuntu-latest=26.04 会让老系统跑不起来）。22.04 → glibc 2.35，
+          # 覆盖 Ubuntu 22.04+/Debian 12+ 等；再往下需要 manylinux 容器构建，暂不引入。
+          - runner: ubuntu-22.04
             arch: amd64
-          - runner: ubuntu-24.04-arm
+          - runner: ubuntu-22.04-arm
             arch: arm64
     runs-on: ${{ matrix.runner }}
     env:
