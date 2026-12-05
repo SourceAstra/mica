@@ -83,6 +83,34 @@ fi
 
 # pip 预装走独立引导 venv：宿主环境里的 semgrep / notebooklm-py 等包会被 pip 的
 # 装后冲突扫描误判成「target 新包破坏了宿主依赖」（--ignore-installed 也压不住，
+# pip 生成的 entry-point 脚本（site-packages/bin/*）第一行是构建机 bootstrap venv
+# 的解释器绝对路径，会把构建机目录泄漏进发行产物（v0.1.0 即踩中：zip/deb 里带
+# /home/he/...）。Mica 不经这些脚本启动，统一改写为可移植的 env 调用。
+neutralize_pip_scripts() {
+    local sp_root="$1"
+    [[ -d "$sp_root" ]] || return 0
+    "$PYTHON_BIN" - "$sp_root" <<'PY'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+fixed = 0
+for p in root.rglob("*"):
+    if not (p.is_file() and p.parent.name == "bin"):
+        continue
+    try:
+        if not p.open("rb").read(2).startswith(b"#!"):
+            continue
+        lines = p.read_text(encoding="utf-8", errors="surrogateescape").splitlines(keepends=True)
+    except OSError:
+        continue
+    if lines and lines[0].startswith("#!"):
+        p.write_text("#!/usr/bin/env python\n" + "".join(lines[1:]),
+                     encoding="utf-8", errors="surrogateescape")
+        fixed += 1
+if fixed:
+    print(f"  -> 已中性化 {fixed} 个 pip entry-point 脚本的 shebang（去构建机路径）")
+PY
+}
+
 # 该扫描按解释器 sys.path 找已装发行版）。干净解释器下 pip 只校验 target 自身，
 # 日志不再刷 ERROR；venv 缓存在 dist/.cache 复用。
 ensure_build_pip() {
@@ -525,6 +553,7 @@ PY
     # 瘦身：清掉 wheels 自带的 tests/__pycache__ 与 PyMuPDF 的 C 头文件目录（运行时不需要）。
     find "$runtime_root/Lib/site-packages" -type d \( -name "__pycache__" -o -name "tests" \) -prune -exec rm -rf {} + 2>/dev/null || true
     rm -rf "$runtime_root/Lib/site-packages/pymupdf/mupdf-devel" "$runtime_root/Lib/site-packages/fitz/mupdf-devel" 2>/dev/null || true
+    neutralize_pip_scripts "$runtime_root/Lib/site-packages"
     if [[ "$ok" != true ]]; then
         rm -rf "$stage/runtime"
         printf '  [提示] 依赖预装失败，本包回退为「目标机需 Python 3.12+」模式。\n'
@@ -828,6 +857,7 @@ prepare_linux_runtime() {
         return 1
     fi
     find "$sp" -type d \( -name "__pycache__" -o -name "tests" \) -prune -exec rm -rf {} + 2>/dev/null || true
+    neutralize_pip_scripts "$sp"
 
     # 瘦身：PBS 全量 CPython 裁成「只跑 mica」的最小集（对齐 win32 内嵌包的最小哲学）。
     # 实测未瘦身 352MB：python3.12 二进制 66MB + libpython3.12.so 114MB（都带调试符号未 strip）、
@@ -1047,7 +1077,9 @@ from pathlib import Path
 exe = Path(sys.argv[1])
 out = exe.with_suffix(".zip")
 with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as zf:
-    zf.write(exe)
+    # arcname 必须显式给文件名：zf.write(绝对路径) 会把整条路径存成条目名
+    # （v0.1.0 的公开 zip 里因此泄漏了构建机的 home/he/mica/dist/ 路径）。
+    zf.write(exe, arcname=exe.name)
 Path(str(out) + ".sha256").write_text(f"{hashlib.sha256(out.read_bytes()).hexdigest()}  {out.name}\n")
 print(f"  -> 已生成 {out}（发行资产形态）")
 PY

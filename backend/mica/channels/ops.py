@@ -443,7 +443,6 @@ def _fmt_uptime(seconds: float) -> str:
 def _tail_log_warnings(workspace: WorkspaceStore, limit: int = 5) -> list[str]:
     candidates = [
         workspace.root.parent / "logs" / "mica.log",
-        Path("/home/he/mica/logs/mica.log"),
     ]
     log_path = next((p for p in candidates if p.is_file()), None)
     if log_path is None:

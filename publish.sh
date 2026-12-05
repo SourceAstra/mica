@@ -9,7 +9,7 @@
 #   2. dist/ 里有本机 ./build.sh 产出的安装包：
 #      dist/Mica-Setup-<v>-x64.zip(+.sha256) 与 dist/mica_<v>_amd64.deb(+.sha256)
 #      （缺失时先 ./build.sh —— 不在本脚本内代跑构建）
-# 下载走本机 Clash（7890）；Gitee 国内站直连（no_proxy）。
+# GitHub 访问走本机代理；Gitee 国内站直连（no_proxy）。
 # GitHub Release 附 win32 + linux 安装包；Gitee Release 仅 win32（国内下载）。
 # Gitee 仓库不含源码（仅文档/前端浏览与下载入口），完整源码以 GitHub 主仓为准。
 

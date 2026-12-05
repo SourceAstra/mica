@@ -730,7 +730,7 @@ export function SettingsView({
               <h2>连接方式</h2>
               <dl className="settings-endpoints">
                 <div><dt>stdio 命令</dt><dd><code>python3 -m mica.mcp_server</code></dd></div>
-                <div><dt>工作目录</dt><dd><code>/home/he/mica/backend</code></dd></div>
+                <div><dt>工作目录</dt><dd><code>backend/</code>（源码运行=仓库的 backend；安装包=安装目录下的 app/backend）</dd></div>
                 <div><dt>HTTP JSON-RPC</dt><dd><code>POST /api/v1/mcp</code></dd></div>
               </dl>
             </section>

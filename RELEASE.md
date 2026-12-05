@@ -39,4 +39,4 @@ latest.json（关于页更新检查 Gitee 优先直连）。
 - 构建**全部在本机**完成（win32 明文 + makensis、linux .deb），不再使用 GitHub Actions 云端编译
 - Mica 100% 开源：**明文源码包就是发行形态**，无任何保护/过滤机器
 - Gitee 仓库**不含后端源码**：镜像快照由 publish.sh 的 gitee-dist 分支自动组装
-- Gitee API 令牌在 `~/.config/gitee/token`（query 参数传递）；GitHub 下载走本机 Clash（7890）
+- Gitee API 令牌优先读 `GITEE_TOKEN` 环境变量（未设置时 publish.sh 自动读本机令牌文件）；GitHub 访问走本机代理
