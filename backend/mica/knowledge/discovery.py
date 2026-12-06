@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -60,8 +61,8 @@ DEFAULT_SLEEP = {"enabled": True, "time": "00:30", "use_model": False, "auto_sea
 DEFAULT_POLICY = {
     "version": 1,
     "timezone": "Asia/Shanghai",
-    "collection": {"enabled": True, "time": "", "model_uid": "", "auto_recommend": False},
-    "screening": {"enabled": True, "time": "03:00", "model_uid": "", "use_default_model": True},
+    "collection": {"enabled": True, "time": "01:30", "model_uid": "", "auto_recommend": False},
+    "screening": {"enabled": True, "time": "03:30", "model_uid": "", "use_default_model": True},
     "sleep": DEFAULT_SLEEP,
 }
 
@@ -214,10 +215,12 @@ class DiscoveryService:
             config = self._read(db)["value"]
             row = db.execute("SELECT * FROM discovery_jobs WHERE stage='screening'").fetchone()
         stage = config["screening"]
+        model_uid, pool_route = self._screening_route(stage["model_uid"])
         return {
             "screening": self._job_status(row, _now()) if row else None,
             "timezone": config["timezone"],
             "automatic_enabled": bool(stage["enabled"] and stage["time"]),
+            "model_ready": bool(model_uid or pool_route),
         }
 
     def overview(self) -> dict[str, Any]:
@@ -584,7 +587,7 @@ class DiscoveryService:
             lambda token, started_at: self._process(stage, token, started_at),
         )
 
-    def process_now(self, *, request_model: bool = False) -> dict[str, Any]:
+    def process_now(self, *, request_model: bool = False, background: bool = False) -> dict[str, Any]:
         config = self._policy()
         stage = config["value"]["screening"]
         # 手动执行与自动处理使用相同 stage/token；不修改用户开关。
@@ -592,6 +595,7 @@ class DiscoveryService:
             "screening", _now(), config["revision_id"],
             lambda token, started: self._process(stage, token, started, request_model=request_model),
             manual=True,
+            background=background,
         )
 
     def stop_screening(self) -> dict[str, Any]:
@@ -627,7 +631,7 @@ class DiscoveryService:
 
     def _run(
         self, stage: str, slot: str, revision: str, work: Callable[[str, str], dict[str, Any]],
-        *, manual: bool = False,
+        *, manual: bool = False, background: bool = False,
     ) -> dict[str, Any]:
         token, started = _id(), _now()
         lease = (datetime.fromisoformat(started) + JOB_LEASE).isoformat(timespec="microseconds")
@@ -669,68 +673,86 @@ class DiscoveryService:
                 token=excluded.token,started_at=excluded.started_at,lease_until=excluded.lease_until,
                 attempts=excluded.attempts,finished_at=NULL,error=NULL,next_attempt_at=NULL,result_json=excluded.result_json""",
                 (stage, slot, token, started, lease, attempts + 1, _json(scope)))
-        # 手动发起时沿用这次请求的取消令牌：前端「停止」同时撤租约和取消请求，两条路都通向同一令牌。
-        cancel_token = current_token() or CancelToken()
+        if background:
+            cancel_token = CancelToken()
+            req_tok = current_token()
+            if req_tok is not None and req_tok.cancelled:
+                cancel_token.cancel()
+        else:
+            # 手动同步发起时沿用这次请求的取消令牌：前端「停止」同时撤租约和取消请求，两条路都通向同一令牌。
+            cancel_token = current_token() or CancelToken()
         self._running[token] = cancel_token
-        result, error = {}, None
-        cancelled = False
-        try:
-            with bind_token(cancel_token):
-                # 停止指令可能比任务行先到（刚点开始就点停止）：落库后再确认一次。
-                check_cancelled()
-                result = work(token, started)
-            error = result.get("error")
-        except OperationCancelled:
-            # 用户主动停止：任务行通常已由 stop_screening 标记好，这里只负责收尾。
-            cancelled = True
-            result = {"interrupted": True, "cancelled": True, "has_more": True}
-        except BudgetExhausted:
-            result = {"budget_exhausted": True, "has_more": True}
-        except WorkspaceError as exc:
-            error = "模型请求失败，请检查模型连接与额度" if str(exc).startswith("模型请求失败") else str(exc)[:400]
-        except Exception:
-            LOGGER.exception("发现任务 %s 失败", stage)
-            error = "发现任务执行失败，请检查模型连接或本机服务日志"
-        finally:
-            self._running.pop(token, None)
-        finished = _now()
-        retry = None
-        # 被停止的任务不安排自动续跑：剩下的线索等用户手动「继续萃取」。
-        if cancelled:
-            error = "cancelled"
-        if not cancelled and (
-            (error and attempts + 1 < limits["job_attempts"]) or (not error and result.get("has_more"))
-        ):
-            delay = backoff_minutes(limits, "job", attempts) if error else limits["continuation_minutes"]
-            retry = (datetime.fromisoformat(finished) + timedelta(minutes=delay)).isoformat(timespec="microseconds")
-            if not error and result.get("next_material_retry_at"):
-                retry = max(retry, result["next_material_retry_at"])
-        result = {"processed": 0, "generated": 0, "filtered": 0, "missing_excerpt": 0,
-                  "supplemented": 0, "failed": int(error is not None and not cancelled), **scope, **result,
-                  "started": True, "running": False, "error": error, "retry_at": retry, "attempts": attempts + 1}
-        with self.workspace.connection(write=True) as db:
-            if stage == "screening":
-                checkpoint = db.execute(
-                    "SELECT result_json,lease_until FROM discovery_jobs WHERE stage=? AND token=? AND finished_at IS NULL",
-                    (stage, token),
-                ).fetchone()
-                if not checkpoint:
-                    return {"started": True, "running": False, "processed": 0, "error": "lease_lost", "interrupted": True}
-                progress = json.loads(checkpoint["result_json"]).get("progress")
-                if progress:
-                    for key in ("processed", "generated", "filtered", "supplemented", "model_processed"):
-                        result[key] = progress[key]
-                    result["failed"] = progress["excerpt_failed"] + int(error is not None and not cancelled)
-                    result["progress"] = progress
-                if not checkpoint["lease_until"] or checkpoint["lease_until"] <= finished:
-                    result["interrupted"] = True
-            changed = db.execute("""UPDATE discovery_jobs SET lease_until=NULL,finished_at=?,error=?,
-                result_json=?,next_attempt_at=?,attempts=? WHERE stage=? AND token=? AND finished_at IS NULL""",
-                (finished, error, _json(result), retry,
-                 0 if cancelled else (attempts + 1 if error else 0), stage, token)).rowcount
-        if not changed:
-            return {"started": True, "running": False, "processed": 0, "error": "lease_lost", "interrupted": True}
-        return {**result, "finished_at": finished}
+
+        def _execute() -> dict[str, Any]:
+            result, error = {}, None
+            cancelled = False
+            try:
+                with bind_token(cancel_token):
+                    # 停止指令可能比任务行先到（刚点开始就点停止）：落库后再确认一次。
+                    check_cancelled()
+                    result = work(token, started)
+                error = result.get("error")
+            except OperationCancelled:
+                # 用户主动停止：任务行通常已由 stop_screening 标记好，这里只负责收尾。
+                cancelled = True
+                result = {"interrupted": True, "cancelled": True, "has_more": True}
+            except BudgetExhausted:
+                result = {"budget_exhausted": True, "has_more": True}
+            except WorkspaceError as exc:
+                error = "模型请求失败，请检查模型连接与额度" if str(exc).startswith("模型请求失败") else str(exc)[:400]
+            except Exception:
+                LOGGER.exception("发现任务 %s 失败", stage)
+                error = "发现任务执行失败，请检查模型连接或本机服务日志"
+            finally:
+                self._running.pop(token, None)
+            finished = _now()
+            retry = None
+            # 被停止的任务不安排自动续跑：剩下的线索等用户手动「继续萃取」。
+            if cancelled:
+                error = "cancelled"
+            if not cancelled and (
+                (error and attempts + 1 < limits["job_attempts"]) or (not error and result.get("has_more"))
+            ):
+                delay = backoff_minutes(limits, "job", attempts) if error else limits["continuation_minutes"]
+                retry = (datetime.fromisoformat(finished) + timedelta(minutes=delay)).isoformat(timespec="microseconds")
+                if not error and result.get("next_material_retry_at"):
+                    retry = max(retry, result["next_material_retry_at"])
+            result = {"processed": 0, "generated": 0, "filtered": 0, "missing_excerpt": 0,
+                      "supplemented": 0, "failed": int(error is not None and not cancelled), **scope, **result,
+                      "started": True, "running": False, "error": error, "retry_at": retry, "attempts": attempts + 1}
+            with self.workspace.connection(write=True) as db:
+                if stage == "screening":
+                    checkpoint = db.execute(
+                        "SELECT result_json,lease_until FROM discovery_jobs WHERE stage=? AND token=? AND finished_at IS NULL",
+                        (stage, token),
+                    ).fetchone()
+                    if not checkpoint:
+                        return {"started": True, "running": False, "processed": 0, "error": "lease_lost", "interrupted": True}
+                    progress = json.loads(checkpoint["result_json"]).get("progress")
+                    if progress:
+                        for key in ("processed", "generated", "filtered", "supplemented", "model_processed"):
+                            result[key] = progress[key]
+                        result["failed"] = progress["excerpt_failed"] + int(error is not None and not cancelled)
+                        result["progress"] = progress
+                    if not checkpoint["lease_until"] or checkpoint["lease_until"] <= finished:
+                        result["interrupted"] = True
+                changed = db.execute("""UPDATE discovery_jobs SET lease_until=NULL,finished_at=?,error=?,
+                    result_json=?,next_attempt_at=?,attempts=? WHERE stage=? AND token=? AND finished_at IS NULL""",
+                    (finished, error, _json(result), retry,
+                     0 if cancelled else (attempts + 1 if error else 0), stage, token)).rowcount
+            if not changed:
+                return {"started": True, "running": False, "processed": 0, "error": "lease_lost", "interrupted": True}
+            return {**result, "finished_at": finished}
+
+        if background:
+            threading.Thread(target=_execute, name=f"mica-{stage}-{token[:8]}", daemon=True).start()
+            return {
+                "processed": 0, "generated": 0, "filtered": 0, "missing_excerpt": 0,
+                "supplemented": 0, "failed": 0, **scope,
+                "started": True, "running": True, "token": token, "started_at": started,
+                "error": None, "retry_at": None, "attempts": attempts + 1,
+            }
+        return _execute()
 
     @staticmethod
     def _screen_progress(db: Any, token: str, phase: str, progress: dict[str, Any]) -> None:
@@ -1224,7 +1246,9 @@ class DiscoveryService:
         return {"interrupted": interrupted,
                 "error": "模型输出未通过标题和摘要校验，相关线索仍待预处理" if deferred and not processed else None}
 
-    def rescreen_recent(self, *, days: int = 14, include_unscored: bool = True) -> dict[str, Any]:
+    def rescreen_recent(
+        self, *, days: int = 14, include_unscored: bool = True, background: bool = False,
+    ) -> dict[str, Any]:
         """按当前规则复用已完成的结果，并补齐本次范围内尚未完成的条目。"""
         started = _now()
         safe_days = min(max(int(days), 1), 60)
@@ -1342,6 +1366,7 @@ class DiscoveryService:
                     candidate_scope=candidate_scope, local_changes=local_changes,
                 ),
                 manual=True,
+                background=background,
             )
         elif local_changes:
             check_cancelled()

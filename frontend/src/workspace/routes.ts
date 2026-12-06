@@ -29,10 +29,10 @@ export const discoverySettingsTabs = [
 ] as const;
 
 export const modelSettingsTabs = [
-  { id: "routes", label: "应用路由" },
   { id: "pool", label: "模型池" },
-  { id: "usage", label: "用量统计" },
+  { id: "routes", label: "选择模型" },
   { id: "budget", label: "每日预算" },
+  { id: "usage", label: "用量统计" },
   { id: "search", label: "搜索服务" },
 ] as const;
 
@@ -75,7 +75,7 @@ export function readWorkspaceLocation(): WorkspaceLocation {
     case "outputs":
       return { page, id: resourceId(view) };
     case "settings": {
-      const modelTab = detail === "add" ? detail : modelSettingsTabs.find((entry) => entry.id === detail)?.id ?? "routes";
+      const modelTab = detail === "add" ? detail : modelSettingsTabs.find((entry) => entry.id === detail)?.id ?? "pool";
       return {
         page,
         tab: settingsTabs.find((entry) => entry.id === view)?.id ?? "models",

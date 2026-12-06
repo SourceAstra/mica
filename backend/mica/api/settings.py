@@ -30,16 +30,19 @@ ABOUT_META = {
 
 # 关于页「更新说明」：与 CHANGELOG.md 的当期小节保持一致（发新版本时同步改这两处）。
 RELEASE_NOTES = {
-    "version": "0.1.1",
-    "date": "2026-12-05",
+    "version": "0.1.2",
+    "date": "2026-12-06",
     "sections": [
         {
             "title": "更新说明",
             "items": [
-                "修复「检查更新」在带代理环境下不可用：版本清单国内直连获取，不受终端代理影响，失败时给出具体原因",
-                "清理安装包中的构建机路径残留（zip 条目名与内嵌依赖脚本）",
-                "发布流程加固：公开线版本一致性守卫与 --dry-run 真预演",
-                "本版为 v0.1.0 的净化重构建，建议所有用户升级",
+                "安全加固：MCP 检索/证据/核验全部入口执行私有资料可见性边界，私有知识库接外部模型客户端不再越权出站",
+                "首次引导改为显式授权开启自动 AI 筛选；未配置模型不隐性扣费，并明确提示待筛选原因",
+                "手动筛选改异步后台执行（秒级返回、可随时停止），不再长时间阻塞等待",
+                "费用护栏收紧：未知单价模型不再按 ¥0 估算放行，设有金额预算时直接拦截",
+                "模型与预算设置重构：五标签页（模型池 / 选择模型 / 每日预算 / 用量统计 / 搜索服务），模型「测试」真正显示回复内容",
+                "新装默认调整：采集 01:30 / AI 处理 03:30 / 睡梦 00:30；模型输出上限 32768、超时 300 秒；每日预算 模型 100 / 搜索 100 次（存量配置不受影响）",
+                "修复：RSS 条目 http 链接自动升级 https（IETF 等源恢复抓取）；论文发布日期按 DOI 修正",
             ],
         },
     ],
@@ -248,8 +251,11 @@ async def model_pool(request: Request) -> JSONResponse:
 
 
 async def discover_models_endpoint(request: Request) -> JSONResponse:
-    """根据 Base URL 与 API Key / $环境变量名实时探测可用模型列表。"""
+    """读取模型目录，并按发现范围和关键词筛选。"""
     body = await _object_body(request)
+    model_filter = _field(body, "model_filter").lower() or "free"
+    if model_filter not in ("free", "all"):
+        raise WorkspaceError("模型发现范围须为 free 或 all", 422)
     res = await run_in_threadpool(
         request.app.state.settings.discover_models,
         base_url=_field(body, "base_url"),
@@ -258,6 +264,8 @@ async def discover_models_endpoint(request: Request) -> JSONResponse:
         api_key_env=_field(body, "api_key_env"),
         existing_uid=_field(body, "existing_uid"),
         user_agent=_field(body, "user_agent"),
+        model_filter=model_filter,
+        keyword=_field(body, "keyword"),
     )
     return JSONResponse(res)
 

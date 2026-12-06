@@ -269,13 +269,13 @@ def today_cost(
     day: str,
     *,
     custom_pricing_map: dict[Any, Any] | None = None,
-) -> dict[str, float]:
-    """返回指定 UTC 日的累计费用与缓存节省金额（CNY）；缺表或旧列安全返回 0。"""
+) -> dict[str, Any]:
+    """返回指定 UTC 日的累计费用、缓存节省金额（CNY）及未定价模型列表；缺表或旧列安全返回 0。"""
     try:
         rows = [
             dict(r)
             for r in db.execute(
-                """SELECT model_id, protocol, input_tokens, output_tokens,
+                """SELECT model_id, protocol, requests, input_tokens, output_tokens,
                           cache_read_tokens, cache_write_tokens,
                           cost_cny, cache_saved_cny, cost_reports
                    FROM model_token_usage_daily WHERE day=?""",
@@ -283,15 +283,22 @@ def today_cost(
             )
         ]
     except sqlite3.OperationalError:
-        return {"cost_cny": 0.0, "cache_saved_cny": 0.0}
+        return {"cost_cny": 0.0, "cache_saved_cny": 0.0, "unpriced_models": []}
 
     total_cost = 0.0
     total_saved = 0.0
+    unpriced_set: set[str] = set()
     for row in rows:
-        cost_cny, saved_cny, _, _ = _row_cost(row, custom_pricing_map)
+        cost_cny, saved_cny, _, pricing = _row_cost(row, custom_pricing_map)
         total_cost += cost_cny
         total_saved += saved_cny
-    return {"cost_cny": round(total_cost, 6), "cache_saved_cny": round(total_saved, 6)}
+        if pricing.source == "unpriced" and int(row.get("requests") or 0) > 0 and row.get("model_id"):
+            unpriced_set.add(str(row["model_id"]))
+    return {
+        "cost_cny": round(total_cost, 6),
+        "cache_saved_cny": round(total_saved, 6),
+        "unpriced_models": sorted(unpriced_set),
+    }
 
 
 def _empty_bucket() -> dict[str, Any]:

@@ -271,7 +271,7 @@ def create_app() -> Starlette:
         await run_in_threadpool(branches.open)
         watches = WatchTargetStore(store)
         await run_in_threadpool(watches.open)
-        delivery = DeliveryStore(store, settings, usage)
+        delivery = DeliveryStore(store, settings, usage, rate_article=taste.rate_article)
         await run_in_threadpool(delivery.open)
         studio = StudioStore(store, gate, usage, settings=settings, on_usage_event=taste.apply_usage_event)
         await run_in_threadpool(studio.open)

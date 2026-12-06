@@ -373,8 +373,12 @@ def list_catalog_domains(user_dir: Path | None = None) -> list[dict[str, Any]]:
     return out
 
 
+_CJK_SPACE_RE = re.compile(r"(?<=[\u3400-\u9fff])\s+|\s+(?=[\u3400-\u9fff])")
+
+
 def _normalize_domain(value: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+    collapsed = " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+    return _CJK_SPACE_RE.sub("", collapsed)
 
 
 def _match_catalog_entry(user_domain: str, domains: list[dict[str, Any]]) -> dict[str, Any] | None:

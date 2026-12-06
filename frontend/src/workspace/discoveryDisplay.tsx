@@ -152,12 +152,23 @@ export function formatShortDayChip(day: string, today?: string): string {
   return base && target.year !== base.year ? `${target.year}年${short}` : short;
 }
 
+export function publicationDateLabel(adapter?: string, source?: string | null): string {
+  return adapter === "openalex" ? (source ? "出版信息" : "索引日期") : "发表于";
+}
+
 export function formatPublishedDate(
   value: string | null | undefined,
   timezone?: string,
 ): { label: string; iso: string; raw: string } | null {
   const raw = (value || "").trim();
   if (!raw) return null;
+  if (/^\d{4}$/.test(raw)) return { label: `${raw}年`, iso: raw, raw };
+  const pureMonth = /^(\d{4})-(\d{2})$/.exec(raw);
+  if (pureMonth) {
+    const month = Number(pureMonth[2]);
+    if (month < 1 || month > 12) return null;
+    return { label: `${pureMonth[1]}年${month}月`, iso: raw, raw };
+  }
   const pureDay = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
   if (pureDay) {
     const month = Number(pureDay[2]);

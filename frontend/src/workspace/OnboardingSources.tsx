@@ -525,7 +525,9 @@ export function OnboardingSources({
                           </span>
                           {originTag && <span className="onb-origin-tag">{originTag}</span>}
                           {source.probe?.latest_published_at && (
-                            <span className="onb-muted">最新更新 {source.probe.latest_published_at.slice(0, 10)}</span>
+                            <span className="onb-muted">
+                              {source.adapter === "openalex" ? "来源日期" : "最新更新"} {source.probe.latest_published_at.slice(0, 10)}
+                            </span>
                           )}
                         </div>
 

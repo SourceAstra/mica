@@ -16,10 +16,11 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from mica.remote import public_base_url
 from mica.knowledge.sources import public_url
+from mica.knowledge.usage import ARTICLE_VERDICTS, canonical_verdict
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
 CHANNEL_ADAPTERS = ("webhook", "smtp", "private_rss", "daily_markdown")
@@ -43,10 +44,13 @@ class DeliveryStore:
         workspace: WorkspaceStore,
         settings: Any,
         usage: Any,
+        *,
+        rate_article: Callable[..., dict[str, Any]],
     ):
         self.workspace = workspace
         self.settings = settings
         self.usage = usage
+        self.rate_article = rate_article
 
     def open(self) -> None:
         with self.workspace.connection(write=True) as db:
@@ -295,8 +299,8 @@ class DeliveryStore:
         expected = hmac.new(self._hmac_key(), raw_token.encode(), hashlib.sha256).hexdigest()[:16]
         if not hmac.compare_digest(sig, expected):
             raise WorkspaceError("反馈链接签名校验失败", 403)
-        now = _now()
         with self.workspace.connection(write=True) as db:
+            now = _now()
             row = db.execute(
                 "SELECT * FROM feedback_tokens WHERE token=?", (token,)
             ).fetchone()
@@ -306,45 +310,61 @@ class DeliveryStore:
                 raise WorkspaceError("该反馈链接已使用并作废", 409)
             if row["expires_at"] < now:
                 raise WorkspaceError("该反馈链接已过期（超过7天）", 410)
+            record = self.submit_feedback(
+                target_type=row["target_type"], target_id=row["target_id"], verdict=row["verdict"],
+                release_id=row["release_id"], rule_id=row["rule_id"], actor="delivery_link", connection=db,
+            )
             db.execute(
                 "UPDATE feedback_tokens SET used_at=? WHERE token=?", (now, token)
             )
-        record = self.usage.record_feedback(
-            target_type=row["target_type"],
-            target_id=row["target_id"],
-            verdict=row["verdict"],
-            actor="delivery_link",
-            release_id=row["release_id"],
-            rule_id=row["rule_id"],
-        )
-        self._check_disturbance(row["rule_id"])
+            self._check_disturbance(db, row["rule_id"])
         return {"ok": True, "feedback": record}
 
-    def _check_disturbance(self, rule_id: str | None) -> None:
+    def submit_feedback(
+        self, *, target_type: str, target_id: str, verdict: str, reason: str = "",
+        release_id: str = "", rule_id: str | None = None, actor: str = "user", connection: Any = None,
+    ) -> dict[str, Any]:
+        if (target_type in ("candidate", "signal_cluster", "item", "knowledge_page")
+                and canonical_verdict(verdict, reason) in ARTICLE_VERDICTS):
+            record = self.rate_article(
+                target_type, target_id, verdict=verdict, reason=reason,
+                release_id=release_id, rule_id=rule_id, connection=connection, include_feedback=True,
+            )["feedback"]
+            return {
+                **{key: record[key] for key in ("id", "target_type", "target_id", "verdict", "reason",
+                                                "actor", "rule_id", "at", "visibility", "article_key")},
+                "evidence": record.get("evidence") or json.loads(record.get("evidence_json") or "null"),
+            }
+        return self.usage.record_feedback(
+            target_type=target_type, target_id=target_id, verdict=verdict, reason=reason,
+            release_id=release_id, rule_id=rule_id, actor=actor, connection=connection,
+        )
+
+    @staticmethod
+    def _check_disturbance(db: Any, rule_id: str | None) -> None:
         """连续 5 条同规则 T0 被标不相关时，生成降级建议待办，绝不自动静默。"""
         if not rule_id:
             return
-        with self.workspace.connection(write=True) as db:
-            rows = db.execute(
-                "SELECT verdict FROM feedback_records WHERE rule_id=? ORDER BY at DESC LIMIT 5",
+        rows = db.execute(
+            "SELECT verdict FROM feedback_records WHERE rule_id=? ORDER BY at DESC LIMIT 5",
+            (rule_id,),
+        ).fetchall()
+        if len(rows) == 5 and all(r["verdict"] == "irrelevant" for r in rows):
+            exists = db.execute(
+                "SELECT 1 FROM delivery_proposals WHERE rule_id=? AND status='pending'",
                 (rule_id,),
-            ).fetchall()
-            if len(rows) == 5 and all(r["verdict"] == "irrelevant" for r in rows):
-                exists = db.execute(
-                    "SELECT 1 FROM delivery_proposals WHERE rule_id=? AND status='pending'",
-                    (rule_id,),
-                ).fetchone()
-                if not exists:
-                    db.execute(
-                        "INSERT INTO delivery_proposals VALUES (?,?,?,?,'pending',?)",
-                        (
-                            _id(),
-                            rule_id,
-                            f"建议将规则 {rule_id} 由 T0 即时提醒降为 T1 每日精选",
-                            f"规则 {rule_id} 最近连续 5 条推送被标记为「不相关」，建议降低打扰频率。",
-                            _now(),
-                        ),
-                    )
+            ).fetchone()
+            if not exists:
+                db.execute(
+                    "INSERT INTO delivery_proposals VALUES (?,?,?,?,'pending',?)",
+                    (
+                        _id(),
+                        rule_id,
+                        f"建议将规则 {rule_id} 由 T0 即时提醒降为 T1 每日精选",
+                        f"规则 {rule_id} 最近连续 5 条推送被标记为「不相关」，建议降低打扰频率。",
+                        _now(),
+                    ),
+                )
 
     @staticmethod
     def _in_quiet_hours(rules: dict[str, Any]) -> bool:

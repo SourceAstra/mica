@@ -434,6 +434,7 @@ export type SourceCandidate = {
   title: string;
   url: string;
   published_at: string | null;
+  publication_date_source?: string | null;
   seen_at: string;
 };
 
@@ -599,6 +600,7 @@ export type DiscoveryProcessingResult = {
   /** 用户主动停止了本轮萃取（区别于租约丢失等被动中断）。 */
   cancelled?: boolean;
   pending?: number; has_more?: boolean; manual?: boolean; progress?: DiscoveryScreeningProgress;
+  started_at?: string; token?: string;
   finished_at?: string; next_material_retry_at?: string | null;
 };
 
@@ -616,6 +618,7 @@ export type DiscoveryScreeningStatus = {
   screening: DiscoveryJob<DiscoveryProcessingResult> | null;
   timezone: string;
   automatic_enabled: boolean;
+  model_ready?: boolean;
 };
 
 export type DiscoveryCollectionToday = {
@@ -882,6 +885,9 @@ export type ProviderPreset = {
   base_url: string;
   default_env: string;
   default_user_agent?: string;
+  default_model_id?: string;
+  offer_label?: string;
+  offer_url?: string;
 };
 
 export type EnvKeyInfo = {
@@ -1094,6 +1100,7 @@ export type SignalClusterMember = {
   title: string;
   url: string;
   published_at: string | null;
+  publication_date_source?: string | null;
   seen_at: string;
   excerpt: string;
   source_title: string;

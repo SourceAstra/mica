@@ -709,7 +709,7 @@ class TasteModelService:
         c_neg = float(spec["c_neg"]) * decay
         t_pos = float(spec["t_pos"]) * decay
         t_neg = float(spec["t_neg"]) * decay
-        depth_delta = float(spec["depth"])
+        depth_delta = float(spec["depth"]) * decay
 
         ts_stamp = ts_now or _now()
 
@@ -775,11 +775,13 @@ class TasteModelService:
 
     def rate_article(
         self, target_type: str, target_id: str, *, verdict: str, reason: str = "",
-        concepts: list[str] | None = None,
+        concepts: list[str] | None = None, release_id: str = "", rule_id: str | None = None,
+        connection: Any = None, include_feedback: bool = False,
     ) -> dict[str, Any]:
-        with self.workspace.connection(write=True) as db:
+        with (nullcontext(connection) if connection is not None else self.workspace.connection(write=True)) as db:
             saved = self.usage.save_article_feedback(
                 db, target_type=target_type, target_id=target_id, verdict=verdict, reason=reason, concepts=concepts,
+                release_id=release_id, rule_id=rule_id,
             )
             verdict = saved["evaluation"]["verdict"]
             dismissed = verdict == "irrelevant"
@@ -790,7 +792,8 @@ class TasteModelService:
                            (saved["identity"]["article_key"],))
                 saved["evaluation"]["taste_applied"] = True
         return {"verdict": verdict, "dismissed": dismissed and target_type in ("candidate", "signal_cluster"),
-                "evaluation": saved["evaluation"], **projected}
+                "evaluation": saved["evaluation"], **projected,
+                **({"feedback": saved["record"]} if include_feedback else {})}
 
     def restore_article(self, target_type: str, target_id: str) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:
@@ -816,26 +819,27 @@ class TasteModelService:
         if not saved["changed"]:
             return {"taste_revision": state["revision"], "effect": "当前反馈已记录"}
         record = saved.get("record") or {}
-        prior_evidence = saved.get("prior_evidence") or {}
-        evidence = record.get("evidence") or prior_evidence
+        prior_evidence = saved.get("prior_evidence") or []
+        evidence = record.get("evidence") or next(iter(prior_evidence), {})
+        related_evidence = [evidence, *prior_evidence]
         terms = _normalize_terms(
             (saved.get("evaluation") or {}).get("concepts") or identity["concepts"],
             fallback_text=f"{identity['title']} {identity['summary']}", limit=6,
         )
-        affected = {identity["domain"], evidence.get("domain"), prior_evidence.get("domain")} - {"", None}
+        affected = {identity["domain"], *(entry.get("domain") for entry in related_evidence)} - {"", None}
         payload, count = self._recompute_from_ledger(
             state, connection=db, source_signals=self.usage.public_host_signals(db, _now()),
         )
         payload.pop("_depth_reasons", None)
         # Retain projections outside the changed fact and its derived evidence.
-        affected_concepts = set(terms) | set(_normalize_terms(
-            prior_evidence.get("concepts"), fallback_text=f"{prior_evidence.get('title', '')} {prior_evidence.get('excerpt', '')}",
-            limit=6,
-        ))
-        affected_topics = {identity["topic_branch"], *affected, evidence.get("topic_branch"),
-                           prior_evidence.get("topic_branch")}
-        affected_ids = {evidence.get("direction_id"), prior_evidence.get("direction_id")} - {"", None}
-        affected_types = {identity["signal_type"], evidence.get("signal_type"), prior_evidence.get("signal_type")}
+        affected_concepts = set(terms)
+        for entry in related_evidence:
+            affected_concepts.update(_normalize_terms(
+                entry.get("concepts"), fallback_text=f"{entry.get('title', '')} {entry.get('excerpt', '')}", limit=6,
+            ))
+        affected_topics = {identity["topic_branch"], *affected, *(entry.get("topic_branch") for entry in related_evidence)}
+        affected_ids = {entry.get("direction_id") for entry in related_evidence} - {"", None}
+        affected_types = {identity["signal_type"], *(entry.get("signal_type") for entry in related_evidence)}
         old_sleep = state.get("sleep_learning") or {}
         new_sleep = payload.get("sleep_learning") or {}
         affected_concepts.update(
@@ -898,17 +902,18 @@ class TasteModelService:
         concepts: list[str] | None = None,
         reason: str = "",
         visibility: str = "public_source",
+        connection: Any = None,
     ) -> dict[str, Any]:
         """根据轻反馈、伴读评价或采纳动作立即更新细粒度概念、信息形态、深度底线与专题热度。"""
         if visibility != "public_source":
-            state = self.current()
+            state = self.current(connection=connection)
             return {
                 **state,
                 "last_effect": "私有资料评价仅用于本机智库分级，不外发概念",
                 "taste_skipped": True,
             }
 
-        with self.workspace.connection(write=True) as db:
+        with (nullcontext(connection) if connection is not None else self.workspace.connection(write=True)) as db:
             state = self.current(connection=db)
             base = self._base_payload_from_state(state)
             topics = base["topics"]
@@ -971,7 +976,7 @@ class TasteModelService:
             )
             return {**updated, "last_effect": effect}
 
-    def apply_usage_event(self, event: dict[str, Any]) -> None:
+    def apply_usage_event(self, event: dict[str, Any], connection: Any = None) -> None:
         """对成功写入的新公开事件应用与夜间回放相同的权重。"""
         if event["deduplicated"] or event["visibility"] != "public_source":
             return
@@ -987,6 +992,7 @@ class TasteModelService:
             signal_type=meta.get("signal_type") or "",
             concepts=meta.get("concepts") or [],
             verdict=verdict,
+            connection=connection,
         )
 
     def forget_concept(self, *, revision: int, concept: str) -> dict[str, Any]:
@@ -1990,13 +1996,30 @@ class TasteModelService:
         approved_rules = [rule for rule in state.get("editorial_rules", [])
                           if rule.get("origin") == "manual" or rule.get("locked")]
         public = self.public_prompt_context(state={**state, "editorial_rules": approved_rules})
+        feedback_refs = self.feedback_references()
+        feedback_scopes = {ref["id"]: (ref["domain"], ref["direction_id"]) for ref in feedback_refs}
+        learned_terms = set(public["preferred_concepts"]) - manual_concepts.keys()
+        learned_concepts: dict[tuple[str, str], set[str]] = defaultdict(set)
+        for ref in feedback_refs:
+            if ref["verdict"] in ("high_value", "useful"):
+                learned_concepts[feedback_scopes[ref["id"]]].update(learned_terms.intersection(ref["concepts"]))
+        for entry in self.scoped_concepts(state):
+            if entry.get("polarity") != "prefer" or entry["term"] in manual_concepts:
+                continue
+            scope = (entry["domain"], entry.get("direction_id") or "")
+            refs = entry.get("feedback_ids") or []
+            if refs and all(feedback_scopes.get(ref) == scope for ref in refs):
+                learned_concepts[scope].add(entry["term"])
+        topics = [topic for topic in (state.get("topics") or []) if not topic.get("hidden")]
         return {
             **public,
             "preferred_concepts": [term for term, rule in manual_concepts.items() if rule.get("polarity") == "prefer"],
-            "direction_depths": {t["direction_id"]: t["depth_floor"] for t in (state.get("topics") or [])
-                                 if t.get("direction_id") and not t.get("hidden")},
+            "learned_concepts": {scope: sorted(terms)[:6] for scope, terms in learned_concepts.items() if terms},
+            "direction_depths": {topic["direction_id"]: topic["depth_floor"] for topic in topics if topic.get("direction_id")},
+            "domain_depths": {topic["name"]: topic["depth_floor"] for topic in topics
+                              if not topic.get("local_only") and topic["name"] == topic.get("parent_domain")},
             "hard_suppressions": [{"term": term, "manual": True} for term, rule in manual_concepts.items()
                                   if rule.get("polarity") == "suppress"],
             "scoped_rules": [rule for rule in approved_rules if rule.get("domain")],
-            "feedback_refs": self.feedback_references(),
+            "feedback_refs": feedback_refs,
         }

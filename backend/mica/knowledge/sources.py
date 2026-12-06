@@ -31,6 +31,7 @@ from .discovery_lineage import (
 )
 from . import runlog
 from .licensed_sources import Credentials, LicensedAdapter, PROVIDERS, is_licensed_api_url, provider_for
+from .publication_dates import PUBLISHER_ISSUES, verify_openalex_dates
 from .search_providers import source_search_enabled
 from .source_excerpt import MAX_EXCERPT_CHARS, page_text, source_text, specific_excerpt
 from .web_list import extract_web_list, normalize_web_list
@@ -142,6 +143,17 @@ def public_url(value: str) -> str:
         return urlunsplit(("https", authority, parts.path or "/", parts.query, ""))
     except (ValueError, UnicodeError) as exc:
         raise WorkspaceError("来源只允许无凭据的公开 HTTPS 地址与443端口", 422) from exc
+
+
+def _public_entry_url(base_url: str, raw_link: str) -> str:
+    joined = urljoin(base_url, raw_link.strip())
+    parts = urlsplit(joined)
+    if parts.scheme == "http" and parts.port in (None, 80) and parts.hostname:
+        host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+        joined = urlunsplit(("https", host, parts.path, parts.query, ""))
+    elif parts.fragment:
+        joined = urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+    return public_url(joined)
 
 
 def _verify_direct_dns(host: str) -> None:
@@ -475,7 +487,7 @@ def _extract_web_articles(html_text: str, base_url: str) -> list[dict[str, str |
         if not _looks_like_article_title(title):
             continue
         try:
-            u = public_url(urljoin(base_url, raw_href))
+            u = _public_entry_url(base_url, raw_href)
         except WorkspaceError:
             continue
         u_host = (urlsplit(u).hostname or "").lower()
@@ -584,7 +596,7 @@ class PublicFeedAdapter:
             if not title or not link:
                 continue
             try:
-                link = public_url(urljoin(url, link))
+                link = _public_entry_url(url, link)
             except WorkspaceError:
                 continue
             results.append(
@@ -819,6 +831,17 @@ class OpenAlexAdapter:
             )
         if not out:
             raise WorkspaceError("OpenAlex 未取得可保存的公开文献条目", 422)
+        indexed_dates = {
+            doi.lower(): indexed_date for entry in out
+            if (doi := entry["version_tag"]) and (indexed_date := entry["published_at"])
+        }
+        dates = verify_openalex_dates(
+            indexed_dates, lambda url: _https_get(url, "application/json", deadline_seconds=4)[0],
+        )
+        for entry in out:
+            entry["publication_date"], entry["publication_date_source"] = dates.get(
+                (entry["version_tag"] or "").lower(), (None, None),
+            )
         return out
 
 
@@ -1035,9 +1058,18 @@ class SourceStore:
                 ("excerpt", "TEXT NOT NULL DEFAULT ''"),
                 ("excerpt_kind", "TEXT NOT NULL DEFAULT ''"),
                 ("material_revision", "INTEGER NOT NULL DEFAULT 0"),
+                ("publication_date", "TEXT"),
+                ("publication_date_source", "TEXT"),
             ):
                 if name not in candidate_cols:
                     db.execute(f"ALTER TABLE feed_candidates ADD COLUMN {name} {definition}")
+            for doi, (indexed_date, month, source) in PUBLISHER_ISSUES.items():
+                db.execute(
+                    """UPDATE feed_candidates SET publication_date=?,publication_date_source=?
+                       WHERE url=? AND published_at=? AND publication_date IS NULL
+                         AND source_id IN (SELECT id FROM feed_sources WHERE adapter='openalex')""",
+                    (month, source, f"https://doi.org/{doi}", indexed_date),
+                )
             db.execute(
                 """CREATE TABLE IF NOT EXISTS source_startups (
                     profile_revision TEXT NOT NULL, url TEXT NOT NULL, payload TEXT NOT NULL,
@@ -1481,15 +1513,26 @@ class SourceStore:
             excerpt_kind = (entry.get("excerpt_kind") or "") if excerpt else ""
             cursor = db.execute(
                 """INSERT OR IGNORE INTO feed_candidates
-                   (id,source_id,title,url,published_at,seen_at,excerpt,excerpt_kind)
-                   VALUES(?,?,?,?,?,?,?,?)""",
+                   (id,source_id,title,url,published_at,seen_at,excerpt,excerpt_kind,
+                    publication_date,publication_date_source)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
                 (candidate_id, source_id, entry["title"], entry["url"], entry["published_at"],
-                 ts, excerpt, excerpt_kind),
+                 ts, excerpt, excerpt_kind, entry.get("publication_date"), entry.get("publication_date_source")),
             )
             if cursor.rowcount:
                 saved_entries.append(entry)
                 candidate_ids.append(candidate_id)
-            elif excerpt:
+                continue
+            if "publication_date" in entry and entry["published_at"]:
+                db.execute(
+                    """UPDATE feed_candidates SET published_at=:published_at, publication_date=:publication_date,
+                           publication_date_source=:publication_date_source
+                       WHERE id=:id AND (published_at IS NOT :published_at OR
+                           (:publication_date IS NOT NULL AND (publication_date IS NOT :publication_date OR
+                            publication_date_source IS NOT :publication_date_source)))""",
+                    {**entry, "id": candidate_id},
+                )
+            if excerpt:
                 supplemented += db.execute(
                     """UPDATE feed_candidates SET title=?,excerpt=?,excerpt_kind=?,
                            published_at=COALESCE(?,published_at),material_revision=material_revision+1
@@ -1944,7 +1987,8 @@ class SourceStore:
             return [
                 dict(row)
                 for row in db.execute(
-                    """SELECT id,title,url,published_at,seen_at,excerpt,excerpt_kind FROM feed_candidates
+                    """SELECT id,title,url,COALESCE(publication_date,published_at) AS published_at,
+                              publication_date_source,seen_at,excerpt,excerpt_kind FROM feed_candidates
                        WHERE source_id=? ORDER BY seen_at DESC,id LIMIT 100""",
                     (source_id,),
                 )
@@ -1965,9 +2009,11 @@ class SourceStore:
                 "公开来源线索，内容与出处待核对。",
                 row["title"],
                 row["url"],
-                "来源日期（自报）: " + (row["published_at"] or "未提供"),
+                "来源日期 " + (row["publication_date"] or row["published_at"] or "未提供"),
             )
         )
+        if row["publication_date_source"]:
+            text += "\n日期依据 " + row["publication_date_source"]
         if row["excerpt"]:
             text += "\n\n来源短摘：\n" + row["excerpt"]
         item = self.workspace.import_item(

@@ -204,6 +204,23 @@ def _engine_list(w: SimpleNamespace, scope: str, unrated_only: bool) -> list[dic
     return items
 
 
+def _snapshot_ids(w: SimpleNamespace, plugin: _RecordingPlugin) -> list[str]:
+    """第 1 页存下的续翻快照（引擎翻页的真实依据，评价/重排都不改变它）。"""
+    feed = w.hub.store.get_peer_state(plugin.manifest.id, PEER).get("feed") or {}
+    return [str(i) for i in (feed.get("ids") or [])]
+
+
+def _current_items(w: SimpleNamespace, scope: str) -> dict[str, dict[str, Any]]:
+    """当前全量列表（不做未审过滤），与引擎发送时的 by_id 同源。"""
+    if scope == "today":
+        items = list(w.env.briefing.today_briefing().get("signals") or [])
+        if not items:
+            items = list(w.env.briefing.radar_clusters().get("clusters") or [])
+    else:
+        items = list(w.env.briefing.radar_clusters().get("clusters") or [])
+    return {str(s.get("id")): s for s in items}
+
+
 def _re_pin_briefing(w: SimpleNamespace) -> None:
     """单篇评价会让品味模型升版，下一次取今日列表时触发日报重建。
 
@@ -252,15 +269,23 @@ def test_feed_paging_does_not_skip_items_removed_by_rating(
     page2 = _feed(w, plugin, _next_button(plugin))
     assert page2, "第 2 页不应为空"
 
-    remaining = _engine_list(w, scope, unrated_only)
-    shown_ids = {view.cluster_id for view in page1 + page2}
-    shown_remaining = [s["title"] for s in remaining if s["id"] in shown_ids]
-    # 已展示的必须是剩余列表的连续前缀：既不跳过，也不重复
-    assert shown_remaining == [s["title"] for s in remaining[: len(shown_remaining)]]
+    # 快照续翻契约：第 2 页＝第 1 页快照第 6-10 位中「仍可发」的条目，按快照原序。
+    # 评价/重建让列表收缩时不允许跳过仍然存在的快照条目，也不得重复发送。
+    snapshot_ids = _snapshot_ids(w, plugin)
+    items = _current_items(w, scope)
+
+    def _servable(ident: str) -> bool:
+        entry = items.get(ident)
+        return entry is not None and not (unrated_only and entry.get("user_verdict"))
+
+    expected_page2 = [items[i]["title"] for i in snapshot_ids[5:10] if _servable(i)]
+    shown = [view.title for view in page1 + page2]
+    assert len(shown) == len(set(shown)), "翻页不得重复发送同一信号"
+    assert [view.title for view in page2] == expected_page2
 
 
 def test_feed_paging_survives_text_next_page_and_list_reshuffle(tmp_path: Path) -> None:
-    """文字指令「下一批」同样按快照翻页；快照里的条目掉出当前列表时仍会补发。"""
+    """文字指令「下一批」同样按快照翻页；快照窗口内的条目被评价出列时被跳过，其余按快照原序继续。"""
     w = _world(tmp_path, old=12)
     plugin = _RecordingPlugin(WEIXIN_MANIFEST, weixin_renderer, "wx")
     _use(w, plugin, "weixin")
@@ -270,9 +295,17 @@ def test_feed_paging_survives_text_next_page_and_list_reshuffle(tmp_path: Path) 
             channel_id="weixin", peer_id=PEER, action="feedback",
             payload={"cluster_id": view.cluster_id, "verdict": "known"},
         ))
-    expected_next = _engine_list(w, "radar", True)[3]["id"]  # 评价 2 张后，紧随第 1 页已展示部分的那一条
-    with w.env.workspace.connection(write=True) as db:
-        db.execute("UPDATE signal_clusters SET tier='T2' WHERE id=?", (expected_next,))
+    # 让快照窗口第 1 位（第 2 页本应发出的下一条）也被评价出列，验证跳过后其余条目按快照原序补上
+    snapshot_ids = _snapshot_ids(w, plugin)
+    w.hub.engine.handle_action(InboundAction(
+        channel_id="weixin", peer_id=PEER, action="feedback",
+        payload={"cluster_id": snapshot_ids[5], "verdict": "known"},
+    ))
+    items = _current_items(w, "radar")
+    expected = [
+        items[i]["title"] for i in snapshot_ids[5:10]
+        if i in items and not items[i].get("user_verdict")
+    ]
 
     w.hub.engine._dispatch_message(
         plugin,
@@ -282,7 +315,7 @@ def test_feed_paging_survives_text_next_page_and_list_reshuffle(tmp_path: Path) 
     )
     page2 = [view for kind, view, _ in plugin.sent if kind == "signal"][len(page1):]
     titles = [view.title for view in page2]
-    assert titles == [s["title"] for s in _engine_list(w, "radar", True)[3:8]]
+    assert titles == expected
 
 
 # ============================================================================== 精读

@@ -27,6 +27,13 @@ CHANGE_KINDS = {
 PHASES = {"baseline", "baseline_recent", "steady"}
 
 
+def _strictest_visibility(*values: str | None) -> str:
+    cleaned = [v for v in values if v]
+    if cleaned and all(v == "public_source" for v in cleaned):
+        return "public_source"
+    return "local_only"
+
+
 class KnowledgeStore:
     def __init__(
         self,
@@ -106,6 +113,10 @@ class KnowledgeStore:
                 for key in ("excerpt", "source_sha256", "start_line", "end_line")
             ):
                 raise WorkspaceError("知识与原文绑定不匹配", 409)
+            entry["visibility"] = _strictest_visibility(
+                entry.get("visibility", "local_only"),
+                item.get("visibility", "local_only"),
+            )
         except WorkspaceError as exc:
             if exc.status not in (404, 409):
                 raise
@@ -115,6 +126,7 @@ class KnowledgeStore:
                 "conditions": "",
                 "status": "retracted",
                 "evidence_status": "unavailable",
+                "visibility": _strictest_visibility(entry.get("visibility", "local_only")),
                 "warning": "来源已撤回或证据失效，原文已停止提供",
             }
         return entry
@@ -173,6 +185,12 @@ class KnowledgeStore:
             or item.get("end_line") != text.count("\n", 0, start + len(excerpt) - 1) + 1
         ):
             raise WorkspaceError("摘录与当前原文定位不匹配", 409)
+        effective_vis = _strictest_visibility(
+            item.get("visibility", "local_only"),
+            current.get("visibility", "local_only"),
+        )
+        if item.get("visibility") != effective_vis:
+            return {**item, "visibility": effective_vis}
         return item
 
     @staticmethod
@@ -309,6 +327,12 @@ class KnowledgeStore:
             else None
         )
 
+        effective_visibility = (
+            _strictest_visibility(previous.get("visibility", "local_only"), item.get("visibility", "local_only"))
+            if previous
+            else _strictest_visibility(item.get("visibility", "local_only"))
+        )
+
         # P02: 调用统一七维 VerificationGate（严禁伪造语义 PASS）
         verification = self.gate.evaluate(
             policy="engine_knowledge",
@@ -325,7 +349,7 @@ class KnowledgeStore:
                 "withdrawn": item.get("status") == "withdrawn",
                 "has_conflict": resolved_kind == "CONTRADICT",
                 "change_kind": resolved_kind,
-                "visibility": item.get("visibility", "local_only"),
+                "visibility": effective_visibility,
                 "license_status": item.get("license_status", "unknown"),
                 "independent_source_count": 2 if resolved_kind == "STRENGTHEN" else 1,
             },
@@ -401,7 +425,7 @@ class KnowledgeStore:
             status=final_status,
             change_kind=resolved_kind,
             phase=phase,
-            visibility=item.get("visibility", "local_only"),
+            visibility=effective_visibility,
             verification_id=verification["id"],
             verification_decision=verification["decision"],
             factual_verdict=verification["factual_verdict"],
@@ -995,9 +1019,12 @@ class KnowledgeStore:
         offset: int = 0,
         include_disputed: bool = False,
         phase: str = "",
+        public_only: bool = False,
     ) -> dict[str, Any]:
         statuses = "('active','disputed')" if include_disputed else "('active')"
         where, args = f"p.status IN {statuses}", []
+        if public_only:
+            where += " AND json_extract(r.metadata,'$.visibility')='public_source'"
         if phase:
             where += " AND json_extract(r.metadata,'$.phase')=?"
             args.append(phase)
@@ -1042,6 +1069,9 @@ class KnowledgeStore:
             entry = self._read_entry(row)
             if entry.get("evidence_status") == "unavailable":
                 continue
+            if public_only and entry.get("visibility") != "public_source":
+                total = max(0, total - 1)
+                continue
             sid = entry.get("source_item_id") or ""
             entry["topics"] = catalog.merge_topics(
                 entry.get("domain") or "",
@@ -1054,16 +1084,24 @@ class KnowledgeStore:
             next_offset=offset + len(entries) if offset + len(entries) < total else None,
         )
 
-    def changes(self, *, after: int = 0) -> dict[str, Any]:
+    def changes(self, *, after: int = 0, public_only: bool = False) -> dict[str, Any]:
         if type(after) is not int or after < 0:
             raise WorkspaceError("变化游标无效", 400)
+        sql = (
+            "SELECT * FROM knowledge_revisions WHERE seq>? AND json_extract(metadata,'$.visibility')='public_source' ORDER BY seq LIMIT ?"
+            if public_only
+            else "SELECT * FROM knowledge_revisions WHERE seq>? ORDER BY seq LIMIT ?"
+        )
         with self.workspace.connection() as db:
-            rows = db.execute(
-                "SELECT * FROM knowledge_revisions WHERE seq>? ORDER BY seq LIMIT ?",
-                (after, PAGE_SIZE),
-            ).fetchall()
+            rows = db.execute(sql, (after, PAGE_SIZE)).fetchall()
+        entries = []
+        for r in rows:
+            entry = self._read_entry(r)
+            if public_only and entry.get("visibility") != "public_source":
+                continue
+            entries.append(entry)
         return dict(
-            entries=[self._read_entry(r) for r in rows],
+            entries=entries,
             next_after=rows[-1]["seq"] if rows else after,
         )
 

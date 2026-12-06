@@ -599,15 +599,15 @@ def _run_studio_chat(
                     + (f"绑定原文节选：\n{raw_extra}" if raw_extra else "")
                 )
                 vis = entry.get("visibility", "local_only")
-                event = usage.record_event(
+                usage.record_event(
                     target_type="knowledge_page",
                     target_id=entry["id"],
                     release_id=entry["revision_id"],
                     action="cited_in_output",
                     context_ref=output_id,
                     visibility=vis,
+                    on_learning_event=taste.apply_usage_event,
                 )
-                taste.apply_usage_event(event)
             elif r_type == "item":
                 idoc = ws.get_item(r_id)
                 it = idoc["item"]
@@ -1231,15 +1231,15 @@ def _record_cited_pages_usage(request: Request, cited_pages: list[dict], output_
     taste = request.app.state.taste
     for entry in cited_pages:
         vis = entry.get("visibility", "local_only")
-        event = usage.record_event(
+        usage.record_event(
             target_type="knowledge_page",
             target_id=entry["id"],
             release_id=entry["revision_id"],
             action="cited_in_output",
             context_ref=output_id,
             visibility=vis,
+            on_learning_event=taste.apply_usage_event,
         )
-        taste.apply_usage_event(event)
 
 
 def _record_output_refs_usage(request: Request, output_id: str, *, action: str) -> None:
@@ -1262,15 +1262,15 @@ def _record_output_refs_usage(request: Request, output_id: str, *, action: str) 
             continue
         if entry.get("visibility") != "public_source":
             continue
-        evt = usage.record_event(
+        usage.record_event(
             target_type="knowledge_page",
             target_id=entry["id"],
             release_id=entry["revision_id"],
             action=action,
             context_ref=output_id,
             visibility="public_source",
+            on_learning_event=taste.apply_usage_event,
         )
-        taste.apply_usage_event(evt)
 
 
 async def stream_output_draft(request: Request) -> StreamingResponse:

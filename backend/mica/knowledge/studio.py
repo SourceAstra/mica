@@ -9,6 +9,7 @@ import html
 import json
 import re
 from datetime import datetime, timezone
+from sqlite3 import Connection
 from typing import Any, Callable
 
 from mica.knowledge import material_catalog as catalog
@@ -45,7 +46,7 @@ class StudioStore:
         usage: Any = None,
         settings: Any = None,
         *,
-        on_usage_event: Callable[[dict[str, Any]], None] | None = None,
+        on_usage_event: Callable[[dict[str, Any], Connection], None] | None = None,
     ):
         self.workspace = workspace
         self.gate = gate or VerificationGate(workspace)
@@ -903,24 +904,19 @@ class StudioStore:
                             int(bool(ref.get("is_key", True))),
                         ),
                     )
-        final_release = (
-            json.loads(self.workspace.read_object(existing[0])) if existing else release
-        )
-        if not existing and self.usage is not None and evidence:
-            for ref in linked_refs:
-                if ref.get("page_id"):
-                    event = self.usage.record_event(
-                        target_type="knowledge_page",
-                        target_id=ref["page_id"],
-                        release_id=final_release["id"],
-                        action="cited_in_output",
-                        actor="studio",
-                        context_ref=output_id,
-                        visibility=evidence.get("visibility", "local_only"),
-                    )
-                    if self._on_usage_event is not None:
-                        self._on_usage_event(event)
-        return final_release
+                    if self.usage is not None and evidence and ref.get("page_id"):
+                        self.usage.record_event(
+                            target_type="knowledge_page",
+                            target_id=ref["page_id"],
+                            release_id=release["id"],
+                            action="cited_in_output",
+                            actor="studio",
+                            context_ref=output_id,
+                            visibility=evidence.get("visibility", "local_only"),
+                            on_learning_event=self._on_usage_event,
+                            connection=db,
+                        )
+        return json.loads(self.workspace.read_object(existing[0])) if existing else release
 
     def list_releases(self, output_id: str) -> list[dict[str, Any]]:
         with self.workspace.connection() as db:

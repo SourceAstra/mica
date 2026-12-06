@@ -95,6 +95,7 @@ export function DiscoverView({
   const [collectAllBusy, setCollectAllBusy] = useState(false);
   const [reload, setReload] = useState(0);
   const [pollTick, setPollTick] = useState(0);
+  const [rankingRefresh, setRankingRefresh] = useState(0);
   const undoTimer = useRef<number | null>(null);
   const stageChosen = useRef(false);
   const [startupOpen, setStartupOpen] = useState(false);
@@ -204,7 +205,20 @@ export function DiscoverView({
           ? current : { key: radarQueryString, result: null, error: message(e) });
       });
     return () => controller.abort();
-  }, [tab, stage, radarQueryString, version, feedRevision]);
+  }, [tab, stage, radarQueryString, version, feedRevision, rankingRefresh]);
+
+  useEffect(() => {
+    if (tab !== "stream" || stage !== "signals") return;
+    const refreshRanking = () => {
+      if (!document.hidden) setRankingRefresh((value) => value + 1);
+    };
+    const timer = window.setInterval(refreshRanking, 30000);
+    document.addEventListener("visibilitychange", refreshRanking);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshRanking);
+    };
+  }, [tab, stage]);
 
   useEffect(() => {
     return () => {
@@ -293,6 +307,7 @@ export function DiscoverView({
       ...current,
       result: { ...current.result, clusters: current.result.clusters.filter((c) => c.id !== cluster.id) },
     } : current);
+    setRankingRefresh((value) => value + 1);
     pushUndo({ kind: "signal", id: cluster.id, title: cluster.title }, effect, tasteRevision);
   };
 
@@ -591,6 +606,7 @@ export function DiscoverView({
                           onDismissed={handleDismissed}
                           onFeedback={(_v, effect, tasteRevision) => {
                             if (tasteRevision) onTasteRevision?.(tasteRevision);
+                            setRankingRefresh((value) => value + 1);
                             setNotice(effect);
                           }}
                           onOpenKnowledge={openKnowledge}

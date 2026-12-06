@@ -22,7 +22,7 @@ import { LearningEvidence } from "./LearningEvidence";
 import { TechnicalReadingAction } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
 import { KeepTopicsModal } from "./TopicTagsModal";
-import { formatPublishedDate, formatShortDayChip } from "./discoveryDisplay";
+import { formatPublishedDate, formatShortDayChip, publicationDateLabel } from "./discoveryDisplay";
 import { libraryLocation } from "./routes";
 import type { SignalCluster, UnifiedFeedbackVerdict } from "./types";
 
@@ -171,11 +171,11 @@ export function SignalCard({
   const breakdown = signal.score_breakdown;
   const hasBreakdown = typeof breakdown?.quality === "number";
   const collectedDay = signal.latest_seen_day && signal.is_today_new === false ? signal.latest_seen_day : null;
-  const rawPublishedAt =
-    primarySource?.published_at ||
-    signal.members.find((member) => member.published_at)?.published_at ||
-    null;
-  const published = formatPublishedDate(rawPublishedAt);
+  const publicationMember = primarySource?.published_at
+    ? primarySource
+    : signal.members.find((member) => member.published_at);
+  const published = formatPublishedDate(publicationMember?.published_at);
+  const publishedLabel = publicationDateLabel(publicationMember?.adapter, publicationMember?.publication_date_source);
 
   const handleEvaluated = (res: EvaluateResponse) => {
     setEvalState(res.evaluation ?? null);
@@ -252,9 +252,12 @@ export function SignalCard({
             {signal.is_exploration && <span>跨界探索</span>}
             {signal.topic_branch && <span>{signal.topic_branch}</span>}
             {published && (
-              <time className="v5-tabular" dateTime={published.iso} title={`原文发表时间：${published.raw}`}>
-                发表于 {published.label}
+              <time className="v5-tabular" dateTime={published.iso} title={published.raw}>
+                {publishedLabel} {published.label}
               </time>
+            )}
+            {published && publicationMember?.publication_date_source && (
+              <a href={publicationMember.publication_date_source} target="_blank" rel="noreferrer" className="v5-signal-source">日期依据</a>
             )}
             {collectedDay && <time dateTime={collectedDay}>收录于 {formatShortDayChip(collectedDay)}</time>}
             {signal.members.map((member) => (

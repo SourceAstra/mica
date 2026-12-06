@@ -390,17 +390,18 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
           local_rejudged?: number;
           local_filtered?: number;
           local_restored?: number;
+          requeued_for_model?: number;
         }>(
           "/discovery/rescreen",
           {
             method: "POST",
             body: JSON.stringify({ days: 14, include_unscored: true }),
-            timeoutMs: 120000,
+            timeoutMs: 30000,
             signal: op.controller.signal,
             operation: op.operation,
           },
         );
-        if (res.running) {
+        if (res.running && !res.started) {
           setNotice("已有筛选任务在运行，请在该任务结束后重筛。");
           return;
         }
@@ -411,13 +412,17 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
         const rejudged = res.local_rejudged ?? 0;
         const localFiltered = res.local_filtered ?? 0;
         const localRestored = res.local_restored ?? 0;
-        const status = res.interrupted ? "高级降噪重筛已中断"
-          : res.error ? `本轮高级降噪重筛未完成（${res.error}）`
-          : res.budget_exhausted ? "模型预算已用尽"
-          : res.waiting_for_model ? "剩余条目等待筛选模型"
-          : "本轮高级降噪重筛完成";
-        const remaining = res.pending ? `还有 ${res.pending} 条等待补筛。` : "";
-        setNotice(`${status}。本地 0-Token 重判 ${rejudged} 条，新增过滤 ${localFiltered} 条，恢复 ${localRestored} 条。模型完成补筛 ${res.model_processed ?? 0} 条。${remaining}`);
+        if (res.started && res.running) {
+          setNotice(`本地 0-Token 重判 ${rejudged} 条，新增过滤 ${localFiltered} 条，恢复 ${localRestored} 条；剩余 ${res.requeued_for_model ?? 0} 条已转入后台模型补筛，可在发现页查看进度或随时停止。`);
+        } else {
+          const status = res.interrupted ? "高级降噪重筛已中断"
+            : res.error ? `本轮高级降噪重筛未完成（${res.error}）`
+            : res.budget_exhausted ? "模型预算已用尽"
+            : res.waiting_for_model ? "剩余条目等待筛选模型"
+            : "本轮高级降噪重筛完成";
+          const remaining = res.pending ? `还有 ${res.pending} 条等待补筛。` : "";
+          setNotice(`${status}。本地 0-Token 重判 ${rejudged} 条，新增过滤 ${localFiltered} 条，恢复 ${localRestored} 条。模型完成补筛 ${res.model_processed ?? 0} 条。${remaining}`);
+        }
       } catch (e) {
         if (isStopped(op)) {
           setNotice("已停止高级降噪重筛，已筛完的结果保留。");

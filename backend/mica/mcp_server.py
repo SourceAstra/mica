@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,48 @@ from typing import Any
 from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.usage import UsageStore
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore
+
+
+def _is_public_visible(obj: dict[str, Any]) -> bool:
+    return obj.get("visibility") == "public_source"
+
+
+def _is_active_public_entry(entry: dict[str, Any]) -> bool:
+    return (
+        _is_public_visible(entry)
+        and entry.get("status") != "retracted"
+        and entry.get("evidence_status") != "unavailable"
+    )
+
+
+def _project_change_item(entry: dict[str, Any]) -> dict[str, Any]:
+    if entry.get("status") == "retracted" or entry.get("evidence_status") == "unavailable":
+        return {
+            "id": entry["id"],
+            "seq": entry.get("seq"),
+            "revision_id": entry["revision_id"],
+            "domain": entry.get("domain"),
+            "status": "retracted",
+            "change_kind": entry.get("change_kind", "RETRACT"),
+            "updated_at": entry.get("updated_at"),
+            "visibility": "public_source",
+            "warning": "关联证据已撤回或失效，原文不再提供",
+        }
+    return {
+        "id": entry["id"],
+        "seq": entry.get("seq"),
+        "revision_id": entry["revision_id"],
+        "title": entry["title"],
+        "domain": entry["domain"],
+        "status": entry["status"],
+        "change_kind": entry.get("change_kind"),
+        "phase": entry.get("phase", "steady"),
+        "trust_tier": entry.get("trust_tier", "human_verified"),
+        "conditions": entry.get("conditions"),
+        "excerpt": entry.get("excerpt"),
+        "updated_at": entry.get("updated_at"),
+        "visibility": "public_source",
+    }
 
 TOOLS = [
     {
@@ -118,8 +161,9 @@ class MicaMCPService:
             query=query,
             offset=0,
             include_disputed=not valid_only,
+            public_only=True,
         )
-        entries = res["entries"][:limit]
+        entries = [e for e in res["entries"] if _is_active_public_entry(e)][:limit]
         if not entries and query.strip():
             self.usage.record_miss(origin="mcp_miss", query=query, domain=domain)
         return {
@@ -146,6 +190,12 @@ class MicaMCPService:
     ) -> dict[str, Any]:
         detail = self.knowledge.get(id, revision_id=version)
         entry = detail["entry"]
+        history = detail.get("history") or []
+        target_seq = entry.get("seq", 0)
+        if not _is_public_visible(entry) or any(
+            not _is_public_visible(h) for h in history if h.get("seq", 0) <= target_seq
+        ):
+            raise WorkspaceError("P01 隐私拦截：受 local_only 私有来源约束的知识页禁止通过 MCP 读取", 403)
         if entry.get("status") == "retracted" or entry.get("evidence_status") == "unavailable":
             return {
                 "id": id,
@@ -169,6 +219,8 @@ class MicaMCPService:
     def get_evidence(self, *, evidence_id: str, client: str = "agent") -> dict[str, Any]:
         data = self.workspace.get_item(evidence_id)
         item = data["item"]
+        if not _is_public_visible(item):
+            raise WorkspaceError("P01 隐私拦截：local_only 私有资料禁止通过 MCP 读取", 403)
         if item.get("status") == "withdrawn":
             raise WorkspaceError("该证据来源已撤回授权，禁止返回原文", 403)
         self.usage.record_event(
@@ -201,19 +253,56 @@ class MicaMCPService:
         limit: int = 20,
     ) -> dict[str, Any]:
         limit = min(max(int(limit), 1), 50)
-        res = self.knowledge.changes(after=int(since_cursor))
-        items = res["entries"]
-        if domain:
-            items = [e for e in items if e.get("domain") == domain]
-        if delta_kinds:
-            allowed = set(delta_kinds)
-            items = [e for e in items if e.get("change_kind") in allowed]
-        return {"items": items[:limit], "next_cursor": res["next_after"]}
+        allowed = set(delta_kinds) if delta_kinds else None
+        cursor = int(since_cursor)
+        collected: list[dict[str, Any]] = []
+        while len(collected) < limit:
+            res = self.knowledge.changes(after=cursor, public_only=True)
+            next_cursor = res["next_after"]
+            batch = res["entries"]
+            for e in batch:
+                if not _is_public_visible(e):
+                    continue
+                if domain and e.get("domain") != domain:
+                    continue
+                if allowed and e.get("change_kind") not in allowed:
+                    continue
+                collected.append(_project_change_item(e))
+                if len(collected) == limit:
+                    cursor = e.get("seq") or next_cursor
+                    break
+            else:
+                if next_cursor == cursor:
+                    break
+                cursor = next_cursor
+                continue
+            break
+        return {"items": collected[:limit], "next_cursor": cursor}
 
     def get_domain_brief(
         self, *, domain: str, since_cursor: int = 0, max_items: int = 5
     ) -> dict[str, Any]:
-        res = self.list_changes(since_cursor=since_cursor, domain=domain, limit=max_items)
+        max_items = min(max(int(max_items), 1), 50)
+        cursor = int(since_cursor)
+        collected: list[dict[str, Any]] = []
+        while len(collected) < max_items:
+            res = self.knowledge.changes(after=cursor, public_only=True)
+            next_cursor = res["next_after"]
+            for e in res["entries"]:
+                if not _is_active_public_entry(e):
+                    continue
+                if domain and e.get("domain") != domain:
+                    continue
+                collected.append(e)
+                if len(collected) == max_items:
+                    cursor = e.get("seq") or next_cursor
+                    break
+            else:
+                if next_cursor == cursor:
+                    break
+                cursor = next_cursor
+                continue
+            break
         return {
             "domain": domain,
             "items": [
@@ -226,9 +315,9 @@ class MicaMCPService:
                     "conditions": e.get("conditions"),
                     "updated_at": e["updated_at"],
                 }
-                for e in res["items"]
+                for e in collected
             ],
-            "next_cursor": res["next_cursor"],
+            "next_cursor": cursor,
         }
 
     def verify_statement(
@@ -242,28 +331,36 @@ class MicaMCPService:
         if not statement:
             raise WorkspaceError("待核验陈述不能为空", 422)
         terms = [t.lower() for t in statement.split() if len(t) >= 2] or [statement.lower()]
-        res = self.knowledge.list_entries(
-            domain=domain, query="", offset=0, include_disputed=True
-        )
         supporting = []
         contradicting = []
-        for e in res["entries"]:
-            if as_of_release and e["revision_id"] != as_of_release:
-                continue
-            hay = (e.get("title", "") + " " + e.get("excerpt", "") + " " + e.get("conditions", "")).lower()
-            if sum(1 for t in terms if t in hay) >= max(1, len(terms) // 2):
-                item_ref = {
-                    "page_id": e["id"],
-                    "revision_id": e["revision_id"],
-                    "title": e["title"],
-                    "conditions": e.get("conditions"),
-                    "status": e["status"],
-                    "updated_at": e["updated_at"],
-                }
-                if e.get("status") == "disputed" or e.get("change_kind") == "CONTRADICT":
-                    contradicting.append(item_ref)
-                else:
-                    supporting.append(item_ref)
+        offset = 0
+        while True:
+            res = self.knowledge.list_entries(
+                domain=domain, query="", offset=offset, include_disputed=True, public_only=True
+            )
+            entries = res["entries"]
+            for e in entries:
+                if not _is_active_public_entry(e):
+                    continue
+                if as_of_release and e["revision_id"] != as_of_release:
+                    continue
+                hay = (e.get("title", "") + " " + e.get("excerpt", "") + " " + e.get("conditions", "")).lower()
+                if sum(1 for t in terms if t in hay) >= max(1, len(terms) // 2):
+                    item_ref = {
+                        "page_id": e["id"],
+                        "revision_id": e["revision_id"],
+                        "title": e["title"],
+                        "conditions": e.get("conditions"),
+                        "status": e["status"],
+                        "updated_at": e["updated_at"],
+                    }
+                    if e.get("status") == "disputed" or e.get("change_kind") == "CONTRADICT":
+                        contradicting.append(item_ref)
+                    else:
+                        supporting.append(item_ref)
+            if res["next_offset"] is None or not entries:
+                break
+            offset = res["next_offset"]
 
         if supporting and contradicting:
             verdict = "unknown"
@@ -374,7 +471,8 @@ class MicaMCPService:
 
 
 def main() -> int:
-    data_root = Path(__file__).resolve().parents[2] / ".data"
+    data_env = os.environ.get("MICA_DATA_DIR", "").strip()
+    data_root = Path(data_env).expanduser().resolve() if data_env else Path(__file__).resolve().parents[2] / ".data"
     ws = WorkspaceStore(data_root)
     ws.open()
     kn = KnowledgeStore(ws)

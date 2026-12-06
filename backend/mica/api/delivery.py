@@ -91,7 +91,7 @@ async def consume_feedback_link(request: Request) -> HTMLResponse:
 async def post_feedback(request: Request) -> JSONResponse:
     body = await _object_body(request)
     record = await run_in_threadpool(
-        request.app.state.usage.record_feedback,
+        request.app.state.delivery.submit_feedback,
         target_type=_field(body, "target_type") or "knowledge_page",
         target_id=_field(body, "target_id"),
         verdict=_field(body, "verdict"),

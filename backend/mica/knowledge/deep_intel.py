@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any, Literal
+from sqlite3 import Connection
+from typing import Any, Callable, Literal
 
 from urllib.parse import quote
 
@@ -16,6 +17,7 @@ from .sources import ArxivAdapter, fetch_pubmed_eutils, public_url
 from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
 LOGGER = logging.getLogger(__name__)
+_FindingActionHook = Callable[[Connection, dict[str, Any]], None]
 
 _TECH_TOKEN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9.+_-]{1,28}|[\u4e00-\u9fff]{2,8}")
 _STOP_WORDS = frozenset({
@@ -504,7 +506,13 @@ class DeepIntelService:
             rows = db.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
-    def keep_finding(self, finding_id: str, *, topics: list[str] | None = None) -> dict[str, Any]:
+    def keep_finding(
+        self,
+        finding_id: str,
+        *,
+        topics: list[str] | None = None,
+        on_action: _FindingActionHook | None = None,
+    ) -> dict[str, Any]:
         with self.workspace.connection() as db:
             row = db.execute("SELECT * FROM deep_intel_findings WHERE id=?", (finding_id,)).fetchone()
             if row is None:
@@ -528,6 +536,8 @@ class DeepIntelService:
 
         def mark_kept(db, _item):
             db.execute("UPDATE deep_intel_findings SET status='kept' WHERE id=?", (finding_id,))
+            if on_action is not None:
+                on_action(db, finding)
 
         item = self.workspace.import_item(
             filename=f"deep-intel-{finding_id}.txt",
@@ -544,7 +554,7 @@ class DeepIntelService:
         )
         return {"item": item, "finding_id": finding_id, "status": "kept", "domain": finding["domain"]}
 
-    def dismiss_finding(self, finding_id: str) -> dict[str, Any]:
+    def dismiss_finding(self, finding_id: str, *, on_action: _FindingActionHook | None = None) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:
             row = db.execute(
                 "SELECT id, domain, title, summary, target_title, url FROM deep_intel_findings WHERE id=?",
@@ -556,6 +566,8 @@ class DeepIntelService:
                 "UPDATE deep_intel_findings SET status='dismissed' WHERE id=?",
                 (finding_id,),
             )
+            if on_action is not None:
+                on_action(db, dict(row))
         return {
             "finding_id": finding_id,
             "status": "dismissed",

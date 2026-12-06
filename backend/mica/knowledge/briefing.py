@@ -983,6 +983,11 @@ class BriefingService:
             if not db.execute("SELECT 1 FROM taste_models WHERE revision=? AND is_active=1",
                               (taste_state["revision"],)).fetchone():
                 return {"day": target_day, "interrupted": True}
+            if not force and db.execute(
+                "SELECT 1 FROM daily_briefings WHERE day=? AND taste_revision=? AND profile_revision_id IS ?",
+                (target_day, taste_state["revision"], profile_revision),
+            ).fetchone():
+                return {"day": target_day, "cached": True}
             db.execute(
                 "DELETE FROM signal_clusters WHERE day=? AND kept_item_id IS NULL AND dismissed=0",
                 (target_day,),
@@ -1144,7 +1149,8 @@ class BriefingService:
         placeholders = ",".join("?" for _ in cluster_ids)
         member_rows = db.execute(
             f"""SELECT m.cluster_id, m.is_primary, c.id AS candidate_id, c.source_id, c.title,
-                       c.url, c.published_at, c.seen_at, c.excerpt, s.title AS source_title, s.adapter,
+                       c.url, COALESCE(c.publication_date,c.published_at) AS published_at,
+                       c.publication_date_source, c.seen_at, c.excerpt, s.title AS source_title, s.adapter,
                        p.source_hash AS paper_hash, p.item_id AS paper_item_id, f.brief_json AS primary_brief_json
                 FROM signal_cluster_members m
                 JOIN feed_candidates c ON c.id=m.candidate_id
@@ -1231,27 +1237,34 @@ class BriefingService:
             )
         return out
 
-    def today_briefing(self, *, domain: str = "", day: str | None = None) -> dict[str, Any]:
-        target_day = day or self._local_day()
-        config = get_worker_settings(self.workspace)["value"]
+    def _refresh_local_ranking(self, target_day: str, *, create: bool = False) -> Any:
+        """Refresh a ranking snapshot without model calls or exposure records."""
         with self.workspace.connection() as db:
             briefing = db.execute("SELECT * FROM daily_briefings WHERE day=?", (target_day,)).fetchone()
+            if briefing is None and not create:
+                return None
             current = db.execute("SELECT revision FROM taste_models WHERE is_active=1").fetchone()
             profile = db.execute("SELECT revision_id FROM profile_active WHERE id=1").fetchone()
             should_rebuild = briefing is None or (
                 current is not None and briefing["taste_revision"] != current[0]
             ) or (briefing["profile_revision_id"] != (profile[0] if profile else None))
-            if not should_rebuild and briefing["top_cluster_ids_json"] == "[]":
-                has_active_clusters = db.execute(
+            rebuild_empty = False
+            if create and not should_rebuild and briefing["top_cluster_ids_json"] == "[]":
+                rebuild_empty = db.execute(
                     "SELECT 1 FROM signal_clusters WHERE day=? AND dismissed=0 LIMIT 1",
                     (target_day,),
-                ).fetchone()
-                if has_active_clusters:
-                    should_rebuild = True
-        if should_rebuild:
-            self.build_due(force=True, day=target_day, synthesize=False)
+                ).fetchone() is not None
+        if should_rebuild or rebuild_empty:
+            self.build_due(force=rebuild_empty, day=target_day, synthesize=False)
             with self.workspace.connection() as db:
                 briefing = db.execute("SELECT * FROM daily_briefings WHERE day=?", (target_day,)).fetchone()
+
+        return briefing
+
+    def today_briefing(self, *, domain: str = "", day: str | None = None) -> dict[str, Any]:
+        target_day = day or self._local_day()
+        config = get_worker_settings(self.workspace)["value"]
+        briefing = self._refresh_local_ranking(target_day, create=True)
 
         with self.workspace.connection() as db:
             zone = self.discovery._read(db)["value"].get("timezone", "Asia/Shanghai")
@@ -1372,6 +1385,7 @@ class BriefingService:
         target_day = now.astimezone(ZoneInfo(zone)).date().isoformat()
         start, end = collection_bounds(zone, day=day, date_range=date_range, now=now)
         exclude_headline = bool(scope == "discover" and not tier and not query.strip())
+        self._refresh_local_ranking(target_day)
         with self.workspace.connection() as db:
             rows = select_unique_active_clusters(
                 db,
@@ -1768,50 +1782,29 @@ class BriefingService:
             generated_body=generated_body,
             generated_title=draft_title,
         )
-        bd = json.loads(row["score_breakdown_json"] or "{}") if row and "score_breakdown_json" in row.keys() else {}
-        topic_branch = str(bd.get("topic_branch") or "").strip()
-        concepts = [str(c).strip() for c in (bd.get("concepts") or []) if str(c).strip()]
-        if page and page.get("id"):
+        page_id = (page or {}).get("id")
+        # 聚簇可能更换主条目，起草引用的仍是已锚定的材料。
+        citation_source = ("knowledge_page", page_id) if page_id else ("item", item["id"])
+        with self.workspace.connection(write=True) as db:
             self.usage.record_event(
-                target_type="knowledge_page",
-                target_id=page["id"],
-                release_id=page["revision_id"],
+                target_type="signal_cluster",
+                target_id=cluster_id,
+                release_id=row["day"] if row else _now()[:10],
                 action="cited_in_output",
                 context_ref=out["output"]["id"],
-                visibility="public_source",
-                meta={
-                    "domain": row["domain"] if row else item.get("domain", ""),
-                    "topic_branch": topic_branch,
-                    "title": draft_title,
-                    "concepts": concepts,
-                },
+                citation_source=citation_source,
+                on_learning_event=self.taste.apply_usage_event,
+                connection=db,
             )
-        self.usage.record_event(
-            target_type="signal_cluster",
-            target_id=cluster_id,
-            release_id=row["day"] if row else _now()[:10],
-            action="cited_in_output",
-            context_ref=out["output"]["id"],
-            visibility="public_source",
-            meta={
-                "domain": row["domain"] if row else item.get("domain", ""),
-                "topic_branch": topic_branch,
-                "title": draft_title,
-                "concepts": concepts,
-            },
-        )
-        self.taste.apply_signal_feedback(
-            domain=row["domain"] if row else item.get("domain", ""),
-            topic=topic_branch or (row["domain"] if row else item.get("domain", "")),
-            topic_branch=topic_branch,
-            title=draft_title,
-            summary=row["summary"] if row else item.get("summary", ""),
-            signal_type=row["signal_type"] if row else "",
-            verdict="cited_in_output",
-            weight=1.0,
-            concepts=concepts or None,
-            visibility="public_source",
-        )
+            if page_id:
+                self.usage.record_event(
+                    target_type="knowledge_page",
+                    target_id=page_id,
+                    release_id=page["revision_id"],
+                    action="cited_in_output",
+                    context_ref=out["output"]["id"],
+                    connection=db,
+                )
         return {
             "output": out["output"],
             "item": item,
@@ -1821,92 +1814,27 @@ class BriefingService:
     def record_citation(
         self, *, target_type: str, target_id: str, output_id: str
     ) -> dict[str, Any]:
-        """工坊编辑器插入智库/信号引用时回写 +1.0 学习权重（严格遵守 P01 隐私隔离）。"""
+        """记录工坊引用，并把有效的公开文章引用用于画像学习。"""
         if target_type not in ("knowledge_page", "signal_cluster"):
             raise WorkspaceError("引用目标类型无效", 422)
-        domain = ""
-        topic_branch = ""
-        title = target_id
-        release_id = target_id
-        signal_type = ""
-        summary_text = ""
-        concepts: list[str] = []
-        visibility = "public_source"
-        article_key = ""
-        with self.workspace.connection() as db:
+        with self.workspace.connection(write=True) as db:
             if target_type == "knowledge_page":
                 row = db.execute(
-                    "SELECT r.revision_id, r.metadata FROM knowledge_pages p JOIN knowledge_revisions r ON r.revision_id=p.revision_id WHERE p.id=?",
+                    "SELECT revision_id FROM knowledge_pages WHERE id=?",
                     (target_id,),
                 ).fetchone()
-                if row:
-                    meta = json.loads(row["metadata"])
-                    domain = meta.get("domain", "")
-                    title = meta.get("title", target_id)
-                    summary_text = str(meta.get("conditions", ""))[:160]
-                    release_id = row["revision_id"]
-                try:
-                    ident = self.usage.resolve_article_identity("knowledge_page", target_id, connection=db)
-                    visibility = ident["visibility"]
-                    topic_branch = ident["topic_branch"]
-                    signal_type = ident["signal_type"]
-                    concepts = ident["concepts"]
-                    article_key = ident["article_key"]
-                except WorkspaceError:
-                    visibility = "local_only"
             else:
                 row = db.execute(
-                    "SELECT day, domain, title, summary, signal_type, score_breakdown_json FROM signal_clusters WHERE id=?",
+                    "SELECT day FROM signal_clusters WHERE id=?",
                     (target_id,),
                 ).fetchone()
-                if row:
-                    domain = row["domain"]
-                    title = row["title"]
-                    summary_text = str(row["summary"] or "")[:160]
-                    signal_type = row["signal_type"] or ""
-                    release_id = row["day"]
-                    bd = json.loads(row["score_breakdown_json"] or "{}") if "score_breakdown_json" in row.keys() else {}
-                    topic_branch = str(bd.get("topic_branch") or "").strip()
-                    concepts = [str(c).strip() for c in (bd.get("concepts") or []) if str(c).strip()]
-                try:
-                    ident = self.usage.resolve_article_identity("signal_cluster", target_id, connection=db)
-                    article_key = ident["article_key"]
-                    if not topic_branch:
-                        topic_branch = ident["topic_branch"]
-                    if not concepts:
-                        concepts = ident["concepts"]
-                except WorkspaceError:
-                    pass
-
-        self.usage.record_event(
-            target_type=target_type,
-            target_id=target_id,
-            release_id=release_id,
-            action="cited_in_output",
-            context_ref=output_id or None,
-            visibility=visibility,
-            meta=(
-                {
-                    "article_key": article_key,
-                    "domain": domain,
-                    "topic_branch": topic_branch,
-                    "title": title,
-                    "concepts": concepts,
-                }
-                if visibility == "public_source"
-                else {"article_key": article_key}
-            ),
-        )
-        taste_res = self.taste.apply_signal_feedback(
-            domain=domain,
-            topic=topic_branch or domain,
-            topic_branch=topic_branch,
-            title=title if visibility == "public_source" else "",
-            summary=summary_text if visibility == "public_source" else "",
-            signal_type=signal_type,
-            verdict="cited_in_output",
-            weight=1.0,
-            concepts=concepts or None,
-            visibility=visibility,
-        )
-        return {"recorded": True, "taste_revision": taste_res["revision"]}
+            self.usage.record_event(
+                target_type=target_type,
+                target_id=target_id,
+                release_id=row[0] if row else target_id,
+                action="cited_in_output",
+                context_ref=output_id or None,
+                on_learning_event=self.taste.apply_usage_event,
+                connection=db,
+            )
+            return {"recorded": True, "taste_revision": self.taste.current(connection=db)["revision"]}

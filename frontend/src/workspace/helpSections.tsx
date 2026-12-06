@@ -1,8 +1,7 @@
 import type { ReactNode } from "react";
 
 /**
- * 应用内《使用指南》的内容组件。
- * 内容与 docs/user_guide.md（仓库文档版）各自独立维护：改这里不会同步 md，反之亦然。
+ * 应用内《使用指南》的内容组件（唯一指南来源；docs/user_guide.md 已于 2026-12-06 有意删除）。
  * 截图在 frontend/public/guide/，以根路径 URL 直接引用（vite 原样拷进 build，打包版离线可用）。
  */
 
@@ -255,7 +254,7 @@ export const helpSections: HelpSectionMeta[] = [
           </li>
           <li>
             <strong>AI 筛选与提炼</strong>
-            ：打开「自动运行」并设时间（默认 03:00），处理方式保持「规则降噪 + AI 提炼」。
+            ：打开「自动运行」并设时间（默认 03:30），处理方式保持「规则降噪 + AI 提炼」。
             <strong>这个开关激活后默认是关的</strong>——想要头条，先打开它并「保存发现设置」。
           </li>
         </ul>

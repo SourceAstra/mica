@@ -268,6 +268,7 @@ def test_tags_not_leaked_to_collection_filter_and_vendor_unselected() -> None:
             assert s["keywords"] == [], "内置源展示标签 tags 不得泄漏进采集硬过滤 keywords"
     cisco = next(s for s in res["sources"] if s["title"].startswith("Cisco"))
     assert cisco["tier"] == "vendor" and cisco["selected"] is False
+    assert match_catalog_for_domains(["AI 工程学"])["matched_catalog_ids"] == ["llm_systems"]
 
 
 def test_mtime_cache_reload(tmp_path: Path) -> None:

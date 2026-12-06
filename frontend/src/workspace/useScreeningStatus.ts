@@ -74,7 +74,7 @@ export function useScreeningStatus({ active = true, requestModel = true, refresh
       const result = await api<DiscoveryProcessingResult>(processPath, {
         method: "POST",
         body: JSON.stringify(requestModel ? { use_model: true } : {}),
-        timeoutMs: 1200000,
+        timeoutMs: 15000,
         signal: op.controller.signal,
         operation: op.operation,
       });
@@ -82,6 +82,25 @@ export function useScreeningStatus({ active = true, requestModel = true, refresh
         setSubmissionNote(result.reason === "configuration_changed"
           ? "设置已变更，请重新发起萃取。"
           : "本次请求未启动新一轮萃取，请查看最近任务状态。");
+      }
+      if (result.started) {
+        if (latestRun.current === null) latestRun.current = "";
+        if (result.running) {
+          const startedAt = result.started_at || new Date().toISOString();
+          setStatus((current) => ({
+            timezone: current?.timezone || "",
+            automatic_enabled: current?.automatic_enabled ?? false,
+            model_ready: current?.model_ready,
+            screening: {
+              started_at: startedAt,
+              finished_at: null,
+              running: true,
+              error: null,
+              result,
+              retry_at: result.retry_at ?? null,
+            },
+          }));
+        }
       }
       const finished = result.finished_at;
       if (finished) setCompletion((current) => finished > current ? finished : current);

@@ -560,7 +560,13 @@ class ProfileStore:
             return self._snapshot(db)
 
     def activate(
-        self, *, revision_id: str, local_collection_time: str | None = None, start_sources: bool | None = None,
+        self,
+        *,
+        revision_id: str,
+        local_collection_time: str | None = None,
+        start_sources: bool | None = None,
+        enable_auto_screening: bool | None = None,
+        has_ready_model: bool = False,
     ) -> dict[str, Any]:
         with self._connection(write=True) as db:
             active = self._active(db)
@@ -578,7 +584,11 @@ class ProfileStore:
                 raise WorkspaceError("本地采集时间须为 HH:MM，也可留空使用手动采集", 422)
             if start_sources is not None and type(start_sources) is not bool:
                 raise WorkspaceError("首次试采设置无效", 422)
+            if enable_auto_screening is not None and type(enable_auto_screening) is not bool:
+                raise WorkspaceError("自动筛选授权设置无效", 422)
             parent = active["revision_id"] if active else None
+            if parent is None and enable_auto_screening is True and not has_ready_model:
+                raise WorkspaceError("尚未配置可用模型，无法启用每日自动 AI 筛选", 409)
             if draft["parent_revision"] != parent:
                 raise WorkspaceError("激活配置已变更，请重新保存草案", 409)
             profile = _profile(json.loads(draft["profile"]), complete=True)
@@ -608,14 +618,15 @@ class ProfileStore:
                 ),
             )
             now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
-            if parent is None and local_collection_time is not None:
+            if parent is None and (local_collection_time is not None or enable_auto_screening is not None):
                 policy_row = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
                 policy = json.loads(policy_row[0])
-                policy["collection"].update(
-                    enabled=bool(local_collection_time), time=local_collection_time,
-                    auto_recommend=False, model_uid="",
-                )
-                policy["screening"]["enabled"] = False
+                if local_collection_time is not None:
+                    policy["collection"].update(
+                        enabled=bool(local_collection_time), time=local_collection_time,
+                        auto_recommend=False, model_uid="",
+                    )
+                policy["screening"]["enabled"] = bool(enable_auto_screening is True and has_ready_model)
                 db.execute(
                     "UPDATE workspace_settings SET value=?,revision_id=?,updated_at=? WHERE key='discovery'",
                     (_json(policy), _id(), now),

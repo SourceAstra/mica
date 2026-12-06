@@ -1,6 +1,9 @@
-import { useEffect, useState } from "react";
-import { ArrowLeft, ArrowUpRight, ChevronDown, Plus, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ArrowLeft, ChevronDown, Plus, X } from "lucide-react";
 import { api, message } from "./api";
+import { AiStopButton } from "./AiStopButton";
+import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
+import type { AiOperation } from "./aiOperation";
 import { BudgetSettings } from "./BudgetSettings";
 import { ModelTokenUsage } from "./ModelTokenUsage";
 import { SearchProviderSettings } from "./SearchProviderSettings";
@@ -9,14 +12,19 @@ import {
   clientProfileMode,
   CUSTOM_USER_AGENT_MODE,
   defaultPoolModel,
+  filterDiscoveredModels,
   findDuplicateModelAlias,
   findPoolModel,
   importPoolModels,
+  isOpenRouterEndpoint,
   modelChoiceLabel,
   modelConnection,
+  modelOffer,
   modelKeyStatusLabel,
+  OPENROUTER_MODEL_FILTERS,
   USER_AGENT_PRESETS,
 } from "./modelPool";
+import type { OpenRouterModelFilter } from "./modelPool";
 import { modelSettingsTabs } from "./routes";
 import type { ModelSettingsTab } from "./routes";
 import type { AppRouteConfig, ModelPoolEntry, ModelPoolResponse, ModelPricing, ModelTestResult, ProviderPreset } from "./types";
@@ -208,7 +216,8 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
   const [focusModelKey, setFocusModelKey] = useState("");
   const [currencyByUid, setCurrencyByUid] = useState<Record<string, PricingCurrency>>({});
   const [budget, setBudget] = useState<Record<"model" | "search" | "feed", { used: number; cap: number }> | null>(null);
-  const editsModels = tab === "routes" || tab === "pool" || tab === "add";
+  const testOp = useRef<AiOperation | null>(null);
+  const editsModels = tab === "pool" || tab === "routes" || tab === "add";
   const loaded = editor !== null;
   const readPool = active && editsModels && !loaded;
   const readUsage = active && tab === "usage";
@@ -291,10 +300,21 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
   };
 
   const test = async (model: ModelPoolEntry) => {
+    if (testingUid) return;
+    const op = newAiOperation();
+    testOp.current = op;
     setTestingUid(model.uid);
+    setTestResults((current) => {
+      const next = { ...current };
+      delete next[model.uid];
+      return next;
+    });
     try {
       const result = await api<ModelTestResult>("/models/test", {
         method: "POST",
+        timeoutMs: 90000,
+        signal: op.controller.signal,
+        operation: op.operation,
         body: JSON.stringify({
           uid: model.uid, model_id: model.model_id, base_url: model.base_url, protocol: model.protocol,
           api_key_env: model.api_key_env, api_key: model.new_api_key || "",
@@ -316,8 +336,11 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
         }
       }
     } catch (error) {
-      setTestResults((current) => ({ ...current, [model.uid]: { ok: false, error: message(error) } }));
+      if (!isStopped(op)) {
+        setTestResults((current) => ({ ...current, [model.uid]: { ok: false, error: message(error) } }));
+      }
     } finally {
+      if (testOp.current === op) testOp.current = null;
       setTestingUid("");
       setUsageKey((value) => value + 1);
     }
@@ -337,12 +360,12 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
           </div>
         )}
         {draft && tab === "routes" && (app ? (
-          <ModelRoutes app={app} labels={labels} draft={draft} patch={patch} busy={saving}
-            onSelectApp={(key) => onTabChange("routes", key)} onTabChange={onTabChange} />
+          <ModelRoutes key={app} app={app} labels={labels} draft={draft} patch={patch} busy={saving} />
         ) : <div className="settings-panel"><Empty>当前没有可配置的应用路由。</Empty></div>)}
-        {draft && tab === "pool" && (
-          <ModelInventory draft={draft} patch={patch} busy={saving} add={() => onTabChange("add")}
+        {draft && tab === "pool" && <>
+          <ModelInventory presets={editor?.saved.presets ?? []} draft={draft} patch={patch} busy={saving} add={() => onTabChange("add")}
             testingUid={testingUid} results={testResults} test={(model) => { void test(model); }}
+            stopTest={() => stopAiOperation(testOp.current)}
             focusModelKey={focusModelKey} onClearFocus={() => setFocusModelKey("")}
             currencyByUid={currencyByUid}
             onCurrencyChange={(uid, nextCur) => {
@@ -362,14 +385,12 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
                   const num = Number(raw);
                   converted[key] = Number.isFinite(num) ? trimDecimal(num * ratio, 4) : raw;
                 }
-                patch((current) => ({
-                  pricingValues: { ...current.pricingValues, [uid]: converted },
-                }));
               }
             }} />
-        )}
+        </>}
         {editor && <ConnectModel active={tab === "add"} presets={editor.saved.presets} models={editor.draft.models}
-          busy={saving} back={() => onTabChange("pool")} onImport={(connection, ids) => {
+          busy={saving} back={() => onTabChange("pool")} onTested={() => setUsageKey((value) => value + 1)}
+          onImport={(connection, ids) => {
             const imported = importPoolModels(editor.draft.models, connection, ids);
             patch((current) => ({
               models: imported.models,
@@ -415,36 +436,37 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
   );
 }
 
-function ModelRoutes({ app, labels, draft, patch, busy, onSelectApp, onTabChange }: {
+function ModelRoutes({ app, labels, draft, patch, busy }: {
+  /** 初始选中的应用；之后在组件内切换，不再占用 URL。 */
   app: string;
   labels: Record<string, string>;
   draft: PoolDraft;
   patch: PatchPool;
   busy: boolean;
-  onSelectApp: (app: string) => void;
-  onTabChange: (tab: ModelSettingsTab) => void;
 }) {
   const [selection, setSelection] = useState("");
+  const [activeApp, setActiveApp] = useState(app);
   const { models, configs, routes } = draft;
-  const route = routes[app] ?? [];
+  const currentApp = labels[activeApp] ? activeApp : app;
+  const route = routes[currentApp] ?? [];
   const configured = route.flatMap((uid) => models.find((model) => model.uid === uid) ?? []);
   const available = models.filter((model) => model.enabled && !route.includes(model.uid));
   const picked = available.find((model) => model.uid === selection) ?? available[0];
   const fallback = defaultPoolModel(models, draft.activeUid);
   const usingDefault = !configured.some((model) => model.enabled);
-  const config = configs[app];
+  const config = configs[currentApp];
   const common = appNumbers.filter(({ key }) => key === "max_output_tokens" || key === "timeout_seconds"
-    || (app === "screening" && screeningNumbers.has(key)) || (app === "reading" && key === "max_item_chars"));
+    || (currentApp === "screening" && screeningNumbers.has(key)) || (currentApp === "reading" && key === "max_item_chars"));
   const editConfig = (change: Partial<AppRouteConfig>) => patch((current) => ({
-    configs: { ...current.configs, [app]: { ...current.configs[app], ...change } },
+    configs: { ...current.configs, [currentApp]: { ...current.configs[currentApp], ...change } },
   }));
   const editNumber = (key: AppNumber, value: string) => patch((current) => ({
-    appValues: { ...current.appValues, [app]: { ...current.appValues[app], [key]: value } },
+    appValues: { ...current.appValues, [currentApp]: { ...current.appValues[currentApp], [key]: value } },
   }));
   const setRoute = (uids: string[]) => patch((current) => {
     const next = { ...current.routes };
-    if (uids.length) next[app] = uids;
-    else delete next[app];
+    if (uids.length) next[currentApp] = uids;
+    else delete next[currentApp];
     return { routes: next };
   });
 
@@ -452,11 +474,11 @@ function ModelRoutes({ app, labels, draft, patch, busy, onSelectApp, onTabChange
     <section className="settings-panel workspace-form">
       <header className="settings-block-heading">
         <div>
-          <h2>应用路由</h2>
-          <p className="workspace-note">按业务场景指定模型与推理参数，未指定时自动跟随全局默认。</p>
+          <h2>选择模型</h2>
+          <p className="workspace-note">为各业务场景指定模型与推理参数，未指定的场景自动跟随全局默认。</p>
         </div>
         <label>配置应用
-          <select value={app} onChange={(event) => onSelectApp(event.target.value)}>
+          <select value={currentApp} onChange={(event) => setActiveApp(event.target.value)}>
             {Object.entries(labels).map(([key, label]) => <option key={key} value={key}>{appLabel(label)}</option>)}
           </select>
         </label>
@@ -490,13 +512,10 @@ function ModelRoutes({ app, labels, draft, patch, busy, onSelectApp, onTabChange
           {configured.filter((model) => model.enabled).length > 1 && (
             <p className="workspace-note">请求会分配给这些模型，单个模型失败后可切换。</p>
           )}
-          <div className="settings-link-row">
-            <button type="button" className="workspace-text" onClick={() => onTabChange(models.length ? "pool" : "add")}>
-              {models.length ? "管理模型池" : "接入模型"} <ArrowUpRight size={14} aria-hidden="true" />
-            </button>
-            {route.length > 0 && <button type="button" className="workspace-text" disabled={busy}
-              onClick={() => setRoute([])}>改用全局默认</button>}
-          </div>
+          {route.length > 0 && <div className="settings-link-row">
+            <button type="button" className="workspace-text" disabled={busy}
+              onClick={() => setRoute([])}>改用全局默认</button>
+          </div>}
         </div>
         {config && (
           <div className="settings-route-fields">
@@ -510,13 +529,13 @@ function ModelRoutes({ app, labels, draft, patch, busy, onSelectApp, onTabChange
                   <option value="on">开启深度思考</option>
                 </select>
               </label>
-              <NumberInputs fields={common} values={config} drafts={draft.appValues[app]} disabled={busy} onChange={editNumber} />
+              <NumberInputs fields={common} values={config} drafts={draft.appValues[currentApp]} disabled={busy} onChange={editNumber} />
             </div>
             <details className="settings-disclosure">
               <summary>高级参数 <ChevronDown size={16} aria-hidden="true" /></summary>
               <div className="settings-fields">
                 <NumberInputs fields={appNumbers.filter(({ key }) => key === "retries")}
-                  values={config} drafts={draft.appValues[app]} disabled={busy} onChange={editNumber} />
+                  values={config} drafts={draft.appValues[currentApp]} disabled={busy} onChange={editNumber} />
                 <label>推理强度
                   <select value={config.reasoning_effort} disabled={busy || config.thinking === "off"}
                     onChange={(event) => editConfig({ reasoning_effort: event.target.value as AppRouteConfig["reasoning_effort"] })}>
@@ -537,6 +556,7 @@ function ModelRoutes({ app, labels, draft, patch, busy, onSelectApp, onTabChange
 }
 
 function ModelInventory({
+  presets,
   draft,
   patch,
   busy,
@@ -544,11 +564,13 @@ function ModelInventory({
   testingUid,
   results,
   test,
+  stopTest,
   focusModelKey,
   onClearFocus,
   currencyByUid,
   onCurrencyChange,
 }: {
+  presets: ProviderPreset[];
   draft: PoolDraft;
   patch: PatchPool;
   busy: boolean;
@@ -556,6 +578,7 @@ function ModelInventory({
   testingUid: string;
   results: Record<string, ModelTestResult>;
   test: (model: ModelPoolEntry) => void;
+  stopTest: () => void;
   focusModelKey: string;
   onClearFocus: () => void;
   currencyByUid: Record<string, PricingCurrency>;
@@ -579,7 +602,7 @@ function ModelInventory({
       <header className="settings-block-heading">
         <div>
           <h2>模型池</h2>
-          {models.length > 0 && <p className="workspace-note">已启用 {enabled.length} / {models.length} 个模型</p>}
+          {models.length > 0 && <p className="workspace-note">已启用 {enabled.length} / {models.length} 个模型 · 展开卡片可改名称、限额与计费单价</p>}
         </div>
         <button type="button" className="workspace-btn" disabled={busy} onClick={add}><Plus size={16} aria-hidden="true" /> 接入模型</button>
       </header>
@@ -600,6 +623,7 @@ function ModelInventory({
             const title = modelChoiceLabel(model, models);
             const cur = currencyByUid[model.uid] ?? "CNY";
             const summaryPrice = modelSummaryPriceText(model);
+            const offer = modelOffer(model, presets);
             const isFocused = Boolean(
               focusModelKey &&
               (focusModelKey === `${model.protocol}:${model.model_id}` || focusModelKey === model.model_id),
@@ -623,11 +647,39 @@ function ModelInventory({
                 <summary onClick={() => { if (isFocused) onClearFocus(); }}>
                   <strong>{title}</strong>
                   <span className="settings-model-status">
-                    <span className={`model-price-pill tone-${summaryPrice.tone}`} title={summaryPrice.title}>
-                      {summaryPrice.text}
-                    </span>
+                    <label className={`settings-check settings-model-toggle${model.enabled ? "" : " is-off"}`}
+                      title={model.enabled ? "已启用，点击即停用" : "已停用，点击即启用"}>
+                      <input type="checkbox" checked={model.enabled} disabled={busy}
+                        onChange={(event) => editModel(model.uid, { enabled: event.target.checked })} />
+                      {model.enabled ? "已启用" : "已停用"}
+                    </label>
+                    <label className={`settings-check settings-model-toggle${model.is_private_boundary ? "" : " is-off"}`}
+                      title={model.is_private_boundary
+                        ? "已允许该模型处理本地私有资料，点击关闭"
+                        : "仅允许处理公开内容，点击开启「允许处理本地私有资料」"}>
+                      <input type="checkbox" checked={model.is_private_boundary} disabled={busy}
+                        onChange={(event) => editModel(model.uid, { is_private_boundary: event.target.checked })} />
+                      {model.is_private_boundary ? "可处理私有" : "仅公开"}
+                    </label>
+                    {offer && <StatusPill>{offer.offer_label}</StatusPill>}
+                    {(!offer || summaryPrice.tone !== "unpriced") && (
+                      <span className={`model-price-pill tone-${summaryPrice.tone}`} title={summaryPrice.title}>
+                        {summaryPrice.text}
+                      </span>
+                    )}
                     {defaultModel?.uid === model.uid && <StatusPill tone="ok">全局默认</StatusPill>}
-                    <StatusPill>{model.enabled ? "已启用" : "已停用"}</StatusPill>
+                    {result && <StatusPill tone={result.ok ? "ok" : "danger"}>
+                      {result.ok ? `连通 ${result.latency_ms ?? 0}ms` : "未连通"}
+                    </StatusPill>}
+                    <button type="button" className="workspace-text settings-remove settings-model-remove" disabled={busy}
+                      title="从模型池移除（保存后生效）" onClick={() => removeModel(model.uid)}>移除</button>
+                    <AiStopButton className="workspace-text settings-model-test" busy={testingUid === model.uid}
+                      busyLabel="测试中…" onStop={stopTest}
+                      onClick={() => { void test(model); }}
+                      disabled={busy || Boolean(testingUid && testingUid !== model.uid)}
+                      title="发送一条 50 字自我介绍，验证连通与输出">
+                      测试
+                    </AiStopButton>
                     <ChevronDown size={16} aria-hidden="true" />
                   </span>
                 </summary>
@@ -748,23 +800,7 @@ function ModelInventory({
                         : "单位：人民币元 / 百万 Token（厂商调价时填写并保存即覆盖内置参考价；留空则跟随内置参考价）。"}
                     </p>
                   </div>
-                  <div className="settings-link-row">
-                    <label className="settings-check"><input type="checkbox" checked={model.enabled} disabled={busy}
-                      onChange={(event) => editModel(model.uid, { enabled: event.target.checked })} />启用模型</label>
-                    <label className="settings-check"><input type="checkbox" checked={model.is_private_boundary} disabled={busy}
-                      onChange={(event) => editModel(model.uid, { is_private_boundary: event.target.checked })} />允许处理本地私有资料</label>
-                  </div>
-                  <div className="settings-link-row">
-                    <button type="button" className="workspace-btn" disabled={busy || Boolean(testingUid)}
-                      onClick={() => test(model)}>{testingUid === model.uid ? "测试中…" : "测试连接"}</button>
-                    <button type="button" className="workspace-text settings-remove" disabled={busy}
-                      onClick={() => removeModel(model.uid)}>移除模型</button>
-                  </div>
-                  {result && <p role="status" className={result.ok ? "workspace-note" : "settings-savebar-error"}>
-                    {result.ok
-                      ? `连接成功（${result.latency_ms ?? 0} 毫秒）${result.reply_preview ? " · " + result.reply_preview : ""}`
-                      : result.error || "连接失败，请检查地址、模型 ID 和密钥。"}
-                  </p>}
+                  {result && <ProbeResult result={result} />}
                 </div>
               </details>
             );
@@ -775,12 +811,26 @@ function ModelInventory({
   );
 }
 
-function ConnectModel({ active, presets, models, busy, back, onImport }: {
+/** 模型探活结果卡：连通显示延迟与回复摘录，失败显示原因。 */
+function ProbeResult({ result }: { result: ModelTestResult }) {
+  return (
+    <div className={`settings-test-result${result.ok ? " is-ok" : " is-fail"}`} role="status">
+      <strong>{result.ok ? `连通正常 · ${result.latency_ms ?? 0} 毫秒` : "连接失败"}</strong>
+      {result.ok
+        ? (result.reply_preview ? <p className="settings-test-reply">{result.reply_preview}</p> : null)
+        : <p>{result.error || "请检查地址、模型 ID 和密钥。"}</p>}
+    </div>
+  );
+}
+
+function ConnectModel({ active, presets, models, busy, back, onTested, onImport }: {
   active: boolean;
   presets: ProviderPreset[];
   models: ModelPoolEntry[];
   busy: boolean;
   back: () => void;
+  /** 测试会真实调用一次模型并记账，结束后让父级刷新用量。 */
+  onTested: () => void;
   onImport: (connection: ReturnType<typeof modelConnection>, ids: string[]) => void;
 }) {
   const [preset, setPreset] = useState("");
@@ -794,13 +844,61 @@ function ConnectModel({ active, presets, models, busy, back, onImport }: {
   const [modelId, setModelId] = useState("");
   const [discovered, setDiscovered] = useState<{ models: string[]; protocol?: ProviderPreset["protocol"]; user_agent?: string } | null>(null);
   const [filter, setFilter] = useState("");
+  const [discoveryKeyword, setDiscoveryKeyword] = useState("");
+  const [modelFilter, setModelFilter] = useState<OpenRouterModelFilter>("free");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [probeResults, setProbeResults] = useState<Record<string, ModelTestResult>>({});
+  const [probeTarget, setProbeTarget] = useState("");
+  const testOp = useRef<AiOperation | null>(null);
 
   if (!active) return null;
   const disabled = busy || loading;
   const connection = modelConnection(provider, protocol || discovered?.protocol || "", baseUrl, key, userAgent || discovered?.user_agent || "");
-  const visible = discovered?.models.filter((id) => id.toLowerCase().includes(filter.trim().toLowerCase())) ?? [];
+  const openRouter = isOpenRouterEndpoint(connection.base_url);
+  const freeDiscovery = openRouter && modelFilter === "free";
+  const chosenPreset = presets.find((item) =>
+    item.id === preset && item.base_url === connection.base_url && item.protocol === connection.protocol,
+  );
+  const defaultModelId = chosenPreset?.default_model_id;
+  const hasCredential = Boolean(connection.api_key || connection.api_key_env || connection.protocol === "ollama");
+  const visible = filterDiscoveredModels(discovered?.models ?? [], filter);
+  // 对「即将加入的那个模型」做 50 字自我介绍探活，结果按模型 ID 记录：
+  // 预设默认模型、手填 ID、发现结果里的每个模型都各自可测。
+  const probe = async (target: string) => {
+    if (!target || !connection.base_url || probeTarget) return;
+    const op = newAiOperation();
+    testOp.current = op;
+    setProbeTarget(target);
+    setProbeResults((current) => {
+      const next = { ...current };
+      delete next[target];
+      return next;
+    });
+    try {
+      const result = await api<ModelTestResult>("/models/test", {
+        method: "POST",
+        timeoutMs: 90000,
+        signal: op.controller.signal,
+        operation: op.operation,
+        body: JSON.stringify({
+          model_id: target, base_url: connection.base_url, protocol: connection.protocol,
+          api_key_env: connection.api_key_env, api_key: connection.api_key || "",
+          user_agent: connection.user_agent || "",
+        }),
+      });
+      setProbeResults((current) => ({ ...current, [target]: result }));
+      if (result.ok) onTested();
+    } catch (reason) {
+      if (!isStopped(op)) {
+        setProbeResults((current) => ({ ...current, [target]: { ok: false, error: message(reason) } }));
+      }
+    } finally {
+      if (testOp.current === op) testOp.current = null;
+      setProbeTarget("");
+    }
+  };
+  const stopProbe = () => stopAiOperation(testOp.current);
   const discover = async () => {
     setLoading(true);
     setError("");
@@ -811,6 +909,8 @@ function ConnectModel({ active, presets, models, busy, back, onImport }: {
           base_url: connection.base_url, protocol,
           api_key: connection.api_key, api_key_env: connection.api_key_env,
           user_agent: userAgent.trim(),
+          model_filter: openRouter ? modelFilter : undefined,
+          keyword: discoveryKeyword.trim(),
         }),
       });
       if (result.ok === false) {
@@ -835,8 +935,11 @@ function ConnectModel({ active, presets, models, busy, back, onImport }: {
     setBaseUrl(chosen?.base_url ?? "");
     setUserAgent(chosen?.default_user_agent ?? "");
     setCustomUa(false);
+    setModelId(chosen?.default_model_id ?? "");
+    setModelFilter("free");
     setKey("");
     setDiscovered(null);
+    setProbeResults({});
     setError("");
   };
 
@@ -849,23 +952,41 @@ function ConnectModel({ active, presets, models, busy, back, onImport }: {
       {presets.length > 0 && <label>服务商
         <select value={preset} disabled={disabled} onChange={(event) => pickPreset(event.target.value)}>
           <option value="">自定义服务</option>
-          {presets.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+          {presets.map((item) => <option key={item.id} value={item.id}>{item.name}{item.offer_label ? ` · ${item.offer_label}` : ""}</option>)}
         </select>
       </label>}
       <div className="settings-fields">
         <label>服务地址
           <input value={baseUrl} disabled={disabled} placeholder="https://…" autoComplete="url"
-            onChange={(event) => { setBaseUrl(event.target.value); setDiscovered(null); }} />
+            onChange={(event) => { setBaseUrl(event.target.value); setDiscovered(null); setProbeResults({}); }} />
         </label>
         <label>API Key
           <span className="model-keybox">
             <input type={showKey ? "text" : "password"} value={key} disabled={disabled}
               autoComplete="off" placeholder="输入密钥或 $环境变量名"
-              onChange={(event) => { setKey(event.target.value); setDiscovered(null); }} />
+              onChange={(event) => { setKey(event.target.value); setDiscovered(null); setProbeResults({}); }} />
             <button type="button" className="workspace-btn" onClick={() => setShowKey((value) => !value)}>{showKey ? "隐藏" : "显示"}</button>
           </span>
         </label>
       </div>
+      {defaultModelId && (
+        <div className="workspace-form">
+          {chosenPreset?.offer_url && <p className="workspace-note">
+            填写 API Key 后可直接加入模型。额度与有效期见 <a href={chosenPreset.offer_url} target="_blank" rel="noreferrer">官方套餐</a>。
+          </p>}
+          <div className="settings-link-row">
+            <AiStopButton className="workspace-btn" busy={probeTarget === defaultModelId} busyLabel="测试中…"
+              onStop={stopProbe} onClick={() => { void probe(defaultModelId); }}
+              disabled={disabled || !hasCredential}
+              title={`向 ${defaultModelId} 发送一条 50 字自我介绍`}>
+              测试
+            </AiStopButton>
+            <button type="button" className="workspace-btn" disabled={disabled || !hasCredential}
+              onClick={() => onImport(connection, [defaultModelId])}>加入 {defaultModelId}</button>
+          </div>
+          {probeResults[defaultModelId] && <ProbeResult result={probeResults[defaultModelId]} />}
+        </div>
+      )}
       <details className="settings-disclosure">
         <summary>自定义连接 <ChevronDown size={16} aria-hidden="true" /></summary>
         <div className="workspace-form">
@@ -874,6 +995,7 @@ function ConnectModel({ active, presets, models, busy, back, onImport }: {
               <select value={protocol} disabled={disabled} onChange={(event) => {
                 setProtocol(event.target.value as typeof protocol);
                 setDiscovered(null);
+                setProbeResults({});
               }}>
                 <option value="">自动识别</option>
                 <option value="openai">OpenAI 兼容</option>
@@ -897,6 +1019,7 @@ function ConnectModel({ active, presets, models, busy, back, onImport }: {
                     setUserAgent(val);
                   }
                   setDiscovered(null);
+                  setProbeResults({});
                 }}
               >
                 <option value="">自动（Coding 网关自动适配）</option>
@@ -909,7 +1032,7 @@ function ConnectModel({ active, presets, models, busy, back, onImport }: {
             {(customUa || clientProfileMode(userAgent) === CUSTOM_USER_AGENT_MODE) && (
               <label>自定义 User-Agent
                 <input value={userAgent} disabled={disabled} maxLength={200} placeholder="输入自定义 User-Agent"
-                  onChange={(event) => { setUserAgent(event.target.value); setDiscovered(null); }} />
+                  onChange={(event) => { setUserAgent(event.target.value); setDiscovered(null); setProbeResults({}); }} />
               </label>
             )}
           </div>
@@ -920,31 +1043,68 @@ function ConnectModel({ active, presets, models, busy, back, onImport }: {
             <label className="settings-manual-id">手动输入模型 ID
               <input value={modelId} disabled={disabled} onChange={(event) => setModelId(event.target.value)} />
             </label>
+            <AiStopButton className="workspace-btn" busy={probeTarget === modelId.trim()} busyLabel="测试中…"
+              onStop={stopProbe} onClick={() => { void probe(modelId.trim()); }}
+              disabled={disabled || !modelId.trim() || !baseUrl.trim()}
+              title={`向 ${modelId.trim() || "该模型"} 发送一条 50 字自我介绍`}>
+              测试
+            </AiStopButton>
             <button type="button" className="workspace-btn" disabled={disabled || !modelId.trim() || !baseUrl.trim()}
               onClick={() => { onImport(connection, [modelId.trim()]); setModelId(""); }}>加入模型池</button>
           </div>
+          {Boolean(modelId.trim()) && probeResults[modelId.trim()] && <ProbeResult result={probeResults[modelId.trim()]} />}
         </div>
       </details>
+      <div className="settings-fields">
+        {openRouter && <label>发现范围
+          <select value={modelFilter} disabled={disabled} onChange={(event) => {
+            setModelFilter(event.target.value as OpenRouterModelFilter);
+            setDiscovered(null);
+          }}>
+            {OPENROUTER_MODEL_FILTERS.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </label>}
+        <label>模型关键词
+          <input value={discoveryKeyword} disabled={disabled} placeholder="例如 nvidia"
+            onChange={(event) => { setDiscoveryKeyword(event.target.value); setDiscovered(null); }} />
+        </label>
+      </div>
       <button type="button" className="workspace-btn" disabled={disabled || !baseUrl.trim()}
-        onClick={() => { void discover(); }}>{loading ? "正在发现模型…" : "发现可用模型"}</button>
+        onClick={() => { void discover(); }}>{loading ? "正在发现模型…" : freeDiscovery ? "发现免费模型" : "发现可用模型"}</button>
       {error && <p className="settings-savebar-error" role="alert">{error}</p>}
       {discovered && (
         <div className="model-discoverbox">
           {discovered.models.length > 0 ? <>
             <div className="settings-block-heading">
-              <input value={filter} aria-label="筛选找到的模型" placeholder={`搜索 ${discovered.models.length} 个模型`}
+              <input value={filter} aria-label="在已发现的模型中筛选" placeholder="在结果中筛选，例如 ultra free"
                 onChange={(event) => setFilter(event.target.value)} />
               <button type="button" className="workspace-btn" disabled={disabled || visible.length === 0}
-                onClick={() => onImport(connection, visible)}>加入筛选结果（{visible.length}）</button>
+                onClick={() => onImport(connection, visible)}>加入筛选结果</button>
             </div>
-            {visible.length ? <div className="model-chiprow">
+            <p className="workspace-note" role="status">显示 {visible.length} / {discovered.models.length} 个模型</p>
+            {visible.length ? <div className="model-chiprow" style={{ maxHeight: "min(40vh, 24rem)", overflowY: "auto", alignContent: "flex-start" }}>
               {visible.map((id) => {
                 const imported = findPoolModel(models, connection, id)?.enabled;
-                return <button type="button" key={id} className={imported ? "model-chip active" : "model-chip"}
-                  disabled={disabled || imported} onClick={() => onImport(connection, [id])}>{imported ? "已加入 · " : "+ "}{id}</button>;
+                const pr = probeResults[id];
+                const probing = probeTarget === id;
+                return (
+                  <span key={id} className="model-chip-pair">
+                    <button type="button" className={imported ? "model-chip active" : "model-chip"}
+                      disabled={disabled || imported} onClick={() => onImport(connection, [id])}>{imported ? "已加入 · " : "+ "}{id}</button>
+                    <AiStopButton className={`model-chip-test${pr ? (pr.ok ? " is-ok" : " is-fail") : ""}`}
+                      busy={probing} busyLabel="…" onStop={stopProbe}
+                      onClick={() => { void probe(id); }}
+                      disabled={disabled || (probeTarget !== "" && !probing)}
+                      title={pr
+                        ? (pr.ok ? `连通 · ${pr.latency_ms ?? 0} 毫秒${pr.reply_preview ? "：" + pr.reply_preview : ""}` : pr.error || "测试失败")
+                        : `向 ${id} 发送一条 50 字自我介绍`}>
+                      {pr ? (pr.ok ? "✓" : "✗") : "测"}
+                    </AiStopButton>
+                  </span>
+                );
               })}
-            </div> : <Empty>没有符合搜索条件的模型。</Empty>}
-          </> : <Empty>服务没有返回模型，可在「自定义连接」中手动输入模型 ID。</Empty>}
+            </div> : <Empty>没有符合二次筛选条件的模型。</Empty>}
+          </> : <Empty>没有符合发现条件的模型。</Empty>}
         </div>
       )}
     </section>

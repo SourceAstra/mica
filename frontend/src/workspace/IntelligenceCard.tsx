@@ -12,7 +12,7 @@ import type { EvaluateResponse } from "./EvaluationBadge";
 import { LearningEvidence } from "./LearningEvidence";
 import { TechnicalReadingAction } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
-import { adapterLabels, discoveryDate, formatPublishedDate } from "./discoveryDisplay";
+import { adapterLabels, discoveryDate, formatPublishedDate, publicationDateLabel } from "./discoveryDisplay";
 import { libraryLocation } from "./routes";
 import type { DiscoveryCandidate, UnifiedFeedbackVerdict } from "./types";
 
@@ -79,6 +79,7 @@ export function IntelligenceCard({
   const topicBranch = entry.analysis?.topic_branch || brief?.topic_branch || "";
   const signal = entry.signal;
   const published = formatPublishedDate(entry.published_at, timezone);
+  const publishedLabel = publicationDateLabel(entry.adapter, entry.publication_date_source);
   const [evalState, setEvalState] = useState(entry.evaluation ?? null);
   const [verdict, setVerdict] = useState(entry.user_verdict ?? null);
   const [fbBusy, setFbBusy] = useState(false);
@@ -183,9 +184,12 @@ export function IntelligenceCard({
           {topicBranch && <span>{topicBranch}</span>}
           <span>{adapterLabels[entry.adapter]}</span>
           {published && (
-            <time className="v5-tabular" dateTime={published.iso} title={`原文发表时间：${published.raw}`}>
-              发表于 {published.label}
+            <time className="v5-tabular" dateTime={published.iso} title={published.raw}>
+              {publishedLabel} {published.label}
             </time>
+          )}
+          {published && entry.publication_date_source && (
+            <a href={entry.publication_date_source} target="_blank" rel="noreferrer" className="v5-signal-source">日期依据</a>
           )}
           <time className="v5-tabular" dateTime={entry.seen_at}>收录于 {entry.collected_day}</time>
           <a href={entry.url} target="_blank" rel="noreferrer" className="v5-signal-source" title="打开来源原文">

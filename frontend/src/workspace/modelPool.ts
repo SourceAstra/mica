@@ -1,9 +1,33 @@
 import { parseApiKey } from "./api";
-import type { ModelPoolEntry } from "./types";
+import type { ModelPoolEntry, ProviderPreset } from "./types";
 
 type Protocol = ModelPoolEntry["protocol"];
 
 export const CUSTOM_USER_AGENT_MODE = "__custom__";
+
+export const OPENROUTER_MODEL_FILTERS = [
+  { value: "free", label: "Free（零价文本模型）" },
+  { value: "all", label: "全部模型" },
+] as const;
+
+export type OpenRouterModelFilter = typeof OPENROUTER_MODEL_FILTERS[number]["value"];
+
+export function isOpenRouterEndpoint(baseUrl: string): boolean {
+  try {
+    return ["openrouter.ai", "eu.openrouter.ai", "us.openrouter.ai"].includes(new URL(baseUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function filterDiscoveredModels(models: string[], query: string): string[] {
+  const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (terms.length === 0) return models;
+  return models.filter((id) => {
+    const text = id.toLowerCase();
+    return terms.every((term) => text.includes(term));
+  });
+}
 
 export const USER_AGENT_PRESETS = [
   { label: "Claude Code 兼容（Coding 订阅常用）", value: "claude-cli/1.0.0" },
@@ -98,8 +122,8 @@ export function importPoolModels(
       new_api_key: api_key || undefined,
       api_key_configured: Boolean(config.api_key_env || api_key || config.protocol === "ollama"),
       is_private_boundary: /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/]|$)/i.test(config.base_url),
-      max_output_tokens: 8192,
-      timeout_seconds: 180,
+      max_output_tokens: 32768,
+      timeout_seconds: 300,
       enabled: true,
     });
     firstUid ||= uid;
@@ -137,4 +161,13 @@ export function modelChoiceLabel(model: ModelPoolEntry, models: ModelPoolEntry[]
   if (duplicates.length <= 1) return base;
   const idx = duplicates.findIndex((other) => other.uid === model.uid);
   return idx >= 0 ? `${base} · #${idx + 1}` : base;
+}
+
+export function modelOffer(model: Pick<ModelPoolEntry, "base_url" | "protocol" | "model_id">, presets: ProviderPreset[]) {
+  return presets.find((preset) =>
+    Boolean(preset.offer_label && preset.default_model_id) &&
+    preset.base_url === model.base_url &&
+    preset.protocol === model.protocol &&
+    preset.default_model_id === model.model_id,
+  );
 }

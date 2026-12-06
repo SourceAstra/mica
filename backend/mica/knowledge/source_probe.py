@@ -210,19 +210,34 @@ def sniff_and_probe_url(
         _COLLECTION_OPTIONS.reset(options_token)
 
     now = datetime.now(timezone.utc)
-    parsed_dates = [dt for dt in (_parse_published_dt(e.get("published_at")) for e in entries) if dt is not None]
+    published_dates = [entry.get("publication_date") or entry.get("published_at") for entry in entries]
+    parsed_dates = [
+        dt for dt in map(_parse_published_dt, published_dates)
+        if dt is not None and (resolved_adapter != "openalex" or dt <= now)
+    ]
     latest_dt = max(parsed_dates) if parsed_dates else None
-    fresh = True if latest_dt is None else (now - latest_dt) <= timedelta(days=180)
-    latest_str = latest_dt.date().isoformat() if latest_dt else (
-        next((str(e["published_at"]) for e in entries if e.get("published_at")), None)
+    cutoff = now - timedelta(days=180)
+    today = now.date().isoformat()
+    partial_dates = [
+        value for value in published_dates if value and re.fullmatch(r"[0-9]{4}(?:-(?:0[1-9]|1[0-2]))?", value)
+        and (resolved_adapter != "openalex" or value <= today[:len(value)])
+    ]
+    # 部分日期仅在同一精度下参与新鲜度比较，展示仍沿用来源提供的值。
+    cutoff_day = cutoff.date().isoformat()
+    fresh = (
+        (latest_dt is None and not partial_dates)
+        or (latest_dt is not None and latest_dt >= cutoff)
+        or any(value >= cutoff_day[:len(value)] for value in partial_dates)
     )
+    latest_day = latest_dt.date().isoformat() if latest_dt else ""
+    latest_str = max(latest_day, max(partial_dates, default="")) or next((value for value in published_dates if value), None)
     sample_titles = [
         {
             "title": str(e.get("title") or "")[:240],
             "url": str(e.get("url") or "")[:500],
-            "published_at": str(e.get("published_at") or "")[:64] or None,
+            "published_at": str(published_at or "")[:64] or None,
         }
-        for e in entries[:3]
+        for e, published_at in zip(entries[:3], published_dates[:3])
         if str(e.get("title") or "").strip()
     ]
     fit_score: float | None = None

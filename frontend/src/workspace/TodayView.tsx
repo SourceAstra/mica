@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { AiStopButton } from "./AiStopButton";
 import { api, date, kinds, message } from "./api";
-import { formatPublishedDate, formatRelativeDay } from "./discoveryDisplay";
+import { formatPublishedDate, formatRelativeDay, publicationDateLabel } from "./discoveryDisplay";
 import { SignalCard } from "./SignalCard";
 import { SleepLearningSummary } from "./SleepLearningSummary";
 import type {
@@ -183,12 +183,13 @@ export function TodayView({
       "## 高价值信息",
       ...signals.flatMap((s, idx) => {
         const primary = s.members.find((m) => m.is_primary === 1) || s.members[0];
-        const pub = formatPublishedDate(
-          primary?.published_at || s.members.find((m) => m.published_at)?.published_at,
-        );
+        const publicationMember = primary?.published_at ? primary : s.members.find((m) => m.published_at);
+        const pub = formatPublishedDate(publicationMember?.published_at);
+        const publishedLabel = publicationDateLabel(publicationMember?.adapter, publicationMember?.publication_date_source);
         return [
           `### ${idx + 1}. ${s.title}（价值分 ${s.score}）`,
-          ...(pub ? [`- **发表日期**：${pub.label}`] : []),
+          ...(pub ? [`- **${publicationMember?.adapter === "openalex" ? publishedLabel : "发表日期"}**：${pub.label}`] : []),
+          ...(pub && publicationMember?.publication_date_source ? [`- [日期依据](${publicationMember.publication_date_source})`] : []),
           `- **Why You**：${s.why_you}`,
           `- **核心增量**：${s.summary}`,
           ...s.members.map((m) => `- 一手来源：[${m.source_title}](${m.url})`),
@@ -359,7 +360,13 @@ export function TodayView({
                   </div>
                   <p className="v5-today-status-desc">
                     {(todayStats?.raw_count ?? 0) > 0
-                      ? `今日收到 ${todayStats!.raw_count} 条订阅更新，可直接阅读原文。`
+                      ? (todayStats?.pending_count ?? 0) > 0
+                        ? screening.status?.model_ready === false
+                          ? `今日收到 ${todayStats!.raw_count} 条订阅更新（${todayStats!.pending_count} 条待筛选：尚未配置可用模型），可直接阅读原文，或配置模型后执行 AI 萃取。`
+                          : screening.status?.model_ready === true && !screening.status.automatic_enabled
+                            ? `今日收到 ${todayStats!.raw_count} 条订阅更新（${todayStats!.pending_count} 条待筛选：自动 AI 筛选默认未开启），可点下方「AI 萃取」或前往发现设置开启定时筛选。`
+                            : `今日收到 ${todayStats!.raw_count} 条订阅更新，可直接阅读原文。`
+                        : `今日收到 ${todayStats!.raw_count} 条订阅更新，可直接阅读原文。`
                       : "今日暂无订阅更新。"}
                   </p>
                   <div className="workspace-actions">

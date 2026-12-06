@@ -1204,3 +1204,144 @@
 .help-back-btn {
   justify-self: end;
 }
+
+/* ── 模型卡行内控件：启用开关 / 行内测试 / 测试结果框 ─────────────── */
+
+.workspace-settings-page label.settings-check.settings-model-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  padding: 2px 10px 2px 9px;
+  border: 1px solid var(--v5-mica-border);
+  border-radius: 999px;
+  background: var(--v5-mica-soft);
+  color: var(--v5-mica);
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.workspace-settings-page label.settings-check.settings-model-toggle.is-off {
+  border-color: var(--v5-line);
+  background: var(--v5-field);
+  color: var(--v5-muted);
+  font-weight: 500;
+}
+
+.workspace-settings-page label.settings-check.settings-model-toggle input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+}
+
+.settings-model-test {
+  min-height: 26px;
+  font-size: 0.78rem !important;
+}
+
+.settings-test-result {
+  display: grid;
+  gap: 6px;
+  justify-items: start;
+  padding: 10px 12px;
+  border: 1px solid var(--v5-line);
+  border-left: 3px solid var(--v5-line);
+  border-radius: 8px;
+  background: var(--v5-field);
+  font-size: 0.82rem;
+}
+
+.settings-test-result strong {
+  font-weight: 650;
+}
+
+.settings-test-result p {
+  margin: 0;
+  color: var(--v5-muted);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.settings-test-result.is-ok {
+  border-color: var(--v5-mica-border);
+  border-left-color: var(--v5-mica);
+  background: var(--v5-mica-soft);
+}
+
+.settings-test-result.is-ok strong {
+  color: var(--v5-mica);
+}
+
+.settings-test-result.is-fail {
+  border-color: color-mix(in srgb, var(--v5-danger) 35%, var(--v5-line));
+  border-left-color: var(--v5-danger);
+  background: color-mix(in srgb, var(--v5-danger) 6%, transparent);
+}
+
+.settings-test-result.is-fail strong {
+  color: var(--v5-danger);
+}
+
+.settings-test-reply {
+  border-left: 2px solid var(--v5-mica-border);
+  padding-left: 10px;
+}
+
+/* 接入页：发现结果里的「模型 chip + 测试」组合按钮 */
+.model-chip-pair {
+  display: inline-flex;
+  align-items: stretch;
+  max-width: 100%;
+}
+
+.model-chip-pair .model-chip {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  border-right: 0;
+}
+
+.model-chip-pair .model-chip-test {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  padding: 5px 9px;
+  border: 1px solid var(--v5-line);
+  border-radius: 0 8px 8px 0;
+  background: var(--v5-field);
+  color: var(--v5-muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.model-chip-pair .model-chip-test:hover:not(:disabled) {
+  border-color: var(--v5-mica-border);
+  color: var(--v5-mica);
+}
+
+.model-chip-pair .model-chip-test.is-ok {
+  border-color: var(--v5-mica-border);
+  background: var(--v5-mica-soft);
+  color: var(--v5-mica);
+}
+
+.model-chip-pair .model-chip-test.is-fail {
+  border-color: color-mix(in srgb, var(--v5-danger) 45%, var(--v5-line));
+  color: var(--v5-danger);
+}
+
+/* ── 模型卡行内移除（置于测试按钮之前，避开行尾展开箭头） ────── */
+
+.workspace-app .workspace-text.settings-remove {
+  color: var(--v5-danger) !important;
+}
+
+.workspace-app .workspace-text.settings-remove:hover:not(:disabled) {
+  color: color-mix(in srgb, var(--v5-danger) 78%, var(--v5-text)) !important;
+}
+
+.settings-model-remove {
+  flex: none;
+}

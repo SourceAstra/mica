@@ -713,9 +713,18 @@ def _activate_and_configure_sources(
     exclude_keywords: Any = None,
     local_collection_time: str | None = None,
     start_sources: bool | None = None,
+    enable_auto_screening: Any = None,
 ) -> dict[str, Any]:
+    pool = request.app.state.settings.get_model_pool()
+    has_ready_model = any(
+        m.get("enabled") and m.get("api_key_configured") for m in pool.get("models", [])
+    )
     snap = _profiles(request).activate(
-        revision_id=revision_id, local_collection_time=local_collection_time, start_sources=start_sources,
+        revision_id=revision_id,
+        local_collection_time=local_collection_time,
+        start_sources=start_sources,
+        enable_auto_screening=enable_auto_screening,
+        has_ready_model=has_ready_model,
     )
     approved = snap.get("approved_sources") or []
     sources_store = request.app.state.sources
@@ -858,6 +867,7 @@ async def activate_profile(request: Request) -> JSONResponse:
         revision_id=_field(body, "revision_id"),
         local_collection_time=body.get("local_collection_time"),
         start_sources=body.get("start_sources"),
+        enable_auto_screening=body.get("enable_auto_screening") if "enable_auto_screening" in body else None,
         high_keywords=body.get("high_keywords") if "high_keywords" in body else None,
         exclude_keywords=body.get("exclude_keywords") if "exclude_keywords" in body else None,
     )

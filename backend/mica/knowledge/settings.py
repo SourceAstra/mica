@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import logging
@@ -33,6 +34,12 @@ from ..platform_compat import file_lock
 from .output_language import DEFAULT as DEFAULT_OUTPUT_LANGUAGE, OPTIONS as OUTPUT_LANGUAGES, instruction as language_instruction, read_value as read_language_value, template_words
 
 LOGGER = logging.getLogger(__name__)
+
+_OPENROUTER_HOSTS = ("openrouter.ai", "eu.openrouter.ai", "us.openrouter.ai")
+_OPENROUTER_TEXT_PRICES = (
+    "prompt", "completion", "request", "internal_reasoning",
+    "input_cache_read", "input_cache_write", "input_cache_write_1h",
+)
 
 PROVIDER_PRESETS: list[dict[str, str]] = [
     {
@@ -164,6 +171,17 @@ PROVIDER_PRESETS: list[dict[str, str]] = [
         "protocol": "openai",
         "base_url": "https://api.siliconflow.cn/v1",
         "default_env": "SILICONFLOW_API_KEY",
+    },
+    {
+        "id": "sensenova_token",
+        "name": "商汤日日新 Token Plan",
+        "provider": "sensenova_token",
+        "protocol": "openai",
+        "base_url": "https://token.sensenova.cn/v1",
+        "default_env": "SENSENOVA_API_KEY",
+        "default_model_id": "sensenova-6.8-flash-lite",
+        "offer_label": "公测免费额度",
+        "offer_url": "https://www.sensenova.cn/token-plan",
     },
     {
         "id": "openrouter",
@@ -501,7 +519,45 @@ def _extract_provider_error(payload: Any) -> str:
     return ""
 
 
-def _extract_model_ids(payload: Any) -> list[str]:
+def _zero_catalog_price(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return False
+    try:
+        return Decimal(str(value)).is_zero()
+    except InvalidOperation:
+        return False
+
+
+def _is_openrouter_free_text_model(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    architecture = item.get("architecture")
+    if not isinstance(architecture, dict) or architecture.get("output_modalities") != ["text"]:
+        return False
+    inputs = architecture.get("input_modalities")
+    if not isinstance(inputs, list) or "text" not in inputs:
+        return False
+    endpoints = item.get("endpoints")
+    if endpoints is not None and (
+        not isinstance(endpoints, list) or "/api/v1/chat/completions" not in endpoints
+    ):
+        return False
+
+    pricing = item.get("pricing")
+    if not isinstance(pricing, dict) or not {"prompt", "completion"}.issubset(pricing):
+        return False
+    overrides = pricing.get("overrides", [])
+    return isinstance(overrides, list) and all(
+        isinstance(rates, dict) and all(
+            _zero_catalog_price(rates[field]) for field in _OPENROUTER_TEXT_PRICES if field in rates
+        )
+        for rates in (pricing, *overrides)
+    )
+
+
+def _extract_model_ids(
+    payload: Any, *, keyword: str = "", include: Callable[[Any], bool] | None = None
+) -> list[str]:
     items: list[Any] = []
     if isinstance(payload, dict):
         for key in ("data", "models"):
@@ -510,8 +566,10 @@ def _extract_model_ids(payload: Any) -> list[str]:
     elif isinstance(payload, list):
         items = payload
 
-    out: list[str] = []
+    out: set[str] = set()
     for item in items:
+        if include is not None and not include(item):
+            continue
         mid = ""
         if isinstance(item, str):
             mid = item.strip()
@@ -523,8 +581,11 @@ def _extract_model_ids(payload: Any) -> list[str]:
                     break
         if mid.startswith("models/"):
             mid = mid[len("models/") :]
-        if mid and mid not in out:
-            out.append(mid)
+        names: tuple[Any, ...] = (mid,)
+        if keyword and isinstance(item, dict):
+            names += tuple(item.get(key) for key in ("name", "display_name", "displayName", "canonical_slug"))
+        if mid and (not keyword or any(isinstance(name, str) and keyword in name.casefold() for name in names)):
+            out.add(mid)
     return sorted(out)
 
 
@@ -918,8 +979,8 @@ class SettingsStore:
                     **m,
                     "protocol": proto,
                     "user_agent": _normalize_user_agent(str(m.get("user_agent") or "")),
-                    "max_output_tokens": int(m.get("max_output_tokens") or 4096),
-                    "timeout_seconds": int(m.get("timeout_seconds") or 120),
+                    "max_output_tokens": int(m.get("max_output_tokens") or 32768),
+                    "timeout_seconds": int(m.get("timeout_seconds") or 300),
                     "api_key_configured": bool(raw_val) or proto == "ollama",
                     "api_key_masked": mask_secret_value(raw_val),
                     "pricing": custom_pricing,
@@ -998,8 +1059,8 @@ class SettingsStore:
                 "base_url": base_url,
                 "api_key_env": env_name[:120],
                 "is_private_boundary": is_private,
-                "max_output_tokens": max(256, min(int(item.get("max_output_tokens") or 8192), 65536)),
-                "timeout_seconds": max(5, min(int(item.get("timeout_seconds") or 180), 600)),
+                "max_output_tokens": max(256, min(int(item.get("max_output_tokens") or 32768), 65536)),
+                "timeout_seconds": max(5, min(int(item.get("timeout_seconds") or 300), 600)),
                 "enabled": bool(item.get("enabled", True)),
             }
             if user_agent:
@@ -1108,6 +1169,8 @@ class SettingsStore:
         api_key_env: str = "",
         existing_uid: str = "",
         user_agent: str = "",
+        model_filter: str | None = None,
+        keyword: str = "",
     ) -> dict[str, Any]:
         """探测 OpenAI / Anthropic / Ollama 兼容端点的可用模型列表（禁止 3xx 泄露密钥）。"""
         raw_url = _normalize_base_url(base_url)
@@ -1117,7 +1180,10 @@ class SettingsStore:
         if parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
             return {"ok": False, "models": [], "error": "非本机模型地址必须使用 HTTPS"}
 
-        key = self._resolve_key(
+        public_catalog = model_filter is not None and parsed.hostname in _OPENROUTER_HOSTS
+        include = _is_openrouter_free_text_model if public_catalog and model_filter == "free" else None
+        keyword = keyword.strip().casefold()
+        key = "" if public_catalog else self._resolve_key(
             raw_key=api_key, api_key_env=api_key_env, existing_uid=existing_uid
         )
         proto = detect_protocol(raw_url, protocol)
@@ -1206,6 +1272,8 @@ class SettingsStore:
 
                     found = _extract_model_ids(body)
                     if found:
+                        if keyword or include is not None:
+                            found = _extract_model_ids(body, keyword=keyword, include=include)
                         res: dict[str, Any] = {"ok": True, "models": found, "protocol": proto}
                         if active_ua:
                             res["user_agent"] = active_ua
@@ -1254,10 +1322,10 @@ class SettingsStore:
                 protocol=probe_proto,
                 model_id=model_id,
                 api_key=key,
-                system="You are a connectivity test.",
-                messages=[{"role": "user", "content": "Reply OK only."}],
+                system="这是一次连通性测试，请直接回答。",
+                messages=[{"role": "user", "content": "请用50字左右简单介绍一下你自己。"}],
                 usage_app="connection_test",
-                max_tokens=128,
+                max_tokens=256,
                 timeout=30,
                 custom_pricing=pricing,
                 user_agent=probe_ua,
@@ -1279,6 +1347,7 @@ class SettingsStore:
                     "protocol": probe_proto,
                     "latency_ms": int((time.monotonic() - t0) * 1000),
                     "reply": reply[:80],
+                    "reply_preview": reply[:120],
                     "category": "connected",
                 }
                 if probe_ua:
@@ -1691,7 +1760,8 @@ class SettingsStore:
         )
         if len(json.dumps(payload, ensure_ascii=True).encode("utf-8")) > max_input_tokens:
             raise WorkspaceError("睡梦复盘输入超过封装字节预算", 422)
-        self.consume_budget("model", 1)
+        est_in = max(1, (len(system) + sum(len(m.get("content", "")) for m in messages)) // 4)
+        self.consume_budget("model", 1, model=chosen, estimated_input_tokens=est_in)
         result: dict[str, Any] = {"model_uid": chosen["uid"], "input_tokens": None, "output_tokens": None}
         with self._pool_lock:
             self._pool_inflight[chosen["uid"]] = self._pool_inflight.get(chosen["uid"], 0) + 1
@@ -1743,11 +1813,19 @@ class SettingsStore:
                         raise WorkspaceError(last_error, 409)
                     continue
                 check_cancelled()
-                self.consume_budget("model", 1)
+                est_chars = len(system) + sum(len(m.get("content", "")) for m in messages)
+                try:
+                    self.consume_budget(
+                        "model", 1, model=chosen, estimated_input_tokens=max(1, est_chars // 4),
+                    )
+                except WorkspaceError as exc:
+                    if getattr(exc, "status", 0) == 409 and index < len(candidates) - 1:
+                        last_error = str(exc)
+                        continue
+                    raise
                 t0 = time.monotonic()
                 max_tokens = int(app_cfg.get("max_output_tokens") or 0) or chosen["max_output_tokens"]
                 timeout = int(app_cfg.get("timeout_seconds") or 0) or chosen["timeout_seconds"]
-                est_chars = len(system) + sum(len(m.get("content", "")) for m in messages)
                 runlog.log("LLM", app or "default", "→", model=chosen["uid"],
                            chars=est_chars, max_out=max_tokens, timeout=f"{timeout}s",
                            attempt=f"{attempt + 1}/{retries + 1}")
@@ -1833,14 +1911,22 @@ class SettingsStore:
                         raise WorkspaceError(last_error, 409)
                     continue
                 check_cancelled()
-                self.consume_budget("model", 1)
+                est_chars = len(system) + sum(len(m.get("content", "")) for m in messages)
+                try:
+                    self.consume_budget(
+                        "model", 1, model=chosen, estimated_input_tokens=max(1, est_chars // 4),
+                    )
+                except WorkspaceError as exc:
+                    if getattr(exc, "status", 0) == 409 and index < len(candidates) - 1:
+                        last_error = str(exc)
+                        continue
+                    raise
                 t0 = time.monotonic()
                 max_tokens = int(app_cfg.get("max_output_tokens") or 0) or chosen["max_output_tokens"]
                 # 调用方给了更紧的上限（如按目标篇幅封顶）时取较小值
                 if max_tokens_cap > 0:
                     max_tokens = min(max_tokens, max_tokens_cap)
                 timeout = int(app_cfg.get("timeout_seconds") or 0) or chosen["timeout_seconds"]
-                est_chars = len(system) + sum(len(m.get("content", "")) for m in messages)
                 runlog.log("LLM", f"{app or 'default'}~stream", "→", model=chosen["uid"],
                            chars=est_chars, max_out=max_tokens, timeout=f"{timeout}s",
                            attempt=f"{attempt + 1}/{retries + 1}")
@@ -2637,10 +2723,25 @@ class SettingsStore:
                 mapping[(model_id, proto)] = pricing
         return mapping
 
-    def consume_budget(self, kind: str, amount: int = 1) -> dict[str, Any]:
+    def consume_budget(
+        self,
+        kind: str,
+        amount: int = 1,
+        *,
+        model: dict[str, Any] | None = None,
+        estimated_input_tokens: int = 0,
+    ) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:
             pricing_map = self._custom_pricing_map(db) if kind == "model" else None
-            return budgets.reserve(db, kind, amount, custom_pricing_map=pricing_map)
+            kwargs: dict[str, Any] = {}
+            if kind == "model" and model is not None:
+                kwargs["model_id"] = str(model.get("model_id") or "").strip()
+                kwargs["protocol"] = detect_protocol(
+                    str(model.get("base_url") or ""), str(model.get("protocol") or ""),
+                )
+                kwargs["custom_pricing"] = model.get("pricing") if isinstance(model.get("pricing"), dict) else None
+                kwargs["estimated_input_tokens"] = estimated_input_tokens
+            return budgets.reserve(db, kind, amount, custom_pricing_map=pricing_map, **kwargs)
 
     def budget_summary(self) -> dict[str, Any]:
         with self.workspace.connection() as db:

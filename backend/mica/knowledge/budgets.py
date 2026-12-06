@@ -9,10 +9,11 @@ import sqlite3
 from typing import Any
 
 from . import model_usage
+from .model_pricing import resolve_pricing
 from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
 
-DAILY_DEFAULTS = {"model": 50, "search": 20, "feed": 200}
+DAILY_DEFAULTS = {"model": 100, "search": 100, "feed": 200}
 DEFAULT_DAILY_COST_CAP_CNY = 0.0
 _MAX_COST_CAP_CNY = 100_000.0
 _FIELDS = {
@@ -116,6 +117,10 @@ def reserve(
     amount: int,
     *,
     custom_pricing_map: dict[Any, Any] | None = None,
+    model_id: str = "",
+    protocol: str = "",
+    custom_pricing: dict[str, Any] | None = None,
+    estimated_input_tokens: int = 0,
 ) -> dict[str, Any]:
     if kind not in _FIELDS:
         raise WorkspaceError("预算类别无效", 422)
@@ -126,7 +131,23 @@ def reserve(
         cost_cap = read_cost_limit(db)
         if cost_cap > 0:
             cost_info = model_usage.today_cost(db, day, custom_pricing_map=custom_pricing_map)
-            if cost_info["cost_cny"] >= cost_cap:
+            min_call_cost = 0.0
+            if model_id or protocol:
+                effective_custom = custom_pricing or model_usage._lookup_custom_pricing(
+                    custom_pricing_map, model_id, protocol
+                )
+                pricing = resolve_pricing(model_id, protocol, effective_custom)
+                if pricing.source == "unpriced":
+                    raise WorkspaceError(
+                        f"已开启每日模型费用上限（¥{cost_cap:.2f}），但模型 {model_id or '当前模型'} 未配置单价，"
+                        "无法执行金额保护；请在「设置 → 模型与预算」填写自定义单价（免费或包月额度可填 0），或将每日费用上限设为 0",
+                        409,
+                    )
+                if pricing.source != "local_free" and estimated_input_tokens > 0:
+                    min_call_cost = max(0, int(estimated_input_tokens)) * pricing.input_per_1m / 1_000_000.0
+            if cost_info["cost_cny"] >= cost_cap or (
+                min_call_cost > 0 and cost_info["cost_cny"] + min_call_cost > cost_cap
+            ):
                 raise BudgetExhausted("model", cost_cap, reason="cost", used=cost_info["cost_cny"])
     current = usage(db, day, kind)
     used, cap = _charge(kind, current, amount), current["cap"]
@@ -150,6 +171,7 @@ def summary(db: sqlite3.Connection, *, custom_pricing_map: dict[Any, Any] | None
             "cap": read_cost_limit(db),
             "saved": round(cost_info["cache_saved_cny"], 4),
             "currency": "CNY",
+            "unpriced_models": cost_info.get("unpriced_models", []),
         },
     }
 

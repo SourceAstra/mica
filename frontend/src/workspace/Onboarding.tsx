@@ -10,7 +10,12 @@ import { OnboardingSources } from "./OnboardingSources";
 import { api, itemStatusLabels, message, parseApiKey } from "./api";
 import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
 import type { AiOperation } from "./aiOperation";
-import { clientProfileMode, CUSTOM_USER_AGENT_MODE, defaultPoolModel, findPoolModel, importPoolModels, modelChoiceLabel, modelConnection, modelKeyStatusLabel, USER_AGENT_PRESETS } from "./modelPool";
+import {
+  clientProfileMode, CUSTOM_USER_AGENT_MODE, defaultPoolModel, filterDiscoveredModels, findPoolModel,
+  importPoolModels, isOpenRouterEndpoint, modelChoiceLabel, modelConnection, modelOffer,
+  modelKeyStatusLabel, OPENROUTER_MODEL_FILTERS, USER_AGENT_PRESETS,
+} from "./modelPool";
+import type { OpenRouterModelFilter } from "./modelPool";
 import { settingsLocation } from "./routes";
 import type {
   CatalogDomain,
@@ -159,7 +164,8 @@ export function WorkspaceEntry({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [automaticCollection, setAutomaticCollection] = useState(true);
-  const [collectionTime, setCollectionTime] = useState("08:00");
+  const [autoScreening, setAutoScreening] = useState(false);
+  const [collectionTime, setCollectionTime] = useState("01:30");
   const [collectionTimezone, setCollectionTimezone] = useState("");
   const [light, setLight] = useState(() => {
     try {
@@ -189,7 +195,10 @@ export function WorkspaceEntry({
   const [discAutoUserAgent, setDiscAutoUserAgent] = useState("");
   const [discCustomUa, setDiscCustomUa] = useState(false);
   const [discKeyInput, setDiscKeyInput] = useState("");
+  const [discKeyword, setDiscKeyword] = useState("");
+  const [discModelFilter, setDiscModelFilter] = useState<OpenRouterModelFilter>("free");
   const [discovered, setDiscovered] = useState<string[]>([]);
+  const [discResultFilter, setDiscResultFilter] = useState("");
   const [discBusy, setDiscBusy] = useState(false);
   const [manualModelId, setManualModelId] = useState("");
   const [modelTestMsg, setModelTestMsg] = useState("");
@@ -274,7 +283,7 @@ export function WorkspaceEntry({
       ]);
       setWorkspaceKeywords(prompts?.value.high_keywords || []);
       setKeywordOverride(null);
-      setCollectionTime(onb.collection_schedule?.time || "08:00");
+      setCollectionTime(onb.collection_schedule?.time || "01:30");
       setCollectionTimezone(onb.collection_schedule?.timezone || "");
       adopt(onb);
     } catch (e) {
@@ -332,6 +341,11 @@ export function WorkspaceEntry({
   const exceedsCapacity = sourcePlan?.available_slots != null && selectedSources.length > sourcePlan.available_slots;
 
   const connection = modelConnection(discProvider, discProtocol, discBaseUrl, discKeyInput, discUserAgent || discAutoUserAgent);
+  const openRouter = isOpenRouterEndpoint(connection.base_url);
+  const freeDiscovery = openRouter && discModelFilter === "free";
+  const visibleDiscovered = filterDiscoveredModels(discovered, discResultFilter);
+  const connectionPreset = presets.find((p) => p.base_url === connection.base_url && p.protocol === connection.protocol);
+  const addingPresetModel = connectionPreset?.default_model_id === manualModelId.trim();
 
   const discoverModels = async () => {
     if (!discBaseUrl.trim()) {
@@ -353,6 +367,8 @@ export function WorkspaceEntry({
             api_key: k.api_key,
             api_key_env: k.api_key_env,
             user_agent: discUserAgent.trim(),
+            model_filter: openRouter ? discModelFilter : undefined,
+            keyword: discKeyword.trim(),
           }),
         },
       );
@@ -363,8 +379,10 @@ export function WorkspaceEntry({
         return;
       }
       setDiscAutoUserAgent(res.user_agent || "");
-      setDiscovered(res.models || []);
-      setNotice(`发现 ${res.models.length} 个可用模型，请点击模型名称加入并保存。`);
+      const ids = res.models ?? [];
+      setDiscovered(ids);
+      setDiscResultFilter("");
+      setNotice(ids.length ? "点击模型名称加入模型池。" : "没有符合发现条件的模型。");
     } catch (e) {
       setError(message(e));
     } finally {
@@ -551,6 +569,7 @@ export function WorkspaceEntry({
           ...(keywordOverride !== null || (!snapshot?.active && selectedKeywords.length) ? { high_keywords: selectedKeywords } : {}),
           ...(!snapshot?.active && sourcePlan?.exclude_keywords.length ? { exclude_keywords: sourcePlan.exclude_keywords } : {}),
           ...(!snapshot?.active ? { local_collection_time: canSchedule && automaticCollection ? collectionTime : "" } : {}),
+          ...(!snapshot?.active ? { enable_auto_screening: Boolean(activeModel && autoScreening) } : {}),
         }),
       });
       adopt(activated, { keepStep: true });
@@ -750,29 +769,37 @@ export function WorkspaceEntry({
                                 <button
                                   key={p.id}
                                   type="button"
+                                  disabled={discBusy}
                                   className={discBaseUrl === p.base_url ? "onb-chip active" : "onb-chip"}
                                   onClick={() => {
                                     if (discProvider !== p.provider || discBaseUrl !== p.base_url) setDiscKeyInput("");
                                     setDiscProvider(p.provider);
                                     setDiscProtocol(p.protocol);
                                     setDiscBaseUrl(p.base_url);
+                                    setManualModelId(p.default_model_id ?? "");
                                     setDiscUserAgent(p.default_user_agent ?? "");
                                     setDiscAutoUserAgent("");
                                     setDiscCustomUa(false);
+                                    setDiscModelFilter("free");
                                     setDiscovered([]);
                                   }}
                                 >
-                                  {p.name}
+                                  {p.name}{p.offer_label ? ` · ${p.offer_label}` : ""}
                                 </button>
                               ))}
                             </div>
                           )}
+
+                          {connectionPreset?.offer_url && <p className="onb-muted">
+                            填写 API Key 后可直接加入模型。额度与有效期见 <a href={connectionPreset.offer_url} target="_blank" rel="noreferrer">官方套餐</a>。
+                          </p>}
 
                           <div className="onb-grid">
                             <label>
                               模型服务 Base URL
                               <input
                                 value={discBaseUrl}
+                                  disabled={discBusy}
                                 onChange={(e) => {
                                   setDiscBaseUrl(e.target.value);
                                   setDiscProvider("custom");
@@ -790,6 +817,7 @@ export function WorkspaceEntry({
                               <input
                                 type="password"
                                 value={discKeyInput}
+                                  disabled={discBusy}
                                 onChange={(e) => setDiscKeyInput(e.target.value)}
                                 placeholder="输入 API Key 或 $环境变量名"
                               />
@@ -804,6 +832,7 @@ export function WorkspaceEntry({
                                   协议
                                   <select
                                     value={discProtocol}
+                                    disabled={discBusy}
                                     onChange={(e) => {
                                       setDiscProtocol(e.target.value as typeof discProtocol);
                                       setDiscovered([]);
@@ -819,6 +848,7 @@ export function WorkspaceEntry({
                                   客户端标识
                                   <select
                                     value={discCustomUa ? CUSTOM_USER_AGENT_MODE : clientProfileMode(discUserAgent)}
+                                    disabled={discBusy}
                                     onChange={(e) => {
                                       const val = e.target.value;
                                       if (val === CUSTOM_USER_AGENT_MODE) {
@@ -843,6 +873,7 @@ export function WorkspaceEntry({
                                   自定义 User-Agent
                                   <input
                                     value={discUserAgent}
+                                    disabled={discBusy}
                                     maxLength={200}
                                     onChange={(e) => {
                                       setDiscUserAgent(e.target.value);
@@ -858,6 +889,22 @@ export function WorkspaceEntry({
                             </div>
                           </details>
 
+                          <div className="onb-grid">
+                            {openRouter && <label>发现范围
+                              <select value={discModelFilter} disabled={discBusy} onChange={(event) => {
+                                setDiscModelFilter(event.target.value as OpenRouterModelFilter);
+                                setDiscovered([]);
+                                setNotice("");
+                              }}>
+                                {OPENROUTER_MODEL_FILTERS.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+                              </select>
+                            </label>}
+                            <label>模型关键词
+                              <input value={discKeyword} disabled={discBusy} placeholder="例如 nvidia"
+                                onChange={(event) => { setDiscKeyword(event.target.value); setDiscovered([]); setNotice(""); }} />
+                            </label>
+                          </div>
+
                           <div className="onb-inlinebtns" style={{ marginBottom: 16 }}>
                             <button
                               type="button"
@@ -865,7 +912,7 @@ export function WorkspaceEntry({
                               disabled={discBusy}
                               onClick={() => void discoverModels()}
                             >
-                              {discBusy ? "探测可用模型中..." : "发现可用模型"}
+                              {discBusy ? "正在发现模型…" : freeDiscovery ? "发现免费模型" : "发现可用模型"}
                             </button>
                             <input
                               style={{ flex: 1, minWidth: 160 }}
@@ -875,6 +922,7 @@ export function WorkspaceEntry({
                             />
                             <button
                               type="button"
+                              disabled={addingPresetModel && !connection.api_key && !connection.api_key_env && connection.protocol !== "ollama"}
                               onClick={() => {
                                 if (!manualModelId.trim()) return;
                                 addModelToPool(manualModelId);
@@ -886,22 +934,32 @@ export function WorkspaceEntry({
                           </div>
 
                           {discovered.length > 0 && (
-                            <div className="onb-chiprow" style={{ marginBottom: 16 }}>
-                              {discovered.map((id) => {
-                                const picked = Boolean(findPoolModel(poolModels, connection, id));
-                                return (
-                                  <button
-                                    key={id}
-                                    type="button"
-                                    className={picked ? "onb-chip active" : "onb-chip"}
-                                    onClick={() => addModelToPool(id)}
-                                  >
-                                    {picked ? "✓ " : "+ "}
-                                    {id}
-                                  </button>
-                                );
-                              })}
-                            </div>
+                            <>
+                              <label>在结果中筛选
+                                <input value={discResultFilter} placeholder="例如 ultra free"
+                                  onChange={(event) => setDiscResultFilter(event.target.value)} />
+                              </label>
+                              <p className="onb-muted" role="status">显示 {visibleDiscovered.length} / {discovered.length} 个模型</p>
+                              {visibleDiscovered.length > 0 ? (
+                                <div className="onb-chiprow" style={{ maxHeight: "min(40vh, 24rem)", overflowY: "auto", alignContent: "flex-start" }}>
+                                  {visibleDiscovered.map((id) => {
+                                    const picked = Boolean(findPoolModel(poolModels, connection, id));
+                                    return (
+                                      <button
+                                        key={id}
+                                        type="button"
+                                        className={picked ? "onb-chip active" : "onb-chip"}
+                                        style={{ maxWidth: "100%", overflowWrap: "anywhere" }}
+                                        onClick={() => addModelToPool(id)}
+                                      >
+                                        {picked ? "✓ " : "+ "}
+                                        {id}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              ) : <p className="onb-muted">没有符合二次筛选条件的模型。</p>}
+                            </>
                           )}
 
                           {poolModels.length > 0 && (
@@ -917,7 +975,7 @@ export function WorkspaceEntry({
                                     />
                                     <strong>{modelChoiceLabel(m, poolModels)}</strong>
                                     <span className="onb-muted">
-                                      ({m.protocol} · {modelKeyStatusLabel(m)})
+                                      ({[m.protocol, modelKeyStatusLabel(m), modelOffer(m, presets)?.offer_label].filter(Boolean).join(" · ")})
                                     </span>
                                   </label>
                                   <div className="onb-inlinebtns">
@@ -986,8 +1044,20 @@ export function WorkspaceEntry({
                                 <p>每天从设定时间开始采集到期的已启用来源。</p>
                               </>
                             ) : <p>首次试采仍会运行。来源启用后可在发现中手动采集。</p>}
+                            {activeModel ? (
+                              <label className="onb-schedule-option">
+                                <input type="checkbox" checked={autoScreening}
+                                  onChange={(event) => setAutoScreening(event.target.checked)} />
+                                <span>同时开启每日自动 AI 筛选（03:30，消耗已配置模型额度）</span>
+                              </label>
+                            ) : (
+                              <p className="onb-muted">当前未配置可用模型：首次试采以 0 Token 运行，采集到的原文将在「今日 / 发现」等待配置模型后筛选。</p>
+                            )}
                           </div>
                         </div>
+                      )}
+                      {!canSchedule && !snapshot?.active && !activeModel && (
+                        <p className="onb-muted">当前未配置可用模型：首次试采以 0 Token 运行，采集到的原文将在「今日 / 发现」等待配置模型后筛选。</p>
                       )}
                       {selectedSources.length > 0 && (
                         <p className="onb-muted">确认后在后台试采所选来源。获取到有效条目后自动启用。首次试采使用 0 模型 Token。</p>

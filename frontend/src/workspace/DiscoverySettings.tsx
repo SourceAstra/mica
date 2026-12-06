@@ -142,7 +142,11 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
       })
       .catch((e) => { if (!signal.aborted && readEpoch === saveEpoch.current) setError(message(e)); });
     return () => controller.abort();
-  }, [active, reload]);
+  }, [active, reload, screening.completion]);
+
+  useEffect(() => {
+    if (screening.completion) onChanged();
+  }, [screening.completion]);
 
   useEffect(() => {
     if (!active) return;

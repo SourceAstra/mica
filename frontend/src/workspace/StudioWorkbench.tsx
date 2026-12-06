@@ -687,14 +687,12 @@ export function StudioWorkbench({
     const snippet = `\n> **[引用依据：${titleText}]**（${metaLine}）\n> ${excerptText.replace(/\n+/g, "\n> ")}\n`;
     insertAtCursor(snippet);
     setCanvasView("edit");
+    setNotice(`已插入「${titleText}」引用至正文。`);
     if (targetType === "knowledge_page" || targetType === "signal_cluster") {
-      setNotice(`已插入「${titleText}」引用并回写 +1.0 权重至 AI 认知画像。`);
       await api("/usage/cite", {
         method: "POST",
         body: JSON.stringify({ target_type: targetType, target_id: targetId, output_id: outputId }),
       }).catch(() => null);
-    } else {
-      setNotice(`已插入「${titleText}」引用至正文。`);
     }
   };
 

@@ -148,7 +148,8 @@ def _entries_sql(has_feedback_table: bool) -> str:
     )
     return f"""
     WITH entries AS (
-        SELECT c.id,c.source_id,c.title,c.url,c.published_at,c.seen_at,c.excerpt,c.excerpt_kind,
+        SELECT c.id,c.source_id,c.title,c.url,COALESCE(c.publication_date,c.published_at) AS published_at,
+               c.publication_date_source,c.seen_at,c.excerpt,c.excerpt_kind,
                s.title AS source_title,s.domain,s.adapter,
                CASE WHEN {LEGACY_TASTE_FILTER_SQL} THEN 'pending' ELSE COALESCE(f.decision,'pending') END AS status,
                CASE WHEN {LEGACY_TASTE_FILTER_SQL} THEN '画像规则已更新，等待复筛' ELSE f.reason END AS reason,

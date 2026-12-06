@@ -12,7 +12,7 @@ import sqlite3
 from collections import Counter
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from mica.knowledge.discovery_papers import _ARXIV_VERSION, arxiv_id
@@ -313,7 +313,11 @@ class UsageStore:
         context_ref: str | None = None,
         visibility: str = "public_source",
         meta: dict[str, Any] | None = None,
+        citation_source: tuple[str, str] | None = None,
+        on_learning_event: Callable[[dict[str, Any], sqlite3.Connection], None] | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
+        """保存使用事件，并在同一事务内将新学习事实交给画像。"""
         if target_type not in VALID_TARGET_TYPES:
             raise WorkspaceError("使用记录目标类型无效", 422)
         if action not in ACTION_WEIGHTS:
@@ -328,8 +332,9 @@ class UsageStore:
         ).isoformat(timespec="microseconds")
         day_prefix = ts[:10]
         weight = ACTION_WEIGHTS[action]
+        is_output_citation = action == "cited_in_output"
 
-        with self.workspace.connection(write=True) as db:
+        with (nullcontext(connection) if connection is not None else self.workspace.connection(write=True)) as db:
             # 防刷去重：同目标同动作在 30 天内只计一次权重；MCP 同客户端同日同目标只计一次；伴读追问允许同日多次但去重 context_ref
             if actor.startswith("mcp:"):
                 existing = db.execute(
@@ -365,14 +370,17 @@ class UsageStore:
             if existing is not None:
                 return dict(existing) | {"deduplicated": True}
 
-            if (
-                vis == "public_source"
-                and target_type in ("knowledge_page", "item", "evidence")
-                and action in ("verify_l3", "retract", "cited_in_output", "cited_in_answer", "mcp_fetched", "wechat_pushed")
+            if vis == "public_source" and (
+                (target_type in ("knowledge_page", "item", "evidence")
+                 and action in ("verify_l3", "retract", "cited_in_output", "cited_in_answer", "mcp_fetched", "wechat_pushed"))
+                or (target_type == "signal_cluster" and is_output_citation)
             ):
-                identity_type = "item" if target_type == "evidence" else target_type
+                identity_type, identity_id = (
+                    citation_source if is_output_citation and citation_source is not None
+                    else ("item" if target_type == "evidence" else target_type, target_id)
+                )
                 try:
-                    identity = self.resolve_article_identity(identity_type, target_id, connection=db)
+                    identity = self.resolve_article_identity(identity_type, identity_id, connection=db)
                 except WorkspaceError as exc:
                     if exc.status != 404:
                         raise
@@ -382,6 +390,21 @@ class UsageStore:
                     key: identity[key]
                     for key in ("article_key", "domain", "topic_branch", "title", "summary", "signal_type", "concepts")
                 } if vis == "public_source" else None
+            # 账本按目标记录，画像对同一篇公开文章的引用只学习一次。
+            article_key = (meta or {}).get("article_key")
+            prior_citation = None
+            if on_learning_event is not None and is_output_citation and vis == "public_source" and article_key:
+                prior_citation = db.execute(
+                    """SELECT 1 FROM usage_events
+                       WHERE action='cited_in_output' AND visibility='public_source' AND at>=?
+                         AND CASE WHEN json_valid(meta_json) THEN
+                             json_extract(meta_json,'$.article_key')=? AND (
+                                 coalesce(json_extract(meta_json,'$.domain'), '')<>'' OR
+                                 coalesce(json_extract(meta_json,'$.topic_branch'), '')<>''
+                             ) END
+                       LIMIT 1""",
+                    (window_start, article_key),
+                ).fetchone()
             meta_json = json.dumps(meta or {}, ensure_ascii=False)
             event = {
                 "id": _id(),
@@ -414,7 +437,10 @@ class UsageStore:
                     meta_json,
                 ),
             )
-            return event | {"deduplicated": False}
+            event["deduplicated"] = False
+            if on_learning_event is not None and prior_citation is None:
+                on_learning_event(event, db)
+            return event
 
     def record_reader_followup(self, target_type: str, target_id: str, message: str) -> None:
         if not message.strip():
@@ -884,9 +910,31 @@ class UsageStore:
             (article_key, *STORED_ARTICLE_VERDICTS),
         ).fetchone()
 
+    @staticmethod
+    def _legacy_delivery_votes(db: Any, article_key: str, target_type: str, target_id: str) -> list[sqlite3.Row]:
+        return db.execute(
+            f"""SELECT * FROM feedback_records WHERE actor='delivery_link' AND revoked_at IS NULL
+                AND (article_key=? OR (target_type=? AND target_id=?))
+                AND verdict IN ({_ARTICLE_VOTE_SQL}) ORDER BY at DESC,id DESC""",
+            (article_key, target_type, target_id, *STORED_ARTICLE_VERDICTS),
+        ).fetchall()
+
+    @staticmethod
+    def _revoke_article_votes(db: Any, article_key: str, delivery_votes: list[sqlite3.Row], now: str) -> None:
+        db.execute(
+            f"""UPDATE feedback_records SET revoked_at=?,updated_at=? WHERE article_key=?
+                AND actor='user' AND revoked_at IS NULL AND verdict IN ({_ARTICLE_VOTE_SQL})""",
+            (now, now, article_key, *STORED_ARTICLE_VERDICTS),
+        )
+        db.executemany(
+            "UPDATE feedback_records SET revoked_at=?,updated_at=? WHERE id=?",
+            ((now, now, vote["id"]) for vote in delivery_votes),
+        )
+
     def save_article_feedback(
         self, db: Any, *, target_type: str, target_id: str, verdict: str,
         reason: str = "", concepts: list[str] | None = None, release_id: str = "",
+        rule_id: str | None = None,
     ) -> dict[str, Any]:
         verdict = canonical_verdict(verdict, reason)
         if verdict not in ARTICLE_VERDICTS:
@@ -897,6 +945,7 @@ class UsageStore:
         visibility = identity["visibility"]
         rating, reason = evaluation_from_feedback(verdict, reason)
         previous = self._latest_article_vote(db, key)
+        delivery_votes = self._legacy_delivery_votes(db, key, target_type, target_id)
         old_evidence = _json_dict(previous["evidence_json"]) if previous else {}
         current = self._reading_evaluation(db, key)
         terms = [str(term).strip() for term in (identity["concepts"] or []) if str(term).strip()][:12]
@@ -915,7 +964,8 @@ class UsageStore:
             terms = [str(term).strip()[:80] for term in concepts if str(term).strip()][:12]
         binding = evidence or {}
         if (
-            previous and previous["revoked_at"] is None and previous["visibility"] == visibility
+            previous and not delivery_votes and previous["revoked_at"] is None and previous["visibility"] == visibility
+            and (not rule_id or previous["rule_id"] == rule_id)
             and canonical_verdict(previous["verdict"], previous["reason"]) == verdict
             and previous["reason"] == reason
             and all(old_evidence.get(field) == binding.get(field) for field in (
@@ -925,11 +975,7 @@ class UsageStore:
             return {"identity": identity, "evaluation": current, "record": dict(previous), "changed": False}
 
         now = _now()
-        db.execute(
-            f"""UPDATE feedback_records SET revoked_at=?,updated_at=? WHERE article_key=?
-                AND actor='user' AND revoked_at IS NULL AND verdict IN ({_ARTICLE_VOTE_SQL})""",
-            (now, now, key, *STORED_ARTICLE_VERDICTS),
-        )
+        self._revoke_article_votes(db, key, delivery_votes, now)
         if verdict in ("known", "too_shallow"):
             db.execute("DELETE FROM reading_evaluations WHERE article_key=?", (key,))
         else:
@@ -948,30 +994,28 @@ class UsageStore:
         record = self.record_feedback(
             target_type=target_type, target_id=target_id, verdict=verdict, reason=reason,
             release_id=release_id or target_id, evidence=evidence, visibility=visibility, article_key=key,
-            connection=db,
+            rule_id=rule_id, connection=db,
         )
         return {
             "identity": identity, "evaluation": self._reading_evaluation(db, key),
-            "record": record, "changed": True, "prior_evidence": old_evidence,
+            "record": record, "changed": True,
+            "prior_evidence": [old_evidence, *(_json_dict(vote["evidence_json"]) for vote in delivery_votes)],
         }
 
     def restore_article_feedback(self, db: Any, target_type: str, target_id: str) -> dict[str, Any]:
         identity = self.resolve_article_identity(target_type, target_id, connection=db)
         key = identity["article_key"]
         previous = self._latest_article_vote(db, key)
+        delivery_votes = self._legacy_delivery_votes(db, key, target_type, target_id)
         current = self._reading_evaluation(db, key)
-        if not current:
+        if not current and not delivery_votes:
             return {"identity": identity, "changed": False}
-        now = _now()
-        db.execute(
-            f"""UPDATE feedback_records SET revoked_at=?,updated_at=? WHERE article_key=?
-               AND actor='user' AND revoked_at IS NULL AND verdict IN ({_ARTICLE_VOTE_SQL})""",
-            (now, now, key, *STORED_ARTICLE_VERDICTS),
-        )
+        self._revoke_article_votes(db, key, delivery_votes, _now())
         db.execute("DELETE FROM reading_evaluations WHERE article_key=?", (key,))
+        previous_votes = ([previous] if previous is not None else []) + delivery_votes
         return {
-            "identity": identity, "changed": True, "record": dict(previous) if previous else {},
-            "prior_evidence": _json_dict(previous["evidence_json"]) if previous else {},
+            "identity": identity, "changed": True, "record": dict(previous_votes[0]) if previous_votes else {},
+            "prior_evidence": [_json_dict(vote["evidence_json"]) for vote in previous_votes],
         }
 
     def _build_public_feedback_evidence(

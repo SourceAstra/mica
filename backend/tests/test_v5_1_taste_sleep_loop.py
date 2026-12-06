@@ -746,11 +746,20 @@ def test_04_p01_physical_privacy_isolation_for_local_only(tmp_path: Path) -> Non
     fake_req = SimpleNamespace(app=SimpleNamespace(state=env))
     _record_cited_pages_usage(fake_req, [page2], out["output"]["id"])
 
-    # 4. MCP get_knowledge / get_evidence
-    mcp_k = env.mcp.get_knowledge(id=page2["id"], client="local-agent")
-    assert mcp_k["entry"]["id"] == page2["id"]
-    mcp_e = env.mcp.get_evidence(evidence_id=item2["id"], client="local-agent")
-    assert mcp_e["evidence_id"] == item2["id"]
+    # 4. MCP get_knowledge / get_evidence / 其余原语均对 local_only 强制 P01 拦截
+    with pytest.raises(WorkspaceError) as exc_k:
+        env.mcp.get_knowledge(id=page2["id"], client="local-agent")
+    assert exc_k.value.status == 403
+    with pytest.raises(WorkspaceError) as exc_e:
+        env.mcp.get_evidence(evidence_id=item2["id"], client="local-agent")
+    assert exc_e.value.status == 403
+    assert env.mcp.search_knowledge(query=sentinel_b)["items"] == []
+    assert env.mcp.list_changes(since_cursor=0)["items"] == []
+    assert env.mcp.get_domain_brief(domain="机密研发")["items"] == []
+    verdict = env.mcp.verify_statement(statement=f"{sentinel_b} 私有指南页", domain="机密研发")
+    assert verdict["verdict"] == "unknown"
+    assert verdict["supporting_evidence"] == []
+    assert verdict["contradicting_evidence"] == []
 
     # 以上全部 local_only 操作未新增任何 taste_models revision
     assert env.taste.current()["revision"] == base_rev
@@ -1832,6 +1841,7 @@ def test_mcp_historical_revision_binds_body_and_verification(tmp_path: Path) -> 
         item = env.workspace.import_item(
             filename=f"{phase}.txt", title=phase, domain="AI算力", media_type="text/plain",
             data=evidence.encode(), text=evidence,
+            visibility="public_source", origin_url=f"https://example.org/{phase.lower()}",
         )
         reviewed = env.workspace.review_item(item["id"], revision_id=item["revision_id"], excerpt=evidence)
         previous = revisions[-1] if revisions else None
