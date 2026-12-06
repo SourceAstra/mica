@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import ipaddress
 import json
 import logging
 import re
@@ -20,26 +18,16 @@ from mica.channels.ops import (
     switch_active_model,
 )
 from mica.channels.push import get_push_policy, update_push_policy
-from mica.knowledge.workspace import WorkspaceError
-from mica.remote import (
-    detect_private_ips,
-    get_remote_access_config,
-    public_base_url,
-    update_remote_access_config,
-)
 
 LOGGER = logging.getLogger(__name__)
 
-_REMOTE_ALIASES = ("远程访问", "远程放问", "远程直连", "私有访问", "手机访问", "easytier", "私网访问")
 _ENABLE_VERBS = ("打开", "开启", "启用", "启动", "恢复", "连接")
 _DISABLE_VERBS = ("关闭", "关掉", "停用", "禁用", "停止", "取消", "暂停", "断开", "别推", "不要推")
 _RESTART_VERBS = ("重启", "重新启动", "重连")
 
 _CONTROL_CUE_RE = re.compile(
-    r"(打开|开启|启用|关闭|关掉|停用|禁用|暂停|恢复|重启|重连|改到|改为|改成|调到|调成|设为|修改|配置|设置|切换|别推|不要推|免打扰|安静时段|远程|放问|推送|阈值|上限|输出语言|立即采集|刷新简报|自治|体检|诊断|模型|确认)"
+    r"(打开|开启|启用|关闭|关掉|停用|禁用|暂停|恢复|重启|重连|改到|改为|改成|调到|调成|设为|修改|配置|设置|切换|别推|不要推|免打扰|安静时段|远程|推送|阈值|上限|输出语言|立即采集|刷新简报|自治|体检|诊断|模型|确认)"
 )
-_IP_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})(?:/(\d{1,2}))?\b")
-_PORT_RE = re.compile(r"(?:端口|port)[:：\s]*(\d{4,5})", re.I)
 _HHMM_RE = re.compile(r"(\d{1,2})[:：](\d{2})")
 _RANGE_HHMM_RE = re.compile(r"(\d{1,2}[:：]\d{2})\s*(?:到|至|-|~|—)\s*(\d{1,2}[:：]\d{2})")
 _CONFIRM_RE = re.compile(r"^(?:确认|确定|confirm)\s*(\d{4})$", re.I)
@@ -74,18 +62,15 @@ _LLM_SYSTEM_PROMPT = """你是 Mica 个人知识系统的 IM 配置与运维指�
 2. {"action": "ops.health", "params": {}} — 本机 CPU/内存/磁盘、Mica 与通道健康体检
 3. {"action": "model.list", "params": {}} — 查看模型池可用模型
 4. {"action": "model.switch", "params": {"query": "模型名或序号"}} — 切换默认主模型
-5. {"action": "remote.enable", "params": {"bind_ip": "可选IP", "bind_port": 可选整数, "allowed_cidrs": ["可选CIDR"]}} — 开启 A2 私有远程访问及联动组网服务
-6. {"action": "remote.restart", "params": {}} — 重启远程访问桥接及联动 EasyTier 服务
-7. {"action": "remote.disable", "params": {}} — 关闭私有远程访问及联动组网服务
-8. {"action": "push.update", "params": {"enabled": bool, "daily_time": "HH:MM", "skip_empty_daily": bool, "t0_min_score": float(6.0-10.0), "t0_include_conflict": bool, "t0_daily_cap": int(0-20), "inbox_time": "HH:MM", "weekly_weekday": int(0-6,0=周一), "weekly_time": "HH:MM", "quiet_start": "HH:MM", "quiet_end": "HH:MM"}} — 修改全局主动推送日程与防打扰规则
-9. {"action": "push.run_now", "params": {}} — 立即检查并推送一次
-10. {"action": "channel.update", "params": {"channel_id": "feishu或weixin(不提则留空)", "push_daily_briefing": bool, "push_t0_signals": bool, "push_inbox_digest": bool, "push_weekly_review": bool, "briefing_card_limit": int(1-10)}} — 修改某 IM 通道推送订阅项
-11. {"action": "autonomy.set", "params": {"mode": "auto_default"|"manual_strict"}} — 切换自治模式
-12. {"action": "language.set", "params": {"language": "zh-CN"|"zh-TW"|"en"|"ja"|"ko"|"source"}} — 修改输出语言
-13. {"action": "briefing.refresh", "params": {}} — 刷新今日简报
-14. {"action": "discovery.collect", "params": {}} — 立即采集订阅源
-15. {"action": "ops.service", "params": {"name": "服务代号或名称", "op": "status"|"start"|"restart"|"stop"}} — 操作预登记的本机服务
-16. {"action": "ops.reboot", "params": {}} — 重启宿主机电脑（后端强制 60 秒 4 位验证码二次确认）
+5. {"action": "push.update", "params": {"enabled": bool, "daily_time": "HH:MM", "skip_empty_daily": bool, "t0_min_score": float(6.0-10.0), "t0_include_conflict": bool, "t0_daily_cap": int(0-20), "inbox_time": "HH:MM", "weekly_weekday": int(0-6,0=周一), "weekly_time": "HH:MM", "quiet_start": "HH:MM", "quiet_end": "HH:MM"}} — 修改全局主动推送日程与防打扰规则
+6. {"action": "push.run_now", "params": {}} — 立即检查并推送一次
+7. {"action": "channel.update", "params": {"channel_id": "feishu或weixin(不提则留空)", "push_daily_briefing": bool, "push_t0_signals": bool, "push_inbox_digest": bool, "push_weekly_review": bool, "briefing_card_limit": int(1-10)}} — 修改某 IM 通道推送订阅项
+8. {"action": "autonomy.set", "params": {"mode": "auto_default"|"manual_strict"}} — 切换自治模式
+9. {"action": "language.set", "params": {"language": "zh-CN"|"zh-TW"|"en"|"ja"|"ko"|"source"}} — 修改输出语言
+10. {"action": "briefing.refresh", "params": {}} — 刷新今日简报
+11. {"action": "discovery.collect", "params": {}} — 立即采集订阅源
+12. {"action": "ops.service", "params": {"name": "服务代号或名称", "op": "status"|"start"|"restart"|"stop"}} — 操作预登记的本机服务
+13. {"action": "ops.reboot", "params": {}} — 重启宿主机电脑（后端强制 60 秒 4 位验证码二次确认）
 
 若用户输入不是系统配置或运维指令（而是知识问答或普通聊天），必须返回：{"action": "none", "params": {}}。"""
 
@@ -148,26 +133,6 @@ class ChannelController:
 
         if low in ("立即推送", "检查推送", "立即主动推送", "主动推送一次"):
             return "push.run_now", {}
-
-        # 远程访问 / EasyTier 开关与重启
-        if _has_any(low, _REMOTE_ALIASES):
-            if _has_any(low, _RESTART_VERBS):
-                return "remote.restart", {}
-            has_dis = _has_any(low, _DISABLE_VERBS)
-            has_en = _has_any(low, _ENABLE_VERBS)
-            if has_dis and not has_en:
-                return "remote.disable", {}
-            if has_en:
-                params: dict[str, Any] = {}
-                m_ip = _IP_RE.search(clean)
-                if m_ip:
-                    params["bind_ip"] = m_ip.group(1)
-                    if m_ip.group(2):
-                        params["allowed_cidrs"] = [f"{m_ip.group(1)}/{m_ip.group(2)}"]
-                m_port = _PORT_RE.search(clean)
-                if m_port:
-                    params["bind_port"] = int(m_port.group(1))
-                return "remote.enable", params
 
         # 重启宿主机电脑（严格匹配避免误伤文章问题）
         if _has_any(low, ("重启电脑", "重新启动电脑", "重启主机", "重启机器", "重启服务器", "把电脑重启", "帮我重启电脑")):
@@ -274,53 +239,13 @@ class ChannelController:
             LOGGER.debug("IM LLM 配置意图解析回退：%s", exc)
             return None
 
-    def _reconfigure_remote_sync(self, *, service_action: str = "") -> dict[str, Any]:
-        loop = getattr(self.state, "main_loop", None)
-        bridge = getattr(self.state, "remote_bridge", None)
-        if loop is None or bridge is None:
-            return {"state": "unknown", "error": ""}
-        fut = asyncio.run_coroutine_threadsafe(bridge.reconfigure(service_action=service_action), loop)
-        return fut.result(timeout=15)
-
-    def _pick_unique_vpn_ip(self) -> dict[str, str] | None:
-        detected = detect_private_ips()
-        if not detected:
-            return None
-        vpn_hits = [
-            d
-            for d in detected
-            if d["iface"].lower().startswith(("et", "easytier", "wg", "tailscale", "zt"))
-            or d["ip"].startswith("10.126.")
-            or ipaddress.ip_address(d["ip"]) in ipaddress.ip_network("100.64.0.0/10")
-        ]
-        if len(vpn_hits) == 1:
-            return vpn_hits[0]
-        if len(detected) == 1:
-            return detected[0]
-        return None
-
     def _format_status(self) -> str:
-        rcfg = get_remote_access_config(self.state.workspace)
-        rstatus = self.state.remote_bridge.status() if hasattr(self.state, "remote_bridge") else rcfg
         ppolicy = get_push_policy(self.state.workspace)
         ops_cfg = get_ops_policy(self.state.workspace)
         autonomy = self.state.settings.get_autonomy()["value"]["mode"]
         lang = self.state.settings.get_output_language()["value"]["language"]
 
         lines = ["⚙️ Mica 当前运行配置：", ""]
-        svc_hint = (
-            f" | 联动服务 {rstatus.get('service_unit')}({rstatus.get('service_state') or '-'})"
-            if rstatus.get("service_unit")
-            else ""
-        )
-        if rcfg["enabled"]:
-            err = f"（{rstatus.get('error')}）" if rstatus.get("error") else ""
-            lines.append(
-                f"• 私有远程访问：已开启 | {public_base_url(self.state.workspace)} | 状态={rstatus.get('state', '-')}{svc_hint}{err}"
-            )
-        else:
-            lines.append(f"• 私有远程访问：已关闭（仅限本机访问）{svc_hint}")
-
         quiet_desc = (
             "已关闭"
             if ppolicy["quiet_start"] == ppolicy["quiet_end"]
@@ -368,28 +293,6 @@ class ChannelController:
                 self.state,
                 name=str(params.get("name") or ""),
                 op=str(params.get("op") or "status"),
-            )
-
-        if action == "remote.restart":
-            cur = get_remote_access_config(self.state.workspace)
-            if not cur.get("bind_ip") or not cur.get("allowed_cidrs"):
-                return "尚未配置远程访问 IP 与允许网段，请先发送「打开远程访问 <IP>」。"
-            cfg = update_remote_access_config(
-                self.state.workspace,
-                {**cur, "enabled": True, "mode": "private_cidr"},
-            )
-            st = self._reconfigure_remote_sync(service_action="restart")
-            notes = []
-            if st.get("error"):
-                notes.append(f"桥接：{st['error']}")
-            if st.get("service_error"):
-                notes.append(st["service_error"])
-            tail = "\n⚠️ " + "；".join(notes) if notes else ""
-            svc_line = f"\n• 联动服务：{st['service_unit']}（{st.get('service_state') or '-'}）" if st.get("service_unit") else ""
-            return (
-                f"✅ 已重启 A2 私有远程访问\n"
-                f"• 访问地址：{cfg['public_base_url']}\n"
-                f"• 桥接状态：{st.get('state', '-')}{svc_line}{tail}"
             )
 
         return "未定义的高危确认动作。"
@@ -469,86 +372,6 @@ class ChannelController:
                 f"⚠️ 二次确认：即将对服务「{svc['label']}」（`{svc['unit']}`）执行 `{op_kind}`\n"
                 f"请在 60 秒内回复「确认 {pending.code}」执行，或回复「取消」放弃。"
             )
-
-        if action == "remote.restart":
-            cur = get_remote_access_config(self.state.workspace)
-            if cur.get("service_unit"):
-                pending = self.confirm.issue(
-                    current_channel_id,
-                    peer_id,
-                    action="remote.restart",
-                    params={},
-                    summary=f"重启远程访问与 {cur['service_unit']}",
-                )
-                return (
-                    f"⚠️ 二次确认：即将重启远程访问及联动服务 `{cur['service_unit']}`\n"
-                    f"请在 60 秒内回复「确认 {pending.code}」执行，或回复「取消」放弃。"
-                )
-            return self._execute_confirmed("remote.restart", {}, current_channel_id=current_channel_id, peer_id=peer_id)
-
-        if action == "remote.enable":
-            cur = get_remote_access_config(self.state.workspace)
-            bind_ip = str(params.get("bind_ip") or cur.get("bind_ip") or "").strip()
-            bind_port = int(params.get("bind_port") or cur.get("bind_port") or 8961)
-            cidrs = params.get("allowed_cidrs") or cur.get("allowed_cidrs") or []
-            base_url = str(params.get("public_base_url") or cur.get("public_base_url") or "").strip()
-
-            if not bind_ip:
-                picked = self._pick_unique_vpn_ip()
-                if picked is None:
-                    detected = detect_private_ips()
-                    if not detected:
-                        return "当前未探测到可用的私网或 EasyTier 虚拟网卡 IP；请先启动 EasyTier（或配置联动服务），或回复「打开远程访问 10.126.126.1」。"
-                    cand_lines = "\n".join(f"• {d['iface']}: {d['ip']} ({d['cidr']})" for d in detected)
-                    return (
-                        "本机存在多个私网地址且暂未识别到唯一 EasyTier 虚拟网卡，请指定需要监听的 IP：\n"
-                        f"{cand_lines}\n\n回复「打开远程访问 <IP>」即可立即开启。"
-                    )
-                bind_ip = picked["ip"]
-                if not cidrs:
-                    cidrs = [picked["cidr"]]
-            elif not cidrs:
-                try:
-                    net = ipaddress.ip_network(f"{bind_ip}/24", strict=False)
-                    cidrs = [str(net)]
-                except ValueError as exc:
-                    raise WorkspaceError(f"无效 IP 地址：{bind_ip}", 422) from exc
-
-            if not base_url:
-                base_url = f"http://{bind_ip}:{bind_port}"
-
-            cfg = update_remote_access_config(
-                self.state.workspace,
-                {
-                    "enabled": True,
-                    "mode": "private_cidr",
-                    "bind_ip": bind_ip,
-                    "bind_port": bind_port,
-                    "allowed_cidrs": cidrs,
-                    "public_base_url": base_url,
-                },
-            )
-            st = self._reconfigure_remote_sync(service_action="start")
-            notes = []
-            if st.get("error"):
-                notes.append(st["error"])
-            if st.get("service_error"):
-                notes.append(st["service_error"])
-            tail = "\n⚠️ " + "；".join(notes) if notes else ""
-            svc_line = f"\n• 联动服务：{st['service_unit']}（{st.get('service_state') or '-'}）" if st.get("service_unit") else ""
-            return (
-                f"✅ 已开启 A2 私有远程访问\n"
-                f"• 访问地址：{cfg['public_base_url']}\n"
-                f"• 允许网段：{', '.join(cfg['allowed_cidrs'])}\n"
-                f"• 桥接状态：{st.get('state', '-')}{svc_line}{tail}"
-            )
-
-        if action == "remote.disable":
-            update_remote_access_config(self.state.workspace, {"enabled": False, "mode": "off"})
-            st = self._reconfigure_remote_sync(service_action="stop")
-            svc_line = f"（联动服务 {st['service_unit']} 状态：{st.get('service_state') or '-'}）" if st.get("service_unit") else ""
-            svc_err = f"\n⚠️ {st['service_error']}" if st.get("service_error") else ""
-            return f"✅ 已关闭 A2 私有远程访问，当前工作区已恢复仅限本机回环访问。{svc_line}{svc_err}"
 
         if action == "push.update":
             allowed = {

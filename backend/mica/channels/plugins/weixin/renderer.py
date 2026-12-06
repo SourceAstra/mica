@@ -50,8 +50,6 @@ def render_briefing_header(view: BriefingHeaderView) -> str:
     if view.domain_counts:
         lines.append("")
         lines.append("领域分布：" + " · ".join(f"{k} {v} 条" for k, v in view.domain_counts.items()))
-    if view.remote_enabled and view.base_url:
-        lines.append(f"网页工作区：{view.base_url}/#today")
     return "\n".join(lines)
 
 
@@ -106,8 +104,6 @@ def render_feed_nav(view: FeedNavView) -> str:
     if view.domains:
         cmds.append("或发送领域关键词如「" + view.domains[0] + " 信息流」")
     lines.append("快捷指令：" + " · ".join(cmds))
-    if view.remote_enabled and view.base_url:
-        lines.append(f"网页直连：{view.base_url}/#discover")
     return "\n".join(lines)
 
 
@@ -135,10 +131,8 @@ def render_inbox(view: InboxItemView) -> str:
     if view.restricted:
         lines = [
             f"{slot_tag}[{view.risk}] 受限本地待审事项（{view.category}）",
-            "依据 P01 隐私红线已脱敏，请在 Mica 网页工作区查看处置。",
+            "依据 P01 隐私红线已脱敏，请在电脑端打开 Mica 处理。",
         ]
-        if view.remote_enabled and view.base_url:
-            lines.append(f"前往处理：{view.base_url}/#inbox")
         return "\n".join(lines)
 
     lines = [
@@ -155,11 +149,6 @@ def render_inbox(view: InboxItemView) -> str:
 
 
 def render_help(view: HelpView) -> str:
-    remote_line = (
-        f"手机网页直连：{view.base_url}（{view.remote_state}）"
-        if view.remote_enabled
-        else "手机网页直连：未启用（可在 Mica 设置页「手机 → 私有访问」中配置 EasyTier 组网）"
-    )
     return "\n".join(
         [
             f"👋 {view.channel_name} · Mica 个人知识助手",
@@ -170,11 +159,8 @@ def render_help(view: HelpView) -> str:
             "• 「1 高价值」「1 有用」「1 过滤」「1 入库」「1 精读」「1 原文」— 按编号快速处理对应信号",
             "• 「1 延迟数据是怎么测的」— 对编号 [1] 信号直接单篇伴读追问",
             "• 「待审」— 查看收件箱待决策事项（严格执行 P01 隐私脱敏）",
-            "• 「网址」— 获取 EasyTier 手机直连地址",
-            "• 「查看配置」「打开或重启远程访问」「每日简报改到 09:00」— 对话修改 Mica 设置",
+            "• 「查看配置」「每日简报改到 09:00」— 对话修改 Mica 设置",
             "• 「体检」「查看模型」「切换模型」「重启电脑」（60秒验证码确认）— 手机轻运维",
             "• 直接输入问题 — 基于公开智库有据问答",
-            "",
-            remote_line,
         ]
     )

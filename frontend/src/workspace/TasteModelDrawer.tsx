@@ -31,6 +31,8 @@ const SOURCE_LABELS: Record<string, string> = {
   sleep_consolidation: "睡梦巩固",
   manual_edit: "手动编辑",
   realtime_feedback: "实时反馈",
+  known_feedback: "已知记录",
+  feedback_replay: "反馈重算",
   rollback: "版本回滚",
   bootstrap: "初始建立",
 };
@@ -879,7 +881,7 @@ export function TasteModelDrawer({
               <div className="workspace-card" style={{ padding: "12px 14px", display: "flex", flexDirection: "column", gap: 10 }}>
                 {!preferredConcepts.length && !suppressedConcepts.length && !typeEntries.length && (
                   <p className="workspace-note" style={{ margin: 0 }}>
-                    当你点击「收入智库 / 一键开写 / 高价值 / 有用 / 太浅 / 已知 / 没兴趣」或手动添加概念后，系统会精确拆解技术概念权重，不会因单篇没兴趣误伤整个领域。
+                    采纳和价值评价积累概念与内容形态偏好。「已知」用于减少重复内容推荐。你也可以手动添加关注概念。
                   </p>
                 )}
                 {preferredConcepts.length > 0 && (

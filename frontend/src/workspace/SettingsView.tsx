@@ -55,7 +55,6 @@ const storageTabs = [
   { id: "backups", label: "备份" },
 ] as const;
 
-// 「私有访问」暂不对外：后端保留，仅前端入口隐藏。
 const deliveryTabs = [
   { id: "im", label: "即时通信" },
   { id: "push", label: "主动推送" },

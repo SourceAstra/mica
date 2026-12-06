@@ -2,12 +2,6 @@ import type { Item, Output } from "./types";
 
 export * from "./types";
 
-type LibraryPage = {
-  items: Item[];
-  total: number;
-  next_offset: number | null;
-};
-
 export const kinds: Record<Output["kind"], string> = {
   creation_studio: "创作台",
   research_memo: "调研备忘",
@@ -156,24 +150,6 @@ export async function streamSse(
   if (buffer.trim()) {
     dispatchFrame(buffer);
   }
-}
-
-export function searchLibrary({
-  query = "",
-  domain = "",
-  offset = 0,
-  signal,
-}: {
-  query?: string;
-  domain?: string;
-  offset?: number;
-  signal?: AbortSignal;
-}) {
-  return api<LibraryPage>("/library/search", {
-    method: "POST",
-    body: JSON.stringify({ query, domain, offset }),
-    signal,
-  });
 }
 
 export const message = (e: unknown) =>

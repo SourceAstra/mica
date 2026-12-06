@@ -772,6 +772,73 @@ class SettingsStore:
                     "INSERT OR IGNORE INTO workspace_settings VALUES (?,?,?,?)",
                     (key, _json(default), _id(), _now()),
                 )
+            self._apply_defaults_upgrade(db)
+
+    def _apply_defaults_upgrade(self, db: Any) -> None:
+        """默认值升级迁移（v2）：仅把等于旧版默认的值改为新默认，用户自定义保留；幂等。"""
+        if db.execute("SELECT 1 FROM workspace_settings WHERE key='defaults_version'").fetchone():
+            return
+        ts = _now()
+
+        def _update(key: str, value: Any) -> None:
+            db.execute("UPDATE workspace_settings SET value=?,updated_at=? WHERE key=?", (_json(value), ts, key))
+
+        # 预算：0.1.1 旧默认 50/20 → 100/100（抓取旧新一致 200，不动）
+        for key, field, old, new in (
+            ("model", "daily_requests_cap", 50, 100),
+            ("search", "daily_search_cap", 20, 100),
+        ):
+            row = db.execute("SELECT value FROM workspace_settings WHERE key=?", (key,)).fetchone()
+            if row:
+                value = json.loads(row[0])
+                if isinstance(value, dict) and value.get(field) == old:
+                    value[field] = new
+                    _update(key, value)
+        # 调度：0.1.1 旧默认 采集空/筛选03:00 → 01:30/03:30（睡梦 00:30 一致）
+        row = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
+        if row:
+            value = json.loads(row[0])
+            changed = False
+            stage = value.get("collection")
+            if isinstance(stage, dict) and not str(stage.get("time") or "").strip():
+                stage["time"] = "01:30"
+                changed = True
+            stage = value.get("screening")
+            if isinstance(stage, dict) and stage.get("time") == "03:00":
+                stage["time"] = "03:30"
+                changed = True
+            if changed:
+                _update("discovery", value)
+        # 模型池：0.1.1 旧默认输出 4096/8192/16000、超时 120/180 → 32768/300
+        row = db.execute("SELECT value FROM workspace_settings WHERE key='model_pool'").fetchone()
+        if row:
+            pool = json.loads(row[0])
+            changed = False
+            models = pool.get("models")
+            for item in models if isinstance(models, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("max_output_tokens") in (4096, 8192, 16000):
+                    item["max_output_tokens"] = 32768
+                    changed = True
+                if item.get("timeout_seconds") in (120, 180):
+                    item["timeout_seconds"] = 300
+                    changed = True
+            if changed:
+                _update("model_pool", pool)
+        # 文章时间窗：新默认 90 天，存量未设置的源一次性写入
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "feed_sources" in tables:
+            for row in db.execute("SELECT id, config_json FROM feed_sources").fetchall():
+                cfg = json.loads(row["config_json"] or "{}")
+                if "max_age_days" in cfg:
+                    continue
+                cfg["max_age_days"] = 90
+                db.execute("UPDATE feed_sources SET config_json=? WHERE id=?", (_json(cfg), row["id"]))
+        db.execute(
+            "INSERT OR REPLACE INTO workspace_settings VALUES ('defaults_version',?,?,?)",
+            (_json(2), _id(), ts),
+        )
 
     def get_output_language(self) -> dict[str, Any]:
         with self.workspace.connection() as db:
@@ -2610,9 +2677,6 @@ class SettingsStore:
                 (_json({"mode": mode}), _id(), _now()),
             )
         return self.get_autonomy()
-
-    def is_auto_mode(self) -> bool:
-        return self.get_autonomy()["value"]["mode"] == "auto_default"
 
     def log_auto_action(
         self,

@@ -76,7 +76,7 @@ export const EVALUATION_OPTIONS: ReadonlyArray<{
   { verdict: "high_value", label: UNIFIED_VERDICT_LABELS.high_value, icon: "🔥", tone: "high", title: "强化相关概念与信源" },
   { verdict: "useful", label: UNIFIED_VERDICT_LABELS.useful, icon: "👍", tone: "medium", title: "温和强化相关概念与方向" },
   { verdict: "too_shallow", label: UNIFIED_VERDICT_LABELS.too_shallow, icon: "🥱", tone: "medium", title: "提高相关方向的深度权重" },
-  { verdict: "known", label: UNIFIED_VERDICT_LABELS.known, icon: "🧠", tone: "medium", title: "记录已有知识与增量需求" },
+  { verdict: "known", label: UNIFIED_VERDICT_LABELS.known, icon: "🧠", tone: "medium", title: "少推荐这篇文章及没有新增证据的重复内容" },
   { verdict: "irrelevant", label: UNIFIED_VERDICT_LABELS.irrelevant, icon: "👎", tone: "low", title: "移出当前卡片并记录相关负向反馈" },
 ];
 
@@ -84,12 +84,10 @@ export function SignalFeedbackBar({
   value,
   busy = false,
   onSelect,
-  onClear,
 }: {
   value: UnifiedFeedbackVerdict | null;
   busy?: boolean;
   onSelect: (next: UnifiedFeedbackVerdict) => void;
-  onClear?: () => void;
 }) {
   const irrelevantOption = EVALUATION_OPTIONS.find((item) => item.verdict === "irrelevant")!;
   return (
@@ -124,7 +122,6 @@ export function SignalFeedbackBar({
         <span className="ev-icon" aria-hidden="true">{irrelevantOption.icon}</span>
         <span>{irrelevantOption.label}</span>
       </button>
-      {value && onClear && <button type="button" className="v5-fb-btn" disabled={busy} onClick={onClear}>撤销评价</button>}
     </div>
   );
 }
@@ -139,11 +136,6 @@ export async function submitUnifiedFeedback(
     `/reader/${encodeURIComponent(targetType)}/${encodeURIComponent(targetId)}/evaluate`,
     { method: "POST", body: JSON.stringify({ verdict, reason: reason?.trim() || "" }) },
   );
-}
-
-export function restoreUnifiedFeedback(targetType: EvaluationTargetType, targetId: string) {
-  return api<EvaluateResponse>(`/reader/${encodeURIComponent(targetType)}/${encodeURIComponent(targetId)}/restore`,
-    { method: "POST", body: "{}" });
 }
 
 export function EvaluationBadge({
@@ -233,13 +225,12 @@ export function EvaluationBadge({
 
   const verdict = normalizeUnifiedVerdict(null, current);
 
-  const handleSelect = async (next: UnifiedFeedbackVerdict | null) => {
+  const handleSelect = async (next: UnifiedFeedbackVerdict) => {
     if (busy || !targetId) return;
     setBusy(true);
     setError("");
     try {
-      const res = await (next ? submitUnifiedFeedback(targetType, targetId, next, reason)
-        : restoreUnifiedFeedback(targetType, targetId));
+      const res = await submitUnifiedFeedback(targetType, targetId, next, reason);
       setCurrent(res.evaluation);
       setReason(res.evaluation?.reason || "");
       onEvaluated?.(res);
@@ -309,7 +300,14 @@ export function EvaluationBadge({
                   className={`ev-opt ${opt.tone}${verdict === opt.verdict ? " active" : ""}`}
                   aria-pressed={verdict === opt.verdict}
                   disabled={busy}
-                  onClick={() => void handleSelect(opt.verdict)}
+                  onClick={() => {
+                    // 再次点同一选项不重复提交，只收起弹层。
+                    if (opt.verdict === verdict) {
+                      setOpen(false);
+                      return;
+                    }
+                    void handleSelect(opt.verdict);
+                  }}
                 >
                   <span className="ev-icon" aria-hidden="true">
                     {opt.icon}
@@ -318,8 +316,6 @@ export function EvaluationBadge({
                 </button>
               ))}
             </div>
-            {verdict && <button type="button" className="v5-btn soft" disabled={busy}
-              onClick={() => void handleSelect(null)}>撤销评价</button>}
             <form
               className="ev-popover-reason"
               onSubmit={(e) => {

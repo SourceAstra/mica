@@ -128,8 +128,6 @@ class BriefingHeaderView:
     noise_filtered_pct: int
     distilled_count: int
     today_signal_count: int
-    base_url: str
-    remote_enabled: bool
 
 
 @dataclass(slots=True)
@@ -157,8 +155,6 @@ class SignalCardView:
     conflict_summary: str
     user_verdict: str
     kept: bool
-    base_url: str
-    remote_enabled: bool
     slot: int | None = None
 
 
@@ -171,8 +167,6 @@ class FeedNavView:
     shown: int
     total: int
     domains: list[str]
-    base_url: str
-    remote_enabled: bool
 
 
 @dataclass(slots=True)
@@ -182,8 +176,6 @@ class ReadingReportView:
     domain: str
     markdown: str
     source_url: str
-    base_url: str
-    remote_enabled: bool
     slot: int | None = None
     part: int = 0  # 分段下发时的序号，从 1 起；parts_total 为 0 表示整篇一条
     parts_total: int = 0
@@ -199,8 +191,6 @@ class InboxItemView:
     what_to_decide: str
     why_you: str
     snoozed: bool
-    base_url: str
-    remote_enabled: bool
     slot: int | None = None
 
 
@@ -209,9 +199,6 @@ class HelpView:
     channel_name: str
     peer_label: str
     interactive_cards: bool
-    base_url: str
-    remote_enabled: bool
-    remote_state: str
 
 
 @dataclass(slots=True)

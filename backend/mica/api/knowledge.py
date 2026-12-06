@@ -401,6 +401,16 @@ async def library_topics(request: Request) -> JSONResponse:
     return JSONResponse({"topics": topics})
 
 
+async def library_topic_rename(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    result = await run_in_threadpool(
+        request.app.state.workspace.rename_library_topic,
+        str(body.get("topic") or ""),
+        new_topic=str(body.get("new_topic") or ""),
+    )
+    return JSONResponse(result)
+
+
 def knowledge_routes() -> list[Route]:
     prefix = "/api/v1/knowledge"
     return [
@@ -435,6 +445,7 @@ def knowledge_routes() -> list[Route]:
         Route("/api/v1/library/related", related_documents_endpoint, methods=["GET"]),
         Route("/api/v1/library/clusters", library_clusters_endpoint, methods=["GET"]),
         Route("/api/v1/library/topics", library_topics, methods=["GET"]),
+        Route("/api/v1/library/topics/rename", library_topic_rename, methods=["POST"]),
         Route("/api/v1/reader/{target_type}/{target_id}/workspace", reading_workspace, methods=["GET"]),
         Route("/api/v1/reader/{target_type}/{target_id}/original.pdf", reading_pdf_original, methods=["GET"]),
         Route("/api/v1/reader/{target_type}/{target_id}/prepare", reading_prepare, methods=["POST"]),

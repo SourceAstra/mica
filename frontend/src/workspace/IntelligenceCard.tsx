@@ -5,7 +5,6 @@ import {
   normalizeUnifiedVerdict,
   SignalFeedbackBar,
   submitUnifiedFeedback,
-  restoreUnifiedFeedback,
   UNIFIED_VERDICT_LABELS,
 } from "./EvaluationBadge";
 import type { EvaluateResponse } from "./EvaluationBadge";
@@ -97,19 +96,18 @@ export function IntelligenceCard({
   const isMutedFeedback = activeVerdict === "known" || activeVerdict === "too_shallow";
   const isHighValue = activeVerdict === "high_value";
 
-  const handleFeedback = async (next: UnifiedFeedbackVerdict | null) => {
+  const handleFeedback = async (next: UnifiedFeedbackVerdict) => {
     if (fbBusy || next === activeVerdict) return;
     setFbBusy(true);
     setLocalError("");
     try {
-      const res = await (next ? submitUnifiedFeedback("candidate", entry.id, next)
-        : restoreUnifiedFeedback("candidate", entry.id));
-      setVerdict(next);
+      const res = await submitUnifiedFeedback("candidate", entry.id, next);
+      setVerdict(normalizeUnifiedVerdict(res.verdict, res.evaluation));
       setEvalState(res.evaluation ?? null);
       if (next === "irrelevant" && onDismissed) {
         onDismissed(entry, res.effect, res.taste_revision ?? undefined);
       } else if (onFeedback) {
-        onFeedback(next ? UNIFIED_VERDICT_LABELS[next] : "撤销评价", res.effect, res.taste_revision ?? undefined);
+        onFeedback(UNIFIED_VERDICT_LABELS[next], res.effect, res.taste_revision ?? undefined);
       }
     } catch (e) {
       setLocalError(message(e));
@@ -311,7 +309,6 @@ export function IntelligenceCard({
           value={activeVerdict}
           busy={busy || fbBusy}
           onSelect={(next) => void handleFeedback(next)}
-          onClear={() => void handleFeedback(null)}
         />
       </footer>
 

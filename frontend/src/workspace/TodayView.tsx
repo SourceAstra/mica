@@ -128,22 +128,6 @@ export function TodayView({
     undoTimer.current = window.setTimeout(() => setUndoItem(null), 4500);
   };
 
-  const handleUndo = async () => {
-    if (!undoItem) return;
-    const target = undoItem.cluster;
-    setUndoItem(null);
-    try {
-      await api(`/signals/${encodeURIComponent(target.id)}/restore`, {
-        method: "POST",
-        body: "{}",
-      });
-      setSignals((prev) => [target, ...prev]);
-      setToast(`已恢复《${target.title}》。`);
-    } catch (e) {
-      setError(message(e));
-    }
-  };
-
   const addQuickProbe = async (e: FormEvent) => {
     e.preventDefault();
     const clean = probeDraft.trim();
@@ -590,9 +574,6 @@ export function TodayView({
       {undoItem && (
         <div className="v5-undo-toast" role="status">
           <span>已标记没兴趣并学习降噪：{undoItem.effect || undoItem.cluster.title}</span>
-          <button type="button" onClick={() => void handleUndo()}>
-            撤销
-          </button>
         </div>
       )}
     </>

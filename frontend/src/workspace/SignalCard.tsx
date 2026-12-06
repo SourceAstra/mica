@@ -12,7 +12,6 @@ import {
 import { api, message } from "./api";
 import {
   normalizeUnifiedVerdict,
-  restoreUnifiedFeedback,
   submitUnifiedFeedback,
   SignalFeedbackBar,
   UNIFIED_VERDICT_LABELS,
@@ -105,19 +104,18 @@ export function SignalCard({
   const isMutedFeedback = activeVerdict === "known" || activeVerdict === "too_shallow";
   const isHighValue = activeVerdict === "high_value";
 
-  const handleFeedback = async (next: UnifiedFeedbackVerdict | null) => {
+  const handleFeedback = async (next: UnifiedFeedbackVerdict) => {
     if (busy || next === activeVerdict) return;
     setBusy("fb");
     setLocalError("");
     try {
-      const res = await (next ? submitUnifiedFeedback("signal_cluster", signal.id, next)
-        : restoreUnifiedFeedback("signal_cluster", signal.id));
-      setVerdict(next);
+      const res = await submitUnifiedFeedback("signal_cluster", signal.id, next);
+      setVerdict(normalizeUnifiedVerdict(res.verdict, res.evaluation));
       setEvalState(res.evaluation ?? null);
       if (next === "irrelevant" && onDismissed) {
         onDismissed(signal, res.effect, res.taste_revision ?? undefined);
       } else {
-        onFeedback(next ? UNIFIED_VERDICT_LABELS[next] : "撤销评价", res.effect, res.taste_revision ?? undefined);
+        onFeedback(UNIFIED_VERDICT_LABELS[next], res.effect, res.taste_revision ?? undefined);
       }
     } catch (e) {
       setLocalError(message(e));
@@ -276,6 +274,7 @@ export function SignalCard({
             <span>智库关联 <strong>{breakdown.vault >= 0 ? "+" : ""}{breakdown.vault.toFixed(1)}</strong></span>
             <span>课题探针 <strong>+{breakdown.anchor.toFixed(1)}</strong></span>
             <span>时效信源 <strong>{breakdown.freshness >= 0 ? "+" : ""}{breakdown.freshness.toFixed(1)}</strong></span>
+            {!!breakdown.known_penalty && <span>已知内容 <strong>−{breakdown.known_penalty.toFixed(2)}</strong></span>}
             {Boolean(breakdown.matched_concepts?.length) && (
               <span>偏好命中 <strong>{breakdown.matched_concepts?.join("、")}</strong></span>
             )}
@@ -346,7 +345,6 @@ export function SignalCard({
             value={activeVerdict}
             busy={busy !== ""}
             onSelect={(next) => void handleFeedback(next)}
-            onClear={() => void handleFeedback(null)}
           />
         </footer>
       </article>

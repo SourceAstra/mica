@@ -86,7 +86,6 @@ _INTERACTION_ACTIONS = (
     "opened_original",
     "verify_l3",
     "feedback_useful",
-    "feedback_known",
     "feedback_too_shallow",
     "feedback_irrelevant",
     "feedback_high_value",
@@ -103,6 +102,7 @@ ARTICLE_VERDICTS = ("high_value", "useful", "too_shallow", "known", "irrelevant"
 _ARTICLE_VOTE_ALIASES = {"medium_value": "useful", "no_value": "irrelevant"}
 STORED_ARTICLE_VERDICTS = (*ARTICLE_VERDICTS, *_ARTICLE_VOTE_ALIASES)
 _ARTICLE_VOTE_SQL = ",".join("?" for _ in STORED_ARTICLE_VERDICTS)
+_KNOWN_VOTE_SQL = "(verdict='known' OR (verdict='medium_value' AND trim(reason)='已知'))"
 _FEEDBACK_EVAL_SPECS: dict[str, tuple[str, str]] = {
     "high_value": ("high_value", ""),
     "useful": ("medium_value", ""),
@@ -906,6 +906,7 @@ class UsageStore:
     def _latest_article_vote(db: Any, article_key: str) -> Any:
         return db.execute(
             f"""SELECT * FROM feedback_records WHERE article_key=? AND actor='user'
+                AND revoked_at IS NULL
                 AND verdict IN ({_ARTICLE_VOTE_SQL}) ORDER BY at DESC,id DESC LIMIT 1""",
             (article_key, *STORED_ARTICLE_VERDICTS),
         ).fetchone()
@@ -920,11 +921,14 @@ class UsageStore:
         ).fetchall()
 
     @staticmethod
-    def _revoke_article_votes(db: Any, article_key: str, delivery_votes: list[sqlite3.Row], now: str) -> None:
+    def _revoke_article_votes(
+        db: Any, article_key: str, delivery_votes: list[sqlite3.Row], now: str, *, known_only: bool = False,
+    ) -> None:
+        vote_filter = _KNOWN_VOTE_SQL if known_only else f"verdict IN ({_ARTICLE_VOTE_SQL})"
         db.execute(
             f"""UPDATE feedback_records SET revoked_at=?,updated_at=? WHERE article_key=?
-                AND actor='user' AND revoked_at IS NULL AND verdict IN ({_ARTICLE_VOTE_SQL})""",
-            (now, now, article_key, *STORED_ARTICLE_VERDICTS),
+                AND actor='user' AND revoked_at IS NULL AND {vote_filter}""",
+            (now, now, article_key, *(() if known_only else STORED_ARTICLE_VERDICTS)),
         )
         db.executemany(
             "UPDATE feedback_records SET revoked_at=?,updated_at=? WHERE id=?",
@@ -945,7 +949,7 @@ class UsageStore:
         visibility = identity["visibility"]
         rating, reason = evaluation_from_feedback(verdict, reason)
         previous = self._latest_article_vote(db, key)
-        delivery_votes = self._legacy_delivery_votes(db, key, target_type, target_id)
+        delivery_votes = [] if verdict == "known" else self._legacy_delivery_votes(db, key, target_type, target_id)
         old_evidence = _json_dict(previous["evidence_json"]) if previous else {}
         current = self._reading_evaluation(db, key)
         terms = [str(term).strip() for term in (identity["concepts"] or []) if str(term).strip()][:12]
@@ -964,21 +968,20 @@ class UsageStore:
             terms = [str(term).strip()[:80] for term in concepts if str(term).strip()][:12]
         binding = evidence or {}
         if (
-            previous and not delivery_votes and previous["revoked_at"] is None and previous["visibility"] == visibility
+            previous and not delivery_votes and previous["visibility"] == visibility
             and (not rule_id or previous["rule_id"] == rule_id)
             and canonical_verdict(previous["verdict"], previous["reason"]) == verdict
             and previous["reason"] == reason
-            and all(old_evidence.get(field) == binding.get(field) for field in (
-                "material_revision", "direction_id",
-            ))
+            and all(old_evidence.get(field) == binding.get(field) for field in ("material_revision", "direction_id"))
+            and (verdict != "known" or old_evidence.get("candidate_id") == binding.get("candidate_id"))
         ):
             return {"identity": identity, "evaluation": current, "record": dict(previous), "changed": False}
 
         now = _now()
-        self._revoke_article_votes(db, key, delivery_votes, now)
-        if verdict in ("known", "too_shallow"):
+        self._revoke_article_votes(db, key, delivery_votes, now, known_only=verdict == "known")
+        if verdict == "too_shallow":
             db.execute("DELETE FROM reading_evaluations WHERE article_key=?", (key,))
-        else:
+        elif verdict != "known":
             db.execute(
                 """INSERT INTO reading_evaluations
                     (article_key,target_type,target_id,visibility,rating,reason,concepts_json,domain,topic_branch,
@@ -1006,16 +1009,21 @@ class UsageStore:
         identity = self.resolve_article_identity(target_type, target_id, connection=db)
         key = identity["article_key"]
         previous = self._latest_article_vote(db, key)
-        delivery_votes = self._legacy_delivery_votes(db, key, target_type, target_id)
         current = self._reading_evaluation(db, key)
+        known_only = bool(current and current["verdict"] == "known")
+        delivery_votes = [] if known_only else self._legacy_delivery_votes(db, key, target_type, target_id)
         if not current and not delivery_votes:
             return {"identity": identity, "changed": False}
-        self._revoke_article_votes(db, key, delivery_votes, _now())
-        db.execute("DELETE FROM reading_evaluations WHERE article_key=?", (key,))
+        self._revoke_article_votes(db, key, delivery_votes, _now(), known_only=known_only)
+        if known_only:
+            db.execute("DELETE FROM reading_evaluations WHERE article_key=? AND rating='medium_value' AND trim(reason)='已知'", (key,))
+        else:
+            db.execute("DELETE FROM reading_evaluations WHERE article_key=?", (key,))
         previous_votes = ([previous] if previous is not None else []) + delivery_votes
         return {
             "identity": identity, "changed": True, "record": dict(previous_votes[0]) if previous_votes else {},
             "prior_evidence": [_json_dict(vote["evidence_json"]) for vote in previous_votes],
+            "known_only": known_only, "evaluation": self._reading_evaluation(db, key) if known_only else None,
         }
 
     def _build_public_feedback_evidence(
@@ -1053,8 +1061,9 @@ class UsageStore:
         }
 
     @staticmethod
-    def fetch_evaluation_map(db: Any, keys: list[str]) -> dict[str, dict[str, Any]]:
+    def fetch_evaluation_map(db: Any, keys: list[str], *, include_known: bool = True) -> dict[str, dict[str, Any]]:
         clean = list(dict.fromkeys(key for key in keys if key))
+        vote_filter = "" if include_known else f"AND NOT {_KNOWN_VOTE_SQL}"
         out: dict[str, dict[str, Any]] = {}
         for index in range(0, len(clean), 400):
             chunk = clean[index:index + 400]
@@ -1062,6 +1071,8 @@ class UsageStore:
             for row in db.execute(f"SELECT * FROM reading_evaluations WHERE article_key IN ({marks})", chunk):
                 item = dict(row)
                 item["verdict"] = canonical_verdict(item["rating"], item["reason"])
+                if not include_known and item["verdict"] == "known":
+                    continue
                 item["concepts"] = _json_list(item.pop("concepts_json"))
                 item["taste_applied"] = bool(item["taste_applied"])
                 out[item["article_key"]] = item
@@ -1070,13 +1081,11 @@ class UsageStore:
                     WHERE f.article_key IN ({marks}) AND f.actor='user'
                       AND f.id=(SELECT id FROM feedback_records
                                 WHERE article_key=f.article_key AND actor='user'
-                                  AND verdict IN ({_ARTICLE_VOTE_SQL}) ORDER BY at DESC,id DESC LIMIT 1)""",
+                                  AND verdict IN ({_ARTICLE_VOTE_SQL}) AND revoked_at IS NULL {vote_filter}
+                                ORDER BY at DESC,id DESC LIMIT 1)""",
                 (*chunk, *STORED_ARTICLE_VERDICTS),
             ):
                 key = row["article_key"]
-                if row["revoked_at"]:
-                    out.pop(key, None)
-                    continue
                 verdict = canonical_verdict(row["verdict"], row["reason"])
                 rating, reason = evaluation_from_feedback(verdict, row["reason"])
                 evidence = _json_dict(row["evidence_json"])
@@ -1090,18 +1099,19 @@ class UsageStore:
                 out[key] = {**item, "rating": rating, "reason": reason, "verdict": verdict,
                             "target_type": row["target_type"], "target_id": row["target_id"],
                             "visibility": row["visibility"], "updated_at": row["updated_at"],
-                            "feedback_id": row["id"], "evidence": evidence}
+                            "feedback_id": row["id"], "evidence": evidence,
+                            "taste_applied": verdict != "known" and item["taste_applied"]}
         return out
 
     @classmethod
     def public_article_signals(cls, db: Any, since: str, cutoff: str) -> dict[str, dict[str, Any]]:
-        """One current verdict per public article, or adoption where there is no explicit vote."""
+        """当前可用于学习的公开评价，其次取公开采用记录。"""
         keys = [row[0] for row in db.execute(
             """SELECT article_key FROM feedback_records WHERE visibility='public_source' AND at BETWEEN ? AND ?
                UNION SELECT article_key FROM reading_evaluations WHERE visibility='public_source'
                  AND updated_at BETWEEN ? AND ?""", (since, cutoff, since, cutoff),
         ) if row[0]]
-        explicit = cls.fetch_evaluation_map(db, keys)
+        explicit = cls.fetch_evaluation_map(db, keys, include_known=False)
         signals = {key: item for key, item in explicit.items()
                    if item["visibility"] == "public_source" and since <= item["updated_at"] <= cutoff}
         for row in db.execute(
@@ -1122,6 +1132,12 @@ class UsageStore:
             if key and key not in explicit:
                 signals.setdefault(key, {"article_key": key, "verdict": "high_value", "adopted": True, "evidence": meta})
         return signals
+
+    @staticmethod
+    def known_article_evidence(db: Any) -> list[dict[str, Any]]:
+        return [_json_dict(row[0]) for row in db.execute(f"""SELECT evidence_json FROM feedback_records
+            WHERE actor='user' AND visibility='public_source' AND revoked_at IS NULL
+              AND {_KNOWN_VOTE_SQL} AND evidence_json IS NOT NULL""")]
 
     @staticmethod
     def adopted_article_keys(db: Any, articles: list[str], *, until: str = "") -> set[str]:
@@ -1162,12 +1178,14 @@ class UsageStore:
                AND visibility='public_source' AND revoked_at IS NULL AND evidence_json IS NOT NULL
                AND actor IN ('user','behavior:reading_kept')""", (json.dumps(sorted(ids)),),
         ).fetchall()
-        evaluations = cls.fetch_evaluation_map(db, [row["article_key"] for row in rows])
+        evaluations = cls.fetch_evaluation_map(db, [row["article_key"] for row in rows], include_known=False)
         valid = set()
         for row in rows:
             key = row["article_key"]
             vote = evaluations.get(key)
-            if key and (vote.get("feedback_id") == row["id"] if vote else row["actor"] == "behavior:reading_kept"):
+            if key and canonical_verdict(row["verdict"], row["reason"]) != "known" and (
+                vote.get("feedback_id") == row["id"] if vote else row["actor"] == "behavior:reading_kept"
+            ):
                 valid.add(row["id"])
         return valid
 
@@ -1250,21 +1268,24 @@ class UsageStore:
             interacted_targets: set[str] = set()
             interacted_keys: set[str] = set()
             for r in db.execute(
-                "SELECT target_id, article_key FROM feedback_records WHERE revoked_at IS NULL AND at>=?",
+                f"""SELECT target_id, article_key FROM feedback_records
+                    WHERE revoked_at IS NULL AND at>=? AND NOT {_KNOWN_VOTE_SQL}""",
                 (since_ts,),
             ).fetchall():
                 interacted_targets.add(r["target_id"])
                 if r["article_key"]:
                     interacted_keys.add(r["article_key"])
             for r in db.execute(
-                "SELECT article_key, target_id FROM reading_evaluations WHERE updated_at>=?",
+                """SELECT article_key, target_id FROM reading_evaluations WHERE updated_at>=?
+                   AND NOT (rating='medium_value' AND trim(reason)='已知')""",
                 (since_ts,),
             ).fetchall():
                 interacted_targets.add(r["target_id"])
                 interacted_keys.add(r["article_key"])
             ph_act = ",".join("?" for _ in _INTERACTION_ACTIONS)
             for r in db.execute(
-                f"SELECT target_id, meta_json FROM usage_events WHERE action IN ({ph_act}) AND at>=?",
+                f"""SELECT target_id, meta_json FROM usage_events u WHERE action IN ({ph_act}) AND at>=?
+                    AND NOT EXISTS (SELECT 1 FROM feedback_records WHERE id=u.context_ref AND {_KNOWN_VOTE_SQL})""",
                 (*_INTERACTION_ACTIONS, since_ts),
             ).fetchall():
                 interacted_targets.add(r["target_id"])
@@ -1406,21 +1427,11 @@ class UsageStore:
             "direction_name": direction.get("name", ""), "batches": batches,
             "concepts": [str(x).strip() for x in (brief.get("concepts") or []) if str(x).strip()][:8],
             "screening": {key: str(brief.get(key) or "")[:1500]
-                          for key in ("title", "summary", "signal_type", "core_claim", "core_result", "core_result_evidence")},
+                          for key in ("title", "summary", "signal_type", "core_claim", "core_claim_evidence",
+                                      "core_result", "core_result_evidence")},
             "card": {key: str(context.get(key) or "")[:1500]
                      for key in ("title", "summary", "domain", "signal_type")},
         }
-
-    def revoke_feedback(self, *, target_type: str, target_id: str, verdict: str, connection: Any = None) -> int:
-        """Retain changed tombstones so an incremental learner can undo its prior contribution."""
-        ts = _now()
-        with (nullcontext(connection) if connection is not None else self.workspace.connection(write=True)) as db:
-            cur = db.execute(
-                """UPDATE feedback_records SET revoked_at=?,updated_at=?
-                   WHERE target_type=? AND target_id=? AND verdict=? AND revoked_at IS NULL""",
-                (ts, ts, target_type, target_id, verdict),
-            )
-            return int(cur.rowcount or 0)
 
     def read_dream_feedback(self, *, after_at: str = "", after_id: str = "", until_at: str = "", limit: int = 200) -> dict[str, Any]:
         """Read changed article states by (updated_at,id). Persist cursor after successful learning.
@@ -1441,6 +1452,8 @@ class UsageStore:
             page = changed[:limit]
             states: dict[str, dict[str, Any]] = {}
             for row in page:
+                if canonical_verdict(row["verdict"], row["reason"]) == "known":
+                    continue
                 stored = _json_dict(row["evidence_json"])
                 key = row["article_key"] or canonical_article_key(
                     url=stored.get("url") or "", target_type=row["target_type"], target_id=row["target_id"],
@@ -1450,7 +1463,8 @@ class UsageStore:
                     continue
                 explicit = db.execute(
                     f"""SELECT * FROM feedback_records WHERE article_key=? AND actor='user' AND at<=?
-                        AND verdict IN ({_ARTICLE_VOTE_SQL}) ORDER BY at DESC,id DESC LIMIT 1""",
+                        AND verdict IN ({_ARTICLE_VOTE_SQL}) AND NOT {_KNOWN_VOTE_SQL}
+                        ORDER BY at DESC,id DESC LIMIT 1""",
                     (key, cutoff, *STORED_ARTICLE_VERDICTS),
                 ).fetchone()
                 kept = db.execute(

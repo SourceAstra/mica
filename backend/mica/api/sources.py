@@ -291,6 +291,7 @@ async def sources(request: Request) -> JSONResponse:
         source_kind=_field(body, "source_kind"),
         origin=_field(body, "origin"),
         web_list=body.get("web_list"),
+        max_age_days=body["max_age_days"] if "max_age_days" in body else 90,
     )
     return JSONResponse({"source": source})
 
@@ -391,6 +392,7 @@ async def source_item(request: Request) -> JSONResponse:
             interval_hours=body.get("interval_hours", 24),
             keywords=body.get("keywords") if "keywords" in body else None,
             **({"web_list": body["web_list"]} if "web_list" in body else {}),
+            **({"max_age_days": body["max_age_days"]} if "max_age_days" in body else {}),
         )
         return JSONResponse({"source": source})
     rev = request.query_params.get("revision_id")

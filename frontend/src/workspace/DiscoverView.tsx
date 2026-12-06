@@ -315,23 +315,6 @@ export function DiscoverView({
     pushUndo({ kind: "candidate", id: entry.id, title: entry.brief?.title || entry.title }, effect, tasteRevision);
   };
 
-  const handleUndo = async () => {
-    if (!undoItem) return;
-    const target = undoItem;
-    setUndoItem(null);
-    try {
-      const path = target.kind === "signal"
-        ? `/signals/${encodeURIComponent(target.id)}/restore`
-        : `/reader/candidate/${encodeURIComponent(target.id)}/restore`;
-      const res = await api<{ taste_revision?: number }>(path, { method: "POST", body: "{}" });
-      if (res.taste_revision) onTasteRevision?.(res.taste_revision);
-      setNotice(`已恢复《${target.title}》。`);
-      refresh();
-    } catch (e) {
-      setActionError(message(e));
-    }
-  };
-
   const healthById = new Map(health.map((h) => [h.source_id, h]));
   const allDomains = [...new Set([...domains, ...sources.map((s) => s.domain)])];
   const radarDomainChoices = [...new Set([...allDomains, ...clusters.map((c) => c.domain), ...(domainFilter ? [domainFilter] : [])])];
@@ -733,6 +716,7 @@ export function DiscoverView({
               <thead>
                 <tr>
                   <th>知识源</th>
+                  <th>文章时间窗</th>
                   <th>状态与采集</th>
                   <th>30日捕获 / 精选</th>
                   <th>个人采纳</th>
@@ -754,6 +738,11 @@ export function DiscoverView({
                           {src.domain} · {adapterLabels[src.adapter]} · 每 {src.interval_hours}h
                         </div>
                         {src.last_error && <div style={{ fontSize: 11, color: "var(--v5-danger)" }}>{src.last_error}</div>}
+                      </td>
+                      <td>
+                        {src.max_age_days
+                          ? <span className="v5-badge mica">仅近 {src.max_age_days === 1 ? "24h" : `${src.max_age_days} 天`}</span>
+                          : <span style={{ color: "var(--v5-muted)" }}>—</span>}
                       </td>
                       <td>
                         <SourceStatus source={src} />
@@ -829,7 +818,7 @@ export function DiscoverView({
                 })}
                 {!sources.length && (
                   <tr>
-                    <td colSpan={7} style={{ textAlign: "center", color: "var(--v5-muted)" }}>
+                    <td colSpan={8} style={{ textAlign: "center", color: "var(--v5-muted)" }}>
                       暂无已登记的知识源
                     </td>
                   </tr>
@@ -847,9 +836,6 @@ export function DiscoverView({
       {undoItem && (
         <div className="v5-undo-toast" role="status">
           <span>已标记没兴趣并移出《{undoItem.title}》</span>
-          <button type="button" onClick={() => void handleUndo()}>
-            撤销
-          </button>
         </div>
       )}
     </section>

@@ -111,7 +111,3 @@ export function settingsLocation(tab: SettingsTab, subtab?: SettingsSubtab, app?
 export function outputLocation(id: string): string {
   return `#outputs/${encodeURIComponent(id)}`;
 }
-
-export function helpLocation(section?: string): string {
-  return section ? `#help/${section}` : "#help";
-}

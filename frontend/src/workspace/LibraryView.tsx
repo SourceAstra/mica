@@ -90,6 +90,12 @@ export function LibraryView({
   const [clusters, setClusters] = useState<VaultTopicCluster[]>([]);
   const [clustersBusy, setClustersBusy] = useState(false);
 
+  // 专题重命名
+  const [renamingColumn, setRenamingColumn] = useState<VaultTopicCluster | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [renameBusy, setRenameBusy] = useState(false);
+  const [renameError, setRenameError] = useState("");
+
   // 最近变化
   const [changes, setChanges] = useState<KnowledgeEntry[]>([]);
 
@@ -151,6 +157,28 @@ export function LibraryView({
     setDomain(nextDomain);
     onDomainChange?.(nextDomain);
     setSelectedIds([]);
+  };
+
+  const submitColumnRename = async () => {
+    const target = renamingColumn;
+    if (!target || renameBusy) return;
+    const next = renameDraft.trim();
+    if (!next || next === target.domain) return;
+    setRenameBusy(true);
+    setRenameError("");
+    try {
+      await api("/library/topics/rename", {
+        method: "POST",
+        body: JSON.stringify({ topic: target.domain, new_topic: next }),
+      });
+      setRenamingColumn(null);
+      if (domain === target.domain) selectColumn(next);
+      onChanged();
+    } catch (e) {
+      setRenameError(message(e));
+    } finally {
+      setRenameBusy(false);
+    }
   };
 
   useEffect(() => {
@@ -729,6 +757,20 @@ export function LibraryView({
                       >
                         进入专栏
                       </button>
+                      <button
+                        type="button"
+                        className="v5-btn"
+                        title="重命名专题"
+                        disabled={renameBusy}
+                        onClick={() => {
+                          setRenameDraft(cl.domain);
+                          setRenameError("");
+                          setRenamingColumn(cl);
+                        }}
+                      >
+                        <PenLine size={15} aria-hidden="true" />
+                        重命名
+                      </button>
                     </div>
                   </article>
                 );
@@ -1142,6 +1184,54 @@ export function LibraryView({
             openOutput(out);
           }}
         />
+      )}
+
+      {renamingColumn && (
+        <Modal
+          title={`重命名专题「${renamingColumn.domain}」`}
+          close={() => !renameBusy && setRenamingColumn(null)}
+        >
+          <form
+            className="workspace-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitColumnRename();
+            }}
+          >
+            <input
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              autoFocus
+              aria-label="新专题名"
+              disabled={renameBusy}
+            />
+            {renameError && (
+              <p className="workspace-error" role="alert" style={{ margin: 0 }}>
+                {renameError}
+              </p>
+            )}
+            <p className="workspace-note" style={{ margin: 0 }}>
+              专题下 {renamingColumn.count} 篇资料的主专题、专题标签与独立知识页会一起改用新名字。
+            </p>
+            <div className="workspace-actions" style={{ marginBottom: 0 }}>
+              <button
+                type="button"
+                className="workspace-btn"
+                disabled={renameBusy}
+                onClick={() => setRenamingColumn(null)}
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="workspace-primary"
+                disabled={renameBusy || !renameDraft.trim() || renameDraft.trim() === renamingColumn.domain}
+              >
+                {renameBusy ? "重命名中…" : "重命名"}
+              </button>
+            </div>
+          </form>
+        </Modal>
       )}
     </div>
   );

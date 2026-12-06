@@ -67,11 +67,6 @@ def classify_intent(text: str, known_domains: list[str]) -> tuple[str, dict[str,
     if low in ("帮助", "help", "/help", "?", "？", "指令", "命令", "菜单", "怎么用", "你能做什么", "你会什么"):
         return "help", {}
 
-    if low in ("网址", "链接", "/url", "远程访问", "网页版", "访问地址") or (
-        "手机" in low and any(k in low for k in ("网址", "链接", "访问"))
-    ):
-        return "url", {}
-
     if low in ("待审", "收件箱", "待办", "/inbox", "看看待审", "有哪些待审", "查看收件箱"):
         return "inbox", {}
 

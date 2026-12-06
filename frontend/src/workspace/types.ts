@@ -409,6 +409,7 @@ export type FeedSource = {
   tier?: SourceTier | "";
   source_kind?: SourceKind | "";
   origin?: string;
+  max_age_days?: number | null;
   locked: boolean;
   failures: number;
   interval_hours: number;
@@ -838,34 +839,6 @@ export type ChannelVariant = {
   updated_at: string;
 };
 
-export type CreatorProfile = {
-  enabled: boolean;
-  identity: string;
-  channels: string[];
-  audiences: string[];
-  voice: string;
-  language: string;
-  daily_ideas: {
-    enabled: boolean;
-    display_window: string;
-    max_items: number;
-    allow_history_synthesis: boolean;
-    excluded_topics: string[];
-  };
-};
-
-export type DeliveryChannel = {
-  id: string;
-  name: string;
-  adapter: "webhook" | "smtp" | "private_rss" | "daily_markdown";
-  template: "feishu" | "wecom" | "dingtalk" | "slack" | "generic";
-  config: Record<string, unknown>;
-  privacy: "summary" | "full" | "generic_only";
-  enabled: boolean;
-  token: string | null;
-  consecutive_failures: number;
-};
-
 export type Connector = {
   id: string;
   name: string;
@@ -991,14 +964,6 @@ export type StudioChatMessage = {
   created_at: string;
 };
 
-export type DiffRow = {
-  op: string;
-  ln_a: number | null;
-  ln_b: number | null;
-  a: string;
-  b: string;
-};
-
 export type TavilyKeySlot = {
   index: number;
   fingerprint: string;
@@ -1113,6 +1078,7 @@ export type ScoreBreakdown = {
   quality: number;
   taste: number;
   vault: number;
+  known_penalty?: number;
   anchor: number;
   freshness: number;
   matched_concepts?: string[];
@@ -1478,14 +1444,6 @@ export type DeepIntelFinding = {
   suggested_action: string;
   status: "new" | "kept" | "dismissed";
   created_at: string;
-};
-
-export type VisualSuggestion = {
-  title: string;
-  target_section: string;
-  rationale: string;
-  diagram_type: string;
-  mermaid_code: string;
 };
 
 export type StructuredDiffUnit = {

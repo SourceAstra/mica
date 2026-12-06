@@ -580,7 +580,7 @@ class KnowledgeStore:
                 raise WorkspaceError("知识版本已变化，请刷新后再核验", 409)
             if entry.get("status") == "retracted":
                 raise WorkspaceError("已撤回的知识不能升格为权威", 409)
-            item = self._evidence(db, entry["source_item_id"], entry["source_revision_id"])
+            self._evidence(db, entry["source_item_id"], entry["source_revision_id"])
             item_row = WorkspaceStore._item(db, entry["source_item_id"])
             item_meta = json.loads(item_row["metadata"])
             if item_meta.get("trust_tier") != "human_verified" or item_meta.get("status") == "ai_anchored":

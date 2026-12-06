@@ -154,7 +154,7 @@ class SleepReview:
                 """SELECT article_key,candidate_id,material_revision FROM discovery_collection_materials WHERE batch_id=?""",
                 (plan["id"],),
             ).fetchall()
-            evals = UsageStore.fetch_evaluation_map(db, list(dict.fromkeys(row["article_key"] for row in rows)))
+            evals = UsageStore.fetch_evaluation_map(db, [row["article_key"] for row in rows], include_known=False)
             matched_votes = {
                 row["article_key"]: vote["verdict"]
                 for row in rows if (vote := evals.get(row["article_key"]))
@@ -308,6 +308,8 @@ class SleepReview:
               AND b.collected_at>=? AND b.collected_at<?
             ORDER BY b.collected_at,c.id""", (cutoff, item["direction_id"], item["query_version"], source["id"], since, cutoff)).fetchall()
         evaluations = UsageStore.fetch_evaluation_map(db, [row["article_key"] for row in rows])
+        known_keys = [key for key, feedback in evaluations.items() if feedback["verdict"] == "known"]
+        earlier_preferences = UsageStore.fetch_evaluation_map(db, known_keys, include_known=False)
         adoption = UsageStore.adopted_article_keys(db, [row["article_key"] for row in rows], until=cutoff)
         focus = {"discovery_directions": [direction], "depth": depth}
         references = set()
@@ -324,6 +326,11 @@ class SleepReview:
             week["judged"] += 1
             feedback = evaluations.get(key) or {}
             evidence = feedback.get("evidence") or {}
+            if feedback.get("verdict") == "known":
+                week["known"] += int(feedback.get("updated_at", "") < cutoff and evidence.get("candidate_id") == row["id"]
+                                     and evidence.get("material_revision") == row["material_revision"])
+                feedback = earlier_preferences.get(key) or {}
+                evidence = feedback.get("evidence") or {}
             bound = (feedback.get("updated_at", "") < cutoff and evidence.get("candidate_id") == row["id"]
                      and evidence.get("material_revision") == row["material_revision"])
             vote = feedback.get("verdict") if bound else ""
@@ -331,10 +338,9 @@ class SleepReview:
             week["positive"] += int(vote in ("high_value", "useful"))
             week["negative"] += int(vote == "irrelevant")
             week["shallow"] += int(vote == "too_shallow")
-            week["known"] += int(vote == "known")
             week["adopted"] += int(key in adoption)
             fit = assess_candidate(row, focus, json.loads(row["brief_json"] or "{}"), direction_depths=direction_depths)
-            if row["decision"] == "selected" and (vote == "known" or (fit.status == "priority" and not failed)):
+            if row["decision"] == "selected" and fit.status == "priority" and not failed:
                 week["qualified"] += 1
                 continue
             reason = ({"irrelevant": "用户标为方向无关", "too_shallow": "用户标为太浅"}[vote]
@@ -649,6 +655,7 @@ class SleepReview:
                 row.get("visibility", "public_source") == "public_source"
                 and (row["actor"] == "user" or row.get("value_from_reading"))
                 and row["verdict"] in VOTES
+                and row["verdict"] != "known"
                 and not row["revoked"]
                 and row["evidence_status"] == "bound"
                 and not row["evidence_recovered"]
@@ -776,9 +783,9 @@ class SleepReview:
         if not isinstance(updates, dict):
             return reviews, plans, {"contributions": contributions}
         for field, kind, polarity, allowed, limit in (
-            ("prefer_concepts", "concept", "prefer", {"high_value", "useful", "known"}, 10),
-            ("depth_adjustments", "depth", "", {"too_shallow", "known", "high_value"}, 6),
-            ("editorial_rules", "rule", "", set(ARTICLE_VERDICTS), 4),
+            ("prefer_concepts", "concept", "prefer", {"high_value", "useful"}, 10),
+            ("depth_adjustments", "depth", "", {"too_shallow", "high_value"}, 6),
+            ("editorial_rules", "rule", "", set(ARTICLE_VERDICTS) - {"known"}, 4),
         ):
             raw = updates.get(field)
             if not isinstance(raw, list):
@@ -798,12 +805,12 @@ class SleepReview:
                         delta = min(0.5, float(item.get("delta") or 0))
                     except (TypeError, ValueError):
                         continue
-                    if delta >= 0.05 and any(row["vote"] in ("too_shallow", "known") for row in refs):
+                    if delta >= 0.05 and any(row["vote"] == "too_shallow" for row in refs):
                         contributions.append({**binding, "delta": round(delta, 2), "reason": "有效阅读深度反馈"})
                 else:
                     text = str(item.get("text") or "").strip()[:240]
                     pol = item.get("polarity")
-                    aligned = {"irrelevant"} if pol == "suppress" else {"high_value", "useful", "too_shallow", "known"}
+                    aligned = {"irrelevant"} if pol == "suppress" else {"high_value", "useful", "too_shallow"}
                     if (pol in ("prefer", "suppress") and len(refs) >= 2 and text and
                         all(row["vote"] in aligned for row in refs)):
                         contributions.append({**binding, "text": text, "polarity": pol, "evidence": "独立公开反馈"})
@@ -912,7 +919,7 @@ class SleepReview:
                 "SELECT article_key,candidate_id,material_revision FROM discovery_collection_materials WHERE batch_id=?", (row["id"],),
             ).fetchall()
             article_keys = list(dict.fromkeys(hit["article_key"] for hit in hits))
-            votes = UsageStore.fetch_evaluation_map(db, article_keys)
+            votes = UsageStore.fetch_evaluation_map(db, article_keys, include_known=False)
             adopted = UsageStore.adopted_article_keys(db, article_keys)
             matched_votes = {
                 hit["article_key"]: vote["verdict"]

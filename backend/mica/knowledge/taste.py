@@ -19,7 +19,10 @@ from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json,
 
 HALF_LIFE_DAYS = 30.0
 DECAY_LAMBDA = math.log(2.0) / HALF_LIFE_DAYS
-TASTE_PROJECTION_VERSION = 2
+TASTE_PROJECTION_VERSION = 3
+KNOWN_FEEDBACK_REVISION_SOURCE = "known_feedback"
+# 方向 topic 的唯一基线亲和度：从未评价、评过又撤销、改评后三个状态共用同一默认值。
+DIRECTION_TOPIC_BASELINE_AFFINITY = 0.55
 KEYWORD_MIN_ARTICLES = 3
 KEYWORD_MAX_PENALTY = 0.16
 
@@ -150,10 +153,6 @@ _VERDICT_WEIGHTS: dict[str, dict[str, Any]] = {
     "idea_dismissed": {
         "c_pos": 0.0, "c_neg": 0.4, "t_pos": 0.0, "t_neg": 0.0,
         "aff": 0.0, "depth": 0.0, "known_inc": 0, "streak_aff": False,
-    },
-    "known": {
-        "c_pos": 0.3, "c_neg": 0.0, "t_pos": 0.0, "t_neg": 0.0,
-        "aff": 0.0, "depth": 0.4, "known_inc": 1, "streak_aff": False,
     },
     "too_shallow": {
         "c_pos": 0.0, "c_neg": 0.0, "t_pos": 0.0, "t_neg": 0.4,
@@ -331,6 +330,17 @@ class TasteModelService:
             db.execute(
                 "CREATE INDEX IF NOT EXISTS taste_models_active ON taste_models(is_active, revision DESC)"
             )
+            stale = db.execute("""SELECT 1 FROM taste_models WHERE is_active=1
+                AND COALESCE(json_extract(payload_json,'$.projection_version'),0)<?""", (TASTE_PROJECTION_VERSION,)).fetchone()
+            if stale:
+                state = self.current(connection=db)
+                payload, count = self._recompute_from_ledger(
+                    state, connection=db, source_signals=self.usage.public_host_signals(db, _now()),
+                )
+                payload.pop("_depth_reasons", None)
+                self._commit_new_revision(payload, signal_count_30d=count, expected_revision=state["revision"],
+                                          connection=db, source="feedback_replay",
+                                          change_log={"affected_domains": ["*"], "effect": "按有效反馈重新计算画像"})
 
     @staticmethod
     def _depth_floor_from_profile(depth: str) -> float:
@@ -448,11 +458,20 @@ class TasteModelService:
                                 "locked": bool(row["locked"]),
                             }
                         )
+        # 方向 topic 从一开始就存在，与重算/改评/撤销后的基线一致。
+        for direction in {direction["id"]: direction for direction in prof.get("discovery_directions", [])}.values():
+            configured = direction["depth"] if direction["depth"] != "inherit" else prof.get("depth", "practical")
+            self._match_or_create_topic(
+                topics, domain=direction["domain"], topic="", topic_branch="",
+                base_floor=float(DEPTH_LEVELS.get(configured) or 2), direction=direction,
+            )
         return {
             "computed_at": _now(),
+            "projection_version": TASTE_PROJECTION_VERSION,
             "signal_count_30d": 0,
             "exploration_quota": 0.1,
-            "topics": topics[:20],
+            "topics": [*filter(lambda t: bool(t.get("direction_id")), topics),
+                       *filter(lambda t: not t.get("direction_id"), topics)][:32],
             "concept_weights": {},
             "signal_type_weights": {},
             "editorial_rules": [],
@@ -645,7 +664,7 @@ class TasteModelService:
                 matched = {
                     "name": branch_clean,
                     "parent_domain": domain_clean,
-                    "affinity": 0.65,
+                    "affinity": DIRECTION_TOPIC_BASELINE_AFFINITY if ident else 0.65,
                     "depth_floor": base_floor,
                     "depth_label": self.depth_label(base_floor),
                     "trend": "flat",
@@ -696,6 +715,8 @@ class TasteModelService:
     ) -> None:
         """按有效事实累计权重。撤销通过重放当前事实处理。"""
         verdict = canonical_verdict(verdict, reason)
+        if verdict == "known":
+            return
         spec = _VERDICT_WEIGHTS.get(verdict)
         if spec is None:
             step_c = 0.7 if weight else 0.5
@@ -768,7 +789,7 @@ class TasteModelService:
         if verdict in ("retract", "archive_cleanup", "deep_intel_dismiss", "question_dismiss"):
             return f"已记录负向纠偏并下调非保护概念「{terms_preview}」"
         if verdict == "known":
-            return f"未降热度，已强化「{terms_preview}」兴趣并将深度底线抬至 {depth_label}"
+            return "已记录这篇材料读过，后续少推荐原文及可确认的重复结论"
         if verdict in ("too_shallow", "insufficient", "question_insufficient"):
             return f"已记录「{matched['name']}」需要更深实证（未扣概念分），深度底线为 {depth_label}"
         return f"已更新「{terms_preview}」偏好权重"
@@ -785,9 +806,10 @@ class TasteModelService:
             )
             verdict = saved["evaluation"]["verdict"]
             dismissed = verdict == "irrelevant"
-            self._set_article_dismissed(db, saved["identity"], dismissed)
+            if verdict != "known":
+                self._set_article_dismissed(db, saved["identity"], dismissed)
             projected = self._publish_article_feedback(db, saved, verdict)
-            if saved["identity"]["visibility"] == "public_source":
+            if verdict != "known" and saved["identity"]["visibility"] == "public_source":
                 db.execute("UPDATE reading_evaluations SET taste_applied=1 WHERE article_key=?",
                            (saved["identity"]["article_key"],))
                 saved["evaluation"]["taste_applied"] = True
@@ -798,10 +820,13 @@ class TasteModelService:
     def restore_article(self, target_type: str, target_id: str) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:
             restored = self.usage.restore_article_feedback(db, target_type, target_id)
-            if restored["changed"]:
+            if restored["changed"] and not restored.get("known_only"):
                 self._set_article_dismissed(db, restored["identity"], False)
             projected = self._publish_article_feedback(db, restored, "restore")
-        return {"restored": True, "verdict": None, "evaluation": None, "dismissed": False, **projected}
+        evaluation = restored.get("evaluation")
+        verdict = evaluation["verdict"] if evaluation else None
+        return {"restored": True, "verdict": verdict, "evaluation": evaluation,
+                "dismissed": verdict == "irrelevant", **projected}
 
     @staticmethod
     def _set_article_dismissed(db: Any, identity: dict[str, Any], dismissed: bool) -> None:
@@ -818,6 +843,15 @@ class TasteModelService:
         state = self.current(connection=db)
         if not saved["changed"]:
             return {"taste_revision": state["revision"], "effect": "当前反馈已记录"}
+        if verdict == "known" or saved.get("known_only"):
+            effect = self._format_effect(verdict, "", {}, "") if verdict == "known" else "已撤销这篇材料的已知标记"
+            # 刷新推荐快照，并保持正在进行的排序版本检查。
+            updated = self._commit_new_revision(
+                self._base_payload_from_state(state), signal_count_30d=state["signal_count_30d"],
+                expected_revision=state["revision"], connection=db, source=KNOWN_FEEDBACK_REVISION_SOURCE,
+                change_log={"from_revision": state["revision"], "effect": effect},
+            )
+            return {"taste_revision": updated["revision"], "effect": effect}
         record = saved.get("record") or {}
         prior_evidence = saved.get("prior_evidence") or []
         evidence = record.get("evidence") or next(iter(prior_evidence), {})
@@ -831,38 +865,8 @@ class TasteModelService:
             state, connection=db, source_signals=self.usage.public_host_signals(db, _now()),
         )
         payload.pop("_depth_reasons", None)
-        # Retain projections outside the changed fact and its derived evidence.
-        affected_concepts = set(terms)
-        for entry in related_evidence:
-            affected_concepts.update(_normalize_terms(
-                entry.get("concepts"), fallback_text=f"{entry.get('title', '')} {entry.get('excerpt', '')}", limit=6,
-            ))
-        affected_topics = {identity["topic_branch"], *affected, *(entry.get("topic_branch") for entry in related_evidence)}
-        affected_ids = {entry.get("direction_id") for entry in related_evidence} - {"", None}
-        affected_types = {identity["signal_type"], *(entry.get("signal_type") for entry in related_evidence)}
-        old_sleep = state.get("sleep_learning") or {}
-        new_sleep = payload.get("sleep_learning") or {}
-        affected_concepts.update(
-            entry.get("term", key) for key, entry in (old_sleep.get("concepts") or {}).items()
-            if key not in new_sleep.get("concepts", {})
-        )
-        for key, previous in (old_sleep.get("depth") or {}).items():
-            if key not in new_sleep.get("depth", {}):
-                affected_ids.add(previous.get("direction_id") or "")
-                affected_topics.add(previous.get("domain") or previous.get("topic"))
-        if state.get("projection_version") == TASTE_PROJECTION_VERSION:
-            for field, keys in (("concept_weights", affected_concepts), ("signal_type_weights", affected_types)):
-                payload[field] = {**{key: value for key, value in state[field].items() if key not in keys},
-                                  **{key: value for key, value in payload[field].items() if key in keys}}
-            def scope_key(topic: dict[str, Any]) -> str:
-                return topic.get("direction_id") or topic["name"]
-
-            changed = {key for key in (*affected_topics, *affected_ids) if key}
-            current_topics = {scope_key(t): t for t in payload["topics"]}
-            payload["topics"] = [t for t in state["topics"] if scope_key(t) not in changed]
-            payload["topics"].extend(t for key, t in current_topics.items() if key in changed or
-                                    (t.get("direction_id") and not any(old.get("direction_id") == t["direction_id"]
-                                                                     for old in state["topics"])))
+        # 一律提交全量重放结果：改评与撤销后的画像只由「用户配置 + 手动设置 + 仍有效反馈」决定，
+        # 不在受旧评价影响的画像上做 scope 合并，避免方向 topic 残留旧值。
         direction_id = evidence.get("direction_id") or ""
         scope = evidence.get("direction_name") or ""
         topic = next((topic for topic in payload["topics"] if
@@ -912,6 +916,8 @@ class TasteModelService:
                 "last_effect": "私有资料评价仅用于本机智库分级，不外发概念",
                 "taste_skipped": True,
             }
+        if canonical_verdict(verdict, reason) == "known":
+            return {**self.current(connection=connection), "last_effect": self._format_effect("known", "", {}, "")}
 
         with (nullcontext(connection) if connection is not None else self.workspace.connection(write=True)) as db:
             state = self.current(connection=db)
@@ -961,7 +967,8 @@ class TasteModelService:
             ][:10]
             payload = {
                 **base,
-                "topics": topics[:20],
+                "topics": [*filter(lambda t: bool(t.get("direction_id")), topics),
+                           *filter(lambda t: not t.get("direction_id"), topics)][:32],
                 "concept_weights": concept_weights,
                 "signal_type_weights": type_weights,
                 "active_anchors": self._collect_active_anchors(prof),
@@ -1194,8 +1201,9 @@ class TasteModelService:
 
         # 同一文章只回放最新显式票。历史三档行仅用于兼容缺少反馈记录的文章。
         behavior = self.usage.recent_behavior_summary(days=30, public_only=True, connection=connection, as_of=now_utc)
-        evaluations = behavior["evaluations"]
-        feedbacks = behavior["feedbacks"]
+        evaluations = [entry for entry in behavior["evaluations"]
+                       if canonical_verdict(entry["rating"], entry["reason"]) != "known"]
+        feedbacks = [row for row in behavior["feedbacks"] if row["verdict"] != "known"]
         events = behavior["events"]
         eval_by_key = {entry["article_key"]: entry for entry in evaluations}
         latest = {}
@@ -1867,6 +1875,8 @@ class TasteModelService:
                 summary = f"回滚至 v{log.get('rolled_back_to', '?')}"
             elif r["source"] == "bootstrap":
                 summary = "初始画像建立"
+            elif r["source"] in (KNOWN_FEEDBACK_REVISION_SOURCE, "feedback_replay"):
+                summary = str(log.get("effect") or "")[:120]
             elif deltas:
                 summary = str(deltas[0].get("effect") or deltas[0].get("action") or "")[:120]
             out.append(

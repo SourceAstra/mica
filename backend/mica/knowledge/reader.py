@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any, Iterator
 
 from mica.knowledge.reader_prompts import prompts_for, render_system_prompt

@@ -8,7 +8,7 @@ import hashlib
 import html
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 from sqlite3 import Connection
 from typing import Any, Callable
 

@@ -36,7 +36,6 @@ from mica.api.studio import studio_routes
 from mica.api.workspace import WORKSPACE_API, workspace_routes
 from mica.channels import ChannelHub, channel_routes
 from mica.knowledge.briefing import BriefingService
-from mica.remote import PrivateTcpBridge, RemoteAccessGuard, remote_routes
 from mica.knowledge.chat import ResearchChatService
 from mica.knowledge.connectors import ConnectorStore
 from mica.knowledge.deep_intel import DeepIntelService
@@ -66,6 +65,9 @@ from mica.mcp_server import MicaMCPService
 
 ROOT = Path(__file__).resolve().parents[2]
 LOGGER = logging.getLogger(__name__)
+_LOOPBACK_IPS = frozenset({"127.0.0.1", "::1"})
+_LOOPBACK_HOSTS = _LOOPBACK_IPS | {"localhost"}
+_PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip")
 
 
 def _resolve_roots() -> tuple[Path, Path]:
@@ -83,17 +85,38 @@ def _resolve_roots() -> tuple[Path, Path]:
     return data_root, frontend_dir
 
 
+def _local_request_error(request: Request) -> tuple[int, str] | None:
+    raw_host = request.headers.get("host", "")
+    host = raw_host.strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        host = host[1:end] if end != -1 else ""
+    else:
+        host = host.partition(":")[0]
+    if host not in _LOOPBACK_HOSTS:
+        return 400, "Invalid host header"
+    if any(header in request.headers for header in _PROXY_HEADERS):
+        return 403, "此工作区禁止代理转发请求"
+    if request.client is None or request.client.host not in _LOOPBACK_IPS:
+        return 403, "此工作区只允许本机访问"
+
+    if request.url.path.startswith("/api/"):
+        origin = request.headers.get("origin")
+        if (origin is not None and origin not in (f"http://{raw_host}", f"https://{raw_host}")) or (
+            request.headers.get("sec-fetch-site") == "cross-site"
+        ):
+            return 403, "此请求需要来自当前工作区"
+    return None
+
+
 class LocalWorkspaceAccess(BaseHTTPMiddleware):
     async def dispatch(
         self, request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
-        workspace = getattr(request.app.state, "workspace", None)
-        if workspace is not None:
-            blocked = await run_in_threadpool(RemoteAccessGuard.check_request, workspace, request)
-            if blocked is not None:
-                return JSONResponse(
-                    {"ok": False, "error": blocked[1]}, status_code=blocked[0]
-                )
+        blocked = _local_request_error(request)
+        if blocked is not None:
+            status_code, error = blocked
+            return JSONResponse({"ok": False, "error": error}, status_code=status_code)
 
         path = request.url.path
         is_api = path.startswith("/api/")
@@ -331,14 +354,9 @@ def create_app() -> Starlette:
         app.state.mcp = mcp
         app.state.upload_slot = asyncio.Semaphore(1)
 
-        local_port = int(os.environ.get("MICA_PORT", "8961") or "8961")
-        app.state.main_loop = asyncio.get_running_loop()
-        remote_bridge = PrivateTcpBridge(store, local_port=local_port)
         channel_hub = ChannelHub(app.state)
         await run_in_threadpool(channel_hub.open)
-        app.state.remote_bridge = remote_bridge
         app.state.channel_hub = channel_hub
-        await remote_bridge.start()
         channel_hub.start()
 
         app.state.worker_schedule_changed = asyncio.Event()
@@ -362,7 +380,6 @@ def create_app() -> Starlette:
         finally:
             runlog.log("BOOT", "mica", "down", note="服务已停止")
             await run_in_threadpool(channel_hub.stop)
-            await remote_bridge.stop()
             for scheduler in schedulers:
                 scheduler.cancel()
             with suppress(asyncio.CancelledError):
@@ -385,7 +402,6 @@ def create_app() -> Starlette:
         *pack_routes(),
         *storage_routes(),
         *mcp_routes(),
-        *remote_routes(),
         *channel_routes(),
     ]
     if (frontend_dir / "index.html").is_file():

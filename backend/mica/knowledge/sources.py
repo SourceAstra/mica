@@ -15,7 +15,8 @@ import xml.etree.ElementTree as ET
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Any, Callable, Protocol, runtime_checkable
 from urllib.parse import parse_qs, parse_qsl, urlencode, quote, urljoin, urlsplit, urlunsplit
@@ -322,10 +323,63 @@ def fetch_source(
 ) -> list[dict[str, str | None]]:
     rules = normalize_web_list(web_list, adapter_name)
     if rules is None:
-        return adapter.fetch(url)
-    if not isinstance(adapter, WebListAdapter):
+        entries = adapter.fetch(url)
+    elif not isinstance(adapter, WebListAdapter):
         raise WorkspaceError("当前采集器不支持 web_list 列表规则", 422)
-    return adapter.fetch_list(url, rules)
+    else:
+        entries = adapter.fetch_list(url, rules)
+    return _apply_time_window(entries)
+
+
+def _window_cutoff() -> date | None:
+    """当前采集源的文章时间窗下限（发表日期早于该日即丢弃），未设置为 None。"""
+    days = (_COLLECTION_OPTIONS.get() or {}).get("max_age_days")
+    try:
+        days = int(days)
+    except (TypeError, ValueError):
+        return None
+    return datetime.now(timezone.utc).date() - timedelta(days=days) if days > 0 else None
+
+
+def _entry_date(value: object) -> date | None:
+    raw = str(value or "").strip()[:40]
+    if not raw:
+        return None
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw[:10]):
+            return date.fromisoformat(raw[:10])
+        if re.fullmatch(r"\d{4}-\d{2}", raw[:7]):  # 月精度（OpenAlex 卷期）
+            return date.fromisoformat(raw[:7] + "-01")
+        if re.fullmatch(r"\d{4}", raw[:4]):  # 仅年份（OpenAlex publication_year）
+            return date.fromisoformat(raw[:4] + "-01-01")
+        return parsedate_to_datetime(raw).date()  # RSS 常见的 RFC 822 pubDate
+    except (TypeError, ValueError):
+        return None
+
+
+def _apply_time_window(entries: list[dict[str, str | None]]) -> list[dict[str, str | None]]:
+    """条目层时间窗过滤：无日期条目保留（无法判定），其余早于窗口下限即丢弃。"""
+    cutoff = _window_cutoff()
+    if cutoff is None:
+        return entries
+    return [
+        entry for entry in entries
+        if (parsed := _entry_date(entry.get("publication_date") or entry.get("published_at"))) is None
+        or parsed >= cutoff
+    ]
+
+
+def _normalize_max_age(value: Any) -> int | None:
+    """文章时间窗（天）；空值=不限，合法范围 1–3650。"""
+    if value in (None, "", 0, "0"):
+        return None
+    try:
+        days = int(value)
+    except (TypeError, ValueError) as exc:
+        raise WorkspaceError("文章时间窗须为天数", 422) from exc
+    if not 1 <= days <= 3650:
+        raise WorkspaceError("文章时间窗须为1至3650天", 422)
+    return days
 
 
 class _BoundedTree(ET.TreeBuilder):
@@ -744,12 +798,14 @@ class OpenAlexAdapter:
     @staticmethod
     def _normalize_query_url(url: str, per_page: int) -> str:
         raw = (url or "").strip()
+        cutoff = _window_cutoff()
+        date_filter = f",from_publication_date:{cutoff.isoformat()}" if cutoff else ""
         if "api.openalex.org/works" not in raw:
             return (
                 "https://api.openalex.org/works?"
                 + urlencode({
                     "search": raw,
-                    "filter": "is_paratext:false",
+                    "filter": f"is_paratext:false{date_filter}",
                     "sort": "publication_date:desc",
                     "per-page": str(per_page),
                 })
@@ -765,9 +821,11 @@ class OpenAlexAdapter:
                 saw_filter = True
                 if "is_paratext:" not in v:
                     v = f"{v},is_paratext:false" if v else "is_paratext:false"
+                if date_filter and "from_publication_date" not in v:
+                    v = f"{v}{date_filter}"
             updated.append((k, v))
         if not saw_filter:
-            updated.append(("filter", "is_paratext:false"))
+            updated.append(("filter", f"is_paratext:false{date_filter}"))
         if not has_sort:
             updated.append(("sort", "publication_date:desc"))
         if not has_per_page:
@@ -851,9 +909,15 @@ def fetch_pubmed_eutils(query: str, max_results: int = 12) -> list[dict[str, str
     if not q:
         return []
     limit = max(1, min(int(max_results), 25))
+    cutoff = _window_cutoff()
+    window_args = (
+        {"datetype": "pdat", "mindate": cutoff.isoformat(),
+         "maxdate": datetime.now(timezone.utc).date().isoformat()}
+        if cutoff else {}
+    )
     search_url = (
         "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?"
-        + urlencode({"db": "pubmed", "retmode": "json", "sort": "pub+date", "retmax": str(limit), "term": q})
+        + urlencode({"db": "pubmed", "retmode": "json", "sort": "pub+date", "retmax": str(limit), "term": q, **window_args})
     )
     body, _ = _https_get(search_url, "application/json", deadline_seconds=12, check_dns=True)
     data = json.loads(body.decode("utf-8", errors="replace"))
@@ -1184,6 +1248,7 @@ class SourceStore:
         result["tier"] = str(cfg.get("tier") or "")
         result["source_kind"] = str(cfg.get("source_kind") or "")
         result["origin"] = str(cfg.get("origin") or "")
+        result["max_age_days"] = cfg.get("max_age_days")
         result["entry_count"] = db.execute(
             "SELECT COUNT(*) FROM feed_candidates WHERE source_id=?", (row["id"],)
         ).fetchone()[0]
@@ -1232,6 +1297,7 @@ class SourceStore:
         source_kind: str = "",
         origin: str = "",
         web_list: Any = None,
+        max_age_days: Any = None,
         connection: Any = None,
     ) -> dict[str, Any]:
         if (
@@ -1256,6 +1322,7 @@ class SourceStore:
         elif is_licensed_api_url(url):
             raise WorkspaceError("授权数据库请在知识源设置的「专业数据库」入口登记", 422)
         cleaned_kws = self._clean_keywords(keywords)
+        window = _normalize_max_age(max_age_days)
         with (nullcontext(connection) if connection is not None else self.workspace.connection(write=True)) as db:
             if startup_revision:
                 job = self._startup(db, startup_revision, url)
@@ -1289,6 +1356,8 @@ class SourceStore:
                 cfg["web_list"] = rules
             if profile_query:
                 cfg["profile_query"] = True
+            if window:
+                cfg["max_age_days"] = window
             proposed = db.execute(
                 "SELECT proposal_json FROM discovery_source_decisions WHERE url=? AND state='proposed'", (url,),
             ).fetchone()
@@ -1416,6 +1485,7 @@ class SourceStore:
         interval_hours: int,
         keywords: Any = None,
         web_list: Any = _UNCHANGED,
+        max_age_days: Any = _UNCHANGED,
     ) -> dict[str, Any]:
         if not title.strip() or not domain.strip() or max(len(title), len(domain)) > 500:
             raise WorkspaceError("来源标题与领域无效", 422)
@@ -1447,6 +1517,11 @@ class SourceStore:
                 db.execute("UPDATE feed_sources SET lease_token=NULL,lease_until=NULL WHERE id=?", (source_id,))
             if keywords is not None:
                 cfg["keywords"] = self._clean_keywords(keywords)
+            if max_age_days is not _UNCHANGED:
+                if (window := _normalize_max_age(max_age_days)):
+                    cfg["max_age_days"] = window
+                else:
+                    cfg.pop("max_age_days", None)
             next_run = None if rules_changed else row["next_run_at"]
             if next_run and row["last_run_at"] and interval_hours != row["interval_hours"]:
                 next_run = _next_collection(row["last_run_at"], interval_hours, row["failures"], read_stage_limits(db, "collection"))
@@ -1791,7 +1866,11 @@ class SourceStore:
         adapter = self._adapters.get(adapter_name, self._adapters["rss"])
         failure, entries = None, []
         collect_t0 = time.monotonic()
-        options_token = _COLLECTION_OPTIONS.set({**limits, "deadline": time.monotonic() + limits["http_total_timeout_seconds"]})
+        options_token = _COLLECTION_OPTIONS.set({
+            **limits,
+            "deadline": time.monotonic() + limits["http_total_timeout_seconds"],
+            "max_age_days": source_config.get("max_age_days"),
+        })
         try:
             with self._keep_collection_lease(source_id, token):
                 if credentials is not None and isinstance(adapter, LicensedAdapter):
@@ -2203,17 +2282,3 @@ class WatchTargetStore:
             )
             row = db.execute("SELECT * FROM watch_targets WHERE id=?", (watch_id,)).fetchone()
         return dict(row) | {"urgent": bool(row["urgent"]), "active": bool(row["active"])}
-
-    def match_for_entry(self, entry: dict[str, Any]) -> list[dict[str, Any]]:
-        title = str(entry.get("title") or "").lower()
-        domain = str(entry.get("domain") or "")
-        family = str(entry.get("source_family_id") or "").lower()
-        with self.workspace.connection() as db:
-            rows = db.execute("SELECT * FROM watch_targets WHERE active=1").fetchall()
-        matched = []
-        for r in rows:
-            if r["domain"] == domain and (
-                r["title"].lower() in title or (r["url"] and r["url"].lower() in family)
-            ):
-                matched.append(dict(r) | {"urgent": bool(r["urgent"]), "active": True})
-        return matched

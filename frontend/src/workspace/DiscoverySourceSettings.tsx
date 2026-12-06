@@ -24,10 +24,12 @@ type SourceDraft = {
   web_list?: FeedSource["web_list"];
   tier?: FeedSource["tier"];
   source_kind?: FeedSource["source_kind"];
+  max_age_days?: number | null;
 };
 
 const newSource = (domains: string[]): SourceDraft => ({
   title: "", url: "", domain: domains[0] || "未分类", adapter: "auto", interval_hours: 24, keywords: "",
+  max_age_days: 90,
 });
 
 export function DiscoverySourceSettings({ domains, onChanged }: { domains: string[]; onChanged: () => void }) {
@@ -737,6 +739,20 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
               <input value={draft.keywords} onChange={(e) => setDraft({ ...draft, keywords: e.target.value })} placeholder="多个词用顿号或逗号分隔" />
               <small>标题或摘要命中任一词才收录。留空接收全部条目。</small>
             </label>
+            <label>文章时间窗（选填）
+              <select value={draft.max_age_days ?? ""} disabled={Boolean(busy)}
+                onChange={(e) => setDraft({ ...draft, max_age_days: e.target.value === "" ? null : Number(e.target.value) })}>
+                <option value="">不限（接收全部发表日期）</option>
+                <option value="1">仅最近 24 小时</option>
+                <option value="3">仅最近 3 天</option>
+                <option value="7">仅最近 7 天</option>
+                <option value="14">仅最近 14 天</option>
+                <option value="30">仅最近 30 天</option>
+                <option value="90">仅最近 90 天</option>
+                <option value="365">仅最近一年</option>
+              </select>
+              <small>只收录窗口内发表的文章，无日期条目不拦截；OpenAlex、PubMed 源会把窗口直接下推给检索服务。</small>
+            </label>
             <div className="discovery-source-actions">
               <button type="submit" className="workspace-primary" disabled={Boolean(busy) || draft.adapter === "auto"}>{editing ? "保存来源" : "登记待试采"}</button>
               <button type="button" className="workspace-btn" onClick={() => setDraft(null)} disabled={Boolean(busy)}>取消</button>
@@ -853,7 +869,7 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
                 <SourceTierBadge tier={source.tier} kind={source.source_kind} />
                 <SourceValueBadge health={sourceHealthById.get(source.id)} />
               </div>
-              <p>{source.domain} · {adapterLabels[source.adapter]} · 间隔 {source.interval_hours} 小时 · {source.entry_count} 条线索</p>
+              <p>{source.domain} · {adapterLabels[source.adapter]} · 间隔 {source.interval_hours} 小时 · {source.entry_count} 条线索{source.max_age_days ? ` · 仅近 ${source.max_age_days === 1 ? "24h" : `${source.max_age_days} 天`}` : ""}</p>
               {isLicensedAdapter(source.adapter)
                 ? <p>{hasSourceKey(source) ? "已保存 Key · 试采会使用供应商额度" : "缺少 API Key · 等待配置"}</p>
                 : <p>{source.url}</p>}

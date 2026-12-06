@@ -106,7 +106,6 @@ def related_documents(
 
     title_concepts = extract_concepts(seed_title, limit=8)
     body_concepts = [c for c in extract_concepts(seed_body, limit=12) if c not in title_concepts]
-    seed_concepts = (title_concepts + body_concepts)[:14]
     seed_tokens = _title_tokens(seed_title)
     seed_norm_key = _norm_title_key(seed_title)
 

@@ -284,7 +284,7 @@ export function RemoteOpsSettings() {
                   <input
                     value={customLabel}
                     onChange={(e) => setCustomLabel(e.target.value)}
-                    placeholder="如 EasyTier 组网"
+                    placeholder="如 Ollama 本地模型"
                   />
                 </label>
                 <label>
@@ -292,7 +292,7 @@ export function RemoteOpsSettings() {
                   <input
                     value={customUnit}
                     onChange={(e) => setCustomUnit(e.target.value)}
-                    placeholder="如 system:easytier.service 或 user:mica.service"
+                    placeholder="如 system:ollama.service 或 user:mica.service"
                   />
                 </label>
               </div>

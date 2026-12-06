@@ -41,22 +41,6 @@ class VerificationGate:
                 "CREATE INDEX IF NOT EXISTS verification_target ON verification_results(target_type, target_id, created_at DESC)"
             )
 
-    @staticmethod
-    def check_outbound_privacy(
-        *,
-        has_local_only: bool,
-        target_is_private_boundary: bool,
-        action: str,
-    ) -> dict[str, Any]:
-        """P01 硬阻断：`local_only` 与私有约束严禁出站至未经授权外部目的地。"""
-        if has_local_only and not target_is_private_boundary:
-            return {
-                "allowed": False,
-                "status": "FAIL",
-                "reason": f"存在 local_only 私有资料或约束，禁止直接用于{action}；无私有执行边界模型时须安全降级或独立基于公开证据生成。",
-            }
-        return {"allowed": True, "status": "PASS", "reason": "满足出站隐私边界"}
-
     def evaluate(
         self,
         *,

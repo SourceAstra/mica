@@ -9,16 +9,13 @@ import hashlib
 import hmac
 import html
 import json
-import os
 import secrets
 import smtplib
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
-from pathlib import Path
 from typing import Any, Callable
 
-from mica.remote import public_base_url
 from mica.knowledge.sources import public_url
 from mica.knowledge.usage import ARTICLE_VERDICTS, canonical_verdict
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
@@ -380,18 +377,18 @@ class DeliveryStore:
     def _render_payload(self, item: dict[str, Any], channel: dict[str, Any]) -> tuple[str, str]:
         """P01 受限通知去敏：local_only 严禁向第三方渠道发送敏感标题、摘要或私人相关性。"""
         words = workspace_words(self.workspace)
-        base_url = public_base_url(self.workspace)
+        library_url = "http://127.0.0.1:8961/#library"
         is_external = channel["adapter"] in ("webhook", "smtp")
         if bool(item["is_restricted"]) and is_external:
             title = "Mica " + words["change"]
-            body = f"{words['scope_local']} ({item['tier']} / {item['rule_id']})\n{base_url}/#library"
+            body = f"{words['scope_local']} ({item['tier']} / {item['rule_id']})\n{library_url}"
             return title, body
 
         title = f"[{item['tier']} · {item['rule_id']}] {item['title']}"
         lines = [item["summary"]]
         if item.get("gap_hint"):
             lines.append(f"{words['context']}: {item['gap_hint']}")
-        lines.append(f"{base_url}/#library")
+        lines.append(library_url)
         return title, "\n".join(lines)
 
     def _send_to_channel(

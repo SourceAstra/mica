@@ -8,7 +8,6 @@ import re
 from sqlite3 import Connection
 from typing import Any, Callable, Literal
 
-from urllib.parse import quote
 
 from .domain_policy import policy_for
 from .cancellation import check_cancelled

@@ -567,9 +567,13 @@
 }
 
 .v5-fb-seg.picked {
-  background: var(--v5-mica-soft);
-  color: var(--v5-mica-strong);
+  background: var(--v5-info);
+  color: #0d2b33;
   font-weight: 600;
+}
+
+.theme-light .v5-fb-seg.picked {
+  color: #ffffff;
 }
 
 .v5-fb-seg.high.picked {

@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterator
 
 from .domain_policy import single_policy_domain
 from .output_language import read_value as read_output_language, workspace_words, template_words, PROFILE_LABELS
-from .material_briefs import BRIEF_COLUMNS, ITEMS as MATERIAL_ITEMS, MATERIAL_TABLE, item_view
+from .material_briefs import BRIEF_COLUMNS, ITEMS as MATERIAL_ITEMS, MATERIAL_TABLE
 from . import material_catalog as catalog
 from . import versiondiff
 from ..platform_compat import file_lock, sync_dir
@@ -734,6 +734,68 @@ class WorkspaceStore:
                 db.execute("UPDATE knowledge_revisions SET metadata=? WHERE revision_id=?",
                            (_json(page_meta), page["revision_id"]))
         return meta
+
+    def rename_library_topic(self, topic: str, *, new_topic: str) -> dict[str, Any]:
+        """整专题重命名：改写条目主专题/标签与检索索引，独立知识页一并跟进。"""
+        old = (topic or "").strip()
+        if not old:
+            raise WorkspaceError("原专题名不能为空", 422)
+        new = self.clean_topics([new_topic])[0]
+        if new == old:
+            return {"topic": old, "new_topic": new, "items": 0, "skipped_items": 0, "pages": 0}
+        renamed_items: set[str] = set()
+        skipped = 0
+        pages = 0
+        with self.connection(write=True) as db:
+            item_rows = db.execute(
+                """SELECT i.id AS item_id, ir.metadata AS metadata FROM items i
+                   JOIN item_revisions ir ON ir.revision_id=i.revision_id
+                   WHERE i.domain=? OR EXISTS (
+                       SELECT 1 FROM item_topics it WHERE it.item_id=i.id AND it.topic=?)""",
+                (old, old),
+            ).fetchall()
+            for row in item_rows:
+                meta = json.loads(row["metadata"])
+                topics = [new if t == old else t for t in (meta.get("topics") or [meta.get("domain") or old])]
+                if new not in topics:
+                    topics.append(new)  # 仅以标签挂在旧专题上的条目也要跟进新名
+                try:
+                    self._imported_item(db, row["item_id"], topics)
+                except WorkspaceError as exc:
+                    if exc.status != 409:
+                        raise
+                    skipped += 1  # 目标专题下已有相同原文，保留在原专题
+                    continue
+                renamed_items.add(row["item_id"])
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"knowledge_pages", "knowledge_revisions"} <= tables:
+                page_rows = []
+            else:
+                page_rows = db.execute(
+                    """SELECT kp.id AS page_id, kp.revision_id AS revision_id, kr.metadata AS metadata
+                       FROM knowledge_pages kp JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id
+                       WHERE kp.domain=? OR kr.metadata LIKE ?""",
+                    (old, f'%"{old}"%'),
+                ).fetchall()
+            ts = _now()
+            for row in page_rows:
+                entry = json.loads(row["metadata"])
+                if str(entry.get("source_item_id") or "") in renamed_items:
+                    continue  # 已随条目一起改写
+                if entry.get("domain") != old and old not in (entry.get("topics") or []):
+                    continue  # LIKE 预筛的误报
+                entry["topics"] = [new if t == old else t for t in (entry.get("topics") or [entry.get("domain") or old])]
+                if entry.get("domain") == old:
+                    entry["domain"] = new
+                entry["updated_at"] = ts
+                entry.pop("seq", None)
+                db.execute("UPDATE knowledge_pages SET domain=? WHERE id=? AND domain=?", (new, row["page_id"], old))
+                db.execute(
+                    "UPDATE knowledge_revisions SET metadata=? WHERE revision_id=?",
+                    (_json(entry), row["revision_id"]),
+                )
+                pages += 1
+        return {"topic": old, "new_topic": new, "items": len(renamed_items), "skipped_items": skipped, "pages": pages}
 
     def list_library_topics(self) -> list[str]:
         with self.connection() as db:
@@ -1524,9 +1586,6 @@ class WorkspaceStore:
             "owner": "user_owned",
         }
 
-    def workspace_write_conn(self):
-        return self.connection(write=True)
-
     def update_note(
         self,
         note_id: str,
@@ -1673,25 +1732,6 @@ class WorkspaceStore:
                         }
                     )
         return rows
-
-    def diff_output_revisions(
-        self, output_id: str, *, from_revision_id: str, to_revision_id: str
-    ) -> list[dict[str, Any]]:
-        with self.connection() as db:
-            self._output(db, output_id)
-            r1 = db.execute(
-                "SELECT body_hash FROM output_revisions WHERE output_id=? AND revision_id=?",
-                (output_id, from_revision_id),
-            ).fetchone()
-            r2 = db.execute(
-                "SELECT body_hash FROM output_revisions WHERE output_id=? AND revision_id=?",
-                (output_id, to_revision_id),
-            ).fetchone()
-            if r1 is None or r2 is None:
-                raise WorkspaceError("对比版本不存在", 404)
-        a_text = self.read_object(r1["body_hash"]).decode("utf-8")
-        b_text = self.read_object(r2["body_hash"]).decode("utf-8")
-        return self._line_diff_rows(a_text, b_text)
 
     def diff_output_revisions_structured(
         self, output_id: str, *, from_revision_id: str, to_revision_id: str

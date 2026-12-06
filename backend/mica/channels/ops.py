@@ -18,18 +18,13 @@ from typing import Any
 
 from mica.knowledge import runlog
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
-from mica.remote import clean_service_unit, get_remote_access_config, run_service_action
 
 LOGGER = logging.getLogger(__name__)
 
 OPS_POLICY_KEY = "im_ops_policy"
-DEFAULT_OPS_POLICY: dict[str, Any] = {
-    "enabled": False,
-    "allow_reboot": False,
-    "services": [],
-}
 
 _SVC_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+_SERVICE_UNIT_RE = re.compile(r"(?:(user|system):)?([a-zA-Z0-9_.@-]{1,80})")
 _SECRET_REDACT_RE = re.compile(
     r"(Bearer\s+[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{8,}|(token|secret|password|api_key)\s*[:=]\s*\S+)",
     re.I,
@@ -40,7 +35,6 @@ _KNOWN_SERVICE_LABELS: dict[str, str] = {
     "rustdesk": "RustDesk 远程桌面",
     "todesk": "ToDesk 远程桌面",
     "sunloginclient": "向日葵远程桌面",
-    "easytier": "EasyTier 私有组网",
     "tailscaled": "Tailscale 组网",
     "zerotier-one": "ZeroTier 组网",
     "ollama": "Ollama 本地模型",
@@ -142,6 +136,54 @@ _SYSTEM_NOISE_PREFIXES = (
     "ua-",
     "ubuntu-advantage",
 )
+
+
+def clean_service_unit(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if text and not _SERVICE_UNIT_RE.fullmatch(text):
+        raise WorkspaceError(
+            "systemd 服务名格式无效（仅支持可选前缀 user:/system: 与字母数字、._@-）：" + text[:40],
+            422,
+        )
+    return text
+
+
+def run_service_action(spec: str, action: str) -> tuple[bool, str]:
+    """以固定 argv 调度已登记的 systemd 服务。"""
+    if action not in ("start", "restart", "stop", "is-active"):
+        return False, "不支持的服务操作"
+    match = _SERVICE_UNIT_RE.fullmatch(str(spec or "").strip())
+    if match is None:
+        return False, "未配置有效的 systemd 服务名"
+    scope, unit = match.group(1) or "user", match.group(2)
+    if not sys.platform.startswith("linux"):
+        return False, "当前系统不支持 systemd 服务联动"
+
+    argv = (
+        ["systemctl", "--user", action, unit]
+        if scope == "user"
+        else ["systemctl", action, unit]
+    )
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=10, check=False)
+        out = (proc.stdout or proc.stderr or "").strip()
+        if proc.returncode != 0 and scope == "system" and action != "is-active":
+            low = out.lower()
+            if "interactive" in low or "permission" in low or "denied" in low or "access" in low:
+                proc2 = subprocess.run(
+                    ["sudo", "-n", "systemctl", action, unit],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                out2 = (proc2.stdout or proc2.stderr or "").strip()
+                if proc2.returncode == 0:
+                    return True, out2 or "ok"
+                return False, out2 or out or f"exit={proc2.returncode}"
+        return proc.returncode == 0, out or ("ok" if proc.returncode == 0 else f"exit={proc.returncode}")
+    except Exception as exc:
+        return False, str(exc)
 
 
 def _unit_stem(unit_spec: str) -> str:
@@ -499,15 +541,6 @@ def collect_health_report(app_state: Any, hub: Any) -> str:
         bad_sources = db.execute("SELECT COUNT(*) FROM feed_sources WHERE failures>0").fetchone()[0]
     inbox_cnt = len(app_state.inbox.list_items(limit=20).get("items") or [])
 
-    rstatus = (
-        app_state.remote_bridge.status()
-        if hasattr(app_state, "remote_bridge")
-        else get_remote_access_config(ws)
-    )
-    remote_txt = f"{rstatus.get('state', 'disabled')}"
-    if rstatus.get("service_unit"):
-        remote_txt += f" · 服务 {rstatus['service_unit']}={rstatus.get('service_state') or '-'}"
-
     chan_bits = []
     for d in hub.list_channels():
         m, c, s = d["manifest"], d["config"], d["status"]
@@ -521,7 +554,7 @@ def collect_health_report(app_state: Any, hub: Any) -> str:
         f"• Mica 进程：已运行 {uptime_txt} | 数据库 {db_mb:.1f} MB",
         f"• 模型与预算：主模型 `{model_txt}` | 今日模型调用 {usage_today.get('model', 0)}/{limits.get('model', '-')}",
         f"• 数据管线：异常信源 {bad_sources} 个 | 待审收件箱 {inbox_cnt} 项",
-        f"• 网络与通道：远程={remote_txt} | IM={('，'.join(chan_bits) or '-')}",
+        f"• IM 通道：{('，'.join(chan_bits) or '-')}",
     ]
 
     ops_cfg = get_ops_policy(ws)
@@ -623,9 +656,6 @@ def find_registered_service(workspace: WorkspaceStore, name_or_text: str) -> dic
     for svc in ops_cfg["services"]:
         if svc["name"].lower() in low or svc["label"].lower() in low:
             return svc
-    rcfg = get_remote_access_config(workspace)
-    if rcfg.get("service_unit") and any(k in low for k in ("easytier", "远程", "组网")):
-        return {"name": "easytier", "label": "EasyTier 组网", "unit": str(rcfg["service_unit"])}
     return None
 
 

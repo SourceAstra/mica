@@ -45,7 +45,12 @@ from mica.knowledge.settings import SettingsStore
 from mica.knowledge.sleep_review import SleepReview
 from mica.knowledge.sources import DomainBranchStore, SourceStore
 from mica.knowledge.studio import StudioStore
-from mica.knowledge.taste import TasteModelService, extract_concepts, normalize_concept
+from mica.knowledge.taste import (
+    DIRECTION_TOPIC_BASELINE_AFFINITY,
+    TasteModelService,
+    extract_concepts,
+    normalize_concept,
+)
 from mica.knowledge.usage import UsageStore, canonical_article_key
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 from mica.mcp_server import MicaMCPService
@@ -1923,3 +1928,188 @@ def test_signal_depth_feedback_preserves_value_before_and_after_replay(tmp_path:
         assert state["signal_type_weights"]["benchmark"]["pos"] == pytest.approx(0.4)
         assert state["signal_type_weights"]["benchmark"]["neg"] == pytest.approx(0.0)
         assert state["topics"][0]["depth_floor"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("domain", ["交换芯片技术", "AI 工程学"])
+def test_known_is_an_article_fact_across_ranking_and_sleep(tmp_path: Path, domain: str) -> None:
+    env = _make_env(tmp_path)
+    snap = _activate_profile(env, domains=[domain], depth="overview")
+    profile = {**snap["active"]["profile"], "discovery_directions": [
+        {"id": "shared-focus", "domain": domain, "name": "Shared benchmark", "terms": ["benchmark"]},
+    ]}
+    draft = env.profiles.save(profile=profile, revision_id=snap["active"]["revision_id"])["draft"]
+    reviewed = env.profiles.review(revision_id=draft["revision_id"])["draft"]
+    env.profiles.activate(revision_id=reviewed["revision_id"])
+    source = env.sources.add(title="Benchmarks", domain=domain, url="https://example.org/rss", adapter="rss")
+
+    def seed(title: str, slug: str, claim: str, result: str, *, key: str, delta: str, commentary: str = "") -> str:
+        excerpt = f"{claim} {result} {commentary}".strip()
+        candidate = _seed_candidate(env, source_id=source["id"], title=title, url=f"https://example.org/{slug}",
+                                    excerpt=excerpt, domain=domain, concepts=["benchmark"], cluster_key=key)
+        with env.workspace.connection(write=True) as db:
+            db.execute("""UPDATE discovery_screenings SET brief_json=json_set(brief_json,
+                '$.core_claim_evidence',?,'$.core_result_evidence',?,'$.knowledge_delta',?),
+                score_json=json_set(score_json,'$.knowledge_delta',?) WHERE candidate_id=?""",
+                       (claim, result, delta, delta, candidate))
+        return candidate
+
+    claim = "The benchmark schedules requests using the previous generation's fixed controller."
+    result = "A side-by-side baseline shows queue latency of 64 ms on the older hardware."
+    old = seed("Benchmark for the fixed controller", "old", claim, result, key="fixed-controller", delta="routine")
+    repeat = seed("Earlier evaluation reproduced in a digest", "reprint", claim, result,
+                  key="previous-findings", delta="routine", commentary="This excerpt summarizes the published finding.")
+    new = seed("New benchmark for the fixed controller", "new", claim,
+               "The new accelerator comparison measured 37 ms under concurrent bursts.",
+               key="fixed-controller", delta="data_update")
+    counter = seed("Benchmark under adversarial bursts", "counter", "The benchmark invalidates the fixed controller for burst traffic.",
+                   "Observed tail latency increased to 89 ms after switching controllers.",
+                   key="fixed-controller", delta="counter_evidence")
+    updated = seed("Updated benchmark of the controller", "old?utm_source=version", claim,
+                   "Under sparse workloads on different silicon, the controller reached 52 ms.",
+                   key="fixed-controller", delta="data_update")
+    env.taste.rate_article("candidate", old, verdict="useful")
+    day = env.briefing._local_day()
+
+    def scores() -> dict[str, float]:
+        env.briefing._refresh_local_ranking(day, create=True)
+        with env.workspace.connection() as db:
+            return dict(db.execute("""SELECT m.candidate_id,s.score FROM signal_cluster_members m
+                JOIN signal_clusters s ON s.id=m.cluster_id WHERE s.day=? AND m.is_primary=1""", (day,)))
+
+    def projection() -> tuple[Any, ...]:
+        state = env.taste.current()
+        return tuple(state[key] for key in ("topics", "concept_weights", "signal_type_weights", "source_signals"))
+
+    before, original = scores(), projection()
+    screening_revision = env.taste.current()["revision"]
+    marked = env.taste.rate_article("candidate", old, verdict="known")
+    assert marked["evaluation"]["verdict"] == "known"
+    assert not marked["evaluation"]["taste_applied"]
+    repeat_mark = env.taste.rate_article("candidate", old, verdict="known")
+    assert repeat_mark["taste_revision"] == marked["taste_revision"]
+    after = scores()
+    assert after[old] < before[old] and after[repeat] < before[repeat]
+    assert all(after[candidate] == before[candidate] for candidate in (new, counter, updated))
+    assert projection() == original
+    with env.workspace.connection() as db:
+        assert env.discovery._screening_preferences_current(db, None, screening_revision, None)
+
+    with env.workspace.connection(write=True) as db:
+        db.execute("""UPDATE taste_models SET payload_json=json_set(payload_json,
+            '$.projection_version',2,'$.topics[0].depth_floor',3.5) WHERE is_active=1""")
+    env.taste.open()
+    assert scores() == after
+    assert projection() == original
+
+    now = datetime.now(timezone.utc)
+    window_start = (now - timedelta(hours=1)).isoformat()
+    env.sleep_review.run(day=day, start=window_start, cutoff=now.isoformat(), use_model=False)
+    assert scores() == after
+    assert projection() == original
+    restored = env.taste.restore_article("candidate", old)
+    assert restored["evaluation"]["verdict"] == "useful"
+    assert scores() == before
+    assert projection() == original
+
+
+_VOLATILE_PROJECTION_KEYS = frozenset({"computed_at", "revision", "recent_deltas", "updated_at", "at"})
+
+
+def _stable_projection(state: dict[str, Any]) -> Any:
+    """去掉易变字段并四舍五入浮点后的画像投影，用于跨环境比较。"""
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: clean(item) for key, item in sorted(value.items()) if key not in _VOLATILE_PROJECTION_KEYS}
+        if isinstance(value, list):
+            return sorted(json.dumps(clean(item), ensure_ascii=False) for item in value)
+        if isinstance(value, float):
+            return round(value, 4)
+        return value
+
+    return clean({key: state.get(key) for key in ("topics", "concept_weights", "signal_type_weights", "source_signals")})
+
+
+def _briefing_scores(env: SimpleNamespace) -> dict[str, float]:
+    day = env.briefing._local_day()
+    env.briefing._refresh_local_ranking(day, create=True)
+    with env.workspace.connection() as db:
+        return dict(db.execute("""SELECT c.url,s.score FROM signal_cluster_members m
+            JOIN signal_clusters s ON s.id=m.cluster_id
+            JOIN feed_candidates c ON c.id=m.candidate_id
+            WHERE s.day=? AND m.is_primary=1""", (day,)))
+
+
+def _make_eval_env(root: Path, domain: str) -> tuple[SimpleNamespace, str, str]:
+    root.mkdir(parents=True, exist_ok=True)
+    env = _make_env(root)
+    snap = _activate_profile(env, domains=[domain], depth="overview")
+    profile = {**snap["active"]["profile"], "discovery_directions": [
+        {"id": "shared-focus", "domain": domain, "name": "Shared benchmark", "terms": ["benchmark"]},
+    ]}
+    draft = env.profiles.save(profile=profile, revision_id=snap["active"]["revision_id"])["draft"]
+    reviewed = env.profiles.review(revision_id=draft["revision_id"])["draft"]
+    env.profiles.activate(revision_id=reviewed["revision_id"])
+    source = env.sources.add(title="Benchmarks", domain=domain, url="https://example.org/rss", adapter="rss")
+    focused = _seed_candidate(env, source_id=source["id"], title="Benchmark for the shared focus",
+                              url="https://example.org/focused",
+                              excerpt="The benchmark measures tail latency of the shared controller under bursts.",
+                              domain=domain, concepts=["benchmark"], cluster_key="focused")
+    off = _seed_candidate(env, source_id=source["id"], title="Unrelated engineering note",
+                          url="https://example.org/off",
+                          excerpt="A general note about developer tooling and editor configurations.",
+                          domain=domain, concepts=["tooling"], cluster_key="off")
+    return env, focused, off
+
+
+@pytest.mark.parametrize("final_verdict,first_verdict", [("high_value", "useful"), ("irrelevant", "useful")])
+@pytest.mark.parametrize("domain", ["交换芯片技术", "AI 工程学"])
+def test_change_verdict_matches_direct_path(
+    tmp_path: Path, domain: str, final_verdict: str, first_verdict: str,
+) -> None:
+    direct_env, direct_focus, direct_off = _make_eval_env(tmp_path / "direct", domain)
+    changed_env, changed_focus, changed_off = _make_eval_env(tmp_path / "changed", domain)
+
+    direct_env.taste.rate_article("candidate", direct_focus, verdict=final_verdict)
+    changed_env.taste.rate_article("candidate", changed_focus, verdict=first_verdict)
+    changed_env.taste.rate_article("candidate", changed_focus, verdict=final_verdict)
+
+    assert _stable_projection(changed_env.taste.current()) == _stable_projection(direct_env.taste.current())
+    assert _briefing_scores(changed_env) == _briefing_scores(direct_env)
+
+    # 再次提交同一 verdict 不重复计入：不产生新画像版本，画像保持不变。
+    revision = changed_env.taste.current()["revision"]
+    repeat = changed_env.taste.rate_article("candidate", changed_focus, verdict=final_verdict)
+    assert repeat["taste_revision"] == revision
+    assert _stable_projection(changed_env.taste.current()) == _stable_projection(direct_env.taste.current())
+
+
+@pytest.mark.parametrize("domain", ["交换芯片技术", "AI 工程学"])
+def test_restore_returns_to_never_evaluated_baseline(tmp_path: Path, domain: str) -> None:
+    untouched_env, untouched_focus, _ = _make_eval_env(tmp_path / "untouched", domain)
+    cycled_env, cycled_focus, _ = _make_eval_env(tmp_path / "cycled", domain)
+
+    baseline = _stable_projection(untouched_env.taste.current())
+    baseline_scores = _briefing_scores(untouched_env)
+
+    cycled_env.taste.rate_article("candidate", cycled_focus, verdict="high_value")
+    assert _stable_projection(cycled_env.taste.current()) != baseline
+
+    cycled_env.taste.restore_article("candidate", cycled_focus)
+    assert _stable_projection(cycled_env.taste.current()) == baseline
+    assert _briefing_scores(cycled_env) == baseline_scores
+
+
+@pytest.mark.parametrize("domain", ["交换芯片技术", "AI 工程学"])
+def test_bootstrap_matches_empty_ledger_replay(tmp_path: Path, domain: str) -> None:
+    env, focus, _ = _make_eval_env(tmp_path, domain)
+
+    bootstrap = _stable_projection(env.taste.current())
+    direction_topics = [topic for topic in env.taste.current()["topics"] if topic.get("direction_id")]
+    assert direction_topics
+    assert all(topic["affinity"] == DIRECTION_TOPIC_BASELINE_AFFINITY for topic in direction_topics)
+
+    env.taste.rate_article("candidate", focus, verdict="useful")
+    assert _stable_projection(env.taste.current()) != bootstrap
+    env.taste.restore_article("candidate", focus)
+    assert _stable_projection(env.taste.current()) == bootstrap

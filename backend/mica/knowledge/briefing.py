@@ -29,12 +29,33 @@ from mica.knowledge.settings import DEFAULT_DOMAIN_POLICY
 from mica.knowledge.source_excerpt import candidate_page_excerpt
 from mica.knowledge.source_recommendations import parse_json_block
 from mica.knowledge.sources import SourceStore, _https_get
-from mica.knowledge.taste import TasteModelService, extract_concepts, normalize_concept
+from mica.knowledge.taste import (
+    DIRECTION_TOPIC_BASELINE_AFFINITY,
+    TasteModelService,
+    extract_concepts,
+    normalize_concept,
+)
 from mica.knowledge.usage import UsageStore, canonical_article_key
 from mica.knowledge.worker_settings import get_settings as get_worker_settings
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _evidence_text(value: Any) -> str:
+    return " ".join(str(value or "").casefold().split())
+
+
+def _bound_conclusion(brief: dict[str, Any], excerpt: str) -> tuple[str, str, frozenset[str]] | None:
+    claim = _evidence_text(brief.get("core_claim_evidence"))
+    result = _evidence_text(brief.get("core_result_evidence"))
+    if claim and result and claim in excerpt and result in excerpt:
+        return claim, result, frozenset(re.findall(r"\d+(?:[.,]\d+)*", excerpt))
+    return None
+
+
+def _contains_new_evidence(quotes: tuple[str, ...], previous_excerpt: str) -> bool:
+    return bool(previous_excerpt and any(quote not in previous_excerpt for quote in quotes))
 
 
 def _match_keyword(kw: str, text_lower: str) -> bool:
@@ -270,7 +291,7 @@ class BriefingService:
             key = _cluster_article_key(r["id"], r["candidate_id"], r["url"])
             groups.setdefault(key, []).append(r)
 
-        votes = UsageStore.fetch_evaluation_map(db, list(groups)) if has_feedback else {}
+        votes = UsageStore.fetch_evaluation_map(db, list(groups), include_known=False) if has_feedback else {}
         ts = _now()
         affected_days = set()
         dismissal_updates = []
@@ -350,31 +371,21 @@ class BriefingService:
             scanned_sources = db.execute(
                 "SELECT COUNT(*) FROM feed_sources WHERE status='active'"
             ).fetchone()[0]
-            rows = db.execute(
-                """SELECT c.id, c.source_id, c.title AS raw_title, c.url, c.excerpt, c.seen_at, c.material_revision,
+            candidate_sql = """SELECT c.id, c.source_id, c.title AS raw_title, c.url, c.excerpt, c.seen_at, c.material_revision,
                           s.title AS source_title, s.domain, s.adapter, s.config_json AS source_config_json,
                           f.brief_json, f.score_json, f.cluster_key, f.screened_at
                    FROM feed_candidates c
                    JOIN feed_sources s ON s.id=c.source_id
                    JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
                    WHERE f.decision='selected' AND c.seen_at>=? AND s.status<>'paused'
-                   ORDER BY c.seen_at DESC, c.id DESC LIMIT ?""",
-                (primary_cutoff, config["briefing_candidate_limit"]),
-            ).fetchall()
+                   ORDER BY c.seen_at DESC, c.id DESC LIMIT ?"""
+            rows = db.execute(candidate_sql, (primary_cutoff, config["briefing_candidate_limit"])).fetchall()
             effective_cutoff = primary_cutoff
             # 优先窗口无精选时回溯已整理线索，漏斗统计同步切到回溯窗口
             if not rows:
                 effective_cutoff = fallback_cutoff
                 rows = db.execute(
-                    """SELECT c.id, c.source_id, c.title AS raw_title, c.url, c.excerpt, c.seen_at, c.material_revision,
-                              s.title AS source_title, s.domain, s.adapter, s.config_json AS source_config_json,
-                              f.brief_json, f.score_json, f.cluster_key, f.screened_at
-                       FROM feed_candidates c
-                       JOIN feed_sources s ON s.id=c.source_id
-                       JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
-                       WHERE f.decision='selected' AND c.seen_at>=? AND s.status<>'paused'
-                       ORDER BY c.seen_at DESC, c.id DESC LIMIT ?""",
-                    (fallback_cutoff, config["briefing_fallback_candidate_limit"]),
+                    candidate_sql, (fallback_cutoff, config["briefing_fallback_candidate_limit"]),
                 ).fetchall()
 
             raw_candidates = db.execute(
@@ -475,13 +486,28 @@ class BriefingService:
         now_utc = datetime.now(timezone.utc)
 
         article_keys = {r["id"]: canonical_article_key(url=r["url"], target_type="candidate", target_id=r["id"]) for r in rows}
-        reading_votes = self.usage.evaluation_map_for_keys(list(article_keys.values()))
+        with self.workspace.connection() as db:
+            db.execute("BEGIN")
+            reading_votes = self.usage.fetch_evaluation_map(db, list(article_keys.values()))
+            prior_votes = self.usage.fetch_evaluation_map(
+                db, [key for key, vote in reading_votes.items() if vote["verdict"] == "known"], include_known=False,
+            )
+            known_evidence = self.usage.known_article_evidence(db)
+        known_excerpts = {
+            excerpt for evidence in known_evidence if len(excerpt := _evidence_text(evidence.get("excerpt"))) >= 80
+        }
+        known_conclusions = {
+            signature for evidence in known_evidence
+            if (signature := _bound_conclusion(evidence.get("screening") or {}, _evidence_text(evidence.get("excerpt"))))
+        }
         groups: list[dict[str, Any]] = []
-        by_key: dict[str, dict[str, Any]] = {}
-        by_url: dict[str, dict[str, Any]] = {}
+        by_key: dict[str, list[dict[str, Any]]] = {}
+        by_url: dict[str, list[dict[str, Any]]] = {}
         for r in rows:
             article_key = article_keys[r["id"]]
-            verdict = (reading_votes.get(article_key) or {}).get("verdict")
+            vote = reading_votes.get(article_key) or {}
+            verdict = vote.get("verdict")
+            preference = (prior_votes.get(article_key) or {}).get("verdict") if verdict == "known" else verdict
             prompts_cfg = domain_configs[r["domain"]]
             high_kws = [word.casefold() for word in prompts_cfg.get("high_keywords", [])]
             exclude_kws = [word.casefold() for word in prompts_cfg.get("exclude_keywords", [])]
@@ -542,6 +568,18 @@ class BriefingService:
             k_delta = str(score_meta.get("knowledge_delta") or brief.get("knowledge_delta") or "new_evidence").strip().lower()
             if k_delta not in ("new_evidence", "data_update", "counter_evidence", "routine"):
                 k_delta = "new_evidence"
+            excerpt = _evidence_text(r["excerpt"])
+            quotes = tuple(quote for field in ("core_claim_evidence", "core_result_evidence")
+                           if (quote := _evidence_text(brief.get(field))) and quote in excerpt)
+            prior = vote.get("evidence") or {}
+            same_material = (prior.get("candidate_id") == r["id"] and prior.get("material_revision") == r["material_revision"])
+            conclusion = _bound_conclusion(brief, excerpt)
+            repeat = excerpt in known_excerpts or (k_delta == "routine" and conclusion in known_conclusions)
+            same_excerpt = bool(excerpt and excerpt == _evidence_text(prior.get("excerpt")))
+            original_vote = not prior and vote.get("target_type") == "candidate" and vote.get("target_id") == r["id"]
+            already_known = (verdict == "known" and (same_material or same_excerpt or original_vote or repeat)) or (
+                not verdict and repeat
+            )
 
             raw_concepts = [
                 str(c).strip()
@@ -567,7 +605,7 @@ class BriefingService:
             item = {
                 "candidate_id": r["id"],
                 "article_key": article_key,
-                "dismissed": verdict == "irrelevant" if verdict else article_key in hist_dismissed_articles,
+                "dismissed": preference == "irrelevant" if preference else article_key in hist_dismissed_articles,
                 "source_id": r["source_id"],
                 "source_title": r["source_title"],
                 "adapter": r["adapter"],
@@ -596,38 +634,36 @@ class BriefingService:
                 "tokens": _title_tokens(title),
                 "cluster_key": ck,
                 "canon_url": canonical_signal_url(r["url"]),
+                "grounded_quotes": quotes,
+                "evidence_text": excerpt,
                 "direction_fit": direction_fit,
-                "already_known": verdict == "known",
+                "already_known": already_known,
             }
             canon_url = item["canon_url"]
-            if canon_url and canon_url in by_url:
-                by_url[canon_url]["members"].append(item)
-                continue
-            if ck in by_key:
-                by_key[ck]["members"].append(item)
-                if canon_url:
-                    by_url.setdefault(canon_url, by_key[ck])
-                continue
-            merged = None
-            for grp in groups:
-                if grp["domain"] == item["domain"] and _jaccard(grp["tokens"], item["tokens"]) >= 0.65:
-                    merged = grp
-                    break
+            def compatible(group: dict[str, Any]) -> bool:
+                first = group["members"][0]
+                return not (_contains_new_evidence(quotes, first["evidence_text"])
+                            or _contains_new_evidence(first["grounded_quotes"], excerpt))
+
+            merged = next((grp for grp in (*by_url.get(canon_url, []), *by_key.get(ck, [])) if compatible(grp)), None)
+            if merged is None:
+                merged = next((grp for grp in groups if grp["domain"] == item["domain"]
+                               and _jaccard(grp["tokens"], item["tokens"]) >= 0.65 and compatible(grp)), None)
             if merged:
                 merged["members"].append(item)
-                if canon_url:
-                    by_url.setdefault(canon_url, merged)
             else:
-                grp = {
-                    "cluster_key": ck,
+                merged = {
+                    "cluster_key": ck if ck not in by_key else f"{ck}-{r['id']}",
                     "domain": item["domain"],
                     "tokens": item["tokens"],
                     "members": [item],
                 }
-                groups.append(grp)
-                by_key[ck] = grp
-                if canon_url:
-                    by_url[canon_url] = grp
+                groups.append(merged)
+                by_key.setdefault(ck, []).append(merged)
+            if canon_url:
+                url_groups = by_url.setdefault(canon_url, [])
+                if not any(grp is merged for grp in url_groups):
+                    url_groups.append(merged)
 
         ts = _now()
         built_clusters: list[dict[str, Any]] = []
@@ -648,7 +684,8 @@ class BriefingService:
                 or topic_map.get(primary["topic"].casefold())
                 or topic_map.get(primary["domain"].casefold())
             )
-            affinity = float(topic_entry.get("affinity", 0.65)) if topic_entry else 0.55
+            # 无 topic 时的兜底必须与方向 topic 基线一致，保证「从未评价」与「评过又撤销」同分。
+            affinity = float(topic_entry.get("affinity", 0.65)) if topic_entry else DIRECTION_TOPIC_BASELINE_AFFINITY
             depth_floor = float(topic_entry.get("depth_floor", 2.0)) if topic_entry else 2.0
 
             # 因子 1：客观含金量（Quality 0.8..4.0），结合显式/隐式 depth、量化指标、权威源、跨源印证与内容丰富度
@@ -739,8 +776,8 @@ class BriefingService:
                 vault_score = 0.45
             else:
                 vault_score = 0.0
-            if primary["already_known"]:
-                vault_score -= 0.65
+            already_known = all(member["already_known"] for member in members)
+            known_penalty = 0.65 if already_known else 0.0
             if primary["knowledge_delta"] == "counter_evidence":
                 vault_score += 0.45
             elif primary["knowledge_delta"] == "data_update":
@@ -777,7 +814,8 @@ class BriefingService:
             )
 
             score = round(
-                min(9.9, max(1.0, 2.7 + quality_score + taste_score + vault_score + anchor_score + freshness_score)),
+                max(1.0, min(9.9, 2.7 + quality_score + taste_score + vault_score + anchor_score + freshness_score)
+                    - known_penalty),
                 1,
             )
 
@@ -790,6 +828,7 @@ class BriefingService:
                                   and (ref["direction_id"] == fit.direction_id if fit.direction_id else
                                        not ref["direction_id"] and set(primary["concepts"]).intersection(ref["concepts"]))][:4],
                 "vault": round(vault_score, 2),
+                "known_penalty": known_penalty,
                 "anchor": anchor_score,
                 "freshness": freshness_score,
                 "source_signal": host_signal_adj,
@@ -833,7 +872,7 @@ class BriefingService:
 
             cluster_key = grp["cluster_key"]
             prev = existing_clusters.get(cluster_key)
-            if prev and prev["dismissed"] and historical_articles.get(prev["id"]) != primary["article_key"]:
+            if prev and (prev["dismissed"] or prev["kept_item_id"]) and historical_articles.get(prev["id"]) != primary["article_key"]:
                 # 保留原文章的信号 ID，供跨日撤销以及收藏回查。
                 article_suffix = hashlib.sha256(primary["article_key"].encode()).hexdigest()[:16]
                 cluster_key = f"{cluster_key}:{article_suffix}"
@@ -859,7 +898,7 @@ class BriefingService:
                     "metrics": primary["metrics"][:3],
                     "depth": primary["depth"],
                     "relevance": round(primary["relevance"], 2),
-                    "novelty": round(min(2.0, primary["novelty"]) if primary["already_known"] else primary["novelty"], 2),
+                    "novelty": round(min(2.0, primary["novelty"]) if already_known else primary["novelty"], 2),
                     "score": score,
                     "score_breakdown": breakdown,
                     "quality_score": quality_score,

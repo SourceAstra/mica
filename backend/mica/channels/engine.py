@@ -27,7 +27,6 @@ from mica.channels.store import ChannelStore
 from mica.knowledge.discovery_papers import DiscoveryPapers, has_pdf_attachment
 from mica.knowledge.reading_reports import ReadingSource
 from mica.knowledge.workspace import WorkspaceError, _now
-from mica.remote.config import get_remote_access_config, public_base_url
 
 LOGGER = logging.getLogger(__name__)
 
@@ -172,15 +171,6 @@ class ChannelEngine:
         self._reading_lock = threading.Lock()
         self._reading_inflight: set[tuple[str, str, str]] = set()
 
-    def _remote_info(self) -> tuple[str, bool, dict[str, Any]]:
-        base_url = public_base_url(self.state.workspace)
-        remote_status = (
-            self.state.remote_bridge.status()
-            if hasattr(self.state, "remote_bridge")
-            else get_remote_access_config(self.state.workspace)
-        )
-        return base_url, bool(remote_status.get("enabled")), remote_status
-
     def _active_domains(self) -> list[str]:
         with self.state.workspace.connection() as db:
             rows = db.execute(
@@ -250,7 +240,6 @@ class ChannelEngine:
         feedback_verdict: str | None = None,
         kept_override: bool | None = None,
     ) -> SignalCardView:
-        base_url, remote_enabled, _ = self._remote_info()
         members = sig.get("members") or []
         primary = members[0] if members else {}
         verdict = (
@@ -283,8 +272,6 @@ class ChannelEngine:
             conflict_summary=str(sig.get("conflict_summary") or "").strip(),
             user_verdict=verdict,
             kept=kept,
-            base_url=base_url,
-            remote_enabled=remote_enabled,
             slot=slot,
         )
 
@@ -295,7 +282,6 @@ class ChannelEngine:
         slot: int | None = None,
         snoozed: bool = False,
     ) -> InboxItemView:
-        base_url, remote_enabled, _ = self._remote_info()
         category = str(item.get("category") or "")
         restricted = category in _P01_RESTRICTED_INBOX_CATEGORIES
         return InboxItemView(
@@ -307,20 +293,14 @@ class ChannelEngine:
             what_to_decide="" if restricted else str(item.get("what_to_decide") or ""),
             why_you="" if restricted else str(item.get("why_you") or ""),
             snoozed=snoozed,
-            base_url=base_url,
-            remote_enabled=remote_enabled,
             slot=slot,
         )
 
     def _build_help_view(self, plugin: ChannelPlugin) -> HelpView:
-        base_url, remote_enabled, remote_status = self._remote_info()
         return HelpView(
             channel_name=plugin.manifest.name,
             peer_label=plugin.manifest.peer_label,
             interactive_cards=plugin.manifest.capabilities.interactive_cards,
-            base_url=base_url,
-            remote_enabled=remote_enabled,
-            remote_state=str(remote_status.get("state") or "off"),
         )
 
     def send_test(self, plugin: ChannelPlugin, peer_id: str | None = None) -> dict[str, Any]:
@@ -350,7 +330,6 @@ class ChannelEngine:
         exclude_cluster_ids: set[str] | None = None,
     ) -> list[str]:
         """下发一页信号卡；返回本页实际发出的信号簇 id，供主动推送做跨类型去重。"""
-        base_url, remote_enabled, _ = self._remote_info()
         domains = self._active_domains()
         cid = plugin.manifest.id
 
@@ -367,8 +346,6 @@ class ChannelEngine:
                     noise_filtered_pct=int(funnel.get("noise_filtered_pct") or 0),
                     distilled_count=int(funnel.get("distilled_count") or 0),
                     today_signal_count=int(today_stats.get("signal_count") or 0),
-                    base_url=base_url,
-                    remote_enabled=remote_enabled,
                 )
                 plugin.render_and_send_briefing(peer_id, header_view)
             items = list(briefing_data.get("signals") or [])
@@ -431,8 +408,6 @@ class ChannelEngine:
                     shown=0,
                     total=total,
                     domains=domains,
-                    base_url=base_url,
-                    remote_enabled=remote_enabled,
                 ),
             )
             return []
@@ -491,8 +466,6 @@ class ChannelEngine:
                 shown=consumed,
                 total=total,
                 domains=domains,
-                base_url=base_url,
-                remote_enabled=remote_enabled,
             ),
         )
         return sent_ids
@@ -643,7 +616,6 @@ class ChannelEngine:
                 visibility="public_source",
                 release_id=str(cand.material_revision),
             )
-            base_url, remote_enabled, _ = self._remote_info()
             parts = _split_report(
                 md,
                 budget=_report_budget(plugin),
@@ -657,8 +629,6 @@ class ChannelEngine:
                     domain="",
                     markdown=part_md,
                     source_url=source.url,
-                    base_url=base_url,
-                    remote_enabled=remote_enabled,
                     slot=slot,
                     part=idx,
                     parts_total=len(parts),
@@ -862,24 +832,6 @@ class ChannelEngine:
 
         if intent == "help":
             plugin.render_and_send_help(msg.peer_id, self._build_help_view(plugin), reply_to=msg.message_id)
-            return
-
-        if intent == "url":
-            base_url, remote_enabled, remote_status = self._remote_info()
-            if remote_enabled:
-                err = remote_status.get("error")
-                plugin.send_text(
-                    msg.peer_id,
-                    f"手机私有访问地址（A2 EasyTier）：{base_url}\n桥接状态：{remote_status.get('state', '-')}"
-                    + (f"（{err}）" if err else ""),
-                    reply_to=msg.message_id,
-                )
-            else:
-                plugin.send_text(
-                    msg.peer_id,
-                    f"当前未启用 A2 EasyTier 远程访问，本机默认地址为 {base_url}。可在 Mica 设置页「手机」菜单中开启。",
-                    reply_to=msg.message_id,
-                )
             return
 
         if intent == "inbox":

@@ -182,8 +182,6 @@ def render_briefing_header(view: BriefingHeaderView) -> dict[str, Any]:
         ),
         _btn_callback("收件箱", {"action": "cmd", "cmd": "inbox"}),
     ]
-    if view.remote_enabled and view.base_url:
-        btns.append(_btn_url("打开 Mica", f"{view.base_url}/#today"))
     elements.append(_button_row(btns))
 
     subtitle = (
@@ -273,10 +271,6 @@ def render_signal(view: SignalCardView) -> dict[str, Any]:
         _button_row(controls, weights=weights),
     ]
 
-    footer_note = "长按引用本卡片直接回复即可向 AI 追问"
-    if view.remote_enabled and view.base_url:
-        footer_note += f" · [在 Mica 打开]({view.base_url}/#discover)"
-
     template = (
         "grey"
         if verdict == "irrelevant"
@@ -289,7 +283,7 @@ def render_signal(view: SignalCardView) -> dict[str, Any]:
         template=template,
         subtitle=" · ".join(subtitle_parts),
         tags=tags,
-        footer_note=footer_note,
+        footer_note="长按引用本卡片直接回复即可向 AI 追问",
     )
 
 
@@ -372,8 +366,7 @@ def render_feed_nav(view: FeedNavView) -> dict[str, Any]:
     if domain_btns:
         elements.append(_button_row(domain_btns))
 
-    footer_note = f"[在 Mica 网页打开]({view.base_url}/#discover)" if (view.remote_enabled and view.base_url) else ""
-    return _card_2("信息流导航", elements, template="indigo", footer_note=footer_note)
+    return _card_2("信息流导航", elements, template="indigo")
 
 
 def render_reading_report(view: ReadingReportView) -> dict[str, Any]:
@@ -385,15 +378,9 @@ def render_reading_report(view: ReadingReportView) -> dict[str, Any]:
     body_text = _clean_md(view.markdown).strip()[:_REPORT_BODY_CAP] or "（暂无精读内容）"
     elements: list[dict[str, Any]] = [{"tag": "markdown", "content": body_text}]
 
-    btns: list[dict[str, Any]] = []
-    if is_last:
-        if view.source_url.startswith(("http://", "https://")):
-            btns.append(_btn_url("🔗 查看原文", view.source_url, btn_type="primary_filled"))
-        if view.remote_enabled and view.base_url:
-            btns.append(_btn_url("🖥️ 在 Mica 伴读", f"{view.base_url}/#discover"))
-    if btns:
+    if is_last and view.source_url.startswith(("http://", "https://")):
         elements.append({"tag": "hr"})
-        elements.append(_button_row(btns))
+        elements.append(_button_row([_btn_url("🔗 查看原文", view.source_url, btn_type="primary_filled")]))
 
     title = f"📖 AI 精读 · {view.title}"
     if multi:
@@ -413,16 +400,12 @@ def render_reading_report(view: ReadingReportView) -> dict[str, Any]:
 
 
 def render_inbox(view: InboxItemView) -> dict[str, Any]:
+    btns: list[dict[str, Any]] = []
     if view.restricted:
         content = (
             f"**[{view.risk}] 受限本地待审事项**\n"
             f"类别：`{view.category}`\n\n"
-            "涉及本机私有资料或智库内部产物，依据 P01 隐私红线已脱敏，请在 Mica 工作区查看并处置。"
-        )
-        btns = (
-            [_btn_url("🖥️ 前往 Mica 处理", f"{view.base_url}/#inbox", btn_type="primary_filled")]
-            if (view.remote_enabled and view.base_url)
-            else []
+            "涉及本机私有资料或智库内部产物，依据 P01 隐私红线已脱敏，请在电脑端打开 Mica 处理。"
         )
         tpl = "orange" if view.risk == "HIGH" else "grey"
     else:
@@ -434,51 +417,35 @@ def render_inbox(view: InboxItemView) -> dict[str, Any]:
         )
         if view.snoozed:
             content += "\n\n_状态：已延后 24 小时提醒_"
-        btns = []
         if not view.snoozed:
             btns.append(_btn_callback("⏰ 延后 24 小时", {"action": "snooze", "item_ref": view.item_ref}))
-        if view.remote_enabled and view.base_url:
-            btns.append(_btn_url("🖥️ 在 Mica 处理", f"{view.base_url}/#inbox"))
         tpl = "grey" if view.snoozed else "blue"
 
     elements: list[dict[str, Any]] = [{"tag": "markdown", "content": content}]
     if btns:
         elements.append({"tag": "hr"})
         elements.append(_button_row(btns))
-    elif view.restricted:
-        elements.append(_notation("当前未启用远程网页直连，请在电脑端打开 Mica 查看详情。"))
 
     return _card_2("Mica 待审收件箱", elements, template=tpl)
 
 
 def render_help(view: HelpView) -> dict[str, Any]:
-    remote_line = (
-        f"- **手机网页直连（A2 EasyTier）**：`{view.base_url}`（状态：`{view.remote_state}`）"
-        if view.remote_enabled
-        else "- **手机网页直连（A2 EasyTier）**：未启用（可先在设置页配置虚拟网卡 IP 与允许网段）"
-    )
     text = "\n".join(
         [
             "**私聊指令与自然语言**：",
             "- `今日简报` / `今天有什么信息` — 下发综述 + 精选信号卡",
             "- `信息流` / `看未审的` / `交换芯片信息流` — 分页浏览并筛选",
             "- `待审` / `收件箱` — 查看待决策事项（P01 脱敏）",
-            "- `网址` / `链接` — 获取当前手机访问地址",
-            "- `查看配置` / `打开或重启远程访问` / `每日简报改到 09:00` — 对话配置 Mica 运行参数",
+            "- `查看配置` / `每日简报改到 09:00` — 对话配置 Mica 运行参数",
             "- `体检` / `查看模型` / `切换模型` / `重启电脑`（60秒验证码确认）— 手机轻运维",
             "- **引用卡片回复** — 对信号卡或精读卡直接追问单篇细节",
             "- **直接提问** — 基于公开智库有据问答",
-            "",
-            remote_line,
         ]
     )
     btns = [
         _btn_callback("今日简报", {"action": "cmd", "cmd": "today"}, btn_type="primary_filled"),
         _btn_callback("未审信号", {"action": "feed", "scope": "radar", "domain": "", "unrated_only": True, "offset": 0}),
     ]
-    if view.remote_enabled and view.base_url:
-        btns.append(_btn_url("打开 Mica", view.base_url))
-
     return _card_2(
         f"{view.channel_name} · Mica 飞书助手",
         [

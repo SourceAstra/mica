@@ -33,6 +33,7 @@ from .intelligence_feed import collection_bounds, read_intelligence_feed, read_p
 from .output_language import read_value as read_output_language
 from . import runlog
 from .sleep_review import SleepReview
+from .taste import KNOWN_FEEDBACK_REVISION_SOURCE
 from .source_probe import discover_sources_from_feedback, probe_candidates_batch
 from .source_recommendations import DiscoveryModels, recommend_sources_for_profile
 from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
@@ -68,8 +69,6 @@ DEFAULT_POLICY = {
 
 
 class DiscoverySources(Protocol):
-    def list(self) -> list[dict[str, Any]]: ...
-
     def run_startups(self, *, limit: int = 4) -> None: ...
 
     def run_due(self, *, limit: int = 4, daily_slot: str | None = None) -> int: ...
@@ -223,6 +222,10 @@ class DiscoveryService:
             "model_ready": bool(model_uid or pool_route),
         }
 
+    @staticmethod
+    def _registered_source_urls(db: Any) -> set[str]:
+        return {row[0] for row in db.execute("SELECT url FROM feed_sources")}
+
     def overview(self) -> dict[str, Any]:
         with self.workspace.connection() as db:
             db.execute("BEGIN")
@@ -231,9 +234,7 @@ class DiscoveryService:
             jobs = {row["stage"]: self._job_status(row, job_time) for row in db.execute("SELECT * FROM discovery_jobs")}
             recommendation = jobs.get("recommend")
             if recommendation:
-                registered_urls = {
-                    row[0] for row in db.execute("SELECT url FROM feed_sources")
-                }
+                registered_urls = self._registered_source_urls(db)
                 result = recommendation["result"]
                 result["sources"] = [
                     source for source in result.get("sources", [])
@@ -423,7 +424,8 @@ class DiscoveryService:
 
     def recommend(self, profile: dict[str, Any]) -> dict[str, Any]:
         policy = self._policy()["value"]
-        existing = {s["url"] for s in self.sources.list()}
+        with self.workspace.connection() as db:
+            existing = self._registered_source_urls(db)
         domains = [str(d) for d in (profile.get("domains") or []) if str(d).strip()]
         probe_fn, feedback_sources = self._recommendation_hooks(domains, existing, profile)
         result = recommend_sources_for_profile(
@@ -529,7 +531,8 @@ class DiscoveryService:
             active = (self.profile_provider() if self.profile_provider else None) or {}
             def recommend(token: str, started_at: str) -> dict[str, Any]:
                 current_profile = active.get("profile", profile)
-                existing = {s["url"] for s in self.sources.list()}
+                with self.workspace.connection() as db:
+                    existing = self._registered_source_urls(db)
                 domains = [str(d) for d in (current_profile.get("domains") or []) if str(d).strip()]
                 focus = self._review_focus(config["value"])
                 fresh = {}
@@ -889,7 +892,11 @@ class DiscoveryService:
             if (row[0] if row else None) != profile_revision:
                 return False
         if taste_revision is not None and not db.execute(
-            "SELECT 1 FROM taste_models WHERE is_active=1 AND revision=?", (taste_revision,),
+            """SELECT 1 FROM taste_models active
+               WHERE active.is_active=1 AND active.revision>=? AND NOT EXISTS (
+                   SELECT 1 FROM taste_models changed WHERE changed.revision>? AND changed.revision<=active.revision
+                     AND changed.source<>?
+               )""", (taste_revision, taste_revision, KNOWN_FEEDBACK_REVISION_SOURCE),
         ).fetchone():
             return False
         if policy_revision is not None:

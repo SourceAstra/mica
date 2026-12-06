@@ -27,7 +27,6 @@ import {
   LOCAL_ONLY_EVAL_NOTE,
   normalizeUnifiedVerdict,
   submitUnifiedFeedback,
-  restoreUnifiedFeedback,
   UNIFIED_VERDICT_LABELS,
 } from "./EvaluationBadge";
 import type { EvaluateResponse } from "./EvaluationBadge";
@@ -196,13 +195,12 @@ export function ReadingEvaluationBar({
   const currentVerdict = normalizeUnifiedVerdict(null, evaluation);
   const reasonDirty = Boolean(currentVerdict) && reason.trim() !== (evaluation?.reason || "").trim();
 
-  const handleRate = async (verdict: UnifiedFeedbackVerdict | null) => {
-    if (busy) return;
+  const handleRate = async (verdict: UnifiedFeedbackVerdict) => {
+    if (busy || verdict === currentVerdict) return;
     setBusy(true);
     setError("");
     try {
-      const res = await (verdict ? submitUnifiedFeedback(targetType, targetId, verdict, reason)
-        : restoreUnifiedFeedback(targetType, targetId));
+      const res = await submitUnifiedFeedback(targetType, targetId, verdict, reason);
       setEffectMsg(res.effect || "");
       onEvaluated(res);
     } catch (e) {
@@ -315,8 +313,6 @@ export function ReadingEvaluationBar({
             ))}
           </div>
 
-          {currentVerdict && <button type="button" className="v5-btn soft" disabled={busy}
-            onClick={() => void handleRate(null)}>撤销评价</button>}
           <form className="tr-eval-reason-row" onSubmit={handleReasonSubmit}>
             <input
               type="text"
