@@ -28,9 +28,9 @@ REPUSH_ONLY=false
 TAG=""
 
 # ── 发布守卫（2026-12-05 教训）───────────────────────────────
-# publish 一律从 refs/heads/master 派生（绝不碰 HEAD——HEAD 通常停在 private-main
-# 工作分支）。首次 v0.1.0 发布即因 master 缺发布提交，推出去一个旧代码的 tag，
-# 且输出 "Everything up-to-date" 极具误导性。此守卫在任何网络动作之前拒发：
+# publish 一律从 refs/heads/master 派生。首次 v0.1.0 发布即因 master 缺发布提交，
+# 推出去一个旧代码的 tag，且输出 "Everything up-to-date" 极具误导性。
+# 2026-12-06 起单线工作流：日常开发直接在 master 上，此守卫兜底防旧 tag：
 ensure_release_is_on_master() {
     local fail=0
     # 1) 工作树必须干净（发布内容 = 已提交代码）
@@ -45,8 +45,7 @@ ensure_release_is_on_master() {
         | python3 -c "import re,sys; m=re.search(r'__version__\s*=\s*\"([^\"]+)\"', sys.stdin.read()); print(m.group(1) if m else '')")" || true
     if [[ "$master_version" != "$VERSION" ]]; then
         printf '✗ 拒发：master 上的版本是 %s，不是要发布的 %s。\n' "${master_version:-<读取失败>}" "$VERSION" >&2
-        printf '  发布一律从 refs/heads/master 派生。请先把发布提交合入 master，例如：\n' >&2
-        printf '    git checkout master && git cherry-pick <发布提交…> && git checkout private-main\n' >&2
+        printf '  发布一律从 refs/heads/master 派生。单线工作流下请直接在 master 上提交发布内容。\n' >&2
         fail=1
     fi
     # 3) 发行说明必须在公开线上
@@ -54,7 +53,7 @@ ensure_release_is_on_master() {
         printf '✗ 拒发：master 上没有 docs/releases/%s.md（发行说明也要在公开线）\n' "$TAG" >&2
         fail=1
     fi
-    # 4) 分支提示（不拦：在 private-main 上工作是常态，但要让人知道派生源是 master）
+    # 4) 分支提示（不拦，但让人知道派生源是 master）
     local branch
     branch="$(git -C "$MICA_ROOT" branch --show-current)"
     if [[ "$branch" != "master" ]]; then
