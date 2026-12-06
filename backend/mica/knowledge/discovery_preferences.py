@@ -208,18 +208,88 @@ class DirectionFit:
     name: str = ""
     reason: str = ""
     weight: float = 0.0
+    weak_match: bool = False
+
+    @property
+    def confirmed_direction_id(self) -> str:
+        return "" if self.weak_match or self.status == "excluded" else self.direction_id
+
+
+_TERM_SEPARATORS = re.compile(r"[\s_-]+")
+_TERM_EQUIVALENTS = {
+    term: forms
+    for forms in (
+        ("data center network", "data center networks", "datacenter network", "datacenter networks"),
+        ("programmable switch", "programmable switches", "programmable network switch", "programmable network switches"),
+        ("switch pipeline", "switch pipelines"),
+        ("packet scheduling", "packet scheduler", "packet schedulers"),
+    )
+    for term in forms
+}
+_AMBIGUOUS_TERMS = {"p4", "dpu", "dpus"}
+_DATA_PLANE_FOCUS = {
+    *_TERM_EQUIVALENTS["programmable switch"], *_TERM_EQUIVALENTS["switch pipeline"],
+    *_TERM_EQUIVALENTS["packet scheduling"], "data plane", "dataplane",
+    "可编程交换机", "数据中心交换", "交换流水线", "数据平面", "分组调度", "包调度",
+}
+_DATA_PLANE_CONTEXT = (
+    "data plane", "dataplane", "forwarding device", "forwarding devices", "packet forwarding",
+    "packet processing", "数据平面", "转发设备", "报文转发", "分组处理",
+)
+_PROGRAM_CONTEXT = ("program", "programs", "programming", "compiler", "compilation", "程序", "编程", "编译")
+# 每条规则依次声明方向词、对象词和必需语境组。
+_RELATED_EVIDENCE = (
+    (_DATA_PLANE_FOCUS | {"p4"}, ("p4",), _DATA_PLANE_CONTEXT, (*_PROGRAM_CONTEXT, "verification", "验证")),
+    (_DATA_PLANE_FOCUS, ("smartnic", "smartnics"), (*_PROGRAM_CONTEXT, *_DATA_PLANE_CONTEXT)),
+    (_DATA_PLANE_FOCUS, ("dpu", "dpus", "tofino", "pensando", "bluefield"),
+     ("ip lookup", "forwarding table", "packet forwarding", "packet processing", "路由查表", "报文转发")),
+)
+
+
+def _term_key(term: str) -> str:
+    normalized = term.casefold()
+    return _TERM_SEPARATORS.sub(" ", normalized) if normalized.isascii() else normalized
 
 
 def _match(term: str, text: str) -> bool:
     normalized = term.casefold()
     if normalized.isascii():
-        pattern = r"[\s_-]+".join(re.escape(part) for part in re.split(r"[\s_-]+", normalized))
+        pattern = _TERM_SEPARATORS.pattern.join(re.escape(part) for part in _TERM_SEPARATORS.split(normalized))
         return bool(re.search(rf"(?<![a-z0-9]){pattern}(?![a-z0-9])", text))
     return normalized in text
 
 
+def _strong_hits(terms: list[str], text: str) -> list[str]:
+    hits: dict[str, str] = {}
+    contextual_terms = _AMBIGUOUS_TERMS if any(_term_key(term) in _DATA_PLANE_FOCUS for term in terms) else {"p4"}
+    for term in terms:
+        key = _term_key(term)
+        if key in contextual_terms:
+            continue
+        forms = _TERM_EQUIVALENTS.get(key, (key,))
+        if _match(term, text):
+            hits[forms[0]] = f"字面命中「{term}」"
+        elif alias := next((form for form in forms if form != key and _match(form, text)), ""):
+            hits.setdefault(forms[0], f"等价词形「{alias}」")
+    return list(hits.values())
+
+
+def _related_reason(direction: dict[str, Any], text: str) -> str:
+    keys = {_term_key(term) for term in direction["terms"]}
+    for focus, anchors, *contexts in _RELATED_EVIDENCE:
+        if keys.isdisjoint(focus):
+            continue
+        if anchor := next((term for term in anchors if _match(term, text)), ""):
+            support = [next((term for term in group if _match(term, text)), "") for group in contexts]
+            if all(support) and not any(_match(term, text) for term in direction["avoid_terms"]):
+                return f"语义关联「{'、'.join([anchor, *support])}」（候选待确认）"
+    return ""
+
+
 def learning_direction(profile: dict[str, Any], row: Any, brief: dict[str, Any] | None = None) -> dict[str, Any]:
     fit = assess_candidate(row, profile, brief)
+    if fit.weak_match:
+        return {}
     return next((direction for direction in profile.get("discovery_directions", [])
                  if direction["id"] == fit.direction_id), {})
 
@@ -250,10 +320,17 @@ def assess_candidate(
             status = "excluded" if example["vote"] == "irrelevant" else "review"
             reason = PROFILE_EXCLUDED_REASON if status == "excluded" else "已标为太浅"
             return DirectionFit(status, direction["id"], direction["name"], reason, -1.5)
-        hits = [term for term in direction["terms"] if _match(term, text)]
+        hits = _strong_hits(direction["terms"], text)
         if (example and example["vote"] == "wanted") or hits:
             eligible.append((len(hits) + (20 if example else 0), direction, hits))
     if not eligible:
+        weak_hits = [(d, reason) for d in directions if (reason := _related_reason(d, text))]
+        if len(weak_hits) == 1:
+            direction, reason = weak_hits[0]
+            return DirectionFit("review", direction["id"], direction["name"],
+                                reason, weak_match=True)
+        if weak_hits:
+            return DirectionFit("review", reason=f"多个方向 · {weak_hits[0][1]}", weak_match=True)
         return DirectionFit()
     eligible.sort(key=lambda item: item[0], reverse=True)
     if len(eligible) > 1 and eligible[0][0] == eligible[1][0]:
@@ -279,5 +356,5 @@ def assess_candidate(
         return DirectionFit("review", ident, name, "当前材料尚未确认所需证据", -1.0 if brief else 0.0)
     if not brief and floor:
         return DirectionFit("review", ident, name, "材料待评估深度", 0.0)
-    reason = f"命中「{'、'.join(hits[:3])}」" if hits else "已选作想看的样本"
+    reason = "、".join(hits[:3]) if hits else "已选作想看的样本"
     return DirectionFit("priority", ident, name, reason, 1.35)

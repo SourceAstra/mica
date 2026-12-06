@@ -2113,3 +2113,62 @@ def test_bootstrap_matches_empty_ledger_replay(tmp_path: Path, domain: str) -> N
     assert _stable_projection(env.taste.current()) != bootstrap
     env.taste.restore_article("candidate", focus)
     assert _stable_projection(env.taste.current()) == bootstrap
+
+
+@pytest.mark.parametrize("other_domain,other_direction", [
+    ("AI 工程学", ""), ("交换芯片技术", "other-focus"),
+])
+def test_ranking_weights_isolate_scopes_and_restore(
+    tmp_path: Path, other_domain: str, other_direction: str,
+) -> None:
+    env, focused, _ = _make_eval_env(tmp_path, "交换芯片技术")
+    active = env.profiles.current()
+    profile = {**active["profile"], "domains": ["交换芯片技术", "AI 工程学"]}
+    profile["discovery_directions"] = [*profile["discovery_directions"],
+        {"id": "other-focus", "domain": "交换芯片技术", "name": "Tensor", "terms": ["tensor"]}]
+    draft = env.profiles.save(profile=profile, revision_id=active["revision_id"])["draft"]
+    reviewed = env.profiles.review(revision_id=draft["revision_id"])["draft"]
+    env.profiles.activate(revision_id=reviewed["revision_id"])
+    source = env.sources.add(title="Other", domain=other_domain, url="https://other.example/rss", adapter="rss")
+    other = _seed_candidate(env, source_id=source["id"], title="Tensor measurements",
+                            url="https://other.example/tensor", excerpt="Tensor latency under realistic load.",
+                            domain=other_domain, concepts=["benchmark"])
+    assert env.taste.current()["ranking_weights"] == {}
+    env.taste.rate_article("candidate", focused, verdict="high_value")
+    positive = env.taste.current()["ranking_weights"]["交换芯片技术"]["shared-focus"]
+    assert positive["concept_weights"]["benchmark"]["score"] > 0
+    assert positive["signal_type_weights"]["deep_dive"]["score"] > 0
+    env.taste.rate_article("candidate", other, verdict="irrelevant")
+    weights = env.taste.current()["ranking_weights"]
+    assert weights["交换芯片技术"]["shared-focus"] == positive
+    assert weights[other_domain][other_direction]["signal_type_weights"]["deep_dive"]["score"] < 0
+    env.taste.restore_article("candidate", other)
+    assert env.taste.current()["ranking_weights"] == {"交换芯片技术": {"shared-focus": positive}}
+    env.taste.restore_article("candidate", focused)
+    assert env.taste.current()["ranking_weights"] == {}
+
+
+def test_usage_event_preserves_direction_ranking_and_forgetting(tmp_path: Path) -> None:
+    def semantic(scope: dict) -> dict:
+        # 时间戳是顺带产物，契约只约束语义权重
+        return {kind: {k: {key: val for key, val in e.items() if key != "updated_at"}
+                       for k, e in (weights or {}).items()} for kind, weights in scope.items()}
+
+    env, focused, _ = _make_eval_env(tmp_path, "交换芯片技术")
+    env.usage.record_event(target_type="candidate", target_id=focused, release_id="scope-test",
+        action="cited_in_output", meta={"domain": "交换芯片技术", "direction_id": "shared-focus",
+        "concepts": ["benchmark"], "signal_type": "deep_dive"}, on_learning_event=env.taste.apply_usage_event)
+    scoped = semantic(env.taste.current()["ranking_weights"]["交换芯片技术"]["shared-focus"])
+    assert scoped["concept_weights"]["benchmark"]["score"] > 0
+    env.taste.recompute_local()
+    assert semantic(env.taste.current()["ranking_weights"]["交换芯片技术"]["shared-focus"]) == scoped
+    with env.workspace.connection(write=True) as db:
+        db.execute("""UPDATE taste_models SET payload_json=json_remove(
+            json_set(payload_json,'$.projection_version',3),'$.ranking_weights') WHERE is_active=1""")
+    env.taste.open()
+    assert semantic(env.taste.current()["ranking_weights"]["交换芯片技术"]["shared-focus"]) == scoped
+    env.taste.forget_concept(revision=env.taste.current()["revision"], concept="benchmark")
+    env.taste.update_preferences(revision=env.taste.current()["revision"], forget_signal_type="deep_dive")
+    env.taste.recompute_local()
+    scoped = env.taste.current()["ranking_weights"]["交换芯片技术"]["shared-focus"]
+    assert scoped == {"concept_weights": {}, "signal_type_weights": {}}

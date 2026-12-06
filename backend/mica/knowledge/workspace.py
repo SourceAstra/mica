@@ -12,6 +12,7 @@ import sqlite3
 import tempfile
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -60,8 +61,25 @@ KINDS = {
 }
 
 
+_clock: ContextVar[Callable[[], datetime] | None] = ContextVar("workspace_clock", default=None)
+
+
+def utc_now() -> datetime:
+    clock = _clock.get()
+    return clock() if clock else datetime.now(timezone.utc)
+
+
+@contextmanager
+def workspace_clock(clock: Callable[[], datetime]) -> Iterator[None]:
+    token = _clock.set(clock)
+    try:
+        yield
+    finally:
+        _clock.reset(token)
+
+
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    return utc_now().isoformat(timespec="microseconds")
 
 
 def _json(value: Any) -> str:

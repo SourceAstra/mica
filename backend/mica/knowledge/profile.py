@@ -10,7 +10,6 @@ import hashlib
 import json
 import re
 import uuid
-from datetime import datetime, timezone
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -19,7 +18,7 @@ from .discovery_preferences import MAX_DIRECTIONS, normalize_directions, public_
 from .licensed_sources import PROVIDERS
 from .sources import ADAPTERS, public_url
 from .web_list import normalize_web_list
-from .workspace import KINDS, WorkspaceError
+from .workspace import KINDS, WorkspaceError, _now
 
 SCHEMA_VERSION = 1
 _PLACEHOLDER_HOSTS = {"example.com", "example.org", "example.net", "localhost"}
@@ -613,11 +612,11 @@ class ProfileStore:
                 "INSERT INTO profile_configs VALUES (?,?,?)",
                 (
                     revision_id,
-                    datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                    _now(),
                     _json(payload),
                 ),
             )
-            now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+            now = _now()
             if parent is None and (local_collection_time is not None or enable_auto_screening is not None):
                 policy_row = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
                 policy = json.loads(policy_row[0])

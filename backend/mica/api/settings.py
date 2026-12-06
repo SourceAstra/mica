@@ -30,8 +30,8 @@ ABOUT_META = {
 
 # 关于页「更新说明」：与 CHANGELOG.md 的当期小节保持一致（发新版本时同步改这两处）。
 RELEASE_NOTES = {
-    "version": "0.1.2",
-    "date": "2026-12-06",
+    "version": "0.1.3",
+    "date": "2026-12-07",
     "sections": [
         {
             "title": "更新说明",

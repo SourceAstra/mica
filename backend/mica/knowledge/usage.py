@@ -11,14 +11,14 @@ import re
 import sqlite3
 from collections import Counter
 from contextlib import nullcontext
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from mica.knowledge.discovery_papers import _ARXIV_VERSION, arxiv_id
 from mica.knowledge.discovery_preferences import learning_direction
 from mica.knowledge.discovery_lineage import material_batches
-from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _now
+from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _now, utc_now
 
 LOGGER = logging.getLogger(__name__)
 
@@ -328,7 +328,7 @@ class UsageStore:
             vis = "local_only"
         ts = _now()
         window_start = (
-            datetime.now(timezone.utc) - timedelta(days=30)
+            utc_now() - timedelta(days=30)
         ).isoformat(timespec="microseconds")
         day_prefix = ts[:10]
         weight = ACTION_WEIGHTS[action]
@@ -390,6 +390,10 @@ class UsageStore:
                     key: identity[key]
                     for key in ("article_key", "domain", "topic_branch", "title", "summary", "signal_type", "concepts")
                 } if vis == "public_source" else None
+                if meta and identity["candidate_id"]:
+                    evidence = self.feedback_evidence(db, "candidate", identity["candidate_id"])
+                    if evidence and evidence["domain"] == meta["domain"]:
+                        meta["direction_id"] = evidence["direction_id"]
             # 账本按目标记录，画像对同一篇公开文章的引用只学习一次。
             article_key = (meta or {}).get("article_key")
             prior_citation = None
@@ -528,7 +532,7 @@ class UsageStore:
             }
             action = action_map.get(verdict)
             if action and target_type in VALID_TARGET_TYPES:
-                since = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat(timespec="microseconds")
+                since = (utc_now() - timedelta(days=30)).isoformat(timespec="microseconds")
                 existing = db.execute(
                     "SELECT id FROM usage_events WHERE target_id=? AND action=? AND at>=? LIMIT 1",
                     (target_id, action, since),
@@ -1251,7 +1255,7 @@ class UsageStore:
     def detect_silent_fatigue(self, days: int = 3) -> list[dict[str, Any]]:
         """统计近 7 天在 >=days 个不同日期曝光且零交互的概念与专题。"""
         days = max(2, int(days))
-        now = datetime.now(timezone.utc)
+        now = utc_now()
         since_day = (now - timedelta(days=7)).date().isoformat()
         since_ts = (now - timedelta(days=7)).isoformat(timespec="microseconds")
         with self.workspace.connection() as db:
@@ -1523,10 +1527,10 @@ class UsageStore:
 
     def weekly_uvk(self, days: int = 7) -> dict[str, Any]:
         since = (
-            datetime.now(timezone.utc) - timedelta(days=days)
+            utc_now() - timedelta(days=days)
         ).isoformat(timespec="microseconds")
         window_30d = (
-            datetime.now(timezone.utc) - timedelta(days=30)
+            utc_now() - timedelta(days=30)
         ).isoformat(timespec="microseconds")
         with self.workspace.connection() as db:
             tables = {
@@ -1574,7 +1578,7 @@ class UsageStore:
     def source_contributions(self) -> list[dict[str, Any]]:
         """计算来源使用贡献，并对 8 周内候选 < 3 条的低频源及锁定源实施保护。"""
         eight_weeks_ago = (
-            datetime.now(timezone.utc) - timedelta(weeks=8)
+            utc_now() - timedelta(weeks=8)
         ).isoformat(timespec="microseconds")
         with self.workspace.connection() as db:
             tables = {
@@ -1662,7 +1666,7 @@ class UsageStore:
         self, days: int = 30, limit: int = 5, *, public_only: bool = False
     ) -> list[dict[str, Any]]:
         since = (
-            datetime.now(timezone.utc) - timedelta(days=days)
+            utc_now() - timedelta(days=days)
         ).isoformat(timespec="microseconds")
         with self.workspace.connection() as db:
             rows = db.execute(
@@ -1705,7 +1709,7 @@ class UsageStore:
         """在低频/锁定保护基础上计算 30 日信源信噪比（SNR）与健康度建议。"""
         base = self.source_contributions()
         since_30d = (
-            datetime.now(timezone.utc) - timedelta(days=30)
+            utc_now() - timedelta(days=30)
         ).isoformat(timespec="microseconds")
         with self.workspace.connection() as db:
             tables = {
@@ -1808,7 +1812,7 @@ class UsageStore:
     def recent_behavior_summary(
         self, days: int = 30, *, public_only: bool = True, connection: Any = None, as_of: datetime | None = None,
     ) -> dict[str, Any]:
-        now = as_of or datetime.now(timezone.utc)
+        now = as_of or utc_now()
         since = (now - timedelta(days=days)).isoformat(timespec="microseconds")
         cutoff = now.isoformat(timespec="microseconds")
         vis_sql_events = "AND visibility='public_source'" if public_only else ""

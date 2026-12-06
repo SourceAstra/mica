@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -37,7 +37,7 @@ from mica.knowledge.taste import (
 )
 from mica.knowledge.usage import UsageStore, canonical_article_key
 from mica.knowledge.worker_settings import get_settings as get_worker_settings
-from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
+from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now, utc_now
 
 LOGGER = logging.getLogger(__name__)
 
@@ -319,7 +319,7 @@ class BriefingService:
 
     def _local_day(self) -> str:
         zone_name = self.discovery._policy()["value"].get("timezone", "Asia/Shanghai")
-        return datetime.now(timezone.utc).astimezone(ZoneInfo(zone_name)).date().isoformat()
+        return utc_now().astimezone(ZoneInfo(zone_name)).date().isoformat()
 
     def build_due(self, *, force: bool = False, day: str | None = None, synthesize: bool = True) -> dict[str, Any]:
         target_day = day or self._local_day()
@@ -339,13 +339,17 @@ class BriefingService:
                             if t.get("direction_id") and not t.get("hidden")}
         direction_depths = {key: t["depth_floor"] for key, t in direction_topics.items()}
         learning_refs = self.taste.feedback_references()
-        scoped_concepts = {(entry["domain"], entry.get("direction_id", ""), entry["term"]): entry["weight"]
-                           for entry in self.taste.scoped_concepts(taste_state)}
+        scoped_concepts: dict[tuple[str, str, str], float] = {}
+        for entry in self.taste.scoped_concepts(taste_state):
+            skey = (entry["domain"], entry.get("direction_id", ""), entry["term"])
+            scoped_concepts[skey] = max(-0.65, min(0.65, scoped_concepts.get(skey, 0.0) + float(entry["weight"])))
         topic_map = {
-            t["name"].casefold(): t for t in (taste_state.get("topics") or [])
+            (t.get("parent_domain") or t["name"], t["name"].casefold()): t
+            for t in (taste_state.get("topics") or []) if not t.get("direction_id")
         }
-        concept_weights: dict[str, dict[str, Any]] = taste_state.get("concept_weights") or {}
-        type_weights: dict[str, dict[str, Any]] = taste_state.get("signal_type_weights") or {}
+        manual_concepts = {term: weight for term, weight in (taste_state.get("concept_weights") or {}).items()
+                           if weight.get("manual")}
+        ranking_weights = taste_state.get("ranking_weights") or {}
         source_signals = taste_state.get("source_signals") or {}
         proven_hosts = {str(h).lower() for h in (source_signals.get("proven_hosts") or []) if h}
         noisy_hosts = {str(h).lower() for h in (source_signals.get("noisy_hosts") or []) if h}
@@ -362,9 +366,10 @@ class BriefingService:
                 limit=10,
             )
         )
-        primary_cutoff = (datetime.now(timezone.utc) - timedelta(hours=config["briefing_window_hours"])).isoformat(timespec="microseconds")
-        fallback_cutoff = (datetime.now(timezone.utc) - timedelta(days=config["briefing_fallback_days"])).isoformat(timespec="microseconds")
-        feedback_cutoff = (datetime.now(timezone.utc) - timedelta(days=config["briefing_feedback_days"])).isoformat(timespec="microseconds")
+        now_utc = utc_now()
+        primary_cutoff = (now_utc - timedelta(hours=config["briefing_window_hours"])).isoformat(timespec="microseconds")
+        fallback_cutoff = (now_utc - timedelta(days=config["briefing_fallback_days"])).isoformat(timespec="microseconds")
+        feedback_cutoff = (now_utc - timedelta(days=config["briefing_feedback_days"])).isoformat(timespec="microseconds")
 
         with self.workspace.connection() as db:
             lang = read_output_language(db)["language"]
@@ -483,7 +488,6 @@ class BriefingService:
         # Stage 2：按 cluster_key + Jaccard 轻量化跨源聚簇
         policy_record = self.models.get_domain_prompts()
         domain_configs = {name: policy_for(policy_record, name) for name in {row["domain"] for row in rows}}
-        now_utc = datetime.now(timezone.utc)
 
         article_keys = {r["id"]: canonical_article_key(url=r["url"], target_type="candidate", target_id=r["id"]) for r in rows}
         with self.workspace.connection() as db:
@@ -672,6 +676,11 @@ class BriefingService:
             primary = max(members, key=lambda m: (m["direction_fit"].weight, m["depth"], len(m["metrics"]), len(m["excerpt"]), m["relevance"]))
             members = [primary, *(member for member in members if member is not primary)]
             fit = primary["direction_fit"]
+            confirmed_direction_id = fit.confirmed_direction_id
+            domain = primary["domain"]
+            scope_weights = ranking_weights.get(domain, {}).get(confirmed_direction_id, {})
+            concept_weights = scope_weights.get("concept_weights", {})
+            type_weights = scope_weights.get("signal_type_weights", {})
             unique_sources = {m["source_id"] for m in members}
             avg_snr = sum(
                 float((health_map.get(sid) or {}).get("snr_pct") or 65)
@@ -679,10 +688,10 @@ class BriefingService:
             ) / max(1, len(unique_sources))
             branch_key = (primary.get("topic_branch") or "").strip().casefold()
             topic_entry = (
-                direction_topics.get(fit.direction_id)
-                or (topic_map.get(branch_key) if branch_key else None)
-                or topic_map.get(primary["topic"].casefold())
-                or topic_map.get(primary["domain"].casefold())
+                direction_topics.get(confirmed_direction_id)
+                or (topic_map.get((domain, branch_key)) if branch_key else None)
+                or topic_map.get((domain, primary["topic"].casefold()))
+                or topic_map.get((domain, domain.casefold()))
             )
             # 无 topic 时的兜底必须与方向 topic 基线一致，保证「从未评价」与「评过又撤销」同分。
             affinity = float(topic_entry.get("affinity", 0.65)) if topic_entry else DIRECTION_TOPIC_BASELINE_AFFINITY
@@ -712,21 +721,26 @@ class BriefingService:
             # 因子 2：细粒度个人品味契合（Taste -2.5..+3.2）
             matched_concepts: list[str] = []
             suppressed_concepts: list[str] = []
-            c_scores: list[float] = []
+            pos_scores: list[float] = []
+            neg_scores: list[float] = []
             for term in primary["concepts"]:
-                cw = concept_weights.get(term) or concept_weights.get(normalize_concept(term))
-                base_score = float((cw or {}).get("score", 0.0))
-                learned = scoped_concepts.get((primary["domain"], fit.direction_id, term), 0.0)
-                sc = base_score if (cw or {}).get("manual") else base_score + learned
-                if abs(sc) >= 0.08:
-                    c_scores.append(sc)
+                manual = manual_concepts.get(term)
+                base_score = float((manual or concept_weights.get(term) or {}).get("score", 0.0))
+                learned = scoped_concepts.get((domain, confirmed_direction_id, term), 0.0)
+                sc = base_score if manual else base_score + learned
+                if sc >= 0.08:
+                    pos_scores.append(sc)
                     if sc >= 0.12:
                         matched_concepts.append(term)
-                    elif sc <= -0.12:
+                elif sc <= -0.08:
+                    neg_scores.append(sc)
+                    if sc <= -0.12:
                         suppressed_concepts.append(term)
-            c_scores.sort(key=abs, reverse=True)
-            concept_adj = (sum(c_scores[:3]) / len(c_scores[:3]) * 2.2) if c_scores else 0.0
-            concept_adj = max(-1.8, min(2.0, concept_adj))
+            pos_top = sorted(pos_scores, reverse=True)[:3]
+            neg_top = sorted(neg_scores)[:3]
+            # 正向取前 3 均值防堆词，负向独立累加防正向热词冲抵已验证噪音惩罚。
+            pos_adj = (sum(pos_top) / len(pos_top) * 2.2) if pos_top else 0.0
+            concept_adj = max(-1.8, min(2.0, pos_adj + sum(neg_top) * 2.2))
             kw_adj = min(1.0, 0.45 * len(primary["kw_hits"])) - 1.2 * len(primary["excl_hits"])
             st_score = float((type_weights.get(primary["signal_type"]) or {}).get("score", 0.0))
             st_adj = max(-0.5, min(0.6, st_score * 0.8))
@@ -825,7 +839,7 @@ class BriefingService:
                 "taste_revision": taste_state["revision"],
                 "direction_id": fit.direction_id,
                 "feedback_refs": [ref for ref in learning_refs if ref["domain"] == primary["domain"]
-                                  and (ref["direction_id"] == fit.direction_id if fit.direction_id else
+                                  and (ref["direction_id"] == confirmed_direction_id if confirmed_direction_id else
                                        not ref["direction_id"] and set(primary["concepts"]).intersection(ref["concepts"]))][:4],
                 "vault": round(vault_score, 2),
                 "known_penalty": known_penalty,
@@ -844,8 +858,8 @@ class BriefingService:
                 why_you = f"与智库《{conflict_summary[5:35]}》存在边界冲突"
             elif matched_probes:
                 why_you = f"命中探针：{matched_probes[0]['text'][:32]}"
-            elif fit.direction_id:
-                why_you = f"{fit.name} · {fit.reason}"
+            elif fit.direction_id or fit.weak_match:
+                why_you = " · ".join(part for part in (fit.name, fit.reason) if part)
             elif matched_concepts:
                 why_you = f"贴合你的偏好概念：{'、'.join(matched_concepts[:3])}"
             elif shared_vault and vault_score > 0:
@@ -994,7 +1008,7 @@ class BriefingService:
         )[:config["briefing_head_limit"] + exp_count]
         top_cluster_ids = _json([c["id"] for c in top_clusters])
         zone_name = self.discovery._policy()["value"].get("timezone", "Asia/Shanghai")
-        today_start, _ = collection_bounds(zone_name, date_range="today")
+        today_start, _ = collection_bounds(zone_name, date_range="today", now=now_utc)
         today_new_count = sum(
             1 for c in top_clusters if any((m.get("seen_at") or "") >= today_start for m in c["members"])
         )
@@ -1183,7 +1197,7 @@ class BriefingService:
             return []
         zone = self.discovery._read(db)["value"].get("timezone", "Asia/Shanghai")
         zone_info = ZoneInfo(zone)
-        today_local = datetime.now(timezone.utc).astimezone(zone_info).date().isoformat()
+        today_local = utc_now().astimezone(zone_info).date().isoformat()
         cluster_ids = [r["id"] for r in rows]
         placeholders = ",".join("?" for _ in cluster_ids)
         member_rows = db.execute(
@@ -1307,7 +1321,7 @@ class BriefingService:
 
         with self.workspace.connection() as db:
             zone = self.discovery._read(db)["value"].get("timezone", "Asia/Shanghai")
-            today_start, today_end = collection_bounds(zone, date_range="today")
+            today_start, today_end = collection_bounds(zone, date_range="today", now=utc_now())
             review_service = self.discovery.sleep_review
             learning = review_service.overview(db) if review_service else None
             pending_sources = len(self.discovery.pending_recommendations(db))
@@ -1332,7 +1346,7 @@ class BriefingService:
                    LEFT JOIN signal_cluster_members m ON m.cluster_id=sc.id AND m.is_primary=1
                    LEFT JOIN feed_candidates c ON c.id=m.candidate_id
                    WHERE sc.day=? AND sc.dismissed=0 AND sc.tier IN ('T0','T1') AND (?='' OR sc.domain=?)
-                   ORDER BY sc.score DESC, sc.updated_at DESC""",
+                   ORDER BY sc.score DESC, sc.updated_at DESC, sc.cluster_key""",
                 (target_day, domain, domain),
             ).fetchall()
             taste_state = self.taste.current()
@@ -1420,7 +1434,7 @@ class BriefingService:
         source_id: str = "",
     ) -> dict[str, Any]:
         zone = self.discovery._policy()["value"]["timezone"]
-        now = datetime.now(timezone.utc)
+        now = utc_now()
         target_day = now.astimezone(ZoneInfo(zone)).date().isoformat()
         start, end = collection_bounds(zone, day=day, date_range=date_range, now=now)
         exclude_headline = bool(scope == "discover" and not tier and not query.strip())

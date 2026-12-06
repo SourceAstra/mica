@@ -433,14 +433,14 @@ def screening_taste_meta(row: Any, brief: dict[str, Any], profile: dict[str, Any
                          context: dict[str, Any]) -> dict[str, Any]:
     fit = assess_candidate(row, profile, brief, direction_depths=context.get("direction_depths"))
     terms = {normalize_concept(term) for term in (brief.get("concepts") or [])}
-    direction_id = fit.direction_id
+    direction_id = fit.confirmed_direction_id
     refs = [] if taste_suppression(row, context) else [
         ref for ref in context.get("feedback_refs", [])
         if ref["domain"] == row["domain"] and ref["candidate_id"] != row["id"]
         and ((direction_id and ref["direction_id"] == direction_id)
              or (not direction_id and not ref["direction_id"] and terms.intersection(ref["concepts"])))
     ][:4]
-    return {"taste_revision": context.get("revision"), "direction_id": direction_id,
+    return {"taste_revision": context.get("revision"), "direction_id": fit.direction_id,
             "direction_status": fit.status, "direction_reason": fit.reason,
             "direction_weight": fit.weight, "feedback_refs": refs}
 
@@ -480,7 +480,6 @@ def evaluate_l1_noise(
     fit = assess_candidate(row, discovery_profile or {})
     if fit.status == "excluded":
         return fit.reason, fit
-    confirmed_focus = bool(fit.direction_id)
 
     # L1 闸门 1：Git 补丁与构建噪音
     if adapter == "git_releases" and url:
@@ -512,7 +511,7 @@ def evaluate_l1_noise(
                      if domain_key(branch.get("domain")) == domain_key(domain)],
     }
     positive_terms = _extract_positive_terms(high_kws, scoped_taste)
-    if apply_pos_gate and not confirmed_focus and len(positive_terms) >= 4:
+    if apply_pos_gate and not (fit.direction_id or fit.weak_match) and len(positive_terms) >= 4:
         probe_text = f"{title} {excerpt[:600]}".casefold()
         domain_tokens = [
             t for t in re.findall(r"[a-zA-Z0-9]{2,}|[\u4e00-\u9fff]{2,6}", str(domain))
@@ -611,7 +610,6 @@ def preprocess_batch(
         if l1_reason:
             entries.append(PreprocessedEntry("filtered", l1_reason, None))
             continue
-        confirmed_focus = bool(fit.direction_id)
         scoped_taste = {
             **(taste_context or {}),
             "branches": [branch for branch in ((taste_context or {}).get("branches") or [])
@@ -636,20 +634,24 @@ def preprocess_batch(
             )
         )
         if send_model and excerpt:
+            direction_id = fit.confirmed_direction_id
             depth_floor = taste_context.get("direction_depths", {}).get(
-                fit.direction_id, taste_context.get("domain_depths", {}).get(domain),
+                direction_id, taste_context.get("domain_depths", {}).get(domain),
             )
-            learned_concepts = taste_context.get("learned_concepts", {}).get((domain, fit.direction_id), [])
+            learned_concepts = taste_context.get("learned_concepts", {}).get((domain, direction_id), [])
             material[index] = {
                 "index": index,
                 "title": title,
                 "excerpt": excerpt[:max_item_chars],
                 "domain": domain,
-                **({"matches_confirmed_focus": True} if confirmed_focus else {}),
+                **({"matches_confirmed_focus": True} if direction_id else {}),
                 **({"depth_floor": depth_floor} if depth_floor is not None else {}),
                 **({"learned_concepts": learned_concepts} if learned_concepts else {}),
-                "direction_guidance": [r["text"] for r in taste_context.get("scoped_rules", [])
-                                       if r["domain"] == domain and r.get("direction_id", "") == fit.direction_id][:4],
+                "direction_guidance": [
+                    f"{'优先' if r.get('polarity') == 'prefer' else '降噪'}：{r['text']}"
+                    for r in taste_context.get("scoped_rules", [])
+                    if r["domain"] == domain and r.get("direction_id", "") in ("", direction_id)
+                ][:4],
             }
     if not material:
         return entries

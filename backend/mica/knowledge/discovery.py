@@ -36,7 +36,7 @@ from .sleep_review import SleepReview
 from .taste import KNOWN_FEEDBACK_REVISION_SOURCE
 from .source_probe import discover_sources_from_feedback, probe_candidates_batch
 from .source_recommendations import DiscoveryModels, recommend_sources_for_profile
-from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
+from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now, utc_now
 
 LOGGER = logging.getLogger(__name__)
 _DEDUP_STOP = frozenset({"the", "a", "an", "for", "and", "with", "of", "in", "on", "to", "via", "using", "based"})
@@ -57,7 +57,7 @@ def _title_jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(a | b)
 
 
-DEFAULT_SLEEP = {"enabled": True, "time": "00:30", "use_model": False, "auto_search": False}
+DEFAULT_SLEEP = {"enabled": True, "time": "00:30", "use_model": False, "auto_search": True}
 
 DEFAULT_POLICY = {
     "version": 1,
@@ -75,7 +75,7 @@ class DiscoverySources(Protocol):
 
 
 def _daily_slot(clock: str, zone: str) -> str | None:
-    now = datetime.now(timezone.utc)
+    now = utc_now()
     hour, minute = map(int, clock.split(":"))
     local = now.astimezone(ZoneInfo(zone))
     slot = local.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
@@ -243,7 +243,7 @@ class DiscoveryService:
                     ) and self._proposal_current(db, source)
                 ]
             zone = config["value"]["timezone"]
-            now = datetime.now(timezone.utc)
+            now = utc_now()
             start, end = collection_bounds(zone, date_range="today", now=now)
             today_sources = db.execute(
                 """SELECT COUNT(*) AS enabled_sources,
@@ -513,7 +513,7 @@ class DiscoveryService:
     def _review_focus(self, policy: dict[str, Any]) -> list[dict[str, Any]]:
         if self.sleep_review is None or not policy["sleep"]["enabled"]:
             return []
-        today = datetime.now(ZoneInfo(policy["timezone"])).date().isoformat()
+        today = utc_now().astimezone(ZoneInfo(policy["timezone"])).date().isoformat()
         return self.sleep_review.source_focus(today)
 
     def recommend_due(self, profile: dict[str, Any]) -> None:
@@ -826,7 +826,7 @@ class DiscoveryService:
         reason, fit = evaluate_l1_noise(row, config, taste_context=taste_context, discovery_profile=profile_data)
         if not reason and brief.get("method") == "model":
             reason = evaluate_l2_gate({**previous_score, **brief}, config.get("policy") or {},
-                                      confirmed_focus=bool(fit.direction_id))
+                                      confirmed_focus=bool(fit.confirmed_direction_id))
         decision = "filtered" if reason else "selected"
         reason = reason or (row["reason"] if row["decision"] == "selected" else "")
         state = (_json({**previous_score, **screening_score(row, brief, profile_data, taste_context)}),
@@ -846,7 +846,7 @@ class DiscoveryService:
         revision = context.get("revision")
         if revision is None or limit <= 0:
             return 0
-        since = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat(timespec="microseconds")
+        since = (utc_now() - timedelta(days=14)).isoformat(timespec="microseconds")
         policy_record = self.models.get_domain_prompts()
         with self.workspace.connection(write=True) as db:
             profile = (self.profile_provider() if self.profile_provider else None) or {}

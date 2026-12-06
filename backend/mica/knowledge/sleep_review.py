@@ -33,11 +33,13 @@ _PROMPT = (
     'Return JSON {"reviews":[[id,"high_value|medium_value|no_value",deeper_bool]],'
     '"searches":[{"query":"keywords","refs":[id],"reason":"short"}],'
     '"taste_updates":{"prefer_concepts":[{"term":"term","refs":[id]}],'
+    '"suppress_concepts":[{"term":"term","refs":[id,id]}],'
     '"depth_adjustments":[{"refs":[id],"delta":0.3,"reason":"short"}],'
     '"editorial_rules":[{"refs":[id,id],"polarity":"prefer|suppress","text":"rule"}]}}. '
     'Review every ID. no_value/irrelevant NEVER deeper and NEVER spawn searches. '
     'medium_value spawns searches ONLY if deeper=true (too_shallow/insufficient); '
     'high_value may spawn searches (max 2 total, keep technical terms from title, one topic per search, public keywords only). '
+    'suppress_concepts needs >=2 no_value ids and ONLY noise terms absent from valuable rows. '
     'Keep concepts normalized (2-40 chars); depth delta in [-0.5,0.5]; editorial_rules max 4.'
 )
 _VALID_QUERY = re.compile(r"[\w\s+.,()/\-]+", re.UNICODE)
@@ -471,31 +473,36 @@ class SleepReview:
 
     @staticmethod
     def _local_search_plans(samples: Any, directions: dict[str, Any]) -> list[dict[str, Any]]:
-        shallow: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
         for sample in samples:
-            if sample["vote"] == "too_shallow" and sample["direction_id"] in directions:
-                shallow[sample["direction_id"]].append(sample)
+            if sample["vote"] in ("too_shallow", "high_value") and sample["direction_id"] in directions:
+                grouped[sample["vote"], sample["direction_id"]].append(sample)
+        reasons = {
+            "too_shallow": "多篇同方向材料被标为太浅，补查这些材料共有的公开术语。",
+            "high_value": "多篇同方向高价值材料共现公开术语，自动拓展深挖检索。",
+        }
         plans = []
-        for ident, items in sorted(shallow.items()):
+        for (vote, ident), items in sorted(grouped.items(), key=lambda kv: (kv[0][0] != "too_shallow", kv[0][1])):
             direction = directions[ident]
             baseline = direction.get("query", "")
-            if len(items) < 2 or not baseline or not direction.get("public_search"):
+            min_votes = 1 if (vote == "high_value" and any(r["engagement"] == 2 for r in items)) else 2
+            if len(items) < min_votes or not baseline or not direction.get("public_search"):
                 continue
             baseline_terms = set(extract_concepts(baseline, limit=16))
             counts = Counter(term for row in items for term in set(row["public_terms"]) if term not in baseline_terms)
             for term, votes in sorted(counts.items(), key=lambda item: (-item[1], item[0])):
                 query = f"{baseline} {term}"
-                if votes < 2:
+                if votes < min_votes:
                     break
                 if not _VALID_QUERY.fullmatch(query) or len(query) > 140 or term.casefold() in baseline.casefold():
                     continue
                 plans.append({"domain": direction["domain"], "direction_id": ident, "query": query,
-                              "reason": "多篇同方向材料被标为太浅，补查这些材料共有的公开术语。",
+                              "reason": reasons[vote],
                               "feedback_ids": [row["id"] for row in items if term in row["public_terms"]]})
                 break
         return plans
 
-    def run(self, *, day: str, start: str, cutoff: str, use_model: bool = False, auto_search: bool = False) -> None:
+    def run(self, *, day: str, start: str, cutoff: str, use_model: bool = False, auto_search: bool | None = None) -> None:
         started, lease = _now(), _id()
         claim = self._claim(day, start, started, lease)
         if not claim:
@@ -561,7 +568,8 @@ class SleepReview:
                     if not approved_search_scope(db, direction["id"], baseline):
                         continue
                     ident = version_of(baseline, plan["query"].casefold())
-                    scheduled = auto_search and flags.get("auto_search") is True and flags.get("enabled") is True
+                    allow_auto = flags.get("auto_search") is True if auto_search is None else (auto_search and flags.get("auto_search") is True)
+                    scheduled = allow_auto and flags.get("enabled") is True
                     cooled_now = self._cooling(db, day, plan)
                     status = "cooled" if cooled_now else "pending" if scheduled else "proposed"
                     added = db.execute("""INSERT INTO sleep_review_queries
@@ -663,7 +671,7 @@ class SleepReview:
                 by_vote[row["verdict"]].append(row)
                 evidence = row["evidence"]
                 domain = evidence.get("domain") or ""
-                topic_name = evidence.get("topic_branch") or evidence.get("topic") or domain
+                topic_name = evidence.get("direction_id") or evidence.get("topic_branch") or evidence.get("topic") or domain
                 totals[(domain, topic_name)][row["verdict"]] += 1
         for observations in by_vote.values():
             observations.sort(key=lambda row: bool(row.get("high_value_from_reading")))
@@ -683,7 +691,7 @@ class SleepReview:
             if not excerpt.strip():
                 continue
             key = len(material) + 1
-            topic_name = evidence.get("topic_branch") or evidence.get("topic") or domain
+            topic_name = evidence.get("direction_id") or evidence.get("topic_branch") or evidence.get("topic") or domain
             topic = (domain, topic_name)
             topics = dict(topic_ids)
             section = topics.setdefault(topic, len(topics) + 1)
@@ -782,8 +790,15 @@ class SleepReview:
         contributions = []
         if not isinstance(updates, dict):
             return reviews, plans, {"contributions": contributions}
+        positive_terms = {
+            normalize_concept(t)
+            for row in samples.values()
+            if row["vote"] in ("high_value", "useful")
+            for t in row["public_terms"]
+        } - {""}
         for field, kind, polarity, allowed, limit in (
             ("prefer_concepts", "concept", "prefer", {"high_value", "useful"}, 10),
+            ("suppress_concepts", "concept", "suppress", {"irrelevant", "no_value"}, 6),
             ("depth_adjustments", "depth", "", {"too_shallow", "high_value"}, 6),
             ("editorial_rules", "rule", "", set(ARTICLE_VERDICTS) - {"known"}, 4),
         ):
@@ -798,6 +813,8 @@ class SleepReview:
                            "feedback_ids": [row["id"] for row in refs]}
                 if kind == "concept":
                     term = normalize_concept(str(item.get("term") or ""))
+                    if polarity == "suppress" and (len(refs) < 2 or term in positive_terms):
+                        continue
                     if term and all(term in {normalize_concept(t) for t in row["public_terms"]} for row in refs):
                         contributions.append({**binding, "term": term, "polarity": polarity})
                 elif kind == "depth":

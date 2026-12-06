@@ -36,7 +36,7 @@ from .publication_dates import PUBLISHER_ISSUES, verify_openalex_dates
 from .search_providers import source_search_enabled
 from .source_excerpt import MAX_EXCERPT_CHARS, page_text, source_text, specific_excerpt
 from .web_list import extract_web_list, normalize_web_list
-from .workspace import WorkspaceError, WorkspaceStore, _json
+from .workspace import WorkspaceError, WorkspaceStore, _json, utc_now
 
 MAX_FEED_BYTES = 2 * 1024 * 1024
 MAX_ENTRIES = 100
@@ -56,11 +56,11 @@ _UNCHANGED = object()
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    return utc_now().isoformat(timespec="microseconds")
 
 
 def _later(hours: float) -> str:
-    return (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat(timespec="microseconds")
+    return (utc_now() + timedelta(hours=hours)).isoformat(timespec="microseconds")
 
 
 def _id() -> str:
@@ -338,7 +338,7 @@ def _window_cutoff() -> date | None:
         days = int(days)
     except (TypeError, ValueError):
         return None
-    return datetime.now(timezone.utc).date() - timedelta(days=days) if days > 0 else None
+    return utc_now().date() - timedelta(days=days) if days > 0 else None
 
 
 def _entry_date(value: object) -> date | None:

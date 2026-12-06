@@ -8,6 +8,7 @@ import math
 import re
 from collections import Counter, defaultdict
 from contextlib import nullcontext
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -15,16 +16,17 @@ from mica.knowledge.profile import ProfileStore
 from mica.knowledge.questions import QuestionStore
 from mica.knowledge.discovery_preferences import DEPTH_LEVELS, is_confirmed_domain
 from mica.knowledge.usage import ARTICLE_VERDICTS, UsageStore, canonical_article_key, canonical_verdict
-from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
+from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now, utc_now
 
 HALF_LIFE_DAYS = 30.0
 DECAY_LAMBDA = math.log(2.0) / HALF_LIFE_DAYS
-TASTE_PROJECTION_VERSION = 3
+TASTE_PROJECTION_VERSION = 5
 KNOWN_FEEDBACK_REVISION_SOURCE = "known_feedback"
 # 方向 topic 的唯一基线亲和度：从未评价、评过又撤销、改评后三个状态共用同一默认值。
 DIRECTION_TOPIC_BASELINE_AFFINITY = 0.55
 KEYWORD_MIN_ARTICLES = 3
-KEYWORD_MAX_PENALTY = 0.16
+KEYWORD_MAX_PENALTY = 0.35
+SLEEP_CONCEPT_WEIGHT = 0.45
 
 DEPTH_LABELS = {
     1: "L1 概览与新闻",
@@ -474,6 +476,7 @@ class TasteModelService:
                        *filter(lambda t: not t.get("direction_id"), topics)][:32],
             "concept_weights": {},
             "signal_type_weights": {},
+            "ranking_weights": {},
             "editorial_rules": [],
             "active_anchors": self._collect_active_anchors(prof),
             "recent_deltas": [],
@@ -552,6 +555,7 @@ class TasteModelService:
             payload = json.loads(row["payload_json"])
             payload.setdefault("concept_weights", {})
             payload.setdefault("signal_type_weights", {})
+            payload.setdefault("ranking_weights", {})
             payload.setdefault("source_signals", {"proven_hosts": [], "noisy_hosts": []})
             payload.setdefault("manual_overrides", {"topics": {}, "concepts": {}, "forgotten_concepts": {}, "forgotten_signal_types": {}})
             keys = set(row.keys())
@@ -630,6 +634,7 @@ class TasteModelService:
             "topics": [dict(t) for t in state.get("topics") or []],
             "concept_weights": {k: dict(v) for k, v in (state.get("concept_weights") or {}).items()},
             "signal_type_weights": {k: dict(v) for k, v in (state.get("signal_type_weights") or {}).items()},
+            "ranking_weights": deepcopy(state.get("ranking_weights") or {}),
             "editorial_rules": [dict(r) for r in (state.get("editorial_rules") or [])],
             "active_anchors": list(state.get("active_anchors") or []),
             "recent_deltas": list(state.get("recent_deltas") or []),
@@ -712,6 +717,9 @@ class TasteModelService:
         forgotten_concepts: dict[str, str] | None = None,
         forgotten_types: dict[str, str] | None = None,
         protect_affinity: bool = False,
+        ranking_weights: dict[str, Any] | None = None,
+        domain: str = "",
+        direction_id: str = "",
     ) -> None:
         """按有效事实累计权重。撤销通过重放当前事实处理。"""
         verdict = canonical_verdict(verdict, reason)
@@ -733,26 +741,33 @@ class TasteModelService:
         depth_delta = float(spec["depth"]) * decay
 
         ts_stamp = ts_now or _now()
+        weight_maps = [(concept_weights, type_weights)]
+        if ranking_weights is not None and domain:
+            scoped = ranking_weights.setdefault(domain, {}).setdefault(
+                direction_id, {"concept_weights": {}, "signal_type_weights": {}},
+            )
+            weight_maps.append((scoped["concept_weights"], scoped["signal_type_weights"]))
 
-        for term in terms:
-            if forgotten_concepts and ts_stamp <= forgotten_concepts.get(term, ""):
-                continue
-            neg_effective = 0.0 if (c_neg > 0 and self._is_protected(term, protected)) else c_neg
-            if c_pos == 0.0 and neg_effective == 0.0:
-                continue
-            entry = dict(concept_weights.get(term) or {"pos": 0.0, "neg": 0.0, "score": 0.0})
-            entry["pos"] = round(float(entry.get("pos", 0.0)) + c_pos, 3)
-            entry["neg"] = round(float(entry.get("neg", 0.0)) + neg_effective, 3)
-            entry["score"] = _bayesian_score(entry["pos"], entry["neg"])
-            entry["updated_at"] = ts_stamp
-            concept_weights[term] = entry
+        for concept_map, type_map in weight_maps:
+            for term in terms:
+                if forgotten_concepts and ts_stamp <= forgotten_concepts.get(term, ""):
+                    continue
+                neg_effective = 0.0 if (c_neg > 0 and self._is_protected(term, protected)) else c_neg
+                if c_pos == 0.0 and neg_effective == 0.0:
+                    continue
+                entry = dict(concept_map.get(term) or {"pos": 0.0, "neg": 0.0, "score": 0.0})
+                entry["pos"] = round(float(entry.get("pos", 0.0)) + c_pos, 3)
+                entry["neg"] = round(float(entry.get("neg", 0.0)) + neg_effective, 3)
+                entry["score"] = _bayesian_score(entry["pos"], entry["neg"])
+                entry["updated_at"] = ts_stamp
+                concept_map[term] = entry
 
-        if signal_type and (t_pos or t_neg) and not (forgotten_types and ts_stamp <= forgotten_types.get(signal_type, "")):
-            entry = dict(type_weights.get(signal_type) or {"pos": 0.0, "neg": 0.0})
-            entry["pos"] = round(float(entry["pos"]) + t_pos, 3)
-            entry["neg"] = round(float(entry["neg"]) + t_neg, 3)
-            entry["score"] = _bayesian_score(entry["pos"], entry["neg"])
-            type_weights[signal_type] = entry
+            if signal_type and (t_pos or t_neg) and not (forgotten_types and ts_stamp <= forgotten_types.get(signal_type, "")):
+                entry = dict(type_map.get(signal_type) or {"pos": 0.0, "neg": 0.0})
+                entry["pos"] = round(float(entry["pos"]) + t_pos, 3)
+                entry["neg"] = round(float(entry["neg"]) + t_neg, 3)
+                entry["score"] = _bayesian_score(entry["pos"], entry["neg"])
+                type_map[signal_type] = entry
 
         if matched is None:
             return
@@ -897,6 +912,7 @@ class TasteModelService:
         *,
         domain: str,
         topic: str = "",
+        direction_id: str = "",
         topic_branch: str = "",
         title: str = "",
         verdict: str,
@@ -930,6 +946,8 @@ class TasteModelService:
             matched = self._match_or_create_topic(
                 topics, domain=domain, topic=topic,
                 topic_branch=topic_branch, base_floor=base_floor,
+                direction=next((d for d in prof.get("discovery_directions", [])
+                                if d["id"] == direction_id and d["domain"] == domain), None),
             )
             protect_affinity = matched["name"] == domain and is_confirmed_domain(prof, domain)
             terms = _normalize_terms(concepts, fallback_text=f"{title} {summary[:160]}", limit=6)
@@ -948,6 +966,7 @@ class TasteModelService:
                 protected=protected,
                 ts_now=ts_now,
                 protect_affinity=protect_affinity,
+                ranking_weights=base["ranking_weights"], domain=domain, direction_id=direction_id,
             )
 
             if len(concept_weights) > 80:
@@ -993,6 +1012,7 @@ class TasteModelService:
             return
         self.apply_signal_feedback(
             domain=meta.get("domain") or "",
+            direction_id=meta.get("direction_id") or "",
             topic_branch=meta.get("topic_branch") or "",
             title=meta.get("title") or "",
             summary=meta.get("summary") or "",
@@ -1001,6 +1021,12 @@ class TasteModelService:
             verdict=verdict,
             connection=connection,
         )
+
+    @staticmethod
+    def _forget_ranking_weight(base: dict[str, Any], kind: str, key: str) -> None:
+        for directions in base["ranking_weights"].values():
+            for weights in directions.values():
+                weights[kind].pop(key, None)
 
     def forget_concept(self, *, revision: int, concept: str) -> dict[str, Any]:
         """白盒移除/遗忘已学到的细粒度概念权重，防止误学锁定。"""
@@ -1019,6 +1045,11 @@ class TasteModelService:
         base["manual_overrides"]["concepts"].pop(raw_low, None)
         ts_now = _now()
         base["manual_overrides"]["forgotten_concepts"][norm_key] = ts_now
+        self._forget_ranking_weight(base, "concept_weights", norm_key)
+        if base["sleep_learning"].get("concepts"):
+            base["sleep_learning"]["concepts"] = {
+                k: v for k, v in base["sleep_learning"]["concepts"].items() if v.get("term", k) != norm_key
+            }
         base["recent_deltas"] = [
             {
                 "action": "forget_concept",
@@ -1104,26 +1135,33 @@ class TasteModelService:
 
         findings = []
         for (domain, direction, term), hits in mentions.items():
-            count, verdict = len(hits), hits[0]["verdict"]
+            active_hits = [row for row in hits if row["at"] > forgotten_concepts.get(term, "")]
+            if len(active_hits) < KEYWORD_MIN_ARTICLES:
+                continue
+            verdict, count = Counter(row["verdict"] for row in active_hits).most_common(1)[0]
             if count < KEYWORD_MIN_ARTICLES or verdict not in ("irrelevant", "too_shallow"):
                 continue
-            if any(row["verdict"] != verdict or row["at"] <= forgotten_concepts.get(term, "") for row in hits):
+            # 允许 <=20% 单次手滑杂音（如 4 负 1 误触），拒绝正负真分歧概念。
+            if (len(active_hits) - count) * 4 > count:
                 continue
             totals = scope_votes[domain, direction]
             if not (totals["high_value"] or totals["useful"]):
                 continue  # 整个范围都缺少正例时，无法归因到这个词。
-            comparison_count = totals.total() - count
+            comparison_count = totals.total() - len(active_hits)
+            if comparison_count <= 0:
+                continue
             comparison_same_verdict = totals[verdict] - count
-            lift = 1.0 - comparison_same_verdict / comparison_count
+            lift = max(0.0, (1.0 - comparison_same_verdict / comparison_count) * (count / len(active_hits)))
             penalty = 0.0
             if verdict == "irrelevant" and term not in manual_concepts and not self._is_protected(term, protected):
                 penalty = round(KEYWORD_MAX_PENALTY * lift * count / (count + 2), 3)
+            matched_rows = [row for row in active_hits if row["verdict"] == verdict]
             findings.append({
                 "term": term, "domain": domain, "direction_id": direction, "verdict": verdict,
                 "articles": count, "comparison_articles": comparison_count,
                 "comparison_same_verdict": comparison_same_verdict, "weight": -penalty,
-                "feedback_ids": sorted(row["id"] for row in hits),
-                "latest_vote_at": max(row["at"] for row in hits),
+                "feedback_ids": sorted(row["id"] for row in matched_rows),
+                "latest_vote_at": max(row["at"] for row in matched_rows),
             })
         findings.sort(key=lambda row: (-row["articles"], row["domain"], row["direction_id"], row["term"]))
         return findings[:24]
@@ -1139,7 +1177,7 @@ class TasteModelService:
     ) -> tuple[dict[str, Any], int]:
         """基于 30 天公开账本按小时量化衰减幂等重算，彻底消除原地累乘衰减。"""
         base = self._base_payload_from_state(state)
-        now_utc = as_of or datetime.now(timezone.utc)
+        now_utc = as_of or utc_now()
         prof = (self.profiles.current() or {}).get("profile") or {}
         domains = list(prof.get("domains") or [])
         base_floor = self._depth_floor_from_profile(str(prof.get("depth") or "practical"))
@@ -1278,6 +1316,7 @@ class TasteModelService:
         protected = self._protected_concepts()
         concept_weights: dict[str, dict[str, Any]] = {}
         type_weights: dict[str, dict[str, Any]] = {}
+        ranking_weights: dict[str, Any] = {}
 
         for item in ledger_items:
             ts_str = str(item["at"])
@@ -1314,6 +1353,8 @@ class TasteModelService:
                 forgotten_concepts=forgotten_concepts,
                 forgotten_types=forgotten_types,
                 protect_affinity=matched is not None and matched["name"] == (item.get("domain") or "") and is_confirmed_domain(prof, item.get("domain") or ""),
+                ranking_weights=ranking_weights, domain=item.get("domain") or "",
+                direction_id=item.get("direction_id") or "",
             )
 
         # 3. 睡梦深度校准与 LLM 提纯概念增量
@@ -1338,9 +1379,16 @@ class TasteModelService:
             return bool(ids and set(ids) <= valid_refs and entry.get("day", "") >= min_day
                         and (not scope or scope in directions))
 
-        concepts_by_term = {key: entry for key, entry in learned_concepts.items()
-                            if entry.get("polarity") == "prefer" and effective(entry)
-                            and entry["day"] > forgotten_concepts.get(entry.get("term", key), "")[:10]}
+        def valid_concept(entry: dict[str, Any]) -> bool:
+            pol, term = entry.get("polarity"), entry.get("term", "")
+            if not term or entry.get("day", "") <= forgotten_concepts.get(term, "")[:10] or not effective(entry):
+                return False
+            if pol == "prefer":
+                return True
+            return (pol == "suppress" and len(entry.get("feedback_ids") or []) >= 2
+                    and term not in manual_concepts and not self._is_protected(term, protected))
+
+        concepts_by_term = {key: entry for key, entry in learned_concepts.items() if valid_concept(entry)}
         depth_by_topic = {key: entry for key, entry in learned_depth.items() if effective(entry)}
         rules_by_text = {(rule["polarity"], rule["text"], rule.get("direction_id") or rule.get("domain", "")): rule
                          for rule in previous_rules if not rule.get("locked")
@@ -1350,20 +1398,19 @@ class TasteModelService:
                 continue
             kind = entry["kind"]
             scope = entry.get("direction_id") or entry["domain"]
-            if kind == "concept" and entry["polarity"] == "prefer":
-                term = entry["term"]
-                if entry["day"] > forgotten_concepts.get(term, "")[:10]:
-                    concepts_by_term[hashlib.sha256(_json([scope, term]).encode()).hexdigest()[:32]] = entry
+            if kind == "concept" and valid_concept(entry):
+                concepts_by_term[hashlib.sha256(_json([scope, entry["term"]]).encode()).hexdigest()[:32]] = entry
             elif kind == "depth":
                 depth_by_topic[scope] = entry
             elif kind == "rule":
                 pol, txt = entry["polarity"], entry["text"]
                 rule_id = hashlib.sha256(_json([scope, pol, txt]).encode()).hexdigest()[:32]
-                rules_by_text[(pol, txt, scope)] = {**entry, "id": rule_id, "locked": False}
+                rules_by_text[(pol, txt, scope)] = {**entry, "id": rule_id, "origin": "sleep", "locked": False}
 
         for key, entry in concepts_by_term.items():
             age = max(0, (now_utc.date() - datetime.fromisoformat(entry["day"]).date()).days)
-            concepts_by_term[key] = {**entry, "weight": round(0.22 * math.exp(-DECAY_LAMBDA * age), 3)}
+            sign = -1.0 if entry.get("polarity") == "suppress" else 1.0
+            concepts_by_term[key] = {**entry, "weight": round(sign * SLEEP_CONCEPT_WEIGHT * math.exp(-DECAY_LAMBDA * age), 3)}
         keyword_feedback = self._keyword_feedback(list(latest.values()), directions, protected,
                                                    manual_concepts, forgotten_concepts)
         base["sleep_learning"] = {"concepts": concepts_by_term, "depth": depth_by_topic,
@@ -1476,6 +1523,7 @@ class TasteModelService:
                        *filter(lambda t: not t.get("direction_id"), topics)][:32],
             "concept_weights": concept_weights,
             "signal_type_weights": type_weights,
+            "ranking_weights": ranking_weights,
             "editorial_rules": [*locked_rules, *unlocked_rules][:20],
             "active_anchors": self._collect_active_anchors(prof),
             "source_signals": clean_signals,
@@ -1488,7 +1536,7 @@ class TasteModelService:
             raise WorkspaceError("模型归纳须使用每日睡梦的独立授权", 409)
         if not force:
             state = self.current()
-            if datetime.now(timezone.utc) - datetime.fromisoformat(state["created_at"]) < timedelta(days=1):
+            if utc_now() - datetime.fromisoformat(state["created_at"]) < timedelta(days=1):
                 return state
         return self.recompute_local()
 
@@ -1541,8 +1589,8 @@ class TasteModelService:
         previous_concepts = (prev.get("sleep_learning") or {}).get("concepts") or {}
         learning = new_payload["sleep_learning"]
         for key, entry in (learning.get("concepts") or {}).items():
-            if key not in previous_concepts:
-                concepts_added_prefer.append(entry["term"])
+            if (previous_concepts.get(key) or {}).get("polarity") != entry.get("polarity"):
+                (concepts_added_suppress if entry.get("polarity") == "suppress" else concepts_added_prefer).append(entry["term"])
         previous_penalties = {(entry["domain"], entry["direction_id"], entry["term"])
                               for entry in (prev.get("sleep_learning") or {}).get("keyword_feedback", [])
                               if entry["weight"] < 0}
@@ -1808,6 +1856,7 @@ class TasteModelService:
         if forget_signal_type:
             st = forget_signal_type.strip()
             base["signal_type_weights"].pop(st, None)
+            self._forget_ranking_weight(base, "signal_type_weights", st)
             base["manual_overrides"]["forgotten_signal_types"][st] = ts_now
             effects.append(f"已遗忘信息形态「{st}」权重")
 
@@ -1824,6 +1873,7 @@ class TasteModelService:
                 }
                 if len(base["sleep_learning"]["concepts"]) == len(contributions) and norm not in base["manual_overrides"]["concepts"]:
                     base["concept_weights"].pop(norm, None)
+                    self._forget_ranking_weight(base, "concept_weights", norm)
                     base["manual_overrides"]["forgotten_concepts"][norm] = ts_now
                 effects.append(f"已撤销睡梦概念「{val}」")
             elif kind == "rule":
@@ -1926,15 +1976,15 @@ class TasteModelService:
     def scoped_concepts(state: dict[str, Any]) -> list[dict[str, Any]]:
         forbidden = (state.get("manual_overrides") or {}).get("forgotten_concepts") or {}
         learning = state.get("sleep_learning") or {}
-        preferred = [entry for entry in (learning.get("concepts") or {}).values()
-                     if entry.get("polarity") == "prefer" and entry.get("weight")
-                     and entry.get("day", "") > forbidden.get(entry["term"], "")[:10]]
+        learned = [entry for entry in (learning.get("concepts") or {}).values()
+                   if entry.get("polarity") in ("prefer", "suppress") and entry.get("weight")
+                   and entry.get("day", "") > forbidden.get(entry["term"], "")[:10]]
         rank_penalties = [entry for entry in learning.get("keyword_feedback") or [] if entry["weight"] < 0
                           and entry["latest_vote_at"] > forbidden.get(entry["term"], "")]
-        return [*preferred, *rank_penalties]
+        return [*learned, *rank_penalties]
 
     def feedback_references(self, *, connection: Any = None) -> list[dict[str, Any]]:
-        now = datetime.now(timezone.utc)
+        now = utc_now()
         with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
             rows = self.usage.public_article_signals(db, (now - timedelta(days=30)).isoformat(), now.isoformat())
         refs = []
@@ -2003,8 +2053,24 @@ class TasteModelService:
     def screening_context(self) -> dict[str, Any]:
         state = self.current()
         manual_concepts = state["manual_overrides"].get("concepts") or {}
-        approved_rules = [rule for rule in state.get("editorial_rules", [])
-                          if rule.get("origin") == "manual" or rule.get("locked")]
+        today = utc_now().date().isoformat()
+        sleep_rule_refs = {
+            ref for r in state.get("editorial_rules", [])
+            if not (r.get("origin") == "manual" or r.get("locked"))
+            for ref in (r.get("feedback_ids") or []) if isinstance(ref, str)
+        }
+        valid_rule_refs = set()
+        if sleep_rule_refs:
+            with self.workspace.connection() as db:
+                valid_rule_refs = self.usage.valid_public_feedback_ids(db, sleep_rule_refs)
+        approved_rules = [
+            rule for rule in state.get("editorial_rules", [])
+            if rule.get("origin") == "manual" or rule.get("locked") or (
+                len(rule.get("feedback_ids") or []) >= 2
+                and rule.get("expires_on", "9999-12-31") >= today
+                and set(rule["feedback_ids"]) <= valid_rule_refs
+            )
+        ]
         public = self.public_prompt_context(state={**state, "editorial_rules": approved_rules})
         feedback_refs = self.feedback_references()
         feedback_scopes = {ref["id"]: (ref["domain"], ref["direction_id"]) for ref in feedback_refs}
