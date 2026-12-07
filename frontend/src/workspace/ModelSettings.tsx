@@ -7,8 +7,9 @@ import type { AiOperation } from "./aiOperation";
 import { BudgetSettings } from "./BudgetSettings";
 import { ModelTokenUsage } from "./ModelTokenUsage";
 import { SearchProviderSettings } from "./SearchProviderSettings";
-import { SettingsSaveBar } from "./SettingsLayout";
+import { NumberInputs, SettingsSaveBar } from "./SettingsLayout";
 import {
+  appNumberFields,
   defaultPoolModel,
   filterDiscoveredModels,
   findDuplicateModelAlias,
@@ -20,18 +21,16 @@ import {
   modelOffer,
   modelKeyStatusLabel,
   OPENROUTER_MODEL_FILTERS,
+  parseNumbers,
+  SLEEP_NUMBER_KEYS,
 } from "./modelPool";
-import type { OpenRouterModelFilter } from "./modelPool";
+import type { AppNumberKey, ModelNumberKey, NumberDraft, NumberField, OpenRouterModelFilter } from "./modelPool";
 import { modelSettingsTabs } from "./routes";
 import type { ModelSettingsTab } from "./routes";
 import type { AppRouteConfig, ModelPoolEntry, ModelPoolResponse, ModelPricing, ModelTestResult, ProviderPreset } from "./types";
 import { Empty, StatusPill, Tabs } from "./ui";
 
-type ModelNumber = "max_output_tokens" | "timeout_seconds";
-type AppNumber = ModelNumber | "workers" | "max_input_tokens" | "max_item_chars" | "retries";
 type PricingKey = "input_per_1m" | "cache_read_per_1m" | "cache_write_per_1m" | "output_per_1m";
-type NumberDraft<K extends string> = Partial<Record<K, string>>;
-type NumberField<K extends string> = { key: K; label: string; min: number; max: number; inherit?: boolean; hint?: string };
 
 type PricingCurrency = "CNY" | "USD";
 const USD_TO_CNY = 7.25;
@@ -68,19 +67,13 @@ const modelSummaryPriceText = (model: ModelPoolEntry) => {
   return { text, tone: active.source === "custom" ? ("custom" as const) : ("builtin" as const), title };
 };
 
-const modelNumbers: NumberField<ModelNumber>[] = [
+const modelNumbers: NumberField<ModelNumberKey>[] = [
   { key: "max_output_tokens", label: "默认输出上限（Token）", min: 256, max: 65536 },
   { key: "timeout_seconds", label: "默认请求超时（秒）", min: 5, max: 600 },
+  { key: "max_input_tokens", label: "输入上限（Token）", min: 2000, max: 2000000, inherit: true, hint: "可选，用于主备切换时重装睡梦批次。" },
+  { key: "context_window", label: "上下文窗口（Token）", min: 2000, max: 2000000, inherit: true, hint: "可选，留空按应用预算估算。" },
 ];
-const appNumbers: NumberField<AppNumber>[] = [
-  { key: "max_output_tokens", label: "单次输出上限（Token）", min: 256, max: 65536, inherit: true, hint: "留空使用模型的默认上限。部分模型的思考与正文共用此上限。" },
-  { key: "timeout_seconds", label: "单次请求超时（秒）", min: 10, max: 600, inherit: true, hint: "留空使用模型的默认超时。" },
-  { key: "workers", label: "同时处理批次数", min: 1, max: 8, hint: "2 批及以上自动使用模型池。" },
-  { key: "max_input_tokens", label: "每批输入预算（Token）", min: 4000, max: 256000 },
-  { key: "max_item_chars", label: "单条正文上限（字符）", min: 500, max: 120000 },
-  { key: "retries", label: "失败重试次数", min: 0, max: 3 },
-];
-const screeningNumbers = new Set<AppNumber>(["workers", "max_input_tokens", "max_item_chars"]);
+const screeningNumbers = new Set<AppNumberKey>(["workers", "max_input_tokens", "max_item_chars"]);
 const routeLimit = 16;
 const thinkingLabels = { default: "跟随模型", off: "关闭思考", on: "开启思考" };
 const effortLabels = { default: "跟随模型", low: "低", medium: "中", high: "高" };
@@ -90,8 +83,8 @@ type PoolDraft = {
   activeUid: string;
   routes: Record<string, string[]>;
   configs: Record<string, AppRouteConfig>;
-  modelValues: Record<string, NumberDraft<ModelNumber>>;
-  appValues: Record<string, NumberDraft<AppNumber>>;
+  modelValues: Record<string, NumberDraft<ModelNumberKey>>;
+  appValues: Record<string, NumberDraft<AppNumberKey>>;
   pricingValues: Record<string, NumberDraft<PricingKey>>;
 };
 type PatchPool = (change: (draft: PoolDraft) => Partial<PoolDraft>) => void;
@@ -155,45 +148,6 @@ function parseModelPricing(
 
 function appLabel(label: string) {
   return label.split("（", 1)[0];
-}
-
-function parseNumbers<K extends string>(fields: NumberField<K>[], drafts: NumberDraft<K> | undefined, scope: string) {
-  const overrides: Partial<Record<K, number>> = {};
-  for (const { key, label, min, max, inherit } of fields) {
-    const raw = drafts?.[key]?.trim();
-    if (raw === undefined) continue;
-    if (inherit && (raw === "" || raw === "0")) {
-      overrides[key] = 0;
-      continue;
-    }
-    const value = Number(raw);
-    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < min || value > max) {
-      throw new Error(`${scope}的「${label}」须为 ${min} 至 ${max} 的整数${inherit ? "，也可留空跟随模型" : ""}。`);
-    }
-    overrides[key] = value;
-  }
-  return overrides;
-}
-
-function NumberInputs<K extends string>({ fields, values, drafts, disabled, onChange }: {
-  fields: NumberField<K>[];
-  values: Record<K, number>;
-  drafts: NumberDraft<K> | undefined;
-  disabled: boolean;
-  onChange: (key: K, value: string) => void;
-}) {
-  return fields.map(({ key, label, inherit, hint }) => {
-    const value = values[key];
-    return (
-      <label key={key}>
-        {label}
-        <input inputMode="numeric" disabled={disabled} placeholder={inherit ? "跟随模型" : undefined}
-          value={drafts?.[key] ?? (inherit && value === 0 ? "" : value)}
-          onChange={(event) => onChange(key, event.target.value)} />
-        {hint && <small>{hint}</small>}
-      </label>
-    );
-  });
 }
 
 export function ModelSettings({ active, tab, application, onTabChange, onChanged }: {
@@ -275,7 +229,7 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
       const duplicate = findDuplicateModelAlias(models);
       if (duplicate) throw new Error(`模型名称「${duplicate}」重复，请在模型池修改名称。`);
       const configs = Object.fromEntries(Object.entries(draft.configs).map(([key, config]) => [
-        key, { ...config, ...parseNumbers(appNumbers, draft.appValues[key], appLabel(labels[key] ?? key)) },
+        key, { ...config, ...parseNumbers(appNumberFields(key), draft.appValues[key], appLabel(labels[key] ?? key)) },
       ]));
       const next = await api<ModelPoolResponse>("/models/pool", {
         method: "PUT",
@@ -459,12 +413,16 @@ function ModelRoutes({ app, labels, draft, recommendations, patch, busy }: {
   const recommendation = recommendations?.[currentApp];
   const sleep = currentApp === "sleep";
   const parallelScreening = currentApp === "screening" && Number(draft.appValues[currentApp]?.workers ?? config?.workers) > 1;
-  const common = appNumbers.filter(({ key }) => key === "max_output_tokens" || key === "timeout_seconds"
-    || (currentApp === "screening" && screeningNumbers.has(key)) || (currentApp === "reading" && key === "max_item_chars"));
+  const common = appNumberFields(currentApp).filter(({ key }) => (
+    sleep ? SLEEP_NUMBER_KEYS.has(key)
+      : key === "max_output_tokens" || key === "timeout_seconds"
+        || (currentApp === "screening" && screeningNumbers.has(key))
+        || (currentApp === "reading" && key === "max_item_chars")
+  ));
   const editConfig = (change: Partial<AppRouteConfig>) => patch((current) => ({
     configs: { ...current.configs, [currentApp]: { ...current.configs[currentApp], ...change } },
   }));
-  const editNumber = (key: AppNumber, value: string) => patch((current) => ({
+  const editNumber = (key: AppNumberKey, value: string) => patch((current) => ({
     appValues: { ...current.appValues, [currentApp]: { ...current.appValues[currentApp], [key]: value } },
   }));
   const setRoute = (uids: string[]) => patch((current) => {
@@ -553,7 +511,7 @@ function ModelRoutes({ app, labels, draft, recommendations, patch, busy }: {
             <details className="settings-disclosure">
               <summary>高级参数 <ChevronDown size={16} aria-hidden="true" /></summary>
               <div className="settings-fields">
-                {!sleep && <NumberInputs fields={appNumbers.filter(({ key }) => key === "retries")}
+                {!sleep && <NumberInputs fields={appNumberFields(currentApp).filter(({ key }) => key === "retries")}
                   values={config} drafts={draft.appValues[currentApp]} disabled={busy} onChange={editNumber} />}
                 <label>推理强度
                   <select value={config.reasoning_effort} disabled={busy || config.thinking === "off"}

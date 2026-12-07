@@ -1,6 +1,51 @@
 import { parseApiKey } from "./api";
 import type { ModelPoolEntry, ProviderPreset } from "./types";
 
+export type ModelNumberKey = "max_output_tokens" | "timeout_seconds" | "max_input_tokens" | "context_window";
+export type AppNumberKey = ModelNumberKey | "workers" | "max_item_chars" | "retries";
+export type NumberDraft<K extends string> = Partial<Record<K, string>>;
+export type NumberField<K extends string> = { key: K; label: string; min: number; max: number; inherit?: boolean; hint?: string };
+
+export const SLEEP_NUMBER_KEYS = new Set<AppNumberKey>(["max_input_tokens", "max_output_tokens", "timeout_seconds"]);
+
+const APP_NUMBERS: NumberField<AppNumberKey>[] = [
+  { key: "max_output_tokens", label: "单次输出上限（Token）", min: 256, max: 65536, inherit: true, hint: "留空使用模型的默认上限。部分模型的思考与正文共用此上限。" },
+  { key: "timeout_seconds", label: "单次请求超时（秒）", min: 10, max: 600, inherit: true, hint: "留空使用模型的默认超时。" },
+  { key: "workers", label: "同时处理批次数", min: 1, max: 8, hint: "2 批及以上自动使用模型池。" },
+  { key: "max_input_tokens", label: "每批输入预算（Token）", min: 4000, max: 256000 },
+  { key: "max_item_chars", label: "单条正文上限（字符）", min: 500, max: 120000 },
+  { key: "retries", label: "失败重试次数", min: 0, max: 3 },
+];
+
+export function appNumberFields(appKey: string): NumberField<AppNumberKey>[] {
+  if (appKey !== "sleep") return APP_NUMBERS;
+  return APP_NUMBERS.map((field) => (
+    field.key === "max_input_tokens"
+      ? { ...field, label: "单次最高输入（Token）", min: 2000, hint: "16000 为推荐试配值（非固定默认或上限）；切换备模时按实际容量重装批。" }
+      : field.key === "timeout_seconds"
+        ? { ...field, label: "整次请求截止（秒）" }
+        : field
+  ));
+}
+
+export function parseNumbers<K extends string>(fields: NumberField<K>[], drafts: NumberDraft<K> | undefined, scope: string) {
+  const overrides: Partial<Record<K, number>> = {};
+  for (const { key, label, min, max, inherit } of fields) {
+    const raw = drafts?.[key]?.trim();
+    if (raw === undefined) continue;
+    if (inherit && (raw === "" || raw === "0")) {
+      overrides[key] = 0;
+      continue;
+    }
+    const value = Number(raw);
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < min || value > max) {
+      throw new Error(`${scope}的「${label}」须为 ${min} 至 ${max} 的整数${inherit ? "，也可留空跟随模型" : ""}。`);
+    }
+    overrides[key] = value;
+  }
+  return overrides;
+}
+
 type Protocol = ModelPoolEntry["protocol"];
 
 export const OPENROUTER_MODEL_FILTERS = [

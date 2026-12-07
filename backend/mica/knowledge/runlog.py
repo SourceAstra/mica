@@ -63,6 +63,7 @@ TASK_NAMES: dict[str, str] = {
     "KEEP": "Keep",
     "STUDIO": "Studio",
     "BOOT": "Boot",
+    "SLEEP": "Sleep Review",
 }
 # LLM 行的 event 是应用名（settings.invoke_pool_model 的 app 参数），映射到该应用的任务名。
 APP_NAMES: dict[str, str] = {

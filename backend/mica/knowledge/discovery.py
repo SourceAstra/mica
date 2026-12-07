@@ -20,11 +20,11 @@ from .discovery_limits import JOB_LEASE, backoff_minutes, limit_fields, stage_li
 from .domain_policy import domain_key, policy_for
 from .discovery_excerpt import CandidateExcerpts
 from .intelligence import (
-    BRIEF_READY_SQL, BRIEF_VERSION, LEGACY_TASTE_FILTER_PATTERN, SCREENING_FILTERED_SQL,
+    BRIEF_READY_SQL, BRIEF_VERSION, L1_UNMATCHED_TOPIC_REASON, LEGACY_TASTE_FILTER_PATTERN, SCREENING_FILTERED_SQL,
     SCREENING_INCOMPLETE_SQL, SCREENING_PENDING_SQL, TASTE_SUPPRESSION_REASON,
     IntelligenceBrief, PartialScreeningFailure, PreprocessedEntry, _fallback_cluster_key,
     evaluate_l1_noise, evaluate_l2_gate, l1_can_reopen, preprocess_batch, release_noise_reason,
-    screening_score,
+    screening_score, select_l1_empirical_admissions,
 )
 from .discovery_preferences import PROFILE_EXCLUDED_REASON
 from .discovery_lineage import set_source_decision, source_decision_allows, version_of
@@ -66,7 +66,7 @@ def _title_jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(a | b)
 
 
-DEFAULT_SLEEP = {"enabled": True, "time": "00:30", "use_model": False, "auto_search": True}
+DEFAULT_SLEEP = {"enabled": True, "time": "00:30", "use_model": False, "auto_search": True, "max_calls_per_night": 4}
 
 DEFAULT_POLICY = {
     "version": 1,
@@ -343,6 +343,10 @@ class DiscoveryService:
                 if type(flag) is not bool:
                     raise WorkspaceError("睡梦授权开关无效", 422)
                 value["sleep"][field] = flag
+            max_calls = sleep.get("max_calls_per_night", old["value"]["sleep"].get("max_calls_per_night", 4))
+            if type(max_calls) is not int or not 1 <= max_calls <= 32:
+                raise WorkspaceError("睡梦每晚模型调用次数须为 1 至 32 的整数", 422)
+            value["sleep"]["max_calls_per_night"] = max_calls
             if value != old["value"]:
                 db.execute(
                     """UPDATE workspace_settings SET value=?,revision_id=?,updated_at=?
@@ -1156,9 +1160,11 @@ class DiscoveryService:
             # Stage 1：先对整批候选统一执行 0-Token 漏斗（标题去重 + L1 规则），避免按小批切片反复交固定 Prompt 税
             survivors: list[Any] = []
             pre_rejected: list[tuple[Any, str, str | None]] = []
+            l1_blocked: list[tuple[int, Any, str]] = []
             intra_batch_tokens: list[set[str]] = []
             chunk_protected_ids: set[str] = set()
-            for row in rows:
+            l1_admitted_ids: set[str] = set()
+            for idx, row in enumerate(rows):
                 if row["brief_ready"]:
                     continue
                 is_prot = row["id"] in protected_ids or (row["url"] and canonical_article_key(url=row["url"]) in protected_urls)
@@ -1185,13 +1191,29 @@ class DiscoveryService:
                     discovery_profile=active.get("profile"),
                 )
                 if l1_reason:
-                    pre_rejected.append(
-                        (row, l1_reason, profile_revision if l1_reason == PROFILE_EXCLUDED_REASON else None)
-                    )
+                    if use_model and l1_reason == L1_UNMATCHED_TOPIC_REASON:
+                        l1_blocked.append((idx, row, l1_reason))
+                    else:
+                        pre_rejected.append(
+                            (row, l1_reason, profile_revision if l1_reason == PROFILE_EXCLUDED_REASON else None)
+                        )
                     continue
                 if len(toks) >= 3:
                     intra_batch_tokens.append(toks)
                 survivors.append(row)
+            if l1_blocked:
+                admitted_idx = select_l1_empirical_admissions(l1_blocked, total_count=len(rows))
+                for idx, row, l1_reason in l1_blocked:
+                    if idx in admitted_idx:
+                        l1_admitted_ids.add(row["id"])
+                        toks = _norm_title_tokens(row["title"])
+                        if len(toks) >= 3:
+                            intra_batch_tokens.append(toks)
+                        survivors.append(row)
+                    else:
+                        pre_rejected.append((row, l1_reason, None))
+                if l1_admitted_ids:
+                    runlog.log("SCREEN", "l1_empirical", "admitted", count=len(l1_admitted_ids), total=len(rows))
 
             if pre_rejected:
                 with self.workspace.connection(write=True) as db:
@@ -1262,6 +1284,7 @@ class DiscoveryService:
                         discovery_profile=active.get("profile"),
                         policy_record=policy_record,
                         domain_anchors=domain_anchors,
+                        l1_admitted_ids=l1_admitted_ids,
                     )
                 except PartialScreeningFailure as exc:
                     decisions = exc.entries

@@ -625,6 +625,14 @@ def _extract_model_ids(
     return sorted(out)
 
 
+def estimate_text_tokens(text: str) -> int:
+    """保守估算中英混排文本 Token，避免 ASCII 转义字节误杀中文。"""
+    if not text:
+        return 0
+    non_ascii = sum(1 for ch in text if ord(ch) > 127)
+    return max(1, int(non_ascii * 1.25 + (len(text) - non_ascii) * 0.3) + 1)
+
+
 class SettingsStore:
     # 应用模型路由：每个应用可绑定一组有序模型池与独立推理/装箱参数；未配置的应用沿用全局默认模型。
     MODEL_APPS = {
@@ -689,11 +697,35 @@ class SettingsStore:
             "retries": 0,
             "max_output_tokens": 2048,
             "timeout_seconds": 120,
-            "max_input_tokens": 4500,
+            "max_input_tokens": 16000,
             "max_item_chars": 4000,
             "workers": 1,
         },
     }
+
+    estimate_text_tokens = staticmethod(estimate_text_tokens)
+
+    @classmethod
+    def _estimate_payload_tokens(cls, payload: dict[str, Any]) -> int:
+        total = 24
+        if isinstance(payload.get("system"), str):
+            total += cls.estimate_text_tokens(payload["system"])
+        for msg in payload.get("messages") or []:
+            if isinstance(msg, dict):
+                total += 12 + cls.estimate_text_tokens(str(msg.get("content") or ""))
+        return total
+
+    @staticmethod
+    def _sleep_candidate_input_budget(chosen: dict[str, Any], requested_budget: int, max_output: int) -> int:
+        budget = max(256, int(requested_budget))
+        model_cap = int(chosen.get("max_input_tokens") or 0)
+        if model_cap > 0:
+            budget = min(budget, model_cap)
+        ctx_window = int(chosen.get("context_window") or 0)
+        if ctx_window > 0:
+            headroom = min(max(0, int(max_output)), max(256, ctx_window // 2))
+            budget = min(budget, max(512, ctx_window - headroom))
+        return budget
 
     @classmethod
     def _normalize_app_configs(
@@ -751,7 +783,7 @@ class SettingsStore:
                 "max_input_tokens": _clamp_int(
                     src.get("max_input_tokens", defaults["max_input_tokens"]),
                     defaults["max_input_tokens"],
-                    4000,
+                    2000 if app == "sleep" else 4000,
                     256000,
                 ),
                 "max_item_chars": _clamp_int(
@@ -763,7 +795,7 @@ class SettingsStore:
                 "workers": workers,
             }
             if app == "sleep":
-                configs[app].update({key: defaults[key] for key in ("retries", "max_input_tokens", "max_item_chars", "workers")})
+                configs[app].update({key: defaults[key] for key in ("retries", "max_item_chars", "workers")})
         return configs
 
     @staticmethod
@@ -848,7 +880,7 @@ class SettingsStore:
         """默认值升级迁移（v2→v3）：仅把等于旧版默认的值改为新默认，用户自定义保留；幂等。"""
         ver_row = db.execute("SELECT value FROM workspace_settings WHERE key='defaults_version'").fetchone()
         cur_ver = json.loads(ver_row[0]) if ver_row else 0
-        if isinstance(cur_ver, int) and cur_ver >= 3:
+        if isinstance(cur_ver, int) and cur_ver >= 4:
             return
         ts = _now()
 
@@ -909,18 +941,34 @@ class SettingsStore:
                     cfg["max_age_days"] = 90
                     db.execute("UPDATE feed_sources SET config_json=? WHERE id=?", (_json(cfg), row["id"]))
 
-        # v3：默认开启睡梦自动补搜（仅作用于已授权 public_search 方向，受 7 天二阶 ROI 冷却保护）
+        # v3→v4：升级睡梦自动补搜及 16,000 Token 建议预算（用户自定义非旧默认保留）
         row = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
         if row:
             value = json.loads(row[0])
             sleep = value.get("sleep")
-            if isinstance(sleep, dict) and sleep.get("auto_search") is False:
-                sleep["auto_search"] = True
-                _update("discovery", value)
+            if isinstance(sleep, dict):
+                changed = False
+                if sleep.get("auto_search") is False and (not isinstance(cur_ver, int) or cur_ver < 3):
+                    sleep["auto_search"] = True
+                    changed = True
+                if "max_calls_per_night" not in sleep:
+                    sleep["max_calls_per_night"] = 4
+                    changed = True
+                if changed:
+                    _update("discovery", value)
+
+        if not isinstance(cur_ver, int) or cur_ver < 4:
+            pool_row = db.execute("SELECT value FROM workspace_settings WHERE key='model_pool'").fetchone()
+            if pool_row:
+                pool = json.loads(pool_row[0])
+                sleep_cfg = (pool.get("app_configs") or {}).get("sleep")
+                if isinstance(sleep_cfg, dict) and sleep_cfg.get("max_input_tokens") == 4500:
+                    sleep_cfg["max_input_tokens"] = 16000
+                    _update("model_pool", pool)
 
         db.execute(
             "INSERT OR REPLACE INTO workspace_settings VALUES ('defaults_version',?,?,?)",
-            (_json(3), _id(), ts),
+            (_json(4), _id(), ts),
         )
 
     def get_output_language(self) -> dict[str, Any]:
@@ -1222,6 +1270,12 @@ class SettingsStore:
                 "timeout_seconds": max(5, min(int(item.get("timeout_seconds") or 300), 600)),
                 "enabled": bool(item.get("enabled", True)),
             }
+            for opt_key in ("max_input_tokens", "context_window"):
+                if item.get(opt_key) not in (None, "", 0):
+                    try:
+                        entry_dict[opt_key] = max(2000, min(int(item[opt_key]), 2_000_000))
+                    except (TypeError, ValueError):
+                        pass
             if user_agent:
                 entry_dict["user_agent"] = user_agent
             if custom_pricing is not None:
@@ -1659,10 +1713,9 @@ class SettingsStore:
             user_agent=user_agent,
         )
         if max_payload_bytes:
-            # ASCII 转义及默认分隔符比传输 JSON 更保守；这不是供应商 tokenizer 的物理上界。
-            estimated = len(json.dumps(payload, ensure_ascii=True).encode("utf-8"))
+            estimated = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
             if estimated > max_payload_bytes:
-                raise WorkspaceError("睡梦复盘输入超过封装字节预算", 422)
+                raise WorkspaceError("请求载荷超过物理安全字节上限", 422)
             if usage_result is not None:
                 usage_result["estimated_input_tokens"] = estimated
         check_cancelled()
@@ -1936,23 +1989,27 @@ class SettingsStore:
         *,
         system: str,
         messages: list[dict[str, str]],
-        max_input_tokens: int,
-        max_output_tokens: int,
+        max_input_tokens: int = 0,
+        max_output_tokens: int = 0,
         before_send: Callable[[sqlite3.Connection], None] | None = None,
         validate_reply: Callable[[str], Any] | None = None,
         attempt_usage: dict[str, Any] | None = None,
+        prepare_messages: Callable[[int], tuple[list[dict[str, str]], Any]] | None = None,
+        timeout_override: int = 0,
     ) -> dict[str, Any]:
-        """按睡梦应用路由尝试候选，在每次尝试前独立核权和计量。"""
-        if not 0 < max_input_tokens <= 4500 or not 0 <= max_output_tokens <= 65536:
-            raise WorkspaceError("睡梦复盘输入预算须为 1–4500 字节，输出上限须为 0（跟随应用）或 1–65536 Token", 422)
+        """按睡梦应用路由尝试候选，支持故障切换按备模容量重装批及独立计量。"""
+        if not 0 <= max_input_tokens <= 256000 or not 0 <= max_output_tokens <= 65536:
+            raise WorkspaceError("睡梦复盘输入预算须为 0（跟随设置）或 1–256000 Token，输出上限须为 0–65536 Token", 422)
         candidates, policy, app_cfg = self._resolve_pool_candidates(
             app="sleep", max_tokens_override=max_output_tokens,
         )
+        requested_input = max_input_tokens or int(app_cfg.get("max_input_tokens") or 16000)
         language = "the article's language" if policy["language"] == "source" else policy["language"]
         system += f"\nWrite reasons in {language}. Keep original technical terms in searches."
-        est_in = max(1, (len(system) + sum(len(m.get("content", "")) for m in messages)) // 4)
         totals = attempt_usage if attempt_usage is not None else {}
         totals.update(requests=0, estimated_input_tokens=0, input_tokens=0, output_tokens=0)
+        total_timeout_s = int(timeout_override or app_cfg.get("timeout_seconds") or 0)
+        deadline = (time.monotonic() + total_timeout_s) if total_timeout_s > 0 else None
         last_error: WorkspaceError | None = None
         for index, chosen in enumerate(candidates):
             key = self._resolve_key(api_key_env=chosen.get("api_key_env", ""), existing_uid=chosen["uid"])
@@ -1960,16 +2017,31 @@ class SettingsStore:
                 last_error = WorkspaceError(f"模型 {chosen['uid']} 缺少可用 API Key", 409)
                 continue
             max_tokens = chosen["request_max_tokens"]
-            # 在消费日预算之前核验封装；_invoke_chat 在 POST 前用同一 payload 再次守门。
+            effective_input = self._sleep_candidate_input_budget(chosen, requested_input, max_tokens)
+            batch_ctx = None
+            attempt_messages = messages
+            if prepare_messages is not None:
+                attempt_messages, batch_ctx = prepare_messages(effective_input)
+                if not attempt_messages:
+                    last_error = WorkspaceError("当前候选容量不足以装入最小复盘批次", 422)
+                    continue
             _, _, _, payload = self._prepare_chat_request(
                 base_url=chosen["base_url"], protocol=chosen["protocol"],
-                model_id=chosen["model_id"], api_key=key, system=system, messages=messages,
+                model_id=chosen["model_id"], api_key=key, system=system, messages=attempt_messages,
                 max_tokens=max_tokens, reasoning_fields=chosen["reasoning_fields"],
             )
-            payload_bytes = len(json.dumps(payload, ensure_ascii=True).encode("utf-8"))
-            if payload_bytes > max_input_tokens:
-                last_error = WorkspaceError("睡梦复盘输入超过封装字节预算", 422)
+            est_in = self._estimate_payload_tokens(payload)
+            if est_in > effective_input:
+                last_error = WorkspaceError(f"睡梦复盘估算输入 {est_in} Token 超过预算 {effective_input}", 422)
                 continue
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem < 2.0:
+                    last_error = WorkspaceError("睡梦复盘已达整次请求截止时间", 504)
+                    break
+                req_timeout = max(1, int(rem))
+            else:
+                req_timeout = chosen["timeout_seconds"]
             check_cancelled()
             try:
                 self.consume_budget("model", 1, model=chosen, estimated_input_tokens=est_in, before_send=before_send)
@@ -1979,7 +2051,7 @@ class SettingsStore:
                 last_error = exc
                 continue
             totals["requests"] += 1
-            totals["estimated_input_tokens"] += payload_bytes
+            totals["estimated_input_tokens"] += est_in
             result: dict[str, Any] = {"model_uid": chosen["uid"], "input_tokens": None, "output_tokens": None}
             t0 = time.monotonic()
             with self._pool_lock:
@@ -1987,10 +2059,11 @@ class SettingsStore:
             try:
                 result["reply"] = self._invoke_chat(
                     base_url=chosen["base_url"], protocol=chosen["protocol"],
-                    model_id=chosen["model_id"], api_key=key, system=system, messages=messages,
+                    model_id=chosen["model_id"], api_key=key, system=system, messages=attempt_messages,
                     max_tokens=max_tokens,
-                    timeout=int(app_cfg.get("timeout_seconds") or 0) or chosen["timeout_seconds"],
-                    reasoning_fields=chosen["reasoning_fields"], usage_result=result, max_payload_bytes=max_input_tokens, usage_app="sleep",
+                    timeout=req_timeout,
+                    reasoning_fields=chosen["reasoning_fields"], usage_result=result,
+                    max_payload_bytes=max(262_144, effective_input * 8), usage_app="sleep",
                     custom_pricing=chosen.get("pricing"),
                     user_agent=str(chosen.get("user_agent") or ""),
                 )
@@ -2010,7 +2083,10 @@ class SettingsStore:
                     self._pool_inflight[chosen["uid"]] = max(0, self._pool_inflight.get(chosen["uid"], 1) - 1)
             runlog.log("LLM", "sleep", "✓", model=chosen["uid"],
                        dur=f"{time.monotonic() - t0:.1f}s", reply_chars=len(result["reply"]))
-            return {**result, **totals}
+            out = {**result, **totals}
+            if prepare_messages is not None:
+                out["batch_context"] = batch_ctx
+            return out
         raise last_error or WorkspaceError("无可用睡梦模型", 409)
 
     def invoke_pool_model(

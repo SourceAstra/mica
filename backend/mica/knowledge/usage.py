@@ -24,6 +24,15 @@ LOGGER = logging.getLogger(__name__)
 
 _TRACKING_PARAMS = frozenset({"ref", "fbclid", "gclid", "spm"})
 _VALID_VISIBILITY = ("public_source", "local_only")
+PRIMARY_ADAPTERS = frozenset({"academic_arxiv", "openalex", "pubmed_eutils", "git_releases"})
+
+
+def is_primary_source(adapter: str, tier: str = "") -> bool:
+    return adapter in PRIMARY_ADAPTERS or tier == "primary"
+
+
+def parse_source_tier(raw_cfg: Any) -> str:
+    return str(_json_dict(raw_cfg).get("tier") or "").strip() if raw_cfg else ""
 
 ACTION_WEIGHTS: dict[str, float] = {
     "cited_in_output": 1.0,
@@ -1193,6 +1202,104 @@ class UsageStore:
                 valid.add(row["id"])
         return valid
 
+    @staticmethod
+    def _load_candidate_rows(db: Any, cand_ids: list[str], tables: set[str] | None = None) -> dict[str, Any]:
+        """批量加载候选、来源适配器与筛选简报，供反馈取证与历史回放复用。"""
+        tbls = tables if tables is not None else {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not cand_ids or not ({"feed_candidates", "feed_sources"} <= tbls):
+            return {}
+        screen_cols = "f.brief_json, f.score_json" if "discovery_screenings" in tbls else "'' AS brief_json, '' AS score_json"
+        screen_join = "LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision" if "discovery_screenings" in tbls else ""
+        out: dict[str, Any] = {}
+        clean = sorted(dict.fromkeys(cid for cid in cand_ids if cid))
+        for idx in range(0, len(clean), 300):
+            chunk = clean[idx:idx + 300]
+            marks = ",".join("?" for _ in chunk)
+            sql = f"""SELECT c.*, s.title AS source_title, s.domain AS source_domain, s.adapter,
+                             s.config_json AS source_config_json, {screen_cols}
+                      FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id {screen_join}
+                      WHERE c.id IN ({marks})"""
+            for r in db.execute(sql, chunk):
+                out[str(r["id"])] = r
+        return out
+
+    @classmethod
+    def recent_evaluated_candidates(
+        cls,
+        db: Any,
+        *,
+        days: int = 30,
+        limit: int = 120,
+        as_of: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """返回近 N 天公开已评候选的特征与裁决，供睡梦参数拟合与反事实回放门禁复用。"""
+        cutoff = as_of or _now()
+        try:
+            since = (datetime.fromisoformat(cutoff.replace("Z", "+00:00")) - timedelta(days=days)).isoformat()
+        except ValueError:
+            since = ""
+        items = sorted(
+            ((k, s, v) for k, s in cls.public_article_signals(db, since, cutoff).items()
+             if (v := canonical_verdict(s.get("verdict") or s.get("rating"), s.get("reason"))) in ("high_value", "useful", "too_shallow", "irrelevant")),
+            key=lambda x: (str(x[1].get("updated_at") or ""), x[0]),
+            reverse=True,
+        )[: max(1, int(limit))]
+        if not items:
+            return []
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        cluster_ids = [
+            str(s["target_id"]) for _, s, _ in items
+            if not (s.get("evidence") or {}).get("candidate_id") and s.get("target_type") == "signal_cluster" and s.get("target_id")
+        ]
+        cluster_to_cand: dict[str, str] = {}
+        if cluster_ids and "signal_cluster_members" in tables:
+            marks = ",".join("?" for _ in cluster_ids)
+            cluster_to_cand = {
+                str(r["cluster_id"]): str(r["candidate_id"])
+                for r in db.execute(f"SELECT cluster_id, candidate_id FROM signal_cluster_members WHERE cluster_id IN ({marks}) AND is_primary=1", tuple(cluster_ids))
+            }
+        cand_ids = [
+            cid for _, s, _ in items
+            if (cid := str((s.get("evidence") or {}).get("candidate_id")
+                           or (s.get("target_id") if s.get("target_type") == "candidate" else "")
+                           or cluster_to_cand.get(str(s.get("target_id") or ""), "")))
+        ]
+        cand_rows = cls._load_candidate_rows(db, cand_ids, tables)
+        out: list[dict[str, Any]] = []
+        for key, sig, verdict in items:
+            ev = sig.get("evidence") or {}
+            screening, card = ev.get("screening") or {}, ev.get("card") or {}
+            cid = str(ev.get("candidate_id") or (sig.get("target_id") if sig.get("target_type") == "candidate" else "") or cluster_to_cand.get(str(sig.get("target_id") or ""), ""))
+            cand = cand_rows.get(cid)
+            brief, score_meta = (_json_dict(cand["brief_json"]), _json_dict(cand["score_json"])) if cand else ({}, {})
+            adapter = str((cand["adapter"] if cand else "") or ev.get("adapter") or "").strip()
+            source_tier = parse_source_tier(cand["source_config_json"]) if cand else str(ev.get("source_tier") or "").strip()
+            metrics = [str(x).strip() for x in (score_meta.get("metrics") or brief.get("metrics") or []) if str(x).strip()][:3]
+            ev_level = str(score_meta.get("evidence_level") or brief.get("evidence_level") or ("primary" if is_primary_source(adapter, source_tier) else "secondary")).strip().lower()
+            raw_concepts = score_meta.get("concepts") or brief.get("concepts") or ev.get("concepts") or sig.get("concepts") or []
+            raw_depth = score_meta.get("depth") if "depth" in score_meta else brief.get("depth")
+            out.append({
+                "article_key": key,
+                "feedback_id": str(sig.get("feedback_id") or ""),
+                "verdict": verdict,
+                "candidate_id": cid,
+                "source_id": str(ev.get("source_id") or (cand["source_id"] if cand else "") or "").strip(),
+                "adapter": adapter,
+                "source_tier": source_tier,
+                "domain": str(ev.get("domain") or (cand["source_domain"] if cand else "") or card.get("domain") or "").strip(),
+                "confirmed_direction_id": str(ev.get("direction_id") or "").strip(),
+                "topic_branch": str(score_meta.get("topic_branch") or brief.get("topic_branch") or ev.get("topic_branch") or "").strip(),
+                "title": str(score_meta.get("title") or brief.get("title") or screening.get("title") or card.get("title") or ev.get("title") or (cand["title"] if cand else "") or "").strip(),
+                "summary": str(brief.get("summary") or screening.get("summary") or card.get("summary") or ev.get("excerpt") or (cand["excerpt"] if cand else "") or "").strip(),
+                "url": str(ev.get("url") or (cand["url"] if cand else "") or "").strip(),
+                "concepts": [str(c).strip().lower() for c in raw_concepts if str(c).strip()][:10],
+                "metrics": metrics,
+                "depth": float(raw_depth) if raw_depth is not None else (3.0 if metrics else 2.0),
+                "signal_type": str(score_meta.get("signal_type") or brief.get("signal_type") or screening.get("signal_type") or card.get("signal_type") or "trend").strip(),
+                "evidence_level": ev_level if ev_level in ("primary", "secondary", "noise") else "secondary",
+            })
+        return out
+
     def evaluation_map_for_keys(self, keys: list[str], *, connection: Any = None) -> dict[str, dict[str, Any]]:
         with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
             return self.fetch_evaluation_map(db, keys)
@@ -1383,34 +1490,20 @@ class UsageStore:
         if not {"feed_candidates", "feed_sources"} <= tables:
             return None
         if target_type == "signal_cluster" and "signal_cluster_members" in tables:
-            candidate = db.execute(
-                """SELECT c.*, s.title AS source_title, s.domain AS source_domain
-                   FROM signal_cluster_members m JOIN feed_candidates c ON c.id=m.candidate_id
-                   JOIN feed_sources s ON s.id=c.source_id
-                   WHERE m.cluster_id=? AND m.is_primary=1 ORDER BY c.id LIMIT 1""", (target_id,),
+            cid_row = db.execute(
+                "SELECT candidate_id FROM signal_cluster_members WHERE cluster_id=? AND is_primary=1 ORDER BY candidate_id LIMIT 1",
+                (target_id,),
             ).fetchone()
+            cid = str(cid_row["candidate_id"]) if cid_row else ""
         elif target_type == "candidate":
-            candidate = db.execute(
-                """SELECT c.*, s.title AS source_title, s.domain AS source_domain
-                   FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id WHERE c.id=?""", (target_id,),
-            ).fetchone()
+            cid = target_id
         else:
             return None
+        candidate = UsageStore._load_candidate_rows(db, [cid], tables).get(cid)
         if candidate is None:
             return None
         context = dict(card) if card is not None else {}
-        brief = {}
-        if "discovery_screenings" in tables:
-            screening = db.execute(
-                "SELECT brief_json FROM discovery_screenings WHERE candidate_id=? AND material_revision=?",
-                (candidate["id"], candidate["material_revision"]),
-            ).fetchone()
-            if screening and screening["brief_json"]:
-                try:
-                    stored = json.loads(screening["brief_json"])
-                    brief = stored if isinstance(stored, dict) else {}
-                except ValueError:
-                    pass
+        brief = _json_dict(candidate["brief_json"]) if candidate["brief_json"] else {}
         batches = material_batches(db, candidate["id"], candidate["material_revision"])
         direction = {}
         if "profile_active" in tables:

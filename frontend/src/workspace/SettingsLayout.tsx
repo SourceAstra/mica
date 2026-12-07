@@ -1,4 +1,5 @@
 import { ChevronRight } from "lucide-react";
+import type { NumberDraft, NumberField } from "./modelPool";
 import { settingsLocation, settingsTabs } from "./routes";
 import type { SettingsTab } from "./routes";
 
@@ -70,4 +71,25 @@ export function SettingsSaveBar({ busy, dirty, label, notice, error, onSave, onR
       </div>
     </div>
   );
+}
+
+export function NumberInputs<K extends string>({ fields, values, drafts, disabled, onChange }: {
+  fields: NumberField<K>[];
+  values: Partial<Record<K, number>>;
+  drafts: NumberDraft<K> | undefined;
+  disabled: boolean;
+  onChange: (key: K, value: string) => void;
+}) {
+  return fields.map(({ key, label, inherit, hint }) => {
+    const value = values[key] ?? "";
+    return (
+      <label key={key}>
+        {label}
+        <input inputMode="numeric" disabled={disabled} placeholder={inherit ? "跟随模型" : undefined}
+          value={drafts?.[key] ?? (inherit && value === 0 ? "" : value)}
+          onChange={(event) => onChange(key, event.target.value)} />
+        {hint && <small>{hint}</small>}
+      </label>
+    );
+  });
 }

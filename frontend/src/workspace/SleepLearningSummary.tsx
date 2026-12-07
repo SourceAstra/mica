@@ -74,9 +74,9 @@ export function SleepLearningSummary({
       </summary>
       <div className="mica-learning-content">
         {run?.error && <p role="status">{run.error}{run.retry_at ? "，将按计划重试。" : ""}</p>}
-        {run?.taste_revision != null && <p>
-          画像 {log?.from_revision != null ? `v${log.from_revision} → ` : ""}v{run.taste_revision}
-          {" · "}{run.changed ?? run.articles ?? 0} 条反馈变化
+        {run && <p>
+          {run.taste_revision != null && <>画像 {log?.from_revision != null ? `v${log.from_revision} → ` : ""}v{run.taste_revision}{" · "}</>}
+          读入 {run.ingested ?? run.changed ?? 0} · 复盘完成 {run.articles ?? 0} · 待补跑 {run.pending_after ?? 0} · 实际生效 {run.effective_changes ?? log?.effective_changes ?? 0}
           {Boolean(log?.depth_changes?.length) && ` · ${log?.depth_changes?.length} 个方向深度变化`}
         </p>}
         {Boolean(log?.depth_changes?.length) && <ul>

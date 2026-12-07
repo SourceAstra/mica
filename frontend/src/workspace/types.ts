@@ -106,6 +106,17 @@ export type SleepChangeLog = {
   searches_spawned?: Array<{ query: string; reason?: string }>;
   hosts_promoted?: string[];
   hosts_demoted?: string[];
+  calibration_changes?: number;
+  effective_changes?: number;
+  replay_gate?: {
+    evaluated?: number;
+    skipped?: boolean;
+    baseline_score?: number;
+    final_score?: number;
+    gain?: number;
+    kept_calibration?: boolean;
+    rejected_terms?: string[];
+  };
 };
 
 export type TasteModelSource =
@@ -573,7 +584,11 @@ export type DiscoveryPolicy = {
   timezone: string;
   collection: DiscoveryStage;
   screening: DiscoveryStage;
-  sleep?: Pick<DiscoveryStage, "enabled" | "time"> & { use_model?: boolean; auto_search?: boolean };
+  sleep?: Pick<DiscoveryStage, "enabled" | "time"> & {
+    use_model?: boolean;
+    auto_search?: boolean;
+    max_calls_per_night?: number;
+  };
 };
 
 export type DiscoveryLimitField = {
@@ -658,9 +673,16 @@ export type SleepLearning = {
     status?: "no_evidence" | "reviewed" | "rules_only" | "degraded_no_llm" | "invalid_model_review" | "model_interrupted"
       | "model_authorization_revoked" | "failed";
     retry_at?: string | null;
+    ingested?: number;
     changed?: number;
     error?: string;
     articles?: number;
+    pending_after?: number;
+    pending_now?: number;
+    effective_changes?: number;
+    calls_budget?: number;
+    input_budget_tokens?: number;
+    replay_gate?: SleepChangeLog["replay_gate"];
     input_tokens?: number | null;
     output_tokens?: number | null;
     valuable: number;
@@ -895,6 +917,8 @@ export type ModelPoolEntry = {
   is_private_boundary: boolean;
   max_output_tokens: number;
   timeout_seconds: number;
+  max_input_tokens?: number;
+  context_window?: number;
   enabled: boolean;
   pricing?: Omit<ModelPricing, "source" | "matched_rule"> | null;
   resolved_pricing?: ModelPricing;

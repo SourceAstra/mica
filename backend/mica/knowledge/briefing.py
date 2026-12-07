@@ -41,8 +41,10 @@ from mica.knowledge.taste import (
     TasteModelService,
     extract_concepts,
     normalize_concept,
+    prepare_taste_lookup,
+    score_cluster_with_taste,
 )
-from mica.knowledge.usage import UsageStore, canonical_article_key
+from mica.knowledge.usage import UsageStore, canonical_article_key, is_primary_source as _is_primary_source, parse_source_tier
 from mica.knowledge.worker_settings import get_settings as get_worker_settings
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now, utc_now
 
@@ -135,17 +137,8 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(a | b)
 
 
-def _is_primary_source(adapter: str, tier: str = "") -> bool:
-    return adapter in ("academic_arxiv", "openalex", "pubmed_eutils", "git_releases") or tier == "primary"
-
-
 def _source_tier_from_row(row: Any) -> str:
-    try:
-        raw = row["source_config_json"] if "source_config_json" in row.keys() else "{}"
-        cfg = json.loads(raw or "{}")
-        return str(cfg.get("tier") or "") if isinstance(cfg, dict) else ""
-    except Exception:
-        return ""
+    return parse_source_tier(row["source_config_json"]) if hasattr(row, "keys") and "source_config_json" in row.keys() else ""
 
 
 def _cluster_article_key(cluster_id: str, candidate_id: str | None, url: str | None) -> str:
@@ -342,24 +335,12 @@ class BriefingService:
                 return {"day": target_day, "cached": True}
 
         config = get_worker_settings(self.workspace)["value"]
-        direction_topics = {t["direction_id"]: t for t in (taste_state.get("topics") or [])
-                            if t.get("direction_id") and not t.get("hidden")}
+        taste_lookup = prepare_taste_lookup(taste_state)
+        direction_topics = taste_lookup["direction_topics"]
         direction_depths = {key: t["depth_floor"] for key, t in direction_topics.items()}
         learning_refs = self.taste.feedback_references()
-        scoped_concepts: dict[tuple[str, str, str], float] = {}
-        for entry in self.taste.scoped_concepts(taste_state):
-            skey = (entry["domain"], entry.get("direction_id", ""), entry["term"])
-            scoped_concepts[skey] = max(-0.65, min(0.65, scoped_concepts.get(skey, 0.0) + float(entry["weight"])))
-        topic_map = {
-            (t.get("parent_domain") or t["name"], t["name"].casefold()): t
-            for t in (taste_state.get("topics") or []) if not t.get("direction_id")
-        }
-        manual_concepts = {term: weight for term, weight in (taste_state.get("concept_weights") or {}).items()
-                           if weight.get("manual")}
-        ranking_weights = taste_state.get("ranking_weights") or {}
-        source_signals = taste_state.get("source_signals") or {}
-        proven_hosts = {str(h).lower() for h in (source_signals.get("proven_hosts") or []) if h}
-        noisy_hosts = {str(h).lower() for h in (source_signals.get("noisy_hosts") or []) if h}
+        proven_hosts = taste_lookup["proven_hosts"]
+        noisy_hosts = taste_lookup["noisy_hosts"]
         health_map = {
             h["source_id"]: h for h in self.usage.source_health()
         }
@@ -685,75 +666,11 @@ class BriefingService:
             fit = primary["direction_fit"]
             confirmed_direction_id = fit.confirmed_direction_id
             domain = primary["domain"]
-            scope_weights = ranking_weights.get(domain, {}).get(confirmed_direction_id, {})
-            concept_weights = scope_weights.get("concept_weights", {})
-            type_weights = scope_weights.get("signal_type_weights", {})
             unique_sources = {m["source_id"] for m in members}
             avg_snr = sum(
                 float((health_map.get(sid) or {}).get("snr_pct") or 65)
                 for sid in unique_sources
             ) / max(1, len(unique_sources))
-            branch_key = (primary.get("topic_branch") or "").strip().casefold()
-            topic_entry = (
-                direction_topics.get(confirmed_direction_id)
-                or (topic_map.get((domain, branch_key)) if branch_key else None)
-                or topic_map.get((domain, primary["topic"].casefold()))
-                or topic_map.get((domain, domain.casefold()))
-            )
-            # 无 topic 时的兜底必须与方向 topic 基线一致，保证「从未评价」与「评过又撤销」同分。
-            affinity = float(topic_entry.get("affinity", 0.65)) if topic_entry else DIRECTION_TOPIC_BASELINE_AFFINITY
-            depth_floor = float(topic_entry.get("depth_floor", 2.0)) if topic_entry else 2.0
-
-            # 因子 1：客观含金量（Quality 0.8..4.0），结合显式/隐式 depth、量化指标、权威源、跨源印证与内容丰富度
-            is_auth = _is_primary_source(primary["adapter"], primary.get("source_tier", ""))
-            is_minor_patch = bool(
-                primary["adapter"] == "git_releases"
-                and re.search(r"\bv?\d+\.\d+\.\d+\.\d+\b", primary["title"])
-            )
-            detail_bonus = min(0.35, max(0.0, (len(primary["summary"]) - 80) / 400.0))
-            ev_adj = 0.45 if primary["evidence_level"] == "primary" else (-1.2 if primary["evidence_level"] == "noise" else 0.0)
-            quality_score = (
-                0.55 * primary["depth"]
-                + (0.55 if primary["metrics"] else 0.0)
-                + (0.35 if (is_auth and not is_minor_patch) else 0.0)
-                + (-0.45 if is_minor_patch else 0.0)
-                + (0.25 if primary["signal_type"] in ("benchmark", "contradiction") else 0.0)
-                + ev_adj
-                + detail_bonus
-                + 0.55 * min(2, len(unique_sources) - 1)
-                - 0.7 * max(0.0, depth_floor - float(primary["depth"]))
-            )
-            quality_score = round(max(0.4, min(4.0, quality_score)), 2)
-
-            # 因子 2：细粒度个人品味契合（Taste -2.5..+3.2）
-            matched_concepts: list[str] = []
-            suppressed_concepts: list[str] = []
-            pos_scores: list[float] = []
-            neg_scores: list[float] = []
-            for term in primary["concepts"]:
-                manual = manual_concepts.get(term)
-                base_score = float((manual or concept_weights.get(term) or {}).get("score", 0.0))
-                learned = scoped_concepts.get((domain, confirmed_direction_id, term), 0.0)
-                sc = base_score if manual else base_score + learned
-                if sc >= 0.08:
-                    pos_scores.append(sc)
-                    if sc >= 0.12:
-                        matched_concepts.append(term)
-                elif sc <= -0.08:
-                    neg_scores.append(sc)
-                    if sc <= -0.12:
-                        suppressed_concepts.append(term)
-            pos_top = sorted(pos_scores, reverse=True)[:3]
-            neg_top = sorted(neg_scores)[:3]
-            # 正向取前 3 均值防堆词，负向独立累加防正向热词冲抵已验证噪音惩罚。
-            pos_adj = (sum(pos_top) / len(pos_top) * 2.2) if pos_top else 0.0
-            concept_adj = max(-1.8, min(2.0, pos_adj + sum(neg_top) * 2.2))
-            kw_adj = min(1.0, 0.45 * len(primary["kw_hits"])) - 1.2 * len(primary["excl_hits"])
-            st_score = float((type_weights.get(primary["signal_type"]) or {}).get("score", 0.0))
-            st_adj = max(-0.5, min(0.6, st_score * 0.8))
-            domain_adj = max(-0.3, min(0.5, (affinity - 0.5) * 1.0))
-            learned_score = concept_adj + st_adj + domain_adj
-            taste_score = round(max(-2.5, min(3.2, learned_score + kw_adj + fit.weight)), 2)
 
             # Stage 3 + 因子 3：智库关联度（冲突加权 / 延伸甜点区 / 重复疲劳惩罚）
             hay = f"{primary['title']} {primary['summary']} {primary['excerpt']}".casefold()
@@ -818,31 +735,53 @@ class BriefingService:
                 anchor_score += 0.35
             anchor_score = round(min(1.8, anchor_score), 2)
 
-            # 因子 5：时效衰减与个人信源贝叶斯信任（Freshness -0.6..+0.5）
-            min_age = min(m["age_hours"] for m in members)
-            time_adj = 0.3 if min_age <= 24 else (0.1 if min_age <= 72 else (-0.3 if min_age > 168 else 0.0))
-            trust_vals = []
-            for sid in unique_sources:
-                kept_n, drop_n = src_trust_counts.get(sid, [0, 0])
-                trust_vals.append((kept_n + 2.0) / (kept_n + drop_n + 4.0))
-            avg_trust = sum(trust_vals) / max(1, len(trust_vals))
-            snr_adj = ((avg_snr - 50.0) / 100.0) * 0.25
-            primary_host = (urlsplit(primary.get("url") or "").hostname or "").lower()
-            host_signal_adj = 0.35 if primary_host in proven_hosts else (-0.45 if primary_host in noisy_hosts else 0.0)
-            freshness_score = round(
-                max(-0.6, min(0.6, time_adj + (avg_trust - 0.5) * 0.7 + snr_adj)) + host_signal_adj,
-                2,
+            scored = score_cluster_with_taste(
+                {
+                    "domain": domain,
+                    "confirmed_direction_id": confirmed_direction_id,
+                    "topic_branch": primary.get("topic_branch") or "",
+                    "topic": primary["topic"],
+                    "title": primary["title"],
+                    "summary": primary["summary"],
+                    "concepts": primary["concepts"],
+                    "depth": primary["depth"],
+                    "metrics": primary["metrics"],
+                    "adapter": primary["adapter"],
+                    "source_tier": primary.get("source_tier", ""),
+                    "signal_type": primary["signal_type"],
+                    "evidence_level": primary["evidence_level"],
+                    "source_id": primary["source_id"],
+                    "unique_sources": list(unique_sources),
+                    "kw_hits": primary["kw_hits"],
+                    "excl_hits": primary["excl_hits"],
+                    "age_hours": min(m["age_hours"] for m in members),
+                    "url": primary.get("url") or "",
+                    "vault_score": vault_score,
+                    "anchor_score": anchor_score,
+                    "known_penalty": known_penalty,
+                    "avg_snr": avg_snr,
+                    "src_trust_counts": src_trust_counts,
+                    "proven_hosts": proven_hosts,
+                    "noisy_hosts": noisy_hosts,
+                    "fit_weight": fit.weight,
+                    "baseline_affinity": DIRECTION_TOPIC_BASELINE_AFFINITY,
+                },
+                taste_lookup,
             )
-
-            score = round(
-                max(1.0, min(9.9, 2.7 + quality_score + taste_score + vault_score + anchor_score + freshness_score)
-                    - known_penalty),
-                1,
-            )
+            quality_score = scored["quality"]
+            taste_score = scored["taste"]
+            freshness_score = scored["freshness"]
+            host_signal_adj = scored["host_signal_adj"]
+            matched_concepts = scored["matched_concepts"]
+            suppressed_concepts = scored["suppressed_concepts"]
+            topic_entry = scored["topic_entry"]
+            is_auth = scored["is_auth"]
+            score = scored["score"]
 
             breakdown = {
                 "quality": quality_score,
                 "taste": taste_score,
+                "calibration": scored["calibration"],
                 "taste_revision": taste_state["revision"],
                 "direction_id": fit.direction_id,
                 "feedback_refs": [ref for ref in learning_refs if ref["domain"] == primary["domain"]

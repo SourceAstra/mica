@@ -5,8 +5,9 @@ import { api, message } from "./api";
 import { DiscoveryConnections, DiscoveryPacks } from "./DiscoveryConnections";
 import { DiscoverySourceSettings } from "./DiscoverySourceSettings";
 import { discoveryDate } from "./discoveryDisplay";
-import { defaultPoolModel, modelChoiceLabel } from "./modelPool";
-import { SettingsSaveBar } from "./SettingsLayout";
+import { appNumberFields, defaultPoolModel, modelChoiceLabel, parseNumbers, SLEEP_NUMBER_KEYS } from "./modelPool";
+import type { AppNumberKey, NumberDraft } from "./modelPool";
+import { NumberInputs, SettingsSaveBar } from "./SettingsLayout";
 import { ScreeningStatus } from "./ScreeningStatus";
 import { discoverySettingsTabs, settingsLocation } from "./routes";
 import type { DiscoverySettingsTab } from "./routes";
@@ -120,10 +121,25 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
   const [sleepLogOpen, setSleepLogOpen] = useState(false);
+  const [sleepModelDraft, setSleepModelDraft] = useState<NumberDraft<AppNumberKey> | null>(null);
   const saveEpoch = useRef(0);
   const saved = editor?.saved;
   const draft = editor?.draft;
-  const dirty = Boolean(editor && JSON.stringify(editor.draft) !== JSON.stringify(editor.saved.value));
+  const sleepFields = appNumberFields("sleep").filter(({ key }) => SLEEP_NUMBER_KEYS.has(key));
+  const sleepPoolValues: Partial<Record<AppNumberKey, number>> = {
+    max_input_tokens: pool?.app_configs?.sleep?.max_input_tokens ?? 16000,
+    max_output_tokens: pool?.app_configs?.sleep?.max_output_tokens ?? 2048,
+    timeout_seconds: pool?.app_configs?.sleep?.timeout_seconds ?? 120,
+  };
+  const sleepPoolDirty = Boolean(
+    pool && sleepModelDraft && sleepFields.some(({ key, inherit }) => {
+      const raw = sleepModelDraft[key];
+      const base = sleepPoolValues[key];
+      return raw !== undefined && raw.trim() !== (inherit && base === 0 ? "" : String(base ?? ""));
+    }),
+  );
+  const policyDirty = Boolean(editor && JSON.stringify(editor.draft) !== JSON.stringify(editor.saved.value));
+  const dirty = Boolean(policyDirty || sleepPoolDirty);
   const screening = useScreeningStatus({ active, requestModel: false, refreshKey: settingsVersion });
   const updatingRuntime = Boolean(active && (saved?.jobs.recommend?.running || saved?.sleep_run?.running));
 
@@ -193,16 +209,45 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
   const save = async (event: FormEvent) => {
     event.preventDefault();
     if (busy || !dirty) return;
-    saveEpoch.current += 1;
-    setBusy(true);
     setNotice("");
     setError("");
+    let parsedSleepPool: Partial<Record<AppNumberKey, number>> | null = null;
+    if (sleepPoolDirty) {
+      try {
+        parsedSleepPool = parseNumbers(sleepFields, sleepModelDraft ?? undefined, "每日睡梦");
+      } catch (e) {
+        setError(message(e));
+        return;
+      }
+    }
+    saveEpoch.current += 1;
+    setBusy(true);
     try {
-      const next = await api<DiscoveryOverview>("/settings/discovery", {
-        method: "PUT",
-        body: JSON.stringify({ ...draft, timezone: draft.timezone.trim(), revision_id: saved.revision_id }),
-      });
-      setEditor({ saved: next, draft: next.value });
+      if (policyDirty) {
+        const next = await api<DiscoveryOverview>("/settings/discovery", {
+          method: "PUT",
+          body: JSON.stringify({ ...draft, timezone: draft.timezone.trim(), revision_id: saved.revision_id }),
+        });
+        setEditor({ saved: next, draft: next.value });
+      }
+      if (parsedSleepPool && pool) {
+        const nextConfigs = {
+          ...(pool.app_configs ?? {}),
+          sleep: { ...(pool.app_configs?.sleep ?? {}), ...parsedSleepPool },
+        };
+        const nextPool = await api<ModelPoolResponse>("/models/pool", {
+          method: "PUT",
+          body: JSON.stringify({
+            models: pool.models,
+            active_model_uid: pool.active_model_uid,
+            apps: pool.apps ?? {},
+            app_configs: nextConfigs,
+            revision_id: pool.revision_id,
+          }),
+        });
+        setPool(nextPool);
+        setSleepModelDraft(null);
+      }
       setNotice("发现设置已保存。");
       onChanged();
     } catch (e) {
@@ -343,11 +388,23 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
           description="复盘伴读与收藏反馈，改进后续发现。"
           onToggle={(enabled) => patchDraft((value) => ({ ...value, sleep: { ...sleep, enabled } }))}
         >
-          <div className="settings-fields">
+          <div className="settings-fields discovery-quantity-fields">
             <label>每日开始时间
               <input type="time" required value={sleep.time}
                 onChange={(event) => { const time = event.target.value; patchDraft((value) => ({ ...value, sleep: { ...sleep, time } })); }} />
             </label>
+            <label>每晚模型调用次数
+              <input type="number" inputMode="numeric" required min={1} max={32} step={1}
+                value={Number.isFinite(sleep.max_calls_per_night ?? 4) ? (sleep.max_calls_per_night ?? 4) : ""}
+                onChange={(event) => patchDraft((value) => ({
+                  ...value, sleep: { ...sleep, max_calls_per_night: event.target.valueAsNumber },
+                }))} />
+            </label>
+            <NumberInputs fields={sleepFields} values={sleepPoolValues} drafts={sleepModelDraft ?? undefined}
+              disabled={busy || !pool} onChange={(k, v) => {
+                setNotice("");
+                setSleepModelDraft((cur) => ({ ...(cur ?? {}), [k]: v }));
+              }} />
           </div>
           <label className="onb-discovery-check">
             <input type="checkbox" checked={sleep.use_model === true}
@@ -367,11 +424,12 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
             <summary><span>复盘记录 · {sleepRun.day}</span><ChevronDown size={16} aria-hidden="true" /></summary>
             <div className="workspace-form">
           {sleepRun && sleepRun.status !== "reviewed" && <p className="workspace-note">{sleepRunLabel(sleepRun)}</p>}
-          {sleepRun?.status === "reviewed" && <p className="workspace-note" role="status">
-            {sleepRun.day} · 分析 {sleepRun.articles ?? 0} 篇 · 高价值 {sleepRun.high_value ?? sleepRun.high} · 有用 {sleepRun.medium_value ?? sleepRun.valuable} · 没兴趣 {sleepRun.no_value ?? sleepRun.low} · 待深挖 {sleepRun.deeper}
+          <p className="workspace-note" role="status">
+            {sleepRun.day} · 读入 {sleepRun.ingested ?? sleepRun.changed ?? 0} 条 · 复盘完成 {sleepRun.articles ?? 0} 篇 · 待补跑 {sleepRun.pending_after ?? 0} 条 · 实际生效 {sleepRun.effective_changes ?? 0} 项
+            {sleepRun.status === "reviewed" && ` · 高价值 ${sleepRun.high_value ?? sleepRun.high} · 有用 ${sleepRun.medium_value ?? sleepRun.valuable} · 没兴趣 ${sleepRun.no_value ?? sleepRun.low} · 待深挖 ${sleepRun.deeper}`}
             {sleepRun.input_tokens != null && sleepRun.output_tokens != null
-              ? ` · ${compactTokenCount(sleepRun.input_tokens + sleepRun.output_tokens)} Token` : " · 供应商用量待报"}
-          </p>}
+              ? ` · ${compactTokenCount(sleepRun.input_tokens + sleepRun.output_tokens)} Token` : ""}
+          </p>
           {sleepRun?.searches.map((search) => <p className="workspace-note" key={search.id}>
             {search.query} · {sleepSearchLabel(search)}{search.error ? ` · ${search.error}` : ""}
           </p>)}
@@ -577,7 +635,7 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
         }}>{dirty ? "放弃修改并重新加载" : "重新加载设置"}</button>
       </div>}
       <SettingsSaveBar busy={busy} dirty={dirty} label="保存发现设置" notice={notice} error={error}
-        onReset={() => { setEditor({ saved, draft: saved.value }); setError(""); setNotice(""); }} />
+        onReset={() => { setEditor({ saved, draft: saved.value }); setSleepModelDraft(null); setError(""); setNotice(""); }} />
     </form>
   );
 }
