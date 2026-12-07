@@ -332,7 +332,8 @@ def _seed_cluster(
         topic_branch=topic_branch,
     )
     cluster_id = _id()
-    target_day = day or datetime.now(timezone.utc).date().isoformat()
+    # 信号簇 day 桶与生产 today_briefing/run_tick 同用本地日历；UTC 日期在本地 0-8 点会错桶
+    target_day = day or datetime.now().astimezone().date().isoformat()
     ts = _now()
     bd = {
         "concepts": concepts or [],
