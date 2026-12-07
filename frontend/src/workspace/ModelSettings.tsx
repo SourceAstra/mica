@@ -9,8 +9,6 @@ import { ModelTokenUsage } from "./ModelTokenUsage";
 import { SearchProviderSettings } from "./SearchProviderSettings";
 import { SettingsSaveBar } from "./SettingsLayout";
 import {
-  clientProfileMode,
-  CUSTOM_USER_AGENT_MODE,
   defaultPoolModel,
   filterDiscoveredModels,
   findDuplicateModelAlias,
@@ -22,7 +20,6 @@ import {
   modelOffer,
   modelKeyStatusLabel,
   OPENROUTER_MODEL_FILTERS,
-  USER_AGENT_PRESETS,
 } from "./modelPool";
 import type { OpenRouterModelFilter } from "./modelPool";
 import { modelSettingsTabs } from "./routes";
@@ -76,15 +73,17 @@ const modelNumbers: NumberField<ModelNumber>[] = [
   { key: "timeout_seconds", label: "默认请求超时（秒）", min: 5, max: 600 },
 ];
 const appNumbers: NumberField<AppNumber>[] = [
-  { key: "max_output_tokens", label: "单次输出上限（Token）", min: 256, max: 65536, inherit: true, hint: "留空使用模型的默认上限。" },
+  { key: "max_output_tokens", label: "单次输出上限（Token）", min: 256, max: 65536, inherit: true, hint: "留空使用模型的默认上限。部分模型的思考与正文共用此上限。" },
   { key: "timeout_seconds", label: "单次请求超时（秒）", min: 10, max: 600, inherit: true, hint: "留空使用模型的默认超时。" },
-  { key: "workers", label: "同时处理批次数", min: 1, max: 8 },
+  { key: "workers", label: "同时处理批次数", min: 1, max: 8, hint: "2 批及以上自动使用模型池。" },
   { key: "max_input_tokens", label: "每批输入预算（Token）", min: 4000, max: 256000 },
   { key: "max_item_chars", label: "单条正文上限（字符）", min: 500, max: 120000 },
   { key: "retries", label: "失败重试次数", min: 0, max: 3 },
 ];
 const screeningNumbers = new Set<AppNumber>(["workers", "max_input_tokens", "max_item_chars"]);
 const routeLimit = 16;
+const thinkingLabels = { default: "跟随模型", off: "关闭思考", on: "开启思考" };
+const effortLabels = { default: "跟随模型", low: "低", medium: "中", high: "高" };
 
 type PoolDraft = {
   models: ModelPoolEntry[];
@@ -360,7 +359,8 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
           </div>
         )}
         {draft && tab === "routes" && (app ? (
-          <ModelRoutes key={app} app={app} labels={labels} draft={draft} patch={patch} busy={saving} />
+          <ModelRoutes key={app} app={app} labels={labels} draft={draft}
+            recommendations={editor?.saved.app_reasoning_recommendations} patch={patch} busy={saving} />
         ) : <div className="settings-panel"><Empty>当前没有可配置的应用路由。</Empty></div>)}
         {draft && tab === "pool" && <>
           <ModelInventory presets={editor?.saved.presets ?? []} draft={draft} patch={patch} busy={saving} add={() => onTabChange("add")}
@@ -436,11 +436,12 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
   );
 }
 
-function ModelRoutes({ app, labels, draft, patch, busy }: {
+function ModelRoutes({ app, labels, draft, recommendations, patch, busy }: {
   /** 初始选中的应用；之后在组件内切换，不再占用 URL。 */
   app: string;
   labels: Record<string, string>;
   draft: PoolDraft;
+  recommendations: ModelPoolResponse["app_reasoning_recommendations"];
   patch: PatchPool;
   busy: boolean;
 }) {
@@ -455,6 +456,9 @@ function ModelRoutes({ app, labels, draft, patch, busy }: {
   const fallback = defaultPoolModel(models, draft.activeUid);
   const usingDefault = !configured.some((model) => model.enabled);
   const config = configs[currentApp];
+  const recommendation = recommendations?.[currentApp];
+  const sleep = currentApp === "sleep";
+  const parallelScreening = currentApp === "screening" && Number(draft.appValues[currentApp]?.workers ?? config?.workers) > 1;
   const common = appNumbers.filter(({ key }) => key === "max_output_tokens" || key === "timeout_seconds"
     || (currentApp === "screening" && screeningNumbers.has(key)) || (currentApp === "reading" && key === "max_item_chars"));
   const editConfig = (change: Partial<AppRouteConfig>) => patch((current) => ({
@@ -510,7 +514,7 @@ function ModelRoutes({ app, labels, draft, patch, busy }: {
             </div>
           ) : <p className="workspace-note">已达到 {routeLimit} 个模型的上限。</p>)}
           {configured.filter((model) => model.enabled).length > 1 && (
-            <p className="workspace-note">请求会分配给这些模型，单个模型失败后可切换。</p>
+            <p className="workspace-note">多模型时按「调度策略」分配，单个模型失败自动切换。</p>
           )}
           {route.length > 0 && <div className="settings-link-row">
             <button type="button" className="workspace-text" disabled={busy}
@@ -520,13 +524,28 @@ function ModelRoutes({ app, labels, draft, patch, busy }: {
         {config && (
           <div className="settings-route-fields">
             <h3>运行参数</h3>
+            {recommendation && <div className="settings-link-row">
+              <span className="workspace-note">
+                {recommendation.reasoning_effort === "default" ? `推荐${thinkingLabels[recommendation.thinking]}`
+                  : `推荐${effortLabels[recommendation.reasoning_effort]}档思考`}
+              </span>
+              <button type="button" className="workspace-text"
+                disabled={busy || (config.thinking === recommendation.thinking && config.reasoning_effort === recommendation.reasoning_effort)}
+                onClick={() => editConfig(recommendation)}>恢复思考默认</button>
+            </div>}
             <div className="settings-fields">
+              <label>调度策略
+                <select value={parallelScreening ? "pool" : config.strategy} disabled={busy}
+                  onChange={(event) => editConfig({ strategy: event.target.value as AppRouteConfig["strategy"] })}>
+                  <option value="primary_backup" disabled={parallelScreening}>主备策略</option>
+                  <option value="pool">模型池策略</option>
+                </select>
+                <small>{parallelScreening ? "并发处理使用模型池。改用主备前请将批次数设为 1。" : "主备按顺序切换，模型池按在途数与轮询顺序分流。"}</small>
+              </label>
               <label>思考模式
                 <select value={config.thinking} disabled={busy}
                   onChange={(event) => editConfig({ thinking: event.target.value as AppRouteConfig["thinking"] })}>
-                  <option value="default">跟随模型</option>
-                  <option value="off">关闭思考</option>
-                  <option value="on">开启深度思考</option>
+                  {Object.entries(thinkingLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                 </select>
               </label>
               <NumberInputs fields={common} values={config} drafts={draft.appValues[currentApp]} disabled={busy} onChange={editNumber} />
@@ -534,20 +553,18 @@ function ModelRoutes({ app, labels, draft, patch, busy }: {
             <details className="settings-disclosure">
               <summary>高级参数 <ChevronDown size={16} aria-hidden="true" /></summary>
               <div className="settings-fields">
-                <NumberInputs fields={appNumbers.filter(({ key }) => key === "retries")}
-                  values={config} drafts={draft.appValues[currentApp]} disabled={busy} onChange={editNumber} />
+                {!sleep && <NumberInputs fields={appNumbers.filter(({ key }) => key === "retries")}
+                  values={config} drafts={draft.appValues[currentApp]} disabled={busy} onChange={editNumber} />}
                 <label>推理强度
                   <select value={config.reasoning_effort} disabled={busy || config.thinking === "off"}
                     onChange={(event) => editConfig({ reasoning_effort: event.target.value as AppRouteConfig["reasoning_effort"] })}>
-                    <option value="default">跟随模型</option>
-                    <option value="low">低</option>
-                    <option value="medium">中</option>
-                    <option value="high">高</option>
+                    {Object.entries(effortLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                   </select>
-                  <small>仅支持推理强度且开启思考的模型会使用此值。</small>
+                  <small>可用档位由模型决定。</small>
                 </label>
               </div>
             </details>
+            {sleep && <p className="workspace-note">每个候选最多尝试一次。</p>}
           </div>
         )}
       </div>
@@ -690,10 +707,6 @@ function ModelInventory({
                     <label>名称
                       <input maxLength={120} value={model.label} disabled={busy} placeholder={model.model_id}
                         onChange={(event) => editModel(model.uid, { label: event.target.value })} />
-                    </label>
-                    <label>User-Agent（可选，Coding 订阅专用）
-                      <input maxLength={200} value={model.user_agent ?? ""} disabled={busy} placeholder="默认留空"
-                        onChange={(event) => editModel(model.uid, { user_agent: event.target.value })} />
                     </label>
                     <NumberInputs fields={modelNumbers} values={model} drafts={draft.modelValues[model.uid]} disabled={busy}
                       onChange={(key, value) => patch((current) => ({
@@ -838,7 +851,6 @@ function ConnectModel({ active, presets, models, busy, back, onTested, onImport 
   const [baseUrl, setBaseUrl] = useState("");
   const [protocol, setProtocol] = useState<ProviderPreset["protocol"] | "">("");
   const [userAgent, setUserAgent] = useState("");
-  const [customUa, setCustomUa] = useState(false);
   const [key, setKey] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [modelId, setModelId] = useState("");
@@ -934,7 +946,6 @@ function ConnectModel({ active, presets, models, busy, back, onTested, onImport 
     setProtocol(chosen?.protocol ?? "");
     setBaseUrl(chosen?.base_url ?? "");
     setUserAgent(chosen?.default_user_agent ?? "");
-    setCustomUa(false);
     setModelId(chosen?.default_model_id ?? "");
     setModelFilter("free");
     setKey("");
@@ -1006,39 +1017,7 @@ function ConnectModel({ active, presets, models, busy, back, onTested, onImport 
             <label>服务商标识
               <input value={provider} disabled={disabled} onChange={(event) => setProvider(event.target.value)} placeholder="如 ollama" />
             </label>
-            <label>客户端标识
-              <select
-                value={customUa ? CUSTOM_USER_AGENT_MODE : clientProfileMode(userAgent)}
-                disabled={disabled}
-                onChange={(event) => {
-                  const val = event.target.value;
-                  if (val === CUSTOM_USER_AGENT_MODE) {
-                    setCustomUa(true);
-                  } else {
-                    setCustomUa(false);
-                    setUserAgent(val);
-                  }
-                  setDiscovered(null);
-                  setProbeResults({});
-                }}
-              >
-                <option value="">自动（Coding 网关自动适配）</option>
-                {USER_AGENT_PRESETS.map((item) => (
-                  <option key={item.value} value={item.value}>{item.label}</option>
-                ))}
-                <option value={CUSTOM_USER_AGENT_MODE}>自定义…</option>
-              </select>
-            </label>
-            {(customUa || clientProfileMode(userAgent) === CUSTOM_USER_AGENT_MODE) && (
-              <label>自定义 User-Agent
-                <input value={userAgent} disabled={disabled} maxLength={200} placeholder="输入自定义 User-Agent"
-                  onChange={(event) => { setUserAgent(event.target.value); setDiscovered(null); setProbeResults({}); }} />
-              </label>
-            )}
           </div>
-          <p className="workspace-note">
-            普通 API 保持默认即可；仅 Kimi / 百炼 Coding 等订阅网关报 403 时切换客户端标识。
-          </p>
           <div className="settings-link-row">
             <label className="settings-manual-id">手动输入模型 ID
               <input value={modelId} disabled={disabled} onChange={(event) => setModelId(event.target.value)} />

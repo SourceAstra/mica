@@ -27,6 +27,8 @@ class DiscoveryModels(Protocol):
         messages: list[dict[str, str]],
         has_local_only: bool = False,
         strict_model: bool = False,
+        validate_reply: Callable[[str], Any] | None = None,
+        require_pool: bool = False,
     ) -> dict[str, Any]: ...
 
 
@@ -66,6 +68,18 @@ def parse_json_block(raw: str) -> Any:
                     except ValueError as exc:
                         last_exc = exc
     raise last_exc or ValueError("empty JSON response")
+
+
+def parse_model_object(raw: str, **required: type) -> dict[str, Any]:
+    try:
+        data = parse_json_block(raw)
+    except ValueError as exc:
+        raise WorkspaceError("模型返回的 JSON 格式无效", 502) from exc
+    if not isinstance(data, dict) or any(not isinstance(data.get(key), kind) for key, kind in required.items()):
+        raise WorkspaceError("模型返回的 JSON 缺少所需字段", 502)
+    if any(not data[key].strip() for key, kind in required.items() if kind is str):
+        raise WorkspaceError("模型返回的 JSON 正文为空", 502)
+    return data
 
 
 def recommend_sources_for_profile(
@@ -185,6 +199,17 @@ def recommend_sources_for_profile(
             else:
                 signal_hints.append(f"严禁推荐 noisy_hosts 低质/噪音域名：{', '.join(noisy_hosts)}")
         system += "\n" + "；".join(signal_hints) + "。"
+    def validate_reply(text: str) -> list[Any]:
+        try:
+            parsed = parse_json_block(text)
+        except ValueError as exc:
+            raise WorkspaceError("模型返回的知识源格式无效", 502) from exc
+        if isinstance(parsed, dict):
+            parsed = parsed.get("sources")
+        if not isinstance(parsed, list):
+            raise WorkspaceError("模型未返回知识源列表", 502)
+        return parsed
+
     res = settings.invoke_pool_model(
         app="collection",
         model_uid=model_uid,
@@ -197,17 +222,9 @@ def recommend_sources_for_profile(
             }
         ],
         has_local_only=False,
+        validate_reply=validate_reply,
     )
-    try:
-        parsed = parse_json_block(res["reply"])
-    except ValueError as exc:
-        raise WorkspaceError("模型返回的知识源格式无效，请重试或手动添加", 502) from exc
-    if isinstance(parsed, dict) and isinstance(parsed.get("sources"), list):
-        raw_items = parsed["sources"]
-    elif isinstance(parsed, list):
-        raw_items = parsed
-    else:
-        raise WorkspaceError("模型返回的知识源格式不是 JSON 数组，请重试或手动添加", 502)
+    raw_items = res["validated"] if "validated" in res else validate_reply(res["reply"])
 
     recommended = _normalize_sources(
         [

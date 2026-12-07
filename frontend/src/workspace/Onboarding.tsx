@@ -11,9 +11,9 @@ import { api, itemStatusLabels, message, parseApiKey } from "./api";
 import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
 import type { AiOperation } from "./aiOperation";
 import {
-  clientProfileMode, CUSTOM_USER_AGENT_MODE, defaultPoolModel, filterDiscoveredModels, findPoolModel,
+  defaultPoolModel, filterDiscoveredModels, findPoolModel,
   importPoolModels, isOpenRouterEndpoint, modelChoiceLabel, modelConnection, modelOffer,
-  modelKeyStatusLabel, OPENROUTER_MODEL_FILTERS, USER_AGENT_PRESETS,
+  modelKeyStatusLabel, OPENROUTER_MODEL_FILTERS,
 } from "./modelPool";
 import type { OpenRouterModelFilter } from "./modelPool";
 import { settingsLocation } from "./routes";
@@ -193,7 +193,6 @@ export function WorkspaceEntry({
   const [discBaseUrl, setDiscBaseUrl] = useState("https://open.bigmodel.cn/api/anthropic");
   const [discUserAgent, setDiscUserAgent] = useState("");
   const [discAutoUserAgent, setDiscAutoUserAgent] = useState("");
-  const [discCustomUa, setDiscCustomUa] = useState(false);
   const [discKeyInput, setDiscKeyInput] = useState("");
   const [discKeyword, setDiscKeyword] = useState("");
   const [discModelFilter, setDiscModelFilter] = useState<OpenRouterModelFilter>("free");
@@ -779,7 +778,6 @@ export function WorkspaceEntry({
                                     setManualModelId(p.default_model_id ?? "");
                                     setDiscUserAgent(p.default_user_agent ?? "");
                                     setDiscAutoUserAgent("");
-                                    setDiscCustomUa(false);
                                     setDiscModelFilter("free");
                                     setDiscovered([]);
                                   }}
@@ -806,7 +804,6 @@ export function WorkspaceEntry({
                                   setDiscProtocol("");
                                   setDiscUserAgent("");
                                   setDiscAutoUserAgent("");
-                                  setDiscCustomUa(false);
                                   setDiscovered([]);
                                 }}
                                 placeholder="https://open.bigmodel.cn/api/anthropic 或 http://127.0.0.1:11434"
@@ -844,48 +841,7 @@ export function WorkspaceEntry({
                                     <option value="ollama">本地 Ollama</option>
                                   </select>
                                 </label>
-                                <label>
-                                  客户端标识
-                                  <select
-                                    value={discCustomUa ? CUSTOM_USER_AGENT_MODE : clientProfileMode(discUserAgent)}
-                                    disabled={discBusy}
-                                    onChange={(e) => {
-                                      const val = e.target.value;
-                                      if (val === CUSTOM_USER_AGENT_MODE) {
-                                        setDiscCustomUa(true);
-                                      } else {
-                                        setDiscCustomUa(false);
-                                        setDiscUserAgent(val);
-                                      }
-                                      setDiscovered([]);
-                                    }}
-                                  >
-                                    <option value="">自动（Coding 网关自动适配）</option>
-                                    {USER_AGENT_PRESETS.map((item) => (
-                                      <option key={item.value} value={item.value}>{item.label}</option>
-                                    ))}
-                                    <option value={CUSTOM_USER_AGENT_MODE}>自定义…</option>
-                                  </select>
-                                </label>
                               </div>
-                              {(discCustomUa || clientProfileMode(discUserAgent) === CUSTOM_USER_AGENT_MODE) && (
-                                <label style={{ display: "block", marginBottom: 8 }}>
-                                  自定义 User-Agent
-                                  <input
-                                    value={discUserAgent}
-                                    disabled={discBusy}
-                                    maxLength={200}
-                                    onChange={(e) => {
-                                      setDiscUserAgent(e.target.value);
-                                      setDiscovered([]);
-                                    }}
-                                    placeholder="输入自定义 User-Agent"
-                                  />
-                                </label>
-                              )}
-                              <p className="onb-muted" style={{ margin: 0 }}>
-                                普通 API 保持默认即可；仅 Kimi / 百炼 Coding 等订阅网关报 403 时切换客户端标识。
-                              </p>
                             </div>
                           </details>
 

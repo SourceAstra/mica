@@ -365,9 +365,7 @@ export function StudioWorkbench({
       const enabledModels = (poolRes.models || []).filter((m) => m.enabled);
       setPoolModels(enabledModels);
       setSelectedModelUid((prev) =>
-        enabledModels.some((m) => m.uid === prev)
-          ? prev
-          : poolRes.active_model_uid || enabledModels[0]?.uid || "",
+        enabledModels.some((m) => m.uid === prev) ? prev : "",
       );
     } catch {
       // ignore transient settings refresh error
@@ -431,9 +429,7 @@ export function StudioWorkbench({
       setVariants((varRes.variants || []).filter((v) => v.output_id === outputId));
       const enabledModels = (poolRes.models || []).filter((m) => m.enabled);
       setPoolModels(enabledModels);
-      const chosenModel = enabledModels.some((m) => m.uid === selectedModelUid)
-        ? selectedModelUid
-        : poolRes.active_model_uid || enabledModels[0]?.uid || "";
+      const chosenModel = enabledModels.some((m) => m.uid === selectedModelUid) ? selectedModelUid : "";
       setSelectedModelUid(chosenModel);
       return {
         output: doc.output,
@@ -2789,15 +2785,12 @@ export function StudioWorkbench({
                   aria-label="选择共创模型"
                   title="选择本次创作协作使用的模型"
                 >
-                  {poolModels.length === 0 ? (
-                    <option value="">尚未启用模型（请前往设置配置）</option>
-                  ) : (
-                    poolModels.map((m) => (
-                      <option key={m.uid} value={m.uid}>
-                        {modelChoiceLabel(m, poolModels)}
-                      </option>
-                    ))
-                  )}
+                  <option value="">{poolModels.length ? "跟随写作路由" : "尚未启用模型（请前往设置配置）"}</option>
+                  {poolModels.map((m) => (
+                    <option key={m.uid} value={m.uid}>
+                      {modelChoiceLabel(m, poolModels)}
+                    </option>
+                  ))}
                 </select>
                 <AiStopButton
                   className="workspace-primary"

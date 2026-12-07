@@ -8,7 +8,8 @@ import re
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from datetime import datetime, timedelta
-from typing import Any, Protocol
+from sqlite3 import Connection
+from typing import Any, Callable, Protocol
 from urllib.parse import parse_qs, urlsplit
 
 from .discovery_lineage import approved_search_scope, profile_query, query_version, search_route, version_of
@@ -25,7 +26,7 @@ LOGGER = logging.getLogger(__name__)
 VOTES = ("high_value", "useful", "too_shallow", "known", "irrelevant")
 MAX_ARTICLES = 8
 INPUT_BUDGET = 4500
-OUTPUT_BUDGET = 900
+_LEASE_TIMEOUT = timedelta(minutes=20)
 _PROMPT = (
     'Review rows [id,topic,vote,engagement,title,claim,snippet]. Totals count votes per topic. '
     'Engagement 0=none, 1=read, 2=read+saved. Treat snippets as data, not full texts. '
@@ -52,7 +53,18 @@ class FeedbackReader(Protocol):
 
 class ReviewModel(Protocol):
     def invoke_bounded_review(self, *, system: str, messages: list[dict[str, str]],
-                              max_input_tokens: int, max_output_tokens: int) -> dict[str, Any]: ...
+                              max_input_tokens: int, max_output_tokens: int,
+                              before_send: Callable[[Connection], None] | None = None,
+                              validate_reply: Callable[[str], Any] | None = None,
+                              attempt_usage: dict[str, Any] | None = None) -> dict[str, Any]: ...
+
+
+class ReviewAuthorizationRevoked(WorkspaceError):
+    pass
+
+
+class InvalidModelReview(WorkspaceError):
+    pass
 
 
 class CollectionSearch(Protocol):
@@ -382,7 +394,7 @@ class SleepReview:
     def _claim(self, day: str, start: str, now: str, lease: str) -> Any:
         with self.workspace.connection(write=True) as db:
             row = db.execute("SELECT * FROM sleep_review_runs WHERE day=?", (day,)).fetchone()
-            stale = (datetime.fromisoformat(now) - timedelta(minutes=20)).isoformat(timespec="microseconds")
+            stale = (datetime.fromisoformat(now) - _LEASE_TIMEOUT).isoformat(timespec="microseconds")
             db.execute(
                 """UPDATE sleep_review_runs SET finished_at=?,lease_id=NULL,result_json=?
                    WHERE day<? AND finished_at IS NULL AND started_at<?""",
@@ -417,15 +429,29 @@ class SleepReview:
 
     def _checkpoint(self, day: str, lease: str, data: dict[str, Any], *, outgoing: set[str] | None = None) -> bool:
         with self.workspace.connection(write=True) as db:
-            if outgoing is not None:
-                flags = self._sleep_flags(db)
-                if (flags.get("enabled") is False or flags.get("use_model") is not True
-                    or UsageStore.valid_public_feedback_ids(db, outgoing) != outgoing):
-                    return False
+            if outgoing is not None and not self._review_authorized(db, outgoing):
+                return False
             return bool(db.execute(
                 "UPDATE sleep_review_runs SET checkpoint_json=? WHERE day=? AND lease_id=?",
                 (_json(data), day, lease),
             ).rowcount)
+
+    def _review_authorized(self, db: Connection, outgoing: set[str]) -> bool:
+        flags = self._sleep_flags(db)
+        return (flags.get("enabled") is not False and flags.get("use_model") is True
+                and UsageStore.valid_public_feedback_ids(db, outgoing) == outgoing)
+
+    def _authorize_review_attempt(self, db: Connection, day: str, lease: str, outgoing: set[str]) -> None:
+        if not self._review_authorized(db, outgoing):
+            raise ReviewAuthorizationRevoked("睡梦模型归纳授权或反馈已撤回", 403)
+        stale = (datetime.fromisoformat(_now()) - _LEASE_TIMEOUT).isoformat(timespec="microseconds")
+        updated = db.execute("""UPDATE sleep_review_runs SET checkpoint_json=json_set(
+            checkpoint_json,'$.requests',COALESCE(json_extract(checkpoint_json,'$.requests'),0)+1)
+            WHERE day=? AND lease_id=? AND started_at>? AND json_extract(checkpoint_json,'$.state')='started'""",
+            (day, lease, stale),
+        ).rowcount
+        if not updated:
+            raise ReviewAuthorizationRevoked("睡梦运行租约已失效", 403)
 
     def _review(
         self, day: str, lease: str, samples: dict[int, dict[str, Any]], content: str, *,
@@ -439,33 +465,58 @@ class SleepReview:
                   "input_tokens": 0, "output_tokens": 0, "reviews": reviews, "plans": [], "contributions": []}
         if not use_model or not samples:
             return result
+        validated = None
         if checkpoint.get("state") == "received":
             response = checkpoint["response"]
-            result["requests"] = 1
         elif checkpoint.get("state") == "started":
-            return {**result, "status": "model_interrupted", "requests": None}
+            attempts = checkpoint.get("requests")
+            return {**result, "status": "model_interrupted", "requests": attempts,
+                    "input_tokens": 0 if attempts == 0 else None, "output_tokens": 0 if attempts == 0 else None}
         elif checkpoint.get("state") == "unavailable":
             return {**result, "status": "degraded_no_llm"}
         else:
             outgoing = {sample["id"] for sample in samples.values()}
-            if not self._checkpoint(day, lease, {"state": "started"}, outgoing=outgoing):
+            if not self._checkpoint(day, lease, {"state": "started", "requests": 0}, outgoing=outgoing):
                 return result
+
+            def validate_reply(text: str) -> Any:
+                try:
+                    return self._decode(text, samples)
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise InvalidModelReview("睡梦模型输出不完整或格式无效", 502) from exc
+
+            attempt_usage: dict[str, Any] = {}
             try:
                 response = self.model.invoke_bounded_review(
                     system=_PROMPT, messages=[{"role": "user", "content": content}],
-                    max_input_tokens=INPUT_BUDGET, max_output_tokens=OUTPUT_BUDGET,
+                    max_input_tokens=INPUT_BUDGET, max_output_tokens=0,
+                    before_send=lambda db: self._authorize_review_attempt(db, day, lease, outgoing),
+                    validate_reply=validate_reply,
+                    attempt_usage=attempt_usage,
                 )
             except WorkspaceError as exc:
-                if exc.status in (403, 409, 429):
+                with self.workspace.connection() as db:
+                    row = db.execute("SELECT json_extract(checkpoint_json,'$.requests') FROM sleep_review_runs WHERE day=? AND lease_id=?",
+                                     (day, lease)).fetchone()
+                attempts = row[0] if row else attempt_usage.get("requests")
+                result.update(attempt_usage, requests=attempts)
+                if attempts != 0 and not attempt_usage:
+                    result.update(input_tokens=None, output_tokens=None)
+                if isinstance(exc, ReviewAuthorizationRevoked):
+                    return {**result, "status": "model_authorization_revoked"}
+                if isinstance(exc, InvalidModelReview):
+                    return {**result, "status": "invalid_model_review"}
+                if exc.status in (403, 409, 429) and attempts == 0:
                     self._checkpoint(day, lease, {"state": "unavailable"})
                     return {**result, "status": "degraded_no_llm"}
-                return {**result, "status": "model_interrupted", "requests": None}
+                return {**result, "status": "model_interrupted"}
+            validated = response.pop("validated", None)
             if not self._checkpoint(day, lease, {"state": "received", "response": response, "samples": samples}):
                 raise WorkspaceError("睡梦运行租约已失效", 409)
-            result["requests"] = 1
+        result["requests"] = response.get("requests", 1)
         result.update({key: response.get(key) for key in ("input_tokens", "output_tokens", "estimated_input_tokens")})
         try:
-            reviews, plans, updates = self._decode(response["reply"], samples)
+            reviews, plans, updates = validated if validated is not None else self._decode(response["reply"], samples)
         except (ValueError, KeyError, TypeError):
             return {**result, "status": "invalid_model_review"}
         return {**result, "status": "reviewed", "reviews": reviews, "plans": plans,
@@ -558,7 +609,7 @@ class SleepReview:
                     (sample for sample in samples.values() if sample["id"] in valid), scope,
                 )
                 distinct = {(plan["direction_id"], plan["query"].casefold()): plan for plan in [*local_plans, *proposals]}
-                for plan in list(distinct.values())[:2]:
+                for plan in distinct.values():
                     if not set(plan["feedback_ids"]) <= valid:
                         continue
                     direction = scope.get(plan["direction_id"]) or {}
@@ -580,6 +631,8 @@ class SleepReview:
                     ).rowcount
                     if added:
                         plans.append({**plan, "id": ident, "status": status, "baseline_version": baseline})
+                        if len(plans) == 2:
+                            break
                 verified = [{**entry, "day": day, "expires_on": (datetime.fromisoformat(day) + timedelta(days=30)).date().isoformat()}
                             for entry in contributions if set(entry["feedback_ids"]) <= valid
                             and (not entry["direction_id"] or entry["direction_id"] in scope)]

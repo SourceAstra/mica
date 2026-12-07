@@ -27,7 +27,7 @@ from mica.knowledge.questions import QuestionStore
 from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.settings import DEFAULT_DOMAIN_POLICY
 from mica.knowledge.source_excerpt import candidate_page_excerpt
-from mica.knowledge.source_recommendations import parse_json_block
+from mica.knowledge.source_recommendations import parse_model_object
 from mica.knowledge.sources import SourceStore, _https_get
 from mica.knowledge.taste import (
     DIRECTION_TOPIC_BASELINE_AFFINITY,
@@ -1123,8 +1123,7 @@ class BriefingService:
             )
         pool = self.models.get_model_pool() if use_model else {}
         enabled = {m["uid"]: m for m in pool.get("models", []) if m.get("enabled") and m.get("api_key_configured")}
-        model_uid = pool.get("active_model_uid") if pool.get("active_model_uid") in enabled else next(iter(enabled), "")
-        if model_uid:
+        if enabled:
             try:
                 digest_items = [
                     {
@@ -1144,8 +1143,6 @@ class BriefingService:
                 reply = self.models.invoke_pool_model(
                     app="screening",
                     usage_app="briefing",
-                    model_uid=model_uid,
-                    strict_model=False,
                     system=(
                         f"你是个人 AI 智库首席研究助理（输出语言：{lang}）。{scope_hint}\n"
                         "基于下列高价值信号，撰写：\n"
@@ -1154,8 +1151,9 @@ class BriefingService:
                         "只输出 JSON 对象：{\"synthesis\": \"...\", \"ideas\": [...]}"
                     ),
                     messages=[{"role": "user", "content": _json(digest_items)}],
+                    validate_reply=lambda raw: parse_model_object(raw, synthesis=str),
                 )
-                parsed = parse_json_block(reply["reply"])
+                parsed = reply.get("validated") or parse_model_object(reply["reply"], synthesis=str)
                 if isinstance(parsed, dict) and isinstance(parsed.get("synthesis"), str) and parsed["synthesis"].strip():
                     top_titles = {c["title"][:24].casefold() for c in top_clusters}
                     ideas = [
@@ -1173,7 +1171,7 @@ class BriefingService:
                             and not any(t in str(i.get("title") or "").casefold() for t in top_titles)
                         )
                     ]
-                    return parsed["synthesis"].strip()[:800], ideas, reply.get("model_uid", model_uid)
+                    return parsed["synthesis"].strip()[:800], ideas, reply.get("model_uid", "")
             except Exception:
                 pass
 

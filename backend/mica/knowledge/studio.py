@@ -17,7 +17,7 @@ from mica.knowledge import runlog
 from mica.knowledge.domain_policy import policy_for
 from mica.knowledge.gate import VerificationGate
 from mica.knowledge.settings import DEFAULT_DOMAIN_POLICY, DEFAULT_DOMAIN_PROMPTS
-from mica.knowledge.source_recommendations import parse_json_block
+from mica.knowledge.source_recommendations import parse_model_object
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
 RULE_VERSION = "mica.studio-audit/v0.3"
@@ -541,20 +541,16 @@ class StudioStore:
             enabled = {
                 m["uid"]: m for m in pool["models"] if m.get("enabled") and m.get("api_key_configured")
             }
-            chosen_uid = (
-                model_uid
-                if model_uid in enabled
-                else (pool.get("active_model_uid") if pool.get("active_model_uid") in enabled else next(iter(enabled), ""))
-            )
-            if chosen_uid:
+            if enabled:
                 pct = {k: round(100 * weights[k] / w_sum) for k in ("accuracy", "rigor", "depth", "clarity")}
                 has_local = bool(evidence and evidence.get("visibility") == "local_only") or ("local_only" in body.lower())
                 try:
                     reply = self.settings.invoke_pool_model(
                         app="writing",
                         usage_app="audit",
-                        model_uid=chosen_uid,
+                        model_uid=model_uid if model_uid in enabled else "",
                         strict_model=False,
+                        validate_reply=lambda raw: parse_model_object(raw, four_dim_scores=dict),
                         has_local_only=has_local,
                         system=(
                             "你是 Mica 创作台的独立隔离多维质量审计官（不参与前面任何写稿对话，完全客观独立审查，适用于医学/科研/工程/金融等各类专业文档）。\n"
@@ -593,7 +589,7 @@ class StudioStore:
                             }
                         ],
                     )
-                    parsed = parse_json_block(reply["reply"])
+                    parsed = reply.get("validated") or parse_model_object(reply["reply"], four_dim_scores=dict)
                     if isinstance(parsed, dict) and isinstance(parsed.get("four_dim_scores"), dict):
                         dims_raw = parsed["four_dim_scores"]
                         dims = {
@@ -637,7 +633,7 @@ class StudioStore:
                             "missing_evidence": missing_ev,
                         }
                         audit_scope = "ai_isolated"
-                        used_model = str(reply.get("model_uid") or chosen_uid)
+                        used_model = str(reply.get("model_uid") or "")
                 except Exception as exc:
                     ai_result = None
                     ai_error = f"{type(exc).__name__}: {exc}"[:300]
@@ -1436,12 +1432,7 @@ class StudioStore:
                 for m in pool.get("models", [])
                 if m.get("enabled") and m.get("api_key_configured")
             }
-            chosen_uid = (
-                pool.get("active_model_uid")
-                if pool.get("active_model_uid") in enabled
-                else next(iter(enabled), "")
-            )
-            if chosen_uid:
+            if enabled:
                 doc_lines = "\n".join(
                     f"[{idx + 1}] [{d['trust_tier']}] {d['title']} | 摘要：{d['summary'] or '无'}"
                     for idx, d in enumerate(col_docs)
@@ -1450,9 +1441,8 @@ class StudioStore:
                 try:
                     res = self.settings.invoke_pool_model(
                         app="writing",
-                        model_uid=chosen_uid,
-                        strict_model=False,
                         has_local_only=has_local,
+                        validate_reply=lambda raw: parse_model_object(raw, ideas=list),
                         system=(
                             f"你是专业技术智库主编。请基于「{domain}」专栏下真实入库资料，提炼 {target_count} 个互不重叠、具备清晰技术判断与写作张力的高价值融合创作选题。\n"
                             "严格只输出一个 JSON 对象，格式如下：\n"
@@ -1476,7 +1466,7 @@ class StudioStore:
                         ],
                     )
                     reply = res.get("reply") if isinstance(res, dict) else str(res)
-                    obj = parse_json_block(reply)
+                    obj = res.get("validated") or parse_model_object(reply, ideas=list)
                     raw_list = obj.get("ideas") if isinstance(obj, dict) else None
                     if isinstance(raw_list, list) and raw_list:
                         mode = "llm"

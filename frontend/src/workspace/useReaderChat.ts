@@ -67,8 +67,7 @@ export function useReaderChat({
         const enabled = pool.models.filter((model) => model.enabled && model.api_key_configured &&
           (visibility === "public_source" || model.is_private_boundary));
         setModels(enabled);
-        setModelUid((current) => enabled.some((model) => model.uid === current) ? current
-          : (enabled.find((model) => model.uid === pool.active_model_uid) || enabled[0])?.uid || "");
+        setModelUid((current) => enabled.some((model) => model.uid === current) ? current : "");
         setModelStatus("ready");
       } catch {
         if (!signal.aborted) setModelStatus("error");
@@ -87,7 +86,7 @@ export function useReaderChat({
 
   const ask = useCallback(
     async (opts: { preset?: string; text?: string }) => {
-      if (streaming || !modelUid) return;
+      if (streaming || !models.length) return;
       const msgText = (opts.text ?? "").trim();
       if (!opts.preset && !msgText) return;
       stopAiOperation(abortRef.current);
@@ -138,7 +137,7 @@ export function useReaderChat({
         }
       }
     },
-    [base, modelUid, presets, streaming],
+    [base, modelUid, models.length, presets, streaming],
   );
 
   // 停止追问输出：通知后端关掉上游流，再中止本地读取。

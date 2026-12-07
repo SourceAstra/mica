@@ -368,21 +368,13 @@ def _screen_shard(
     system: str,
     language: str,
     label: str = "",
+    *,
+    require_pool: bool = False,
 ) -> tuple[list[Any], str]:
-    """对一个分片执行模型筛选；invoke 内部按应用模型池轮询并自动切换故障模型。"""
-    t0 = time.monotonic()
-    try:
-        reply = models.invoke_pool_model(
-            app="screening",
-            model_uid=model_uid,
-            strict_model=bool(model_uid),
-            system=system,
-            messages=[{"role": "user", "content": _json(list(shard.values()))}],
-        )
-        if reply.get("output_language", language) != language:
-            raise WorkspaceError("输出语言已变更，待按新语言重新处理", 409)
+    """对一个分片执行模型筛选，在切换候选前校验逐条情报。"""
+    def validate_reply(raw: str) -> list[Any]:
         try:
-            parsed = parse_json_block(reply["reply"])
+            parsed = parse_json_block(raw)
         except (ValueError, TypeError) as exc:
             raise WorkspaceError(f"模型返回的筛选 JSON 格式无效：{str(exc)[:120]}", 502) from exc
         invalid_msg = "模型未返回完整有效的逐条情报，相关线索仍待预处理"
@@ -399,6 +391,22 @@ def _screen_shard(
             seen_idx.add(idx)
         if len(seen_idx) != len(shard):
             raise WorkspaceError(invalid_msg, 502)
+        return parsed
+
+    t0 = time.monotonic()
+    try:
+        reply = models.invoke_pool_model(
+            app="screening",
+            model_uid=model_uid,
+            strict_model=bool(model_uid),
+            system=system,
+            messages=[{"role": "user", "content": _json(list(shard.values()))}],
+            validate_reply=validate_reply,
+            require_pool=require_pool,
+        )
+        if reply.get("output_language", language) != language:
+            raise WorkspaceError("输出语言已变更，待按新语言重新处理", 409)
+        parsed = reply["validated"] if "validated" in reply else validate_reply(reply["reply"])
         kept = sum(1 for r in parsed if r.get("keep") is True)
         runlog.log("SCREEN", "SHARD", "✓", shard=label, items=len(shard),
                    model=str(reply.get("model_uid") or "?"), kept=kept,
@@ -714,6 +722,8 @@ def preprocess_batch(
         )
     except (TypeError, ValueError):
         workers = 1
+    if model_uid or not pooled_screening or screening_cfg.get("strategy", "pool") != "pool":
+        workers = 1
     workers = max(1, min(workers, 8, len(material)))
     items = list(material.items())
     target_size = max(1, -(-len(items) // workers))
@@ -749,7 +759,8 @@ def preprocess_batch(
             # 线程池不继承上下文：每个分片各复制一份带进去，「停止萃取」才能在分片里被模型网关看到。
             futures = {
                 executor.submit(copy_token_context().run, _screen_shard, models, model_uid, shard,
-                                shard_system(shard), language, f"{i + 1}/{len(shards)}"): shard
+                                shard_system(shard), language, f"{i + 1}/{len(shards)}",
+                                require_pool=workers > 1): shard
                 for i, shard in enumerate(shards)
             }
             for future in concurrent.futures.as_completed(futures):

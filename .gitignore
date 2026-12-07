@@ -104,3 +104,11 @@ docs/screenshots/wx1.jpg
 /docs/Mica_design.md
 /docs/发起人个人画像.txt
 /.private-paths
+
+# 评测产物与个人使用数据（不入公共仓；评测脚本本体照常入库）
+/eval_reports/
+/real_dataset.json
+/mica_loop_latest.txt
+
+# 修改验收包（license 拍板不入库）
+/docs/Mica_改修验收包/

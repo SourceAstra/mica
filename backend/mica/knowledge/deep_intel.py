@@ -11,7 +11,7 @@ from typing import Any, Callable, Literal
 
 from .domain_policy import policy_for
 from .cancellation import check_cancelled
-from .source_recommendations import parse_json_block
+from .source_recommendations import parse_model_object
 from .sources import ArxivAdapter, fetch_pubmed_eutils, public_url
 from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
@@ -299,21 +299,16 @@ class DeepIntelService:
         enabled = {
             m["uid"]: m for m in pool["models"] if m.get("enabled") and m.get("api_key_configured")
         }
-        chosen_uid = (
-            model_uid
-            if model_uid in enabled
-            else (pool.get("active_model_uid") if pool.get("active_model_uid") in enabled else next(iter(enabled), ""))
-        )
-
         curated: list[dict[str, Any]] = []
-        if chosen_uid:
+        if enabled:
             try:
                 rubric_block = f"\n本领域深挖口径：{deep_rubric}" if deep_rubric else ""
                 reply = self.settings.invoke_pool_model(
                     app="writing",
                     usage_app="research",
-                    model_uid=chosen_uid,
+                    model_uid=model_uid if model_uid in enabled else "",
                     strict_model=False,
+                    validate_reply=lambda raw: parse_model_object(raw, items=list),
                     system=(
                         "你是个人 AI 智库的高级专业情报分析师（I4 专题定向深挖）。坚持严苛去重与宁缺毋滥原则。\n"
                         "只保留对目标核心问题或待补证缺口有**实质推进**的新证据，若候选都是常识科普、营销报道或与核心缺口无关，必须返回 {\"items\": []}，绝不凑数！"
@@ -338,7 +333,7 @@ class DeepIntelService:
                         }
                     ],
                 )
-                parsed = parse_json_block(reply["reply"])
+                parsed = reply.get("validated") or parse_model_object(reply["reply"], items=list)
                 raw_items = parsed.get("items") if isinstance(parsed, dict) else []
                 by_url = {h["url"]: h for h in raw_hits}
                 for entry in (raw_items if isinstance(raw_items, list) else [])[:6]:

@@ -3,8 +3,6 @@ import type { ModelPoolEntry, ProviderPreset } from "./types";
 
 type Protocol = ModelPoolEntry["protocol"];
 
-export const CUSTOM_USER_AGENT_MODE = "__custom__";
-
 export const OPENROUTER_MODEL_FILTERS = [
   { value: "free", label: "Free（零价文本模型）" },
   { value: "all", label: "全部模型" },
@@ -27,18 +25,6 @@ export function filterDiscoveredModels(models: string[], query: string): string[
     const text = id.toLowerCase();
     return terms.every((term) => text.includes(term));
   });
-}
-
-export const USER_AGENT_PRESETS = [
-  { label: "Claude Code 兼容（Coding 订阅常用）", value: "claude-cli/1.0.0" },
-  { label: "Kimi CLI 兼容", value: "KimiCLI/1.0" },
-  { label: "Qwen Code 兼容", value: "QwenCode/1.0" },
-] as const;
-
-export function clientProfileMode(userAgent: string): string {
-  const trimmed = userAgent.trim();
-  if (!trimmed) return "";
-  return USER_AGENT_PRESETS.some((item) => item.value === trimmed) ? trimmed : CUSTOM_USER_AGENT_MODE;
 }
 
 export function modelConnection(

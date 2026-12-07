@@ -10,7 +10,7 @@ from typing import Any, Iterator
 from .output_language import read_value
 from . import runlog
 from .reader_prompts import prompts_for, render_prompt
-from .source_recommendations import parse_json_block
+from .source_recommendations import parse_model_object
 from .taste import extract_concepts, normalize_concept
 from .workspace import WorkspaceError, _id, _json, _now
 
@@ -311,16 +311,14 @@ class ReadingReports:
             content = {"title": source.title, "target_language": language, "coverage": source.coverage,
                        "selected_passage_count": len(passages), "total_passage_count": total, "passages": passages}
             system = report_prompts["read"]
-        response = self.settings.invoke_pool_model(model_uid=chosen, app="reading", strict_model=bool(chosen), has_local_only=local_only,
-            system=system, messages=[{"role": "user", "content": _json(content)}])
-        if response.get("output_language") != language:
-            raise WorkspaceError("模型调用输出语言与精读目标不一致", 409)
-        try:
-            payload = parse_json_block(response["reply"])
-        except (ValueError, TypeError) as exc:
-            raise WorkspaceError("模型未返回有效精读JSON", 502) from exc
-        if previous:
-            if not isinstance(payload, dict) or payload.get("language") != language or any(not isinstance(payload.get(k), list) or len(payload[k]) != len(old[k]) for k in SECTIONS) or not isinstance(payload.get("thesis"), dict):
+
+        def validate_reply(raw: str) -> dict[str, Any]:
+            payload = parse_model_object(raw)
+            if not previous:
+                result = _validate(payload, passages, language)
+                result["coverage_note"] += f" [coverage={source.coverage}; passages={len(passages)}/{total}; locators=" + ",".join(p["id"] for p in passages) + "]"
+                return result
+            if payload.get("language") != language or any(not isinstance(payload.get(k), list) or len(payload[k]) != len(old[k]) for k in SECTIONS) or not isinstance(payload.get("thesis"), dict):
                 raise WorkspaceError("语言转写改变了精读结构", 502)
             for new, original in zip(_claims(payload), _claims(old)):
                 if not isinstance(new, dict) or not isinstance(new.get("text"), str) or not new["text"].strip() or new.get("evidence") != original["evidence"] or _METRICS.findall(new["text"]) != _METRICS.findall(original["text"]):
@@ -332,9 +330,13 @@ class ReadingReports:
                       "evidence": old["evidence"], "coverage_note": payload["coverage_note"]}
             if isinstance(old.get("concepts"), list) and old["concepts"]:
                 result["concepts"] = old["concepts"]
-        else:
-            result = _validate(payload, passages, language)
-            result["coverage_note"] += f" [coverage={source.coverage}; passages={len(passages)}/{total}; locators=" + ",".join(p["id"] for p in passages) + "]"
+            return result
+
+        response = self.settings.invoke_pool_model(model_uid=chosen, app="reading", strict_model=bool(chosen), has_local_only=local_only,
+            system=system, messages=[{"role": "user", "content": _json(content)}], validate_reply=validate_reply)
+        if response.get("output_language") != language:
+            raise WorkspaceError("模型调用输出语言与精读目标不一致", 409)
+        result = response.get("validated") or validate_reply(response["reply"])
         return {"id": _id(), "model_uid": response["model_uid"], "created_at": _now(), **result}
 
     def stream_markdown(

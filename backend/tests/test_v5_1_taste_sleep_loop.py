@@ -70,6 +70,9 @@ class _StubReviewModel:
         messages: list[dict[str, str]],
         max_input_tokens: int,
         max_output_tokens: int,
+        before_send: Any = None,
+        validate_reply: Any = None,
+        attempt_usage: Any = None,
     ) -> dict[str, Any]:
         self.calls.append(
             {

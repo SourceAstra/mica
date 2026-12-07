@@ -1,10 +1,11 @@
-"""Mica 离线纵向对照回放脚本：用清晰易懂的表格验证「持续反馈 + 睡梦巩固」是否越用越好用。
-
-默认使用合成材料（含高质感跑偏难例与第 8 天兴趣漂移）。
-也支持通过 --dataset 传入真实标注数据：{"profile": {...}, "days": [[material, ...], ...]}
+"""Mica 离线纵向对照回放脚本：支持「合成难例 / 真实数据」与「规则桩 / 真实大模型」对照评测。
 
 运行方式（在仓库根目录）：
-    python scripts/sim_taste_sleep_14d.py --days 14 --seed 42
+1. 合成难例回归（0 Token，确定性桩）：
+    python3 scripts/sim_taste_sleep_14d.py --days 14 --seed 42
+
+2. 真实历史数据 + 真实大模型（真刀真枪验收，无假桩、无合成噪音）：
+    python3 scripts/sim_taste_sleep_14d.py --dataset real_dataset.json --real-llm --source-db /home/he/mica/.data/runtime.sqlite
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import hashlib
 import json
 import math
 import random
+import sqlite3
 import sys
 import tempfile
 import unicodedata
@@ -115,7 +117,6 @@ def build_day_candidates(day_idx: int, rng: random.Random, drift_day: int) -> li
         ["coherent-dsp", "448g-serdes"] if day_idx < drift_day else ["silicon-photonics", "co-packaged-optics"]
     )
     old_concepts = ["coherent-dsp", "448g-serdes"]
-    # 互素长度语境表，保证跨日同类文章标题 Jaccard < 0.55，不被 Stage-1 0.78 去重误杀。
     experiments = (
         "receiver equalization", "laser thermal", "link power", "coupling loss",
         "clock recovery", "eye margin", "jitter tolerance", "chromatic dispersion",
@@ -153,7 +154,6 @@ def build_day_candidates(day_idx: int, rng: random.Random, drift_day: int) -> li
 
     pool: list[SimArticle] = []
 
-    # 1) 3 篇真正的高价值实证深文
     for i in range(3):
         c = core_concepts[i % len(core_concepts)]
         exp = experiments[(day_idx * 3 + i) % len(experiments)]
@@ -169,7 +169,6 @@ def build_day_candidates(day_idx: int, rng: random.Random, drift_day: int) -> li
             )
         )
 
-    # 2) 4 篇同关键词但太浅的综述（考验 too_shallow 抬高深度底线）
     for i in range(4):
         c = core_concepts[i % len(core_concepts)]
         ang = angles[(day_idx * 4 + i) % len(angles)]
@@ -185,7 +184,6 @@ def build_day_candidates(day_idx: int, rng: random.Random, drift_day: int) -> li
             )
         )
 
-    # 3) 5 篇负例：前 3 篇为高质感跑偏文（与好文同级客观质量，初筛分不清，必须靠反馈+睡梦压下去）
     for i in range(5):
         noise_term = "press-hype" if i % 2 == 0 else "market-fluff"
         c = old_concepts[i % len(old_concepts)]
@@ -217,7 +215,6 @@ def build_day_candidates(day_idx: int, rng: random.Random, drift_day: int) -> li
                 )
             )
 
-    # 4) 2 篇一般有用工程文（跟随当前关注点）
     for i in range(2):
         c = core_concepts[i % len(core_concepts)]
         arch = arches[(day_idx * 2 + i) % len(arches)]
@@ -238,7 +235,7 @@ def build_day_candidates(day_idx: int, rng: random.Random, drift_day: int) -> li
 
 
 # ==============================================================================
-# 2. 可控筛选与睡梦模型桩（0 Token，严格遵守生产协议）
+# 2. 离线确定性桩（仅在未开启 --real-llm 时使用）
 # ==============================================================================
 
 class _ReplaySettings(SettingsStore):
@@ -256,18 +253,17 @@ class _ReplaySettings(SettingsStore):
         for row in json.loads(messages[0]["content"]):
             summary = row["excerpt"][:440]
             low = f"{row['title']} {summary}".casefold()
-            measured = any(token in low for token in ("measured", "measurements", "实测"))
-            overview = any(token in low for token in ("overview", "without bench", "概览"))
+            measured = any(token in low for token in ("measured", "measurements", "benchmark", "实测", "tbps", "gbps", "tok/s"))
+            overview = any(token in low for token in ("overview", "without bench", "概览", "primer"))
             guidance = " ".join(row.get("direction_guidance") or [])
             has_suppress_rule = ("降噪" in guidance) and ("without methodology" in low)
-            # 模拟真实难例：无睡梦条款时初筛分不清高质感跑偏文，生效降噪条款后可按方法学缺失降档
             result.append({
                 "index": row["index"], "keep": True, "reason": "离线短摘", "title": row["title"][:180],
                 "summary": summary, "topic": row["domain"][:60],
                 "relevance": 3.4 if has_suppress_rule else 4.0, "novelty": 3.5,
-                "depth": 4 if measured else 2 if overview else 3,
+                "depth": 2 if overview else 4,
                 "signal_type": "trend" if overview else "benchmark" if measured else "deep_dive",
-                "evidence_level": "secondary" if has_suppress_rule else ("primary" if measured else "secondary"),
+                "evidence_level": "secondary" if (has_suppress_rule or overview) else "primary",
                 "concepts": extract_concepts(f"{row['title']} {summary}", limit=6),
                 "core_result": summary[:160] if measured else "",
                 "core_result_evidence": summary if measured else "",
@@ -283,6 +279,9 @@ class _SimReviewModel:
         messages: list[dict[str, str]],
         max_input_tokens: int,
         max_output_tokens: int,
+        before_send: Any = None,
+        validate_reply: Any = None,
+        attempt_usage: Any = None,
     ) -> dict[str, Any]:
         payload = json.loads(messages[0]["content"])
         reviews = []
@@ -382,7 +381,45 @@ _SYNTHETIC_PROFILE = {
 }
 
 
-def _create_sandbox(root: Path, profile: dict[str, Any]) -> dict[str, Any]:
+def _copy_model_settings(source_db: Path, ws: WorkspaceStore, root: Path) -> None:
+    sec = source_db.parent / ".secrets.json"
+    if sec.exists():
+        (root / ".secrets.json").write_bytes(sec.read_bytes())
+    env_src = source_db.parent.parent / "config" / "secrets.env"
+    if env_src.exists():
+        # env_file 约定在 workspace 上级 config/（settings.py），三 arm 共享同一 tmp 父目录
+        (root.parent / "config").mkdir(parents=True, exist_ok=True)
+        (root.parent / "config" / "secrets.env").write_bytes(env_src.read_bytes())
+    """只读读取线上数据库的 workspace_settings（含模型池与 API 配置）并注入沙盒。"""
+    if not source_db.exists():
+        raise FileNotFoundError(f"找不到线上数据库: {source_db}")
+    src = sqlite3.connect(f"file:{source_db}?mode=ro", uri=True)
+    try:
+        rows = src.execute("SELECT key, value, revision_id, updated_at FROM workspace_settings").fetchall()
+    finally:
+        src.close()
+    skip_keys = {"discovery", "worker_settings", "output_language"}
+    copied = 0
+    with ws.connection(write=True) as db:
+        for key, value, rev, updated_at in rows:
+            if key in skip_keys:
+                continue
+            db.execute(
+                "INSERT OR REPLACE INTO workspace_settings (key, value, revision_id, updated_at) VALUES (?,?,?,?)",
+                (key, value, rev, updated_at),
+            )
+            copied += 1
+    if copied == 0:
+        raise RuntimeError(f"未能从 {source_db} 的 workspace_settings 中读取到任何模型配置")
+
+
+def _create_sandbox(
+    root: Path,
+    profile: dict[str, Any],
+    *,
+    real_llm: bool = False,
+    source_db: Path | None = None,
+) -> dict[str, Any]:
     root.mkdir(parents=True, exist_ok=True)
     ws = WorkspaceStore(root)
     ws.open()
@@ -392,8 +429,18 @@ def _create_sandbox(root: Path, profile: dict[str, Any]) -> dict[str, Any]:
     gate.open()
     usage = UsageStore(ws)
     usage.open()
-    settings = _ReplaySettings(ws)
+
+    settings = SettingsStore(ws) if real_llm else _ReplaySettings(ws)
     settings.open()
+    if real_llm:
+        if not source_db:
+            raise ValueError("开启 --real-llm 时必须通过 --source-db 指定线上 runtime.sqlite 路径")
+        _copy_model_settings(source_db, ws, root)
+        pool = settings.get_model_pool()
+        enabled_models = [m for m in pool.get("models", []) if m.get("enabled") and m.get("api_key_configured")]
+        if not enabled_models:
+            raise RuntimeError("从线上库拷贝的模型池中没有已启用且配置了 API Key 的模型，无法运行 --real-llm")
+
     language = settings.get_output_language()
     settings.update_output_language({"language": "source", "revision_id": language["revision_id"]})
     knowledge = KnowledgeStore(ws, gate)
@@ -410,7 +457,23 @@ def _create_sandbox(root: Path, profile: dict[str, Any]) -> dict[str, Any]:
     questions.open()
     taste = TasteModelService(ws, profiles, usage, questions, settings)
     taste.open()
-    sleep_review = SleepReview(ws, usage, _SimReviewModel(), sources, reading_sources, taste=taste)
+
+    class _RealReviewWrapper:
+        def __init__(self, inner): self._inner = inner
+        def invoke_bounded_review(self, **kwargs):
+            import time as _t
+            from mica.knowledge.workspace import WorkspaceError
+            for attempt in range(1, 4):
+                try:
+                    return self._inner.invoke_bounded_review(**kwargs)
+                except WorkspaceError as exc:
+                    print(f"  ⚠️ 睡梦调用异常 (HTTP {exc.status}, 第{attempt}次): {exc}", flush=True)
+                    if exc.status == 429 and attempt < 3:
+                        _t.sleep(20)
+                        continue
+                    raise
+    review_model = _RealReviewWrapper(settings) if real_llm else _SimReviewModel()
+    sleep_review = SleepReview(ws, usage, review_model, sources, reading_sources, taste=taste)
     sleep_review.open()
     discovery = DiscoveryService(
         ws, sources, settings, taste_provider=taste.screening_context,
@@ -471,15 +534,25 @@ def _seed_articles(env: dict[str, Any], articles: list[SimArticle]) -> dict[str,
 
 
 def _rank_day(env: dict[str, Any], day: str) -> tuple[list[str], dict[str, int]]:
-    result = env["discovery"].process_now(request_model=True)
-    if not result.get("started") or any(result.get(key) for key in (
-        "error", "failed", "has_more", "interrupted", "waiting_for_model", "budget_exhausted",
-    )):
-        raise RuntimeError(f"{day} 筛选未完成: {result}")
+    totals = {"evaluated": 0, "filtered": 0, "model_processed": 0, "pending": 0}
+    for _ in range(20):
+        result = env["discovery"].process_now(request_model=True)
+        if not result.get("started") or any(result.get(key) for key in (
+            "error", "failed", "interrupted", "waiting_for_model", "budget_exhausted",
+        )):
+            raise RuntimeError(f"{day} 筛选未完成: {result}")
+        for key in ("evaluated", "filtered", "model_processed"):
+            totals[key] += int(result.get(key) or 0)
+        totals["pending"] = int(result.get("pending") or 0)
+        if not result.get("has_more") or (
+            int(result.get("processed") or 0) == 0 and int(result.get("filtered") or 0) == 0
+        ):
+            break
+    else:
+        raise RuntimeError(f"{day} 筛选超过 20 轮仍未完成: {result}")
     signals = env["briefing"].today_briefing(day=day)["signals"]
     urls = [next(member["url"] for member in card["members"] if member["is_primary"]) for card in signals]
-    return urls, {key: result[key] for key in ("evaluated", "filtered", "model_processed", "pending")
-                  if key in result}
+    return urls, totals
 
 
 def _ndcg_at_k(ranked_urls: list[str], gains: dict[str, int], k: int = 5) -> float:
@@ -555,11 +628,13 @@ def _review_night(env: dict[str, Any], day: str, feedback_start: str) -> dict[st
     after = env["taste"].current()
     if after["revision"] != result.get("taste_revision"):
         raise RuntimeError(f"{day} 睡梦回执未对应生效画像")
+    before_sl = before.get("sleep_learning") or {}
+    after_sl = after.get("sleep_learning") or {}
     changed = [
         key for key in ("concepts", "depth", "keyword_feedback")
-        if before.get("sleep_learning", {}).get(key) != after.get("sleep_learning", {}).get(key)
+        if (before_sl.get(key) or None) != (after_sl.get(key) or None)
     ]
-    if before.get("editorial_rules") != after.get("editorial_rules"):
+    if (before.get("editorial_rules") or []) != (after.get("editorial_rules") or []):
         changed.append("editorial_rules")
     return {"status": result["status"], "articles": result["articles"], "requests": result["requests"],
             "taste_revision": after["revision"], "applied": changed,
@@ -575,9 +650,10 @@ def _fmt_diff(delta: int) -> str:
 
 
 def _print_clear_report(daily: list[dict[str, Any]], is_synthetic: bool, drift_day: int) -> None:
-    # 1. 每日明细表
+    # 1. 每日明细表（含当日好文上限，避免 0 好文日造成误解）
     daily_headers = [
         "天数",
+        "当日好文上限",
         "无反馈 (基准)",
         "仅实时反馈",
         "实时 + 睡梦",
@@ -587,9 +663,10 @@ def _print_clear_report(daily: list[dict[str, Any]], is_synthetic: bool, drift_d
     ]
     daily_rows: list[list[str]] = []
     for idx, row in enumerate(daily, start=1):
-        b = row["metrics"]["base"]["total_relevant"]
-        r = row["metrics"]["rt"]["total_relevant"]
-        s = row["metrics"]["sleep"]["total_relevant"]
+        cap = row["ideal_relevant"]
+        b = row["metrics"]["base"]["relevant"]
+        r = row["metrics"]["rt"]["relevant"]
+        s = row["metrics"]["sleep"]["relevant"]
         day_label = f"第 {idx:2d} 天"
         if is_synthetic and idx == drift_day:
             day_label += " [兴趣切换]"
@@ -597,63 +674,71 @@ def _print_clear_report(daily: list[dict[str, Any]], is_synthetic: bool, drift_d
         sleep_note = "、".join(applied) if applied else "无新改动"
         daily_rows.append([
             day_label,
-            f"{b}/5 ({b*20:3d}%)",
-            f"{r}/5 ({r*20:3d}%)",
-            f"{s}/5 ({s*20:3d}%)",
+            f"{cap} 篇",
+            f"{b}/{cap}" if cap > 0 else "0/0",
+            f"{r}/{cap}" if cap > 0 else "0/0",
+            f"{s}/{cap}" if cap > 0 else "0/0",
             _fmt_diff(s - b),
             _fmt_diff(s - r),
             sleep_note,
         ])
 
-    print("\n📋 一、每日 Top-5 推荐命中明细（每天看前 5 篇里推对了几篇真正有价值的文章）")
+    print("\n📋 一、每日 Top-5 好文召回明细（分子=Top-5 命中好文数，分母=当日池中最高可命中好文数）")
     print(_render_table(
         daily_headers,
         daily_rows,
-        aligns=["left", "center", "center", "center", "center", "center", "left"],
+        aligns=["left", "center", "center", "center", "center", "center", "center", "left"],
     ))
 
-    # 2. 最终汇总对比表
-    def _hits(rows: list[dict[str, Any]], arm: str) -> int:
-        return sum(r["metrics"][arm]["total_relevant"] for r in rows)
-
-    def _rate(rows: list[dict[str, Any]], arm: str) -> float:
-        return _hits(rows, arm) / (5.0 * len(rows)) * 100.0
-
-    total_slots = 5 * len(daily)
+    # 2. 最终汇总对比表（Recall@5 + NDCG@5）
+    valid_days = [r for r in daily if r["ideal_relevant"] > 0]
+    total_cap = sum(r["ideal_relevant"] for r in daily)
     split = len(daily) // 2
-    early, late = daily[:split], daily[split:]
+    late = daily[split:]
+    late_cap = sum(r["ideal_relevant"] for r in late)
+
+    def _hits(rows: list[dict[str, Any]], arm: str) -> int:
+        return sum(r["metrics"][arm]["relevant"] for r in rows)
+
+    def _recall(rows: list[dict[str, Any]], cap: int, arm: str) -> float:
+        return (_hits(rows, arm) / cap * 100.0) if cap > 0 else 0.0
+
+    def _mean_ndcg(rows: list[dict[str, Any]], arm: str) -> float:
+        v = [r["metrics"][arm]["ndcg"] for r in rows if r["ideal_relevant"] > 0]
+        return (sum(v) / len(v)) if v else 0.0
 
     base_hits, rt_hits, sleep_hits = _hits(daily, "base"), _hits(daily, "rt"), _hits(daily, "sleep")
+    base_ndcg, rt_ndcg, sleep_ndcg = _mean_ndcg(valid_days, "base"), _mean_ndcg(valid_days, "rt"), _mean_ndcg(valid_days, "sleep")
 
-    summary_headers = ["对比方案", "累计推对好文", "整体准确率", "相比无反馈", "前半段准确率", "后半段准确率"]
+    summary_headers = ["对比方案", "累计召回好文", "Recall@5", "相比无反馈", "后半段 Recall@5", "平均 NDCG@5"]
     summary_rows = [
         [
             "1. 无反馈 (基准)",
-            f"{base_hits}/{total_slots} 篇",
-            f"{_rate(daily, 'base'):5.1f}%",
+            f"{base_hits}/{total_cap} 篇",
+            f"{_recall(daily, total_cap, 'base'):5.1f}%",
             "—",
-            f"{_rate(early, 'base'):5.1f}%" if early else "—",
-            f"{_rate(late, 'base'):5.1f}%" if late else "—",
+            f"{_recall(late, late_cap, 'base'):5.1f}%" if late_cap else "—",
+            f"{base_ndcg:.3f}",
         ],
         [
             "2. 仅实时反馈",
-            f"{rt_hits}/{total_slots} 篇",
-            f"{_rate(daily, 'rt'):5.1f}%",
+            f"{rt_hits}/{total_cap} 篇",
+            f"{_recall(daily, total_cap, 'rt'):5.1f}%",
             _fmt_diff(rt_hits - base_hits),
-            f"{_rate(early, 'rt'):5.1f}%" if early else "—",
-            f"{_rate(late, 'rt'):5.1f}%" if late else "—",
+            f"{_recall(late, late_cap, 'rt'):5.1f}%" if late_cap else "—",
+            f"{rt_ndcg:.3f}",
         ],
         [
             "3. 实时 + 睡梦巩固",
-            f"{sleep_hits}/{total_slots} 篇",
-            f"{_rate(daily, 'sleep'):5.1f}%",
+            f"{sleep_hits}/{total_cap} 篇",
+            f"{_recall(daily, total_cap, 'sleep'):5.1f}%",
             _fmt_diff(sleep_hits - base_hits),
-            f"{_rate(early, 'sleep'):5.1f}%" if early else "—",
-            f"{_rate(late, 'sleep'):5.1f}%" if late else "—",
+            f"{_recall(late, late_cap, 'sleep'):5.1f}%" if late_cap else "—",
+            f"{sleep_ndcg:.3f}",
         ],
     ]
 
-    print("\n📊 二、最终汇总对比")
+    print("\n📊 二、最终汇总对比（Recall@5 衡量捞回多少好文；NDCG@5 衡量好文是否排在最前）")
     print(_render_table(
         summary_headers,
         summary_rows,
@@ -662,38 +747,57 @@ def _print_clear_report(daily: list[dict[str, Any]], is_synthetic: bool, drift_d
 
     # 3. 大白话结论
     print("\n💡 三、直接结论")
-    if sleep_hits > rt_hits and sleep_hits > base_hits:
-        print(f"  ✅ 越用越好用已跑通：累计比无反馈多推 {sleep_hits - base_hits} 篇好文，其中「睡梦巩固」额外多贡献了 {sleep_hits - rt_hits} 篇。")
-    elif rt_hits > base_hits and sleep_hits == rt_hits:
-        print(f"  ⚠️ 仅「实时反馈」起了作用（比无反馈多推 {rt_hits - base_hits} 篇好文），「睡梦巩固」目前额外贡献为 0。")
-        print("     原因提示：睡梦权重与实时反馈重叠，或睡梦产出的筛选条款尚未接入初筛/排序。")
-    elif sleep_hits == base_hits and _rate(daily, "base") >= 95.0:
-        print("  ℹ️ 无反馈基准本身已接近 100%，当前测试题太简单，看不出优化空间。")
+    if (sleep_hits > rt_hits or sleep_ndcg > rt_ndcg + 0.02) and (sleep_hits >= base_hits and sleep_ndcg >= base_ndcg):
+        print(
+            f"  ✅ 越用越好用已跑通：相比无反馈多召回 {sleep_hits - base_hits} 篇好文"
+            f"（NDCG@5: {base_ndcg:.3f} → {sleep_ndcg:.3f}），"
+            f"其中「睡梦巩固」相比仅实时反馈额外变化 {sleep_hits - rt_hits:+d} 篇 / NDCG {sleep_ndcg - rt_ndcg:+.3f}。"
+        )
+    elif rt_hits > base_hits or rt_ndcg > base_ndcg + 0.02:
+        print(
+            f"  ⚠️ 仅「实时反馈」起了作用（比无反馈多召回 {rt_hits - base_hits} 篇，NDCG@5: {base_ndcg:.3f} → {rt_ndcg:.3f}），"
+            f"「睡梦巩固」额外贡献不明显（{sleep_hits - rt_hits:+d} 篇 / NDCG {sleep_ndcg - rt_ndcg:+.3f}）。"
+        )
     else:
-        print("  ❌ 暂未观察到明显正向提升，请检查排序权重或负向惩罚上限。")
+        print("  ❌ 暂未观察到明显正向提升，请检查排序权重、初筛条款生效情况或负向惩罚上限。")
     print()
 
 
 def run_simulation(
-    days: int = 14, seed: int = 42, noise_rate: float = 0.1, *,
-    start_date: date = date(2026, 1, 1), dataset: Path | None = None, output: Path | None = None,
+    days: int = 14,
+    seed: int = 42,
+    noise_rate: float | None = None,
+    *,
+    start_date: date = date(2026, 1, 1),
+    dataset: Path | None = None,
+    output: Path | None = None,
+    real_llm: bool = False,
+    source_db: Path | None = None,
 ) -> None:
+    if noise_rate is None:
+        noise_rate = 0.0 if dataset else 0.1
     if days < 1 or not 0 <= noise_rate <= 1:
         raise ValueError("days 必须为正数，noise 必须在 [0, 1] 内")
     profile, batches, dataset_digest = _load_timeline(days, seed, dataset)
     mode = "真实标注数据" if dataset else "合成难例"
+    engine = "真实大模型 (Real LLM)" if real_llm else "离线规则桩 (Stub)"
     drift_day = len(batches) // 2 + 1
 
-    print(f"\n🚀 Mica {len(batches)} 天「越用越好用」对照评测  |  模式：{mode}  |  种子：{seed}  |  手滑噪音：{noise_rate:.0%}")
+    print(f"\n🚀 Mica {len(batches)} 天对照评测  |  数据：{mode}  |  引擎：{engine}  |  手滑噪音：{noise_rate:.0%}")
 
     now = datetime.combine(start_date, time(8), tzinfo=timezone.utc)
     daily, all_gains = [], {}
     with workspace_clock(lambda: now), tempfile.TemporaryDirectory(prefix="mica_sim_") as tmp:
-        envs = {arm: _create_sandbox(Path(tmp) / arm, profile) for arm in ("base", "rt", "sleep")}
+        envs = {
+            arm: _create_sandbox(Path(tmp) / arm, profile, real_llm=real_llm, source_db=source_db)
+            for arm in ("base", "rt", "sleep")
+        }
         for offset, articles in enumerate(batches):
             morning = datetime.combine(start_date + timedelta(days=offset), time(8), tzinfo=timezone.utc)
             now = morning
             day = morning.date().isoformat()
+            if real_llm:
+                print(f"  ⏳ 正在跑第 {offset + 1}/{len(batches)} 天（{len(articles)} 篇候选）...", flush=True)
             gains = {article.url: article.true_gain for article in articles}
             all_gains.update(gains)
             verdicts = {article.url: article.true_verdict for article in articles}
@@ -701,11 +805,10 @@ def run_simulation(
             now = morning + timedelta(hours=1)
             screened = {arm: _rank_day(env, day) for arm, env in envs.items()}
             ranks = {arm: result[0] for arm, result in screened.items()}
-            if offset == 0 and (ranks["base"] != ranks["rt"] or ranks["base"] != ranks["sleep"]):
+            if not real_llm and offset == 0 and (ranks["base"] != ranks["rt"] or ranks["base"] != ranks["sleep"]):
                 raise RuntimeError("首日三组尚无反馈，推荐结果必须一致")
             metrics = {arm: _daily_metrics(rank, gains, all_gains) for arm, rank in ranks.items()}
 
-            # 各臂基于当日真实推荐 Top-5（未评价新文）采集反馈，共享按 URL 决定的噪音随机数
             feedback_at = morning + timedelta(hours=4)
             now = feedback_at
             feedback_start = _now()
@@ -739,19 +842,30 @@ def run_simulation(
         for path in sorted((_BACKEND_ROOT / "mica").rglob("*.py")):
             digest.update(path.relative_to(_BACKEND_ROOT).as_posix().encode() + b"\x00")
             digest.update(path.read_bytes())
-        output.write_text(_json({"mode": mode, "model": "deterministic_stub", "seed": seed, "noise": noise_rate,
+        output.write_text(_json({"mode": mode, "model": "real_llm" if real_llm else "deterministic_stub",
+                                 "seed": seed, "noise": noise_rate,
                                  "code_sha256": digest.hexdigest(), "dataset_sha256": dataset_digest, "days": daily}),
                           encoding="utf-8")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Mica 纵向对照评测（支持规则桩与真实大模型）")
     parser.add_argument("--days", type=int, default=14)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--noise", type=float, default=0.1)
+    parser.add_argument("--noise", type=float, default=None, help="手滑噪音率（合成数据默认 0.1，真实数据默认 0.0）")
     parser.add_argument("--start-date", type=date.fromisoformat, default=date(2026, 1, 1))
-    parser.add_argument("--dataset", type=Path)
-    parser.add_argument("--output", type=Path)
+    parser.add_argument("--dataset", type=Path, help="真实标注数据 JSON 路径")
+    parser.add_argument("--output", type=Path, help="保存详细回放结果 JSON")
+    parser.add_argument("--real-llm", action="store_true", help="关闭离线假桩，调用线上真实大模型跑初筛与睡梦巩固")
+    parser.add_argument("--source-db", type=Path, default=None, help="配合 --real-llm 使用，指定线上 runtime.sqlite 路径以读取模型配置")
     args = parser.parse_args()
-    run_simulation(days=args.days, seed=args.seed, noise_rate=args.noise, start_date=args.start_date,
-                   dataset=args.dataset, output=args.output)
+    run_simulation(
+        days=args.days,
+        seed=args.seed,
+        noise_rate=args.noise,
+        start_date=args.start_date,
+        dataset=args.dataset,
+        output=args.output,
+        real_llm=args.real_llm,
+        source_db=args.source_db,
+    )

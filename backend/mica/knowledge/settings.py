@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 import hashlib
 import json
 import logging
@@ -26,7 +27,7 @@ import httpx
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 from mica.knowledge.licensed_sources import Credentials, provider_for
 
-from . import budgets, model_pricing, model_usage
+from . import budgets, model_pricing, model_reasoning, model_usage
 from . import runlog
 from .domain_policy import domain_key, policy_difference, policy_for
 from .cancellation import check_cancelled
@@ -35,7 +36,17 @@ from .output_language import DEFAULT as DEFAULT_OUTPUT_LANGUAGE, OPTIONS as OUTP
 
 LOGGER = logging.getLogger(__name__)
 
-_OPENROUTER_HOSTS = ("openrouter.ai", "eu.openrouter.ai", "us.openrouter.ai")
+
+class ModelProviderError(WorkspaceError):
+    def __init__(self, provider_status: int, detail: str):
+        super().__init__(f"模型请求失败 (HTTP {provider_status})：{detail[:240]}", 502)
+        self.provider_status = provider_status
+
+    @property
+    def retryable(self) -> bool:
+        return self.provider_status == 408 or self.provider_status >= 500
+
+
 _OPENROUTER_TEXT_PRICES = (
     "prompt", "completion", "request", "internal_reasoning",
     "input_cache_read", "input_cache_write", "input_cache_write_1h",
@@ -48,6 +59,7 @@ PROVIDER_PRESETS: list[dict[str, str]] = [
         "provider": "bigmodel",
         "protocol": "anthropic",
         "base_url": "https://open.bigmodel.cn/api/anthropic",
+        "default_user_agent": "claude-cli/1.0.0",
         "default_env": "BIGMODEL_API_KEY",
     },
     {
@@ -138,6 +150,7 @@ PROVIDER_PRESETS: list[dict[str, str]] = [
         "provider": "ark_coding",
         "protocol": "openai",
         "base_url": "https://ark.cn-beijing.volces.com/api/coding/v3",
+        "default_user_agent": "claude-cli/1.0.0",
         "default_env": "ARK_API_KEY",
     },
     {
@@ -496,6 +509,27 @@ def _normalize_base_url(base_url: str) -> str:
     return raw
 
 
+@lru_cache(maxsize=64)
+def _reasoning_catalog(url: str, model_id: str, _window: int) -> dict[str, Any]:
+    try:
+        with _build_http_client(4.0, target_url=url) as client:
+            if model_id:
+                response = client.post(f"{url.removesuffix('/v1')}/api/show", json={"model": model_id})
+            else:
+                parsed = urlsplit(url)
+                response = client.get(f"{parsed.scheme}://{parsed.netloc}/api/v1/models")
+            response.raise_for_status()
+            data = response.json()
+    except (httpx.HTTPError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if model_id:
+        return data
+    rows = data.get("data")
+    return {row["id"]: row for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)} if isinstance(rows, list) else {}
+
+
 def _normalize_user_agent(user_agent: str) -> str:
     """规范化可选的自定义 User-Agent：清理换行防 Header 注入并限制长度。"""
     return (user_agent or "").replace("\r", "").replace("\n", "").strip()[:200]
@@ -596,10 +630,14 @@ class SettingsStore:
         "screening": "信息处理（AI筛选与提炼、摘要提纯与信号聚簇）",
         "reading": "精读伴读（技术伴读、追问、资料简报与问答）",
         "writing": "工坊写作（多文档融合创作、专题深挖与画像提炼）",
+        "sleep": "睡梦复盘（夜间品味反思与方向校准）",
     }
+
+    APP_STRATEGIES = ("primary_backup", "pool")
 
     DEFAULT_APP_CONFIGS: dict[str, dict[str, Any]] = {
         "collection": {
+            "strategy": "primary_backup",
             "thinking": "default",
             "reasoning_effort": "default",
             "retries": 1,
@@ -610,8 +648,9 @@ class SettingsStore:
             "workers": 1,
         },
         "screening": {
-            "thinking": "off",
-            "reasoning_effort": "default",
+            "strategy": "primary_backup",
+            "thinking": "default",
+            "reasoning_effort": "low",
             "retries": 1,
             "max_output_tokens": 8192,
             "timeout_seconds": 120,
@@ -620,6 +659,7 @@ class SettingsStore:
             "workers": 1,
         },
         "reading": {
+            "strategy": "primary_backup",
             "thinking": "default",
             "reasoning_effort": "default",
             "retries": 1,
@@ -630,6 +670,7 @@ class SettingsStore:
             "workers": 1,
         },
         "writing": {
+            "strategy": "primary_backup",
             "thinking": "default",
             "reasoning_effort": "default",
             "retries": 1,
@@ -639,6 +680,17 @@ class SettingsStore:
             "max_item_chars": 24000,
             "workers": 1,
         },
+        "sleep": {
+            "strategy": "primary_backup",
+            "thinking": "default",
+            "reasoning_effort": "low",
+            "retries": 0,
+            "max_output_tokens": 2048,
+            "timeout_seconds": 120,
+            "max_input_tokens": 4500,
+            "max_item_chars": 4000,
+            "workers": 1,
+        },
     }
 
     @classmethod
@@ -646,6 +698,7 @@ class SettingsStore:
         cls,
         raw_configs: Any,
         legacy_workers: Any = None,
+        legacy_routes: dict[str, list[str]] | None = None,
     ) -> dict[str, dict[str, Any]]:
         configs: dict[str, dict[str, Any]] = {}
         raw_map = raw_configs if isinstance(raw_configs, dict) else {}
@@ -656,8 +709,12 @@ class SettingsStore:
             if thinking not in ("default", "off", "on"):
                 thinking = defaults["thinking"]
             effort = str(src.get("reasoning_effort") or defaults["reasoning_effort"]).strip().lower()
-            if effort not in ("default", "low", "medium", "high"):
+            if effort not in ("default", *model_reasoning.LEVELS):
                 effort = defaults["reasoning_effort"]
+            default_strategy = "pool" if (legacy_routes or {}).get(app) else defaults["strategy"]
+            strategy = str(src.get("strategy") or default_strategy).strip().lower()
+            if strategy not in cls.APP_STRATEGIES:
+                strategy = defaults["strategy"]
 
             def _clamp_int(val: Any, fallback: int, lo: int, hi: int, *, allow_zero: bool = False) -> int:
                 try:
@@ -669,7 +726,9 @@ class SettingsStore:
                 return max(lo, min(n, hi))
 
             workers_src = src.get("workers") if "workers" in src else legacy_map.get(app, defaults["workers"])
+            workers = _clamp_int(workers_src, defaults["workers"], 1, 8)
             configs[app] = {
+                "strategy": "pool" if app == "screening" and workers > 1 else strategy,
                 "thinking": thinking,
                 "reasoning_effort": effort,
                 "retries": _clamp_int(src.get("retries", defaults["retries"]), defaults["retries"], 0, 3),
@@ -699,9 +758,18 @@ class SettingsStore:
                     500,
                     120000,
                 ),
-                "workers": _clamp_int(workers_src, defaults["workers"], 1, 8),
+                "workers": workers,
             }
+            if app == "sleep":
+                configs[app].update({key: defaults[key] for key in ("retries", "max_input_tokens", "max_item_chars", "workers")})
         return configs
+
+    @staticmethod
+    def _stored_app_routes(pool: dict[str, Any]) -> dict[str, list[str]]:
+        apps = pool.get("apps") or {}
+        if "sleep" not in apps and "sleep" not in (pool.get("app_configs") or {}) and apps.get("screening"):
+            return {**apps, "sleep": apps["screening"]}
+        return apps
 
     def __init__(self, workspace: WorkspaceStore, *, profile_provider: Callable[[], dict[str, Any] | None] | None = None):
         self.workspace = workspace
@@ -1068,13 +1136,14 @@ class SettingsStore:
                 }
             )
         known = {m["uid"] for m in models}
+        saved_apps = self._stored_app_routes(pool)
         apps = {
-            app: [u for u in (pool.get("apps") or {}).get(app, []) if u in known]
+            app: [u for u in saved_apps[app] if u in known]
             for app in self.MODEL_APPS
-            if app in (pool.get("apps") or {})
+            if app in saved_apps
         }
         app_configs = self._normalize_app_configs(
-            pool.get("app_configs"), pool.get("app_workers")
+            pool.get("app_configs"), pool.get("app_workers"), apps,
         )
         return {
             "models": models,
@@ -1082,6 +1151,14 @@ class SettingsStore:
             "apps": apps,
             "app_labels": self.MODEL_APPS,
             "app_configs": app_configs,
+            "app_reasoning_recommendations": {
+                **{
+                    app: {key: defaults[key] for key in ("thinking", "reasoning_effort")}
+                    for app, defaults in self.DEFAULT_APP_CONFIGS.items()
+                },
+                "reading": {"thinking": "on", "reasoning_effort": "low"},
+                "writing": {"thinking": "on", "reasoning_effort": "medium"},
+            },
             "app_workers": {"screening": app_configs["screening"]["workers"]},
             "revision_id": record["revision_id"],
             "presets": PROVIDER_PRESETS,
@@ -1154,7 +1231,8 @@ class SettingsStore:
             expected = body.get("revision_id")
             if expected is not None and (old is None or old["revision_id"] != expected):
                 raise WorkspaceError("模型池已变化，请刷新后重新编辑", 409)
-            existing_ids = {m["uid"] for m in json.loads(old["value"]).get("models", [])} if old else set()
+            previous_pool = json.loads(old["value"]) if old else {}
+            existing_ids = {m["uid"] for m in previous_pool.get("models", [])}
             secrets = self._read_secrets()
             changes: dict[str, str] = {}
             cleaned: list[dict[str, Any]] = []
@@ -1200,7 +1278,8 @@ class SettingsStore:
             chosen = chosen or next((m for m in cleaned if m["enabled"]), None)
             active_uid = chosen["uid"] if chosen else ""
             # 应用模型路由：只保留指向现存模型的有序池，丢弃停用/删除造成的悬空引用。
-            raw_apps = body.get("apps")
+            previous_apps = self._stored_app_routes(previous_pool)
+            raw_apps = body.get("apps", previous_apps)
             apps: dict[str, list[str]] = {}
             if isinstance(raw_apps, dict):
                 saved_ids = {m["uid"] for m in cleaned}
@@ -1215,7 +1294,8 @@ class SettingsStore:
                     if ordered:
                         apps[app] = ordered[:16]
             app_configs = self._normalize_app_configs(
-                body.get("app_configs"), body.get("app_workers")
+                body.get("app_configs", previous_pool.get("app_configs")),
+                body.get("app_workers", previous_pool.get("app_workers")), previous_apps,
             )
             app_workers = {"screening": app_configs["screening"]["workers"]}
             db.execute(
@@ -1260,7 +1340,7 @@ class SettingsStore:
         if parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
             return {"ok": False, "models": [], "error": "非本机模型地址必须使用 HTTPS"}
 
-        public_catalog = model_filter is not None and parsed.hostname in _OPENROUTER_HOSTS
+        public_catalog = model_filter is not None and parsed.hostname in model_reasoning.OPENROUTER_HOSTS
         include = _is_openrouter_free_text_model if public_catalog and model_filter == "free" else None
         keyword = keyword.strip().casefold()
         key = "" if public_catalog else self._resolve_key(
@@ -1462,8 +1542,7 @@ class SettingsStore:
         system: str,
         messages: list[dict[str, str]],
         max_tokens: int = 4096,
-        thinking: str = "default",
-        reasoning_effort: str = "default",
+        reasoning_fields: dict[str, Any] | None = None,
         user_agent: str = "",
     ) -> tuple[str, str, dict[str, str], dict[str, Any]]:
         url = _normalize_base_url(base_url)
@@ -1471,18 +1550,15 @@ class SettingsStore:
         ua = _normalize_user_agent(user_agent)
         if ua:
             headers["User-Agent"] = ua
-        payload: dict[str, Any] = {"model": model_id, "max_tokens": max_tokens}
+        parsed = urlsplit(url)
+        token_field = "max_completion_tokens" if protocol == "openai" and parsed.hostname == "api.openai.com" else "max_tokens"
+        payload: dict[str, Any] = {"model": model_id, token_field: max_tokens}
         if protocol == "anthropic":
             endpoint = url if url.endswith("/messages") else (f"{url}/messages" if url.endswith("/v1") else f"{url}/v1/messages")
             headers.update({"x-api-key": api_key, "anthropic-version": "2023-06-01"})
             payload.update(system=system, messages=messages)
-            if thinking == "off":
-                payload["thinking"] = {"type": "disabled"}
-            elif thinking == "on" and max_tokens >= 2048:
-                budget = min(max(1024, max_tokens // 2), max_tokens - 512)
-                payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
         else:
-            has_path = bool(urlsplit(url).path.strip("/"))
+            has_path = bool(parsed.path.strip("/"))
             endpoint = (
                 url
                 if url.endswith("/chat/completions")
@@ -1496,19 +1572,7 @@ class SettingsStore:
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
             payload["messages"] = [{"role": "system", "content": system}, *messages]
-            if protocol == "ollama":
-                if thinking == "off":
-                    payload["think"] = False
-                elif thinking == "on":
-                    payload["think"] = True
-            else:
-                if "bigmodel.cn" in url.lower():
-                    if thinking == "off":
-                        payload["thinking"] = {"type": "disabled"}
-                    elif thinking == "on":
-                        payload["thinking"] = {"type": "enabled"}
-                if thinking != "off" and reasoning_effort in ("low", "medium", "high"):
-                    payload["reasoning_effort"] = reasoning_effort
+        payload.update(reasoning_fields or {})
         return url, endpoint, headers, payload
 
     @staticmethod
@@ -1516,14 +1580,17 @@ class SettingsStore:
         if not isinstance(data, dict):
             return ""
         if protocol == "anthropic":
+            blocks = data.get("content")
             return "".join(
-                block.get("text", "")
-                for block in data.get("content", [])
-                if isinstance(block, dict) and block.get("type") == "text"
-            ).strip()
-        choice = (data.get("choices") or [{}])[0]
-        msg = choice.get("message") or {}
-        return str(msg.get("content") or "").strip()
+                block["text"]
+                for block in blocks if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+            ).strip() if isinstance(blocks, list) else ""
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return ""
+        message = choices[0].get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        return content.strip() if isinstance(content, str) else ""
 
     def _record_usage_safe(
         self,
@@ -1572,8 +1639,7 @@ class SettingsStore:
         usage_app: str,
         max_tokens: int = 4096,
         timeout: int = 120,
-        thinking: str = "default",
-        reasoning_effort: str = "default",
+        reasoning_fields: dict[str, Any] | None = None,
         usage_result: dict[str, Any] | None = None,
         max_payload_bytes: int = 0,
         custom_pricing: dict[str, Any] | None = None,
@@ -1587,8 +1653,7 @@ class SettingsStore:
             system=system,
             messages=messages,
             max_tokens=max_tokens,
-            thinking=thinking,
-            reasoning_effort=reasoning_effort,
+            reasoning_fields=reasoning_fields,
             user_agent=user_agent,
         )
         if max_payload_bytes:
@@ -1605,10 +1670,11 @@ class SettingsStore:
             with _build_http_client(float(timeout), target_url=url) as client:
                 resp = client.post(endpoint, headers=headers, json=payload)
                 if resp.status_code >= 400:
-                    raise WorkspaceError(
-                        f"模型请求失败 (HTTP {resp.status_code})：{resp.text[:240]}", 502
-                    )
-                data = resp.json()
+                    raise ModelProviderError(resp.status_code, resp.text)
+                try:
+                    data = resp.json()
+                except ValueError as exc:
+                    raise WorkspaceError("模型响应不是有效的 JSON", 502) from exc
                 if usage_result is not None:
                     used_in, used_out = model_usage._tokens(
                         protocol, data.get("usage") if isinstance(data, dict) else None
@@ -1625,7 +1691,10 @@ class SettingsStore:
             )
         # 调用期间用户点了停止：这次结果作废，不让后续流程拿去落库（用量已在上面照常记账）。
         check_cancelled()
-        return self._extract_nonstream_reply(protocol, data)
+        reply = self._extract_nonstream_reply(protocol, data)
+        if not reply:
+            raise WorkspaceError("模型返回正文为空", 502)
+        return reply
 
     def _invoke_chat_stream(
         self,
@@ -1639,8 +1708,7 @@ class SettingsStore:
         usage_app: str,
         max_tokens: int = 4096,
         timeout: int = 120,
-        thinking: str = "default",
-        reasoning_effort: str = "default",
+        reasoning_fields: dict[str, Any] | None = None,
         custom_pricing: dict[str, Any] | None = None,
         user_agent: str = "",
     ) -> Iterator[str]:
@@ -1652,8 +1720,7 @@ class SettingsStore:
             system=system,
             messages=messages,
             max_tokens=max_tokens,
-            thinking=thinking,
-            reasoning_effort=reasoning_effort,
+            reasoning_fields=reasoning_fields,
             user_agent=user_agent,
         )
         stream_payload: dict[str, Any] = {**payload, "stream": True}
@@ -1679,12 +1746,13 @@ class SettingsStore:
                                 active_payload = {k: v for k, v in active_payload.items() if k != "stream_options"}
                                 retried_without_stream_opts = True
                                 continue
-                            raise WorkspaceError(
-                                f"模型请求失败 (HTTP {resp.status_code})：{err_text[:240]}", 502
-                            )
+                            raise ModelProviderError(resp.status_code, err_text)
                         ctype = (resp.headers.get("content-type") or "").lower()
                         if "application/json" in ctype:
-                            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                            try:
+                                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                            except ValueError as exc:
+                                raise WorkspaceError("模型流式响应不是有效的 JSON", 502) from exc
                             if isinstance(data, dict) and isinstance(data.get("usage"), dict):
                                 usage_acc.update(data["usage"])
                             full = self._extract_nonstream_reply(protocol, data)
@@ -1709,6 +1777,8 @@ class SettingsStore:
                                 continue
                             if not isinstance(event, dict):
                                 continue
+                            if event.get("error") and protocol != "anthropic":
+                                raise WorkspaceError(f"模型流式返回错误：{_extract_provider_error(event) or '未知错误'}", 502)
                             if protocol == "anthropic":
                                 ev_type = event.get("type")
                                 if ev_type == "message_start":
@@ -1756,17 +1826,19 @@ class SettingsStore:
             )
 
     def _app_pool(self, pool: dict[str, Any], app: str, enabled: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """解析应用绑定的模型池；轮询起点递进并按在途请求数均衡（参考 lode 的阶段模型池）。"""
+        """解析应用绑定的模型池；主备策略保持用户排序，模型池策略轮询起点递进并按在途请求数均衡。"""
         uids = (pool.get("apps") or {}).get(app) or []
         by_uid = {m["uid"]: m for m in enabled}
         models = [by_uid[u] for u in uids if u in by_uid]
         if len(models) <= 1:
             return models
+        if (pool.get("app_configs") or {}).get(app, {}).get("strategy") != "pool":
+            return models
         with self._pool_lock:
             offset = self._pool_rr.get(app, 0) % len(models)
             self._pool_rr[app] = self._pool_rr.get(app, 0) + 1
-        rotated = models[offset:] + models[:offset]
-        return sorted(rotated, key=lambda m: self._pool_inflight.get(m["uid"], 0))
+            rotated = models[offset:] + models[:offset]
+            return sorted(rotated, key=lambda m: self._pool_inflight.get(m["uid"], 0))
 
     def _resolve_pool_candidates(
         self,
@@ -1775,6 +1847,9 @@ class SettingsStore:
         app: str = "",
         has_local_only: bool = False,
         strict_model: bool = False,
+        max_tokens_override: int = 0,
+        max_tokens_cap: int = 0,
+        require_pool: bool = False,
     ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
         pool = self.get_model_pool()
         enabled = [m for m in pool["models"] if m.get("enabled")]
@@ -1785,18 +1860,22 @@ class SettingsStore:
         candidates: list[dict[str, Any]] = []
         if specified is not None:
             candidates.append(specified)
-        if not strict_model and app in self.MODEL_APPS:
-            candidates.extend(
-                m for m in self._app_pool(pool, app, enabled) if m not in candidates
-            )
+        use_route = not strict_model and app in self.MODEL_APPS
+        if use_route:
+            bound = set((pool.get("apps") or {}).get(app, []))
+            candidates.extend(m for m in enabled if m["uid"] in bound and m is not specified)
+        app_cfg = (pool.get("app_configs") or {}).get(app, {})
+        if require_pool and (model_uid or not candidates or app_cfg.get("strategy") != "pool"):
+            raise WorkspaceError("信息处理并发需要启用的模型池，请按当前设置重新处理", 409)
+        fallback = ([m for m in enabled if m.get("is_private_boundary")] or enabled) if has_local_only else enabled
         if not candidates and pool.get("active_model_uid"):
             chosen = next(
-                (m for m in enabled if m["uid"] == pool["active_model_uid"]), None
+                (m for m in fallback if m["uid"] == pool["active_model_uid"]), None
             )
             if chosen is not None:
                 candidates.append(chosen)
-        if not candidates and enabled:
-            candidates.append(enabled[0])
+        if not candidates and fallback:
+            candidates.append(fallback[0])
         if not candidates:
             raise WorkspaceError(
                 "尚未配置可用的启用模型，请前往设置 → 模型与预算中导入并启用模型。",
@@ -1811,8 +1890,40 @@ class SettingsStore:
                     403,
                 )
         policy = self.get_output_language()["value"]
-        app_cfg = (pool.get("app_configs") or {}).get(app, {}) if app in self.MODEL_APPS else {}
-        return candidates, policy, app_cfg
+        thinking = app_cfg.get("thinking", "default")
+        effort = app_cfg.get("reasoning_effort", "default")
+        eligible, rejected = [], []
+        for model in candidates:
+            model_name = model.get("label") or model["model_id"]
+            if not model.get("api_key_configured", True):
+                rejected.append(f"{model_name}（缺少可用 API Key）")
+                continue
+            max_tokens = max_tokens_override or int(app_cfg.get("max_output_tokens") or model["max_output_tokens"])
+            if max_tokens_cap > 0:
+                max_tokens = min(max_tokens, max_tokens_cap)
+            url = _normalize_base_url(model["base_url"])
+            protocol, model_id = model["protocol"], model["model_id"]
+            catalog = None
+            if thinking != "default" or effort in model_reasoning.LEVELS:
+                check_cancelled()
+                window = int(time.monotonic()) // 300
+                if protocol == "ollama":
+                    catalog = _reasoning_catalog(url, model_id, window)
+                elif protocol == "openai" and urlsplit(url).hostname in model_reasoning.OPENROUTER_HOSTS:
+                    catalog = _reasoning_catalog(url, "", window).get(model_id)
+            try:
+                fields = model_reasoning.request_fields(url, protocol, model_id, thinking, effort, max_tokens, catalog=catalog)
+            except model_reasoning.ReasoningError as exc:
+                rejected.append(f"{model_name}（{exc}）")
+                continue
+            eligible.append({**model, "request_max_tokens": max_tokens, "reasoning_fields": fields})
+        if not eligible:
+            raise WorkspaceError("候选模型不可用：" + "、".join(rejected), 409)
+        if use_route:
+            pinned = [m for m in eligible if specified and m["uid"] == specified["uid"]]
+            others = [m for m in eligible if m not in pinned]
+            eligible = pinned + (self._app_pool(pool, app, others) or others)
+        return eligible, policy, app_cfg
 
     def invoke_bounded_review(
         self,
@@ -1821,44 +1932,80 @@ class SettingsStore:
         messages: list[dict[str, str]],
         max_input_tokens: int,
         max_output_tokens: int,
+        before_send: Callable[[sqlite3.Connection], None] | None = None,
+        validate_reply: Callable[[str], Any] | None = None,
+        attempt_usage: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """一次筛选模型调用；输入预算用完整请求 JSON 字节保守估算，非实际 Token 保证。"""
-        if not 0 < max_input_tokens <= 4500 or not 0 < max_output_tokens <= 900:
-            raise WorkspaceError("睡梦复盘预算必须为输入 1–4500、输出 1–900", 422)
-        candidates, policy, app_cfg = self._resolve_pool_candidates(app="screening")
-        chosen = candidates[0]
-        key = self._resolve_key(api_key_env=chosen.get("api_key_env", ""), existing_uid=chosen["uid"])
-        if chosen["protocol"] != "ollama" and not key:
-            raise WorkspaceError(f"模型 {chosen['uid']} 缺少可用 API Key", 409)
+        """按睡梦应用路由尝试候选，在每次尝试前独立核权和计量。"""
+        if not 0 < max_input_tokens <= 4500 or not 0 <= max_output_tokens <= 65536:
+            raise WorkspaceError("睡梦复盘输入预算须为 1–4500 字节，输出上限须为 0（跟随应用）或 1–65536 Token", 422)
+        candidates, policy, app_cfg = self._resolve_pool_candidates(
+            app="sleep", max_tokens_override=max_output_tokens,
+        )
         language = "the article's language" if policy["language"] == "source" else policy["language"]
         system += f"\nWrite reasons in {language}. Keep original technical terms in searches."
-        # 在消费日预算之前核验封装；_invoke_chat 在 POST 前用同一 payload 再次守门。
-        _, _, _, payload = self._prepare_chat_request(
-            base_url=chosen["base_url"], protocol=chosen["protocol"],
-            model_id=chosen["model_id"], api_key=key, system=system, messages=messages,
-            max_tokens=max_output_tokens, thinking="off",
-        )
-        if len(json.dumps(payload, ensure_ascii=True).encode("utf-8")) > max_input_tokens:
-            raise WorkspaceError("睡梦复盘输入超过封装字节预算", 422)
         est_in = max(1, (len(system) + sum(len(m.get("content", "")) for m in messages)) // 4)
-        self.consume_budget("model", 1, model=chosen, estimated_input_tokens=est_in)
-        result: dict[str, Any] = {"model_uid": chosen["uid"], "input_tokens": None, "output_tokens": None}
-        with self._pool_lock:
-            self._pool_inflight[chosen["uid"]] = self._pool_inflight.get(chosen["uid"], 0) + 1
-        try:
-            result["reply"] = self._invoke_chat(
+        totals = attempt_usage if attempt_usage is not None else {}
+        totals.update(requests=0, estimated_input_tokens=0, input_tokens=0, output_tokens=0)
+        last_error: WorkspaceError | None = None
+        for index, chosen in enumerate(candidates):
+            key = self._resolve_key(api_key_env=chosen.get("api_key_env", ""), existing_uid=chosen["uid"])
+            if chosen["protocol"] != "ollama" and not key:
+                last_error = WorkspaceError(f"模型 {chosen['uid']} 缺少可用 API Key", 409)
+                continue
+            max_tokens = chosen["request_max_tokens"]
+            # 在消费日预算之前核验封装；_invoke_chat 在 POST 前用同一 payload 再次守门。
+            _, _, _, payload = self._prepare_chat_request(
                 base_url=chosen["base_url"], protocol=chosen["protocol"],
                 model_id=chosen["model_id"], api_key=key, system=system, messages=messages,
-                max_tokens=max_output_tokens,
-                timeout=int(app_cfg.get("timeout_seconds") or 0) or chosen["timeout_seconds"],
-                thinking="off", usage_result=result, max_payload_bytes=max_input_tokens, usage_app="sleep",
-                custom_pricing=chosen.get("pricing"),
-                user_agent=str(chosen.get("user_agent") or ""),
+                max_tokens=max_tokens, reasoning_fields=chosen["reasoning_fields"],
             )
-        finally:
+            payload_bytes = len(json.dumps(payload, ensure_ascii=True).encode("utf-8"))
+            if payload_bytes > max_input_tokens:
+                last_error = WorkspaceError("睡梦复盘输入超过封装字节预算", 422)
+                continue
+            check_cancelled()
+            try:
+                self.consume_budget("model", 1, model=chosen, estimated_input_tokens=est_in, before_send=before_send)
+            except WorkspaceError as exc:
+                if exc.status != 409:
+                    raise
+                last_error = exc
+                continue
+            totals["requests"] += 1
+            totals["estimated_input_tokens"] += payload_bytes
+            result: dict[str, Any] = {"model_uid": chosen["uid"], "input_tokens": None, "output_tokens": None}
+            t0 = time.monotonic()
             with self._pool_lock:
-                self._pool_inflight[chosen["uid"]] = max(0, self._pool_inflight.get(chosen["uid"], 1) - 1)
-        return result
+                self._pool_inflight[chosen["uid"]] = self._pool_inflight.get(chosen["uid"], 0) + 1
+            try:
+                result["reply"] = self._invoke_chat(
+                    base_url=chosen["base_url"], protocol=chosen["protocol"],
+                    model_id=chosen["model_id"], api_key=key, system=system, messages=messages,
+                    max_tokens=max_tokens,
+                    timeout=int(app_cfg.get("timeout_seconds") or 0) or chosen["timeout_seconds"],
+                    reasoning_fields=chosen["reasoning_fields"], usage_result=result, max_payload_bytes=max_input_tokens, usage_app="sleep",
+                    custom_pricing=chosen.get("pricing"),
+                    user_agent=str(chosen.get("user_agent") or ""),
+                )
+                if validate_reply is not None:
+                    result["validated"] = validate_reply(result["reply"])
+            except (httpx.HTTPError, WorkspaceError) as exc:
+                last_error = exc if isinstance(exc, WorkspaceError) else WorkspaceError(str(exc), 502)
+                next_model = candidates[index + 1]["uid"] if index + 1 < len(candidates) else None
+                runlog.log("LLM", "sleep", "✗", model=chosen["uid"],
+                           dur=f"{time.monotonic() - t0:.1f}s", error=str(exc)[:120], fallback=next_model)
+                continue
+            finally:
+                for field in ("input_tokens", "output_tokens"):
+                    total, used = totals[field], result[field]
+                    totals[field] = total + used if total is not None and used is not None else None
+                with self._pool_lock:
+                    self._pool_inflight[chosen["uid"]] = max(0, self._pool_inflight.get(chosen["uid"], 1) - 1)
+            runlog.log("LLM", "sleep", "✓", model=chosen["uid"],
+                       dur=f"{time.monotonic() - t0:.1f}s", reply_chars=len(result["reply"]))
+            return {**result, **totals}
+        raise last_error or WorkspaceError("无可用睡梦模型", 409)
 
     def invoke_pool_model(
         self,
@@ -1870,20 +2017,24 @@ class SettingsStore:
         messages: list[dict[str, str]],
         has_local_only: bool = False,
         strict_model: bool = False,
+        validate_reply: Callable[[str], Any] | None = None,
+        require_pool: bool = False,
     ) -> dict[str, Any]:
         candidates, policy, app_cfg = self._resolve_pool_candidates(
             model_uid=model_uid,
             app=app,
             has_local_only=has_local_only,
             strict_model=strict_model,
+            require_pool=require_pool,
         )
         system = system + "\n\n" + language_instruction(policy["language"])
-        thinking = str(app_cfg.get("thinking") or "default")
-        reasoning_effort = str(app_cfg.get("reasoning_effort") or "default")
         retries = max(0, min(int(app_cfg.get("retries", 0) or 0), 3))
         last_error = "无可用模型"
+        blocked: set[str] = set()
         for attempt in range(1 + retries):
             for index, chosen in enumerate(candidates):
+                if chosen["uid"] in blocked:
+                    continue
                 key = self._resolve_key(
                     api_key_env=chosen.get("api_key_env", ""), existing_uid=chosen["uid"]
                 )
@@ -1904,7 +2055,7 @@ class SettingsStore:
                         continue
                     raise
                 t0 = time.monotonic()
-                max_tokens = int(app_cfg.get("max_output_tokens") or 0) or chosen["max_output_tokens"]
+                max_tokens = chosen["request_max_tokens"]
                 timeout = int(app_cfg.get("timeout_seconds") or 0) or chosen["timeout_seconds"]
                 runlog.log("LLM", app or "default", "→", model=chosen["uid"],
                            chars=est_chars, max_out=max_tokens, timeout=f"{timeout}s",
@@ -1922,24 +2073,25 @@ class SettingsStore:
                         usage_app=usage_app or app or "other",
                         max_tokens=max_tokens,
                         timeout=timeout,
-                        thinking=thinking,
-                        reasoning_effort=reasoning_effort,
+                        reasoning_fields=chosen["reasoning_fields"],
                         custom_pricing=chosen.get("pricing"),
                         user_agent=str(chosen.get("user_agent") or ""),
                     )
+                    validated = validate_reply(reply) if validate_reply is not None else None
                 except (httpx.HTTPError, WorkspaceError) as exc:
                     if getattr(exc, "status", 0) in (403, 409, 429):
                         runlog.log("LLM", app or "default", "✗", model=chosen["uid"],
                                    dur=f"{time.monotonic() - t0:.1f}s", error=f"HTTP {exc.status} 不重试"[:120])
                         raise
                     last_error = str(exc)
-                    next_model = (candidates[index + 1]["uid"] if index + 1 < len(candidates)
-                                  else candidates[0]["uid"] if attempt < retries else None)
+                    if isinstance(exc, ModelProviderError) and not exc.retryable:
+                        blocked.add(chosen["uid"])
+                    next_model = self._next_pool_model(candidates, index, attempt < retries, blocked)
                     runlog.log("LLM", app or "default", "✗", model=chosen["uid"],
                                dur=f"{time.monotonic() - t0:.1f}s",
                                error=last_error[:120], fallback=next_model)
-                    if index == len(candidates) - 1 and attempt == retries:
-                        attempted = "、".join(m["uid"] for m in candidates[: index + 1])
+                    if next_model is None:
+                        attempted = "、".join(m["uid"] for m in candidates)
                         raise WorkspaceError(
                             f"已尝试模型 {attempted} 均失败；最后错误：{last_error}", 502
                         ) from exc
@@ -1954,8 +2106,16 @@ class SettingsStore:
                     "model_uid": chosen["uid"],
                     "duration_ms": int((time.monotonic() - t0) * 1000),
                     "output_language": policy["language"],
+                    **({"validated": validated} if validate_reply is not None else {}),
                 }
         raise WorkspaceError(last_error, 502)
+
+    @staticmethod
+    def _next_pool_model(candidates: list[dict[str, Any]], index: int, retry: bool, blocked: set[str]) -> str | None:
+        remaining = candidates[index + 1:]
+        if retry:
+            remaining += candidates[:index + 1]
+        return next((model["uid"] for model in remaining if model["uid"] not in blocked), None)
 
     def stream_pool_model(
         self,
@@ -1974,14 +2134,16 @@ class SettingsStore:
             app=app,
             has_local_only=has_local_only,
             strict_model=strict_model,
+            max_tokens_cap=max_tokens_cap,
         )
         system = system + "\n\n" + language_instruction(policy["language"])
-        thinking = str(app_cfg.get("thinking") or "default")
-        reasoning_effort = str(app_cfg.get("reasoning_effort") or "default")
         retries = max(0, min(int(app_cfg.get("retries", 0) or 0), 3))
         last_error = "无可用模型"
+        blocked: set[str] = set()
         for attempt in range(1 + retries):
             for index, chosen in enumerate(candidates):
+                if chosen["uid"] in blocked:
+                    continue
                 key = self._resolve_key(
                     api_key_env=chosen.get("api_key_env", ""), existing_uid=chosen["uid"]
                 )
@@ -2002,10 +2164,7 @@ class SettingsStore:
                         continue
                     raise
                 t0 = time.monotonic()
-                max_tokens = int(app_cfg.get("max_output_tokens") or 0) or chosen["max_output_tokens"]
-                # 调用方给了更紧的上限（如按目标篇幅封顶）时取较小值
-                if max_tokens_cap > 0:
-                    max_tokens = min(max_tokens, max_tokens_cap)
+                max_tokens = chosen["request_max_tokens"]
                 timeout = int(app_cfg.get("timeout_seconds") or 0) or chosen["timeout_seconds"]
                 runlog.log("LLM", f"{app or 'default'}~stream", "→", model=chosen["uid"],
                            chars=est_chars, max_out=max_tokens, timeout=f"{timeout}s",
@@ -2025,20 +2184,24 @@ class SettingsStore:
                         usage_app=usage_app or app or "other",
                         max_tokens=max_tokens,
                         timeout=timeout,
-                        thinking=thinking,
-                        reasoning_effort=reasoning_effort,
+                        reasoning_fields=chosen["reasoning_fields"],
                         custom_pricing=chosen.get("pricing"),
                         user_agent=str(chosen.get("user_agent") or ""),
                     ):
+                        parts.append(chunk)
                         if not emitted_any:
+                            if not chunk.strip():
+                                continue
                             emitted_any = True
                             yield {
                                 "type": "start",
                                 "model_uid": chosen["uid"],
                                 "output_language": policy["language"],
                             }
-                        parts.append(chunk)
+                            chunk = "".join(parts)
                         yield {"type": "delta", "text": chunk}
+                    if not emitted_any:
+                        raise WorkspaceError("模型返回正文为空", 502)
                 except (httpx.HTTPError, WorkspaceError) as exc:
                     if emitted_any or getattr(exc, "status", 0) in (403, 409, 429):
                         runlog.log("LLM", f"{app or 'default'}~stream", "✗", model=chosen["uid"],
@@ -2046,13 +2209,14 @@ class SettingsStore:
                                    error=("已流式输出，不可切换" if emitted_any else f"HTTP {getattr(exc, 'status', 0)} 不重试")[:120])
                         raise
                     last_error = str(exc)
-                    next_model = (candidates[index + 1]["uid"] if index + 1 < len(candidates)
-                                  else candidates[0]["uid"] if attempt < retries else None)
+                    if isinstance(exc, ModelProviderError) and not exc.retryable:
+                        blocked.add(chosen["uid"])
+                    next_model = self._next_pool_model(candidates, index, attempt < retries, blocked)
                     runlog.log("LLM", f"{app or 'default'}~stream", "✗", model=chosen["uid"],
                                dur=f"{time.monotonic() - t0:.1f}s",
                                error=last_error[:120], fallback=next_model)
-                    if index == len(candidates) - 1 and attempt == retries:
-                        attempted = "、".join(m["uid"] for m in candidates[: index + 1])
+                    if next_model is None:
+                        attempted = "、".join(m["uid"] for m in candidates)
                         raise WorkspaceError(
                             f"已尝试模型 {attempted} 均失败；最后错误：{last_error}", 502
                         ) from exc
@@ -2060,12 +2224,6 @@ class SettingsStore:
                 finally:
                     with self._pool_lock:
                         self._pool_inflight[chosen["uid"]] = max(0, self._pool_inflight.get(chosen["uid"], 1) - 1)
-                if not emitted_any:
-                    yield {
-                        "type": "start",
-                        "model_uid": chosen["uid"],
-                        "output_language": policy["language"],
-                    }
                 runlog.log("LLM", f"{app or 'default'}~stream", "✓", model=chosen["uid"],
                            dur=f"{time.monotonic() - t0:.1f}s", reply_chars=len("".join(parts)))
                 yield {
@@ -2807,6 +2965,7 @@ class SettingsStore:
         *,
         model: dict[str, Any] | None = None,
         estimated_input_tokens: int = 0,
+        before_send: Callable[[sqlite3.Connection], None] | None = None,
     ) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:
             pricing_map = self._custom_pricing_map(db) if kind == "model" else None
@@ -2818,6 +2977,8 @@ class SettingsStore:
                 )
                 kwargs["custom_pricing"] = model.get("pricing") if isinstance(model.get("pricing"), dict) else None
                 kwargs["estimated_input_tokens"] = estimated_input_tokens
+            if before_send is not None:
+                before_send(db)
             return budgets.reserve(db, kind, amount, custom_pricing_map=pricing_map, **kwargs)
 
     def budget_summary(self) -> dict[str, Any]:

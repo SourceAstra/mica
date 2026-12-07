@@ -898,6 +898,7 @@ export type ModelPoolEntry = {
 };
 
 export type AppRouteConfig = {
+  strategy: "primary_backup" | "pool";
   thinking: "default" | "off" | "on";
   reasoning_effort: "default" | "low" | "medium" | "high";
   retries: number;
@@ -914,6 +915,7 @@ export type ModelPoolResponse = {
   apps?: Record<string, string[]>;
   app_labels?: Record<string, string>;
   app_configs?: Record<string, AppRouteConfig>;
+  app_reasoning_recommendations?: Record<string, Pick<AppRouteConfig, "thinking" | "reasoning_effort">>;
   app_workers?: Record<string, number>;
   revision_id: string;
   presets: ProviderPreset[];

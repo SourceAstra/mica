@@ -844,7 +844,7 @@ function TechnicalReadingWorkbench({
     });
   };
 
-  const canStart = Boolean(ws && modelUid && models.length && !source.needsDownload && !source.busy && !chatStreaming &&
+  const canStart = Boolean(ws && models.length && !source.needsDownload && !source.busy && !chatStreaming &&
     (ws.passages.length || ws.attachment.downloaded));
   const canAsk = canStart && Boolean(ws?.passages.length) && !streaming;
 
@@ -1085,6 +1085,7 @@ function TechnicalReadingWorkbench({
                         onChange={(e) => setModelUid(e.target.value)}
                         disabled={streaming || chatStreaming}
                       >
+                        <option value="">跟随精读路由</option>
                         {models.map((m) => (
                           <option key={m.uid} value={m.uid}>
                             {modelChoiceLabel(m, models)}

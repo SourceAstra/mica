@@ -22,7 +22,7 @@ from mica.knowledge import runlog
 from mica.knowledge.cancellation import is_cancelled
 from mica.knowledge.domain_policy import policy_for, single_policy_domain
 from mica.knowledge.notebooklm_cli import run_notebooklm
-from mica.knowledge.source_recommendations import parse_json_block
+from mica.knowledge.source_recommendations import parse_model_object
 from mica.knowledge.studio import StudioStore
 from mica.knowledge.studio_ppt import can_preview, find_slide_decks, is_slide_deck, preview_slide_deck
 from mica.knowledge.wechat_mp import WeChatMPClient, markdown_to_share_html
@@ -89,12 +89,7 @@ async def diagnose_visuals(request: Request) -> JSONResponse:
         enabled = {
             m["uid"]: m for m in pool.get("models", []) if m.get("enabled") and m.get("api_key_configured")
         }
-        chosen_uid = (
-            model_uid
-            if model_uid in enabled
-            else (pool.get("active_model_uid") if pool.get("active_model_uid") in enabled else next(iter(enabled), ""))
-        )
-        if not chosen_uid:
+        if not enabled:
             raise WorkspaceError("请先在设置中配置并启用至少一个对话模型后再使用 AI 视觉结构诊断", 409)
 
         has_local_only = output.get("visibility") == "local_only" or ("local_only" in text.lower())
@@ -103,8 +98,9 @@ async def diagnose_visuals(request: Request) -> JSONResponse:
         reply = settings.invoke_pool_model(
             app="writing",
             usage_app="visual",
-            model_uid=chosen_uid,
+            model_uid=model_uid if model_uid in enabled else "",
             strict_model=False,
+            validate_reply=lambda raw: parse_model_object(raw, suggestions=list),
             has_local_only=has_local_only,
             system=(
                 "你是 Mica 创作台的独立视觉结构导演（适用于医学、科研、工程、金融等专业文稿）。\n"
@@ -124,7 +120,7 @@ async def diagnose_visuals(request: Request) -> JSONResponse:
                 }
             ],
         )
-        parsed = parse_json_block(reply["reply"])
+        parsed = reply.get("validated") or parse_model_object(reply["reply"], suggestions=list)
         raw_list = parsed.get("suggestions") if isinstance(parsed, dict) else []
         suggestions = []
         for item in (raw_list if isinstance(raw_list, list) else [])[:4]:
@@ -146,7 +142,7 @@ async def diagnose_visuals(request: Request) -> JSONResponse:
             )
         return {
             "output_id": output_id,
-            "model_uid": reply.get("model_uid") or chosen_uid,
+            "model_uid": reply.get("model_uid", ""),
             "suggestions": suggestions,
         }
 
