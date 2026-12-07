@@ -2176,3 +2176,50 @@ def test_usage_event_preserves_direction_ranking_and_forgetting(tmp_path: Path) 
     env.taste.recompute_local()
     scoped = env.taste.current()["ranking_weights"]["交换芯片技术"]["shared-focus"]
     assert scoped == {"concept_weights": {}, "signal_type_weights": {}}
+
+
+def test_protected_candidates_normalizes_item_urls_and_skips_withdrawn(tmp_path: Path) -> None:
+    """回归：_protected_candidates 以关键字调用 canonical_article_key（keyword-only 签名），
+    items 的 origin_url 规范化后进入保护 URL 集，withdrawn 资料不进保护集。"""
+    env = _make_env(tmp_path)
+    kept = env.workspace.import_item(
+        filename="arxiv_note.txt",
+        title="Arxiv Protected Note",
+        domain="光互连",
+        media_type="text/plain",
+        data=b"arxiv origin note",
+        text="arxiv origin note",
+        origin_url="https://arxiv.org/pdf/2401.12345v2?utm_source=feed",
+        visibility="public_source",
+    )
+    plain = env.workspace.import_item(
+        filename="blog_note.txt",
+        title="Blog Protected Note",
+        domain="光互连",
+        media_type="text/plain",
+        data=b"blog origin note",
+        text="blog origin note",
+        origin_url="https://example.com/post/?utm_source=feed&ref=x",
+        visibility="public_source",
+    )
+    dropped = env.workspace.import_item(
+        filename="gone_note.txt",
+        title="Withdrawn Note",
+        domain="光互连",
+        media_type="text/plain",
+        data=b"withdrawn note",
+        text="withdrawn note",
+        origin_url="https://example.com/withdrawn",
+        visibility="public_source",
+    )
+    env.workspace.withdraw_item(dropped["id"], revision_id=dropped["revision_id"], reason="不再保留")
+
+    with env.workspace.connection() as db:
+        protected_ids, protected_urls = DiscoveryService._protected_candidates(db)
+
+    assert protected_urls == {
+        "https://arxiv.org/abs/2401.12345",  # arxiv 版本号剥离
+        "https://example.com/post",  # 尾斜杠与 utm/ref 追踪参数剥离
+    }
+    assert "https://example.com/withdrawn" not in protected_urls
+    assert kept["id"] not in protected_ids and dropped["id"] not in protected_ids

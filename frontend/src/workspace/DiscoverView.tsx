@@ -78,7 +78,7 @@ export function DiscoverView({
   const [funnel, setFunnel] = useState<DiscoveryFunnel | null>(null);
   const [radarRead, setRadarRead] = useState<RadarRead | null>(null);
   const [domainFilter, setDomainFilter] = useState("");
-  const [radarScope, setRadarScope] = useState<"discover" | "all">("discover");
+  const [pipelineOpen, setPipelineOpen] = useState(false);
   const [radarQueryDraft, setRadarQueryDraft] = useState("");
   const [radarQuery, setRadarQuery] = useState("");
   const [overview, setOverview] = useState<DiscoveryOverview | null>(null);
@@ -111,7 +111,7 @@ export function DiscoverView({
   const canContinueScreening = Boolean(screening.status?.screening?.result.has_more);
 
   const radarQueryString = new URLSearchParams({
-    scope: radarScope,
+    scope: "all",
     domain: domainFilter,
     range: dateRange,
     day: collectionDay,
@@ -363,6 +363,20 @@ export function DiscoverView({
                 onOpenSources={() => setTab("sources")}
               />
             )}
+            {tab === "stream" && (
+              <button
+                type="button"
+                className={`v5-btn${pipelineOpen || stage !== "signals" ? " soft" : ""}`}
+                aria-expanded={pipelineOpen || stage !== "signals"}
+                title="展开或收起采集与 AI 萃取流水线"
+                onClick={() => setPipelineOpen((open) => !open)}
+              >
+                <span className="v5-tabular">
+                  采集 {funnel ? funnel.raw_total : "–"} / 萃取 {funnel ? funnel.signal_clusters : "–"}
+                </span>
+                <ChevronDown size={13} aria-hidden="true" style={pipelineOpen || stage !== "signals" ? { transform: "rotate(180deg)" } : undefined} />
+              </button>
+            )}
             <button type="button" className="workspace-primary" onClick={() => openSettings("sources")}>
               <Plus size={15} aria-hidden="true" /> 新增信源
             </button>
@@ -459,7 +473,7 @@ export function DiscoverView({
         );
       })()}
 
-      {tab === "stream" && (
+      {tab === "stream" && (pipelineOpen || stage !== "signals" || screening.busy || Boolean(screening.status?.screening?.error)) && (
         <RadarCollection
           funnel={funnel}
           analyzing={screening.busy}
@@ -471,7 +485,7 @@ export function DiscoverView({
           onCollectNow={() => void collectAllNow()}
           collecting={collectAllBusy}
         >
-          <ScreeningStatus {...screening} />
+          {(pipelineOpen || screening.busy || Boolean(screening.status?.screening?.error)) && <ScreeningStatus {...screening} />}
         </RadarCollection>
       )}
 
@@ -536,78 +550,48 @@ export function DiscoverView({
                   <option key={s.id} value={s.id}>{s.title}</option>
                 ))}
               </select>
-
-              <div className="radar-scope-switch" role="group" aria-label="信号范围">
-                <button
-                  type="button"
-                  aria-pressed={radarScope === "discover"}
-                  onClick={() => setRadarScope("discover")}
-                  title="仅看未进入今日简报头条的候补与探索信号"
-                >
-                  候补与探索
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={radarScope === "all"}
-                  onClick={() => setRadarScope("all")}
-                  title="查看包含头条在内的全部信号"
-                >
-                  全部信号
-                </button>
-              </div>
             </div>
           </div>
 
           {!visibleRadar && <p className="workspace-note" role="status">正在读取 AI 精选信号…</p>}
           {visibleRadar?.error && <p className="workspace-error" role="alert">{visibleRadar.error}</p>}
           {visibleRadar?.result && (clusters.length ? (
-            <>
-              <div className="v5-pulse-strip v5-tabular">
-                <span>
-                  共 <strong>{clusters.length}</strong> 条
-                  {radarScope === "discover" ? "候补与探索信号（已排除今日简报头条）" : "AI 精选信号（含头条）"}
-                </span>
-                <span className="v5-swipe-hint">左滑没兴趣</span>
-              </div>
-              <div className="radar-timeline">
-                {sortedDayGroups.map(([dayKey, group]) => (
-                  <section key={dayKey} className="radar-day-section" aria-label={formatRelativeDay(dayKey, todayIso)}>
-                    <header className="radar-day-divider">
-                      <span className="radar-day-divider-label">{formatRelativeDay(dayKey, todayIso)}</span>
-                      <span className="radar-day-divider-line" aria-hidden="true" />
-                      <span className="radar-day-divider-count v5-tabular">{group.length} 条</span>
-                    </header>
-                    <div className="radar-signal-grid">
-                      {group.map((sig) => (
-                        <SignalCard
-                          key={sig.id}
-                          signal={sig}
-                          onKept={(kind) => {
-                            setNotice(kind === "paper" ? `已收藏《${sig.title}》的 PDF 原件。` : `已将《${sig.title}》自动锚定并收入智库。`);
-                            onChanged();
-                          }}
-                          onDismissed={handleDismissed}
-                          onFeedback={(_v, effect, tasteRevision) => {
-                            if (tasteRevision) onTasteRevision?.(tasteRevision);
-                            setRankingRefresh((value) => value + 1);
-                            setNotice(effect);
-                          }}
-                          onOpenKnowledge={openKnowledge}
-                        />
-                      ))}
-                    </div>
-                  </section>
-                ))}
-              </div>
-            </>
+            <div className="radar-timeline">
+              {sortedDayGroups.map(([dayKey, group]) => (
+                <section key={dayKey} className="radar-day-section" aria-label={formatRelativeDay(dayKey, todayIso)}>
+                  <header className="radar-day-divider">
+                    <span className="radar-day-divider-label">{formatRelativeDay(dayKey, todayIso)}</span>
+                    <span className="radar-day-divider-line" aria-hidden="true" />
+                    <span className="radar-day-divider-count v5-tabular">{group.length} 条</span>
+                  </header>
+                  <div className="radar-signal-grid">
+                    {group.map((sig) => (
+                      <SignalCard
+                        key={sig.id}
+                        signal={sig}
+                        onKept={(kind) => {
+                          setNotice(kind === "paper" ? `已收藏《${sig.title}》的 PDF 原件。` : `已将《${sig.title}》自动锚定并收入智库。`);
+                          onChanged();
+                        }}
+                        onDismissed={handleDismissed}
+                        onFeedback={(_v, effect, tasteRevision) => {
+                          if (tasteRevision) onTasteRevision?.(tasteRevision);
+                          setRankingRefresh((value) => value + 1);
+                          setNotice(effect);
+                        }}
+                        onOpenKnowledge={openKnowledge}
+                      />
+                    ))}
+                  </div>
+                </section>
+              ))}
+            </div>
           ) : (
-            <Card title={radarScope === "discover" && !hasRadarFilter ? "当前范围的候补信号已全部进入今日简报或尚未生成" : "当前筛选条件暂无 AI 精选信号"}>
+            <Card title="当前筛选条件暂无 AI 精选信号">
               <Empty>
                 {(funnel?.unprocessed ?? 0) > 0
-                  ? `当前时间范围还有 ${funnel?.unprocessed} 条新采集动态尚未完成 AI 筛选，你可以立即触发筛选，或点击上方「② 待 AI 筛选」查看原文。`
-                  : radarScope === "discover" && !hasRadarFilter
-                    ? "你可以切换为「全部信号」查看包含头条在内的已提炼信号，或点击上方漏斗进入「① 原始采集」查看全部记录。"
-                    : "当前筛选条件下没有匹配的已提炼信号，可放宽时间范围或清除筛选条件。"}
+                  ? `当前时间范围还有 ${funnel?.unprocessed} 条新采集动态尚未完成 AI 筛选，你可以在上方「采集与萃取」中触发筛选或查看原文。`
+                  : "当前筛选条件下没有匹配的已提炼信号，可放宽时间范围或清除筛选条件。"}
               </Empty>
               <div className="workspace-actions" style={{ marginTop: 10 }}>
                 {(funnel?.unprocessed ?? 0) > 0 && (
@@ -621,11 +605,6 @@ export function DiscoverView({
                   >
                     AI 萃取
                   </AiStopButton>
-                )}
-                {radarScope === "discover" && (
-                  <button type="button" className="workspace-btn" onClick={() => setRadarScope("all")}>
-                    查看含头条的全部信号
-                  </button>
                 )}
                 {hasRadarFilter && (
                   <button
@@ -652,25 +631,6 @@ export function DiscoverView({
 
       {tab === "stream" && stage !== "signals" && (
         <div className="workspace-stack">
-          {stage === "unprocessed" && (funnel?.unprocessed ?? 0) > 0 && (
-            <div className="radar-unprocessed-banner">
-              <span>
-                以下 <strong>{funnel?.unprocessed}</strong> 条为可直接阅读的原文动态。
-                {overview?.value.screening.enabled ? "已开启定时 AI 筛选。" : "可以按需使用 AI 筛选。"}
-              </span>
-              <AiStopButton
-                className="workspace-primary"
-                busy={screening.busy}
-                busyLabel="AI 萃取中…"
-                onStop={() => void screening.stop()}
-                onClick={() => void runAnalyzeNow()}
-                icon={<Sparkles size={14} aria-hidden="true" />}
-              >
-                AI 萃取
-              </AiStopButton>
-            </div>
-          )}
-
           <DiscoveryFeed
             domains={allDomains}
             sources={sources}
@@ -688,17 +648,16 @@ export function DiscoverView({
               const title = entry.brief?.title || entry.title;
               setNotice(kind === "paper" ? `已收藏《${title}》的 PDF 原件。` : `已将《${title}》自动锚定并收入智库。`);
               onChanged();
+              refresh();
             }}
             onDismissed={handleCandidateDismissed}
             onFeedback={(_v, effect, tasteRevision) => {
               if (tasteRevision) onTasteRevision?.(tasteRevision);
               setNotice(effect);
+              refresh();
             }}
             onOpenKnowledge={openKnowledge}
-            onOpenSignals={() => {
-              setRadarScope("all");
-              chooseStage("signals");
-            }}
+            onOpenSignals={() => chooseStage("signals")}
           />
         </div>
       )}

@@ -13,7 +13,19 @@ from mica import __version__
 from mica.api.workspace import WORKSPACE_API, _field, _object_body
 from mica.knowledge import worker_settings
 from mica.knowledge.domain_policy import domain_key, domain_override, policy_for
-from mica.knowledge.notebooklm_cli import run_notebooklm
+from mica.knowledge.notebooklm_cli import (
+    NOTEBOOKLM_REQUIREMENT,
+    browser_install_python,
+    can_auto_install,
+    can_launch_login,
+    find_system_browser,
+    install_notebooklm,
+    launch_notebooklm_login,
+    require_notebooklm_version,
+    run_notebooklm,
+    subprocess_text_kwargs,
+    utf8_env,
+)
 from mica.knowledge.settings import DEFAULT_DOMAIN_PROMPTS
 from mica.knowledge.wechat_mp import WeChatMPClient
 from mica.knowledge.workspace import WorkspaceError
@@ -39,6 +51,9 @@ RELEASE_NOTES = {
                 "排序进入「可归因、可验证」阶段：方向级排序权重 + 正负证据分离 + 全链路可注入时钟",
                 "模型调度全面策略化：每个应用可选「主备 / 模型池」两种调度，睡梦复盘升格为独立应用池并具备完整故障切换",
                 "模型接入零配置：思考档位按厂商自动翻译，Coding 订阅身份全自动识别与兜底",
+                "隐私边界全面交互化：全局「绝对禁止外发」开关 + 拦截时「仅本次放行」确认，本地资料全端徽章标识",
+                "NotebookLM 演讲 PPT 全链路打磨：一键安装与登录向导、成品复用与更新提醒、Windows 中文环境兼容",
+                "公众号推送可靠性重做：指纹幂等杜绝重复草稿，插图自动转传微信图床，弹窗内测试连通",
             ],
         },
         {
@@ -53,6 +68,16 @@ RELEASE_NOTES = {
                 "睡梦复盘独立应用池：「配置应用」新增睡梦复盘；候选按池顺序自动故障切换——模型无 Key、当日预算耗尽、远端 403/409/429 一律切下一候选，全部失败才降级，不再被单模型配额打死",
                 "模型思考控制翻译层：三档思考档位按厂商自动翻译成各家参数（OpenAI o 系列、Claude、GLM、Gemini、DeepSeek、Kimi 等），强制思考模型自动识别；思考能力不满足当前设置的模型在候选阶段即被过滤并给出原因",
                 "按模型覆盖思考设置：应用内可对单个模型自定义思考档位与预算（其余跟随应用默认）",
+                "全局隐私开关与单次放行：设置页新增「绝对禁止外发 local_only 私有资料」，开启后非私有边界模型与 NotebookLM 一律拦截；未开启时，撰稿 / 审计 / 工坊追问 / PPT 遇隐私拦截可「仅本次允许外发」确认后自动重试；「仅本地 · 不外发」徽章统一标识含本地资料的页面与产出",
+                "NotebookLM 连接向导一键化：检测到缺失时在步骤内直接「一键安装 CLI / 一键安装浏览器 / 打开浏览器登录」，版本不符明确提示；PPT 渠道支持自定义 CLI 路径，保存后即时回报检测错误与 LibreOffice 缺失提示",
+                "PPT 生成幂等复用与过期提示：相同正文与配置直接复用成品；内容 / 配置更新后页签高亮「重新生成」并修复旧缓存展示；生成失败自动清理云端笔记本",
+                "公众号推送可靠性：推送指纹 + 预留 / 回执 + 「已核对草稿箱无此稿，重试」杜绝重复草稿；正文插图自动转传微信图床（失败降级占位并明示数量）、无封面自动取首图；推送弹窗显示绑定 AppID、可测试连通、凭证折叠编辑",
+                "正评 / 收录即时入选精选信号：点「高价值 / 有用」、L3 验证或收入智库的候选立刻写入当日信号簇，不再等夜间睡梦复盘",
+                "全屏阅读 / 写作：知识页阅读、专栏阅读器、伴读面板与创作台一键全屏（Esc 退出，弹窗打开时不抢占）",
+                "专栏资料列表树形化：类型图标 + 评级圆点紧凑单行，操作收进 ⋮ 菜单，分组头吸顶；笔记支持重命名与删除",
+                "发现页流水线折叠化：默认单行层级条，顶栏「采集 / 萃取」计数一键展开收起；AI 萃取运行中显示四阶段流水指示与双色进度条",
+                "Markdown 支持 Mermaid 图表：代码块渲染为跟随明暗主题的矢量图，失败自动修正重试、最终回退源码",
+                "同源文章跨入口共享伴读结果：同一篇候选 / 智库资料 / 知识页复用已保存的伴读报告，避免重复付费",
             ],
         },
         {
@@ -61,6 +86,7 @@ RELEASE_NOTES = {
                 "L1 前置降噪误杀方向论文：受控同义词、缩写语境佐证与词形归一，交换技术类论文不再被提前丢弃（聚合门禁：对口放行 ≥20/24、误入 ≤2/24）",
                 "品味重算与投影迁移的语义断言剥离时间戳噪音（updated_at 不再参与权重契约比较）",
                 "仿真评测沙盒自动继承线上密钥环境：`--real-llm` 不再因环境变量引用型 API Key 报「缺少可用 Key」",
+                "点过赞 / 收录 / 引用 / 推送过的文章不再被口味复筛与标题去重误杀；并修复保护候选计算引发筛选任务崩溃的回归（`canonical_article_key` 改 keyword-only 后 discovery 调用点未同步，附回归测试）",
             ],
         },
         {
@@ -254,6 +280,7 @@ async def autonomy_setting(request: Request) -> JSONResponse:
     res = await run_in_threadpool(
         store.set_autonomy,
         mode=_field(body, "mode"),
+        forbid_local_external=body.get("forbid_local_external") if isinstance(body.get("forbid_local_external"), bool) else None,
         revision_id=body.get("revision_id") if isinstance(body.get("revision_id"), str) else None,
     )
     return JSONResponse(res)
@@ -463,18 +490,10 @@ async def studio_channels_setting(request: Request) -> JSONResponse:
 
 
 async def notebooklm_connection(request: Request) -> JSONResponse:
-    """检测 NotebookLM CLI 的安装与 Google 登录状态（调用 `notebooklm auth check --json`）。
-
-    只做只读诊断，不触发登录。面向新用户按三步引导：
-      ① 安装 CLI        pip install "notebooklm-py[browser]"
-      ② 安装浏览器内核  playwright install chromium
-      ③ 登录 Google     notebooklm login   （弹浏览器点登录，默认等 5 分钟）
-    Mica 是本机 Web 服务，不能代跑 ③（需要 GUI 交互且会阻塞数分钟），只能检测并引导。
-    """
-    import shutil
+    """检测 NotebookLM CLI 的安装、浏览器与 Google 登录状态（跨平台适配 Win32/Linux）。"""
+    import json as _json
     import subprocess
 
-    # CLI 的 login 子命令用 Playwright 拉浏览器；缺它是最常见的"装了 CLI 却登不上"的坑
     PROBE_BROWSER_DEPS = (
         "import playwright.sync_api; "
         "from playwright.sync_api import sync_playwright; "
@@ -484,13 +503,17 @@ async def notebooklm_connection(request: Request) -> JSONResponse:
 
     def _run() -> dict:
         cfg = request.app.state.settings.get_studio_channels()
-        cli = cfg.get("ppt_cli_path") or shutil.which("notebooklm") or ""
+        cli = cfg.get("ppt_cli_path") or ""
+        sys_browser = find_system_browser()
         out: dict = {
             "cli_found": bool(cli),
             "cli_path": cli,
             "cli_version": "",
             "browser_ready": False,
             "browser_hint": "",
+            "system_browser": sys_browser,
+            "can_install_browser": False,
+            "can_launch_login": can_launch_login(),
             "logged_in": False,
             "account": "",
             "cookie_expires_at": "",
@@ -503,64 +526,57 @@ async def notebooklm_connection(request: Request) -> JSONResponse:
         }
 
         def _steps() -> None:
-            """按三步向导生成每一步的状态，供前端渲染清单。"""
-            s1 = {
-                "id": "install_cli",
-                "title": "安装 NotebookLM CLI",
-                "cmd": 'pip install "notebooklm-py[browser]"',
-                "done": out["cli_found"],
-                "note": "需要 Python 3.10+。[browser] 额外装上登录用的 Playwright。",
-            }
-            # 浏览器内核只在"登录那一刻"需要。已经登录过就无需再装，
-            # 否则会把一台已能用 PPT 的机器误判成"第②步未完成"。
-            s2 = {
-                "id": "install_browser",
-                "title": "安装浏览器内核（登录时弹窗用）",
-                "cmd": "playwright install chromium",
-                "done": bool(out["cli_found"] and (out["browser_ready"] or out["logged_in"])),
-                "note": "只需一次，约 150 MB。已有 Chrome/Edge 的机器可跳过，登录时加 --browser chrome。",
-            }
-            s3 = {
-                "id": "login",
-                "title": "登录 Google 账号",
-                "cmd": "notebooklm login",
-                "done": bool(out["logged_in"]),
-                "note": "会弹出浏览器窗口，用你的 Google 账号登录一次即可；之后凭据自动保存在 ~/.notebooklm/ 并自动刷新，本机永久免登录。",
-            }
-            out["steps"] = [s1, s2, s3]
-            # 当前应做的那一步（前端用它高亮）
+            cli_ready = bool(out["cli_version"])
+            out["can_auto_install"] = not cli_ready and can_auto_install(str(cfg["ppt"].get("cli_path") or ""))
+            login_cmd = f"notebooklm login --browser {sys_browser}" if (sys_browser and not out["browser_ready"]) else "notebooklm login"
+            out["steps"] = [
+                {
+                    "id": "install_cli",
+                    "title": "安装 NotebookLM CLI",
+                    "cmd": f'pip install -U "{NOTEBOOKLM_REQUIREMENT}"',
+                    "done": cli_ready,
+                    "note": "需要 Python 3.10+；若下方支持可点「一键安装」自动配置独立工具环境，或手工填写已有 CLI 路径。",
+                },
+                {
+                    "id": "install_browser",
+                    "title": "浏览器登录环境",
+                    "cmd": "playwright install chromium",
+                    "done": bool(cli_ready and (out["browser_ready"] or out["logged_in"] or sys_browser)),
+                    "note": f"已检测到本机 {sys_browser}，可直接用于登录。" if sys_browser else "首次登录需 Chromium 内核（约 150 MB），或安装 Chrome/Edge 后跳过。",
+                },
+                {
+                    "id": "login",
+                    "title": "登录 Google 账号",
+                    "cmd": login_cmd,
+                    "done": bool(out["logged_in"]),
+                    "note": "会弹出浏览器窗口完成登录；之后凭据保存在 ~/.notebooklm/ 并自动刷新。",
+                },
+            ]
             out["next_step"] = next((x["id"] for x in out["steps"] if not x["done"]), "")
 
+        if cfg.get("ppt_cli_error"):
+            out["hint"] = cfg["ppt_cli_error"]
+            _steps()
+            return out
         if not cli:
-            out["hint"] = "未检测到 notebooklm 命令，请先完成第 ① 步安装。"
+            out["hint"] = "未检测到 notebooklm 命令，请按第 ① 步安装，或在下方填写已有 CLI 路径。"
             _steps()
             return out
         try:
-            ver = run_notebooklm(cli, ["--version"], timeout=15)
-            out["cli_version"] = (ver.stdout or ver.stderr or "").strip()[:60]
-        except (OSError, subprocess.SubprocessError):
-            pass
-        # 探测 Playwright + Chromium 是否就绪。用 Mica 后端自己的解释器探测：
-        # 新用户通常把 CLI 和 Mica 装在同一 Python 环境；这只是提示，不是硬门禁。
+            out["cli_version"] = require_notebooklm_version(cli)
+        except WorkspaceError as exc:
+            if exc.code == "notebooklm_cli_version":
+                out["status"] = "cli_incompatible"
+            else:
+                out["status"] = "timeout" if exc.status == 504 else "error"
+            out["can_launch_login"] = False
+            out["hint"] = str(exc)
+            _steps()
+            return out
+        cli_py = browser_install_python(cli)
+        out["can_install_browser"] = bool(cli_py)
         try:
-            probe = subprocess.run(
-                [sys.executable, "-c", PROBE_BROWSER_DEPS],
-                capture_output=True, text=True, timeout=40,
-            )
-            out["browser_ready"] = probe.returncode == 0
-            if probe.returncode != 0:
-                err = (probe.stderr or probe.stdout or "").strip()
-                if "No module named" in err and "playwright" in err:
-                    out["browser_hint"] = "未安装 Playwright：请执行第 ① 步的完整命令（带 [browser]）"
-                elif "Executable doesn't exist" in err or "playwright install" in err:
-                    out["browser_hint"] = "Chromium 内核未安装：请执行第 ② 步"
-                else:
-                    out["browser_hint"] = err[-200:] or "浏览器依赖未就绪"
-        except (OSError, subprocess.SubprocessError):
-            out["browser_ready"] = False
-            out["browser_hint"] = "浏览器依赖检测失败，请手动执行第 ② 步"
-        try:
-            proc = run_notebooklm(cli, ["auth", "check", "--json"], timeout=60)
+            proc = run_notebooklm(cli, ["auth", "check", "--test", "--passive", "--json"], timeout=35)
         except subprocess.TimeoutExpired:
             out["status"] = "timeout"
             out["hint"] = "检测超时，请稍后重试"
@@ -571,29 +587,88 @@ async def notebooklm_connection(request: Request) -> JSONResponse:
             out["hint"] = f"CLI 执行失败：{str(exc)[:160]}"
             _steps()
             return out
-        import json as _json
 
         try:
             data = _json.loads(proc.stdout or "{}")
         except ValueError:
             data = {}
-        checks = data.get("checks") or {}
-        psidts = data.get("psidts") or {}
-        logged_in = bool(checks.get("storage_exists") and checks.get("cookies_present"))
+        checks = data.get("checks") if isinstance(data, dict) else None
+        if not isinstance(checks, dict):
+            out["status"] = "error"
+            out["hint"] = (proc.stderr or "NotebookLM CLI 未返回认证检查结果").strip()[:180]
+            _steps()
+            return out
+        details = data.get("details") or {}
+        psidts = details.get("psidts") or data.get("psidts") or {}
+        local_ok = bool(checks.get("storage_exists") and checks.get("cookies_present"))
+        token_ok = checks.get("token_fetch")
+        logged_in = proc.returncode == 0 and local_ok and token_ok is True
+        if logged_in:
+            out["browser_ready"] = True
+        else:
+            if cli_py:
+                try:
+                    probe = subprocess.run(
+                        [cli_py, "-c", PROBE_BROWSER_DEPS],
+                        capture_output=True, text=True, timeout=40, env=utf8_env(), **subprocess_text_kwargs(),
+                    )
+                    out["browser_ready"] = probe.returncode == 0
+                    if probe.returncode != 0:
+                        err = (probe.stderr or probe.stdout or "").strip()
+                        out["browser_hint"] = (
+                            "Chromium 内核未安装：可点击「一键安装」或使用系统 Chrome/Edge 登录"
+                            if ("Executable doesn't exist" in err or "playwright" in err.lower())
+                            else (err[-200:] or "浏览器依赖未就绪")
+                        )
+                except (OSError, subprocess.SubprocessError):
+                    out["browser_ready"] = False
+            elif sys_browser:
+                out["browser_hint"] = f"将使用本机 {sys_browser} 登录"
+        acct_obj = data.get("account") or details.get("account") or {}
         out.update(
             {
                 "logged_in": logged_in,
-                "account": str((data.get("account") or {}).get("email") or ""),
+                "account": str((acct_obj if isinstance(acct_obj, dict) else {}).get("email") or ""),
                 "cookie_expires_at": str(psidts.get("expires_at") or ""),
-                "auth_source": str((data.get("details") or {}).get("auth_source") or ""),
-                "profile": str(data.get("profile") or "default"),
+                "auth_source": str(details.get("auth_source") or ""),
+                "profile": str(details.get("profile") or data.get("profile") or "default"),
                 "status": "ok" if logged_in else "not_logged_in",
             }
         )
         if not logged_in:
-            out["hint"] = "尚未登录：请在终端运行第 ③ 步命令，弹出的浏览器里用 Google 账号登录一次。"
+            if local_ok and token_ok is False:
+                detail_err = str(details.get("error") or "").strip()[:160]
+                out["hint"] = f"本地 Cookie 存在，但 Google 会话联网验证失败：{detail_err or '请检查网络或重新登录'}"
+            else:
+                out["hint"] = "尚未登录：请点第 ③ 步「打开浏览器登录」或在本机终端执行登录命令。"
         _steps()
         return out
+
+    return JSONResponse(await run_in_threadpool(_run))
+
+
+async def install_notebooklm_endpoint(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    step = _field(body, "step").strip() or "all"
+    if step not in ("cli", "browser", "all"):
+        raise WorkspaceError("不支持的安装步骤", 422)
+
+    def _run() -> dict:
+        custom = str(request.app.state.settings.get_studio_channels()["ppt"].get("cli_path") or "")
+        return install_notebooklm(step=step, custom_path=custom)
+
+    return JSONResponse(await run_in_threadpool(_run))
+
+
+async def login_notebooklm_endpoint(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    browser_ready = bool(body.get("browser_ready", False))
+
+    def _run() -> dict:
+        cfg = request.app.state.settings.get_studio_channels()
+        if cfg.get("ppt_cli_error"):
+            raise WorkspaceError(cfg["ppt_cli_error"], 422)
+        return launch_notebooklm_login(cfg.get("ppt_cli_path") or "", browser_ready=browser_ready)
 
     return JSONResponse(await run_in_threadpool(_run))
 
@@ -612,6 +687,8 @@ def settings_routes() -> list[Route]:
         Route(f"{WORKSPACE_API}/settings/wechat/test", test_wechat_setting, methods=["POST"]),
         Route(f"{WORKSPACE_API}/settings/studio-channels", studio_channels_setting, methods=["GET", "PUT"]),
         Route(f"{WORKSPACE_API}/settings/notebooklm/connection", notebooklm_connection, methods=["GET"]),
+        Route(f"{WORKSPACE_API}/settings/notebooklm/install", install_notebooklm_endpoint, methods=["POST"]),
+        Route(f"{WORKSPACE_API}/settings/notebooklm/login", login_notebooklm_endpoint, methods=["POST"]),
         Route(
             f"{WORKSPACE_API}/settings/prompts/generate",
             generate_domain_prompts_endpoint,

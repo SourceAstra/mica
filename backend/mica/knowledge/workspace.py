@@ -26,9 +26,13 @@ from ..platform_compat import file_lock, sync_dir
 
 
 class WorkspaceError(Exception):
-    def __init__(self, message: str, status: int = 400):
+    def __init__(
+        self, message: str, status: int = 400, *, code: str = "", details: dict[str, Any] | None = None
+    ):
         super().__init__(message)
         self.status = status
+        self.code = code
+        self.details = details
 
 
 PAGE_SIZE = 50
@@ -1044,7 +1048,7 @@ class WorkspaceStore:
                 var_counts: dict[str, tuple[int, int]] = {}
                 if "channel_variants" in tables:
                     for r in db.execute(
-                        f"SELECT output_id, COUNT(*), COALESCE(SUM(CASE WHEN status IN ('approved','published_manually','pushed_to_draft') THEN 1 ELSE 0 END), 0) FROM channel_variants WHERE output_id IN ({ph}) GROUP BY output_id",
+                        f"SELECT output_id, COUNT(*), COALESCE(SUM(CASE WHEN status IN ('published_manually','pushed_to_draft') THEN 1 ELSE 0 END), 0) FROM channel_variants WHERE output_id IN ({ph}) GROUP BY output_id",
                         ids,
                     ).fetchall():
                         var_counts[r[0]] = (r[1], r[2])
@@ -1083,10 +1087,12 @@ class WorkspaceStore:
                     if has_brief_col:
                         try:
                             brief_obj = json.loads(r["brief_json"] or "{}")
-                            wechat_pushed = bool((brief_obj.get("wechat_draft") or {}).get("pushed_at"))
+                            wd = brief_obj.get("wechat_draft") or {}
+                            wechat_pushed = bool(wd.get("media_id") and wd.get("pushed_at"))
                         except ValueError:
                             wechat_pushed = False
                     meta.setdefault("author_mode", "manual")
+                    meta["has_local_source"] = any(ref.get("visibility") == "local_only" for ref in self._resolve_bound_references(db, meta))
                     meta["revision_count"] = rev_counts.get(oid, 1)
                     meta["char_count"] = char_count
                     meta["excerpt"] = excerpt

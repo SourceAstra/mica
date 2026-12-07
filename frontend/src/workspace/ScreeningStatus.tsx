@@ -77,21 +77,49 @@ export function ScreeningStatus({ status, submitting, unavailable, submissionNot
     details.push("已筛选的结果保留，可点击「继续萃取」处理剩余线索");
   }
 
+  const phases: { id: DiscoveryScreeningProgress["phase"]; label: string }[] = [
+    { id: "preparing", label: "整理" },
+    { id: "supplementing", label: "补摘" },
+    { id: "screening", label: "AI筛选" },
+    { id: "finalizing", label: "入库" },
+  ];
+  const curIdx = progress ? phases.findIndex((p) => p.id === progress.phase) : -1;
+  const roundTotal = progress?.round_total || progress?.round_limit;
+  const totalCap = Math.max(1, roundTotal || ((counts?.processed ?? 0) + (result?.pending ?? 0)) || 1);
+  const passPct = Math.min(100, Math.round(((counts?.generated ?? 0) / totalCap) * 100));
+  const filtPct = Math.min(100 - passPct, Math.round(((counts?.filtered ?? 0) / totalCap) * 100));
+
   return (
     <section className={`screening-status${warning ? " screening-status-warn" : ""}`} aria-label="AI 萃取任务状态">
       <div className="screening-status-line" role="status">
         <strong className="screening-status-label"><Icon size={15} aria-hidden="true" /> AI 萃取 · {state}</strong>
         {counts?.processed !== undefined && (
           <span className="screening-status-counts v5-tabular">
-            <span>已处理 <b>{counts.processed}</b> 条</span>
-            <span>通过筛选 <b>{counts.generated ?? 0}</b> 条</span>
-            <span>已过滤 <b>{counts.filtered ?? 0}</b> 条</span>
+            <span>已处理 <b>{counts.processed}</b>{roundTotal ? `/${roundTotal}` : ""} 条</span>
+            <span>通过 <b>{counts.generated ?? 0}</b></span>
+            <span>过滤 <b>{counts.filtered ?? 0}</b></span>
+            {Boolean(counts.supplemented) && <span>补摘 <b>{counts.supplemented}</b></span>}
           </span>
         )}
         {stamp && <time dateTime={stamp} className="screening-status-time v5-tabular">
           {job?.finished_at ? "结束" : "更新"} {discoveryDate(stamp, status?.timezone)}
         </time>}
       </div>
+      {running && (
+        <div className="screening-visual" aria-label="AI 萃取实时流水线">
+          <div className="screening-phases">
+            {phases.map((p, idx) => (
+              <span key={p.id} className={`screening-phase${idx === curIdx ? " active" : idx < curIdx ? " done" : ""}`}>
+                {p.label}
+              </span>
+            ))}
+          </div>
+          <div className="screening-bar" role="progressbar" aria-valuenow={passPct + filtPct} aria-valuemin={0} aria-valuemax={100}>
+            <span className="screening-bar-pass" style={{ width: `${passPct}%` }} />
+            <span className="screening-bar-filt" style={{ width: `${filtPct}%` }} />
+          </div>
+        </div>
+      )}
       {details.length > 0 && <p className="screening-status-detail">{details.join(" · ")}</p>}
     </section>
   );

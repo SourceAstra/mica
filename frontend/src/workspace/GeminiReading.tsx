@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { ArrowUpRight, BookmarkPlus, Check, Clipboard, Download, Pencil } from "lucide-react";
+import { ArrowUpRight, BookmarkPlus, Check, Clipboard, Download } from "lucide-react";
 import { api, message } from "./api";
 import { MarkdownView } from "./MarkdownView";
 import type { GeminiPromptTemplate } from "./TechnicalReading";
@@ -250,27 +250,10 @@ export function GeminiReading({
                 {savedNote ? <Check size={14} aria-hidden="true" /> : <BookmarkPlus size={14} aria-hidden="true" />}
                 {savedNote ? "已存笔记" : "存为智库笔记"}
               </button>
-              <button type="button" className="v5-btn" disabled={saving} onClick={() => {
-                setDraft(report.markdown);
-                setDraftRevision(revision);
-                setError("");
-                setEditing(true);
-              }}>
-                <Pencil size={14} aria-hidden="true" /> 编辑
-              </button>
             </div>
           </div>
           <MarkdownView content={report.markdown} allowRemoteImages={false} />
-          <button type="button" className="v5-btn tr-gemini-remove" disabled={!revision || saving || savingNote} onClick={() => {
-            if (window.confirm("删除这篇原文的 Gemini 伴读结果？")) void changeReport(null);
-          }}>删除导入结果</button>
         </div>
-      )}
-      {report && (
-        <details className="tr-gemini-handoff-details">
-          <summary>查看 Gemini 操作步骤</summary>
-          {handoff}
-        </details>
       )}
     </section>
   );

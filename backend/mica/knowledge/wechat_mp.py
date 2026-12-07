@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+import httpx
 
 from mica.knowledge.settings import _build_http_client
 from mica.knowledge.workspace import WorkspaceError, _now
+
+WECHAT_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg")
 
 _WECHAT_ERR_HINTS = {
     40164: "当前服务器出口 IP 不在微信公众号后台 IP 白名单内，请到微信公众平台「开发 -> 基本配置」添加当前出口 IP",
@@ -40,7 +45,12 @@ def _inline_fmt(text: str, *, link_color: str = "#2d6a4f") -> str:
     return escaped
 
 
-def _parse_markdown_blocks(markdown_text: str, *, mode: str = "wechat") -> list[str]:
+def _parse_markdown_blocks(
+    markdown_text: str,
+    *,
+    mode: str = "wechat",
+    image_uploader: Callable[[str], str | None] | None = None,
+) -> list[str]:
     lines = (markdown_text or "").replace("\r\n", "\n").split("\n")
     out: list[str] = []
     i = 0
@@ -161,18 +171,25 @@ def _parse_markdown_blocks(markdown_text: str, *, mode: str = "wechat") -> list[
             i += 1
             continue
 
-        # 图片单独成行（提示：公众号图文不接受本机 /api 相对路径，推送时需替换为提示或略过）
+        # 图片单独成行（公众号模式支持自动转传微信图床，未上传或失败时保留提示占位）
         img_m = re.match(r"^!\[([^\]]*)\]\(([^)]+)\)$", stripped)
         if img_m:
             alt, src = img_m.group(1), img_m.group(2)
-            if mode == "wechat" and src.startswith("/"):
+            uploaded = image_uploader(src) if (mode == "wechat" and src.startswith("/") and image_uploader) else None
+            if uploaded:
+                src_out = uploaded
+            elif mode == "wechat" and src.startswith("/"):
                 out.append(
                     f'<p style="margin:10px 0;padding:10px;border:1px dashed #c0dacb;border-radius:8px;color:#5a6b63;font-size:13px;text-align:center;">[文中插图：{html.escape(alt or src)}，请在公众号编辑器中插入]</p>'
                 )
+                i += 1
+                continue
             else:
-                out.append(
-                    f'<figure style="margin:14px 0;text-align:center;"><img src="{html.escape(src)}" alt="{html.escape(alt)}" style="max-width:100%;border-radius:8px;"/><figcaption style="font-size:12px;color:#5a6b63;margin-top:4px;">{html.escape(alt)}</figcaption></figure>'
-                )
+                src_out = src
+            cap = f'<figcaption style="font-size:12px;color:#5a6b63;margin-top:4px;">{html.escape(alt)}</figcaption>' if alt else ""
+            out.append(
+                f'<figure style="margin:14px 0;text-align:center;"><img src="{html.escape(src_out)}" alt="{html.escape(alt)}" style="max-width:100%;border-radius:8px;"/>{cap}</figure>'
+            )
             i += 1
             continue
 
@@ -192,9 +209,14 @@ def _parse_markdown_blocks(markdown_text: str, *, mode: str = "wechat") -> list[
     return out
 
 
-def markdown_to_wechat_html(markdown_text: str, title: str = "") -> str:
+def markdown_to_wechat_html(
+    markdown_text: str,
+    title: str = "",
+    *,
+    image_uploader: Callable[[str], str | None] | None = None,
+) -> str:
     """生成可直接写入微信公众号草稿箱或粘贴到公众号后台的内联样式 HTML。"""
-    blocks = _parse_markdown_blocks(markdown_text, mode="wechat")
+    blocks = _parse_markdown_blocks(markdown_text, mode="wechat", image_uploader=image_uploader)
     title_block = (
         f'<p style="font-size:13px;color:#5a6b63;margin:0 0 16px;">本文由 Mica 个人 AI 智库辅助深度研读与沉淀</p>'
         if title
@@ -206,6 +228,27 @@ def markdown_to_wechat_html(markdown_text: str, title: str = "") -> str:
         f'{"".join(blocks)}'
         "</section>"
     )
+
+
+def wechat_inline_image_digests(
+    markdown_text: str, resolve: Callable[[str], Path | None]
+) -> dict[str, str | None]:
+    digests: dict[str, str | None] = {}
+
+    def collect(src: str) -> None:
+        if src in digests:
+            return
+        path = resolve(src)
+        digests[src] = None
+        if path is not None and path.suffix.lower() in WECHAT_IMAGE_SUFFIXES:
+            try:
+                with path.open("rb") as stream:
+                    digests[src] = hashlib.file_digest(stream, "sha256").hexdigest()
+            except FileNotFoundError:
+                pass
+
+    _parse_markdown_blocks(markdown_text, image_uploader=collect)
+    return digests
 
 
 def markdown_to_share_html(markdown_text: str, title: str, subtitle: str = "") -> str:
@@ -239,63 +282,111 @@ def markdown_to_share_html(markdown_text: str, title: str, subtitle: str = "") -
 </html>"""
 
 
+class WeChatRequestRejected(WorkspaceError):
+    """微信明确拒绝了本次请求。"""
+
+
 class WeChatMPClient:
     """微信公众号官方草稿箱 API 防腐层（仅在用户明确授权推送时发起 HTTPS 请求）。"""
 
     TOKEN_URL = "https://api.weixin.qq.com/cgi-bin/token"
     MATERIAL_URL = "https://api.weixin.qq.com/cgi-bin/material/add_material"
+    UPLOAD_IMG_URL = "https://api.weixin.qq.com/cgi-bin/media/uploadimg"
     DRAFT_ADD_URL = "https://api.weixin.qq.com/cgi-bin/draft/add"
 
     @classmethod
     def _raise_wx_error(cls, data: dict[str, Any], action: str) -> None:
-        code = int(data.get("errcode") or 0)
+        try:
+            code = int(data.get("errcode") or 0)
+        except (ValueError, TypeError) as exc:
+            raise WorkspaceError(f"微信{action}返回了无效错误码", 502) from exc
         if code == 0:
             return
         hint = _WECHAT_ERR_HINTS.get(code) or str(data.get("errmsg") or "未知微信接口错误")
-        raise WorkspaceError(f"微信公众号{action}失败（{code}）：{hint}", 502)
+        raise WeChatRequestRejected(f"微信公众号{action}失败（{code}）：{hint}", 502)
+
+    @classmethod
+    def _request_json(
+        cls,
+        method: str,
+        url: str,
+        timeout: float,
+        action: str,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        try:
+            with _build_http_client(timeout, target_url=url, allow_proxy=False) as client:
+                resp = client.request(method, url, **kwargs)
+        except httpx.HTTPError as exc:
+            raise WorkspaceError(f"连接微信公众平台{action}失败（{type(exc).__name__}）：{str(exc)[:120]}", 502) from exc
+        if resp.status_code >= 400:
+            raise WorkspaceError(f"微信{action}接口异常（HTTP {resp.status_code}）", 502)
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise WorkspaceError(f"微信{action}返回格式异常", 502) from exc
+        if not isinstance(data, dict):
+            raise WorkspaceError(f"微信{action}返回格式异常", 502)
+        cls._raise_wx_error(data, action)
+        return data
 
     @classmethod
     def get_access_token(cls, app_id: str, app_secret: str) -> str:
         if not app_id.strip() or not app_secret.strip():
             raise WorkspaceError("请先配置微信公众号 AppID 与 AppSecret", 422)
-        with _build_http_client(15.0, target_url=cls.TOKEN_URL) as client:
-            resp = client.get(
-                cls.TOKEN_URL,
-                params={
-                    "grant_type": "client_credential",
-                    "appid": app_id.strip(),
-                    "secret": app_secret.strip(),
-                },
-            )
-        if resp.status_code >= 400:
-            raise WorkspaceError(f"微信授权接口异常（HTTP {resp.status_code}）", 502)
-        data = resp.json()
-        cls._raise_wx_error(data, "获取凭证")
+        data = cls._request_json(
+            "GET",
+            cls.TOKEN_URL,
+            15.0,
+            "获取凭证",
+            params={
+                "grant_type": "client_credential",
+                "appid": app_id.strip(),
+                "secret": app_secret.strip(),
+            },
+        )
         token = str(data.get("access_token") or "").strip()
         if not token:
             raise WorkspaceError("微信未返回 access_token", 502)
         return token
 
     @classmethod
-    def upload_cover_image(cls, access_token: str, image_path: Path) -> str:
+    def _upload_media(
+        cls,
+        access_token: str,
+        url: str,
+        image_path: Path,
+        field: str,
+        action: str,
+        *,
+        params: dict[str, str] | None = None,
+    ) -> str:
         if not image_path.is_file():
-            raise WorkspaceError("封面图片文件不存在", 404)
+            raise WorkspaceError("图片文件不存在", 404)
         mime = "image/png" if image_path.suffix.lower() == ".png" else "image/jpeg"
-        with _build_http_client(25.0, target_url=cls.MATERIAL_URL) as client:
-            with image_path.open("rb") as fh:
-                resp = client.post(
-                    cls.MATERIAL_URL,
-                    params={"access_token": access_token, "type": "image"},
-                    files={"media": (image_path.name, fh, mime)},
-                )
-        if resp.status_code >= 400:
-            raise WorkspaceError(f"微信封面图上传异常（HTTP {resp.status_code}）", 502)
-        data = resp.json()
-        cls._raise_wx_error(data, "上传封面图")
-        media_id = str(data.get("media_id") or "").strip()
-        if not media_id:
-            raise WorkspaceError("微信未返回封面素材 media_id", 502)
-        return media_id
+        with image_path.open("rb") as fh:
+            data = cls._request_json(
+                "POST",
+                url,
+                25.0,
+                action,
+                params={"access_token": access_token, **(params or {})},
+                files={"media": (image_path.name, fh, mime)},
+            )
+        value = str(data.get(field) or "").strip()
+        if not value:
+            raise WorkspaceError(f"微信未返回 {field}", 502)
+        return value
+
+    @classmethod
+    def upload_cover_image(cls, access_token: str, image_path: Path) -> str:
+        return cls._upload_media(
+            access_token, cls.MATERIAL_URL, image_path, "media_id", "上传封面图", params={"type": "image"},
+        )
+
+    @classmethod
+    def upload_article_image(cls, access_token: str, image_path: Path) -> str:
+        return cls._upload_media(access_token, cls.UPLOAD_IMG_URL, image_path, "url", "上传正文图片")
 
     @classmethod
     def push_draft(
@@ -309,8 +400,11 @@ class WeChatMPClient:
         digest: str = "",
         thumb_media_id: str = "",
         cover_image_path: Path | None = None,
+        image_resolver: Callable[[str], Path | None] | None = None,
+        allow_inline_cover: bool = True,
         need_open_comment: int = 1,
         only_fans_can_comment: int = 0,
+        before_submit: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         if re.search(r"local_only|本机约束|私有约束", content_md or "", re.IGNORECASE):
             raise WorkspaceError(
@@ -321,10 +415,15 @@ class WeChatMPClient:
         clean_author = (author or "").strip()[:16]
         plain_text = re.sub(r"[#>*`\[\]()\-!]+", " ", content_md or "")
         clean_digest = (digest or re.sub(r"\s+", " ", plain_text)).strip()[:120]
-        html_body = markdown_to_wechat_html(content_md, title=clean_title)
 
         token = cls.get_access_token(app_id, app_secret)
         chosen_thumb = (thumb_media_id or "").strip()
+        if not chosen_thumb and cover_image_path is None and allow_inline_cover and image_resolver is not None:
+            for src in re.findall(r"(?m)^!\[[^\]]*\]\(([^)]+)\)$", content_md or ""):
+                cand = image_resolver(src)
+                if cand is not None and cand.suffix.lower() in WECHAT_IMAGE_SUFFIXES:
+                    cover_image_path = cand
+                    break
         if not chosen_thumb and cover_image_path is not None:
             chosen_thumb = cls.upload_cover_image(token, cover_image_path)
         if not chosen_thumb:
@@ -332,6 +431,27 @@ class WeChatMPClient:
                 "微信公众号草稿箱要求必须提供封面图：请在文稿上传一张 PNG/JPG 配图（并勾选使用首图），或在公众号配置填写默认封面 thumb_media_id",
                 422,
             )
+
+        uploaded_cache: dict[Path, str] = {}
+        skipped_images: list[str] = []
+
+        def _upload_inline(src: str) -> str | None:
+            img_path = image_resolver(src) if image_resolver is not None else None
+            if img_path is None or img_path.suffix.lower() not in WECHAT_IMAGE_SUFFIXES:
+                label = Path(src.split("?", 1)[0]).name or src
+                if label not in skipped_images:
+                    skipped_images.append(label)
+                return None
+            if img_path not in uploaded_cache:
+                try:
+                    uploaded_cache[img_path] = cls.upload_article_image(token, img_path)
+                except WorkspaceError:
+                    if img_path.name not in skipped_images:
+                        skipped_images.append(img_path.name)
+                    return None
+            return uploaded_cache[img_path]
+
+        html_body = markdown_to_wechat_html(content_md, title=clean_title, image_uploader=_upload_inline)
 
         payload = {
             "articles": [
@@ -348,21 +468,25 @@ class WeChatMPClient:
             ]
         }
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        with _build_http_client(20.0, target_url=cls.DRAFT_ADD_URL) as client:
-            resp = client.post(
-                cls.DRAFT_ADD_URL,
-                params={"access_token": token},
-                content=body_bytes,
-                headers={"Content-Type": "application/json; charset=utf-8"},
-            )
-        if resp.status_code >= 400:
-            raise WorkspaceError(f"微信草稿箱接口异常（HTTP {resp.status_code}）", 502)
-        data = resp.json()
-        cls._raise_wx_error(data, "推送草稿箱")
+        if before_submit is not None:
+            before_submit()
+        data = cls._request_json(
+            "POST",
+            cls.DRAFT_ADD_URL,
+            20.0,
+            "推送草稿箱",
+            params={"access_token": token},
+            content=body_bytes,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+        )
+        media_id = str(data.get("media_id") or "").strip()
+        if not media_id:
+            raise WorkspaceError("微信草稿箱未返回有效 media_id", 502)
         return {
-            "media_id": str(data.get("media_id") or ""),
+            "media_id": media_id,
             "title": clean_title,
             "thumb_media_id": chosen_thumb,
             "preview_html": html_body,
+            "skipped_images": skipped_images,
             "pushed_at": _now(),
         }

@@ -12,15 +12,15 @@ import {
   Columns2,
   Cpu,
   PanelRight,
-  RefreshCw,
   ShieldCheck,
-  Square,
   Trash2,
   X,
 } from "lucide-react";
 import { api, message, streamSse } from "./api";
+import { LocalBadge } from "./ui";
 import { newAiOperation, stopAiOperation } from "./aiOperation";
 import type { AiOperation } from "./aiOperation";
+import { StopGlyph } from "./AiStopButton";
 import {
   EVALUATION_OPTIONS,
   EvaluationBadge,
@@ -460,6 +460,8 @@ function ReadingModeChooser({ ws, needsDownload, modelStatus, hasModel, onChoose
   onSource: () => void;
 }) {
   const hasReport = ws.report.status === "ready" && Boolean(ws.report.markdown);
+  const hasExternal = Boolean(ws.external_report);
+  const hasSaved = hasReport || hasExternal;
   const isPrivate = ws.visibility !== "public_source";
   const isPdf = ws.attachment.kind === "pdf";
   return (
@@ -473,14 +475,14 @@ function ReadingModeChooser({ ws, needsDownload, modelStatus, hasModel, onChoose
       )}
       <div className="tr-reading-options">
         <button type="button" className="tr-reading-option tr-reading-option-gemini"
-          disabled={needsDownload && !ws.external_report} onClick={() => onChoose("gemini")}>
+          disabled={(needsDownload && !hasExternal) || (hasSaved && !hasExternal)} onClick={() => onChoose("gemini")}>
           <span className="tr-reading-option-title"><PanelRight size={17} aria-hidden="true" /> {isPdf ? "Gemini PDF 伴读" : "Chrome Gemini 伴读"}</span>
-          <span className="tr-reading-option-detail">{ws.external_report ? "查看已导入的结果"
+          <span className="tr-reading-option-detail">{hasExternal ? "查看已导入的结果"
             : isPdf ? "在 Chrome Gemini 中共享独立 PDF 原文标签页" : "在 Chrome 原文标签页伴读，结果粘贴回 Mica"}</span>
           <span className="v5-badge mica">Mica 0 Token</span>
         </button>
         {hasModel || hasReport ? (
-          <button type="button" className="tr-reading-option" disabled={needsDownload && !hasReport}
+          <button type="button" className="tr-reading-option" disabled={(needsDownload && !hasReport) || (hasSaved && !hasReport)}
             onClick={() => onChoose("internal")}>
             <span className="tr-reading-option-title"><Cpu size={17} aria-hidden="true" /> Mica 内置伴读</span>
             <span className="tr-reading-option-detail">{hasReport ? "查看已保存的伴读" : "选择模型后生成精读报告，并对照原文追问"}</span>
@@ -827,6 +829,7 @@ function TechnicalReadingWorkbench({
 
   const showInternal = mode === "internal" && Boolean(ws);
   const showGemini = mode === "gemini" && Boolean(ws && (!source.needsDownload || ws.external_report));
+  const hasSavedReading = Boolean(savedMode(ws));
   const sourceUrl = originalLink(ws);
   const badge = coverageLabel(ws);
   const title = ws?.title || articles?.find((article) => article.id === targetId)?.title || "AI 伴读";
@@ -860,7 +863,7 @@ function TechnicalReadingWorkbench({
   requestCloseRef.current = requestClose;
 
   function back() {
-    if (mode === "choose") {
+    if (mode === "choose" || hasSavedReading) {
       requestClose();
       return;
     }
@@ -919,14 +922,14 @@ function TechnicalReadingWorkbench({
       <div className="tr-shell" onClick={(e) => e.stopPropagation()}>
         <header className="tr-topbar">
           <div className="tr-topbar-left">
-            <button type="button" className="tr-icon-btn" onClick={back} aria-label={mode === "choose" ? "返回" : "返回伴读方式"}>
+            <button type="button" className="tr-icon-btn" onClick={back} aria-label={mode === "choose" || hasSavedReading ? "返回" : "返回伴读方式"}>
               <ArrowLeft size={16} aria-hidden="true" />
             </button>
             <div className="tr-title-wrap">
               <h2 title={title}>{title}</h2>
               <div className="tr-title-meta">
                 <span className={`v5-badge ${badge.tone}`}>{badge.text}</span>
-                {ws?.visibility === "local_only" && <span className="v5-badge neutral">仅本机</span>}
+                {ws?.visibility === "local_only" && <LocalBadge label="仅本地 · 不外发" />}
                 {ws?.domain && <span className="tr-meta-chip">{ws.domain}</span>}
                 {sourceUrl && (
                   <a href={sourceUrl} target="_blank" rel="noreferrer" className="tr-ext-link">
@@ -948,23 +951,16 @@ function TechnicalReadingWorkbench({
             )}
 
             {showInternal && ws && (
-              <>
-                {markdown && !streaming && <button type="button" className="v5-btn" disabled={!canStart}
-                  onClick={() => void startReadingStream(true)} title="使用当前内置模型重新生成伴读">
-                  <RefreshCw size={13} aria-hidden="true" /> <span>重新伴读</span>
-                </button>}
-
-                <button
-                  type="button"
-                  className="v5-btn soft"
-                  aria-label={savedNotes.internal ? "已存笔记" : "存为笔记"}
-                  disabled={!ws.prepared || !markdown.trim() || streaming || noteBusy || savedNotes.internal}
-                  onClick={() => void saveReadingNote("internal")}
-                >
-                  {savedNotes.internal ? <Check size={13} aria-hidden="true" /> : <BookmarkPlus size={13} aria-hidden="true" />}
-                  <span>{savedNotes.internal ? "已存笔记" : "存为笔记"}</span>
-                </button>
-              </>
+              <button
+                type="button"
+                className="v5-btn soft"
+                aria-label={savedNotes.internal ? "已存笔记" : "存为笔记"}
+                disabled={!ws.prepared || !markdown.trim() || streaming || noteBusy || savedNotes.internal}
+                onClick={() => void saveReadingNote("internal")}
+              >
+                {savedNotes.internal ? <Check size={13} aria-hidden="true" /> : <BookmarkPlus size={13} aria-hidden="true" />}
+                <span>{savedNotes.internal ? "已存笔记" : "存为笔记"}</span>
+              </button>
             )}
 
             <button ref={closeButtonRef} type="button" className="tr-icon-btn" onClick={requestClose} aria-label="关闭工作台" title="关闭 (Esc)">
@@ -1114,7 +1110,7 @@ function TechnicalReadingWorkbench({
                         className="tr-stop-btn"
                         onClick={() => stopAiOperation(reportAbortRef.current)}
                       >
-                        <Square size={11} aria-hidden="true" /> 停止生成
+                        <StopGlyph size={11} /> 停止生成
                       </button>
                     </div>
                   )}
@@ -1251,7 +1247,7 @@ function TechnicalReadingWorkbench({
                         aria-label="停止追问输出"
                         title="停止"
                       >
-                        <Square size={13} aria-hidden="true" />
+                        <StopGlyph size={13} />
                       </button>
                     ) : (
                       <button

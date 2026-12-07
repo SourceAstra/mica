@@ -255,7 +255,7 @@
 
 .tr-body.focus .tr-ai-scroll,
 .tr-body.focus .tr-ai-footer {
-  max-width: 880px;
+  max-width: 960px;
   width: 100%;
   margin-inline: auto;
 }
@@ -427,7 +427,7 @@
 .tr-passage p {
   margin: 0;
   font-size: 14px;
-  line-height: 1.72;
+  line-height: 1.58;
   color: var(--v5-text);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -441,10 +441,10 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 18px 24px 24px;
+  padding: 12px 16px 16px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 10px;
 }
 
 .tr-stream-bar {
@@ -548,7 +548,7 @@
 }
 
 .tr-bubble {
-  padding: 10px 14px;
+  padding: 8px 12px;
   border-radius: 12px;
   border: 1px solid var(--v5-line);
   background: var(--v5-field);
@@ -827,7 +827,7 @@
 }
 
 .tr-body.focus .tr-gemini-pane .tr-gemini {
-  max-width: 840px;
+  max-width: 960px;
   margin-inline: auto;
 }
 

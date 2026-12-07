@@ -123,6 +123,12 @@ async def keep_discovery_paper(request: Request) -> JSONResponse:
         result = await run_in_threadpool(papers.keep, paper, text, topics=topics, on_imported=link_reading)
         await run_in_threadpool(request.app.state.usage.record_candidate_kept, paper.candidate_id,
                                 material_revision=candidate.material_revision)
+        promoted_cluster_id = await run_in_threadpool(
+            request.app.state.briefing.promote_candidate_to_signal, paper.candidate_id,
+            kept_item_id=(result.get("item") or {}).get("id") or result.get("item_id"),
+        )
+        if promoted_cluster_id and not result.get("cluster_id"):
+            result["cluster_id"] = promoted_cluster_id
         return JSONResponse(result)
 
 
@@ -179,6 +185,8 @@ async def rescreen_discovery(request: Request) -> JSONResponse:
         days=days,
         include_unscored=include_unscored,
         background=body.get("wait") is not True,
+        include_filtered=body.get("include_filtered") is True,
+        domain=_field(body, "domain"),
     )
     status_code = 202 if res.get("started") and res.get("running") else 200
     return JSONResponse(res, status_code=status_code)
@@ -492,6 +500,12 @@ async def keep_candidate(request: Request) -> JSONResponse:
     if not result.get("already_kept") and reading_id:
         await run_in_threadpool(request.app.state.usage.record_candidate_kept, reading_id,
                                 material_revision=reading_revision)
+    if reading_id and result.get("item"):
+        promoted_cluster_id = await run_in_threadpool(
+            request.app.state.briefing.promote_candidate_to_signal, reading_id, kept_item_id=result["item"]["id"],
+        )
+        if promoted_cluster_id and not result.get("cluster_id"):
+            result["cluster_id"] = promoted_cluster_id
     return JSONResponse(result)
 
 

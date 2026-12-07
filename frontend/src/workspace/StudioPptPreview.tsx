@@ -11,10 +11,23 @@ export type PresentationDeck = {
 export type PresentationStatus = {
   decks: PresentationDeck[];
   generation_enabled: boolean;
+  stale?: boolean;
 };
 
 // 内嵌在创作台画布的「演讲 PPT」页签里，与智库读 PDF 原件同一做法：iframe 直接加载预览 PDF。
-export function StudioPptPreview({ decks }: { decks: PresentationDeck[] }) {
+export function StudioPptPreview({
+  decks,
+  stale = false,
+  busy = false,
+  canRegenerate = false,
+  onRegenerate,
+}: {
+  decks: PresentationDeck[];
+  stale?: boolean;
+  busy?: boolean;
+  canRegenerate?: boolean;
+  onRegenerate?: () => void;
+}) {
   const [selected, setSelected] = useState("");
   const [checked, setChecked] = useState<{ url: string; ready: boolean } | null>(null);
   const deck = decks.find((candidate) => candidate.name === selected) ?? decks[0];
@@ -49,6 +62,16 @@ export function StudioPptPreview({ decks }: { decks: PresentationDeck[] }) {
           <strong className="studio-ppt-name">{deck.name}</strong>
         )}
         <div className="studio-ppt-actions">
+          {canRegenerate && onRegenerate && (
+            <button
+              type="button"
+              className={stale ? "workspace-primary" : "workspace-btn"}
+              disabled={busy}
+              onClick={onRegenerate}
+            >
+              {busy ? "正在生成…" : stale ? "内容/配置已更新 · 重新生成" : "重新生成"}
+            </button>
+          )}
           {ready && (
             <a className="workspace-btn" href={previewUrl ?? undefined} target="_blank" rel="noreferrer">
               <ArrowUpRight size={14} aria-hidden="true" /> 新窗口查看

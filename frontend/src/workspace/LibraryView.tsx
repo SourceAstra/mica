@@ -41,7 +41,7 @@ import { SilentEvaluationBadge, TechnicalReadingAction } from "./TechnicalReadin
 import { TopicTagsModal } from "./TopicTagsModal";
 import { libraryLocation, libraryTabs } from "./routes";
 import type { LibraryTab } from "./routes";
-import { Card, Empty, Modal, StatusPill, Tabs, WorkspaceDetail, WorkspacePageHeader } from "./ui";
+import { Card, Empty, FullscreenButton, LocalBadge, Modal, StatusPill, Tabs, WorkspaceDetail, WorkspacePageHeader, useFullscreen } from "./ui";
 
 export function LibraryView({
   tab,
@@ -873,9 +873,7 @@ export function LibraryView({
                           <span className={`v5-badge ${isL3 ? "solid-mica" : isL2 ? "mica" : "neutral"}`}>
                             {isL3 ? "L3 权威核验" : isL2 ? "L2 自动锚定" : "智库沉淀"}
                           </span>
-                          {doc.visibility === "local_only" && (
-                            <span className="v5-badge neutral">仅本地</span>
-                          )}
+                          {doc.visibility === "local_only" && <LocalBadge />}
                           {doc.status === "disputed" && (
                             <span className="v5-badge warn">冲突</span>
                           )}
@@ -1328,6 +1326,7 @@ export function KnowledgeDetailView({
   const [deleteSourceToo, setDeleteSourceToo] = useState(true);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [fullscreen, setFullscreen] = useFullscreen();
   const hasRelated = Boolean(openItemId && openKnowledge && onSynthesizeWithTheme);
   const panelId = `knowledge-assist-${pageId}`;
   const panelHeadingId = `${panelId}-heading`;
@@ -1348,6 +1347,7 @@ export function KnowledgeDetailView({
     setRelatedDocs([]);
     setSidePanel(null);
     setShowDiff(false);
+    setFullscreen(false);
     load();
   }, [pageId]);
 
@@ -1501,6 +1501,7 @@ export function KnowledgeDetailView({
       actions={
         data && (
           <>
+            {data.entry.visibility === "local_only" && <LocalBadge label="仅本地 · 不外发" />}
             <SilentEvaluationBadge
               targetType="knowledge_page"
               targetId={pageId}
@@ -1538,7 +1539,7 @@ export function KnowledgeDetailView({
       )}
       {!data && !error && <p role="status">正在读取知识发布记录…</p>}
       {data && (
-        <div className={`knowledge-reading-layout${sidePanel ? " with-assist" : ""}`}>
+        <div className={`knowledge-reading-layout${sidePanel ? " with-assist" : ""}${fullscreen ? " workspace-fullscreen" : ""}`}>
           <div className="knowledge-reading-tools">
             <div className="knowledge-reading-links">
               <TechnicalReadingAction
@@ -1566,6 +1567,7 @@ export function KnowledgeDetailView({
                 onClick={(event) => showPanel("evidence", event.currentTarget)}>
                 核验证据{verificationNotice && ` · ${verificationNotice}`}
               </button>
+              <FullscreenButton fullscreen={fullscreen} onToggle={() => setFullscreen((v) => !v)} />
               <button type="button" className="workspace-btn" aria-controls={panelId} aria-expanded={sidePanel === "actions"}
                 onClick={(event) => showPanel("actions", event.currentTarget)}>
                 <Ellipsis size={15} aria-hidden="true" /> 更多

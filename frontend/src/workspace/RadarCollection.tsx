@@ -1,7 +1,7 @@
-import { useRef, useState } from "react";
+import { useRef } from "react";
 import type { ReactNode } from "react";
 import {
-  ArrowRight, CalendarDays, ChevronDown, ChevronUp, Radio, RefreshCw, Sparkles, Square, X,
+  ArrowRight, CalendarDays, Radio, RefreshCw, Sparkles, X,
 } from "lucide-react";
 import { AiStopButton } from "./AiStopButton";
 import { discoveryDate, formatShortDayChip } from "./discoveryDisplay";
@@ -51,18 +51,19 @@ export function RadarTimeControls({
 
   return (
     <div className="radar-time-controls">
-      <div className="radar-date-segmented" role="group" aria-label="时间范围">
+      <select
+        className="radar-source-select"
+        aria-label="时间范围"
+        value={day ? "" : dateRange}
+        onChange={(e) => {
+          if (e.target.value) onSelectRange(e.target.value as DiscoveryDateRange);
+        }}
+      >
+        {day && <option value="">已选日期</option>}
         {rangePresets.map(({ id, label }) => (
-          <button
-            key={id}
-            type="button"
-            aria-pressed={day === "" && dateRange === id}
-            onClick={() => onSelectRange(id)}
-          >
-            {label}
-          </button>
+          <option key={id} value={id}>{label}</option>
         ))}
-      </div>
+      </select>
 
       <div className="radar-day-picker">
         <input
@@ -175,9 +176,6 @@ export function RadarCollection({
   collecting: boolean;
   children?: ReactNode;
 }) {
-  // 漏斗默认收起为微缩条：老用户日常只关心计数与当前层，四张大卡按需展开。
-  const [funnelOpen, setFunnelOpen] = useState(false);
-
   const rawTotal = funnel?.raw_total ?? 0;
   const unprocessed = funnel?.unprocessed ?? 0;
   const needsExcerpt = funnel?.needs_excerpt ?? 0;
@@ -238,135 +236,48 @@ export function RadarCollection({
 
   return (
     <section className="radar-pipeline-card" aria-label="信息加工流水线">
-      {!funnelOpen ? (
-        <div className="radar-funnel-strip" role="group" aria-label="信息加工流水线（点击数字切换层级）">
-          {steps.map((item, idx) => (
-            <span key={item.id} className="radar-strip-cell">
+      <div className="radar-funnel-strip" role="group" aria-label="信息加工流水线（点击切换层级）">
+        {steps.map((item, idx) => (
+          <span key={item.id} className="radar-strip-cell">
+            <button
+              type="button"
+              className={`radar-strip-chip tone-${item.tone}${activeStage === item.id ? " active" : ""}`}
+              aria-pressed={activeStage === item.id}
+              title={`${item.label} · ${item.hint}`}
+              onClick={() => onSelectStage(item.id)}
+            >
+              <span className="radar-strip-step" aria-hidden="true">{item.step}</span>
+              <span className="radar-strip-label">{item.label}</span>
+              <strong className="v5-tabular">{funnel ? item.count : "–"}</strong>
+            </button>
+            {item.id === "raw_all" && (
               <button
                 type="button"
-                className={`radar-strip-chip tone-${item.tone}${activeStage === item.id ? " active" : ""}`}
-                aria-pressed={activeStage === item.id}
-                title={`${item.label} · ${item.hint}`}
-                onClick={() => onSelectStage(item.id)}
+                className="radar-strip-analyze"
+                disabled={collecting}
+                title={collecting ? "正在采集全部启用信源…" : "立即重新采集全部启用信源"}
+                onClick={onCollectNow}
               >
-                <span className="radar-strip-step" aria-hidden="true">{item.step}</span>
-                <span className="radar-strip-label">{item.label}</span>
-                <strong className="v5-tabular">{funnel ? item.count : "–"}</strong>
+                <RefreshCw size={12} className={collecting ? "radar-spin" : undefined} aria-hidden="true" />
+                {collecting ? "采集中…" : "重新采集"}
               </button>
-              {idx < steps.length - 1 && <ArrowRight size={12} className="radar-strip-arrow" aria-hidden="true" />}
-            </span>
-          ))}
-          {showAnalyzeButton && (
-            <AiStopButton
-              className="radar-strip-analyze"
-              busy={analyzing}
-              busyLabel="萃取中…"
-              onStop={onStop}
-              onClick={onAnalyzeNow}
-              icon={<Sparkles size={12} aria-hidden="true" />}
-            >
-              {analyzeLabel}
-            </AiStopButton>
-          )}
-          <button
-            type="button"
-            className="radar-funnel-toggle"
-            aria-expanded={funnelOpen}
-            title="展开完整流水线视图"
-            onClick={() => setFunnelOpen(true)}
-          >
-            展开 <ChevronDown size={13} aria-hidden="true" />
-          </button>
-        </div>
-      ) : (
-        <>
-          <div className="radar-funnel-steps" role="group" aria-label="信息加工流水线">
-            {steps.map((item, idx) => (
-              <div key={item.id} className="radar-funnel-cell">
-                <button
-                  type="button"
-                  className={`radar-funnel-step tone-${item.tone}${activeStage === item.id ? " active" : ""}`}
-                  aria-pressed={activeStage === item.id}
-                  onClick={() => onSelectStage(item.id)}
-                >
-                  <div className="radar-funnel-step-head">
-                    <span className="radar-funnel-badge">{item.step}</span>
-                    <span className="radar-funnel-label">{item.label}</span>
-                  </div>
-                  <div className="radar-funnel-value v5-tabular">
-                    <strong>{funnel ? item.count : "–"}</strong>
-                    <span>{item.unit}</span>
-                  </div>
-                  <div className="radar-funnel-hint">{item.hint}</div>
-                  {item.id === "raw_all" && (
-                    <span
-                      role="button"
-                      tabIndex={0}
-                      className={`radar-funnel-collect${collecting ? " busy" : ""}`}
-                      aria-label={collecting ? "正在重新采集全部启用信源" : "立即重新采集全部启用信源"}
-                      title={collecting ? "正在采集全部启用信源…" : "立即对全部启用信源重新采集一轮最新信息"}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (!collecting) onCollectNow();
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.stopPropagation();
-                          e.preventDefault();
-                          if (!collecting) onCollectNow();
-                        }
-                      }}
-                    >
-                      <RefreshCw size={12} className={collecting ? "radar-spin" : undefined} aria-hidden="true" />
-                      {collecting ? "采集中…" : "重新采集"}
-                    </span>
-                  )}
-                  {item.id === "unprocessed" && showAnalyzeButton && (
-                    <span
-                      role="button"
-                      tabIndex={0}
-                      className={`radar-funnel-collect${analyzing ? " busy stoppable" : ""}`}
-                      aria-label={analyzing ? "停止萃取" : undefined}
-                      title={analyzing ? "萃取进行中，点击停止" : undefined}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (analyzing) onStop();
-                        else onAnalyzeNow();
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.stopPropagation();
-                          e.preventDefault();
-                          if (analyzing) onStop();
-                          else onAnalyzeNow();
-                        }
-                      }}
-                    >
-                      <Sparkles size={12} className={analyzing ? "radar-spin" : undefined} aria-hidden="true" />
-                      {analyzing ? "萃取中…" : analyzeLabel}
-                      {analyzing && <Square size={10} className="ai-stop-glyph" aria-hidden="true" />}
-                    </span>
-                  )}
-                </button>
-                {idx < steps.length - 1 && (
-                  <span className="radar-funnel-arrow" aria-hidden="true">
-                    <ArrowRight size={14} />
-                  </span>
-                )}
-              </div>
-            ))}
-          </div>
-          <button
-            type="button"
-            className="radar-funnel-toggle"
-            aria-expanded={funnelOpen}
-            title="收起为单行微缩视图"
-            onClick={() => setFunnelOpen(false)}
-          >
-            收起 <ChevronUp size={13} aria-hidden="true" />
-          </button>
-        </>
-      )}
+            )}
+            {item.id === "unprocessed" && showAnalyzeButton && (
+              <AiStopButton
+                className="radar-strip-analyze"
+                busy={analyzing}
+                busyLabel="萃取中…"
+                onStop={onStop}
+                onClick={onAnalyzeNow}
+                icon={<Sparkles size={12} aria-hidden="true" />}
+              >
+                {analyzeLabel}
+              </AiStopButton>
+            )}
+            {idx < steps.length - 1 && <ArrowRight size={12} className="radar-strip-arrow" aria-hidden="true" />}
+          </span>
+        ))}
+      </div>
       {children}
     </section>
   );

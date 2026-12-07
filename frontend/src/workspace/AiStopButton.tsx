@@ -2,6 +2,11 @@ import type { ButtonHTMLAttributes, ReactNode } from "react";
 import { Square } from "lucide-react";
 import "./aiStop.css";
 
+/** 停止图块：实心圆角小方块（播放器停止键语义），所有停止控件复用。 */
+export function StopGlyph({ size = 10, className }: { size?: number; className?: string }) {
+  return <Square size={size} fill="currentColor" className={className} aria-hidden="true" />;
+}
+
 type Props = Omit<ButtonHTMLAttributes<HTMLButtonElement>, "onClick" | "children"> & {
   /** 进行中：按钮不再禁用，而是变成可点击的停止控件。 */
   busy: boolean;
@@ -35,7 +40,7 @@ export function AiStopButton({
       {busy ? (
         <>
           {busyLabel}
-          <Square className="ai-stop-glyph" size={10} aria-hidden="true" />
+          <StopGlyph className="ai-stop-glyph" />
         </>
       ) : children}
     </button>

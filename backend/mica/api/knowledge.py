@@ -350,6 +350,17 @@ async def rename_item_title_endpoint(request: Request) -> JSONResponse:
     )
 
 
+async def rename_knowledge_title_endpoint(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    return JSONResponse(
+        await run_in_threadpool(
+            request.app.state.knowledge.rename_title,
+            request.path_params["page_id"],
+            _field(body, "title"),
+        )
+    )
+
+
 async def unified_library_endpoint(request: Request) -> JSONResponse:
     q = request.query_params
     data = await run_in_threadpool(
@@ -440,6 +451,11 @@ def knowledge_routes() -> list[Route]:
         Route(
             "/api/v1/library/items/{item_id}/title",
             rename_item_title_endpoint,
+            methods=["PUT"],
+        ),
+        Route(
+            "/api/v1/knowledge/{page_id}/title",
+            rename_knowledge_title_endpoint,
             methods=["PUT"],
         ),
         Route("/api/v1/library/related", related_documents_endpoint, methods=["GET"]),

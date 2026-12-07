@@ -279,7 +279,10 @@ export function DiscoveryFeed({
                   keptItemId={kept?.itemId || entry.kept_item_id}
                   keptPageId={kept?.pageId}
                   onKeep={() => setKeepTarget(entry)}
-                  onReadingKept={(itemId) => markKept(entry.id, itemId)}
+                  onReadingKept={(itemId) => {
+                    markKept(entry.id, itemId);
+                    onKept(entry, "snapshot");
+                  }}
                   onPaperKept={() => onKept(entry, "paper")}
                   onOpenKnowledge={onOpenKnowledge}
                   onOpenSignals={onOpenSignals}

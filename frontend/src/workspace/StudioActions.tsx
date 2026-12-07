@@ -5,7 +5,7 @@ import type { AiOperation } from "./aiOperation";
 import { AiStopButton } from "./AiStopButton";
 import { MarkdownView } from "./MarkdownView";
 import type { AuditIssue, MissingEvidence, Output, VerificationCheck } from "./types";
-import { StatusPill, Tabs } from "./ui";
+import { StatusPill, Tabs, withLocalConfirm } from "./ui";
 
 type Audit = {
   id: string;
@@ -192,29 +192,32 @@ export function StudioActions({
     setNotice("");
     try {
       if (action === "audit" || action === "human_audit") {
-        await api(`${base}/audit`, {
-          method: "POST",
-          signal: controller.signal,
-          operation: action === "audit" ? op.operation : undefined,
-          timeoutMs: 120000,
-          body: JSON.stringify(
-            action === "audit"
-              ? {
-                  revision_id: record.revision_id,
-                  outlet,
-                  mode: "ai",
-                  pinned_context: pinnedContext,
-                  model_uid: modelUid,
-                }
-              : {
-                  revision_id: record.revision_id,
-                  outlet,
-                  mode: "human",
-                  verdict: humanVerdict,
-                  note: humanNote,
-                },
-          ),
-        });
+        await withLocalConfirm((allowLocal) =>
+          api(`${base}/audit`, {
+            method: "POST",
+            signal: controller.signal,
+            operation: action === "audit" ? op.operation : undefined,
+            timeoutMs: 120000,
+            body: JSON.stringify(
+              action === "audit"
+                ? {
+                    revision_id: record.revision_id,
+                    outlet,
+                    mode: "ai",
+                    pinned_context: pinnedContext,
+                    model_uid: modelUid,
+                    allow_local: allowLocal,
+                  }
+                : {
+                    revision_id: record.revision_id,
+                    outlet,
+                    mode: "human",
+                    verdict: humanVerdict,
+                    note: humanNote,
+                  },
+            ),
+          }),
+        );
         if (controller.signal.aborted) return;
         if (action === "human_audit") setNotice("已保存人工审计结论。");
       } else {

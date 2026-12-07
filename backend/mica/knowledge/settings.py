@@ -288,6 +288,7 @@ def _tavily_failover_reason(status_code: int, body_text: str) -> tuple[bool, boo
     return False, False, f"Tavily HTTP {status_code}: {(body_text or '')[:180]}"
 DEFAULT_AUTONOMY = {
     "mode": "auto_default",
+    "forbid_local_external": False,
 }
 # 创作台专属渠道配置：演讲 PPT 经 NotebookLM（notebooklm-py CLI）按需生成，不改写正文。
 DEFAULT_STUDIO_CHANNELS = {
@@ -297,6 +298,7 @@ DEFAULT_STUDIO_CHANNELS = {
         "style": "detailed",  # detailed | presenter
         "prompt": "",  # 自定义生成提示词；留空用 NotebookLM 默认
         "auto_delete_notebook": True,
+        "cli_path": "",  # 可选：自定义 notebooklm 可执行文件路径，留空自动探测
     },
 }
 DEFAULT_WECHAT_MP = {
@@ -481,11 +483,11 @@ def _extract_env_name(raw: str) -> str:
 
 
 
-def _build_http_client(timeout: float, *, target_url: str = "") -> httpx.Client:
-    """统一构造安全客户端：禁止跟随重定向，仅透传 HTTP(S) 代理（本地环回地址免代理）。"""
+def _build_http_client(timeout: float, *, target_url: str = "", allow_proxy: bool = True) -> httpx.Client:
+    """统一构造安全客户端：禁止跟随重定向，仅在允许代理且非环回地址时透传 HTTP(S) 代理。"""
     host = (urlsplit(target_url).hostname or "").lower() if target_url else ""
     proxy: str | None = None
-    if host not in ("127.0.0.1", "localhost", "::1"):
+    if allow_proxy and host not in ("127.0.0.1", "localhost", "::1"):
         for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
             raw = (os.environ.get(key) or "").strip()
             if raw.startswith(("http://", "https://")):
@@ -1846,6 +1848,7 @@ class SettingsStore:
         model_uid: str = "",
         app: str = "",
         has_local_only: bool = False,
+        allow_local: bool = False,
         strict_model: bool = False,
         max_tokens_override: int = 0,
         max_tokens_cap: int = 0,
@@ -1867,7 +1870,9 @@ class SettingsStore:
         app_cfg = (pool.get("app_configs") or {}).get(app, {})
         if require_pool and (model_uid or not candidates or app_cfg.get("strategy") != "pool"):
             raise WorkspaceError("信息处理并发需要启用的模型池，请按当前设置重新处理", 409)
-        fallback = ([m for m in enabled if m.get("is_private_boundary")] or enabled) if has_local_only else enabled
+        forbid_local = has_local_only and self.is_local_external_forbidden()
+        enforce_private = has_local_only and (forbid_local or not allow_local)
+        fallback = ([m for m in enabled if m.get("is_private_boundary")] or enabled) if enforce_private else enabled
         if not candidates and pool.get("active_model_uid"):
             chosen = next(
                 (m for m in fallback if m["uid"] == pool["active_model_uid"]), None
@@ -1881,14 +1886,15 @@ class SettingsStore:
                 "尚未配置可用的启用模型，请前往设置 → 模型与预算中导入并启用模型。",
                 409,
             )
-        if has_local_only:
+        if enforce_private:
             candidates = [m for m in candidates if m.get("is_private_boundary")]
             if not candidates:
-                raise WorkspaceError(
-                    "P01 隐私拦截：当前文稿关联了 local_only 本地私有资料或约束，"
-                    "候选模型均未标记为私有执行边界（可在模型池勾选「私有边界」或使用本地模型）。",
-                    403,
+                msg = (
+                    "P01 绝对禁止：系统已开启「绝对禁止外发本地私有资料」，候选模型均未标记私有执行边界，无法发送。"
+                    if forbid_local
+                    else "P01 隐私拦截：当前文稿关联了 local_only 本地私有资料或约束，候选模型均未标记私有执行边界（可仅本次确认外发，或在全局开启绝对禁止）。"
                 )
+                raise WorkspaceError(msg, 403)
         policy = self.get_output_language()["value"]
         thinking = app_cfg.get("thinking", "default")
         effort = app_cfg.get("reasoning_effort", "default")
@@ -2016,6 +2022,7 @@ class SettingsStore:
         system: str,
         messages: list[dict[str, str]],
         has_local_only: bool = False,
+        allow_local: bool = False,
         strict_model: bool = False,
         validate_reply: Callable[[str], Any] | None = None,
         require_pool: bool = False,
@@ -2024,6 +2031,7 @@ class SettingsStore:
             model_uid=model_uid,
             app=app,
             has_local_only=has_local_only,
+            allow_local=allow_local,
             strict_model=strict_model,
             require_pool=require_pool,
         )
@@ -2126,6 +2134,7 @@ class SettingsStore:
         system: str,
         messages: list[dict[str, str]],
         has_local_only: bool = False,
+        allow_local: bool = False,
         strict_model: bool = False,
         max_tokens_cap: int = 0,
     ) -> Iterator[dict[str, Any]]:
@@ -2133,6 +2142,7 @@ class SettingsStore:
             model_uid=model_uid,
             app=app,
             has_local_only=has_local_only,
+            allow_local=allow_local,
             strict_model=strict_model,
             max_tokens_cap=max_tokens_cap,
         )
@@ -2830,13 +2840,28 @@ class SettingsStore:
         }
 
     def get_autonomy(self) -> dict[str, Any]:
-        return self.get_setting("autonomy")
+        raw = self.get_setting("autonomy")
+        val = {**DEFAULT_AUTONOMY, **(raw.get("value") or {})}
+        return {**raw, "value": val}
+
+    def is_local_external_forbidden(self) -> bool:
+        try:
+            return bool(self.get_autonomy()["value"].get("forbid_local_external", False))
+        except WorkspaceError:
+            return False
 
     def set_autonomy(
-        self, *, mode: str, revision_id: str | None = None
+        self,
+        *,
+        mode: str = "",
+        forbid_local_external: bool | None = None,
+        revision_id: str | None = None,
     ) -> dict[str, Any]:
-        if mode not in ("auto_default", "manual_strict"):
+        cur = self.get_autonomy()["value"]
+        next_mode = mode or str(cur.get("mode") or "auto_default")
+        if next_mode not in ("auto_default", "manual_strict"):
             raise WorkspaceError("自治模式仅支持 auto_default 或 manual_strict", 422)
+        next_forbid = bool(forbid_local_external) if forbid_local_external is not None else bool(cur.get("forbid_local_external", False))
         with self.workspace.connection(write=True) as db:
             row = db.execute(
                 "SELECT revision_id, value FROM workspace_settings WHERE key='autonomy'"
@@ -2845,7 +2870,7 @@ class SettingsStore:
                 raise WorkspaceError("自治配置已在其他窗口变更，请刷新", 409)
             db.execute(
                 "INSERT OR REPLACE INTO workspace_settings VALUES ('autonomy',?,?,?)",
-                (_json({"mode": mode}), _id(), _now()),
+                (_json({"mode": next_mode, "forbid_local_external": next_forbid}), _id(), _now()),
             )
         return self.get_autonomy()
 
@@ -3096,15 +3121,20 @@ class SettingsStore:
         return self.get_wechat_mp()
 
     def get_studio_channels(self) -> dict[str, Any]:
-        import shutil
+        from mica.knowledge.notebooklm_cli import find_notebooklm_cli
+        from mica.knowledge.studio_ppt import _libreoffice
+
         raw = self.get_setting("studio_channels")
-        cfg = {**DEFAULT_STUDIO_CHANNELS, **{k: v for k, v in (raw.get("value") or {}).items() if k == "ppt"}}
-        ppt = {**DEFAULT_STUDIO_CHANNELS["ppt"], **(cfg.get("ppt") or {})}
-        cli = shutil.which("notebooklm") or ""
+        stored = (raw.get("value") or {}).get("ppt") or {}
+        ppt = {key: stored.get(key, default) for key, default in DEFAULT_STUDIO_CHANNELS["ppt"].items()}
+        cli = find_notebooklm_cli(str(ppt.get("cli_path") or ""))
+        cli_err = f"自定义 notebooklm CLI 路径无效：{ppt['cli_path']}" if str(ppt.get("cli_path") or "").strip() and not cli else ""
         return {
             "ppt": ppt,
             "ppt_cli_available": bool(cli),
             "ppt_cli_path": cli,
+            "ppt_cli_error": cli_err,
+            "libreoffice_available": _libreoffice() is not None,
             "revision_id": raw.get("revision_id", ""),
             "updated_at": raw.get("updated_at"),
         }
@@ -3112,6 +3142,7 @@ class SettingsStore:
     def update_studio_channels(self, body: dict[str, Any]) -> dict[str, Any]:
         cur = self.get_studio_channels()["ppt"]
         raw_prompt = body.get("prompt") if body.get("prompt") is not None else cur.get("prompt", "")
+        raw_cli = body.get("cli_path") if body.get("cli_path") is not None else cur.get("cli_path", "")
         ppt = {
             "enabled": bool(body.get("enabled")) if "enabled" in body else bool(cur["enabled"]),
             "format": body.get("format") if body.get("format") in ("pptx", "pdf") else cur["format"],
@@ -3119,6 +3150,7 @@ class SettingsStore:
             "prompt": str(raw_prompt).strip()[:4000],
             "auto_delete_notebook": bool(body.get("auto_delete_notebook"))
             if "auto_delete_notebook" in body else bool(cur["auto_delete_notebook"]),
+            "cli_path": str(raw_cli).strip()[:500],
         }
         with self.workspace.connection(write=True) as db:
             db.execute(

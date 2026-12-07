@@ -38,6 +38,14 @@
 .screening-status-counts b { color: var(--v5-text); }
 .screening-status-time { margin-inline-start: auto; }
 .screening-status .screening-status-detail { margin: 3px 0 0; overflow-wrap: anywhere; }
+.screening-visual { display: flex; align-items: center; gap: 10px; margin-top: 6px; flex-wrap: wrap; }
+.screening-phases { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; }
+.screening-phase { padding: 1px 7px; border-radius: 999px; background: var(--v5-surface); border: 1px solid var(--v5-line); color: var(--v5-muted); }
+.screening-phase.done { color: var(--v5-mica-strong); border-color: var(--v5-mica-border); }
+.screening-phase.active { background: var(--v5-mica); border-color: var(--v5-mica); color: #fff; font-weight: 600; }
+.screening-bar { flex: 1; min-width: 120px; height: 6px; border-radius: 999px; background: var(--v5-line); overflow: hidden; display: flex; }
+.screening-bar-pass { background: var(--v5-mica); height: 100%; transition: width 0.25s; }
+.screening-bar-filt { background: var(--v5-muted); opacity: 0.45; height: 100%; transition: width 0.25s; }
 
 @media (max-width: 600px) {
   .screening-status-line { column-gap: 10px; }

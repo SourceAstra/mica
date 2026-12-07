@@ -126,7 +126,7 @@ fi
     cd "$MICA_ROOT/backend"
     exec 8>&-
     exec nohup python3 -m uvicorn mica.main:app --host 127.0.0.1 --port "$PORT" --no-proxy-headers --no-access-log
-) >"$MICA_LOG" 2>&1 &
+) >>"$MICA_LOG" 2>&1 &
 mica_pid=$!
 
 for (( attempt=0; attempt<15; attempt++ )); do

@@ -1,8 +1,10 @@
 """创作台演讲 PPT 的本地成品与预览。"""
 
 import hashlib
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
@@ -56,7 +58,16 @@ def find_slide_decks(workspace: WorkspaceStore, output_id: str) -> list[Path]:
 
 
 def _libreoffice() -> str | None:
-    return shutil.which("soffice") or shutil.which("libreoffice")
+    hit = shutil.which("soffice") or shutil.which("libreoffice")
+    if hit or sys.platform != "win32":
+        return hit
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(env_key, "")
+        if base:
+            cand = Path(base) / "LibreOffice" / "program" / "soffice.exe"
+            if cand.is_file():
+                return str(cand)
+    return None
 
 
 def _preview_path(deck: Path) -> Path:
@@ -85,10 +96,11 @@ def preview_slide_deck(deck: Path) -> Path:
         with tempfile.TemporaryDirectory(prefix="render-", dir=cache) as pending:
             temp = Path(pending)
             try:
+                kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if sys.platform == "win32" else {}
                 proc = subprocess.run(
                     [office, f"-env:UserInstallation={(temp / 'profile').as_uri()}",
                      "--headless", "--convert-to", "pdf:impress_pdf_Export", "--outdir", pending, str(deck)],
-                    capture_output=True, timeout=60, check=False,
+                    capture_output=True, timeout=60, check=False, **kw,
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise WorkspaceError("PPT 预览转换失败，请下载原件打开", 502) from exc

@@ -3,6 +3,9 @@
 
 .ai-stop-glyph { flex: 0 0 auto; margin-left: 2px; }
 
+/* 忙碌可停：悬停/聚焦转危险色，明示点击即停。 */
+.ai-stoppable:hover, .ai-stoppable:focus-visible { color: var(--v5-danger, #b3261e); }
+
 @keyframes ai-spin { to { transform: rotate(360deg); } }
 
 @media (prefers-reduced-motion: reduce) {

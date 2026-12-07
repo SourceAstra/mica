@@ -419,6 +419,7 @@ def _create_sandbox(
     *,
     real_llm: bool = False,
     source_db: Path | None = None,
+    base_taste_provider: Any = None,
 ) -> dict[str, Any]:
     root.mkdir(parents=True, exist_ok=True)
     ws = WorkspaceStore(root)
@@ -476,7 +477,7 @@ def _create_sandbox(
     sleep_review = SleepReview(ws, usage, review_model, sources, reading_sources, taste=taste)
     sleep_review.open()
     discovery = DiscoveryService(
-        ws, sources, settings, taste_provider=taste.screening_context,
+        ws, sources, settings, taste_provider=base_taste_provider or taste.screening_context,
         sleep_review=sleep_review, profile_provider=profiles.current,
     )
     discovery.open()
@@ -503,9 +504,32 @@ def _create_sandbox(
             (_json({**DEFAULT_WORKER_SETTINGS, "briefing_window_hours": 24}), "sim-ws", _now()),
         )
 
+    if real_llm:
+        import threading as _th
+        _cache_path = _REPO_ROOT / "eval_reports" / ".llm_cache.json"
+        _cache_path.parent.mkdir(parents=True, exist_ok=True)
+        _lock = getattr(_create_sandbox, "_cache_lock", None)
+        if _lock is None:
+            _lock = _th.Lock()
+            _create_sandbox._cache_lock = _lock
+        _orig_invoke = settings.invoke_pool_model
+        def _cached_invoke(*, app: str, messages: list[dict[str, str]], **options: Any) -> dict[str, Any]:
+            key = hashlib.sha256(json.dumps({"app": app, "messages": messages}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            with _lock:
+                cache = json.loads(_cache_path.read_text(encoding="utf-8")) if _cache_path.exists() else {}
+                if key in cache:
+                    return cache[key]
+            res = _orig_invoke(app=app, messages=messages, **options)
+            with _lock:
+                cache = json.loads(_cache_path.read_text(encoding="utf-8")) if _cache_path.exists() else {}
+                cache[key] = res
+                _cache_path.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+            return res
+        settings.invoke_pool_model = _cached_invoke  # type: ignore[method-assign]
+
     return {
         "ws": ws, "taste": taste, "sleep_review": sleep_review, "briefing": briefing,
-        "discovery": discovery, "sources": sources, "feeds": {},
+        "discovery": discovery, "sources": sources, "feeds": {}, "real_llm": real_llm,
     }
 
 
@@ -589,7 +613,7 @@ _APPLIED_LABELS = {
 }
 
 
-def _load_timeline(days: int, seed: int, dataset: Path | None) -> tuple[dict, list[list[SimArticle]], str]:
+def _load_timeline(days: int, seed: int, dataset: Path | None, max_per_day: int = 0) -> tuple[dict, list[list[SimArticle]], str]:
     if dataset:
         raw = dataset.read_bytes()
         payload = json.loads(raw)
@@ -614,6 +638,20 @@ def _load_timeline(days: int, seed: int, dataset: Path | None) -> tuple[dict, li
         if key in identities:
             raise ValueError(f"留出材料重复: {article.url}")
         identities.add(key)
+    if max_per_day > 0:
+        sampled_batches = []
+        for idx, batch in enumerate(batches):
+            if len(batch) <= max_per_day:
+                sampled_batches.append(batch)
+                continue
+            pos = [a for a in batch if a.true_gain > 0]
+            neg = [a for a in batch if a.true_gain == 0]
+            rng_s = random.Random(f"{seed}:sample:{idx}")
+            keep_neg = rng_s.sample(neg, max(0, max_per_day - len(pos)))
+            merged = pos + keep_neg
+            rng_s.shuffle(merged)
+            sampled_batches.append(merged)
+        batches = sampled_batches
     return profile, batches, digest
 
 
@@ -624,6 +662,11 @@ def _review_night(env: dict[str, Any], day: str, feedback_start: str) -> dict[st
         row = db.execute("SELECT result_json FROM sleep_review_runs WHERE day=?", (day,)).fetchone()
     result = json.loads(row[0]) if row else {}
     if result.get("status") not in ("reviewed", "no_evidence"):
+        if env.get("real_llm"):
+            print(f"  ⚠️ {day} 睡梦返回 {result.get('status')}，已容错跳过不中断评测", flush=True)
+            return {"status": result.get("status") or "error", "articles": result.get("articles", 0),
+                    "requests": result.get("requests", 0), "taste_revision": before["revision"],
+                    "applied": [], "verified_contributions": 0}
         raise RuntimeError(f"{day} 睡梦未完成: {result.get('status') or '缺少回执'}")
     after = env["taste"].current()
     if after["revision"] != result.get("taste_revision"):
@@ -773,12 +816,13 @@ def run_simulation(
     output: Path | None = None,
     real_llm: bool = False,
     source_db: Path | None = None,
+    max_per_day: int = 0,
 ) -> None:
     if noise_rate is None:
         noise_rate = 0.0 if dataset else 0.1
     if days < 1 or not 0 <= noise_rate <= 1:
         raise ValueError("days 必须为正数，noise 必须在 [0, 1] 内")
-    profile, batches, dataset_digest = _load_timeline(days, seed, dataset)
+    profile, batches, dataset_digest = _load_timeline(days, seed, dataset, max_per_day=max_per_day)
     mode = "真实标注数据" if dataset else "合成难例"
     engine = "真实大模型 (Real LLM)" if real_llm else "离线规则桩 (Stub)"
     drift_day = len(batches) // 2 + 1
@@ -788,10 +832,13 @@ def run_simulation(
     now = datetime.combine(start_date, time(8), tzinfo=timezone.utc)
     daily, all_gains = [], {}
     with workspace_clock(lambda: now), tempfile.TemporaryDirectory(prefix="mica_sim_") as tmp:
-        envs = {
-            arm: _create_sandbox(Path(tmp) / arm, profile, real_llm=real_llm, source_db=source_db)
-            for arm in ("base", "rt", "sleep")
-        }
+        base_env = _create_sandbox(Path(tmp) / "base", profile, real_llm=real_llm, source_db=source_db)
+        rt_env = _create_sandbox(
+            Path(tmp) / "rt", profile, real_llm=real_llm, source_db=source_db,
+            base_taste_provider=None,
+        )
+        sleep_env = _create_sandbox(Path(tmp) / "sleep", profile, real_llm=real_llm, source_db=source_db)
+        envs = {"base": base_env, "rt": rt_env, "sleep": sleep_env}
         for offset, articles in enumerate(batches):
             morning = datetime.combine(start_date + timedelta(days=offset), time(8), tzinfo=timezone.utc)
             now = morning
@@ -858,6 +905,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, help="保存详细回放结果 JSON")
     parser.add_argument("--real-llm", action="store_true", help="关闭离线假桩，调用线上真实大模型跑初筛与睡梦巩固")
     parser.add_argument("--source-db", type=Path, default=None, help="配合 --real-llm 使用，指定线上 runtime.sqlite 路径以读取模型配置")
+    parser.add_argument("--max-per-day", type=int, default=0, help="单日最大候选数（保留全部好文，负例按固定种子抽样，0=不限制）")
     args = parser.parse_args()
     run_simulation(
         days=args.days,
@@ -868,4 +916,5 @@ if __name__ == "__main__":
         output=args.output,
         real_llm=args.real_llm,
         source_db=args.source_db,
+        max_per_day=args.max_per_day,
     )

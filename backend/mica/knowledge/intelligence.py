@@ -34,7 +34,6 @@ _UNIVERSAL_NOISE_PATTERNS = tuple(
     re.compile(pat, re.I)
     for pat in (
         r"\bstock\s+price\b",
-        r"\bearnings\s+call\b",
         r"\bdividend\b",
         r"\bmarketplace\s+billing\b",
         r"\bwebinar\b",
@@ -54,6 +53,17 @@ _UNIVERSAL_NOISE_PATTERNS = tuple(
         r"新品促销",
     )
 )
+_EARNINGS_CALL = re.compile(r"\bearnings\s+call\b", re.I)
+_EARNINGS_TRANSCRIPT = re.compile(r"\b(?:transcript|q[1-4]|fy\d{2,4}|webcast|earnings\s+release|financial\s+results)\b", re.I)
+_TERM_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "cpo": ("co-packaged optics", "co packaged optics"),
+    "lpo": ("linear pluggable optics",),
+    "serdes": ("serializer/deserializer",),
+    "rdma": ("remote direct memory access",),
+    "kv cache": ("key-value cache",),
+    "llm": ("large language model",),
+    "rag": ("retrieval-augmented generation",),
+}
 _STOP_BRANCH_WORDS = frozenset({
     "the", "and", "for", "with", "from", "into", "that", "this", "over", "under", "via",
     "与", "的", "及", "中", "和", "面向", "基于", "时代", "之争", "与可", "基础", "经典",
@@ -167,6 +177,9 @@ def _extract_positive_terms(high_kws: list[str], taste_context: dict[str, Any] |
                 low = tok.casefold()
                 if low not in _STOP_BRANCH_WORDS and len(low) >= 2:
                     terms[tok] = None
+    for term in list(terms):
+        for syn in _TERM_SYNONYMS.get(term.casefold(), ()):
+            terms.setdefault(syn, None)
     return list(terms.keys())
 
 
@@ -427,6 +440,7 @@ def l1_can_reopen(reason: str) -> bool:
     return reason == PROFILE_EXCLUDED_REASON or reason.startswith((
         TASTE_SUPPRESSION_REASON + " · ", LEGACY_TASTE_FILTER_PREFIX,
         "命中排除词「", "未命中活跃专题或核心关注词",
+        "命中通用营销/招聘/公告噪音「earnings call」",
     ))
 
 
@@ -502,9 +516,22 @@ def evaluate_l1_noise(
     suppression = taste_suppression(row, taste_context)
     if suppression:
         return suppression, fit
+    scoped_taste = {
+        **taste_context,
+        "branches": [branch for branch in (taste_context.get("branches") or [])
+                     if domain_key(branch.get("domain")) == domain_key(domain)],
+    }
+    positive_terms = _extract_positive_terms(high_kws, scoped_taste)
+    probe_text = f"{title} {excerpt[:600]}".casefold()
     gen_hit = next((pat.search(head_lower) for pat in _UNIVERSAL_NOISE_PATTERNS if pat.search(head_lower)), None)
     if gen_hit:
         return f"命中通用营销/招聘/公告噪音「{gen_hit.group(0)}」（0-Token 前置降噪）", fit
+    ec_hit = _EARNINGS_CALL.search(head_lower)
+    if ec_hit and (
+        _EARNINGS_TRANSCRIPT.search(title)
+        or not (fit.direction_id or fit.weak_match or any(_match_term(t, probe_text) for t in positive_terms))
+    ):
+        return f"命中通用营销/招聘/公告噪音「{ec_hit.group(0)}」（0-Token 前置降噪）", fit
 
     # L1 闸门 3：可配置正向专题相关性门禁（默认仅对宽泛综合源或用户配置的泛源域名生效）
     url_low = str(url).lower()
@@ -513,14 +540,7 @@ def evaluate_l1_noise(
         or any(pat in url_low for pat in broad_patterns)
     )
     apply_pos_gate = (gate_mode == "all") or (gate_mode == "broad_sources" and is_broad_source)
-    scoped_taste = {
-        **taste_context,
-        "branches": [branch for branch in (taste_context.get("branches") or [])
-                     if domain_key(branch.get("domain")) == domain_key(domain)],
-    }
-    positive_terms = _extract_positive_terms(high_kws, scoped_taste)
     if apply_pos_gate and not (fit.direction_id or fit.weak_match) and len(positive_terms) >= 4:
-        probe_text = f"{title} {excerpt[:600]}".casefold()
         domain_tokens = [
             t for t in re.findall(r"[a-zA-Z0-9]{2,}|[\u4e00-\u9fff]{2,6}", str(domain))
             if t.casefold() not in _STOP_BRANCH_WORDS
@@ -647,11 +667,14 @@ def preprocess_batch(
                 direction_id, taste_context.get("domain_depths", {}).get(domain),
             )
             learned_concepts = taste_context.get("learned_concepts", {}).get((domain, direction_id), [])
+            row_keys = row.keys() if hasattr(row, "keys") else ()
+            src_title = str(row["source_title"]).strip() if "source_title" in row_keys and row["source_title"] else ""
             material[index] = {
                 "index": index,
                 "title": title,
                 "excerpt": excerpt[:max_item_chars],
                 "domain": domain,
+                **({"source": src_title} if src_title else {}),
                 **({"matches_confirmed_focus": True} if direction_id else {}),
                 **({"depth_floor": depth_floor} if depth_floor is not None else {}),
                 **({"learned_concepts": learned_concepts} if learned_concepts else {}),
@@ -666,13 +689,8 @@ def preprocess_batch(
 
     taste_block = ""
     if taste_context:
-        branch_names = [
-            f"{b['name']}({b['domain']})" for b in (taste_context.get("branches") or [])[:10]
-        ]
         taste_block = (
-            f"\n用户动态认知画像与活跃专题（脱敏公开偏好，请严格对齐）：\n"
-            f"- 活跃跟踪专题清单：{'；'.join(branch_names) or '暂未指定'}\n"
-            f"- 关注主题与深度底线(1-4)：{_json(taste_context.get('topics', []))}\n"
+            f"\n用户动态认知画像与跨领域通用准则（脱敏公开偏好，各条目的活跃专题请严格以对应 domain 的配置为准，勿用其他领域专题否决本域）：\n"
             f"- 明确偏好技术概念：{'、'.join(taste_context.get('preferred_concepts', [])) or '无'}\n"
             f"- 优先保留准则：{'；'.join(taste_context.get('prefer_rules', [])) or '包含实测数据、边界或源码变更'}\n"
             f"- 自动降噪准则：{'；'.join(taste_context.get('suppress_rules', [])) or '无数据科普与常规构建流水线'}\n"
@@ -702,16 +720,31 @@ def preprocess_batch(
         f"{taste_block}"
     )
 
-    guidance = {
-        name: {"筛选口径": (config.get("prompts") or {}).get("digest_filter", ""),
-               "关注词": config.get("high_keywords") or []}
-        for name, config in policies.items()
-    }
+    def _domain_guidance(name: str, config: dict[str, Any]) -> dict[str, Any]:
+        dk = domain_key(name)
+        d_topics = [
+            {"name": t["name"], "depth_floor": t["depth_floor"], "affinity": t["affinity"]}
+            for t in (taste_context.get("topics") or [])
+            if domain_key(t.get("domain") or t["name"]) == dk
+        ][:8]
+        topic_text = " ".join(t["name"] for t in d_topics)
+        d_branches = [
+            b["name"] for b in (taste_context.get("branches") or [])
+            if domain_key(b.get("domain")) == dk or (b.get("domain") and f"({b['domain']})" in topic_text)
+        ][:12]
+        return {
+            "筛选口径": (config.get("prompts") or {}).get("digest_filter", ""),
+            "关注词": config.get("high_keywords") or [],
+            "本域活跃专题": d_branches,
+            "本域深度底线": d_topics,
+        }
+
+    guidance = {name: _domain_guidance(name, config) for name, config in policies.items()}
     guidance_chars = {name: len(_json({name: config})) for name, config in guidance.items()}
 
     def shard_system(shard: dict[int, dict[str, Any]]) -> str:
         scopes = {name: guidance[name] for name in dict.fromkeys(row["domain"] for row in shard.values())}
-        return system + "\n按每条记录的 domain 读取对应口径。\n" + _json(scopes)
+        return system + "\n按每条记录的 domain 读取对应口径与本域活跃专题。\n" + _json(scopes)
 
     # 多 Worker 并发 + 装箱边界：按配置 workers 并发，同时受单批输入字符预算约束，防止超长摘要挤爆上下文。
     try:
@@ -725,7 +758,7 @@ def preprocess_batch(
     if model_uid or not pooled_screening or screening_cfg.get("strategy", "pool") != "pool":
         workers = 1
     workers = max(1, min(workers, 8, len(material)))
-    items = list(material.items())
+    items = sorted(material.items(), key=lambda kv: (kv[1]["domain"], kv[0]))
     target_size = max(1, -(-len(items) // workers))
     char_budget = max(4000, max_input_tokens * 2)
     shards: list[dict[int, dict[str, Any]]] = []

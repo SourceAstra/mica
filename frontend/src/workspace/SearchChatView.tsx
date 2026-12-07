@@ -12,13 +12,13 @@ import {
   Plus,
   Search,
   Sparkles,
-  Square,
   Trash2,
   X,
 } from "lucide-react";
 import { api, date, message } from "./api";
 import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
 import type { AiOperation } from "./aiOperation";
+import { StopGlyph } from "./AiStopButton";
 import { MarkdownView } from "./MarkdownView";
 import { modelChoiceLabel } from "./modelPool";
 import { MicaLogoMark } from "./ui";
@@ -420,12 +420,12 @@ export function SearchChatView({
         {sending ? (
           <button
             type="button"
-            className="v5-chat-send"
+            className="v5-chat-send stop"
             onClick={() => stopAiOperation(askOp.current)}
             aria-label="停止生成"
             title="正在生成，点击停止"
           >
-            <Square size={14} aria-hidden="true" />
+            <StopGlyph size={14} />
           </button>
         ) : (
           <button

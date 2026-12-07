@@ -12,7 +12,7 @@ type NotebookLMStep = {
 };
 
 type NotebookLMConnection = {
-  status: "ok" | "cli_missing" | "not_logged_in" | "timeout" | "error";
+  status: "ok" | "cli_missing" | "cli_incompatible" | "not_logged_in" | "timeout" | "error";
   cli_found: boolean;
   cli_path: string;
   cli_version: string;
@@ -24,6 +24,10 @@ type NotebookLMConnection = {
   auth_source: string;
   profile: string;
   hint: string;
+  system_browser?: string;
+  can_auto_install?: boolean;
+  can_install_browser?: boolean;
+  can_launch_login?: boolean;
   steps: NotebookLMStep[];
 };
 import { ChannelsSettings } from "../channels/ChannelsSettings";
@@ -111,10 +115,11 @@ export function SettingsView({
   const [busy, setBusy] = useState(false);
   const [loadedOtherTabs, setLoadedOtherTabs] = useState(false);
 
-  // 自治模式
+  // 自治与隐私控制
   const [autonomyMode, setAutonomyMode] = useState<"auto_default" | "manual_strict">(
     "auto_default",
   );
+  const [forbidLocalExternal, setForbidLocalExternal] = useState(false);
   const [autoLogs, setAutoLogs] = useState<
     { id: string; summary: string; undone: boolean; created_at: string }[]
   >([]);
@@ -143,18 +148,35 @@ export function SettingsView({
   } | null>(null);
   const [backups, setBackups] = useState<{ name: string; size_bytes: number }[]>([]);
   // 创作台专属设置：演讲 PPT（NotebookLM）与微信公众号
-  const [pptCfg, setPptCfg] = useState<{ enabled: boolean; format: string; style: string; prompt: string; auto_delete_notebook: boolean }>({ enabled: false, format: "pptx", style: "detailed", prompt: "", auto_delete_notebook: true });
+  const [pptCfg, setPptCfg] = useState<{ enabled: boolean; format: string; style: string; prompt: string; auto_delete_notebook: boolean; cli_path: string }>({ enabled: false, format: "pptx", style: "detailed", prompt: "", auto_delete_notebook: true, cli_path: "" });
   const [creatorProfile, setCreatorProfile] = useState<{ enabled: boolean; identity: string; voice: string; daily_ideas: { max_items: number } } | null>(null);
   const [pptCliOk, setPptCliOk] = useState(false);
+  const [libreofficeOk, setLibreofficeOk] = useState(true);
   // NotebookLM 连接状态（独立于 loadAll，避免 CLI 检测拖慢整页）
   const [nbConn, setNbConn] = useState<NotebookLMConnection | null>(null);
   const [nbChecking, setNbChecking] = useState(false);
+  const [nbActing, setNbActing] = useState<"" | "cli" | "browser" | "all" | "login">("");
   const checkNotebookLM = () => {
     setNbChecking(true);
     api<NotebookLMConnection>("/settings/notebooklm/connection", { timeoutMs: 90000 })
       .then(setNbConn)
       .catch((e) => setNbConn({ status: "error", cli_found: false, cli_path: "", cli_version: "", browser_ready: false, browser_hint: "", logged_in: false, account: "", cookie_expires_at: "", auth_source: "", profile: "", hint: message(e), steps: [] }))
       .finally(() => setNbChecking(false));
+  };
+  const runNotebookLMSetup = async (mode: "cli" | "browser" | "all" | "login") => {
+    setNbActing(mode);
+    setError("");
+    try {
+      const path = mode === "login" ? "/settings/notebooklm/login" : "/settings/notebooklm/install";
+      const payload = mode === "login" ? { browser_ready: Boolean(nbConn?.browser_ready) } : { step: mode };
+      const res = await api<{ message: string }>(path, { method: "POST", body: JSON.stringify(payload), timeoutMs: mode === "login" ? 30000 : 360000 });
+      setNotice(res.message);
+      if (mode !== "login") checkNotebookLM();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setNbActing("");
+    }
   };
   const [studioBusy, setStudioBusy] = useState(false);
   const [backupBusy, setBackupBusy] = useState(false);
@@ -163,20 +185,21 @@ export function SettingsView({
   const loadAll = () => {
     setError("");
     Promise.all([
-      api<{ value: { mode: "auto_default" | "manual_strict" } }>("/autonomy"),
+      api<{ value: { mode: "auto_default" | "manual_strict"; forbid_local_external?: boolean } }>("/autonomy"),
       api<{ logs: typeof autoLogs }>("/autonomy/logs"),
       api<NonNullable<typeof storage>>("/storage/usage"),
-      api<{ ppt: typeof pptCfg; ppt_cli_available: boolean }>("/settings/studio-channels").catch(() => null),
+      api<{ ppt: typeof pptCfg; ppt_cli_available: boolean; libreoffice_available?: boolean }>("/settings/studio-channels").catch(() => null),
       api<NonNullable<typeof wxCfg>>("/settings/wechat").catch(() => null),
       api<{ profile: NonNullable<typeof creatorProfile> }>("/creator/profile").catch(() => null),
       api<{ backups: typeof backups }>("/storage/backups"),
     ])
       .then(([au, al, st, sc, wx, cpr, bk]) => {
         setAutonomyMode(au.value.mode);
+        setForbidLocalExternal(Boolean(au.value.forbid_local_external));
         setAutoLogs(al.logs);
         setStorage(st);
         setBackups(bk.backups);
-        if (sc) { setPptCfg({ ...sc.ppt }); setPptCliOk(Boolean(sc.ppt_cli_available)); }
+        if (sc) { setPptCfg(sc.ppt); setPptCliOk(Boolean(sc.ppt_cli_available)); setLibreofficeOk(sc.libreoffice_available ?? true); }
         if (wx) setWxCfg(wx);
         if (cpr) setCreatorProfile(cpr.profile);
       })
@@ -224,14 +247,15 @@ export function SettingsView({
     }
   };
 
-  const saveAutonomy = async (mode: typeof autonomyMode) => {
+  const saveAutonomy = async (mode: typeof autonomyMode, forbid = forbidLocalExternal) => {
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      await api("/autonomy", { method: "PUT", body: JSON.stringify({ mode }) });
+      await api("/autonomy", { method: "PUT", body: JSON.stringify({ mode, forbid_local_external: forbid }) });
       setAutonomyMode(mode);
-      setNotice("自治模式已保存。");
+      setForbidLocalExternal(forbid);
+      setNotice("全局自治与隐私边界配置已保存。");
     } catch (e) {
       setError(message(e));
     } finally {
@@ -296,7 +320,7 @@ export function SettingsView({
               </div>
               <StatusPill tone={nbConn ? (nbConn.status === "ok" ? "ok" : "warn") : (pptCliOk ? "ok" : "warn")}>
                 {nbConn
-                  ? ({ ok: "已连接", cli_missing: "未安装 CLI", not_logged_in: "未登录", timeout: "检测超时", error: "检测失败" } as Record<string, string>)[nbConn.status]
+                  ? ({ ok: "已连接", cli_missing: "未安装 CLI", cli_incompatible: "CLI 版本不兼容", not_logged_in: "未登录", timeout: "检测超时", error: "检测失败" } as Record<string, string>)[nbConn.status]
                   : pptCliOk ? "CLI 就绪" : "未安装 notebooklm"}
               </StatusPill>
             </div>
@@ -366,6 +390,16 @@ export function SettingsView({
                                 >
                                   复制
                                 </button>
+                                {(st.id === "install_cli" ? nbConn.can_auto_install : st.id === "install_browser" && nbConn.can_install_browser) && (
+                                  <button type="button" className="workspace-primary" style={{ flex: "none", minHeight: 30, padding: "3px 10px", fontSize: 12.5 }} disabled={Boolean(nbActing)} onClick={() => void runNotebookLMSetup(st.id === "install_cli" ? "cli" : "browser")}>
+                                    {nbActing === (st.id === "install_cli" ? "cli" : "browser") ? "安装中…" : "一键安装"}
+                                  </button>
+                                )}
+                                {st.id === "login" && nbConn.cli_found && nbConn.can_launch_login && (
+                                  <button type="button" className="workspace-primary" style={{ flex: "none", minHeight: 30, padding: "3px 10px", fontSize: 12.5 }} disabled={Boolean(nbActing)} onClick={() => void runNotebookLMSetup("login")}>
+                                    {nbActing === "login" ? "正在打开…" : "打开浏览器登录"}
+                                  </button>
+                                )}
                               </div>
                             )}
                             <span className="workspace-note">{st.note}</span>
@@ -385,7 +419,7 @@ export function SettingsView({
                       <li>第 ③ 步会弹出浏览器窗口，默认等待 5 分钟；登录成功后窗口会自动关闭并保存凭据到 <code>~/.notebooklm/</code>，之后自动刷新。</li>
                       <li>已有 Chrome / Edge 的机器可跳过第 ② 步，登录时用 <code>notebooklm login --browser chrome</code>。</li>
                       <li>公司 SSO 要求 Edge 的用 <code>--browser msedge</code>；想换账号用 <code>notebooklm login --fresh</code>。</li>
-                      <li>NotebookLM 没有官方开放 API，本功能依赖 <code>notebooklm-py</code> 逆向的网页接口；若某天失效，<code>pip install -U notebooklm-py</code> 升级通常即可。</li>
+                      <li>Mica 通过 <code>notebooklm-py</code> 调用 NotebookLM。CLI 版本不兼容时，可按向导显示的版本范围升级。</li>
                       <li>不想用可关闭下方「启用生成演讲 PPT」，不影响其他功能。</li>
                     </ul>
                   </details>
@@ -436,6 +470,15 @@ export function SettingsView({
                 placeholder="例如：面向芯片工程师的分享版式；每页一个核心论断+数据支撑；中文输出；控制在 12 页以内"
               />
             </label>
+            <label>
+              notebooklm CLI 路径（可选，留空自动探测本机与独立工具环境）
+              <input value={pptCfg.cli_path} onChange={(e) => setPptCfg((c) => ({ ...c, cli_path: e.target.value }))} placeholder="例如 ~/.notebooklm-venv/bin/notebooklm 或 notebooklm.exe 路径" />
+            </label>
+            {pptCfg.format === "pptx" && !libreofficeOk && (
+              <p className="workspace-note" style={{ margin: 0, color: "#9a6700" }}>
+                提示：未检测到 LibreOffice（soffice），PPTX 可正常生成与下载，但无法在工坊内直接预览幻灯片缩略图；安装 LibreOffice 或切换 PDF 格式即可预览。
+              </p>
+            )}
             <label className="workspace-inlinecheck">
               <input
                 type="checkbox"
@@ -453,12 +496,16 @@ export function SettingsView({
                   setStudioBusy(true);
                   setError("");
                   try {
-                    const saved = await api<{ ppt: typeof pptCfg }>("/settings/studio-channels", {
+                    const saved = await api<{ ppt: typeof pptCfg; ppt_cli_available?: boolean; ppt_cli_error?: string; libreoffice_available?: boolean }>("/settings/studio-channels", {
                       method: "PUT",
                       body: JSON.stringify(pptCfg),
                     });
-                    setPptCfg({ ...saved.ppt });
-                    setNotice("创作台演讲 PPT 配置已保存。");
+                    setPptCfg(saved.ppt);
+                    if (saved.ppt_cli_available !== undefined) setPptCliOk(Boolean(saved.ppt_cli_available));
+                    if (saved.libreoffice_available !== undefined) setLibreofficeOk(Boolean(saved.libreoffice_available));
+                    if (saved.ppt_cli_error) setError(saved.ppt_cli_error);
+                    else setNotice("创作台演讲 PPT 配置已保存。");
+                    checkNotebookLM();
                   } catch (e) {
                     setError(message(e));
                   } finally {
@@ -478,7 +525,7 @@ export function SettingsView({
               <div className="workspace-fill">
                 <h2 style={{ margin: 0 }}>微信公众号</h2>
                 <p className="workspace-note" style={{ margin: "4px 0 0" }}>
-                  创作台「推公众号草稿箱」使用的凭证（仅加密存本机）。
+                  创作台「推公众号草稿箱」使用的凭证（仅存本机 .secrets.json，文件本身不加密）。
                 </p>
               </div>
               {wxCfg?.secret_configured && <StatusPill tone="ok">密钥已配置</StatusPill>}
@@ -490,7 +537,7 @@ export function SettingsView({
               </label>
               <label>
                 AppSecret {wxCfg?.secret_configured ? "（已配置，留空不改）" : ""}
-                <input value={wxSecretInput} onChange={(e) => setWxSecretInput(e.target.value)} placeholder={wxCfg?.secret_configured ? "••••••" : "粘贴 AppSecret"} />
+                <input type="password" value={wxSecretInput} onChange={(e) => setWxSecretInput(e.target.value)} placeholder={wxCfg?.secret_configured ? "••••••" : "粘贴 AppSecret"} />
               </label>
             </div>
             <div className="workspace-two">
@@ -680,6 +727,15 @@ export function SettingsView({
                 </button>
               ))}
             </div>
+            <label className="workspace-inlinecheck" style={{ marginTop: 10 }}>
+              <input
+                type="checkbox"
+                disabled={busy}
+                checked={forbidLocalExternal}
+                onChange={(e) => void saveAutonomy(autonomyMode, e.target.checked)}
+              />
+              绝对禁止外发 local_only 本地私有资料（开启后彻底拦截非私有边界模型与 NotebookLM，不允许单次确认放行）
+            </label>
           </section>
 
           <section className="settings-panel workspace-form">

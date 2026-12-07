@@ -100,6 +100,23 @@ class KnowledgeStore:
         meta.setdefault("trust_tier", "human_verified")
         return {**meta, "seq": row["seq"]}
 
+    def rename_title(self, page_id: str, title: str) -> dict[str, Any]:
+        title = title.strip()
+        if not title or len(title) > 500:
+            raise WorkspaceError("标题须为1至500字符", 422)
+        with self.workspace.connection(write=True) as db:
+            row = self._current(db, page_id)
+            meta = json.loads(row["metadata"])
+            meta["title"] = title
+            meta["updated_at"] = _now()
+            db.execute("UPDATE knowledge_revisions SET metadata=? WHERE revision_id=?", (_json(meta), row["revision_id"]))
+        if meta.get("source_item_id"):
+            try:
+                self.workspace.rename_item_title(meta["source_item_id"], title)
+            except WorkspaceError:
+                pass
+        return {"entry": meta}
+
     def _read_entry(self, row: Any) -> dict[str, Any]:
         entry = self._entry(row)
         try:

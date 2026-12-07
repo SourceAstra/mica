@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
-import { ArrowRight, CheckCircle2, Clock3, Cpu, Rss, Square } from "lucide-react";
+import { ArrowRight, CheckCircle2, Clock3, Cpu, Rss } from "lucide-react";
+import { StopGlyph } from "./AiStopButton";
 import type { DiscoveryDirection } from "./DiscoveryProfileEditor";
 import { HelpView } from "./HelpView";
 import { OnboardingIdentity } from "./OnboardingIdentity";
@@ -1075,7 +1076,7 @@ export function WorkspaceEntry({
           {/* 表单在 AI 提取期间整体禁用，「停止」放在表单外的页脚 */}
           {extracting && (
             <button type="button" onClick={() => stopAiOperation(aiOp.current)}>
-              <Square size={13} aria-hidden="true" /> 停止 AI 提取
+              <StopGlyph size={13} /> 停止 AI 提取
             </button>
           )}
           {snapshot?.draft && <span>草案已保存在本机</span>}

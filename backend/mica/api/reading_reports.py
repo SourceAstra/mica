@@ -97,6 +97,11 @@ async def reading_report(request: Request) -> JSONResponse:
 
     body = await _object_body(request)
     model_uid = _field(body, "model_uid")
+    has_external = bool(await run_in_threadpool(
+        lambda: state.reading_sources.external_report(target_type, target_id)["external_report"]
+    ))
+    if has_external:
+        raise WorkspaceError("已保存伴读结果，不可再次伴读", 409)
     candidate_revision = None
     if target_type == "candidate":
         candidate = await run_in_threadpool(state.reading_sources.candidate, target_id)
@@ -361,6 +366,8 @@ async def reading_external_report(request: Request) -> JSONResponse:
     target_id = request.path_params["target_id"]
     body = await _object_body(request)
     markdown = None if request.method == "DELETE" else _field(body, "markdown")
+    if await run_in_threadpool(state.reading_sources.has_saved_reading, target_type, target_id):
+        raise WorkspaceError("已保存伴读结果，不可再次伴读或删除", 409)
     result = await run_in_threadpool(
         state.reading_sources.save_external_report, target_type, target_id,
         revision=_field(body, "revision"), markdown=markdown,
@@ -422,28 +429,40 @@ def _cached_report_concepts(state: Any, target_type: str, target_id: str) -> lis
     return None
 
 
+_POSITIVE_SIGNAL_VERDICTS = frozenset({
+    "high_value", "useful", "verify_l3", "cited_in_output", "kept_to_vault", "deep_intel_keep", "wechat_pushed",
+})
+
+
+def _maybe_promote(state: Any, target_type: str, target_id: str, result: dict[str, Any]) -> dict[str, Any]:
+    briefing = getattr(state, "briefing", None)
+    if briefing is not None and target_type == "candidate" and result.get("verdict") in _POSITIVE_SIGNAL_VERDICTS:
+        if pid := briefing.promote_candidate_to_signal(target_id):
+            result["promoted_cluster_id"] = pid
+    return result
+
+
 async def evaluate_reading(request: Request) -> JSONResponse:
     state = request.app.state
-    target_type = request.path_params["target_type"]
-    target_id = request.path_params["target_id"]
+    target_type, target_id = request.path_params["target_type"], request.path_params["target_id"]
     body = await _object_body(request)
 
     def _rate() -> dict[str, Any]:
-        return state.taste.rate_article(
-            target_type, target_id,
-            verdict=_field(body, "verdict") or _field(body, "rating"), reason=_field(body, "reason"),
-            concepts=_cached_report_concepts(state, target_type, target_id),
-        )
+        return _maybe_promote(state, target_type, target_id, state.taste.rate_article(
+            target_type, target_id, verdict=_field(body, "verdict") or _field(body, "rating"),
+            reason=_field(body, "reason"), concepts=_cached_report_concepts(state, target_type, target_id),
+        ))
 
     return JSONResponse(await run_in_threadpool(_rate))
 
 
 async def restore_reading(request: Request) -> JSONResponse:
+    state = request.app.state
+    target_type, target_id = request.path_params["target_type"], request.path_params["target_id"]
     await _object_body(request)
-    result = await run_in_threadpool(
-        request.app.state.taste.restore_article, request.path_params["target_type"], request.path_params["target_id"],
-    )
-    return JSONResponse(result)
+    return JSONResponse(await run_in_threadpool(
+        lambda: _maybe_promote(state, target_type, target_id, state.taste.restore_article(target_type, target_id)),
+    ))
 
 
 async def reading_prepare(request: Request) -> JSONResponse:
@@ -501,7 +520,11 @@ async def reading_stream(request: Request) -> StreamingResponse:
     target_id = request.path_params["target_id"]
     body = await _object_body(request)
     model_uid = _field(body, "model_uid")
-    force = body.get("force") is True
+    if await run_in_threadpool(
+        lambda: state.reading_sources.external_report(target_type, target_id)["external_report"] is not None
+    ):
+        raise WorkspaceError("已保存伴读结果，不可再次伴读", 409)
+    force = False
     on_read = None
     if target_type == "candidate":
         candidate = await run_in_threadpool(state.reading_sources.candidate, target_id)

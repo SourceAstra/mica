@@ -15,7 +15,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { api, date, kinds, message } from "./api";
+import { ApiError, api, date, kinds, message } from "./api";
 import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
 import type { AiOperation } from "./aiOperation";
 import { AiStopButton } from "./AiStopButton";
@@ -27,7 +27,7 @@ import type {
   StudioIdea,
   VaultTopicCluster,
 } from "./types";
-import { Card, Empty, Modal, StatusPill, Tabs, WorkspacePageHeader } from "./ui";
+import { Card, Empty, LocalBadge, Modal, StatusPill, Tabs, WorkspacePageHeader } from "./ui";
 
 const CHANNEL_LABELS: Record<string, string> = {
   wechat_official_account: "微信公众号",
@@ -95,6 +95,7 @@ export function StudioView({
   const [outputStage, setOutputStage] = useState<OutputStageFilter>("all");
   const [manualIdeaOpen, setManualIdeaOpen] = useState(false);
   const [variantWxBusy, setVariantWxBusy] = useState("");
+  const [variantWxRetry, setVariantWxRetry] = useState<{ id: string; token: string } | null>(null);
   const [outputs, setOutputs] = useState<Output[]>([]);
   const [todayData, setTodayData] = useState<{
     local_date: string;
@@ -288,7 +289,7 @@ export function StudioView({
       variants.some(
         (v) =>
           v.output_id === o.id &&
-          ["approved", "published_manually", "pushed_to_draft"].includes(v.status),
+          ["published_manually", "pushed_to_draft"].includes(v.status),
       )
     ) {
       return "published";
@@ -1204,6 +1205,7 @@ export function StudioView({
                               ? "空白/极短草稿"
                               : "草稿打磨中"}
                       </span>
+                      {o.has_local_source && <LocalBadge label="含本地资料" />}
                     </div>
                     <div className="v5-output-card-topactions">
                       {openImpactCount > 0 && (
@@ -1372,47 +1374,59 @@ export function StudioView({
                         >
                           人工授权
                         </button>
+                        {v.approval.wechat_app_id && (
+                          <span className="workspace-note">已授权公众号 <code>{v.approval.wechat_app_id}</code></span>
+                        )}
                         {v.channel === "wechat_official_account" && (
                           <button
                             type="button"
                             className="workspace-primary"
                             disabled={variantWxBusy === v.id}
                             onClick={async () => {
+                              const retryToken = variantWxRetry?.id === v.id ? variantWxRetry.token : undefined;
                               setVariantWxBusy(v.id);
+                              setVariantWxRetry(null);
                               setError("");
                               try {
-                                const res = await api<{ draft: { media_id: string } }>(
+                                const res = await api<{ draft: { media_id: string; reused?: boolean; skipped_images?: string[] } }>(
                                   `/studio/variants/${v.id}/push-wechat-draft`,
                                   {
                                     method: "POST",
-                                    body: JSON.stringify({ confirm_public: true }),
+                                    body: JSON.stringify({ confirm_public: true, retry_token: retryToken }),
+                                    timeoutMs: 120000,
                                   },
                                 );
-                                setNotice(`已直接推送至微信公众号草稿箱（media_id: ${res.draft.media_id}）。`);
+                                const skipNote = res.draft.skipped_images?.length ? `；另有 ${res.draft.skipped_images.length} 张插图转传失败已降为占位（${res.draft.skipped_images.join("、")}）` : "";
+                                const outcome = res.draft.reused ? "已取得先前的草稿箱回执" : "已推送至微信公众号草稿箱";
+                                setNotice(`${outcome}（media_id ${res.draft.media_id}）${skipNote}。`);
                                 loadAll();
                               } catch (err) {
+                                const token = err instanceof ApiError && err.code === "wechat_draft_unconfirmed"
+                                  ? err.details?.retry_token : undefined;
+                                if (typeof token === "string") setVariantWxRetry({ id: v.id, token });
                                 setError(message(err));
                               } finally {
                                 setVariantWxBusy("");
                               }
                             }}
                           >
-                            一键推至公众号草稿箱
+                            {variantWxRetry?.id === v.id ? "已核对草稿箱无此稿，重试" : "一键推至公众号草稿箱"}
                           </button>
                         )}
-                        {v.status === "approved" && (
+                        {["approved", "pushed_to_draft"].includes(v.status) && (
                           <button
                             type="button"
                             className="workspace-btn"
                             onClick={async () => {
-                              await api(
-                                `/studio/variants/${v.id}/published-manually`,
-                                {
+                              try {
+                                await api(`/studio/variants/${v.id}/published-manually`, {
                                   method: "POST",
                                   body: JSON.stringify({ note: "已手工粘贴发布" }),
-                                },
-                              );
-                              loadAll();
+                                });
+                                loadAll();
+                              } catch (err) {
+                                setError(message(err));
+                              }
                             }}
                           >
                             标记已手动发布

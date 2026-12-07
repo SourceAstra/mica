@@ -32,6 +32,16 @@ function operationHeader(operation?: string): Record<string, string> {
   return operation ? { "X-Mica-Operation": operation } : {};
 }
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly code?: string,
+    readonly details?: Record<string, unknown>,
+  ) {
+    super(message);
+  }
+}
+
 export async function api<T>(
   path: string,
   // operation：可停止的 AI 调用传操作 id（随 X-Mica-Operation 请求头发给后端），见 aiOperation.ts。
@@ -55,7 +65,7 @@ export async function api<T>(
     });
     const data = await res.json().catch(() => null);
     if (!res.ok || data?.ok === false) {
-      throw new Error(data?.error || `请求失败 (${res.status})`);
+      throw new ApiError(data?.error || `请求失败 (${res.status})`, data?.code, data?.details);
     }
     if (!data || typeof data !== "object" || Array.isArray(data)) {
       throw new Error("服务未返回有效数据");

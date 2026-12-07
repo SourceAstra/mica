@@ -6,7 +6,8 @@ import hashlib
 import json
 import logging
 import re
-from datetime import datetime, timedelta
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -14,7 +15,13 @@ from zoneinfo import ZoneInfo
 from mica.knowledge.discovery_papers import arxiv_id, paper_state
 from mica.knowledge.discovery_preferences import assess_candidate
 from mica.knowledge.domain_policy import policy_for
-from mica.knowledge.intelligence import BRIEF_READY_SQL, SCREENING_FILTERED_SQL
+from mica.knowledge.intelligence import (
+    BRIEF_READY_SQL,
+    IntelligenceBrief,
+    SCREENING_FILTERED_SQL,
+    _fallback_cluster_key,
+    _source_brief,
+)
 from mica.knowledge.intelligence_feed import (
     canonical_signal_url,
     cluster_identity_key,
@@ -1781,6 +1788,70 @@ class BriefingService:
             "reading_candidate_id": row["id"],
             "reading_material_revision": row["material_revision"],
         }
+
+    def promote_candidate_to_signal(
+        self, candidate_id: str, *, kept_item_id: str | None = None,
+        reason: str = "用户已正评或收录智库，自动纳入精选信号",
+    ) -> str | None:
+        """用户正评或收录智库后，立即置为 selected 并写入精选信号池。"""
+        now = _now()
+        with self.workspace.connection(write=True) as db:
+            row = db.execute(
+                f"""SELECT c.*,s.domain,f.brief_json,f.model_uid,f.score_json,{BRIEF_READY_SQL} AS brief_ready
+                    FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id
+                    LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
+                    WHERE c.id=?""", (candidate_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            lang = read_output_language(db)["language"]
+            brief_dict = json.loads(row["brief_json"]) if row["brief_ready"] and row["brief_json"] else asdict(
+                _source_brief(row["title"], row["excerpt"], lang, domain=row["domain"]) or IntelligenceBrief(
+                    row["title"], (row["excerpt"] or row["title"])[:480], "source",
+                    topic=row["domain"], language=lang, why_you=reason[:60],
+                    cluster_key=_fallback_cluster_key(row["title"], row["domain"]),
+                )
+            )
+            cluster_key = str(brief_dict.get("cluster_key") or _fallback_cluster_key(row["title"], row["domain"]))[:64]
+            db.execute(
+                """INSERT INTO discovery_screenings
+                   (candidate_id,decision,reason,model_uid,screened_at,material_revision,brief_json,score_json,cluster_key,taste_revision)
+                   VALUES (?,'selected',?,?,?,?,?,?,?,?)
+                   ON CONFLICT(candidate_id) DO UPDATE SET
+                       decision='selected',reason=excluded.reason,screened_at=excluded.screened_at,material_revision=excluded.material_revision,
+                       brief_json=COALESCE(NULLIF(discovery_screenings.brief_json,''),excluded.brief_json),cluster_key=COALESCE(discovery_screenings.cluster_key,excluded.cluster_key)""",
+                (candidate_id, reason, row["model_uid"] or "", now, row["material_revision"],
+                 _json(brief_dict), row["score_json"], cluster_key, self.taste.current(connection=db)["revision"]),
+            )
+            hit = db.execute(
+                "SELECT sc.id FROM signal_cluster_members m JOIN signal_clusters sc ON sc.id=m.cluster_id WHERE m.candidate_id=? ORDER BY sc.day DESC LIMIT 1",
+                (candidate_id,),
+            ).fetchone()
+            if hit:
+                db.execute("UPDATE signal_clusters SET dismissed=0,kept_item_id=COALESCE(?,kept_item_id),updated_at=? WHERE id=?",
+                           (kept_item_id, now, hit["id"]))
+                return str(hit["id"])
+            zone_name = (self.discovery._policy()["value"].get("timezone") if getattr(self, "discovery", None) else None) or "Asia/Shanghai"
+            try:
+                dt = datetime.fromisoformat(row["seen_at"])
+                cand_day = (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone(ZoneInfo(zone_name)).date().isoformat()
+            except (TypeError, ValueError):
+                cand_day = self._local_day()
+            db.execute(
+                """INSERT INTO signal_clusters(id,cluster_key,day,domain,title,summary,signal_type,why_you,score,tier,kept_item_id,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,6.8,'T1',?,?,?)
+                   ON CONFLICT(day,cluster_key) DO UPDATE SET
+                       dismissed=0,kept_item_id=COALESCE(excluded.kept_item_id,signal_clusters.kept_item_id),updated_at=excluded.updated_at""",
+                (_id(), cluster_key, cand_day, row["domain"], str(brief_dict.get("title") or row["title"]).strip() or row["title"],
+                 str(brief_dict.get("summary") or row["excerpt"] or row["title"]).strip(),
+                 str(brief_dict.get("signal_type") or "trend"), str(brief_dict.get("why_you") or reason).strip(),
+                 kept_item_id, now, now),
+            )
+            cluster_id = str(db.execute("SELECT id FROM signal_clusters WHERE day=? AND cluster_key=?", (cand_day, cluster_key)).fetchone()["id"])
+            has_primary = bool(db.execute("SELECT 1 FROM signal_cluster_members WHERE cluster_id=? AND is_primary=1", (cluster_id,)).fetchone())
+            db.execute("INSERT OR IGNORE INTO signal_cluster_members(cluster_id,candidate_id,is_primary) VALUES (?,?,?)",
+                       (cluster_id, candidate_id, 0 if has_primary else 1))
+        return cluster_id
 
     def draft_from_signal(
         self,

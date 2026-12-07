@@ -1,8 +1,60 @@
+import { useEffect, useId, useState } from "react";
 import type { ReactNode } from "react";
 import { renderToString } from "katex";
 import "katex/dist/katex.min.css";
 
 const HEADING = /^(#{1,6})\s+(.+)$/;
+let mermaidQueue: Promise<unknown> = Promise.resolve();
+
+function renderCodePre(code: string, lang = "", key?: string) {
+  return (
+    <pre key={key} className="md-pre">
+      {lang && <div className="md-pre-lang">{lang}</div>}
+      <code>{code}</code>
+    </pre>
+  );
+}
+
+// 串行初始化与渲染，避免多图并发修改 mermaid 全局主题配置
+function MermaidBlock({ code }: { code: string }) {
+  const id = `mmd-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const [light, setLight] = useState(() => typeof document !== "undefined" && document.body.classList.contains("theme-light"));
+  const [svg, setSvg] = useState("");
+
+  useEffect(() => {
+    const mo = new MutationObserver(() => setLight(document.body.classList.contains("theme-light")));
+    mo.observe(document.body, { attributes: true, attributeFilter: ["class"] });
+    return () => mo.disconnect();
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    const task = mermaidQueue.then(async () => {
+      const { default: mermaid } = await import("mermaid");
+      mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: "strict",
+        suppressErrorRendering: true,
+        theme: light ? "default" : "dark",
+        fontFamily: "inherit",
+      });
+      try {
+        return (await mermaid.render(id, code)).svg;
+      } catch (err) {
+        const quoted = /^\s*(graph|flowchart)\b/i.test(code)
+          ? code.replace(/(\b[A-Za-z0-9_-]+)\[([^\]"\n]*[():/\\>][^\]"\n]*)\]/g, (_, n, l) => `${n}["${l.replace(/"/g, "'")}"]`)
+          : code;
+        if (quoted !== code) return (await mermaid.render(`${id}q`, quoted)).svg;
+        throw err;
+      }
+    });
+    mermaidQueue = task.catch(() => {});
+    task.then((out) => alive && setSvg(out), () => alive && setSvg(""));
+    return () => { alive = false; };
+  }, [code, id, light]);
+
+  return svg ? <div className="md-mermaid" dangerouslySetInnerHTML={{ __html: svg }} /> : renderCodePre(code, "mermaid");
+}
 
 function renderKatexHtml(expr: string, displayMode: boolean): string | null {
   const trimmed = expr.trim();
@@ -475,12 +527,13 @@ export function MarkdownView({
         codeLines.push(lines[i]);
         i++;
       }
-      if (i < lines.length) i++;
+      const closed = i < lines.length;
+      if (closed) i++;
+      const rawCode = codeLines.join("\n");
       blocks.push(
-        <pre key={`b-${bKey++}`} className="md-pre">
-          {lang && <div className="md-pre-lang">{lang}</div>}
-          <code>{codeLines.join("\n")}</code>
-        </pre>,
+        lang.toLowerCase() === "mermaid" && closed
+          ? <MermaidBlock key={`b-${bKey++}`} code={rawCode} />
+          : renderCodePre(rawCode, lang, `b-${bKey++}`),
       );
       continue;
     }
@@ -488,21 +541,13 @@ export function MarkdownView({
     const mathBlk = consumeMathBlock(lines, i);
     if (mathBlk) {
       const html = renderKatexHtml(mathBlk.expr, true);
-      if (html) {
-        blocks.push(
-          <div
-            key={`b-${bKey++}`}
-            className="md-math-block"
-            dangerouslySetInnerHTML={{ __html: html }}
-          />,
-        );
-      } else {
-        blocks.push(
-          <pre key={`b-${bKey++}`} className="md-pre">
-            <code>{mathBlk.expr.trim()}</code>
-          </pre>,
-        );
-      }
+      blocks.push(
+        html ? (
+          <div key={`b-${bKey++}`} className="md-math-block" dangerouslySetInnerHTML={{ __html: html }} />
+        ) : (
+          renderCodePre(mathBlk.expr.trim(), "", `b-${bKey++}`)
+        ),
+      );
       i = mathBlk.endLine;
       continue;
     }

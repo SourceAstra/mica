@@ -28,7 +28,7 @@ import {
   Wand2,
   X,
 } from "lucide-react";
-import { api, date, kinds, message, streamSse } from "./api";
+import { ApiError, api, date, kinds, message, streamSse } from "./api";
 import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
 import type { AiOperation } from "./aiOperation";
 import { AiStopButton } from "./AiStopButton";
@@ -59,7 +59,7 @@ import { StudioActions } from "./StudioActions";
 import { StudioPptPreview } from "./StudioPptPreview";
 import type { PresentationStatus } from "./StudioPptPreview";
 import { VersionCompareView } from "./VersionCompareView";
-import { Empty, Modal, StatusPill } from "./ui";
+import { Empty, FullscreenButton, LocalBadge, Modal, StatusPill, useFullscreen, withLocalConfirm } from "./ui";
 
 type CanvasView =
   | "read"
@@ -243,6 +243,7 @@ export function StudioWorkbench({
 
   const [pptStatus, setPptStatus] = useState<PresentationStatus | null>(null);
   const [pptBusy, setPptBusy] = useState(false);
+  const [fullscreen, setFullscreen] = useFullscreen(active);
   const pptEndpoint = `/outputs/${encodeURIComponent(output.id)}/ppt`;
 
   useEffect(() => {
@@ -254,7 +255,7 @@ export function StudioWorkbench({
       })
       .catch(() => {});
     return () => controller.abort();
-  }, [active, pptEndpoint, settingsVersion]);
+  }, [active, pptEndpoint, settingsVersion, record.revision_id]);
 
   // 已有成品时切到画布的「演讲 PPT」页签阅读，不弹窗
   const showPpt = () => {
@@ -262,29 +263,35 @@ export function StudioWorkbench({
     setMobilePane("canvas");
   };
 
-  const openPpt = async () => {
+  const generatePpt = async (force = false) => {
     if (pptBusy) return;
-    if (pptStatus?.decks.length) {
-      showPpt();
-      return;
-    }
     setPptBusy(true);
     setNotice("");
     setError("");
     const op = newAiOperation();
     pptOp.current = op;
     try {
-      if (!pptStatus) {
+      if (!pptStatus && !force) {
         const status = await api<PresentationStatus>(pptEndpoint);
         setPptStatus(status);
         if (status.decks.length > 0) showPpt();
         return;
       }
-      const res = await api<{ message: string; decks: PresentationStatus["decks"] }>(
-        pptEndpoint,
-        { method: "POST", body: "{}", timeoutMs: 1800000, signal: op.controller.signal, operation: op.operation },
+      if (dirty) {
+        setError("请先保存正文，再生成演讲 PPT。");
+        return;
+      }
+      const { result: res } = await withLocalConfirm((allowLocal) =>
+        api<{ message: string; decks: PresentationStatus["decks"]; stale?: boolean }>(
+          pptEndpoint,
+          {
+            method: "POST",
+            body: JSON.stringify({ force, revision_id: record.revision_id, allow_local: allowLocal }),
+            timeoutMs: 1800000, signal: op.controller.signal, operation: op.operation,
+          },
+        ),
       );
-      setPptStatus({ ...pptStatus, decks: res.decks });
+      setPptStatus((prev) => ({ generation_enabled: prev?.generation_enabled ?? true, decks: res.decks, stale: Boolean(res.stale) }));
       showPpt();
       setNotice(res.message);
     } catch (e) {
@@ -301,6 +308,15 @@ export function StudioWorkbench({
       if (pptOp.current === op) pptOp.current = null;
       setPptBusy(false);
     }
+  };
+
+  const openPpt = async () => {
+    if (pptBusy) return;
+    if (pptStatus?.decks.length) {
+      showPpt();
+      return;
+    }
+    await generatePpt(false);
   };
 
   // 顶栏「更多」下拉（导入/导出/分享/公众号/PPT），点击外部自动收起
@@ -332,7 +348,9 @@ export function StudioWorkbench({
   const [wxUseFirstFig, setWxUseFirstFig] = useState(true);
   const [wxConfirmPublic, setWxConfirmPublic] = useState(false);
   const [wxBusy, setWxBusy] = useState(false);
-  const [wxResult, setWxResult] = useState<{ media_id: string; pushed_at: string } | null>(null);
+  const [wxEditCreds, setWxEditCreds] = useState(false);
+  const [wxStatus, setWxStatus] = useState<{ ok: boolean; text: string; retryToken?: string } | null>(null);
+  const [wxResult, setWxResult] = useState<{ media_id: string; pushed_at: string; reused?: boolean } | null>(null);
 
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const mdImportRef = useRef<HTMLInputElement | null>(null);
@@ -355,7 +373,7 @@ export function StudioWorkbench({
   const hasPpt = Boolean(pptStatus?.decks.length);
   const showPptAction = !pptStatus || hasPpt || pptStatus.generation_enabled;
   const pptActionDisabled = pptBusy || (!hasPpt && Boolean(pptStatus) && (isAiLocked || isAiBusy));
-  const pptActionLabel = hasPpt ? "查看 PPT" : pptStatus ? "生成 PPT" : "检查演讲 PPT";
+  const pptActionLabel = hasPpt ? (pptStatus?.stale ? "查看/更新 PPT" : "查看 PPT") : pptStatus ? "生成 PPT" : "检查演讲 PPT";
   // 审计严格度与定稿范围按文档用途自动判定，与 AI 流水线同一条规则（公众号类 = 对外）
   const outlet = brief?.doc_type === "wechat_article" ? "external" : "internal";
 
@@ -449,6 +467,7 @@ export function StudioWorkbench({
       targetBrief: OutputBrief | null,
       targetBoundRefs: OutputReference[],
       modelUidArg: string,
+      allowLocalOnce = false,
     ) => {
       const outlet: "internal" | "external" =
         targetBrief?.doc_type === "wechat_article" ? "external" : "internal";
@@ -463,26 +482,29 @@ export function StudioWorkbench({
       const op = newAiOperation();
       pipelineOp.current = op;
       try {
-        const auditRes = await api<{
-          audit: {
-            id: string;
-            status: "pass" | "revise" | "block";
-            overall_score?: number | null;
-            scope?: string;
-          };
-        }>(`/outputs/${encodeURIComponent(outputId)}/audit`, {
-          method: "POST",
-          timeoutMs: 120000,
-          signal: op.controller.signal,
-          operation: op.operation,
-          body: JSON.stringify({
-            revision_id: targetOutput.revision_id,
-            outlet,
-            mode: "ai",
-            pinned_context: pinnedContext,
-            model_uid: modelUidArg,
+        const { result: auditRes } = await withLocalConfirm((retryAllow) =>
+          api<{
+            audit: {
+              id: string;
+              status: "pass" | "revise" | "block";
+              overall_score?: number | null;
+              scope?: string;
+            };
+          }>(`/outputs/${encodeURIComponent(outputId)}/audit`, {
+            method: "POST",
+            timeoutMs: 120000,
+            signal: op.controller.signal,
+            operation: op.operation,
+            body: JSON.stringify({
+              revision_id: targetOutput.revision_id,
+              outlet,
+              mode: "ai",
+              pinned_context: pinnedContext,
+              model_uid: modelUidArg,
+              allow_local: allowLocalOnce || retryAllow,
+            }),
           }),
-        });
+        );
         const aud = auditRes.audit;
         setHasAudit(true);
         setAuditStatus(aud.status);
@@ -563,37 +585,41 @@ export function StudioWorkbench({
       let streamed = "";
       let finishedPayload: { output: Output; body: string } | null = null;
       try {
-        await streamSse(`/outputs/${encodeURIComponent(outputId)}/draft/stream`, {
-          model_uid: modelUidArg || targetBrief?.model_uid || "",
-          instructions: targetBrief?.instructions || "",
-        }, {
-          signal: controller.signal,
-          operation: op.operation,
-          onEvent: (eventName, data) => {
-            if (eventName === "start") {
-              setAiStreamModel(String(data.model_uid || ""));
-            } else if (eventName === "delta") {
-              streamed += String(data.text || "");
-              setBody(streamed);
-            } else if (eventName === "done") {
-              const outObj = data.output as Output | undefined;
-              const bodyStr = typeof data.body === "string" ? data.body : streamed;
-              if (outObj) {
-                finishedPayload = { output: outObj, body: bodyStr };
-                setRecord(outObj);
-                setTitle(outObj.title);
-                setBody(bodyStr);
-                setDirty(false);
+        const { allowedOnce } = await withLocalConfirm(async (allowLocal) => {
+          streamed = "";
+          await streamSse(`/outputs/${encodeURIComponent(outputId)}/draft/stream`, {
+            model_uid: modelUidArg || targetBrief?.model_uid || "",
+            instructions: targetBrief?.instructions || "",
+            allow_local: allowLocal,
+          }, {
+            signal: controller.signal,
+            operation: op.operation,
+            onEvent: (eventName, data) => {
+              if (eventName === "start") {
+                setAiStreamModel(String(data.model_uid || ""));
+              } else if (eventName === "delta") {
+                streamed += String(data.text || "");
+                setBody(streamed);
+              } else if (eventName === "done") {
+                const outObj = data.output as Output | undefined;
+                const bodyStr = typeof data.body === "string" ? data.body : streamed;
+                if (outObj) {
+                  finishedPayload = { output: outObj, body: bodyStr };
+                  setRecord(outObj);
+                  setTitle(outObj.title);
+                  setBody(bodyStr);
+                  setDirty(false);
+                }
               }
-            }
-          },
+            },
+          });
         });
         if (controller.signal.aborted) return;
         if (finishedPayload) {
           const doneOut = (finishedPayload as { output: Output; body: string }).output;
           await loadOutputBundle();
           updated();
-          await runAuditAndFinalizePipeline(doneOut, targetBrief, targetBoundRefs, modelUidArg);
+          await runAuditAndFinalizePipeline(doneOut, targetBrief, targetBoundRefs, modelUidArg, allowedOnce);
         } else {
           setAiPhase("idle");
         }
@@ -803,11 +829,11 @@ export function StudioWorkbench({
     };
   }, [dirty, onDirtyChange, outputId]);
 
-  const saveDraft = useCallback(async () => {
-    if (!title.trim() || busy) return;
+  const saveDraft = useCallback(async (): Promise<boolean> => {
+    if (!title.trim() || busy) return false;
     if (new TextEncoder().encode(body).byteLength > 2 * 1024 * 1024) {
       setError("正文超过 2 MiB，请精简后保存");
-      return;
+      return false;
     }
     setBusy(true);
     setError("");
@@ -839,12 +865,20 @@ export function StudioWorkbench({
         setToRev(nextRevs[0].revision_id);
       }
       updated();
+      return true;
     } catch (e) {
       setError(message(e));
+      return false;
     } finally {
       setBusy(false);
     }
   }, [body, busy, outputId, record.id, record.revision_id, title, updated]);
+
+  // 人工模式切入 AI 撰稿前先保存未落盘正文为历史版本，直接复用原流式生成流水线。
+  const startAiDraft = async () => {
+    if (dirty && title.trim() && !(await saveDraft())) return;
+    void runAiStreamingPipeline(brief, boundRefs, selectedModelUid);
+  };
 
   useEffect(() => {
     if (!active) return;
@@ -1173,26 +1207,30 @@ export function StudioWorkbench({
       op.controller.abort();
     }, 180000);
     try {
-      const res = await fetch(
-        `/api/v1/outputs/${encodeURIComponent(outputId)}/chat`,
-        {
-          method: "POST",
-          credentials: "same-origin",
-          signal: op.controller.signal,
-          headers: { "Content-Type": "application/json", "X-Mica-Operation": op.operation },
-          body: JSON.stringify({
-            message: text,
-            model_uid: selectedModelUid,
-            mode,
-            selected_excerpt: excerpt,
-            pinned_refs: pinnedRefs.map((p) => ({ target_type: p.target_type, id: p.id })),
-          }),
-        },
-      );
-      const data = await res.json().catch(() => null);
-      if (!res.ok || data?.ok === false) {
-        throw new Error(data?.error || `模型调用失败 (${res.status})`);
-      }
+      const { result: data, allowedOnce } = await withLocalConfirm(async (allowLocal) => {
+        const res = await fetch(
+          `/api/v1/outputs/${encodeURIComponent(outputId)}/chat`,
+          {
+            method: "POST",
+            credentials: "same-origin",
+            signal: op.controller.signal,
+            headers: { "Content-Type": "application/json", "X-Mica-Operation": op.operation },
+            body: JSON.stringify({
+              message: text,
+              model_uid: selectedModelUid,
+              mode,
+              selected_excerpt: excerpt,
+              pinned_refs: pinnedRefs.map((p) => ({ target_type: p.target_type, id: p.id })),
+              allow_local: allowLocal,
+            }),
+          },
+        );
+        const body = await res.json().catch(() => null);
+        if (!res.ok || body?.ok === false) {
+          throw new Error(body?.error || `模型调用失败 (${res.status})`);
+        }
+        return body;
+      });
       setChatMsgs((prev) => [
         ...prev,
         data.user_message,
@@ -1220,6 +1258,7 @@ export function StudioWorkbench({
             loaded.brief,
             loaded.boundRefs,
             loaded.modelUid,
+            allowedOnce,
           );
         }
       }
@@ -1288,7 +1327,7 @@ export function StudioWorkbench({
     wxResult ||
       brief?.wechat_draft?.pushed_at ||
       variants.some((v) =>
-        ["approved", "published_manually", "pushed_to_draft"].includes(v.status),
+        ["published_manually", "pushed_to_draft"].includes(v.status),
       ),
   );
 
@@ -1299,6 +1338,9 @@ export function StudioWorkbench({
     }
     setWxModalOpen(true);
     setWxResult(null);
+    setWxStatus(null);
+    setWxConfirmPublic(false);
+    setWxEditCreds(false);
     setError("");
     const cfg = await api<WeChatMPConfig>("/settings/wechat").catch(() => null);
     if (cfg) {
@@ -1415,13 +1457,14 @@ export function StudioWorkbench({
   };
 
   return (
-    <section className="studio-page" aria-label="创作台工作区">
+    <section className={fullscreen ? "studio-page workspace-fullscreen" : "studio-page"} aria-label="创作台工作区">
       <div className="studio-workbench">
         <header className="studio-topbar">
           <div className="studio-topbar-row">
             <StatusPill tone={authorMode === "ai" ? "ok" : "neutral"}>
               {authorMode === "ai" ? "AI 撰稿" : "人工撰稿"}
             </StatusPill>
+            {(boundRefs.some((r) => r.visibility === "local_only") || record.has_local_source) && <LocalBadge label="含本地资料" />}
             <select
               className="studio-topicselect"
               value={record.id}
@@ -1639,16 +1682,17 @@ export function StudioWorkbench({
                 </button>
               )}
               {(aiPhase === "error" ||
-                (authorMode === "ai" && record.ai_draft_state === "pending" && aiPhase === "idle")) && (
+                (aiPhase === "idle" &&
+                  ((authorMode === "manual" && canvasView !== "stage_publish") ||
+                    (authorMode === "ai" && record.ai_draft_state === "pending")))) && (
                 <button
                   type="button"
-                  className="workspace-primary"
-                  onClick={() =>
-                    void runAiStreamingPipeline(brief, boundRefs, selectedModelUid)
-                  }
+                  className={authorMode === "manual" && body.trim() ? "workspace-btn" : "workspace-primary"}
+                  disabled={busy || chatBusy}
+                  onClick={() => void startAiDraft()}
                 >
                   <RefreshCw size={13} aria-hidden="true" />{" "}
-                  {body.trim() ? "重新撰稿" : "启动 AI 撰稿"}
+                  {body.trim() ? (authorMode === "manual" ? "转为 AI 撰稿" : "重新撰稿") : "启动 AI 撰稿"}
                 </button>
               )}
               {!isAiBusy && isAiLocked && record.ai_draft_state !== "pending" && (
@@ -1764,6 +1808,11 @@ export function StudioWorkbench({
                   {brief.question ? `：${brief.question.slice(0, 14)}${brief.question.length > 14 ? "…" : ""}` : ""}
                 </button>
               )}
+              <FullscreenButton
+                fullscreen={fullscreen}
+                onToggle={() => setFullscreen((v) => !v)}
+                style={brief ? undefined : { marginLeft: "auto" }}
+              />
             </div>
 
             {brief && briefOpen && (
@@ -2034,7 +2083,14 @@ export function StudioWorkbench({
               )}
 
               {canvasView === "ppt" && pptStatus?.decks.length ? (
-                <StudioPptPreview decks={pptStatus.decks} />
+                <StudioPptPreview
+                  key={pptStatus.decks[0].download_url}
+                  decks={pptStatus.decks}
+                  stale={Boolean(pptStatus.stale)}
+                  busy={pptBusy}
+                  canRegenerate={Boolean(pptStatus.generation_enabled) && !isAiLocked && !isAiBusy}
+                  onRegenerate={() => void generatePpt(true)}
+                />
               ) : null}
 
               {(canvasView === "stage_audit" || canvasView === "stage_finalize") && (
@@ -2266,17 +2322,24 @@ export function StudioWorkbench({
                               >
                                 人工授权
                               </button>
-                              {v.status === "approved" && (
+                              {v.approval.wechat_app_id && (
+                                <span className="workspace-note">已授权公众号 <code>{v.approval.wechat_app_id}</code></span>
+                              )}
+                              {["approved", "pushed_to_draft"].includes(v.status) && (
                                 <button
                                   type="button"
                                   className="workspace-primary"
                                   onClick={async () => {
-                                    await api(`/studio/variants/${v.id}/published-manually`, {
-                                      method: "POST",
-                                      body: JSON.stringify({ note: "已在创作区发布" }),
-                                    });
-                                    await loadOutputBundle();
-                                    updated();
+                                    try {
+                                      await api(`/studio/variants/${v.id}/published-manually`, {
+                                        method: "POST",
+                                        body: JSON.stringify({ note: "已在创作区发布" }),
+                                      });
+                                      await loadOutputBundle();
+                                      updated();
+                                    } catch (err) {
+                                      setError(message(err));
+                                    }
                                   }}
                                 >
                                   标记已发布
@@ -2375,7 +2438,7 @@ export function StudioWorkbench({
                               {ref.type === "knowledge_page" ? "L2 知识页" : "原始资料"}
                             </span>
                             {ref.domain && <span>{ref.domain}</span>}
-                            {ref.visibility === "local_only" && <span>仅本机</span>}
+                            {ref.visibility === "local_only" && <LocalBadge />}
                           </div>
                           <b className="studio-refcard-title">{ref.title}</b>
                           {ref.excerpt && (
@@ -2942,9 +3005,45 @@ export function StudioWorkbench({
             <p className="workspace-note" style={{ margin: 0 }}>
               自动将当前文稿转为微信兼容内联排版 HTML，并受 P01 隐私边界保护。
             </p>
-            {(!wxCfg?.app_id || !wxCfg?.secret_configured) && (
+            {wxCfg?.app_id && wxCfg?.secret_configured && (
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 13 }}>
+                <span className="workspace-note" style={{ margin: 0 }}>当前绑定公众号：<code>{wxCfg.app_id}</code></span>
+                <button
+                  type="button"
+                  className="workspace-btn"
+                  disabled={wxBusy}
+                  onClick={async () => {
+                    setWxBusy(true);
+                    setError("");
+                    setWxStatus(null);
+                    try {
+                      const res = await api<{ message: string }>("/settings/wechat/test", { method: "POST", body: "{}" });
+                      setWxStatus({ ok: true, text: res.message });
+                    } catch (err) {
+                      setWxStatus({ ok: false, text: message(err) });
+                    } finally {
+                      setWxBusy(false);
+                    }
+                  }}
+                >
+                  测试连通
+                </button>
+                <button
+                  type="button"
+                  className="workspace-btn"
+                  disabled={wxBusy}
+                  onClick={() => {
+                    if (!wxEditCreds && !wxAppId) setWxAppId(wxCfg.app_id);
+                    setWxEditCreds((v) => !v);
+                  }}
+                >
+                  {wxEditCreds ? "收起凭证编辑" : "修改凭证"}
+                </button>
+              </div>
+            )}
+            {(!wxCfg?.app_id || !wxCfg?.secret_configured || wxEditCreds) && (
               <div className="v5-focus-banner">
-                <span>首次使用需绑定微信公众号凭证（仅加密存本机 .secrets.json）</span>
+                <span>{wxCfg?.secret_configured ? "更新微信公众号凭证（仅存本机 .secrets.json）" : "首次使用需绑定微信公众号凭证（仅存本机 .secrets.json）"}</span>
                 <div className="workspace-two" style={{ marginTop: 8 }}>
                   <label>
                     公众号 AppID
@@ -2952,17 +3051,18 @@ export function StudioWorkbench({
                   </label>
                   <label>
                     AppSecret
-                    <input type="password" value={wxSecret} onChange={(e) => setWxSecret(e.target.value)} placeholder="输入 AppSecret" />
+                    <input type="password" value={wxSecret} onChange={(e) => setWxSecret(e.target.value)} placeholder={wxCfg?.secret_configured ? "留空则保留现有密钥" : "输入 AppSecret"} />
                   </label>
                 </div>
                 <button
                   type="button"
                   className="workspace-btn"
                   style={{ marginTop: 6 }}
-                  disabled={wxBusy || !wxAppId.trim() || !wxSecret.trim()}
+                  disabled={wxBusy || !wxAppId.trim() || (!wxCfg?.secret_configured && !wxSecret.trim())}
                   onClick={async () => {
                     setWxBusy(true);
                     setError("");
+                    setWxStatus(null);
                     try {
                       const saved = await api<WeChatMPConfig>("/settings/wechat", {
                         method: "PUT",
@@ -2975,9 +3075,10 @@ export function StudioWorkbench({
                       });
                       setWxCfg(saved);
                       setWxSecret("");
-                      setNotice("公众号凭证已保存到本机。");
+                      setWxEditCreds(false);
+                      setWxStatus({ ok: true, text: "公众号凭证已保存到本机。" });
                     } catch (err) {
-                      setError(message(err));
+                      setWxStatus({ ok: false, text: message(err) });
                     } finally {
                       setWxBusy(false);
                     }
@@ -3017,7 +3118,12 @@ export function StudioWorkbench({
             </label>
             {wxResult && (
               <p className="workspace-banner" role="status">
-                ✓ 已成功写入微信公众号草稿箱！media_id：{wxResult.media_id}（请到公众号后台「内容与互动 → 草稿箱」核对预览并群发）
+                {wxResult.reused ? "已取得先前的草稿箱回执" : "已写入微信公众号草稿箱"}（media_id {wxResult.media_id}）。请到公众号后台核对预览并发布。
+              </p>
+            )}
+            {wxStatus && (
+              <p className={wxStatus.ok ? "workspace-banner" : "workspace-error"} role={wxStatus.ok ? "status" : "alert"} style={{ margin: 0 }}>
+                {wxStatus.text}
               </p>
             )}
             <div className="workspace-actions" style={{ marginBottom: 0 }}>
@@ -3026,14 +3132,21 @@ export function StudioWorkbench({
                 className="workspace-primary"
                 disabled={wxBusy || !wxConfirmPublic}
                 onClick={async () => {
-                  if (dirty) await saveDraft();
+                  const retryToken = wxStatus?.retryToken;
                   setWxBusy(true);
                   setError("");
+                  setWxStatus(null);
+                  setWxResult(null);
                   try {
-                    const pushed = await api<{ media_id: string; pushed_at: string; wechat_draft?: OutputBrief["wechat_draft"] }>(
+                    if (dirty && !(await saveDraft())) {
+                      setWxStatus({ ok: false, text: "正文保存失败，请先修正错误后重试推送" });
+                      return;
+                    }
+                    const pushed = await api<{ media_id: string; pushed_at: string; reused?: boolean; skipped_images?: string[]; wechat_draft?: OutputBrief["wechat_draft"] }>(
                       `/outputs/${encodeURIComponent(outputId)}/wechat-draft`,
                       {
                         method: "POST",
+                        timeoutMs: 120000,
                         body: JSON.stringify({
                           title,
                           author: wxAuthor,
@@ -3042,10 +3155,14 @@ export function StudioWorkbench({
                           use_first_figure: wxUseFirstFig,
                           confirm_public: wxConfirmPublic,
                           strip_private: true,
+                          retry_token: retryToken,
                         }),
                       },
                     );
                     setWxResult(pushed);
+                    if (pushed.skipped_images?.length) {
+                      setWxStatus({ ok: false, text: `草稿已保存，但有 ${pushed.skipped_images.length} 张正文插图上传失败已降为占位：${pushed.skipped_images.join("、")}` });
+                    }
                     if (pushed.wechat_draft) {
                       setBrief((prev) =>
                         prev ? { ...prev, wechat_draft: pushed.wechat_draft } : prev,
@@ -3053,13 +3170,16 @@ export function StudioWorkbench({
                     }
                     updated();
                   } catch (err) {
-                    setError(message(err));
+                    const token = err instanceof ApiError && err.code === "wechat_draft_unconfirmed"
+                      ? err.details?.retry_token : undefined;
+                    setWxStatus({ ok: false, text: message(err), retryToken: typeof token === "string" ? token : undefined });
                   } finally {
                     setWxBusy(false);
                   }
                 }}
               >
-                <Send size={14} /> {wxBusy ? "正在排版并推送…" : "一键推送到公众号草稿箱"}
+                <Send size={14} />
+                {wxBusy ? "正在推送…" : wxStatus?.retryToken ? "已核对草稿箱无此稿，重试" : "一键推送到公众号草稿箱"}
               </button>
               <button type="button" className="workspace-btn" disabled={wxBusy} onClick={() => setWxModalOpen(false)}>
                 关闭

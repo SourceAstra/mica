@@ -30,6 +30,11 @@ def _public_origin(url: str) -> str:
         return ""
 
 
+def _normalized_origin(url: str) -> str:
+    identifier = arxiv_id(url)
+    return f"https://arxiv.org/abs/{identifier}" if identifier else _public_origin(url)
+
+
 @dataclass(frozen=True)
 class ReadingCandidate:
     id: str
@@ -40,8 +45,7 @@ class ReadingCandidate:
 
     @property
     def origin(self) -> str:
-        identifier = arxiv_id(self.url)
-        return f"https://arxiv.org/abs/{identifier}" if identifier else _public_origin(self.url) or self.url
+        return _normalized_origin(self.url) or self.url
 
     @property
     def excerpt_hash(self) -> str:
@@ -114,21 +118,66 @@ class ReadingSources:
         with self.workspace.connection() as db:
             return self._candidate(db, candidate_id)
 
+    def _shared_external_revision(self, db: sqlite3.Connection, origin: str) -> str | None:
+        if not origin:
+            return None
+        saved = {r["revision"] for r in db.execute("SELECT revision FROM external_reading_reports ORDER BY updated_at DESC").fetchall()}
+        if not saved:
+            return None
+        for row in db.execute("SELECT source_id FROM reading_source_captures WHERE origin=?", (origin,)).fetchall():
+            if (rev := "source:" + row["source_id"]) in saved:
+                return rev
+        for row in db.execute("SELECT id,url,excerpt,material_revision FROM feed_candidates ORDER BY id DESC").fetchall():
+            if _normalized_origin(row["url"]) != origin:
+                continue
+            cand = ReadingCandidate(row["id"], "", row["url"], row["excerpt"].strip(), row["material_revision"])
+            if (rev := self._candidate_default_revision(db, cand)) in saved:
+                return rev
+        for row in db.execute(
+            """SELECT i.id AS id, ir.text_hash AS text_hash, ir.metadata AS metadata
+               FROM items i JOIN item_revisions ir ON ir.revision_id=i.revision_id
+               WHERE json_extract(ir.metadata,'$.visibility')='public_source'
+                 AND COALESCE(json_extract(ir.metadata,'$.status'),'')!='withdrawn'"""
+        ).fetchall():
+            meta = json.loads(row["metadata"])
+            src_sha = meta.get("source_sha256")
+            if not src_sha or _normalized_origin(meta.get("origin_url") or "") != origin:
+                continue
+            linked = db.execute("SELECT external_revision FROM reading_item_external_revisions WHERE item_id=? AND item_source_hash=?", (row["id"], src_sha)).fetchone()
+            item_src = db.execute("SELECT source_id FROM reading_item_sources WHERE item_id=? AND item_source_hash=?", (row["id"], src_sha)).fetchone()
+            cov = "excerpt" if meta.get("origin") in ("signal_snapshot", "feed_metadata") else "full_text"
+            for rev in (
+                linked["external_revision"] if linked else "",
+                f"source:{item_src['source_id']}" if item_src else f"source:{self._identity(src_sha, row['text_hash'], cov, origin)}",
+            ):
+                if rev and rev in saved:
+                    return rev
+        return None
+
+    @staticmethod
+    def _candidate_default_revision(db: sqlite3.Connection, candidate: ReadingCandidate) -> str:
+        paper = db.execute("SELECT source_hash FROM paper_downloads WHERE candidate_id=?", (candidate.id,)).fetchone()
+        if paper and paper["source_hash"]:
+            return "original:" + paper["source_hash"]
+        captured = ReadingSources._captured_by_origin(db, candidate.origin, candidate.excerpt_hash)
+        if captured:
+            return "source:" + captured.id
+        return "candidate:" + hashlib.sha256(
+            _json([candidate.id, candidate.material_revision, candidate.url, candidate.excerpt_hash]).encode()
+        ).hexdigest()
+
     def _external_revision(self, db: sqlite3.Connection, target_type: str, target_id: str) -> str:
         if target_type == "candidate":
             candidate = self._candidate(db, target_id)
-            paper = db.execute("SELECT source_hash FROM paper_downloads WHERE candidate_id=?", (target_id,)).fetchone()
-            if paper and paper["source_hash"]:
-                return "original:" + paper["source_hash"]
-            captured = self._captured(db, candidate)
-            if captured:
-                return "source:" + captured.id
-            # 未提取原文时只认当前候选版本，绝不以 URL 推断报告适用于另一份原文。
-            return "candidate:" + hashlib.sha256(_json([candidate.id, candidate.material_revision, candidate.url, candidate.excerpt_hash]).encode()).hexdigest()
+            default_rev = self._candidate_default_revision(db, candidate)
+            if db.execute("SELECT 1 FROM external_reading_reports WHERE revision=?", (default_rev,)).fetchone():
+                return default_rev
+            return self._shared_external_revision(db, _normalized_origin(candidate.url)) or default_rev
         if target_type not in ("item", "knowledge_page"):
             raise WorkspaceError("伴读目标类型无效", 422)
         source, source_hash = self._item_source(db, target_type, target_id)
         # 已捕获网页沿既有 source 映射复用；PDF 以真实原件哈希跨发现/智库复用。
+        entry: dict[str, Any] = {}
         row = WorkspaceStore._item(db, target_id) if target_type == "item" else None
         if target_type == "knowledge_page":
             entry = KnowledgeStore._entry(KnowledgeStore._current(db, target_id))
@@ -140,9 +189,14 @@ class ReadingSources:
         item_id = target_id if target_type == "item" else entry.get("source_item_id")
         linked = db.execute("""SELECT external_revision FROM reading_item_external_revisions
             WHERE item_id=? AND item_source_hash=?""", (item_id, metadata.get("source_sha256"))).fetchone()
-        if linked:
-            return linked["external_revision"]
-        return "source:" + source.id
+        default_rev = linked["external_revision"] if linked else "source:" + source.id
+        if db.execute("SELECT 1 FROM external_reading_reports WHERE revision=?", (default_rev,)).fetchone():
+            return default_rev
+        if metadata.get("visibility") == "public_source":
+            shared = self._shared_external_revision(db, _normalized_origin(metadata.get("origin_url") or ""))
+            if shared:
+                return shared
+        return default_rev
 
     def external_report(self, target_type: str, target_id: str) -> dict[str, Any]:
         with self.workspace.connection() as db:
@@ -179,11 +233,34 @@ class ReadingSources:
                     (revision, report["markdown"], report["updated_at"]))
         return {"external_report": report}
 
-    def _captured(self, db: sqlite3.Connection, candidate: ReadingCandidate) -> ReadingSource | None:
+    @staticmethod
+    def _captured_by_origin(db: sqlite3.Connection, origin: str, excerpt_hash: str) -> ReadingSource | None:
         row = db.execute("""SELECT r.* FROM reading_source_captures c
             JOIN reading_source_revisions r ON r.id=c.source_id
             WHERE c.origin=? AND c.excerpt_hash IN ('',?) ORDER BY c.excerpt_hash LIMIT 1""",
-            (candidate.origin, candidate.excerpt_hash)).fetchone()
+            (origin, excerpt_hash)).fetchone()
+        return ReadingSources._source_from_row(row, "public_source") if row else None
+
+    def _captured(self, db: sqlite3.Connection, candidate: ReadingCandidate) -> ReadingSource | None:
+        direct = self._captured_by_origin(db, candidate.origin, candidate.excerpt_hash)
+        if direct:
+            return direct
+        # 对称复用同源智库资料已生成的内置伴读原件，避免跨端重复伴读。
+        origin = _normalized_origin(candidate.url)
+        if not origin:
+            return None
+        row = db.execute(
+            """SELECT r.* FROM items i
+               JOIN item_revisions ir ON ir.revision_id=i.revision_id
+               JOIN reading_item_sources l ON l.item_id=i.id
+               JOIN reading_source_revisions r ON r.id=l.source_id
+               JOIN reading_reports rr ON rr.source_id=r.id AND rr.status='ready' AND rr.report_json IS NOT NULL
+               WHERE json_extract(ir.metadata,'$.visibility')='public_source'
+                 AND COALESCE(json_extract(ir.metadata,'$.status'),'')!='withdrawn'
+                 AND r.url=?
+               ORDER BY (r.coverage='full_text') DESC, rr.created_at DESC LIMIT 1""",
+            (origin,),
+        ).fetchone()
         return self._source_from_row(row, "public_source") if row else None
 
     def captured_candidate(self, candidate_id: str) -> ReadingSource | None:
@@ -323,13 +400,21 @@ class ReadingSources:
             WHERE l.item_id=? AND l.item_source_hash=?""", (target_id, source_hash)).fetchone()
         if linked:
             return self._source_from_row(linked, visibility), linked["source_hash"]
+        url = _normalized_origin(item.get("origin_url") or "")
+        if visibility == "public_source" and url:
+            shared = db.execute(
+                """SELECT r.* FROM reading_source_captures c
+                   JOIN reading_source_revisions r ON r.id=c.source_id
+                   JOIN reading_reports rr ON rr.source_id=r.id AND rr.status='ready' AND rr.report_json IS NOT NULL
+                   WHERE c.origin=?
+                   ORDER BY (r.coverage='full_text') DESC, rr.created_at DESC LIMIT 1""",
+                (url,),
+            ).fetchone()
+            if shared:
+                return self._source_from_row(shared, visibility), shared["source_hash"]
         if text_hash == _EMPTY_TEXT:
             raise WorkspaceError("资料暂无可读正文，无法生成精读", 409)
         coverage = "excerpt" if item.get("origin") in ("signal_snapshot", "feed_metadata") else "full_text"
-        url = _public_origin(item.get("origin_url") or "")
-        identifier = arxiv_id(url)
-        if identifier:
-            url = f"https://arxiv.org/abs/{identifier}"
         source = ReadingSource(self._identity(source_hash, text_hash, coverage, url), item["title"],
                                url, coverage, text_hash, visibility)
         existing = db.execute("SELECT * FROM reading_source_revisions WHERE id=?", (source.id,)).fetchone()
@@ -345,3 +430,21 @@ class ReadingSources:
             if register:
                 self._insert(db, source, source_hash)
         return source
+
+    def has_saved_reading(self, target_type: str, target_id: str) -> bool:
+        """检查目标是否已在任意入口保存过外部或内置伴读结果。"""
+        with self.workspace.connection() as db:
+            rev = self._external_revision(db, target_type, target_id)
+            if db.execute("SELECT 1 FROM external_reading_reports WHERE revision=?", (rev,)).fetchone():
+                return True
+            src = (
+                self._captured(db, self._candidate(db, target_id))
+                if target_type == "candidate"
+                else self._item_source(db, target_type, target_id)[0]
+            )
+            if src and db.execute(
+                "SELECT 1 FROM reading_reports WHERE source_id=? AND status='ready' AND report_json IS NOT NULL LIMIT 1",
+                (src.id,),
+            ).fetchone():
+                return True
+        return False

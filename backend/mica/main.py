@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import sys
+import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -68,6 +69,7 @@ LOGGER = logging.getLogger(__name__)
 _LOOPBACK_IPS = frozenset({"127.0.0.1", "::1"})
 _LOOPBACK_HOSTS = _LOOPBACK_IPS | {"localhost"}
 _PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip")
+_TOKEN_ENDPOINTS = (f"{WORKSPACE_API}/delivery/rss/", f"{WORKSPACE_API}/f/")
 
 
 def _resolve_roots() -> tuple[Path, Path]:
@@ -113,6 +115,24 @@ class LocalWorkspaceAccess(BaseHTTPMiddleware):
     async def dispatch(
         self, request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
+        path = request.url.path
+        if not path.startswith("/api/") or request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+            return await self._respond(request, call_next)
+        fields = {"method": request.method, "path": "token_endpoint" if path.startswith(_TOKEN_ENDPOINTS) else path}
+        started = time.monotonic()
+        runlog.log("API", "request", "started", **fields)
+        try:
+            response = await self._respond(request, call_next)
+        except BaseException as exc:
+            runlog.log("API", "request", "failed", **fields, error=type(exc).__name__)
+            raise
+        runlog.log("API", "request", "responded", **fields, status_code=response.status_code,
+                   dur=f"{time.monotonic() - started:.2f}s")
+        return response
+
+    async def _respond(
+        self, request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
         blocked = _local_request_error(request)
         if blocked is not None:
             status_code, error = blocked
@@ -127,10 +147,7 @@ class LocalWorkspaceAccess(BaseHTTPMiddleware):
             is_import = (
                 path == f"{WORKSPACE_API}/library/import" and request.method == "POST"
             )
-            is_token_endpoint = (
-                path.startswith(f"{WORKSPACE_API}/delivery/rss/")
-                or path.startswith(f"{WORKSPACE_API}/f/")
-            )
+            is_token_endpoint = path.startswith(_TOKEN_ENDPOINTS)
             # 停止 AI 操作的取消指令：首次配置向导里也会发起 AI 调用，画像启用前必须能停止。
             is_operation_control = path.startswith(f"{WORKSPACE_API}/operations/")
             is_bootstrap_config = (
@@ -209,7 +226,11 @@ def _boot_banner(app: Starlette, data_root: Path) -> None:
 
 
 async def workspace_error(_request: Request, error: WorkspaceError) -> JSONResponse:
-    return JSONResponse({"ok": False, "error": str(error)}, status_code=error.status)
+    return JSONResponse(
+        {"ok": False, "error": str(error), **({"code": error.code} if error.code else {}),
+         **({"details": error.details} if error.details else {})},
+        status_code=error.status,
+    )
 
 
 async def frontend_unavailable(_request: Request) -> PlainTextResponse:

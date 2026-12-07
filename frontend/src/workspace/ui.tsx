@@ -1,6 +1,43 @@
-import { useEffect, useRef } from "react";
-import type { ReactNode } from "react";
-import { ArrowLeft, Home, Layers, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import type { CSSProperties, ReactNode } from "react";
+import { ArrowLeft, Home, Layers, Lock, Maximize2, Minimize2, X } from "lucide-react";
+
+export function useFullscreen(active = true) {
+  const [fullscreen, setFullscreen] = useState(false);
+  useEffect(() => { if (!active) setFullscreen(false); }, [active]);
+  useEffect(() => {
+    if (!active || !fullscreen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented && !document.querySelector(".workspace-backdrop, .tr-overlay, details[open]")) {
+        e.preventDefault();
+        setFullscreen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [active, fullscreen]);
+  return [fullscreen, setFullscreen] as const;
+}
+
+export function FullscreenButton({
+  fullscreen,
+  onToggle,
+  className = "workspace-btn",
+  style,
+}: {
+  fullscreen: boolean;
+  onToggle: () => void;
+  className?: string;
+  style?: CSSProperties;
+}) {
+  return (
+    <button type="button" className={className} style={style} aria-pressed={fullscreen}
+      title={fullscreen ? "退出全屏 (Esc)" : "全屏模式"} onClick={onToggle}>
+      {fullscreen ? <Minimize2 size={13} aria-hidden="true" /> : <Maximize2 size={13} aria-hidden="true" />}
+      {fullscreen ? " 退出全屏" : " 全屏"}
+    </button>
+  );
+}
 
 export function MicaLogoMark({ size = 28, className }: { size?: number; className?: string }) {
   return (
@@ -175,6 +212,29 @@ export function StatusPill({
   children: ReactNode;
 }) {
   return <span className={`workspace-pill workspace-pill-${tone}`}>{children}</span>;
+}
+
+export function LocalBadge({ label = "仅本地", compact = false }: { label?: string; compact?: boolean }) {
+  return (
+    <span className={`v5-badge local${compact ? " compact" : ""}`} title="仅限本地保存的私有资料/约束，默认不外发给公开渠道或 NotebookLM">
+      <Lock size={compact ? 10 : 12} aria-hidden="true" /> {compact ? "本地" : label}
+    </span>
+  );
+}
+
+export async function withLocalConfirm<T>(
+  run: (allowLocal: boolean) => Promise<T>,
+): Promise<{ result: T; allowedOnce: boolean }> {
+  try {
+    return { result: await run(false), allowedOnce: false };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e || "");
+    if (!msg.startsWith("P01 隐私拦截：")) throw e;
+    if (!window.confirm(`${msg}\n\n是否【仅本次】允许外发相关 local_only 本地资料？（不保存为全局设置）`)) {
+      throw e;
+    }
+    return { result: await run(true), allowedOnce: true };
+  }
 }
 
 export function Modal({

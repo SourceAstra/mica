@@ -57,7 +57,7 @@
 
 .discovery-header-actions .radar-day-picker { margin-inline-start: 4px; }
 
-/* 微缩漏斗条（默认态）：一行四枚层级 chip + 按需展开 */
+/* 微缩流水线条（默认态）：一行四枚层级 chip + 按需展开 */
 .radar-funnel-strip { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 8px; border: 1px solid var(--v5-line); border-radius: 11px; background: var(--v5-field); }
 
 .radar-strip-cell { display: inline-flex; align-items: center; gap: 6px; min-width: 0px; }
@@ -92,8 +92,8 @@
 
 .radar-strip-analyze:hover, .radar-strip-analyze:focus-visible { border-style: solid; border-color: var(--v5-mica); color: var(--v5-strong); }
 
-/* 萃取进行中按钮变成停止控件：保持可点击，边框转实线提示状态变化。 */
-.radar-strip-analyze.ai-stoppable { border-style: solid; opacity: 0.9; }
+/* 萃取进行中按钮变成停止控件：保持可点击，边框转实线+柔和底色提示状态变化。 */
+.radar-strip-analyze.ai-stoppable { border-style: solid; background: var(--v5-mica-soft); }
 
 .radar-funnel-toggle { display: inline-flex; align-items: center; gap: 3px; margin-left: auto; padding: 4px 10px; border: none; border-radius: 8px; background: transparent; color: var(--v5-muted); font-size: 12px; cursor: pointer; transition: color 0.15s, background 0.15s; }
 
@@ -120,7 +120,7 @@
 .radar-funnel-collect.busy { cursor: progress; opacity: 0.75; }
 
 /* 萃取进行中：同一个控件变成停止按钮（「重新采集」进行中仍不可点） */
-.radar-funnel-collect.busy.stoppable { cursor: pointer; border-style: solid; opacity: 0.9; }
+.radar-funnel-collect.busy.stoppable { cursor: pointer; border-style: solid; background: var(--v5-mica-soft); opacity: 1; }
 
 .radar-funnel-badge { font-size: 11px; font-weight: 600; color: var(--v5-mica-strong); }
 
@@ -142,7 +142,7 @@
 
 .radar-stream-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 14px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--v5-line); background: var(--v5-surface); }
 
-.radar-stream-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex: 1 1 420px; justify-content: flex-end; }
+.radar-stream-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex: 0 1 auto; justify-content: flex-end; }
 
 .radar-stream-search { display: flex; align-items: center; gap: 2px; flex: 1 1 180px; max-width: 260px; min-width: 0px; border: 1px solid var(--v5-line); border-radius: 8px; background: var(--v5-field); padding-inline: 8px 4px; }
 
@@ -191,10 +191,6 @@
 @keyframes radar-spin { 
   100% { transform: rotate(360deg); }
 }
-
-.radar-unprocessed-banner { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 14px; padding: 11px 14px; border-radius: 11px; border: 1px solid var(--v5-info-border); background: var(--v5-info-bg); color: var(--v5-text); font-size: 12.5px; }
-
-.radar-unprocessed-banner strong { color: var(--v5-info); }
 
 .radar-day-divider-count { font-size: 11px; color: var(--v5-muted); white-space: nowrap; }
 

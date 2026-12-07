@@ -1,7 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent } from "react";
 import {
   ArrowLeft,
   BookOpen,
+  Check,
+  ChevronDown,
+  ChevronRight,
   Download,
   Ellipsis,
   ExternalLink,
@@ -11,6 +15,7 @@ import {
   GitCompare,
   Layers,
   ListTree,
+  MoreVertical,
   PanelLeftClose,
   PanelLeftOpen,
   PenLine,
@@ -27,7 +32,7 @@ import { MarkdownView } from "./MarkdownView";
 import { buildThemeSynthesis, RelatedDocsPanel, type ThemeSynthesisPayload } from "./RelatedDocsPanel";
 import { TechnicalReadingAction } from "./TechnicalReading";
 import { TopicTagsModal } from "./TopicTagsModal";
-import { Modal } from "./ui";
+import { FullscreenButton, LocalBadge, Modal, useFullscreen } from "./ui";
 import type {
   ColumnSubtopic,
   Item,
@@ -146,6 +151,16 @@ export function ColumnWorkbench({
   const [deleteTarget, setDeleteTarget] = useState<ColumnEntry | null>(null);
   const [deleteSourceAlso, setDeleteSourceAlso] = useState(true);
   const [deletingKey, setDeletingKey] = useState("");
+  const [itemMenu, setItemMenu] = useState<{ entry: ColumnEntry; top?: number; bottom?: number; left: number } | null>(null);
+  const [listDialog, setListDialog] = useState<
+    | { kind: "create_group" }
+    | { kind: "rename_group"; id: string; name: string }
+    | { kind: "delete_group"; id: string; name: string }
+    | { kind: "rename_item"; entry: ColumnEntry }
+    | null
+  >(null);
+  const [dialogInput, setDialogInput] = useState("");
+  const [readerFullscreen, setReaderFullscreen] = useFullscreen();
 
   const detailAbort = useRef<AbortController | null>(null);
 
@@ -376,52 +391,18 @@ export function ColumnWorkbench({
     if (g) setItemGroups(g.groups || []);
   };
 
-  const createGroup = async () => {
-    const name = window.prompt("新分组名称：")?.trim();
-    if (!name) return;
-    setGroupBusy(true);
-    try {
-      await api("/library/item-groups", { method: "POST", body: JSON.stringify({ name }) });
-      await reloadGroups();
-    } catch (e) {
-      setDocError(message(e));
-    } finally {
-      setGroupBusy(false);
-    }
+  const createGroup = () => {
+    setDialogInput("");
+    setListDialog({ kind: "create_group" });
   };
 
-  const renameGroup = async (gid: string, cur: string) => {
-    const name = window.prompt("修改分组名称：", cur)?.trim();
-    if (!name || name === cur) return;
-    setGroupBusy(true);
-    try {
-      await api(`/library/item-groups/${encodeURIComponent(gid)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ name }),
-      });
-      await reloadGroups();
-    } catch (e) {
-      setDocError(message(e));
-    } finally {
-      setGroupBusy(false);
-    }
+  const renameGroup = (gid: string, cur: string) => {
+    setDialogInput(cur);
+    setListDialog({ kind: "rename_group", id: gid, name: cur });
   };
 
-  const deleteGroup = async (gid: string, name: string) => {
-    if (!window.confirm(`删除分组「${name}」？组内资料将移回未分组，不会被删除。`)) return;
-    setGroupBusy(true);
-    try {
-      await api(`/library/item-groups/${encodeURIComponent(gid)}`, {
-        method: "DELETE",
-        body: "{}",
-      });
-      setDocs((prev) => prev.map((d) => (d.group_id === gid ? { ...d, group_id: "" } : d)));
-      await reloadGroups();
-    } catch (e) {
-      setDocError(message(e));
-    } finally {
-      setGroupBusy(false);
-    }
+  const deleteGroup = (gid: string, name: string) => {
+    setListDialog({ kind: "delete_group", id: gid, name });
   };
 
   const moveEntryGroup = async (entry: ColumnEntry, groupId: string) => {
@@ -444,18 +425,52 @@ export function ColumnWorkbench({
     }
   };
 
-  const renameEntryTitle = async (entry: ColumnEntry) => {
-    if (entry.entryType !== "item") return;
-    const title = window.prompt("修改资料标题：", entry.title)?.trim();
-    if (!title || title === entry.title) return;
+  const renameEntryTitle = (entry: ColumnEntry) => {
+    setDialogInput(entry.title);
+    setListDialog({ kind: "rename_item", entry });
+  };
+
+  const submitListDialog = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!listDialog || groupBusy) return;
+    const val = dialogInput.trim();
+    if (listDialog.kind !== "delete_group" && !val) return;
+    setGroupBusy(true);
     try {
-      await api(`/library/items/${encodeURIComponent(entry.id)}/title`, {
-        method: "PUT",
-        body: JSON.stringify({ title }),
-      });
-      setDocs((prev) => prev.map((d) => (d.id === entry.id ? { ...d, title } : d)));
-    } catch (e) {
-      setDocError(message(e));
+      if (listDialog.kind === "create_group") {
+        await api("/library/item-groups", { method: "POST", body: JSON.stringify({ name: val }) });
+        await reloadGroups();
+      } else if (listDialog.kind === "rename_group") {
+        if (val !== listDialog.name) {
+          await api(`/library/item-groups/${encodeURIComponent(listDialog.id)}`, { method: "PATCH", body: JSON.stringify({ name: val }) });
+          await reloadGroups();
+        }
+      } else if (listDialog.kind === "delete_group") {
+        await api(`/library/item-groups/${encodeURIComponent(listDialog.id)}`, { method: "DELETE", body: "{}" });
+        setDocs((prev) => prev.map((d) => (d.group_id === listDialog.id ? { ...d, group_id: "" } : d)));
+        await reloadGroups();
+      } else if (val !== listDialog.entry.title) {
+        const target = listDialog.entry;
+        if (target.entryType === "note") {
+          await api(`/notes/${encodeURIComponent(target.id)}`, { method: "PATCH", body: JSON.stringify({ title: val }) });
+          setNotes((prev) => prev.map((n) => (n.id === target.id ? { ...n, title: val } : n)));
+        } else {
+          const url = target.entryType === "knowledge_page"
+            ? `/knowledge/${encodeURIComponent(target.id)}/title`
+            : `/library/items/${encodeURIComponent(target.id)}/title`;
+          await api(url, { method: "PUT", body: JSON.stringify({ title: val }) });
+          setDocs((prev) => prev.map((d) => (
+            (d.id === target.id && d.target_type === target.entryType)
+            || (target.doc?.source_item_id && d.id === target.doc.source_item_id)
+              ? { ...d, title: val } : d
+          )));
+        }
+      }
+      setListDialog(null);
+    } catch (err) {
+      setDocError(message(err));
+    } finally {
+      setGroupBusy(false);
     }
   };
 
@@ -515,12 +530,15 @@ export function ColumnWorkbench({
   };
 
   const confirmDeleteEntry = async () => {
-    if (!deleteTarget || deletingKey || deleteTarget.entryType === "note") return;
+    if (!deleteTarget || deletingKey) return;
     const target = deleteTarget;
     setDeletingKey(target.key);
     setDocError("");
     try {
-      if (target.entryType === "knowledge_page") {
+      if (target.entryType === "note") {
+        await api(`/notes/${encodeURIComponent(target.id)}`, { method: "DELETE" });
+        setNotes((prev) => prev.filter((n) => n.id !== target.id));
+      } else if (target.entryType === "knowledge_page") {
         await api(
           `/knowledge/${encodeURIComponent(target.id)}?delete_source=${deleteSourceAlso ? "1" : "0"}`,
           { method: "DELETE" },
@@ -528,13 +546,15 @@ export function ColumnWorkbench({
       } else {
         await api(`/library/${encodeURIComponent(target.id)}`, { method: "DELETE" });
       }
-      setDocs((prev) => prev.filter((d) => `${d.target_type}:${d.id}` !== target.key));
-      setCheckedKeys((prev) => prev.filter((k) => k !== target.key));
-      setDocCache((prev) => {
-        const next = { ...prev };
-        delete next[target.key];
-        return next;
-      });
+      if (target.entryType !== "note") {
+        setDocs((prev) => prev.filter((d) => `${d.target_type}:${d.id}` !== target.key));
+        setCheckedKeys((prev) => prev.filter((k) => k !== target.key));
+        setDocCache((prev) => {
+          const next = { ...prev };
+          delete next[target.key];
+          return next;
+        });
+      }
       setDeleteTarget(null);
       onChanged();
     } catch (e) {
@@ -894,6 +914,9 @@ export function ColumnWorkbench({
               const secEntries = filteredEntries.filter((e) => e.groupId === sec.id);
               if (!secEntries.length) return null;
               const collapsed = collapsedGroups.has(sec.id);
+              const checkableKeys = secEntries.filter((e) => e.entryType !== "note").map((e) => e.key);
+              const allChecked = checkableKeys.length > 0 && checkableKeys.every((k) => checkedKeys.includes(k));
+              const someChecked = !allChecked && checkableKeys.some((k) => checkedKeys.includes(k));
               return (
                 <div key={sec.id || "ungrouped"} className="v5-colwb-group">
                   <div className="v5-colwb-grouphead">
@@ -909,135 +932,123 @@ export function ColumnWorkbench({
                         })
                       }
                     >
-                      {collapsed ? "▸" : "▾"} {sec.name} ({secEntries.length})
+                      {collapsed
+                        ? <ChevronRight size={14} aria-hidden="true" />
+                        : <ChevronDown size={14} aria-hidden="true" />}
+                      <span className="v5-colwb-groupname">{sec.name}</span>
+                      <span className="v5-colwb-groupcnt">{secEntries.length}</span>
                     </button>
-                    {sec.id && (
-                      <span className="v5-colwb-groupops">
-                        <button
-                          type="button"
-                          aria-label={`重命名分组 ${sec.name}`}
-                          title="重命名分组"
-                          disabled={groupBusy}
-                          onClick={() => void renameGroup(sec.id, sec.name)}
-                        >
-                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`删除分组 ${sec.name}`}
-                          title="删除分组（资料移回未分组）"
-                          disabled={groupBusy}
-                          onClick={() => void deleteGroup(sec.id, sec.name)}
-                        >
-                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
-                        </button>
-                      </span>
-                    )}
+                    <div className="v5-colwb-groupright">
+                      {sec.id && (
+                        <span className="v5-colwb-groupops">
+                          <button
+                            type="button"
+                            aria-label={`重命名分组 ${sec.name}`}
+                            title="重命名分组"
+                            disabled={groupBusy}
+                            onClick={() => void renameGroup(sec.id, sec.name)}
+                          >
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`删除分组 ${sec.name}`}
+                            title="删除分组（资料移回未分组）"
+                            disabled={groupBusy}
+                            onClick={() => void deleteGroup(sec.id, sec.name)}
+                          >
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                          </button>
+                        </span>
+                      )}
+                      {checkableKeys.length > 0 && (
+                        <input
+                          type="checkbox"
+                          className="v5-colwb-check"
+                          aria-label={`全选分组 ${sec.name}`}
+                          checked={allChecked}
+                          ref={(el) => { if (el) el.indeterminate = someChecked; }}
+                          onChange={() =>
+                            setCheckedKeys((prev) =>
+                              allChecked
+                                ? prev.filter((k) => !checkableKeys.includes(k))
+                                : Array.from(new Set([...prev, ...checkableKeys])),
+                            )
+                          }
+                        />
+                      )}
+                    </div>
                   </div>
                   {!collapsed &&
                     secEntries.map((entry) => {
                       const selected = entry.key === selectedEntry?.key;
-                      const badge = entryBadge(entry);
+                      const isPdf = isPdfDoc(entry.filename, entry.media_type);
                       const canCheck = entry.entryType !== "note";
-                      const canRename = entry.entryType === "item";
-                      const itemId =
-                        entry.entryType === "item" ? entry.id : entry.doc?.source_item_id || "";
+                      const rating = entry.doc?.evaluation?.verdict;
+                      const tip = [entry.title, entry.filename, date(entry.updated_at)].filter(Boolean).join(" · ");
                       return (
                         <div
                           key={entry.key}
                           className={`v5-colwb-item${selected ? " active" : ""}`}
                           onClick={() => selectEntry(entry)}
                         >
-                          <div className="v5-colwb-itemtop">
-                            <div className="v5-colwb-itemmeta">
-                              {canCheck && (
-                                <input
-                                  type="checkbox"
-                                  aria-label={`勾选 ${entry.title}`}
-                                  checked={checkedKeys.includes(entry.key)}
-                                  onClick={(e) => e.stopPropagation()}
-                                  onChange={() => toggleCheck(entry.key)}
-                                />
-                              )}
-                              <span className={`v5-badge ${badge.tone}`}>{badge.label}</span>
-                              {entry.entryType !== "note" && (
-                                <EvaluationBadge
-                                  targetType={entry.entryType}
-                                  targetId={entry.id}
-                                  visibility={entry.visibility}
-                                  evaluation={entry.doc?.evaluation ?? null}
-                                  size="sm"
-                                  align="left"
-                                  onEvaluated={(res) =>
-                                    setDocs((prev) =>
-                                      prev.map((d) =>
-                                        d.target_type === entry.entryType && d.id === entry.id
-                                          ? { ...d, evaluation: res.evaluation }
-                                          : d,
-                                      ),
-                                    )
-                                  }
-                                />
-                              )}
-                              {entry.topics.length > 1 && (
-                                <span className="v5-badge neutral" title={entry.topics.join(" / ")}>
-                                  +{entry.topics.length - 1} 专题
-                                </span>
-                              )}
-                              {entry.filename && (
-                                <span className="v5-colwb-fname">{entry.filename}</span>
-                              )}
-                            </div>
-                            <span className="v5-colwb-date v5-tabular">
-                              {date(entry.updated_at)}
+                          <button
+                            type="button"
+                            className="v5-colwb-itembtn"
+                            title={tip}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              selectEntry(entry);
+                            }}
+                          >
+                            <span className={`v5-colwb-typeicon ${entry.entryType === "knowledge_page" ? "l2" : isPdf ? "pdf" : entry.entryType === "note" ? "note" : "doc"}`} aria-hidden="true">
+                              {entry.entryType === "knowledge_page"
+                                ? <Layers size={14} />
+                                : isPdf
+                                  ? <FileText size={14} />
+                                  : entry.entryType === "note"
+                                    ? <PenLine size={14} />
+                                    : <FileCode2 size={14} />}
                             </span>
-                          </div>
-                          <div className="v5-colwb-itemmain">
+                            <span className="v5-colwb-itemtitle">{entry.title}</span>
+                            {entry.visibility === "local_only" && <LocalBadge compact />}
+                            {(rating === "high_value" || rating === "useful" || entry.status === "disputed") && (
+                              <span
+                                className={`v5-colwb-dot ${entry.status === "disputed" ? "warn" : rating === "high_value" ? "high" : "useful"}`}
+                                title={entry.status === "disputed" ? "存在冲突" : rating === "high_value" ? "高价值" : "有用"}
+                              />
+                            )}
+                          </button>
                             <button
                               type="button"
-                              className="v5-colwb-itembtn"
+                              className={`v5-colwb-itemmenu-btn${itemMenu?.entry.key === entry.key ? " open" : ""}`}
+                              aria-label={`更多操作 ${entry.title}`}
+                              aria-expanded={itemMenu?.entry.key === entry.key}
+                              title="更多操作"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                selectEntry(entry);
+                                if (itemMenu?.entry.key === entry.key) return setItemMenu(null);
+                                const r = e.currentTarget.getBoundingClientRect();
+                                const left = Math.max(8, Math.min(r.right - 176, window.innerWidth - 184));
+                                setItemMenu(
+                                  window.innerHeight - r.bottom < 240 && r.top > 200
+                                    ? { entry, bottom: window.innerHeight - r.top + 4, left }
+                                    : { entry, top: r.bottom + 4, left },
+                                );
                               }}
                             >
-                              <h4>{entry.title}</h4>
+                              <MoreVertical size={14} aria-hidden="true" />
                             </button>
-                            {canRename && (
-                              <button
-                                type="button"
-                                className="v5-colwb-itemop"
-                                aria-label={`重命名 ${entry.title}`}
-                                title="重命名资料"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void renameEntryTitle(entry);
-                                }}
-                              >
-                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
-                              </button>
-                            )}
-                            {itemId && itemGroups.length > 0 && (
-                              <select
-                                className="v5-colwb-groupselect"
-                                aria-label={`移动 ${entry.title} 到分组`}
-                                title="移入分组"
-                                value={entry.groupId}
-                                onClick={(e) => e.stopPropagation()}
-                                onChange={(e) => {
-                                  e.stopPropagation();
-                                  void moveEntryGroup(entry, e.target.value);
-                                }}
-                              >
-                                <option value="">未分组</option>
-                                {itemGroups.map((g) => (
-                                  <option key={g.id} value={g.id}>
-                                    {g.name}
-                                  </option>
-                                ))}
-                              </select>
-                            )}
-                          </div>
+                          {canCheck && (
+                            <input
+                              type="checkbox"
+                              className="v5-colwb-check"
+                              aria-label={`勾选 ${entry.title}`}
+                              checked={checkedKeys.includes(entry.key)}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={() => toggleCheck(entry.key)}
+                            />
+                          )}
                         </div>
                       );
                     })}
@@ -1050,11 +1061,44 @@ export function ColumnWorkbench({
               </p>
             )}
           </div>
+          {itemMenu && (() => {
+            const target = itemMenu.entry;
+            const targetItemId = target.entryType === "item" ? target.id : target.doc?.source_item_id || "";
+            return (
+              <>
+                <div className="v5-colwb-menubackdrop" onClick={() => setItemMenu(null)} />
+                <div
+                  className="v5-colwb-itemmenu-pop"
+                  role="menu"
+                  style={{ top: itemMenu.top, bottom: itemMenu.bottom, left: itemMenu.left }}
+                  onClick={() => setItemMenu(null)}
+                >
+                  {targetItemId && itemGroups.length > 0 && (
+                    <div className="v5-colwb-itemmenu-sec">
+                      <div className="v5-colwb-itemmenu-label">移入分组</div>
+                      {[{ id: "", name: "未分组" }, ...itemGroups].map((g) => (
+                        <button key={g.id || "ungrouped"} type="button" className={target.groupId === g.id ? "active" : ""}
+                          onClick={() => void moveEntryGroup(target, g.id)}>
+                          <span>{g.name}</span>
+                          {target.groupId === g.id && <Check size={12} aria-hidden="true" />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <button type="button" onClick={() => void renameEntryTitle(target)}>重命名</button>
+                  <button type="button" className="danger" onClick={() => { setDeleteSourceAlso(true); setDeleteTarget(target); }}>删除</button>
+                </div>
+              </>
+            );
+          })()}
         </aside>
         )}
 
         {/* ① 右栏：深度全文阅读器 */}
-        <section className="v5-colwb-reader" aria-label="专栏全文阅读器">
+        <section
+          className={readerFullscreen ? "v5-colwb-reader workspace-fullscreen" : "v5-colwb-reader"}
+          aria-label="专栏全文阅读器"
+        >
           {selectedEntry ? (
             <>
               <div className="v5-colwb-readerhead">
@@ -1087,9 +1131,7 @@ export function ColumnWorkbench({
                     <span className="v5-colwb-date v5-tabular">
                       {date(selectedEntry.updated_at)}
                     </span>
-                    {selectedEntry.visibility === "local_only" && (
-                      <span className="v5-badge neutral">仅本地</span>
-                    )}
+                    {selectedEntry.visibility === "local_only" && <LocalBadge label="仅本地 · 不外发" />}
                     {selectedEntry.status === "disputed" && (
                       <span className="v5-badge warn">冲突</span>
                     )}
@@ -1141,6 +1183,11 @@ export function ColumnWorkbench({
                     </button>
                   )}
 
+                  <FullscreenButton
+                    className="v5-btn"
+                    fullscreen={readerFullscreen}
+                    onToggle={() => setReaderFullscreen((v) => !v)}
+                  />
                   {selectedEntry.entryType !== "note" && (
                     <>
                       <button
@@ -1153,14 +1200,14 @@ export function ColumnWorkbench({
                         <Layers size={13} aria-hidden="true" /> 关联文章
                       </button>
                       <TechnicalReadingAction
-                        key={selectedEntry.key}
+                        key={`reading:${selectedEntry.key}`}
                         targetType={selectedEntry.entryType}
                         targetId={selectedEntry.id}
                         onSavedNote={onChanged}
                         onEvaluated={updateSelectedEvaluation}
                       />
                       <details
-                        key={selectedEntry.key}
+                        key={`more:${selectedEntry.key}`}
                         className="v5-colwb-more"
                         onBlur={(event) => {
                           if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
@@ -1371,14 +1418,54 @@ export function ColumnWorkbench({
         />
       )}
 
-      {deleteTarget && deleteTarget.entryType !== "note" && (
+      {listDialog && (
         <Modal
-          title="确认删除智库文档"
+          title={
+            listDialog.kind === "create_group" ? "新建分组"
+              : listDialog.kind === "rename_group" ? "重命名分组"
+                : listDialog.kind === "delete_group" ? "删除分组"
+                  : "重命名资料"
+          }
+          close={() => !groupBusy && setListDialog(null)}
+        >
+          <form className="workspace-form" onSubmit={(e) => void submitListDialog(e)}>
+            {listDialog.kind === "delete_group" ? (
+              <p style={{ margin: 0, lineHeight: 1.6 }}>
+                确定删除分组 <strong>{listDialog.name}</strong>？组内资料将移回「未分组」，不会被删除。
+              </p>
+            ) : (
+              <input
+                type="text"
+                autoFocus
+                value={dialogInput}
+                onChange={(e) => setDialogInput(e.target.value)}
+                placeholder={listDialog.kind === "rename_item" ? "输入资料标题" : "输入分组名称"}
+              />
+            )}
+            <div className="workspace-actions" style={{ margin: "4px 0 0", justifyContent: "flex-end" }}>
+              <button type="button" className="v5-btn" disabled={groupBusy} onClick={() => setListDialog(null)}>取消</button>
+              <button
+                type="submit"
+                className={`v5-btn ${listDialog.kind === "delete_group" ? "danger" : "primary"}`}
+                disabled={groupBusy || (listDialog.kind !== "delete_group" && !dialogInput.trim())}
+              >
+                {groupBusy ? "处理中…" : listDialog.kind === "delete_group" ? "确认删除" : "确定"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {deleteTarget && (
+        <Modal
+          title={deleteTarget.entryType === "note" ? "确认删除笔记" : "确认删除智库文档"}
           close={() => !deletingKey && setDeleteTarget(null)}
         >
           <div className="workspace-form">
             <p style={{ margin: 0, lineHeight: 1.6 }}>
-              确定永久删除 <strong>{deleteTarget.title}</strong>？将一并清理其索引、提要与多专题标签；已进入工坊的历史产出保留不受影响。
+              {deleteTarget.entryType === "note"
+                ? <>确定删除笔记 <strong>{deleteTarget.title}</strong>？该操作不可恢复。</>
+                : <>确定永久删除 <strong>{deleteTarget.title}</strong>？将一并清理其索引、提要与多专题标签；已进入工坊的历史产出保留不受影响。</>}
             </p>
             {deleteTarget.entryType === "knowledge_page" &&
               deleteTarget.doc?.source_item_id && (
@@ -1391,23 +1478,22 @@ export function ColumnWorkbench({
                   <span>同时永久删除底层的原始资料文件</span>
                 </label>
               )}
-            <div className="workspace-actions" style={{ marginBottom: 0 }}>
+            <div className="workspace-actions" style={{ margin: "4px 0 0", justifyContent: "flex-end" }}>
               <button
                 type="button"
-                className="workspace-primary"
-                style={{ background: "var(--v5-danger)" }}
-                disabled={Boolean(deletingKey)}
-                onClick={() => void confirmDeleteEntry()}
-              >
-                {deletingKey ? "删除中…" : "确认删除"}
-              </button>
-              <button
-                type="button"
-                className="workspace-btn"
+                className="v5-btn"
                 disabled={Boolean(deletingKey)}
                 onClick={() => setDeleteTarget(null)}
               >
                 取消
+              </button>
+              <button
+                type="button"
+                className="v5-btn danger"
+                disabled={Boolean(deletingKey)}
+                onClick={() => void confirmDeleteEntry()}
+              >
+                {deletingKey ? "删除中…" : "确认删除"}
               </button>
             </div>
           </div>

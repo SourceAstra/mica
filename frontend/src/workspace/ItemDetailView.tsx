@@ -13,7 +13,7 @@ import type { CreationRefItem } from "./CreateOutputModal";
 import { SilentEvaluationBadge } from "./TechnicalReading";
 import { TopicTagsModal } from "./TopicTagsModal";
 import type { Item, ReadingEvaluation } from "./types";
-import { Empty, Modal, WorkspaceDetail } from "./ui";
+import { Empty, FullscreenButton, LocalBadge, Modal, WorkspaceDetail, useFullscreen } from "./ui";
 
 export function ItemDetailView({
   itemId,
@@ -57,6 +57,7 @@ export function ItemDetailView({
     [showSource, setShowSource] = useState(false),
     [topicsOpen, setTopicsOpen] = useState(false),
     [confirmDelete, setConfirmDelete] = useState(false);
+  const [fullscreen, setFullscreen] = useFullscreen();
   const localizeOp = useRef<AiOperation | null>(null);
   const item = data?.item;
   const itemPath = `/library/${encodeURIComponent(itemId)}`;
@@ -284,7 +285,7 @@ export function ItemDetailView({
             {t}
           </span>
         ))}
-        <span>{item.visibility === "public_source" ? "公开来源" : "仅本机"}</span>
+        {item.visibility === "local_only" ? <LocalBadge label="仅本地 · 不外发" /> : <span>公开来源</span>}
       </div>}
       {(item?.curation?.disposition === "archive" || item?.curation?.disposition === "merge") && (
         <div className="workspace-toolbar">
@@ -335,7 +336,7 @@ export function ItemDetailView({
             onSavedNote={updated}
             onEvaluated={onEvaluated}
           />
-          <article className="workspace-reading-panel">
+          <article className={fullscreen ? "workspace-reading-panel workspace-fullscreen" : "workspace-reading-panel"}>
             <div className="workspace-toolbar workspace-reading-tools">
               <h2 className="workspace-fill">
                 {data.item.text_extraction?.method === "offline_ocr" ? "OCR 提取文本"
@@ -346,6 +347,7 @@ export function ItemDetailView({
                 aria-pressed={showSource} onClick={() => setShowSource((value) => !value)}>
                 {showSource ? "阅读排版" : "查看 Markdown 原文"}
               </button>}
+              <FullscreenButton fullscreen={fullscreen} onToggle={() => setFullscreen((v) => !v)} />
               <button className="workspace-btn workspace-reading-jump" type="button" onClick={openReview}>提要与核对</button>
             </div>
             {data.text ? (isMarkdown && !showSource

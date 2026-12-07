@@ -2015,9 +2015,14 @@ class TasteModelService:
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             branch_rows = (
                 db.execute(
-                    "SELECT id, domain, name, locked FROM domain_branches ORDER BY locked DESC, created_at ASC LIMIT 15"
+                    "SELECT id, domain, name, locked FROM domain_branches ORDER BY locked DESC, created_at ASC LIMIT 30"
                 ).fetchall()
                 if "domain_branches" in tables
+                else []
+            )
+            feed_rows = (
+                db.execute("SELECT id, domain, title FROM feed_sources WHERE status='active'").fetchall()
+                if "feed_sources" in tables
                 else []
             )
         branches = [
@@ -2029,12 +2034,33 @@ class TasteModelService:
             }
             for r in branch_rows
         ]
+        seen_branch = {(b["domain"], b["name"]) for b in branches}
+        for sr in feed_rows:
+            if " · " in sr["title"]:
+                sub = sr["title"].split(" · ", 1)[1].strip()
+                if sub and (sr["domain"], sub) not in seen_branch:
+                    seen_branch.add((sr["domain"], sub))
+                    branches.append({"id": sr["id"], "domain": sr["domain"], "name": sub, "locked": False})
         visible_topics = [t for t in (state.get("topics") or []) if not t.get("hidden") and not t.get("local_only")]
+        # 每领域保留至多 2 条高分代表后再按亲和度补齐全局，避免单域占满截断窗口。
+        picked: list[dict[str, Any]] = []
+        per_domain_count: dict[str, int] = defaultdict(int)
+        for t in visible_topics:
+            dom = t.get("parent_domain") or t["name"]
+            if per_domain_count[dom] < 2:
+                picked.append(t)
+                per_domain_count[dom] += 1
+        for t in visible_topics:
+            if len(picked) >= 12:
+                break
+            if t not in picked:
+                picked.append(t)
         return {
             "revision": state["revision"],
             "topics": [
-                {"name": t["name"], "affinity": t["affinity"], "depth_floor": t["depth_floor"]}
-                for t in visible_topics[:10]
+                {"name": t["name"], "domain": t.get("parent_domain") or t["name"],
+                 "affinity": t["affinity"], "depth_floor": t["depth_floor"]}
+                for t in picked[:12]
             ],
             "branches": branches,
             "preferred_concepts": preferred_concepts,

@@ -1,8 +1,11 @@
 """Mica Studio：审计、定稿、灵感池、活文档提醒、证据附录、分享卡、多渠道发布与创作台 HTTP 边界。"""
 
+import hashlib
+import json
 from pathlib import Path
 import re
-from urllib.parse import quote
+from typing import Any
+from urllib.parse import quote, unquote
 
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -21,11 +24,11 @@ from mica.api.workspace import (
 from mica.knowledge import runlog
 from mica.knowledge.cancellation import is_cancelled
 from mica.knowledge.domain_policy import policy_for, single_policy_domain
-from mica.knowledge.notebooklm_cli import run_notebooklm
+from mica.knowledge.notebooklm_cli import require_notebooklm_version, run_notebooklm
 from mica.knowledge.source_recommendations import parse_model_object
 from mica.knowledge.studio import StudioStore
 from mica.knowledge.studio_ppt import can_preview, find_slide_decks, is_slide_deck, preview_slide_deck
-from mica.knowledge.wechat_mp import WeChatMPClient, markdown_to_share_html
+from mica.knowledge.wechat_mp import WECHAT_IMAGE_SUFFIXES, WeChatMPClient, markdown_to_share_html, wechat_inline_image_digests
 from mica.knowledge.workspace import (
     KINDS,
     MAX_OUTPUT_BYTES,
@@ -58,6 +61,7 @@ async def audit_output(request: Request) -> JSONResponse:
             model_uid=_field(body, "model_uid"),
             verdict=_field(body, "verdict"),
             note=_field(body, "note"),
+            allow_local=body.get("allow_local") is True,
         )
     return JSONResponse({"audit": audit})
 
@@ -102,6 +106,7 @@ async def diagnose_visuals(request: Request) -> JSONResponse:
             strict_model=False,
             validate_reply=lambda raw: parse_model_object(raw, suggestions=list),
             has_local_only=has_local_only,
+            allow_local=body.get("allow_local") is True,
             system=(
                 "你是 Mica 创作台的独立视觉结构导演（适用于医学、科研、工程、金融等专业文稿）。\n"
                 "从读者认知卡点出发，通读下文并诊断 2 至 4 个最需要可视化降维解释的章节节点（如机理通路、诊疗/决策流、系统架构、时序交互或方案对比）。\n"
@@ -545,6 +550,7 @@ def _run_studio_chat(
     selected_excerpt: str,
     strip_private: bool,
     pinned_refs: list[dict] | None = None,
+    allow_local: bool = False,
 ) -> dict:
     ws = _ws(request)
     studio = _store(request)
@@ -707,6 +713,7 @@ def _run_studio_chat(
         system="\n\n".join(sys_parts),
         messages=prompt_msgs,
         has_local_only=has_local_only,
+        allow_local=allow_local,
     )
 
     updated = None
@@ -984,6 +991,7 @@ async def output_chat(request: Request) -> JSONResponse:
         selected_excerpt=_field(body, "selected_excerpt"),
         strip_private=body.get("strip_private") is True,
         pinned_refs=pinned_refs,
+        allow_local=body.get("allow_local") is True,
     )
     return JSONResponse(res)
 
@@ -1274,6 +1282,7 @@ async def stream_output_draft(request: Request) -> StreamingResponse:
     body = await _object_body(request)
     model_uid_req = _field(body, "model_uid").strip()
     instructions_req = _field(body, "instructions").strip()
+    allow_local = body.get("allow_local") is True
 
     def _prepare() -> dict:
         ws = _ws(request)
@@ -1332,6 +1341,7 @@ async def stream_output_draft(request: Request) -> StreamingResponse:
             system=ctx["sys_prompt"],
             messages=[{"role": "user", "content": ctx["user_content"]}],
             has_local_only=ctx["has_local_only"],
+            allow_local=allow_local,
             max_tokens_cap=int(ctx.get("max_output_tokens") or 0),
         ):
             if ev.get("type") == "done":
@@ -1382,6 +1392,7 @@ async def synthesize_output(request: Request) -> JSONResponse:
     instructions = _field(body, "instructions").strip()
     model_uid = _field(body, "model_uid").strip()
     request_id = _field(body, "request_id").strip()
+    allow_local = body.get("allow_local") is True
 
     def _run() -> dict:
         ws = _ws(request)
@@ -1409,6 +1420,7 @@ async def synthesize_output(request: Request) -> JSONResponse:
                 system=ctx["sys_prompt"],
                 messages=[{"role": "user", "content": ctx["user_content"]}],
                 has_local_only=ctx["has_local_only"],
+                allow_local=allow_local,
             )
             generated_body = (res.get("reply") or "").strip()
             used_model = res.get("model_uid") or ""
@@ -1485,6 +1497,102 @@ async def share_output_html(request: Request) -> Response:
     return JSONResponse(data)
 
 
+def _make_wechat_image_resolver(ws: WorkspaceStore):
+    """解析文稿内本地图床路径为已校验图片 Path，供草稿推送自动转传微信图床。"""
+
+    def _resolve(src: str) -> Path | None:
+        raw = unquote(src.split("?", 1)[0].split("#", 1)[0])
+        try:
+            if m := re.match(r"^/api/v1/outputs/([^/]+)/figures/([^/]+)$", raw):
+                return ws.get_figure_path(m.group(1), m.group(2))
+            if m := re.match(r"^/api/v1/figures/shared/([^/]+)/([^/]+)$", raw):
+                return ws.get_shared_figure_path(m.group(1), m.group(2))
+        except WorkspaceError:
+            return None
+        return None
+
+    return _resolve
+
+
+def _assert_external_privacy(
+    ws: WorkspaceStore,
+    doc: dict[str, Any],
+    content_md: str,
+    *,
+    allow_local: bool,
+    forbid_local: bool = False,
+    target_label: str,
+    check_text: bool = False,
+) -> None:
+    """统一校验绑定资料（主 source_id 与 bound_references）及正文中的 local_only 隐私边界。"""
+    out = doc["output"]
+    has_local = any(isinstance(ref, dict) and ref.get("visibility") == "local_only" for ref in (doc.get("bound_references") or []))
+    if not has_local and out.get("source_id"):
+        try:
+            has_local = ws.get_item(out["source_id"])["item"].get("visibility") == "local_only"
+        except WorkspaceError as exc:
+            if exc.status == 403:
+                raise
+    has_text = bool(check_text and re.search(r"(?:^|\n)## (?:任务背景[^\n]*|[^\n]*local_only[^\n]*)|local_only|本机约束|私有约束", content_md or "", re.IGNORECASE))
+    if not has_local and not has_text:
+        return
+    if forbid_local:
+        raise WorkspaceError(f"P01 绝对禁止：系统已开启「绝对禁止外发本地私有资料」，禁止发送至{target_label}。", 403)
+    if not allow_local:
+        detail = "绑定了 local_only 本地私有资料" if has_local else "正文含有 local_only / 本机私有约束"
+        hint = "（可单次确认外发，或开启全局绝对禁止）" if target_label == "NotebookLM" else ""
+        raise WorkspaceError(f"P01 隐私拦截：文稿{detail}，默认禁止发送至{target_label}{hint}。", 403)
+
+
+def _push_wechat_draft_common(
+    request: Request,
+    ws: WorkspaceStore,
+    *,
+    fig_output_id: str,
+    snapshot_id: str,
+    credentials: tuple[str, str, dict[str, Any]],
+    title: str,
+    content_md: str,
+    body: dict,
+    variant_id: str = "",
+    use_first_figure: bool = True,
+) -> dict:
+    app_id, app_secret, cfg = credentials
+    chosen_thumb = _field(body, "thumb_media_id").strip() or str(cfg.get("default_thumb_media_id") or "").strip()
+    cover_path = None
+    if not chosen_thumb and use_first_figure:
+        for fig in ws.list_figures(fig_output_id):
+            cand = ws.get_figure_path(fig_output_id, fig["name"])
+            if cand.suffix.lower() in WECHAT_IMAGE_SUFFIXES:
+                cover_path = cand
+                break
+    options = {
+        "title": title, "content_md": content_md,
+        "author": _field(body, "author").strip() or str(cfg.get("author") or ""),
+        "digest": _field(body, "digest").strip(),
+        "thumb_media_id": chosen_thumb,
+        "allow_inline_cover": use_first_figure,
+        "need_open_comment": int(cfg.get("need_open_comment", 1)),
+        "only_fans_can_comment": int(cfg.get("only_fans_can_comment", 0)),
+    }
+    cover = None
+    if cover_path is not None:
+        cover_stat = cover_path.stat()
+        cover = (cover_path.name, cover_stat.st_size, cover_stat.st_mtime_ns)
+    resolve_image = _make_wechat_image_resolver(ws)
+    payload = [fig_output_id, variant_id, snapshot_id, app_id, cover, options]
+    if "![" in content_md and (images := wechat_inline_image_digests(content_md, resolve_image)):
+        payload.append(images)
+    fingerprint = hashlib.sha256(_json(payload).encode("utf-8")).hexdigest()
+    return _store(request).send_wechat_draft(
+        fig_output_id, variant_id, app_id, fingerprint, _field(body, "retry_token"),
+        lambda reserve: WeChatMPClient.push_draft(
+            app_id=app_id, app_secret=app_secret, cover_image_path=cover_path,
+            image_resolver=resolve_image, before_submit=reserve, **options,
+        ),
+    )
+
+
 async def push_output_wechat_draft(request: Request) -> JSONResponse:
     output_id = request.path_params["output_id"]
     body = await _object_body(request)
@@ -1492,9 +1600,6 @@ async def push_output_wechat_draft(request: Request) -> JSONResponse:
         raise WorkspaceError("推送到微信公众号草稿箱前，必须先确认本文可公开发布（P01 守恒）", 422)
 
     title_override = _field(body, "title").strip()
-    author = _field(body, "author").strip()
-    digest = _field(body, "digest").strip()
-    thumb_media_id = _field(body, "thumb_media_id").strip()
     use_first_figure = body.get("use_first_figure", True) is True
     strip_private = body.get("strip_private", True) is True
 
@@ -1503,20 +1608,8 @@ async def push_output_wechat_draft(request: Request) -> JSONResponse:
         studio = _store(request)
         doc = ws.get_output(output_id)
         out = doc["output"]
-        if (out.get("author_mode") or "manual") == "ai" and not studio.list_releases(output_id):
-            raise WorkspaceError("AI 撰稿必须先完成「撰稿 → 审计 → 定稿」后才可推送发布", 409)
-        if out.get("source_id"):
-            try:
-                src = ws.get_item(out["source_id"])["item"]
-                if src.get("visibility") == "local_only":
-                    raise WorkspaceError(
-                        "P01 隐私拦截：该文稿绑定了 local_only 私有资料，禁止直接推送至外部公众号草稿箱",
-                        403,
-                    )
-            except WorkspaceError as exc:
-                if exc.status == 403:
-                    raise
-        content_md = doc.get("body") or ""
+        content_md = studio.finalized_content(output_id, doc)
+        _assert_external_privacy(ws, doc, content_md, allow_local=False, target_label="微信公众号草稿箱")
         if strip_private:
             content_md = re.sub(
                 r"\n## (?:任务背景[^\n]*|[^\n]*`local_only`[^\n]*)\n[\s\S]*?(?=\n## |\Z)",
@@ -1524,37 +1617,21 @@ async def push_output_wechat_draft(request: Request) -> JSONResponse:
                 content_md,
             ).strip()
 
-        app_id, app_secret, cfg = request.app.state.settings.resolve_wechat_credentials()
-        chosen_thumb = thumb_media_id or str(cfg.get("default_thumb_media_id") or "").strip()
-        cover_path = None
-        if not chosen_thumb and use_first_figure:
-            for fig in ws.list_figures(output_id):
-                cand = ws.get_figure_path(output_id, fig["name"])
-                if cand.suffix.lower() in (".png", ".jpg", ".jpeg"):
-                    cover_path = cand
-                    break
-
         final_title = title_override or out.get("title") or "技术深度解析"
-        pushed = WeChatMPClient.push_draft(
-            app_id=app_id,
-            app_secret=app_secret,
+        pushed = _push_wechat_draft_common(
+            request,
+            ws,
+            fig_output_id=output_id,
+            snapshot_id=out["revision_id"],
+            credentials=request.app.state.settings.resolve_wechat_credentials(),
             title=final_title,
             content_md=content_md,
-            author=author or str(cfg.get("author") or ""),
-            digest=digest,
-            thumb_media_id=chosen_thumb,
-            cover_image_path=cover_path,
-            need_open_comment=int(cfg.get("need_open_comment", 1)),
-            only_fans_can_comment=int(cfg.get("only_fans_can_comment", 0)),
+            body=body,
+            use_first_figure=use_first_figure,
         )
-        wechat_draft = studio.record_wechat_push(
-            output_id,
-            media_id=pushed["media_id"],
-            pushed_at=pushed["pushed_at"],
-            title=final_title,
-        )
-        _record_output_refs_usage(request, output_id, action="wechat_pushed")
-        return {**pushed, "wechat_draft": wechat_draft}
+        if not pushed.get("reused"):
+            _record_output_refs_usage(request, output_id, action="wechat_pushed")
+        return {**pushed, "wechat_draft": studio.get_brief(output_id).get("wechat_draft")}
 
     return JSONResponse(await run_in_threadpool(_run))
 
@@ -1564,62 +1641,83 @@ async def push_variant_wechat_draft(request: Request) -> JSONResponse:
     body = await _object_body(request)
     if body.get("confirm_public") is not True:
         raise WorkspaceError("推送到微信公众号草稿箱前，必须确认可公开发布", 422)
+    use_first_figure = body.get("use_first_figure", True) is True
 
     def _run() -> dict:
         ws = _ws(request)
         studio = _store(request)
-        with ws.connection() as db:
-            row = db.execute("SELECT * FROM channel_variants WHERE id=?", (variant_id,)).fetchone()
-            if row is None:
-                raise WorkspaceError("渠道派生稿不存在", 404)
-            v = studio._variant_view(row)
+        credentials = request.app.state.settings.resolve_wechat_credentials()
+        v = studio.require_variant_wechat_ready(variant_id, credentials[0])
+        parent_doc = ws.get_output(v["output_id"])
+        _assert_external_privacy(ws, parent_doc, v["body"], allow_local=False, target_label="微信公众号草稿箱")
 
-        app_id, app_secret, cfg = request.app.state.settings.resolve_wechat_credentials()
-        chosen_thumb = _field(body, "thumb_media_id").strip() or str(cfg.get("default_thumb_media_id") or "").strip()
-        cover_path = None
-        if not chosen_thumb:
-            for fig in ws.list_figures(v["output_id"]):
-                cand = ws.get_figure_path(v["output_id"], fig["name"])
-                if cand.suffix.lower() in (".png", ".jpg", ".jpeg"):
-                    cover_path = cand
-                    break
-
-        pushed = WeChatMPClient.push_draft(
-            app_id=app_id,
-            app_secret=app_secret,
+        pushed = _push_wechat_draft_common(
+            request,
+            ws,
+            fig_output_id=v["output_id"],
+            snapshot_id=v["release_id"],
+            credentials=credentials,
+            variant_id=variant_id,
             title=v["title"],
             content_md=v["body"],
-            author=_field(body, "author").strip() or str(cfg.get("author") or ""),
-            digest=_field(body, "digest").strip(),
-            thumb_media_id=chosen_thumb,
-            cover_image_path=cover_path,
-            need_open_comment=int(cfg.get("need_open_comment", 1)),
-            only_fans_can_comment=int(cfg.get("only_fans_can_comment", 0)),
+            body=body,
+            use_first_figure=use_first_figure,
         )
-        approval = dict(v.get("approval") or {})
-        approval["wechat_draft_media_id"] = pushed["media_id"]
-        approval["pushed_at"] = pushed["pushed_at"]
-        with ws.connection(write=True) as db:
-            db.execute(
-                "UPDATE channel_variants SET status='pushed_to_draft', approval_json=?, updated_at=? WHERE id=?",
-                (_json(approval), _now(), variant_id),
-            )
-            updated_row = db.execute("SELECT * FROM channel_variants WHERE id=?", (variant_id,)).fetchone()
-        _record_output_refs_usage(request, v["output_id"], action="wechat_pushed")
-        return {"variant": studio._variant_view(updated_row), "draft": pushed}
+        if not pushed.get("reused"):
+            _record_output_refs_usage(request, v["output_id"], action="wechat_pushed")
+        return {"variant": studio.get_variant(variant_id), "draft": pushed}
 
     return JSONResponse(await run_in_threadpool(_run))
+
+
+def _ppt_deck_version(deck: Path) -> str:
+    stat = deck.stat()
+    return f"{stat.st_size}-{stat.st_mtime_ns}"
 
 
 def _ppt_file_info(output_id: str, deck: Path) -> dict:
     base = f"{WORKSPACE_API}/outputs/{output_id}"
     name = quote(deck.name, safe="")
+    version = _ppt_deck_version(deck)
     return {
         "name": deck.name,
         "format": deck.suffix[1:].lower(),
-        "download_url": f"{base}/figures/{name}",
-        "preview_url": f"{base}/ppt/preview?name={name}" if can_preview(deck) else None,
+        "download_url": f"{base}/figures/{name}?v={version}",
+        "preview_url": f"{base}/ppt/preview?name={name}&v={version}" if can_preview(deck) else None,
     }
+
+
+def _ppt_fingerprint(state: Any, doc: dict[str, Any], ppt_cfg: dict[str, Any], content: str | None = None) -> tuple[str, str]:
+    from mica.knowledge.output_language import read_value as read_output_language
+
+    with state.workspace.connection() as db:
+        lang = read_output_language(db)["language"]
+    nb_lang = {"zh-CN": "zh_Hans", "zh-TW": "zh_Hant", "en": "en", "ja": "ja", "ko": "ko", "fr": "fr", "de": "de", "es": "es"}.get(lang, "")
+    body_text = (doc.get("body") or "") if content is None else content
+    payload = _json({
+        "rev": doc["output"].get("revision_id", ""),
+        "body": hashlib.sha256(body_text.strip().encode("utf-8")).hexdigest(),
+        "format": ppt_cfg.get("format", "pptx"),
+        "style": ppt_cfg.get("style", "detailed"),
+        "prompt": str(ppt_cfg.get("prompt") or "").strip(),
+        "lang": nb_lang,
+    })
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16], nb_lang
+
+
+def _matching_ppt_deck(decks: list[Path], fingerprint: str) -> Path | None:
+    if not decks:
+        return None
+    try:
+        manifest = json.loads((decks[0].parent / ".ppt-manifest.json").read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or manifest.get("fingerprint") != fingerprint:
+            return None
+        return next(
+            (deck for deck in decks if deck.name == manifest.get("deck") and _ppt_deck_version(deck) == manifest.get("version")),
+            None,
+        )
+    except (OSError, ValueError):
+        return None
 
 
 async def output_ppt_status(request: Request) -> JSONResponse:
@@ -1628,9 +1726,17 @@ async def output_ppt_status(request: Request) -> JSONResponse:
 
     def _read() -> dict:
         decks = find_slide_decks(state.workspace, output_id)
+        ppt_cfg = state.settings.get_studio_channels()["ppt"]
+        matching = None
+        if decks:
+            fp, _ = _ppt_fingerprint(state, state.workspace.get_output(output_id), ppt_cfg)
+            matching = _matching_ppt_deck(decks, fp)
+            if matching is not None:
+                decks = [matching, *[deck for deck in decks if deck != matching]]
         return {
             "decks": [_ppt_file_info(output_id, deck) for deck in decks],
-            "generation_enabled": bool(state.settings.get_studio_channels()["ppt"]["enabled"]),
+            "generation_enabled": bool(ppt_cfg["enabled"]),
+            "stale": bool(decks) and matching is None,
         }
 
     return JSONResponse(await run_in_threadpool(_read))
@@ -1657,36 +1763,49 @@ async def output_ppt_preview(request: Request) -> FileResponse:
 
 
 async def generate_output_ppt(request: Request) -> JSONResponse:
-    """按需经 NotebookLM（notebooklm-py CLI）把定稿正文生成演讲 PPT；不改写正文。
-
-    流程：建笔记本 → 以正文 Markdown 为源 → 生成 slide-deck → 下载 PPTX/PDF 到本篇配图目录。
-    """
-    await _object_body(request)
+    """按需经 NotebookLM（notebooklm-py CLI）把定稿正文生成演讲 PPT；不改写正文。"""
+    req_body = await _object_body(request)
+    force = req_body.get("force") is True
+    allow_local = req_body.get("allow_local") is True
+    revision_id = _field(req_body, "revision_id").strip()
+    if allow_local and not revision_id:
+        raise WorkspaceError("确认发送本地私有资料时必须指定文稿修订", 422)
     output_id = request.path_params["output_id"]
     state = request.app.state
 
-    def _generate() -> Path:
-        import shutil
+    def _generate(cfg: dict, doc: dict) -> Path:
         import subprocess
         import tempfile
 
-        cfg = state.settings.get_studio_channels()
-        if not cfg["ppt"]["enabled"]:
+        ppt_cfg = cfg["ppt"]
+        if not ppt_cfg["enabled"]:
             raise WorkspaceError("演讲 PPT 未启用：请在设置 → 创作台开启", 409)
-        cli = cfg.get("ppt_cli_path") or shutil.which("notebooklm")
+        if cfg.get("ppt_cli_error"):
+            raise WorkspaceError(cfg["ppt_cli_error"], 422)
+        cli = cfg.get("ppt_cli_path") or ""
         if not cli:
             raise WorkspaceError(
                 "NotebookLM 尚未接入。请到「设置 → 创作台 → 演讲 PPT」按三步向导完成安装与 Google 登录。", 422
             )
-        doc = state.workspace.get_output(output_id)
-        title = (doc.get("output") or doc.get("record") or {}).get("title") or "未命名文稿"
-        body = (doc.get("body") or "").strip()
+        title = doc["output"].get("title") or "未命名文稿"
+        body = _store(request).finalized_content(output_id, doc).strip()
         if not body:
             raise WorkspaceError("文稿正文为空，无法生成演讲 PPT", 409)
+        require_notebooklm_version(cli)
+        forbid_local = state.settings.is_local_external_forbidden()
+        _assert_external_privacy(
+            state.workspace,
+            doc,
+            body,
+            allow_local=allow_local,
+            forbid_local=forbid_local,
+            target_label="NotebookLM",
+            check_text=True,
+        )
 
-        ppt_cfg = cfg["ppt"]
         fmt = ppt_cfg.get("format", "pptx")
         style = ppt_cfg.get("style", "detailed")
+        fp, nb_lang = _ppt_fingerprint(state, doc, ppt_cfg, content=body)
 
         def run_cli(args: list[str], timeout: int) -> str:
             try:
@@ -1700,19 +1819,13 @@ async def generate_output_ppt(request: Request) -> JSONResponse:
                 raise WorkspaceError(f"NotebookLM 命令失败：{detail or proc.returncode}", 502)
             return proc.stdout
 
-        from mica.knowledge.output_language import read_value as read_output_language
-        with state.workspace.connection() as db:
-            lang = read_output_language(db)["language"]
-        nb_lang = {"zh-CN": "zh_Hans", "zh-TW": "zh_Hant", "en": "en", "ja": "ja", "ko": "ko", "fr": "fr", "de": "de", "es": "es"}.get(lang, "")
-
         out_dir = state.workspace._figure_dir(output_id)
         with tempfile.TemporaryDirectory(prefix=".ppt-", dir=out_dir) as tmp:
             src = Path(tmp) / "draft.md"
             src.write_text(f"# {title}\n\n{body}", encoding="utf-8")
             nb_out = run_cli(["create", title[:80], "--json"], 120)
-            import json as _json
             try:
-                nb_payload = _json.loads(nb_out)
+                nb_payload = json.loads(nb_out)
                 notebook_id = (
                     (nb_payload.get("notebook") or {}).get("id")
                     or nb_payload.get("id")
@@ -1727,55 +1840,68 @@ async def generate_output_ppt(request: Request) -> JSONResponse:
                     break
             if not notebook_id:
                 raise WorkspaceError("无法解析 NotebookLM 返回的笔记本 ID", 502)
-            src_out = run_cli(
-                ["source", "add", str(src), "-n", notebook_id, "--type", "file", "--title", title[:80], "--json"],
-                180,
-            )
             try:
-                src_payload = _json.loads(src_out)
-                source_id = (
-                    (src_payload.get("source") or {}).get("id")
-                    or src_payload.get("source_id")
-                    or src_payload.get("id")
-                    or ""
+                src_out = run_cli(
+                    ["source", "add", str(src), "-n", notebook_id, "--type", "file", "--title", title[:80], "--json"],
+                    180,
                 )
-            except ValueError:
-                source_id = ""
-            if source_id:
-                run_cli(["source", "wait", source_id, "-n", notebook_id, "--timeout", "120"], 150)
-
-            ppt_prompt = str(ppt_cfg.get("prompt") or "").strip()
-            gen_args = ["generate", "slide-deck"]
-            if ppt_prompt:
-                prompt_file = Path(tmp) / "slide_prompt.txt"
-                prompt_file.write_text(ppt_prompt, encoding="utf-8")
-                gen_args += ["--prompt-file", str(prompt_file)]
-            gen_args += ["--format", style, "--wait", "--timeout", "600", "-n", notebook_id]
-            if nb_lang:
-                gen_args += ["--language", nb_lang]
-            run_cli(gen_args, 900)
-            safe_title = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", title)[:40] or "slides"
-            out_path = out_dir / f"{safe_title}.{fmt}"
-            pending = Path(tmp) / out_path.name
-            run_cli(
-                ["download", "slide-deck", str(pending), "--format", fmt, "-n", notebook_id],
-                300,
-            )
-            if not is_slide_deck(pending):
-                raise WorkspaceError("NotebookLM 未返回有效的演示文稿", 502)
-            with state.workspace.connection(write=True) as db:
-                state.workspace._output(db, output_id)
-                pending.replace(out_path)
-            if ppt_cfg.get("auto_delete_notebook"):
                 try:
-                    run_cli(["delete", "-n", notebook_id, "--yes"], 60)
-                except WorkspaceError:
-                    pass
-            runlog.log("STUDIO", "PPT", "ok", title=title[:40], fmt=fmt, notebook=notebook_id[:12])
-            return out_path
+                    src_payload = json.loads(src_out)
+                    source_id = (
+                        (src_payload.get("source") or {}).get("id")
+                        or src_payload.get("source_id")
+                        or src_payload.get("id")
+                        or ""
+                    )
+                except ValueError:
+                    source_id = ""
+                if source_id:
+                    run_cli(["source", "wait", source_id, "-n", notebook_id, "--timeout", "120"], 150)
 
-    def _result(decks: list[Path], *, reused: bool) -> dict:
+                ppt_prompt = str(ppt_cfg.get("prompt") or "").strip()
+                gen_args = ["generate", "slide-deck"]
+                if ppt_prompt:
+                    prompt_file = Path(tmp) / "slide_prompt.txt"
+                    prompt_file.write_text(ppt_prompt, encoding="utf-8")
+                    gen_args += ["--prompt-file", str(prompt_file)]
+                gen_args += ["--format", style, "--wait", "--timeout", "600", "-n", notebook_id]
+                if nb_lang:
+                    gen_args += ["--language", nb_lang]
+                run_cli(gen_args, 900)
+                safe_title = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", title)[:40].strip("_") or "slides"
+                if re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]", safe_title, re.IGNORECASE):
+                    safe_title = f"deck_{safe_title}"
+                out_path = out_dir / f"{safe_title}.{fmt}"
+                pending = Path(tmp) / out_path.name
+                run_cli(
+                    ["download", "slide-deck", str(pending), "--format", fmt, "-n", notebook_id],
+                    300,
+                )
+                if not is_slide_deck(pending):
+                    raise WorkspaceError("NotebookLM 未返回有效的演示文稿", 502)
+                manifest = Path(tmp) / ".ppt-manifest.json"
+                manifest.write_text(
+                    _json({"fingerprint": fp, "deck": out_path.name, "version": _ppt_deck_version(pending)}),
+                    encoding="utf-8",
+                )
+                with state.workspace.connection(write=True) as db:
+                    state.workspace._output(db, output_id)
+                    pending.replace(out_path)
+                    manifest.replace(out_dir / manifest.name)
+                runlog.log("STUDIO", "PPT", "ok", title=title[:40], fmt=fmt, notebook=notebook_id[:12])
+                return out_path
+            finally:
+                if ppt_cfg.get("auto_delete_notebook"):
+                    try:
+                        proc = run_notebooklm(cli, ["delete", "-n", notebook_id, "--yes"], timeout=45, cancelled=None)
+                        if proc.returncode != 0:
+                            runlog.log("STUDIO", "PPT", "cleanup_fail", notebook=notebook_id[:12], code=proc.returncode)
+                    except (OSError, subprocess.SubprocessError):
+                        runlog.log("STUDIO", "PPT", "cleanup_fail", notebook=notebook_id[:12])
+
+    def _result(decks: list[Path], *, reused: bool, stale: bool = False) -> dict:
         files = [_ppt_file_info(output_id, deck) for deck in decks]
+        message = "已打开已有演示文稿" if reused else f"演讲 PPT 已生成：{decks[0].name}"
         return {
             "ok": True,
             "path": str(decks[0]),
@@ -1783,24 +1909,43 @@ async def generate_output_ppt(request: Request) -> JSONResponse:
             "download_url": files[0]["download_url"],
             "decks": files,
             "reused": reused,
-            "message": "已打开已有演示文稿" if reused else f"演讲 PPT 已生成：{decks[0].name}",
+            "stale": stale,
+            "message": f"{message}。当前正文或配置已更新。" if stale else message,
         }
 
     def _run() -> dict:
-        existing = find_slide_decks(state.workspace, output_id)
-        if existing:
-            return _result(existing, reused=True)
-        lock = state.workspace.root / ".ppt-locks" / f"{output_id}.lock"
+        state.workspace._figure_dir(output_id, create=False)
         try:
-            with file_lock(lock, blocking=False):
+            with file_lock(state.workspace.root / ".ppt-locks" / f"{output_id}.lock", blocking=False):
+                cfg = state.settings.get_studio_channels()
+                doc = state.workspace.get_output(output_id)
+                if revision_id and doc["output"]["revision_id"] != revision_id:
+                    raise WorkspaceError("文稿修订已更新，请刷新后重新确认生成", 409)
                 existing = find_slide_decks(state.workspace, output_id)
-                if existing:
-                    return _result(existing, reused=True)
-                return _result([_generate()], reused=False)
+                cur_fp, _ = _ppt_fingerprint(state, doc, cfg["ppt"])
+                matching = _matching_ppt_deck(existing, cur_fp)
+                if not force and matching is not None:
+                    return _result([matching, *[deck for deck in existing if deck != matching]], reused=True)
+                generated = _generate(cfg, doc)
+                latest_cfg = state.settings.get_studio_channels()["ppt"]
+                latest_doc = state.workspace.get_output(output_id)
+                latest_fp, _ = _ppt_fingerprint(state, latest_doc, latest_cfg)
+                decks = find_slide_decks(state.workspace, output_id)
+                if generated not in decks:
+                    raise WorkspaceError("新生成的演示文稿已无法读取，请重新生成", 409)
+                return _result(
+                    [generated, *[deck for deck in decks if deck != generated]],
+                    reused=False, stale=_matching_ppt_deck(decks, latest_fp) != generated,
+                )
         except BlockingIOError as exc:
             existing = find_slide_decks(state.workspace, output_id)
-            if existing:
-                return _result(existing, reused=True)
+            if existing and not force:
+                ppt_cfg = state.settings.get_studio_channels()["ppt"]
+                fp, _ = _ppt_fingerprint(state, state.workspace.get_output(output_id), ppt_cfg)
+                matching = _matching_ppt_deck(existing, fp)
+                if matching is not None:
+                    return _result([matching, *[deck for deck in existing if deck != matching]], reused=True)
+                return _result(existing, reused=True, stale=True)
             raise WorkspaceError("此文稿的演讲 PPT 正在生成，请稍后查看", 409) from exc
 
     return JSONResponse(await run_in_threadpool(_run))

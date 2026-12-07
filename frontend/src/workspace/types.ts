@@ -188,6 +188,7 @@ export type Output = {
   release_count?: number;
   variant_count?: number;
   published_count?: number;
+  has_local_source?: boolean;
   open_impact_count?: number;
   claim_ref_count?: number;
 };
@@ -587,6 +588,8 @@ export type DiscoveryScreeningProgress = {
   phase: "preparing" | "screening" | "supplementing" | "finalizing";
   updated_at: string;
   processed: number; generated: number; filtered: number; evaluated: number; round_limit: number;
+  /** 本轮真实工作量（已处理+待筛，上限封顶）；旧记录缺省时前端回退 round_limit */
+  round_total?: number;
   supplemented: number; excerpt_failed: number; deferred: number;
   mode?: "model" | "rules";
   error?: string | null;
@@ -835,7 +838,7 @@ export type ChannelVariant = {
   body: string;
   status: string;
   preflight: { passed?: boolean; issues?: string[]; checked_at?: string };
-  approval: { account_label?: string; approved_at?: string; published_manually_at?: string };
+  approval: { account_label?: string; approved_at?: string; published_manually_at?: string; wechat_app_id?: string };
   updated_at: string;
 };
 

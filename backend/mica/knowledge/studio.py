@@ -18,7 +18,9 @@ from mica.knowledge.domain_policy import policy_for
 from mica.knowledge.gate import VerificationGate
 from mica.knowledge.settings import DEFAULT_DOMAIN_POLICY, DEFAULT_DOMAIN_PROMPTS
 from mica.knowledge.source_recommendations import parse_model_object
+from mica.knowledge.wechat_mp import WeChatRequestRejected
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
+from mica.platform_compat import file_lock
 
 RULE_VERSION = "mica.studio-audit/v0.3"
 DEFAULT_CREATOR_PROFILE = {
@@ -182,6 +184,13 @@ class StudioStore:
                     updated_at TEXT NOT NULL
                 )"""
             )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS studio_wechat_pushes (
+                    fingerprint TEXT PRIMARY KEY,
+                    output_id TEXT NOT NULL REFERENCES outputs(id) ON DELETE CASCADE,
+                    attempt_id TEXT NOT NULL,
+                    receipt_json TEXT)"""
+            )
 
     def _snapshot(
         self, db: Any, output_id: str, revision_id: str | None = None
@@ -300,29 +309,98 @@ class StudioStore:
                 raise WorkspaceError("工作区文稿不存在", 404)
         return {"output_id": output_id, **payload}
 
-    def record_wechat_push(
-        self, output_id: str, *, media_id: str, pushed_at: str, title: str = ""
+    @staticmethod
+    def _unconfirmed_wechat_push(attempt_id: str) -> WorkspaceError:
+        return WorkspaceError(
+            "上次微信推送结果待核对。请先到公众号草稿箱确认该稿是否已存在。",
+            409, code="wechat_draft_unconfirmed", details={"retry_token": attempt_id},
+        )
+
+    def send_wechat_draft(
+        self, output_id: str, variant_id: str, app_id: str, fingerprint: str, retry_token: str,
+        send: Callable[[Callable[[], None]], dict[str, Any]],
     ) -> dict[str, Any]:
-        with self.workspace.connection(write=True) as db:
+        lock = self.workspace.root / ".wechat-locks" / f"{output_id}.lock"
+        try:
+            with file_lock(lock, blocking=False):
+                with self.workspace.connection() as db:
+                    row = db.execute(
+                        "SELECT attempt_id, receipt_json FROM studio_wechat_pushes WHERE fingerprint=?", (fingerprint,)
+                    ).fetchone()
+                if row and row["receipt_json"] is not None:
+                    draft = json.loads(row["receipt_json"])
+                    if variant_id:
+                        with self.workspace.connection(write=True) as db:
+                            self._record_wechat_push(db, output_id, variant_id, app_id, draft, reused=True)
+                    return {**draft, "reused": True}
+                if row and retry_token != row["attempt_id"]:
+                    raise self._unconfirmed_wechat_push(row["attempt_id"])
+                if not row and retry_token:
+                    raise WorkspaceError("文稿或公众号配置已变更，请重新确认推送。", 409)
+                attempt_id = _id()
+                submitted = False
+
+                def reserve() -> None:
+                    nonlocal submitted
+                    with self.workspace.connection(write=True) as db:
+                        db.execute(
+                            "INSERT OR REPLACE INTO studio_wechat_pushes VALUES (?,?,?,NULL)",
+                            (fingerprint, output_id, attempt_id),
+                        )
+                    submitted = True
+
+                try:
+                    draft = send(reserve)
+                except WeChatRequestRejected:
+                    if submitted:
+                        with self.workspace.connection(write=True) as db:
+                            db.execute("DELETE FROM studio_wechat_pushes WHERE fingerprint=?", (fingerprint,))
+                    raise
+                except WorkspaceError as exc:
+                    if submitted:
+                        raise self._unconfirmed_wechat_push(attempt_id) from exc
+                    raise
+                with self.workspace.connection(write=True) as db:
+                    self._record_wechat_push(db, output_id, variant_id, app_id, draft)
+                    db.execute(
+                        "UPDATE studio_wechat_pushes SET receipt_json=? WHERE fingerprint=?", (_json(draft), fingerprint)
+                    )
+                return draft
+        except BlockingIOError as exc:
+            raise WorkspaceError("此文稿正在推送微信草稿箱，请稍后查询结果。", 409) from exc
+
+    def _record_wechat_push(
+        self, db: Connection, output_id: str, variant_id: str, app_id: str, draft: dict[str, Any], *, reused: bool = False
+    ) -> None:
+        if variant_id:
+            row = db.execute("SELECT status, approval_json FROM channel_variants WHERE id=?", (variant_id,)).fetchone()
+            if row is None:
+                raise WorkspaceError("渠道派生稿不存在", 404)
+            approval = json.loads(row["approval_json"])
+            if approval.get("wechat_app_id") != app_id or (reused and row["status"] != "approved"):
+                return
+            approval.update(wechat_draft_media_id=draft["media_id"], wechat_draft_app_id=app_id, pushed_at=draft["pushed_at"])
+            status = row["status"] if row["status"] == "published_manually" else "pushed_to_draft"
+            db.execute(
+                "UPDATE channel_variants SET status=?, approval_json=?, updated_at=? WHERE id=?",
+                (status, _json(approval), _now(), variant_id),
+            )
+        else:
             row = db.execute("SELECT brief_json FROM outputs WHERE id=?", (output_id,)).fetchone()
             if row is None:
                 raise WorkspaceError("工作区文稿不存在", 404)
             try:
-                existing = json.loads((row["brief_json"] if "brief_json" in row.keys() else "{}") or "{}")
+                existing = json.loads(row["brief_json"] or "{}")
             except ValueError:
                 existing = {}
-            wechat_draft = {
-                "media_id": media_id,
-                "pushed_at": pushed_at,
-                "title": title[:120],
+            existing["wechat_draft"] = {
+                "media_id": draft["media_id"], "pushed_at": draft["pushed_at"], "title": draft["title"], "app_id": app_id,
             }
-            existing["wechat_draft"] = wechat_draft
             existing["updated_at"] = _now()
             db.execute(
                 "UPDATE outputs SET brief_json=? WHERE id=?",
                 (_json(existing), output_id),
             )
-        return wechat_draft
 
     def _inspect(
         self, snapshot: dict[str, Any], *, output_id: str = ""
@@ -456,6 +534,7 @@ class StudioStore:
         model_uid: str = "",
         verdict: str = "",
         note: str = "",
+        allow_local: bool = False,
     ) -> dict[str, Any]:
         with self.workspace.connection() as db:
             db.execute("BEGIN")
@@ -552,6 +631,7 @@ class StudioStore:
                         strict_model=False,
                         validate_reply=lambda raw: parse_model_object(raw, four_dim_scores=dict),
                         has_local_only=has_local,
+                        allow_local=allow_local,
                         system=(
                             "你是 Mica 创作台的独立隔离多维质量审计官（不参与前面任何写稿对话，完全客观独立审查，适用于医学/科研/工程/金融等各类专业文档）。\n"
                             f"当前文档用途类型：{doc_spec.get('label', brief['doc_type'])}（本类文体评审侧重点：{doc_spec.get('rubric', '')}）\n"
@@ -922,6 +1002,40 @@ class StudioStore:
                 (output_id,),
             ).fetchall()
         return [json.loads(self.workspace.read_object(row[0])) for row in rows]
+
+    def finalized_content(self, output_id: str, doc: dict[str, Any]) -> str:
+        """AI 撰稿强制核验最新修订已完成「审计 → 定稿」并读取定稿快照；人工撰稿读取已保存正文。"""
+        out = doc["output"]
+        if (out.get("author_mode") or "manual") != "ai":
+            return doc.get("body") or ""
+        rels = self.list_releases(output_id)
+        if not rels:
+            raise WorkspaceError("AI 撰稿必须先完成「撰稿 → 审计 → 定稿」后才可外发", 409)
+        rel = rels[0]
+        if out.get("revision_id") != rel.get("revision_id"):
+            raise WorkspaceError("当前草稿自上次定稿后已有修改，请先完成「审计 → 定稿」后再外发", 409)
+        return self.workspace.read_object(rel["body_sha256"]).decode("utf-8")
+
+    def get_variant(self, variant_id: str) -> dict[str, Any]:
+        with self.workspace.connection() as db:
+            row = db.execute("SELECT * FROM channel_variants WHERE id=?", (variant_id,)).fetchone()
+            if row is None:
+                raise WorkspaceError("渠道派生稿不存在", 404)
+        return self._variant_view(row)
+
+    def require_variant_wechat_ready(self, variant_id: str, app_id: str) -> dict[str, Any]:
+        v = self.get_variant(variant_id)
+        if v["channel"] != "wechat_official_account":
+            raise WorkspaceError("仅支持将微信公众号派生稿推送到公众号草稿箱", 422)
+        if v["status"] not in ("approved", "pushed_to_draft") or not v["preflight"].get("passed"):
+            raise WorkspaceError("请先对派生稿执行「发布预检 → 人工授权」，再推送到公众号草稿箱", 409)
+        body_hash = hashlib.sha256(v["body"].encode("utf-8")).hexdigest()
+        approval = v.get("approval") or {}
+        if not str(approval.get("account_label") or "").strip() or approval.get("content_hash") != body_hash or v["preflight"].get("content_hash") != body_hash:
+            raise WorkspaceError("派生稿正文与预检/授权快照不一致，请重新预检并授权", 409)
+        if not app_id or approval.get("wechat_app_id") != app_id:
+            raise WorkspaceError("派生稿未授权当前配置的公众号，请重新执行人工授权。", 409)
+        return v
 
     def list_all_releases(self) -> list[dict[str, Any]]:
         with self.workspace.connection() as db:
@@ -2132,7 +2246,9 @@ class StudioStore:
                 "checked_at": _now(),
                 "content_hash": hashlib.sha256(body.encode("utf-8")).hexdigest(),
             }
-            new_status = "preflight_passed" if passed else "variant_draft"
+            new_status = row["status"] if row["status"] in ("pushed_to_draft", "published_manually") else (
+                "preflight_passed" if passed else "variant_draft"
+            )
             db.execute(
                 "UPDATE channel_variants SET status=?, preflight_json=?, updated_at=? WHERE id=?",
                 (new_status, _json(preflight), _now(), variant_id),
@@ -2185,14 +2301,22 @@ class StudioStore:
             preflight = json.loads(row["preflight_json"])
             if not preflight.get("passed"):
                 raise WorkspaceError("请先通过渠道预检（preflight）再授权", 409)
-            approval = {
-                "account_label": account_label.strip()[:100],
-                "content_hash": hashlib.sha256(row["body"].encode("utf-8")).hexdigest(),
-                "approved_at": _now(),
-            }
+            approval = json.loads(row["approval_json"])
+            approval.update(
+                account_label=account_label.strip()[:100],
+                content_hash=hashlib.sha256(row["body"].encode("utf-8")).hexdigest(),
+                approved_at=_now(),
+            )
+            if row["channel"] == "wechat_official_account" and self.settings is not None:
+                approval["wechat_app_id"] = str(self.settings.get_wechat_mp().get("app_id") or "").strip()
+            status = row["status"]
+            app_id = approval.get("wechat_app_id")
+            has_draft = status == "pushed_to_draft" and app_id and app_id == approval.get("wechat_draft_app_id")
+            if status != "published_manually" and not has_draft:
+                status = "approved"
             db.execute(
-                "UPDATE channel_variants SET status='approved', approval_json=?, updated_at=? WHERE id=?",
-                (_json(approval), _now(), variant_id),
+                "UPDATE channel_variants SET status=?, approval_json=?, updated_at=? WHERE id=?",
+                (status, _json(approval), _now(), variant_id),
             )
             row = db.execute(
                 "SELECT * FROM channel_variants WHERE id=?", (variant_id,)
@@ -2208,7 +2332,7 @@ class StudioStore:
             ).fetchone()
             if row is None:
                 raise WorkspaceError("渠道派生稿不存在", 404)
-            if row["status"] != "approved":
+            if row["status"] not in ("approved", "pushed_to_draft"):
                 raise WorkspaceError("请先完成发布预检与人工授权，再记录已手动发布", 409)
             approval = json.loads(row["approval_json"])
             approval["manual_publish_note"] = note.strip()[:500]
