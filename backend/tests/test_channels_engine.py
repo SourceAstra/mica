@@ -388,7 +388,7 @@ def test_reading_job_waits_for_report_being_generated_elsewhere(tmp_path: Path, 
     plugin = _RecordingPlugin(FEISHU_MANIFEST, feishu_renderer, "fei")
     _use(w, plugin)
     cluster_id, candidate_id = _first_candidate(w)
-    source = w.hub.engine._prepare_candidate_source_sync(candidate_id)
+    source = w.hub.engine.state.reading_sources.prepare("candidate", candidate_id, upgrade_excerpt=True)
 
     def slow_produce(*args: Any, **kwargs: Any) -> dict[str, Any]:
         time.sleep(1.2)  # 真实路径里此时在等模型返回，租约一直被持有

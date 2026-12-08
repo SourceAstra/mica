@@ -7,12 +7,6 @@ import type { ModelPoolEntry, ModelPoolResponse, ReaderChatMessage } from "./typ
 export type ReaderPreset = { id: string; label: string; followup?: boolean };
 
 /** 伴读工作台的追问预设（内置默认，接口下发后端内置提示词配置后覆盖）。 */
-export const READER_FOLLOWUP_PRESETS: ReaderPreset[] = [
-  { id: "plain_language", label: "大白话讲透" },
-  { id: "formulas_metrics", label: "拆解参数与细节" },
-  { id: "engineering_tradeoffs", label: "工程落地权衡" },
-];
-
 /**
  * 共享伴读对话内核：同一后端 `/reader/{type}/{id}`（历史 + 清空 + SSE 流式追问）。
  * 负责伴读工作台的模型选择与追问。
@@ -31,7 +25,7 @@ export function useReaderChat({
   initialModelUid?: string;
 }) {
   const [messages, setMessages] = useState<ReaderChatMessage[]>([]);
-  const [presets, setPresets] = useState<ReaderPreset[]>(READER_FOLLOWUP_PRESETS);
+  const [presets, setPresets] = useState<ReaderPreset[]>([]); // 预设标签由后端接口下发，前端不存第二份文案
   const [models, setModels] = useState<ModelPoolEntry[]>([]);
   const [modelStatus, setModelStatus] = useState<"loading" | "ready" | "error">("loading");
   const [modelUid, setModelUid] = useState(initialModelUid);

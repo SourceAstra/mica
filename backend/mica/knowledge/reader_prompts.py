@@ -1,10 +1,10 @@
 """技术伴读提示词配置：内置层 BUILTIN_PROMPTS 常量 + 用户层 <工作区根>/reader_prompts.toml。
 
 - 内置层是随代码编译分发的 Python 常量（reader_prompts_builtin），明文 TOML 不落盘、
-  不进发行包与公开仓；提示词集中在该数据模块，业务代码不硬编码。涵盖四组：追问 system_prompt、
-  追问 presets、首轮精读报告管线的 report.markdown/read/translate、
-  Chrome Gemini 引导的 gemini.* 复制提示词模板；
-- 用户层同名文件整体覆盖 system_prompt 与 report.* / gemini.* 单键、按 id 覆盖/新增 presets（不能删除内置项）；
+  不进发行包与公开仓；提示词集中在该数据模块。内置伴读与 Gemini 共用 report.markdown_* 和追问预设；
+  追问与首轮报告按文档类型分 web/paper 两版（*_web/*_paper；判定见 reading_sources.doc_kind：
+  paper=带 PDF 原件的论文/白皮书，web=网页技术情报），report.translate 与 presets 两类共用。
+- 用户层同名文件整体覆盖 *_web/*_paper 与 report.* 单键、按 id 覆盖/新增 presets（不能删除内置项）；
 - 内置层常量与用户层文件走同一套校验；坏文件与非法条目跳过并记日志（内置层 ERROR、用户层 WARNING），
   不阻断服务；
 - 用户层按文件 mtime 签名缓存，改文件即热生效，无需重启；内置层随代码走，改完需重启服务。
@@ -26,20 +26,14 @@ log = logging.getLogger("mica.reader_prompts")
 BUILTIN_SOURCE = "reader_prompts_builtin.BUILTIN_PROMPTS"
 USER_FILENAME = "reader_prompts.toml"
 
-# 首轮精读报告管线的三段提示词（reading_reports 消费）。
-REPORT_KEYS = ("markdown", "read", "translate")
+# 伴读文档类型：与 reading_sources.doc_kind 的返回值、提示词键后缀一一对应。
+DOC_KINDS = ("web", "paper")
 
-# Chrome Gemini 侧栏引导式伴读「复制提示词」模板键（前端 GeminiReading 拼装消费）：
-# 主伴读提示词（web/pdf 开头、语言行、术语规则、证据约束、格式、元信息头、六节结构、原文地址）
-# + 价值研判追问（开头、画像头、五行画像 label、要求）。
-GEMINI_KEYS = (
-    "web_opening", "pdf_opening", "language_use", "language_follow_source",
-    "terms_rule", "evidence", "format_spec", "meta_header", "sections", "source_url_line",
-    "verdict_opening", "verdict_profile_header",
-    "verdict_topic_label", "verdict_preferred_label", "verdict_suppressed_label",
-    "verdict_prefer_rules_label", "verdict_suppress_rules_label",
-    "verdict_ask",
-)
+# 追问对话系统提示词键（按文档类型两版）。
+SYSTEM_PROMPT_KEYS = tuple(f"system_prompt_{kind}" for kind in DOC_KINDS)
+
+# 首轮精读报告管线的提示词键（reading_reports 消费；markdown 按类型两版，read/translate 共用）。
+REPORT_KEYS = ("markdown_web", "markdown_paper", "read", "translate")
 
 _ID_RE = re.compile(r"^[a-z0-9_]+$")
 
@@ -47,7 +41,7 @@ _ID_RE = re.compile(r"^[a-z0-9_]+$")
 FALLBACK_SYSTEM_PROMPT = (
     "你是 Mica 智库的技术伴读工程师，严格以提供的文档内容为依据，"
     "讲清原理、关键机制与工程权衡；原文未提及的细节直言「原文未明确提及」，严禁杜撰。\n\n"
-    "{context_block}"
+        "{context_block}"
 )
 # report.* 缺失时的兜底（不带占位符，报告管线不渲染 context_block）。
 FALLBACK_REPORT_PROMPT = (
@@ -70,24 +64,26 @@ def user_prompts_path(root: Any) -> Path | None:
 
 
 def _empty_layer() -> dict[str, Any]:
-    """一层配置的空壳（system_prompt 缺失、四组全空）。"""
-    return {"system_prompt": None, "presets": {}, "report": {}, "gemini": {}}
+    out: dict[str, Any] = {key: None for key in SYSTEM_PROMPT_KEYS}
+    out.update({"presets": {}, "report": {}})
+    return out
 
 
 def _validate_layer(data: dict[str, Any], layer: str, source: str) -> dict[str, Any]:
-    """校验单层已解析配置：{'system_prompt': str|None, 'presets': {id: {...}}, 'report': {key: str}, 'gemini': {key: str}}。
+    """校验单层已解析配置。
 
     内置层常量与用户层文件共用同一套规则；source 仅用于日志定位。
     """
     out = _empty_layer()
     level = logging.ERROR if layer == "builtin" else logging.WARNING
-    raw_prompt = data.get("system_prompt")
-    if raw_prompt is None:
-        pass
-    elif not isinstance(raw_prompt, str) or not raw_prompt.strip():
-        log.log(level, "伴读提示词配置 %s（%s 层）system_prompt 须为非空字符串，已忽略", source, layer)
-    else:
-        out["system_prompt"] = raw_prompt
+    for key in SYSTEM_PROMPT_KEYS:
+        raw_prompt = data.get(key)
+        if raw_prompt is None:
+            pass
+        elif not isinstance(raw_prompt, str) or not raw_prompt.strip():
+            log.log(level, "伴读提示词配置 %s（%s 层）%s 须为非空字符串，已忽略", source, layer, key)
+        else:
+            out[key] = raw_prompt
     raw_presets = data.get("presets")
     if raw_presets is not None:
         if not isinstance(raw_presets, dict):
@@ -124,29 +120,12 @@ def _validate_layer(data: dict[str, Any], layer: str, source: str) -> dict[str, 
             sub = raw_report.get(key)
             if sub is None:
                 continue
-            if not isinstance(sub, dict):
-                log.log(level, "伴读提示词配置 %s（%s 层）report.%s 须为表，已跳过", source, layer, key)
-                continue
-            sp = sub.get("system_prompt")
-            if isinstance(sp, str) and sp.strip():
-                out["report"][key] = sp
-            elif sp is not None:
-                log.log(level, "伴读提示词配置 %s（%s 层）report.%s system_prompt 须为非空字符串，已忽略",
-                        source, layer, key)
+            if isinstance(sub, str) and sub.strip():
+                out["report"][key] = sub
+            else:
+                log.log(level, "伴读提示词配置 %s（%s 层）report.%s 须为非空字符串，已跳过", source, layer, key)
     elif raw_report is not None:
         log.log(level, "伴读提示词配置 %s（%s 层）report 须为表，已忽略", source, layer)
-    raw_gemini = data.get("gemini")
-    if isinstance(raw_gemini, dict):
-        for key in GEMINI_KEYS:
-            val = raw_gemini.get(key)
-            if val is None:
-                continue
-            if isinstance(val, str) and val.strip():
-                out["gemini"][key] = val
-            else:
-                log.log(level, "伴读提示词配置 %s（%s 层）gemini.%s 须为非空字符串，已忽略", source, layer, key)
-    elif raw_gemini is not None:
-        log.log(level, "伴读提示词配置 %s（%s 层）gemini 须为表，已忽略", source, layer)
     return out
 
 
@@ -177,8 +156,8 @@ def _signature(paths: list[Path | None]) -> tuple:
 def load_reader_prompts(user_path: Path | None = None) -> dict[str, Any]:
     """加载并合并内置层与用户层提示词（mtime 变化自动重载）。
 
-    返回 {'system_prompt': str, 'presets': {id: {label, instruction, followup}},
-    'report': {markdown|read|translate: system_prompt}, 'gemini': {key: str}}。
+    返回 {'system_prompt_web/paper': str, 'presets': {id: {label, instruction, followup}},
+    'report': {markdown_web|markdown_paper|read|translate: system_prompt}}。
     """
     key = _signature([user_path])
     if _CACHE["key"] == key and _CACHE["user_path"] == (str(user_path) if user_path else None):
@@ -188,21 +167,20 @@ def load_reader_prompts(user_path: Path | None = None) -> dict[str, Any]:
     user = (
         _parse_layer(user_path, "user")
         if user_path is not None and user_path.is_file()
-        else {"system_prompt": None, "presets": {}, "report": {}, "gemini": {}}
+        else _empty_layer()
     )
-    if builtin["system_prompt"] is None:
-        log.error("内置伴读提示词缺失或损坏，已回落到兜底提示词")
+    if any(builtin[key] is None for key in SYSTEM_PROMPT_KEYS):
+        log.error("内置伴读提示词缺失或损坏（%s），已回落到兜底提示词",
+                  "、".join(key for key in SYSTEM_PROMPT_KEYS if builtin[key] is None))
     report = {**builtin["report"], **user["report"]}
     for rk in REPORT_KEYS:
         if rk not in report:
             log.error("内置伴读提示词缺少 report.%s，已回落到兜底提示词", rk)
             report[rk] = FALLBACK_REPORT_PROMPT
     config = {
-        "system_prompt": user["system_prompt"] or builtin["system_prompt"] or FALLBACK_SYSTEM_PROMPT,
+        **{key: user[key] or builtin[key] or FALLBACK_SYSTEM_PROMPT for key in SYSTEM_PROMPT_KEYS},
         "presets": {**builtin["presets"], **user["presets"]},
         "report": report,
-        # gemini 逐键合并，缺键由前端兜底文案补齐（不强求全键）。
-        "gemini": {**builtin["gemini"], **user["gemini"]},
     }
     _CACHE["key"] = key
     _CACHE["user_path"] = str(user_path) if user_path else None
@@ -222,6 +200,14 @@ def render_system_prompt(
 ) -> str:
     """伴读追问 system_prompt 的占位符渲染。"""
     return render_prompt(template, {"role_hint": role_hint, "domains_hint": domains_hint, "context_block": context_block})
+
+
+def render_markdown_prompt(
+    workspace: Any, *, doc_kind: str, source_reference: str, coverage_hint: str
+) -> str:
+    """内置与外部伴读共用当前工作区的 Markdown 报告模板。"""
+    template = prompts_for(workspace)["report"][f"markdown_{doc_kind}"]
+    return render_prompt(template, {"source_reference": source_reference, "coverage_hint": coverage_hint})
 
 
 def prompts_for(workspace: Any) -> dict[str, Any]:

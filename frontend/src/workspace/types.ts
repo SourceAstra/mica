@@ -53,6 +53,8 @@ export type ReadingEvaluation = {
   verdict?: UnifiedFeedbackVerdict;
   rating: ReadingRating;
   reason: string;
+  reason_code?: string | null;
+  reading_claim_id?: string | null;
   concepts: string[];
   domain: string;
   topic_branch: string;
@@ -524,6 +526,7 @@ export type DiscoveryFunnel = {
 };
 
 export type DiscoveryCandidate = SourceCandidate & {
+  reading_claim?: ReadingCardClaim | null;
   source_id: string;
   source_title: string;
   domain: string;
@@ -540,6 +543,7 @@ export type DiscoveryCandidate = SourceCandidate & {
   analysis?: CandidateAnalysis;
   signal?: CandidateSignalLink | null;
   kept_item_id?: string | null;
+  kept_topics?: string[];
   evaluation?: EvaluationSummary | null;
   user_verdict?: SignalCluster["user_verdict"];
   paper?: DiscoveryPaper | null;
@@ -616,6 +620,10 @@ export type DiscoveryProcessingResult = {
   supplemented: number; failed: number; started: boolean; running: boolean;
   error: string | null; retry_at: string | null; reason?: string;
   model_uid?: string; interrupted?: boolean; waiting_for_model?: boolean; budget_exhausted?: boolean;
+  deferred_only?: boolean;
+  auto_resume?: boolean; retry_limit_reached?: boolean;
+  paused_pending?: number; excerpt_exhausted?: number;
+  excerpt_blocker?: "disabled" | "budget" | null;
   /** 用户主动停止了本轮萃取（区别于租约丢失等被动中断）。 */
   cancelled?: boolean;
   pending?: number; has_more?: boolean; manual?: boolean; progress?: DiscoveryScreeningProgress;
@@ -1117,7 +1125,16 @@ export type ScoreBreakdown = {
   knowledge_delta?: "new_evidence" | "data_update" | "counter_evidence" | "routine";
 };
 
+export type ReadingCardClaim = {
+  id: string;
+  text: string;
+  markdown?: string;
+  coverage: "short" | "excerpt" | "sampled" | "full_text" | "unknown" | "external";
+  report_key: string | null;
+};
+
 export type SignalCluster = {
+  reading_claim?: ReadingCardClaim | null;
   core_claim?: string;
   core_result?: string;
   id: string;
@@ -1146,6 +1163,7 @@ export type SignalCluster = {
   conflict_page_id: string | null;
   conflict_summary: string;
   kept_item_id: string | null;
+  kept_topics?: string[];
   paper?: DiscoveryPaper | null;
   evaluation?: EvaluationSummary | null;
   user_verdict:
@@ -1352,6 +1370,7 @@ export type UnifiedVaultDoc = {
   status: string;
   trust_tier: "human_verified" | "ai_anchored" | "archived_vault";
   visibility: "public_source" | "local_only";
+  origin_url?: string | null;
   filename?: string;
   media_type?: string;
   usage: {

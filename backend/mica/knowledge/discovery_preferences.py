@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
@@ -65,6 +67,8 @@ def normalize_directions(raw: Any, domains: list[str], description: str, *, infe
             raise WorkspaceError("发现方向的深度或证据偏好无效", 422)
         quote = text(item.get("quote", ""), 300)
         query = text(item.get("query", ""), 300)
+        sleep_name = text(item.get("sleep_public_name", ""), 100) if not inferred else ""
+        sleep_goal = text(item.get("sleep_public_goal", ""), 200) if sleep_name else ""
         examples = []
         raw_examples = [] if inferred else item.get("examples", [])
         if not isinstance(raw_examples, list) or len(raw_examples) > 5:
@@ -93,6 +97,7 @@ def normalize_directions(raw: Any, domains: list[str], description: str, *, infe
             "origin": "inferred" if inferred or item.get("origin") == "inferred" else "manual",
             "public_search": not inferred and item.get("public_search") is True and bool(query),
             "query": query, "examples": examples,
+            **({"sleep_public_name": sleep_name, "sleep_public_goal": sleep_goal} if sleep_name else {}),
         })
     return directions
 
@@ -284,6 +289,58 @@ def _related_reason(direction: dict[str, Any], text: str) -> str:
             if all(support) and not any(_match(term, text) for term in direction["avoid_terms"]):
                 return f"语义关联「{'、'.join([anchor, *support])}」（候选待确认）"
     return ""
+
+
+_SCOPE_STOP = frozenset("a an the of for in on to from with our new study analysis approach method based and or by toward towards evaluation framework".split())
+
+
+def _example_phrases(text: str) -> set[str]:
+    tokens = re.findall(r"[a-z][a-z0-9]{2,}", text.casefold())
+    english = {f"{a} {b}" for a, b in zip(tokens, tokens[1:]) if a not in _SCOPE_STOP and b not in _SCOPE_STOP}
+    chinese = {m[i:i+3] for m in re.findall(r"[\u4e00-\u9fff]{3,}", text) for i in range(len(m)-2)}
+    return english | chinese
+
+
+def prepare_ranking_scopes(profile: dict[str, Any], feedback: Sequence[dict[str, Any]] = ()) -> list[tuple[dict[str, Any], set[str]]]:
+    """Use recurring phrases from distinct, user-approved samples in this direction only."""
+    scopes = []
+    mapped = {"high_value": "wanted", "useful": "wanted", "irrelevant": "irrelevant"}
+    by_scope: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for r in feedback:
+        if r.get("direction_id") and r.get("verdict") in mapped:
+            by_scope.setdefault((r.get("domain") or "", r["direction_id"]), []).append(
+                {**r, "vote": mapped[r["verdict"]]}
+            )
+    for d in profile.get("discovery_directions", []):
+        positive: dict[str, set[str]] = {}
+        negatives: set[str] = set()
+        for e in [*d["examples"], *by_scope.get((d["domain"], d["id"]), [])]:
+            identity = str(e.get("url") or e.get("candidate_id") or "").split("?", 1)[0].rstrip("/")
+            title = str(e.get("title") or "").strip()
+            if not identity or not title:
+                continue
+            phrases = _example_phrases(title)
+            if e["vote"] == "wanted":
+                positive.setdefault(identity, phrases)
+            elif e["vote"] == "irrelevant":
+                negatives.update(phrases)
+        counts = Counter(term for sample in positive.values() for term in sample)
+        recurring = {term for term, n in counts.items() if n >= 2 and term not in negatives}
+        if recurring:
+            scopes.append((d, recurring))
+    return scopes
+
+
+def evidence_ranking_direction(row: Any, scopes: list[tuple[dict[str, Any], set[str]]],
+                               fit: DirectionFit, quotes: tuple[str, ...]) -> str:
+    """A soft local ranking association only; never changes the confirmed feedback direction."""
+    if fit.confirmed_direction_id or fit.status == "excluded" or not quotes or (fit.reason and not fit.weak_match):
+        return ""
+    title, excerpt = str(row["title"] or "").casefold(), str(row["excerpt"] or "").casefold()
+    candidate = _example_phrases(title)
+    matches = [d["id"] for d, cues in scopes if d["domain"] == row["domain"] and candidate & cues
+               and not any(_match(t, title+" "+excerpt) for t in d["avoid_terms"])]
+    return matches[0] if len(matches) == 1 else ""
 
 
 def learning_direction(profile: dict[str, Any], row: Any, brief: dict[str, Any] | None = None) -> dict[str, Any]:

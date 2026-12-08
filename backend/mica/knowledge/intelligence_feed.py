@@ -12,8 +12,9 @@ from zoneinfo import ZoneInfo
 
 from .discovery_papers import _ARXIV_VERSION, arxiv_id, paper_state
 from .intelligence import BRIEF_READY_SQL, LEGACY_TASTE_FILTER_SQL, SCREENING_FILTERED_SQL
+from .material_catalog import load_item_topics_map
 from .usage import UsageStore, canonical_article_key
-from .workspace import WorkspaceError, WorkspaceStore
+from .workspace import WorkspaceError, WorkspaceStore, _json
 
 _TRACKING_PARAMS = frozenset({"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid", "ref", "spm"})
 
@@ -131,8 +132,8 @@ def select_unique_active_clusters(
 
 PAGE_SIZE = 40
 _VIEWS = ("intelligence", "pending", "needs_excerpt", "filtered")
-def _entries_sql(has_feedback_table: bool) -> str:
-    dismiss_clause = (
+def candidate_visibility_sql(db: sqlite3.Connection) -> str:
+    return (
         """
           AND NOT EXISTS (
               SELECT 1 FROM feedback_records fr
@@ -143,9 +144,12 @@ def _entries_sql(has_feedback_table: bool) -> str:
                     OR json_extract(fr.evidence_json,'$.candidate_id')=c.id
                 )
           )"""
-        if has_feedback_table
+        if _has_table(db, "feedback_records")
         else ""
     )
+
+
+def _entries_sql(db: sqlite3.Connection) -> str:
     return f"""
     WITH entries AS (
         SELECT c.id,c.source_id,c.title,c.url,COALESCE(c.publication_date,c.published_at) AS published_at,
@@ -172,7 +176,8 @@ def _entries_sql(has_feedback_table: bool) -> str:
           AND (:query='' OR instr(lower(c.title || ' ' || s.title || ' ' || c.excerpt
                                         || ' ' || COALESCE(json_extract(f.brief_json,'$.title'),'')
                                         || ' ' || COALESCE(json_extract(f.brief_json,'$.summary'),'')
-                                        || ' ' || COALESCE(json_extract(f.brief_json,'$.topic'),'')), lower(:query))>0){dismiss_clause}
+                                        || ' ' || COALESCE(json_extract(f.brief_json,'$.topic'),'')), lower(:query))>0)
+          {candidate_visibility_sql(db)}
     ), ranked AS (
         SELECT *, ROW_NUMBER() OVER (
             PARTITION BY reader_view,domain,CASE WHEN reader_view='intelligence' THEN url ELSE id END
@@ -272,7 +277,7 @@ def read_pipeline_funnel(
         "end": end,
         "query": "",
     }
-    entries_sql = _entries_sql(_has_table(db, "feedback_records"))
+    entries_sql = _entries_sql(db)
     counts = dict.fromkeys(_VIEWS, 0)
     counts.update(dict(db.execute(
         entries_sql + "SELECT reader_view,COUNT(*) FROM ranked WHERE position=1 GROUP BY reader_view",
@@ -313,6 +318,10 @@ def read_pipeline_funnel(
     }
 
 
+def _candidate_article_key(row: sqlite3.Row) -> str:
+    return canonical_article_key(url=row["url"] or "", target_type="candidate", target_id=row["id"])
+
+
 def read_intelligence_feed(
     db: sqlite3.Connection,
     *,
@@ -324,6 +333,7 @@ def read_intelligence_feed(
     query: str,
     offset: int,
     date_range: str = "",
+    unrated_only: bool = False,
 ) -> dict[str, Any]:
     if status not in (*_VIEWS, "unprocessed", "current", "all", "selected"):
         raise WorkspaceError("未知的情报状态", 422)
@@ -334,23 +344,29 @@ def read_intelligence_feed(
         "domain": domain, "source_id": source_id, "start": start, "end": end,
         "query": query.strip()[:160], "status": status, "offset": offset, "limit": PAGE_SIZE + 1,
     }
-    has_feedback = _has_table(db, "feedback_records")
-    entries_sql = _entries_sql(has_feedback)
+    entries_sql = _entries_sql(db)
+    where_visible = "WHERE position=1"
+    if unrated_only:
+        # unrated_only 是未评价优先排序，不是过滤：已评价条目置后仍返回
+        matching = db.execute(entries_sql + "SELECT id,url FROM ranked WHERE position=1", params)
+        keys = {row["id"]: _candidate_article_key(row) for row in matching}
+        evaluated = UsageStore.fetch_evaluation_map(db, list(keys.values()))
+        params["rated_ids"] = _json([ident for ident, key in keys.items() if key in evaluated])
     counts = dict.fromkeys(_VIEWS, 0)
     counts.update(dict(db.execute(
-        entries_sql + "SELECT reader_view,COUNT(*) FROM ranked WHERE position=1 GROUP BY reader_view", params
+        entries_sql + f"SELECT reader_view,COUNT(*) FROM ranked {where_visible} GROUP BY reader_view", params
     ).fetchall()))
     rows = db.execute(
-        entries_sql + """
+        entries_sql + f"""
         SELECT ranked.*, p.source_hash AS paper_hash, p.item_id AS paper_item_id
         FROM ranked LEFT JOIN paper_downloads p ON p.candidate_id=ranked.id
-        WHERE position=1
+        {where_visible}
           AND (:status='all'
                OR (:status='unprocessed' AND reader_view IN ('pending','needs_excerpt'))
                OR (:status='current' AND status<>'filtered')
                OR (:status='selected' AND status='selected')
                OR reader_view=:status)
-        ORDER BY seen_at DESC,id DESC LIMIT :limit OFFSET :offset
+        ORDER BY {"ranked.id IN (SELECT value FROM json_each(:rated_ids))," if unrated_only else ""}seen_at DESC,id DESC LIMIT :limit OFFSET :offset
         """,
         params,
     ).fetchall()
@@ -386,17 +402,11 @@ def read_intelligence_feed(
                 "dismissed": dismissed,
             }
 
-    eval_keys = {
-        row["id"]: canonical_article_key(
-            url=row["url"] or "",
-            target_type="candidate",
-            target_id=row["id"],
-            visibility="public_source",
-        )
-        for row in page_rows
-    }
+    eval_keys = {row["id"]: _candidate_article_key(row) for row in page_rows}
     eval_map = UsageStore.fetch_evaluation_map(db, list(eval_keys.values()))
     kept_items = WorkspaceStore.anchored_items_by_url(db, [row["url"] for row in page_rows])
+    kept_ids = list(kept_items.values()) + [r["paper_item_id"] for r in page_rows if r["paper_item_id"]]
+    kept_topics = load_item_topics_map(db, kept_ids)
 
     candidates = []
     for row in page_rows:
@@ -420,6 +430,7 @@ def read_intelligence_feed(
         paper_hash = entry.pop("paper_hash")
         paper_item_id = entry.pop("paper_item_id")
         entry["kept_item_id"] = paper_item_id or kept_items.get(entry["url"])
+        entry["kept_topics"] = kept_topics.get(entry["kept_item_id"] or "", [])
         entry["paper"] = paper_state(entry["id"], paper_hash, paper_item_id) if arxiv_id(entry["url"]) else None
         attempts = entry.pop("excerpt_attempts")
         attempt = {

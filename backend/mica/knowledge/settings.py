@@ -2000,12 +2000,10 @@ class SettingsStore:
         """按睡梦应用路由尝试候选，支持故障切换按备模容量重装批及独立计量。"""
         if not 0 <= max_input_tokens <= 256000 or not 0 <= max_output_tokens <= 65536:
             raise WorkspaceError("睡梦复盘输入预算须为 0（跟随设置）或 1–256000 Token，输出上限须为 0–65536 Token", 422)
-        candidates, policy, app_cfg = self._resolve_pool_candidates(
+        candidates, _, app_cfg = self._resolve_pool_candidates(
             app="sleep", max_tokens_override=max_output_tokens,
         )
         requested_input = max_input_tokens or int(app_cfg.get("max_input_tokens") or 16000)
-        language = "the article's language" if policy["language"] == "source" else policy["language"]
-        system += f"\nWrite reasons in {language}. Keep original technical terms in searches."
         totals = attempt_usage if attempt_usage is not None else {}
         totals.update(requests=0, estimated_input_tokens=0, input_tokens=0, output_tokens=0)
         total_timeout_s = int(timeout_override or app_cfg.get("timeout_seconds") or 0)

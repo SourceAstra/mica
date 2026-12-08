@@ -796,7 +796,8 @@
 
 .tr-gemini,
 .tr-gemini-handoff,
-.tr-gemini-result {
+.tr-gemini-result,
+.tr-report-editor {
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -832,8 +833,18 @@
 }
 
 .tr-gemini-handoff,
-.tr-gemini-result {
+.tr-gemini-result,
+.tr-report-editor {
   gap: 10px;
+}
+
+.tr-card-claim-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-bottom: 4px;
+  color: var(--v5-text);
 }
 
 .tr-gemini-handoff-details > summary {
@@ -1067,6 +1078,7 @@
 
 .tr-eval-reason-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   flex: 1 1 200px;
@@ -1088,6 +1100,10 @@
 
 .workspace-app .tr-eval-reason-input::placeholder {
   color: var(--v5-muted);
+}
+
+.workspace-app .tr-eval-reason-tag {
+  flex: 1 1 100%;
 }
 
 .workspace-app .tr-eval-reason-input:focus {

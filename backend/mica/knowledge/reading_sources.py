@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
+import threading
 from dataclasses import dataclass, replace
 from typing import Any
 
-from .discovery_papers import arxiv_id
-from . import runlog
-from .reading_reports import ReadingSource
+from .discovery_papers import DiscoveryPapers, arxiv_id, has_pdf_attachment
+from . import runlog, web_capture
+from .output_language import read_value
+from .reading_reports import ReadingReports, ReadingSource, report_card_thesis, report_thesis_quotes
 from .releases import KnowledgeStore
 from .sources import public_url
-from .workspace import MAX_TEXT_BYTES, WorkspaceError, WorkspaceStore, _json, _now
+from .workspace import MAX_SOURCE_BYTES, MAX_TEXT_BYTES, WorkspaceError, WorkspaceStore, _json, _now
 
 _EMPTY_TEXT = hashlib.sha256(b"").hexdigest()
 
@@ -33,6 +36,10 @@ def _public_origin(url: str) -> str:
 def _normalized_origin(url: str) -> str:
     identifier = arxiv_id(url)
     return f"https://arxiv.org/abs/{identifier}" if identifier else _public_origin(url)
+
+
+def reading_doc_kind(*, candidate_url: str = "", external_revision: str = "") -> str:
+    return "paper" if has_pdf_attachment(candidate_url) or external_revision.startswith("original:") else "web"
 
 
 @dataclass(frozen=True)
@@ -55,14 +62,18 @@ class ReadingCandidate:
 class ReadingSources:
     def __init__(self, workspace: WorkspaceStore):
         self.workspace = workspace
+        self._prepare_lock = threading.Lock()  # 取原文与登记串行，发现页、智库、IM 共用同一把锁
 
     def open(self) -> None:
         with self.workspace.connection(write=True) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS external_reading_reports (
                 revision TEXT PRIMARY KEY,
                 markdown TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                original_markdown TEXT
             )""")
+            if "original_markdown" not in {row["name"] for row in db.execute("PRAGMA table_info(external_reading_reports)")}:
+                db.execute("ALTER TABLE external_reading_reports ADD COLUMN original_markdown TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS reading_source_revisions (
                 id TEXT PRIMARY KEY,
                 source_hash TEXT NOT NULL,
@@ -95,7 +106,7 @@ class ReadingSources:
 
     @staticmethod
     def _source_from_row(row: sqlite3.Row, visibility: str) -> ReadingSource:
-        return ReadingSource(row["id"], row["title"], row["url"], row["coverage"], row["text_hash"], visibility)
+        return ReadingSource(row["id"], row["title"], row["url"], row["coverage"], row["text_hash"], visibility, row["source_hash"])
 
     @staticmethod
     def _identity(source_hash: str, text_hash: str, coverage: str, url: str) -> str:
@@ -117,6 +128,53 @@ class ReadingSources:
     def candidate(self, candidate_id: str) -> ReadingCandidate:
         with self.workspace.connection() as db:
             return self._candidate(db, candidate_id)
+
+    def card_claim(self, db: sqlite3.Connection, candidate_id: str, *, observed_id: str = "") -> dict[str, Any]:
+        candidate = self._candidate(db, candidate_id)
+        short_id = f"short:{candidate.id}:{candidate.material_revision}"
+        short = {"id": short_id, "text": "", "coverage": "short", "report_key": None}
+        if observed_id == short_id:
+            return short
+        revision = self._candidate_default_revision(db, candidate)
+        source = self._captured(db, candidate)
+        if revision.startswith("original:") and source and source.source_hash != revision.removeprefix("original:"):
+            source = None
+        row = ReadingReports.cached_row(db, source, read_value(db)["language"], saved_fallback=True) if source else None
+        report = json.loads(row["report_json"]) if row and row["report_json"] else {}
+        coverage, report_key = "external", None
+        if report and source:
+            counts = re.search(r"passages=(\d+)/(\d+)", report.get("coverage_note") or "")
+            selected = report.get("selected_passages", int(counts[1]) if counts else None)
+            total = report.get("total_passages", int(counts[2]) if counts else None)
+            coverage = ("excerpt" if source.coverage == "excerpt" else "unknown" if not total else
+                        "full_text" if selected == total else "sampled")
+            report_key = report.get("id")
+        else:
+            revision = self._external_revision(db, "candidate", candidate_id)
+            saved = db.execute("SELECT markdown,updated_at FROM external_reading_reports WHERE revision=?", (revision,)).fetchone()
+            if saved is None:
+                return short
+            report = {"markdown": saved["markdown"]}
+            report_key = saved["updated_at"]
+        claim = report_card_thesis(report)
+        if not claim:
+            return short
+        version = hashlib.sha256(_json([candidate.id, candidate.material_revision, revision,
+                                        source.id if source else None, report]).encode()).hexdigest()
+        projection = {"id": version, "text": claim, "coverage": coverage, "report_key": report_key}
+        if not observed_id:
+            projection["markdown"] = report_card_thesis(report, formatted=True)
+        if observed_id == version and coverage != "external" and not report.get("edited_markdown"):
+            quotes: list[str] = []
+            # 五节文稿结构没有「关键原文摘录」节、quotes 恒空：只有含摘录节的存量报告才值得读原文全文。
+            if source and "关键原文摘录" in (report.get("markdown") or ""):
+                try:
+                    original = self.workspace.read_object(source.text_hash).decode("utf-8", errors="replace")
+                except WorkspaceError:
+                    original = ""
+                quotes = report_thesis_quotes(report, original)
+            projection["quotes"] = quotes
+        return projection
 
     def _shared_external_revision(self, db: sqlite3.Connection, origin: str) -> str | None:
         if not origin:
@@ -228,10 +286,40 @@ class ReadingSources:
                 report = None
             else:
                 report = {"markdown": markdown.strip(), "updated_at": _now()}
-                db.execute("""INSERT INTO external_reading_reports VALUES(?,?,?)
-                    ON CONFLICT(revision) DO UPDATE SET markdown=excluded.markdown,updated_at=excluded.updated_at""",
-                    (revision, report["markdown"], report["updated_at"]))
+                saved = db.execute("""INSERT INTO external_reading_reports(revision,markdown,updated_at) VALUES(?,?,?)
+                    ON CONFLICT(revision) DO NOTHING""", (revision, report["markdown"], report["updated_at"]))
+                if not saved.rowcount:
+                    raise WorkspaceError("伴读结果已导入，请重新打开后编辑", 409)
         return {"external_report": report}
+
+    def edit_report(self, target_type: str, target_id: str, *, kind: str, revision: str, version: str, markdown: str) -> None:
+        markdown = markdown.strip()
+        if not markdown or len(markdown.encode("utf-8")) > MAX_TEXT_BYTES:
+            raise WorkspaceError("伴读结果不能为空且不能超过正文大小上限", 422)
+        if kind not in ("internal", "external") or target_type not in ("candidate", "item", "knowledge_page"):
+            raise WorkspaceError("伴读类型无效", 422)
+        if not revision or not version:
+            raise WorkspaceError("缺少原文或伴读版本", 422)
+        with self.workspace.connection(write=True) as db:
+            if kind == "external":
+                if self._external_revision(db, target_type, target_id) != revision:
+                    raise WorkspaceError("原文版本已变化，请重新打开后编辑", 409)
+                saved = db.execute(
+                    """UPDATE external_reading_reports
+                       SET original_markdown=COALESCE(original_markdown,markdown),markdown=?,updated_at=?
+                       WHERE revision=? AND updated_at=?""",
+                    (markdown, _now(), revision, version),
+                )
+                if not saved.rowcount:
+                    raise WorkspaceError("伴读版本已变化，请重新打开后编辑", 409)
+            else:
+                source = (
+                    self._captured(db, self._candidate(db, target_id)) if target_type == "candidate"
+                    else self._item_source(db, target_type, target_id)[0]
+                )
+                if source is None or source.id != revision:
+                    raise WorkspaceError("原文版本已变化，请重新打开后编辑", 409)
+                ReadingReports.edit_cached(db, source, version, markdown)
 
     @staticmethod
     def _captured_by_origin(db: sqlite3.Connection, origin: str, excerpt_hash: str) -> ReadingSource | None:
@@ -267,6 +355,133 @@ class ReadingSources:
         with self.workspace.connection() as db:
             return self._captured(db, self._candidate(db, candidate_id))
 
+    def page_url(self, target_type: str, target_id: str) -> str:
+        """目标对应的公开网页地址，供可见窗口打开。"""
+        if target_type == "candidate":
+            url = self.candidate(target_id).url
+            if has_pdf_attachment(url):
+                raise WorkspaceError("这篇是 PDF，请先下载原件", 409)
+            return public_url(url)
+        with self.workspace.connection() as db:
+            return self._item_source(db, target_type, target_id)[0].url
+
+    def prepare(
+        self, target_type: str, target_id: str, *, upgrade_excerpt: bool = False, strict: bool = False,
+        preserve_external: bool = False, visible: bool = False, budget: float | None = None,
+    ) -> ReadingSource:
+        """取原文的唯一入口（发现条目、智库条目与 IM 共用）：PDF 下载、网页走 web_capture，取不到退回短摘并登记。"""
+        if target_type != "candidate":
+            return self._prepare_item(target_type, target_id, strict=strict, visible=visible, budget=budget)
+        with self._prepare_lock:
+            existing, candidate = self.captured_candidate(target_id), self.candidate(target_id)
+            # 只存了全文、没存网页快照的旧版本：按需重取一次把原件补上
+            refresh = bool(upgrade_excerpt and existing and existing.coverage == "full_text" and not existing.has_original and not has_pdf_attachment(candidate.url))
+            if existing and not (refresh or visible) and (existing.coverage == "full_text" or not upgrade_excerpt):
+                return existing
+            text = original_hash = ""
+            try:
+                if has_pdf_attachment(candidate.url):
+                    if preserve_external:
+                        raise WorkspaceError("请先手动下载 PDF 原件", 409)
+                    from mica.api.workspace import _pdf_text_python  # 知识层不静态依赖 API 层，沿用 IM 引擎既有做法
+
+                    papers = DiscoveryPapers(self.workspace)
+                    papers.download(target_id)
+                    paper = papers.read_download(target_id)
+                    original_hash = paper.source_hash
+                    text = self.extracted_pdf_text(original_hash)
+                    if text is None:
+                        text = _pdf_text_python(paper.data)
+                else:
+                    page = web_capture.capture_visible() if visible else web_capture.capture(candidate.url, title=candidate.title, budget=budget)
+                    text, original_hash = page.text, self._write_original(page.html)
+            except (WorkspaceError, ValueError) as exc:
+                if strict:
+                    raise WorkspaceError(web_capture.friendly(exc), 422) from exc
+                if not candidate.excerpt:
+                    raise WorkspaceError(f"未取得可精读的原文：{exc}", 422) from exc
+            if strict and not text.strip():
+                raise WorkspaceError("未能从目标网页提取到足够的正文内容", 422)
+            return self.capture(
+                candidate, text, original_hash=original_hash, force=refresh or visible, preserve_external=preserve_external,
+            )
+
+    def _write_original(self, html: str) -> str:
+        """网页快照作为原件入库；没有快照或超过原件上限时视为无原件。"""
+        data = html.encode("utf-8")
+        return self.workspace.write_object(data) if data and len(data) <= MAX_SOURCE_BYTES else ""
+
+    def open_visible(self, target_type: str, target_id: str) -> None:
+        """人工档入口：用纯净可见窗口打开原文，用户完成验证后回 Mica 点「保存正文」取回。"""
+        web_capture.open_visible(self.page_url(target_type, target_id))
+
+    def _origin_item(self, db: sqlite3.Connection, target_type: str, target_id: str) -> tuple[str, dict[str, Any]]:
+        item_id = target_id
+        if target_type == "knowledge_page":
+            item_id = KnowledgeStore._entry(KnowledgeStore._current(db, target_id)).get("source_item_id") or ""
+        return item_id, json.loads(WorkspaceStore._item(db, item_id)["metadata"])
+
+    def _attach_full_text(self, item: dict[str, Any], url: str, text: str, original_hash: str) -> ReadingSource:
+        """把已取到的全文登记为原文版本并挂到条目上；无原件时以全文哈希充当标识。"""
+        text_hash = self.workspace.write_object(text.encode("utf-8"))
+        original_hash = original_hash or text_hash
+        source = ReadingSource(self._identity(original_hash, text_hash, "full_text", url), item["title"],
+                               url, "full_text", text_hash, "public_source", original_hash)
+        with self.workspace.object_maintenance(exclusive=False), self.workspace.connection(write=True) as db:
+            self._insert(db, source, original_hash)
+            self.link_item(db, item, source)
+        return source
+
+    def _prepare_item(self, target_type: str, target_id: str, *, strict: bool, visible: bool, budget: float | None) -> ReadingSource:
+        """智库条目取全文：只对带公开 HTTPS 出处的公开资料取，取到即登记并挂到条目。"""
+        with self._prepare_lock:
+            with self.workspace.connection() as db:
+                item_id, item = self._origin_item(db, target_type, target_id)
+                source, _ = self._item_source(db, target_type, target_id)
+                url = _public_origin(item.get("origin_url") or "")
+                shared = self._captured_by_origin(db, url, "") if url and source.coverage != "full_text" else None
+            if shared and not shared.has_original:
+                shared = None  # 复用的是旧壳全文（无原件）：不照搬，走重取升级
+            if shared:  # 发现页已取到的全文直接复用，不重复抓
+                with self.workspace.connection(write=True) as db:
+                    self.link_item(db, {"id": item_id, "source_sha256": item["source_sha256"]}, shared)
+                return shared
+            if source.coverage != "full_text" and strict and has_pdf_attachment(item.get("origin_url") or ""):
+                raise WorkspaceError("这篇是 PDF 论文，全文请在发现页下载原件后伴读", 422)
+            # 已有全文且带原件才算齐；旧全文缺原件时一律重取升级（与发现条目同一语义）
+            settled = source.coverage == "full_text" and source.has_original
+            if settled or source.visibility != "public_source" or not url or has_pdf_attachment(item.get("origin_url") or ""):
+                return self.item_source(target_type, target_id, register=True)
+            try:
+                page = web_capture.capture_visible() if visible else web_capture.capture(url, title=item["title"], budget=budget)
+            except WorkspaceError as exc:
+                if strict or visible:
+                    raise WorkspaceError(web_capture.friendly(exc), 422) from exc
+                return self.item_source(target_type, target_id, register=True)
+            return self._attach_full_text(item, url, page.text, self._write_original(page.html))
+
+    def html_original(self, target_type: str, target_id: str) -> tuple[str, str]:
+        """伴读当前展示的原版本号及其网页快照哈希；PDF 原件或没有快照时哈希为空。"""
+        with self.workspace.connection() as db:
+            source = (self._captured(db, self._candidate(db, target_id)) if target_type == "candidate"
+                      else self._item_source(db, target_type, target_id)[0])
+        if source is None or source.source_hash in ("", source.text_hash):
+            return "", ""
+        return "source:" + source.id, source.source_hash if self._is_html(source.source_hash) else ""
+
+    def read_html_original(self, target_type: str, target_id: str, *, revision: str) -> bytes:
+        current, digest = self.html_original(target_type, target_id)
+        if revision and current != revision:  # 带版本号才做守卫；不带（如智库详情页）直接取当前原件
+            raise WorkspaceError("伴读的原文版本已变化，请重新打开工作台", 409)
+        if not digest:
+            raise WorkspaceError("这条资料没有网页原件快照", 404)
+        return self.workspace.read_object(digest)
+
+    def _is_html(self, digest: str) -> bool:
+        with self.workspace._path(digest).open("rb") as handle:
+            head = handle.read(2048).lower()
+        return b"%pdf" not in head and (b"<html" in head or b"<body" in head)
+
     def capture(
         self, candidate: ReadingCandidate, text: str, *, original_hash: str = "", force: bool = False,
         preserve_external: bool = False,
@@ -299,7 +514,7 @@ class ReadingSources:
             source_hash = original_hash or text_hash
             url = _public_origin(candidate.origin)
             source = ReadingSource(self._identity(source_hash, text_hash, coverage, candidate.origin),
-                                   candidate.title, url, coverage, text_hash, "public_source")
+                                   candidate.title, url, coverage, text_hash, "public_source", source_hash)
             self._insert(db, source, source_hash)
             excerpt_hash = current.excerpt_hash if coverage == "excerpt" else ""
             db.execute("""INSERT INTO reading_source_captures(origin,excerpt_hash,source_id) VALUES(?,?,?)
@@ -309,8 +524,11 @@ class ReadingSources:
 
     @staticmethod
     def link_item(db: sqlite3.Connection, item: dict[str, Any], source: ReadingSource) -> None:
+        # 全文版可顶替同一资料的短摘版链接，反向不覆盖；已生成的伴读仍各自绑定原版本。
         db.execute("""INSERT INTO reading_item_sources(item_id,item_source_hash,source_id) VALUES(?,?,?)
-            ON CONFLICT(item_id,item_source_hash) DO NOTHING""",
+            ON CONFLICT(item_id,item_source_hash) DO UPDATE SET source_id=excluded.source_id
+            WHERE (SELECT coverage FROM reading_source_revisions WHERE id=excluded.source_id)='full_text'
+              AND (SELECT coverage FROM reading_source_revisions WHERE id=reading_item_sources.source_id)='excerpt'""",
             (item["id"], item["source_sha256"], source.id))
 
     def link_kept_item(
@@ -416,7 +634,7 @@ class ReadingSources:
             raise WorkspaceError("资料暂无可读正文，无法生成精读", 409)
         coverage = "excerpt" if item.get("origin") in ("signal_snapshot", "feed_metadata") else "full_text"
         source = ReadingSource(self._identity(source_hash, text_hash, coverage, url), item["title"],
-                               url, coverage, text_hash, visibility)
+                               url, coverage, text_hash, visibility, source_hash)
         existing = db.execute("SELECT * FROM reading_source_revisions WHERE id=?", (source.id,)).fetchone()
         if existing:
             source = replace(source, title=existing["title"])
@@ -430,6 +648,13 @@ class ReadingSources:
             if register:
                 self._insert(db, source, source_hash)
         return source
+
+    def doc_kind(self, target_type: str, target_id: str) -> str:
+        """伴读文档类型：paper=带 PDF 原件（论文/预印本/白皮书），web=网页技术情报；伴读提示词按此分流。"""
+        if target_type == "candidate":
+            return reading_doc_kind(candidate_url=self.candidate(target_id).url)
+        with self.workspace.connection() as db:
+            return reading_doc_kind(external_revision=self._external_revision(db, target_type, target_id))
 
     def has_saved_reading(self, target_type: str, target_id: str) -> bool:
         """检查目标是否已在任意入口保存过外部或内置伴读结果。"""

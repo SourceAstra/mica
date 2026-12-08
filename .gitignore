@@ -106,7 +106,7 @@ docs/screenshots/wx1.jpg
 /.private-paths
 
 # 评测产物与个人使用数据（不入公共仓；评测脚本本体照常入库）
-/eval_reports/
+/scripts/eval_reports/
 /real_dataset.json
 /mica_loop_latest.txt
 

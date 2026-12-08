@@ -18,6 +18,8 @@ export type DiscoveryDirection = {
   origin: "manual" | "inferred";
   query: string;
   public_search: boolean;
+  sleep_public_name?: string;
+  sleep_public_goal?: string;
   examples: { candidate_id: string; material_revision: number; vote: SampleVote; url?: string; title?: string; excerpt?: string }[];
 };
 
@@ -177,7 +179,9 @@ export function DiscoveryProfileEditor({
           <legend>{direction.name || "新方向"}<span>{direction.origin === "inferred" ? "画像建议" : "手动设置"}</span></legend>
           {direction.quote && <blockquote>画像依据 <q>{direction.quote}</q></blockquote>}
           <div className="onb-grid">
-            <label>所属领域<select value={direction.domain} onChange={(event) => update(direction.id, { domain: event.target.value, examples: [] })}>
+            <label>所属领域<select value={direction.domain} onChange={(event) => update(direction.id, {
+              domain: event.target.value, examples: [], sleep_public_name: "", sleep_public_goal: "",
+            })}>
               {domains.map((domain) => <option key={domain}>{domain}</option>)}
             </select></label>
             <label>关注对象<input required maxLength={100} value={direction.name}
@@ -193,6 +197,14 @@ export function DiscoveryProfileEditor({
           </div>
           <label>想解决的问题<input maxLength={500} value={direction.question}
             onChange={(event) => update(direction.id, { question: event.target.value })} /></label>
+          <div className="onb-grid">
+            <label>睡梦可公开的方向名<input maxLength={100} value={direction.sleep_public_name ?? ""}
+              onChange={(event) => update(direction.id, { sleep_public_name: event.target.value })}
+              placeholder="留空时此方向只在本地复盘" /></label>
+            <label>睡梦可公开的目标<input maxLength={200} value={direction.sleep_public_goal ?? ""}
+              disabled={!direction.sleep_public_name?.trim()}
+              onChange={(event) => update(direction.id, { sleep_public_goal: event.target.value })} /></label>
+          </div>
           <label>公开检索词<input maxLength={300} value={direction.query}
             onChange={(event) => update(direction.id, { query: event.target.value, public_search: false })}
             placeholder="如 switch ASIC VOQ scheduling benchmark" /></label>
@@ -271,7 +283,7 @@ export function DiscoveryProfileEditor({
                         ? "短摘证据不足，达标率待定"
                         : `达标 ${arm.qualified}/${arm.judged} 条（${Math.round(arm.qualified_rate * 100)}%）`}</p>
                       <p className="onb-muted">同文已有评价 · 高价值 {arm.rated.high_value} · 有用 {arm.rated.useful}
-                        {" · "}太浅 {arm.rated.too_shallow} · 已知 {arm.rated.known} · 没兴趣 {arm.rated.irrelevant} · 已采用 {arm.adopted ?? 0}</p>
+                        {" · "}太浅 {arm.rated.too_shallow} · 已知 {arm.rated.known} · 没用 {arm.rated.irrelevant} · 已采用 {arm.adopted ?? 0}</p>
                     </>}
                   </div>)}
                 </div>

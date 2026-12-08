@@ -52,15 +52,16 @@ from mica.knowledge.taste import (
     normalize_concept,
 )
 from mica.knowledge.usage import UsageStore, canonical_article_key
-from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
+from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now, workspace_clock
 from mica.mcp_server import MicaMCPService
 
 
 class _StubReviewModel:
-    """可控睡梦复盘模型桩：按实际输入 rows 动态构造合法 JSON 响应。"""
+    """可控睡梦模型桩，默认返回合法的无新增规则结果。"""
 
-    def __init__(self, handler: Any = None):
+    def __init__(self, handler: Any = None, *, workspace: WorkspaceStore | None = None):
         self.handler = handler
+        self.workspace = workspace
         self.calls: list[dict[str, Any]] = []
 
     def invoke_bounded_review(
@@ -82,6 +83,9 @@ class _StubReviewModel:
                 "max_output_tokens": max_output_tokens,
             }
         )
+        if self.workspace is not None and before_send is not None:
+            with self.workspace.connection(write=True) as db:
+                before_send(db)
         if callable(self.handler):
             return self.handler(
                 system=system,
@@ -89,23 +93,7 @@ class _StubReviewModel:
                 max_input_tokens=max_input_tokens,
                 max_output_tokens=max_output_tokens,
             )
-        payload = json.loads(messages[0]["content"])
-        reviews = []
-        for row in payload.get("rows", []):
-            key, _sec, vote, _eng, _title, _claim, _exc = row
-            if vote in ("no_value", "irrelevant"):
-                reviews.append([key, "no_value", False])
-            elif vote == "high_value":
-                reviews.append([key, "high_value", True])
-            elif vote in ("too_shallow", "insufficient"):
-                reviews.append([key, "medium_value", True])
-            else:
-                reviews.append([key, "medium_value", False])
-        return {
-            "reply": json.dumps({"reviews": reviews, "searches": [], "taste_updates": {}}, ensure_ascii=False),
-            "input_tokens": 120,
-            "output_tokens": 80,
-        }
+        return {"reply": '{"rules":[]}', "input_tokens": 120, "output_tokens": 80}
 
 
 def _make_env(tmp_path: Path, *, review_model: Any = None) -> SimpleNamespace:
@@ -146,7 +134,7 @@ def _make_env(tmp_path: Path, *, review_model: Any = None) -> SimpleNamespace:
     inbox = InboxService(ws)
     inbox.open()
     briefing = BriefingService(
-        ws, discovery, taste, usage, questions, knowledge, sources, inbox, settings
+        ws, discovery, taste, usage, questions, knowledge, sources, inbox, reading_sources, settings
     )
     briefing.open()
     deep_intel = DeepIntelService(ws, settings, sources, knowledge)
@@ -183,6 +171,7 @@ def _activate_profile(
     domains: list[str] | None = None,
     depth: str = "practical",
     private_constraints: str = "",
+    directions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     active = env.profiles.current()
     rev = active["revision_id"] if active else None
@@ -198,6 +187,8 @@ def _activate_profile(
         "private_constraints": private_constraints,
         "output_kind": "research_memo",
     }
+    if directions is not None:
+        profile_data["discovery_directions"] = directions
     snap = env.profiles.save(profile=profile_data, revision_id=rev)
     snap = env.profiles.review(revision_id=snap["draft"]["revision_id"])
     return env.profiles.activate(revision_id=snap["draft"]["revision_id"])
@@ -564,11 +555,11 @@ def test_03_explicit_reading_override_reverses_kept_to_vault(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """精读负评覆盖收藏产生的概念正分，并保留独立的信息形态反馈。"""
-    import mica.knowledge.briefing as briefing_mod
+    import mica.knowledge.web_capture as web_capture
 
     monkeypatch.setattr(
-        briefing_mod,
-        "_https_get",
+        web_capture,
+        "capture",
         lambda *_a, **_kw: (_ for _ in ()).throw(WorkspaceError("offline stub", 422)),
     )
 
@@ -973,50 +964,43 @@ def _enable_sleep_model_review(env: SimpleNamespace) -> None:
             "UPDATE workspace_settings SET value=? WHERE key='discovery'", (_json.dumps(policy),)
         )
 
-def test_07_sleep_review_rules_protection_changelog_and_ack(tmp_path: Path) -> None:
-    """Test 7: SleepReview.run() 产出 taste_revision 与完整 change_log，保护 locked=True 条款，并校验未读提醒与确认清空。"""
-    def _mock_sleep_handler(*, messages: list[dict[str, str]], **_kw: Any) -> dict[str, Any]:
-        payload = json.loads(messages[0]["content"])
-        reviews = []
-        high_keys = []
-        coherent_key = fluff_key = None
-        for row in payload["rows"]:
-            key, _sec, vote, _eng, title, _claim, _exc = row
-            if vote == "high_value":
-                high_keys.append(key)
-                if "Coherent DSP" in title:
-                    coherent_key = key
-                reviews.append([key, "high_value", True])
-            elif vote in ("no_value", "irrelevant"):
-                if "Press Release Fluff" in title:
-                    fluff_key = key
-                reviews.append([key, "no_value", False])
-            else:
-                reviews.append([key, "medium_value", False])
-        # P1 新协议：taste_updates 经 refs 绑定具体反馈票，词须命中所有 refs 的公开术语
-        reply = {
-            "reviews": reviews,
-            "searches": [],
-            "taste_updates": {
-                "prefer_concepts": [{"term": "coherent-dsp", "refs": [coherent_key]}],
-                "suppress_concepts": [{"term": "press-release-fluff", "refs": [fluff_key]}],
-                "editorial_rules": [
-                    {
-                        "polarity": "prefer",
-                        "text": "睡梦新条款：优先保留含实测眼图与功耗边界的报告",
-                        "refs": high_keys,
-                    }
-                ],
-            },
-        }
-        return {
-            "reply": json.dumps(reply, ensure_ascii=False),
-            "input_tokens": 420,
-            "output_tokens": 180,
-        }
+def _sleep_direction(domain: str, term: str) -> dict[str, Any]:
+    return {"id": term, "name": term, "domain": domain, "terms": [term],
+            "sleep_public_name": f"公开方向 {term}", "sleep_public_goal": "核对实测条件"}
 
-    env = _make_env(tmp_path, review_model=_StubReviewModel(_mock_sleep_handler))
-    _activate_profile(env, domains=["光互连"])
+
+def _sleep_comparison(metric: int) -> str:
+    return f"The prototype measured {metric}% lower tail latency than the baseline at equal throughput."
+
+
+def _sleep_vote(env: SimpleNamespace, cid: str, *, vote: str = "high_value", reason_code: str = "primary_evidence") -> None:
+    with env.workspace.connection(write=True) as db:
+        env.usage.save_article_feedback(db, target_type="candidate", target_id=cid, verdict=vote,
+                                       reason="只留本机的备注", reason_code=reason_code)
+
+
+def _seed_sleep_pair(env: SimpleNamespace, source: dict[str, Any], term: str, key: str) -> None:
+    for i in range(2):
+        cid = _seed_candidate(env, source_id=source["id"], domain=source["domain"],
+                              title=f"{term} prototype study {key} {i}", url=f"{source['url']}/{key}-{i}",
+                              excerpt=_sleep_comparison(21 + i))
+        _sleep_vote(env, cid)
+
+
+def _typed_sleep_reply(payload: dict[str, Any]) -> dict[str, Any]:
+    scope = payload["scopes"][0]
+    choice = next(c for c in scope["available_rules"] if c["criterion"] == "quantitative_comparison")
+    refs = [a["id"] for a in payload["articles"] if a["scope_id"] == scope["id"] and a["vote"] in ("high_value", "useful")]
+    rule = {"scope_id": scope["id"], **choice, "evidence_ids": refs}
+    return {"reply": _json({"rules": [rule]}), "input_tokens": 120, "output_tokens": 80}
+
+
+def test_07_sleep_review_rules_protection_changelog_and_ack(tmp_path: Path) -> None:
+    """类型化规则须溯源，保留手工规则、变更日志和未读确认。"""
+    env = _make_env(tmp_path, review_model=_StubReviewModel(
+        lambda *, messages, **_: _typed_sleep_reply(json.loads(messages[0]["content"]))
+    ))
+    _activate_profile(env, domains=["光互连"], directions=[_sleep_direction("光互连", "pam4")])
     _enable_sleep_model_review(env)
 
     init_state = env.taste.current()
@@ -1031,7 +1015,7 @@ def test_07_sleep_review_rules_protection_changelog_and_ack(tmp_path: Path) -> N
             },
             {
                 "polarity": "suppress",
-                "text": "旧未锁定条款：应被睡梦更新替换",
+                "text": "手工添加的未锁定条款",
                 "evidence": "自动初始化",
                 "locked": False,
             },
@@ -1058,16 +1042,16 @@ def test_07_sleep_review_rules_protection_changelog_and_ack(tmp_path: Path) -> N
         source_id=good_src["id"],
         title="448G SerDes PAM4 Link Margin and Coherent DSP",
         url="https://research.goodhost.org/papers/serdes-1",
-        excerpt="Measured 448G SerDes PAM4 link budget achieves 1e-12 BER at 28dB insertion loss.",
+        excerpt=_sleep_comparison(21),
         domain="光互连",
         concepts=["448g-serdes", "pam4"],
     )
     c_high2 = _seed_candidate(
         env,
         source_id=good_src["id"],
-        title="Coherent DSP Power Scaling at 1.6Tbps",
+        title="PAM4 Coherent DSP Power Scaling at 1.6Tbps",
         url="https://research.goodhost.org/papers/dsp-2",
-        excerpt="7nm DSP measurements show 5.2pJ/bit at 1.6Tbps reach.",
+        excerpt=_sleep_comparison(15),
         domain="光互连",
         concepts=["coherent-dsp"],
     )
@@ -1099,8 +1083,8 @@ def test_07_sleep_review_rules_protection_changelog_and_ack(tmp_path: Path) -> N
         concepts=["marketing-fluff"],
     )
 
-    env.usage.save_reading_evaluation(target_type="candidate", target_id=c_high1, rating="high_value", reason="一手眼图")
-    env.usage.save_reading_evaluation(target_type="candidate", target_id=c_high2, rating="high_value", reason="功耗数据")
+    _sleep_vote(env, c_high1)
+    _sleep_vote(env, c_high2)
     env.usage.save_reading_evaluation(target_type="candidate", target_id=c_med, rating="medium_value", reason="一般综述")
     env.usage.save_reading_evaluation(target_type="candidate", target_id=c_low1, rating="no_value", reason="软文")
     env.usage.save_reading_evaluation(target_type="candidate", target_id=c_low2, rating="no_value", reason="无增量")
@@ -1128,12 +1112,12 @@ def test_07_sleep_review_rules_protection_changelog_and_ack(tmp_path: Path) -> N
     assert changelog["from_revision"] == rev_before_sleep
     assert changelog["to_revision"] == taste_rev
     assert len(changelog["reviewed_articles"]) >= 3
-    assert "coherent-dsp" in changelog["concepts_added_prefer"]
-    assert "press-release-fluff" not in changelog["concepts_added_suppress"]
-    assert any(r["text"] == "睡梦新条款：优先保留含实测眼图与功耗边界的报告" for r in changelog["rules_added"])
+    added, = changelog["rules_added"]
+    assert "定量对照" in added["text"]
+    assert res["model_articles"] == 2
     assert "research.goodhost.org" in changelog["hosts_promoted"]
     assert "spam.noisyhost.org" in changelog["hosts_demoted"]
-    # 检索派生现要求方向作用域（P1：检索词挂到具体方向），本用例无方向 → 不派生
+    # 授权模型归纳不等于授权公开补搜。
     assert changelog["searches_spawned"] == []
 
     # 验证 locked=True 条款 100% 保留；用户新增条款（origin=manual）不因未锁定被睡梦清除，
@@ -1142,8 +1126,10 @@ def test_07_sleep_review_rules_protection_changelog_and_ack(tmp_path: Path) -> N
     rule_texts = {r["text"]: r for r in current_rules}
     assert "锁定条款：必须保留一手硬件测试数据" in rule_texts
     assert rule_texts["锁定条款：必须保留一手硬件测试数据"]["locked"] is True
-    assert rule_texts["旧未锁定条款：应被睡梦更新替换"]["origin"] == "manual"
-    assert "睡梦新条款：优先保留含实测眼图与功耗边界的报告" in rule_texts
+    assert rule_texts["手工添加的未锁定条款"]["origin"] == "manual"
+    learned = rule_texts[added["text"]]
+    assert learned["criterion"] == "quantitative_comparison" and learned["direction_id"] == "pam4"
+    assert {r["excerpt"] for r in learned["evidence_refs"]} == {_sleep_comparison(21), _sleep_comparison(15)}
 
     # 未读睡梦更新摘要非空，确认后清空
     unseen = env.taste.unseen_sleep_update()
@@ -1233,35 +1219,7 @@ def test_08_30d_ledger_idempotent_recomputation(tmp_path: Path) -> None:
 
 def test_09_roi_cooldown_multichannel_and_no_llm_graceful_degradation(tmp_path: Path) -> None:
     """Test 9: 二阶 ROI 冷却、多通道闭环（sync_static_profile/探针/深挖/MCP）以及无 LLM 时的睡梦优雅降级。"""
-    def _cooldown_test_handler(*, messages: list[dict[str, str]], **_kw: Any) -> dict[str, Any]:
-        payload = json.loads(messages[0]["content"])
-        reviews = []
-        target_key = None
-        for row in payload["rows"]:
-            key, _sec, vote, _eng, title, _claim, _exc = row
-            if "Quantum Hype Benchmark" in title:
-                target_key = key
-            reviews.append([key, "high_value" if vote == "high_value" else "no_value", vote == "high_value"])
-        return {
-            "reply": json.dumps(
-                {
-                    "reviews": reviews,
-                    "searches": [
-                        {
-                            "query": "quantum hype benchmark details",
-                            "refs": [target_key] if target_key else [1],
-                            "reason": "should be blocked by cooldown",
-                        }
-                    ],
-                    "taste_updates": {},
-                },
-                ensure_ascii=False,
-            ),
-            "input_tokens": 100,
-            "output_tokens": 60,
-        }
-
-    env = _make_env(tmp_path, review_model=_StubReviewModel(_cooldown_test_handler))
+    env = _make_env(tmp_path)
     _activate_profile(env, domains=["AI算力", "光互连"])
     _enable_sleep_model_review(env)
 
@@ -1349,7 +1307,7 @@ def test_09_roi_cooldown_multichannel_and_no_llm_graceful_degradation(tmp_path: 
     env.usage.save_reading_evaluation(target_type="candidate", target_id=bad1, rating="no_value", reason="无价值1")
     env.usage.save_reading_evaluation(target_type="candidate", target_id=bad2, rating="no_value", reason="无价值2")
 
-    # 准备一条新鲜 high_value 候选触发本轮睡梦，模型试图派生同类 quantum hype benchmark 查询
+    # 单条正评只触发本地复盘，历史检索冷却仍生效。
     fresh_start = _now()
     good_c = _seed_candidate(
         env,
@@ -1378,6 +1336,8 @@ def test_09_roi_cooldown_multichannel_and_no_llm_graceful_degradation(tmp_path: 
         today_run = json.loads(
             db.execute("SELECT result_json FROM sleep_review_runs WHERE day=?", (today,)).fetchone()["result_json"]
         )
+        assert today_run["status"] == "rules_only" and today_run["requests"] == 0
+        assert not env.sleep_review.model.calls
         assert "cooled_terms" in today_run
 
     # 3. 多通道：探针 insufficient / archive、深度情报 keep / dismiss、MCP mcp_fetched / mcp_miss
@@ -1494,7 +1454,9 @@ def test_09_roi_cooldown_multichannel_and_no_llm_graceful_degradation(tmp_path: 
             "mcp_fetched",
         } <= actions
 
-    # 4. 无 LLM 配置时（409 / 403 WorkspaceError）优雅降级为纯 30 天账本重算
+    # 只有提交了两篇同方向、可引用的正例，才会进入模型不可用分支。
+    _activate_profile(env, domains=["AI算力", "光互连"], directions=[_sleep_direction("AI算力", "latency")])
+    _enable_sleep_model_review(env)
     for err_status, offset_days in ((409, 1), (403, 2)):
         def _raise_no_llm(*_a: Any, status: int = err_status, **_kw: Any) -> dict[str, Any]:
             raise WorkspaceError("无可用模型配置", status)
@@ -1503,22 +1465,7 @@ def test_09_roi_cooldown_multichannel_and_no_llm_graceful_degradation(tmp_path: 
         degraded_day = (datetime.now(timezone.utc) + timedelta(days=offset_days)).date().isoformat()
         start_d = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat(timespec="microseconds")
         cutoff_d = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat(timespec="microseconds")
-        # 插入一条新反馈确保 samples 非空以触发 invoke_bounded_review
-        c_deg = _seed_candidate(
-            env,
-            source_id=src["id"],
-            title=f"Degraded Mode Article {err_status}",
-            url=f"https://example-roi.org/degraded-{err_status}",
-            excerpt="Measured 2.4pJ/bit link efficiency in testbed.",
-            domain="光互连",
-            concepts=[f"degraded-concept-{err_status}"],
-        )
-        env.usage.save_reading_evaluation(
-            target_type="candidate",
-            target_id=c_deg,
-            rating="high_value",
-            reason="降级测试",
-        )
+        _seed_sleep_pair(env, src, "latency", f"degraded-{err_status}")
         env.sleep_review.run(day=degraded_day, start=start_d, cutoff=cutoff_d, use_model=True)
 
         with env.workspace.connection() as db:
@@ -1529,7 +1476,7 @@ def test_09_roi_cooldown_multichannel_and_no_llm_graceful_degradation(tmp_path: 
             assert row is not None and row["finished_at"] is not None
             rjson = json.loads(row["result_json"])
             assert rjson["status"] == "degraded_no_llm"
-            assert rjson["requests"] == 0
+            assert rjson["requests"] == 0 and len(env.sleep_review.model.calls) == 1
             assert isinstance(rjson["taste_revision"], int)
         assert env.taste.unseen_sleep_update() is not None
 
@@ -1888,17 +1835,22 @@ def test_candidate_prepare_upgrades_excerpt_and_preserves_old_source(tmp_path: P
     app.state.upload_slot = asyncio.Semaphore(1)
     url = f"/reader/candidate/{cid}/prepare"
     calls = []
-    def web_text(candidate: Any) -> str:
-        calls.append(candidate.id)
-        return "" if len(calls) == 1 else "The full technical article contains this result and its methodology."
+    import mica.knowledge.web_capture as wc
 
-    monkeypatch.setattr("mica.api.reading_reports._web_text", web_text)
+    def web_text(url: str, **_kwargs: Any) -> Any:
+        calls.append(url)
+        if len(calls) == 1:
+            return wc.Page("", "")
+        return wc.Page("The full technical article contains this result and its methodology.", "")
+
+    monkeypatch.setattr("mica.knowledge.web_capture.capture", web_text)
     with TestClient(app) as client:
         excerpt = client.post(url, json={"mode": "excerpt_only"}).raise_for_status().json()["source"]
         assert client.post(url, json={"mode": "full"}).raise_for_status().json()["source"] == excerpt
         full = client.post(url, json={"mode": "full"}).raise_for_status().json()["source"]
         assert client.post(url, json={"mode": "full"}).raise_for_status().json()["source"] == full
-    assert calls == [cid, cid]
+    # 第 3 次取文是无原件全文的升级尝试（结果幂等：同一 id），不会无限重抓——升级后带原件即稳定
+    assert calls == ["https://example.org/article"] * 3
     assert excerpt["coverage"] == "excerpt"
     assert full["coverage"] == "full_text" and full["id"] != excerpt["id"]
     with env.workspace.connection() as db:
@@ -2228,7 +2180,8 @@ def test_protected_candidates_normalizes_item_urls_and_skips_withdrawn(tmp_path:
 def test_sleep_configurable_budget_batching_and_failover(tmp_path: Path) -> None:
     """验收 1：调整输入预算与每晚调用上限，装批条数随之变化，超载留队次日补完；主备切换按备模容量重装批。"""
     env = _make_env(tmp_path, review_model=_StubReviewModel())
-    _activate_profile(env, domains=["AI算力"])
+    terms = [f"kernel-track-{i}" for i in range(5)]
+    _activate_profile(env, domains=["AI算力"], directions=[_sleep_direction("AI算力", term) for term in terms])
     _enable_sleep_model_review(env)
     with env.workspace.connection(write=True) as db:
         app_row = db.execute("SELECT value FROM workspace_settings WHERE key='app_configs'").fetchone()
@@ -2242,21 +2195,9 @@ def test_sleep_configurable_budget_batching_and_failover(tmp_path: Path) -> None
 
     src = env.sources.add(title="Perf Source", domain="AI算力", url="https://perf.example/rss", adapter="rss")
     start_ts = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="microseconds")
-    total_items = 10
-    for i in range(total_items):
-        cid = _seed_candidate(
-            env,
-            source_id=src["id"],
-            title=f"Inference Kernel Benchmark Part {i} With Detailed Memory Footprint And Latency Profile",
-            url=f"https://perf.example/p-{i}",
-            excerpt=(
-                f"Measured throughput {40 + i} tokens/s, p99 latency {12 + i}ms, and KV cache utilization "
-                f"across batch sizes 1..64 on H100 cluster with tensor parallelism degree {2 + (i % 4)}."
-            ),
-            domain="AI算力",
-            concepts=[f"kernel-{i}"],
-        )
-        env.usage.save_reading_evaluation(target_type="candidate", target_id=cid, rating="high_value", reason="实测")
+    total_items = 2 * len(terms)
+    for term in terms:
+        _seed_sleep_pair(env, src, term, term)
     cutoff = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(timespec="microseconds")
     day1 = datetime.now(timezone.utc).date().isoformat()
     day2 = (datetime.now(timezone.utc) + timedelta(days=1)).date().isoformat()
@@ -2268,6 +2209,9 @@ def test_sleep_configurable_budget_batching_and_failover(tmp_path: Path) -> None
     assert r1["requests"] == 1 and r1["ingested"] == total_items
     assert 0 < r1["articles"] < total_items
     assert r1["pending_after"] == total_items - r1["articles"]
+    packed = json.loads(env.sleep_review.model.calls[0]["messages"][0]["content"])
+    assert 0 < len(packed["scopes"]) < len(terms)
+    assert len(packed["articles"]) == r1["model_articles"] == 2 * len(packed["scopes"])
 
     # 次日调用次数放宽后，自动从队列补完剩余积压且不重算首日已复盘条目
     with env.workspace.connection(write=True) as db:
@@ -2291,22 +2235,23 @@ def test_sleep_configurable_budget_batching_and_failover(tmp_path: Path) -> None
     assert cap_small < 4096 and cap_large == 16000
 
 
-def test_sleep_timeout_restart_recovery_and_version_lock(tmp_path: Path) -> None:
+def test_sleep_timeout_restart_recovery_and_version_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """验收 2：模型超时与进程重启可同日补跑，不重复计权；改评后仅新版本生效，撤销清理依赖贡献。"""
     def _raise_timeout(**_kw: Any) -> dict[str, Any]:
         raise WorkspaceError("request timed out", 504)
 
-    env = _make_env(tmp_path, review_model=_StubReviewModel(_raise_timeout))
-    _activate_profile(env, domains=["光互连"])
+    env = _make_env(tmp_path)
+    env.sleep_review.model = _StubReviewModel(_raise_timeout, workspace=env.workspace)
+    _activate_profile(env, domains=["光互连"], directions=[_sleep_direction("光互连", "pam4")])
     _enable_sleep_model_review(env)
     src = env.sources.add(title="Optics Lab", domain="光互连", url="https://lab.optics/rss", adapter="rss")
     start_ts = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="microseconds")
     c1 = _seed_candidate(env, source_id=src["id"], title="PAM4 Eye Diagram Measurement", url="https://lab.optics/p1",
-                         excerpt="Measured 22dB insertion loss margin at 224Gbps.", domain="光互连", concepts=["pam4"])
-    c2 = _seed_candidate(env, source_id=src["id"], title="CPO Laser Thermal Coupling", url="https://lab.optics/p2",
-                         excerpt="Measured 4.1pJ/bit optical interconnect power.", domain="光互连", concepts=["cpo"])
-    env.usage.save_reading_evaluation(target_type="candidate", target_id=c1, rating="high_value", reason="有用1")
-    env.usage.save_reading_evaluation(target_type="candidate", target_id=c2, rating="high_value", reason="有用2")
+                         excerpt=_sleep_comparison(22), domain="光互连", concepts=["pam4"])
+    c2 = _seed_candidate(env, source_id=src["id"], title="PAM4 CPO Laser Thermal Coupling", url="https://lab.optics/p2",
+                         excerpt=_sleep_comparison(15), domain="光互连", concepts=["cpo"])
+    _sleep_vote(env, c1)
+    _sleep_vote(env, c2)
     cutoff = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(timespec="microseconds")
     today = datetime.now(timezone.utc).date().isoformat()
 
@@ -2316,15 +2261,33 @@ def test_sleep_timeout_restart_recovery_and_version_lock(tmp_path: Path) -> None
     assert r_fail["status"] == "model_interrupted"
     assert r_fail["articles"] == 0 and r_fail["pending_after"] == 2
 
-    # 模拟进程重启恢复（open 清理遗留 lease）并改用正常模型同日补跑
+    # 在模型回执已持久化、画像发布前模拟进程退出。
     env.sleep_review.open()
-    env.sleep_review.model = _StubReviewModel()
-    env.sleep_review.run(day=today, start=start_ts, cutoff=cutoff, use_model=True)
+    model = env.sleep_review.model = _StubReviewModel(workspace=env.workspace)
+    original_checkpoint = env.sleep_review._checkpoint
+
+    def interrupt_after_receipt(day, lease, data, **kwargs):
+        written = original_checkpoint(day, lease, data, **kwargs)
+        if data["state"] == "received" and written:
+            raise SystemExit("simulate restart after a valid receipt")
+        return written
+
+    after_backoff = datetime.now(timezone.utc) + timedelta(minutes=11)
+    with workspace_clock(lambda: after_backoff):
+        with monkeypatch.context() as patch:
+            patch.setattr(env.sleep_review, "_checkpoint", interrupt_after_receipt)
+            with pytest.raises(SystemExit):
+                env.sleep_review.run(day=today, start=start_ts, cutoff=cutoff, use_model=True)
+        assert len(model.calls) == 1
+        env.sleep_review.open()
+        env.sleep_review.run(day=today, start=start_ts, cutoff=cutoff, use_model=True)
+    assert len(model.calls) == 1  # 使用已确认回执，不重发。
     with env.workspace.connection() as db:
         r_ok = json.loads(db.execute("SELECT result_json FROM sleep_review_runs WHERE day=?", (today,)).fetchone()[0])
         items = {r["article_key"]: dict(r) for r in db.execute("SELECT * FROM sleep_review_items").fetchall()}
     assert r_ok["status"] == "reviewed"
     assert r_ok["articles"] == 2 and r_ok["pending_after"] == 0
+    assert r_ok["requests"] == 2
     assert all(it["status"] == "reviewed" for it in items.values())
 
     # 改评版本锁：将 c1 改为 irrelevant，队列切换到新 feedback_id 并触发次日重算
@@ -2345,39 +2308,28 @@ def test_sleep_cross_night_citations_verdict_boundaries_and_known(tmp_path: Path
     """验收 3：跨夜只读锚点联合归纳、两条太浅禁止推导出正向偏好规则、已知不入队且不误删原好评。"""
     def _joint_handler(*, messages: list[dict[str, str]], **_kw: Any) -> dict[str, Any]:
         payload = json.loads(messages[0]["content"])
-        reviews = [[row[0], "high_value" if row[2] == "high_value" else "medium_value", row[2] == "too_shallow"] for row in payload["rows"]]
-        readonly = payload.get("readonly_rows") or []
-        rules = []
-        prefer = []
-        depth = []
-        if payload["rows"] and readonly and payload["rows"][0][2] == "high_value":
-            rules.append({"polarity": "prefer", "text": "跨夜联合规则：保留 800G/1.6T 实测报告", "refs": [payload["rows"][0][0], readonly[0][0]]})
-        shallow_keys = [row[0] for row in payload["rows"] if row[2] == "too_shallow"]
-        if len(shallow_keys) >= 2:
-            # 故意测试模型试图从两条「太浅」推导 prefer 规则与 prefer 概念——解码器必须拦截，只保留深度上调
-            rules.append({"polarity": "prefer", "text": "非法正向规则：不应从太浅推导", "refs": shallow_keys})
-            prefer.append({"term": "surface-review", "refs": shallow_keys})
-            depth.append({"refs": shallow_keys, "delta": 0.3, "reason": "两篇太浅提升深度"})
-        return {
-            "reply": json.dumps({
-                "reviews": reviews, "searches": [],
-                "taste_updates": {"prefer_concepts": prefer, "depth_adjustments": depth, "editorial_rules": rules},
-            }, ensure_ascii=False),
-            "input_tokens": 200, "output_tokens": 100,
-        }
+        reply = _typed_sleep_reply(payload)
+        good, = json.loads(reply["reply"])["rules"]
+        shallow = next(a for a in payload["articles"] if a["vote"] == "too_shallow")
+        fresh = next(a for a in payload["articles"] if a["vote"] == "high_value" and a["current"])
+        invalid = {**good, "evidence_ids": [fresh["id"], shallow["id"]]}
+        return {**reply, "reply": _json({"rules": [invalid, good]})}
 
-    env = _make_env(tmp_path, review_model=_StubReviewModel(_joint_handler))
-    _activate_profile(env, domains=["光互连"])
+    model = _StubReviewModel(_joint_handler)
+    env = _make_env(tmp_path, review_model=model)
+    _activate_profile(env, domains=["光互连"], directions=[_sleep_direction("光互连", "optical")])
     _enable_sleep_model_review(env)
     src = env.sources.add(title="Optics Feed", domain="光互连", url="https://optics.org/rss", adapter="rss")
     start_ts = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="microseconds")
 
     # Night 1: c1 high_value
     c1 = _seed_candidate(env, source_id=src["id"], title="800G Pluggable Optical Transceiver Power",
-                         url="https://optics.org/n1", excerpt="Measured 9.5W per 800G OSFP module.", domain="光互连", concepts=["800g-osfp"])
-    env.usage.save_reading_evaluation(target_type="candidate", target_id=c1, rating="high_value", reason="实测好文")
+                         url="https://optics.org/n1", excerpt=_sleep_comparison(9), domain="光互连", concepts=["800g-osfp"])
+    _sleep_vote(env, c1)
     day1 = datetime.now(timezone.utc).date().isoformat()
     env.sleep_review.run(day=day1, start=start_ts, cutoff=(datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(timespec="microseconds"), use_model=True)
+
+    assert not model.calls  # 首夜仅一篇正评，无需送模。
 
     # 在 c1 上点「已知」不应入队也不覆盖 c1 原先的 high_value 队列状态
     with env.workspace.connection(write=True) as db:
@@ -2389,15 +2341,14 @@ def test_sleep_cross_night_citations_verdict_boundaries_and_known(tmp_path: Path
 
     # Night 2: c2 high_value (联合 Night 1 readonly anchor c1) + 2 篇 too_shallow
     c2 = _seed_candidate(env, source_id=src["id"], title="1.6T Optical Link Budget Study",
-                         url="https://optics.org/n2", excerpt="Measured 1.6Tbps BER margin.", domain="光互连", concepts=["1.6t-optics"])
-    s1 = _seed_candidate(env, source_id=src["id"], title="Surface Review One On Optics",
+                         url="https://optics.org/n2", excerpt=_sleep_comparison(16), domain="光互连", concepts=["1.6t-optics"])
+    s1 = _seed_candidate(env, source_id=src["id"], title="Surface Review One On Optical Modules",
                          url="https://optics.org/s1", excerpt="High-level surface-review without hardware test data.", domain="光互连")
-    s2 = _seed_candidate(env, source_id=src["id"], title="Surface Review Two On Optics",
+    s2 = _seed_candidate(env, source_id=src["id"], title="Surface Review Two On Optical Links",
                          url="https://optics.org/s2", excerpt="Another brief surface-review lacking ablation.", domain="光互连")
-    env.usage.save_reading_evaluation(target_type="candidate", target_id=c2, rating="high_value", reason="高价值2")
-    with env.workspace.connection(write=True) as db:
-        env.usage.save_article_feedback(db, target_type="candidate", target_id=s1, verdict="too_shallow", reason="太浅")
-        env.usage.save_article_feedback(db, target_type="candidate", target_id=s2, verdict="too_shallow", reason="太浅")
+    _sleep_vote(env, c2)
+    _sleep_vote(env, s1, vote="too_shallow", reason_code="missing_metrics")
+    _sleep_vote(env, s2, vote="too_shallow", reason_code="missing_metrics")
 
     day2 = (datetime.now(timezone.utc) + timedelta(days=1)).date().isoformat()
     env.sleep_review.run(day=day2, start=start_ts, cutoff=(datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat(timespec="microseconds"), use_model=True)
@@ -2407,10 +2358,14 @@ def test_sleep_cross_night_citations_verdict_boundaries_and_known(tmp_path: Path
         r2 = json.loads(db.execute("SELECT result_json FROM sleep_review_runs WHERE day=?", (day2,)).fetchone()[0])
     assert "https://optics.org/known-only" not in q_keys
     assert r2["ingested"] == 3 and r2["articles"] == 3
-    rule_texts = {r["text"] for r in env.taste.current()["editorial_rules"]}
-    assert "跨夜联合规则：保留 800G/1.6T 实测报告" in rule_texts
-    assert "非法正向规则：不应从太浅推导" not in rule_texts
-    assert "surface-review" not in (env.taste.current()["sleep_learning"].get("concepts") or {})
+    assert r2["status"] == "reviewed" and len(model.calls) == 1
+    request = json.loads(model.calls[0]["messages"][0]["content"])
+    anchor, = (row for row in request["articles"] if not row["current"])
+    assert anchor["conclusion"] == _sleep_comparison(9) and anchor["vote"] == "high_value"
+    rule, = env.taste.current()["editorial_rules"]
+    assert rule["criterion"] == "quantitative_comparison"
+    assert {ref["article_key"] for ref in rule["evidence_refs"]} == {"https://optics.org/n1", "https://optics.org/n2"}
+    assert sum(row["deeper"] for row in r2["reviews"]) == 2
 
 
 def test_sleep_replay_gate_calibration_gain_on_held_out_articles(tmp_path: Path) -> None:
@@ -2514,80 +2469,84 @@ def test_l1_empirical_admission_quota_guards_noise_and_admits_evidence() -> None
 
 
 def test_sleep_exponential_backoff_and_restart_recovery(tmp_path: Path) -> None:
-    """验证同日失败写入指数退避并阻止重复空耗，重启清退避或跨日自动恢复。"""
-    calls = 0
-
+    """同日退避不覆盖失败回执，重启也不能绕过退避或当晚请求计数。"""
     def _fail_handler(**_kw: Any) -> dict[str, Any]:
-        nonlocal calls
-        calls += 1
         raise WorkspaceError("upstream timeout", 504)
 
-    env = _make_env(tmp_path, review_model=_StubReviewModel(_fail_handler))
-    _activate_profile(env, domains=["光互连"])
+    env = _make_env(tmp_path)
+    model = env.sleep_review.model = _StubReviewModel(_fail_handler, workspace=env.workspace)
+    _activate_profile(env, domains=["光互连"], directions=[_sleep_direction("光互连", "pam4")])
     _enable_sleep_model_review(env)
     src = env.sources.add(title="Optics Lab", domain="光互连", url="https://lab.optics/rss", adapter="rss")
-    cid = _seed_candidate(env, source_id=src["id"], domain="光互连", title="224G PAM4 Link",
-                          url="https://lab.optics/backoff", excerpt="Measured 22dB IL.")
-    env.usage.save_reading_evaluation(target_type="candidate", target_id=cid, rating="high_value", reason="有用")
-    start_ts = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="microseconds")
-    cutoff = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(timespec="microseconds")
-    today = datetime.now(timezone.utc).date().isoformat()
+    _seed_sleep_pair(env, src, "pam4", "backoff")
+    now = datetime.now(timezone.utc)
+    start = (now - timedelta(hours=1)).isoformat(timespec="microseconds")
+    cutoff = (now + timedelta(minutes=1)).isoformat(timespec="microseconds")
+    day = now.date().isoformat()
 
-    env.sleep_review.run(day=today, start=start_ts, cutoff=cutoff, use_model=True)
-    assert calls == 1
-    with env.workspace.connection(write=True) as db:
-        row = db.execute("SELECT attempts, next_retry_at FROM sleep_review_items").fetchone()
-        assert row["attempts"] == 1 and row["next_retry_at"] is not None
-        # 重置同日运行 finished_at=NULL 模拟同日立即再触发（未重启）：应被 next_retry_at 拦截不发请求
-        db.execute("DELETE FROM sleep_review_runs WHERE day=?", (today,))
-    env.sleep_review.run(day=today, start=start_ts, cutoff=cutoff, use_model=True)
-    assert calls == 1
+    def run_at(minute: int) -> tuple[dict[str, Any], str | None]:
+        with workspace_clock(lambda: now + timedelta(minutes=minute)):
+            env.sleep_review.run(day=day, start=start, cutoff=cutoff, use_model=True)
+        with env.workspace.connection() as db:
+            run = db.execute("SELECT result_json,retry_at FROM sleep_review_runs WHERE day=?", (day,)).fetchone()
+            return json.loads(run["result_json"]), run["retry_at"]
 
-    # 进程重启恢复（open）清除 next_retry_at 后，换正常模型同日即可补跑成功
+    first, first_retry = run_at(0)
+    assert first["status"] == "model_interrupted" and len(model.calls) == 1
+    assert first["requests"] == 1 and first["pending_after"] == 2
+    assert first_retry == (now + timedelta(minutes=10)).isoformat(timespec="microseconds")
     env.sleep_review.open()
-    with env.workspace.connection(write=True) as db:
-        db.execute("DELETE FROM sleep_review_runs WHERE day=?", (today,))
-    env.sleep_review.model = _StubReviewModel()
-    env.sleep_review.run(day=today, start=start_ts, cutoff=cutoff, use_model=True)
+    assert run_at(1) == (first, first_retry)
+    assert len(model.calls) == 1
+
+    second, second_retry = run_at(10)
+    assert second["status"] == "model_interrupted" and len(model.calls) == 2
+    assert second["requests"] == 2
+    assert second_retry == (now + timedelta(minutes=30)).isoformat(timespec="microseconds")
+    assert run_at(29) == (second, second_retry)
+    model.handler = None
+    recovered, retry = run_at(30)
+    assert recovered["status"] == "reviewed" and recovered["pending_after"] == 0
+    assert recovered["requests"] == len(model.calls) == 3 and retry is None
     with env.workspace.connection() as db:
-        it = db.execute("SELECT status, next_retry_at FROM sleep_review_items").fetchone()
-    assert it["status"] == "reviewed" and it["next_retry_at"] is None
+        assert [tuple(row) for row in db.execute("SELECT status,next_retry_at FROM sleep_review_items")] == [("reviewed", None)] * 2
 
 
-def test_sleep_takeaway_persisted_and_reused_as_readonly_anchor(tmp_path: Path) -> None:
-    """验证第 4 列简短结论落库并在次夜作为 readonly_rows 锚点传入模型，不再重复加权。"""
-    seen_payloads: list[dict[str, Any]] = []
-
-    def _takeaway_handler(*, messages: list[dict[str, str]], **_kw: Any) -> dict[str, Any]:
-        payload = json.loads(messages[0]["content"])
-        seen_payloads.append(payload)
-        reviews = [[row[0], "high_value", True, f"实证结论:{row[4][:16]}"] for row in payload["rows"]]
-        return {"reply": json.dumps({"reviews": reviews, "searches": [], "taste_updates": {}}, ensure_ascii=False),
-                "input_tokens": 120, "output_tokens": 60}
-
-    env = _make_env(tmp_path, review_model=_StubReviewModel(_takeaway_handler))
-    _activate_profile(env, domains=["光互连"])
+def test_sleep_anchor_reuses_source_evidence_and_ignores_legacy_model_takeaway(tmp_path: Path) -> None:
+    """只读锚点必须来自原文，旧版模型生成的结论不能再次外发。"""
+    env = _make_env(tmp_path)
+    _activate_profile(env, domains=["光互连"], directions=[_sleep_direction("光互连", "dsp")])
     _enable_sleep_model_review(env)
     src = env.sources.add(title="Optics Lab", domain="光互连", url="https://lab.optics/rss", adapter="rss")
-    start_ts = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="microseconds")
+    start = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="microseconds")
     c1 = _seed_candidate(env, source_id=src["id"], domain="光互连", title="Coherent DSP Testbench",
-                         url="https://lab.optics/t1", excerpt="Measured OSNR sensitivity.")
-    env.usage.save_reading_evaluation(target_type="candidate", target_id=c1, rating="high_value", reason="首夜")
+                         url="https://lab.optics/t1", excerpt=_sleep_comparison(18))
+    _sleep_vote(env, c1)
     day1 = datetime.now(timezone.utc).date().isoformat()
-    env.sleep_review.run(day=day1, start=start_ts, cutoff=(datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(timespec="microseconds"), use_model=True)
+    env.sleep_review.run(day=day1, start=start, cutoff=(datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(), use_model=True)
+    assert not env.sleep_review.model.calls
 
-    with env.workspace.connection() as db:
-        payload1 = json.loads(db.execute("SELECT payload_json FROM sleep_review_items WHERE article_key='https://lab.optics/t1'").fetchone()[0])
-    assert payload1.get("takeaway", "").startswith("实证结论:")
+    with env.workspace.connection(write=True) as db:
+        anchor = db.execute("SELECT status,attempts,feedback_id FROM sleep_review_items WHERE article_key='https://lab.optics/t1'").fetchone()
+        assert anchor["status"] == "reviewed"
+        db.execute("UPDATE sleep_review_items SET payload_json=json_set(payload_json,'$.takeaway','UNVERIFIED_MODEL_TEXT')")
 
-    c2 = _seed_candidate(env, source_id=src["id"], domain="光互连", title="Second Coherent Bench",
-                         url="https://lab.optics/t2", excerpt="Measured BER under 4.2pJ/bit.")
-    env.usage.save_reading_evaluation(target_type="candidate", target_id=c2, rating="high_value", reason="次夜")
+    c2 = _seed_candidate(env, source_id=src["id"], domain="光互连", title="Second Coherent DSP Bench",
+                         url="https://lab.optics/t2", excerpt=_sleep_comparison(19))
+    _sleep_vote(env, c2)
     day2 = (datetime.now(timezone.utc) + timedelta(days=1)).date().isoformat()
-    env.sleep_review.run(day=day2, start=start_ts, cutoff=(datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat(timespec="microseconds"), use_model=True)
+    env.sleep_review.run(day=day2, start=start, cutoff=(datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat(), use_model=True)
 
-    assert len(seen_payloads) == 2
-    assert any(row[5].startswith("实证结论:") for row in seen_payloads[1].get("readonly_rows", []))
+    request, = env.sleep_review.model.calls
+    content = request["messages"][0]["content"]
+    assert "UNVERIFIED_MODEL_TEXT" not in content and "只留本机的备注" not in content
+    old, = (row for row in json.loads(content)["articles"] if not row["current"])
+    assert old["conclusion"] == _sleep_comparison(18)
+    with env.workspace.connection() as db:
+        saved = db.execute("SELECT status,attempts,feedback_id FROM sleep_review_items WHERE article_key='https://lab.optics/t1'").fetchone()
+        receipt = json.loads(db.execute("SELECT result_json FROM sleep_review_runs WHERE day=?", (day2,)).fetchone()[0])
+    assert tuple(saved) == tuple(anchor)
+    assert receipt["model_articles"] == receipt["articles"] == 1
 
 
 def test_invoke_bounded_review_enforces_deadline_and_backup_repacking(tmp_path: Path, monkeypatch: Any) -> None:

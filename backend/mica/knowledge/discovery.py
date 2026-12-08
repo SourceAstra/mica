@@ -20,7 +20,7 @@ from .discovery_limits import JOB_LEASE, backoff_minutes, limit_fields, stage_li
 from .domain_policy import domain_key, policy_for
 from .discovery_excerpt import CandidateExcerpts
 from .intelligence import (
-    BRIEF_READY_SQL, BRIEF_VERSION, L1_UNMATCHED_TOPIC_REASON, LEGACY_TASTE_FILTER_PATTERN, SCREENING_FILTERED_SQL,
+    BRIEF_READY_SQL, BRIEF_VERSION, L1_UNMATCHED_TOPIC_REASON, LEGACY_TASTE_FILTER_PATTERN,
     SCREENING_INCOMPLETE_SQL, SCREENING_PENDING_SQL, TASTE_SUPPRESSION_REASON,
     IntelligenceBrief, PartialScreeningFailure, PreprocessedEntry, _fallback_cluster_key,
     evaluate_l1_noise, evaluate_l2_gate, l1_can_reopen, preprocess_batch, release_noise_reason,
@@ -30,7 +30,7 @@ from .discovery_preferences import PROFILE_EXCLUDED_REASON
 from .discovery_lineage import set_source_decision, source_decision_allows, version_of
 from .sources import public_url
 from .usage import UsageStore, canonical_article_key
-from .intelligence_feed import collection_bounds, read_intelligence_feed, read_pipeline_funnel
+from .intelligence_feed import candidate_visibility_sql, collection_bounds, read_intelligence_feed, read_pipeline_funnel
 from .output_language import read_value as read_output_language
 from . import runlog
 from .sleep_review import SleepReview
@@ -44,12 +44,13 @@ _DEDUP_STOP = frozenset({"the", "a", "an", "for", "and", "with", "of", "in", "on
 _CANDIDATE_SCOPE_SQL = "(:scope IS NULL OR (c.id,c.material_revision) IN (SELECT key,value FROM json_each(:scope)))"
 
 
-def _pending_screen_count(db: Any, profile_revision: str | None, scope_json: str | None) -> int:
+def _pending_screen_count(db: Any, profile_revision: str | None, scope_json: str | None, cutoff: str) -> int:
     """当前待筛候选数：有短摘、未拍板、在轮次 scope 内。"""
     return db.execute(f"""SELECT COUNT(*) FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id
         LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
-        WHERE s.status<>'paused' AND c.excerpt<>'' AND {SCREENING_PENDING_SQL} AND {_CANDIDATE_SCOPE_SQL}""",
-        {"profile_revision": profile_revision, "scope": scope_json}).fetchone()[0]
+        WHERE s.status<>'paused' AND c.excerpt<>'' AND c.seen_at<=:cutoff
+          AND {SCREENING_PENDING_SQL} AND {_CANDIDATE_SCOPE_SQL} {candidate_visibility_sql(db)}""",
+        {"profile_revision": profile_revision, "scope": scope_json, "cutoff": cutoff}).fetchone()[0]
 
 
 def _norm_title_tokens(text: str) -> set[str]:
@@ -166,13 +167,15 @@ class DiscoveryService:
         """把上一个进程遗留的未结束任务标记为中断并释放租约，让调度器下一拍即可接续。"""
         released = 0
         for row in db.execute(
-            "SELECT stage,token FROM discovery_jobs WHERE finished_at IS NULL AND lease_until IS NOT NULL AND lease_until>?",
-            (now,),
+            "SELECT stage,token FROM discovery_jobs WHERE finished_at IS NULL AND lease_until IS NOT NULL",
         ).fetchall():
             cur = db.execute(
-                """UPDATE discovery_jobs SET lease_until=NULL,finished_at=?,error='interrupted'
+                """UPDATE discovery_jobs SET lease_until=NULL,finished_at=?,error='interrupted',
+                   next_attempt_at=CASE WHEN json_type(result_json,'$.continuation')='object' THEN ? END,
+                   result_json=json_set(result_json,'$.auto_resume',
+                       json(CASE WHEN json_type(result_json,'$.continuation')='object' THEN 'true' ELSE 'false' END))
                    WHERE stage=? AND token=? AND finished_at IS NULL""",
-                (now, row["stage"], row["token"]),
+                (now, now, row["stage"], row["token"]),
             )
             released += cur.rowcount
         if released:
@@ -593,6 +596,18 @@ class DiscoveryService:
         定时任务自己留下的续跑计划（未跑完的积压）仍按 next_attempt_at 接续，手动触发不受此限制。"""
         config = self._policy()
         stage = config["value"]["screening"]
+        with self.workspace.connection() as db:
+            saved = db.execute("""SELECT token,slot_at,next_attempt_at,json_extract(result_json,'$.continuation') AS plan
+                FROM discovery_jobs WHERE stage='screening' AND next_attempt_at IS NOT NULL
+                  AND json_type(result_json,'$.continuation')='object'""").fetchone()
+        if saved:
+            if saved["next_attempt_at"] <= _now():
+                plan = json.loads(saved["plan"])
+                self._run("screening", saved["slot_at"], config["revision_id"],
+                          lambda token, started: self._process(stage, token, started,
+                              request_model=plan["request_model"], candidate_cutoff=plan["cutoff"]),
+                          manual=True, continuation=plan, resume_token=saved["token"])
+            return
         if not stage["enabled"]:
             return
         daily_slot = _daily_slot(stage["time"], config["value"]["timezone"])
@@ -606,12 +621,14 @@ class DiscoveryService:
     def process_now(self, *, request_model: bool = False, background: bool = False) -> dict[str, Any]:
         config = self._policy()
         stage = config["value"]["screening"]
+        cutoff = _now()
         # 手动执行与自动处理使用相同 stage/token；不修改用户开关。
         result = self._run(
-            "screening", _now(), config["revision_id"],
-            lambda token, started: self._process(stage, token, started, request_model=request_model),
+            "screening", cutoff, config["revision_id"],
+            lambda token, started: self._process(stage, token, started, request_model=request_model, candidate_cutoff=cutoff),
             manual=True,
             background=background,
+            continuation={"cutoff": cutoff, "request_model": request_model},
         )
         if not result["started"]:
             runlog.log("SCREEN", "job", "skipped", reason=result.get("reason", "already_running"))
@@ -628,7 +645,9 @@ class DiscoveryService:
         stopped = False
         with self.workspace.connection(write=True) as db:
             row = db.execute(
-                "SELECT token FROM discovery_jobs WHERE stage='screening' AND lease_until>? AND finished_at IS NULL",
+                """SELECT token FROM discovery_jobs WHERE stage='screening' AND
+                   ((lease_until>? AND finished_at IS NULL) OR
+                    (next_attempt_at IS NOT NULL AND json_extract(result_json,'$.auto_resume')=1))""",
                 (now,),
             ).fetchone()
             if row is not None:
@@ -637,8 +656,8 @@ class DiscoveryService:
                     """UPDATE discovery_jobs SET lease_until=NULL,finished_at=?,error='cancelled',
                        next_attempt_at=NULL,attempts=0,
                        result_json=json_set(result_json,'$.interrupted',json('true'),
-                           '$.cancelled',json('true'),'$.has_more',json('true'))
-                       WHERE stage='screening' AND token=? AND finished_at IS NULL""",
+                           '$.cancelled',json('true'),'$.has_more',json('true'),'$.auto_resume',json('false'))
+                       WHERE stage='screening' AND token=?""",
                     (now, job_token),
                 )
                 stopped = True
@@ -651,6 +670,7 @@ class DiscoveryService:
     def _run(
         self, stage: str, slot: str, revision: str, work: Callable[[str, str], dict[str, Any]],
         *, manual: bool = False, background: bool = False,
+        continuation: dict[str, Any] | None = None, resume_token: str | None = None,
     ) -> dict[str, Any]:
         token, started = _id(), _now()
         lease = (datetime.fromisoformat(started) + JOB_LEASE).isoformat(timespec="microseconds")
@@ -662,16 +682,19 @@ class DiscoveryService:
             old = db.execute("SELECT * FROM discovery_jobs WHERE stage=?", (stage,)).fetchone()
             if old and old["lease_until"] and old["lease_until"] > started:
                 return {"started": False, "running": True, "retry_at": old["lease_until"], "processed": 0}
+            if resume_token and (not old or old["token"] != resume_token
+                                 or not old["next_attempt_at"] or old["next_attempt_at"] > started):
+                return {"started": False, "running": False, "processed": 0}
             scope = {}
             if stage == "screening":
                 scope = {"processor_version": BRIEF_VERSION, "output_language": read_output_language(db)["language"],
                          "discovery_revision": revision}
-                if old:
+                if old and not resume_token:
                     previous = json.loads(old["result_json"])
                     if any(previous.get(key) != value for key, value in scope.items()):
                         old = None
             same_day = bool(old and old["started_at"][:10] == started[:10])
-            attempts = 0 if manual else (old["attempts"] if same_day else 0)
+            attempts = old["attempts"] if same_day and (not manual or resume_token) else 0
             deferred = bool(
                 not manual
                 and old
@@ -687,6 +710,8 @@ class DiscoveryService:
             if old and not manual and old["slot_at"] >= slot and old["finished_at"] and not old["next_attempt_at"]:
                 return {"started": False, "running": False, "processed": 0}
             scope["manual"] = manual
+            if continuation:
+                scope["continuation"] = continuation
             db.execute("""INSERT INTO discovery_jobs(stage,slot_at,token,started_at,lease_until,attempts,result_json)
                 VALUES(?,?,?,?,?,?,?) ON CONFLICT(stage) DO UPDATE SET slot_at=excluded.slot_at,
                 token=excluded.token,started_at=excluded.started_at,lease_until=excluded.lease_until,
@@ -738,6 +763,12 @@ class DiscoveryService:
                 retry = (datetime.fromisoformat(finished) + timedelta(minutes=delay)).isoformat(timespec="microseconds")
                 if not error and result.get("next_material_retry_at"):
                     retry = max(retry, result["next_material_retry_at"])
+                if stage == "screening" and result.get("budget_exhausted"):
+                    retry = max(retry, (datetime.fromisoformat(finished).replace(hour=0, minute=0, second=0, microsecond=0)
+                                        + timedelta(days=1)).isoformat(timespec="microseconds"))
+            if stage == "screening":
+                result["auto_resume"] = bool(retry and (continuation or not manual))
+                result["retry_limit_reached"] = bool(error and not cancelled and not retry)
             result = {"processed": 0, "generated": 0, "filtered": 0, "missing_excerpt": 0,
                       "supplemented": 0, "failed": int(error is not None and not cancelled), **scope, **result,
                       "started": True, "running": False, "error": error, "retry_at": retry, "attempts": attempts + 1}
@@ -769,6 +800,10 @@ class DiscoveryService:
             if stage == "screening":
                 runlog.log("SCREEN", "job", "finished", job=token[:8], processed=result["processed"],
                            selected=result["generated"], filtered=result["filtered"], pending=result.get("pending"),
+                           missing_excerpt=result["missing_excerpt"], reason=result.get("reason"),
+                           paused_pending=result.get("paused_pending"), excerpt_exhausted=result.get("excerpt_exhausted"),
+                           excerpt_blocker=result.get("excerpt_blocker"),
+                           auto_resume=result.get("auto_resume"),
                            model_processed=result.get("model_processed", 0), waiting_for_model=result.get("waiting_for_model"),
                            budget_exhausted=result.get("budget_exhausted"), failed=result["failed"],
                            interrupted=result.get("interrupted"), retry_at=retry)
@@ -813,11 +848,11 @@ class DiscoveryService:
         now = _now()
         with self.workspace.connection(write=True) as db:
             releases = db.execute(
-                """SELECT c.id,c.title,c.url,c.excerpt,c.material_revision FROM feed_candidates c
+                f"""SELECT c.id,c.title,c.url,c.excerpt,c.material_revision FROM feed_candidates c
                    JOIN feed_sources s ON s.id=c.source_id
                    LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
                    WHERE s.adapter='git_releases' AND s.status<>'paused' AND c.seen_at<=?
-                     AND (f.decision IS NULL OR f.decision='selected')
+                     AND (f.decision IS NULL OR f.decision='selected') {candidate_visibility_sql(db)}
                      AND EXISTS(SELECT 1 FROM discovery_jobs WHERE stage='screening' AND token=? AND lease_until>?)""",
                 (cutoff, token, now),
             )
@@ -950,6 +985,7 @@ class DiscoveryService:
 
     def _screening_preferences_current(
         self, db: Any, profile_revision: str | None, taste_revision: int | None, policy_revision: str | None,
+        *, allow_realtime_feedback: bool = False,
     ) -> bool:
         if self.profile_provider:
             row = db.execute("SELECT revision_id FROM profile_active WHERE id=1").fetchone()
@@ -959,8 +995,9 @@ class DiscoveryService:
             """SELECT 1 FROM taste_models active
                WHERE active.is_active=1 AND active.revision>=? AND NOT EXISTS (
                    SELECT 1 FROM taste_models changed WHERE changed.revision>? AND changed.revision<=active.revision
-                     AND changed.source<>?
-               )""", (taste_revision, taste_revision, KNOWN_FEEDBACK_REVISION_SOURCE),
+                     AND changed.source NOT IN (?,?)
+               )""", (taste_revision, taste_revision, KNOWN_FEEDBACK_REVISION_SOURCE,
+                       "realtime_feedback" if allow_realtime_feedback else KNOWN_FEEDBACK_REVISION_SOURCE),
         ).fetchone():
             return False
         if policy_revision is not None:
@@ -979,19 +1016,22 @@ class DiscoveryService:
     def _process(
         self, stage: dict[str, Any], token: str, cutoff: str, *, request_model: bool = False,
         candidate_scope: dict[str, int] | None = None, local_changes: bool = False,
+        candidate_cutoff: str | None = None,
     ) -> dict[str, Any]:
         progress: dict[str, Any] = {
             "processed": 0, "generated": 0, "filtered": 0, "evaluated": 0, "deferred": 0,
             "round_limit": stage["round_limit"], "supplemented": 0, "excerpt_failed": 0, "model_processed": 0,
         }
         outcome: dict[str, Any] = {}
+        candidate_cutoff = candidate_cutoff or cutoff
         scope_json = _json(candidate_scope) if candidate_scope is not None else None
         active = (self.profile_provider() if self.profile_provider else None) or {}
 
         def cap_round_total(db: Any) -> None:
             # 进度分母=已处理+尚待筛（不超上限），让前端显示真实工作量而非配置上限
             progress["round_total"] = min(int(stage["round_limit"]),
-                                          progress["processed"] + _pending_screen_count(db, active.get("revision_id"), scope_json))
+                                          progress["processed"] + _pending_screen_count(
+                                              db, active.get("revision_id"), scope_json, candidate_cutoff))
 
         with self.workspace.connection(write=True) as db:
             language = read_output_language(db)["language"]
@@ -1000,7 +1040,7 @@ class DiscoveryService:
         rescored = 0
         if candidate_scope is None:
             rescored = self._recheck_taste(token, stage["round_limit"])
-            self._filter_release_noise(token, cutoff, progress)
+            self._filter_release_noise(token, candidate_cutoff, progress)
         wants_model = bool(request_model or stage.get("use_default_model", True) or stage["model_uid"])
         job = token[:8]
         model_uid, pool_route = self._screening_route(stage["model_uid"], job=job) if wants_model else ("", False)
@@ -1010,15 +1050,17 @@ class DiscoveryService:
         runlog.log("SCREEN", "route", route, job=job, model=model_uid or None, requested_model=wants_model)
         if candidate_scope is None or use_model:
             outcome = self._screen_pending(stage, model_uid, language, token, cutoff, progress,
-                                           use_model=use_model, scope_json=scope_json)
+                                           use_model=use_model, scope_json=scope_json, candidate_cutoff=candidate_cutoff)
         if candidate_scope is None and not outcome.get("interrupted"):
             progress.update(error=outcome.get("error"), budget_exhausted=bool(outcome.get("budget_exhausted")))
             with self.workspace.connection(write=True) as db:
                 self._screen_progress(db, token, "supplementing", progress)
-            supplemented = self.excerpts.supplement(token, stage=stage)
+            supplemented = self.excerpts.supplement(token, stage=stage, cutoff=candidate_cutoff,
+                                                    profile_revision=active.get("revision_id"))
             progress.update(supplemented=supplemented["supplemented"], excerpt_failed=supplemented["failed"])
             if supplemented["supplemented"] and not (outcome.get("error") or outcome.get("budget_exhausted")):
-                outcome = self._screen_pending(stage, model_uid, language, token, cutoff, progress, use_model=use_model)
+                outcome = self._screen_pending(stage, model_uid, language, token, cutoff, progress,
+                                               use_model=use_model, candidate_cutoff=candidate_cutoff)
         progress.update(error=outcome.get("error"), budget_exhausted=bool(outcome.get("budget_exhausted")))
         with self.workspace.connection(write=True) as db:
             run_active = db.execute(
@@ -1035,33 +1077,48 @@ class DiscoveryService:
             )
             self._refresh_briefing(synthesize)
         with self.workspace.connection() as db:
-            missing = db.execute(f"""SELECT COUNT(*) FROM feed_candidates c
-                LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
-                WHERE c.excerpt='' AND NOT {SCREENING_FILTERED_SQL}""").fetchone()[0]
-            pending = _pending_screen_count(db, active.get("revision_id"), scope_json)
             now = _now()
-            retry_row = db.execute(f"""SELECT COUNT(*),MIN(COALESCE(a.next_attempt_at,?)) FROM feed_candidates c
+            pending, paused, missing, retryable, material_retry = db.execute(f"""SELECT
+                COUNT(CASE WHEN s.status<>'paused' AND c.excerpt<>'' THEN 1 END),
+                COUNT(CASE WHEN s.status='paused' THEN 1 END),
+                COUNT(CASE WHEN s.status<>'paused' AND c.excerpt='' THEN 1 END),
+                COUNT(CASE WHEN s.status<>'paused' AND c.excerpt='' AND COALESCE(a.attempts,0)<:attempts THEN 1 END),
+                MIN(CASE WHEN s.status<>'paused' AND c.excerpt='' AND COALESCE(a.attempts,0)<:attempts
+                         THEN COALESCE(a.next_attempt_at,:now) END)
+                FROM feed_candidates c
                 JOIN feed_sources s ON s.id=c.source_id
                 LEFT JOIN discovery_excerpt_attempts a ON a.candidate_id=c.id
                 LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
-                WHERE c.excerpt='' AND s.status<>'paused' AND COALESCE(a.attempts,0)<?
-                  AND NOT {SCREENING_FILTERED_SQL}""", (now, stage["excerpt_attempts"])).fetchone()
-            retryable, material_retry = retry_row
+                WHERE c.seen_at<=:cutoff AND {SCREENING_PENDING_SQL} AND {_CANDIDATE_SCOPE_SQL}
+                   {candidate_visibility_sql(db)}""",
+                {"now": now, "attempts": stage["excerpt_attempts"], "cutoff": candidate_cutoff,
+                 "profile_revision": active.get("revision_id"), "scope": scope_json}).fetchone()
+            exhausted = missing - retryable
             retryable = retryable if candidate_scope is None and stage["excerpt_limit"] else 0
             budget = budget_usage(db, now[:10], "feed")
-            if budget["used"] >= budget["cap"] and retryable:
-                material_retry = (datetime.fromisoformat(now) + timedelta(minutes=stage["continuation_minutes"])).isoformat(timespec="microseconds")
-        actionable = pending and (use_model or progress["evaluated"] >= stage["round_limit"])
+            feed_budget_blocked = bool(retryable and budget["used"] >= budget["cap"])
+            if feed_budget_blocked:
+                reset = (datetime.fromisoformat(now).replace(hour=0, minute=0, second=0, microsecond=0)
+                         + timedelta(days=1)).isoformat(timespec="microseconds")
+                material_retry = max(material_retry, reset)
+        actionable = pending and (use_model or (not wants_model and progress["evaluated"] >= stage["round_limit"]))
+        excerpt_blocker = ("disabled" if missing and candidate_scope is None and not stage["excerpt_limit"]
+                           else "budget" if feed_budget_blocked else None)
+        empty_queue = not (pending or progress["processed"] or outcome.get("error")
+                           or outcome.get("interrupted") or outcome.get("budget_exhausted"))
         return {**outcome, "missing_excerpt": missing, "pending": pending, "rescored": rescored,
+                "paused_pending": paused, "excerpt_exhausted": exhausted, "excerpt_blocker": excerpt_blocker,
+                **({"reason": "no_screenable_candidates"} if empty_queue else {}),
                 "model_processed": progress["model_processed"],
                 "budget_exhausted": bool(outcome.get("budget_exhausted")), "interrupted": bool(outcome.get("interrupted")),
                 "has_more": bool(actionable or retryable or outcome.get("interrupted")),
-                "next_material_retry_at": material_retry if not actionable else None,
+                "next_material_retry_at": material_retry if retryable and not actionable else None,
                 "waiting_for_model": bool(pending and wants_model and not use_model), "model_uid": model_uid}
 
     def _screen_pending(
         self, stage: dict[str, Any], model_uid: str, language: str, token: str, cutoff: str,
         progress: dict[str, Any], *, use_model: bool, scope_json: str | None = None,
+        candidate_cutoff: str | None = None,
     ) -> dict[str, Any]:
         limit = max(0, stage["round_limit"] - progress["evaluated"])
         active = (self.profile_provider() if self.profile_provider else None) or {}
@@ -1085,7 +1142,7 @@ class DiscoveryService:
 
         cursor = ("", "", "")
         # 尚未尝试的线索排在前面，失败条目按上次尝试时间轮转。
-        attempt_order = "CASE WHEN f.brief_json IS NULL AND f.model_uid<>'' THEN f.screened_at ELSE '' END"
+        attempt_order = f"CASE WHEN {SCREENING_INCOMPLETE_SQL} AND f.model_uid<>'' THEN f.screened_at ELSE '' END"
         while evaluated < limit:
             check_cancelled()
             taste_context = (self.taste_provider() if self.taste_provider else None) or {}
@@ -1115,14 +1172,15 @@ class DiscoveryService:
                            FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id
                            LEFT JOIN discovery_screenings f
                                ON f.candidate_id=c.id AND f.material_revision=c.material_revision
-                           WHERE {SCREENING_PENDING_SQL} AND s.status<>'paused' AND c.excerpt<>'' AND c.seen_at<=:cutoff
-                             AND {_CANDIDATE_SCOPE_SQL}
+                           WHERE {SCREENING_PENDING_SQL} AND s.status<>'paused' AND c.excerpt<>'' AND c.seen_at<=:candidate_cutoff
+                             AND {_CANDIDATE_SCOPE_SQL} {candidate_visibility_sql(db)}
                        )
                        SELECT * FROM pending WHERE previous_attempt<:cutoff
                          AND (previous_attempt,seen_at,id)>(:attempt,:seen,:id)
                        ORDER BY previous_attempt,seen_at,id LIMIT :limit""",
                     {"profile_revision": profile_revision, "scope": scope_json,
-                     "cutoff": cutoff, "attempt": cursor[0], "seen": cursor[1], "id": cursor[2],
+                     "cutoff": cutoff, "candidate_cutoff": candidate_cutoff or cutoff,
+                     "attempt": cursor[0], "seen": cursor[1], "id": cursor[2],
                      "limit": limit - evaluated},
                 ).fetchall()
                 protected_ids, protected_urls = self._protected_candidates(db)
@@ -1228,6 +1286,7 @@ class DiscoveryService:
                                FROM feed_candidates c JOIN discovery_jobs j ON j.stage='screening' AND j.token=?
                                WHERE c.id=? AND c.seen_at=? AND c.material_revision=? AND j.lease_until>?
                                  AND EXISTS(SELECT 1 FROM feed_sources s WHERE s.id=c.source_id AND s.status<>'paused')
+                                 {candidate_visibility_sql(db)}
                                ON CONFLICT(candidate_id) DO UPDATE SET
                                    decision='filtered',reason=excluded.reason,model_uid='',screened_at=excluded.screened_at,
                                    material_revision=excluded.material_revision,brief_json=NULL,score_json=NULL,
@@ -1298,11 +1357,21 @@ class DiscoveryService:
                     return {"error": str(exc)[:400]}
 
                 with self.workspace.connection(write=True) as db:
-                    finished = _now()
                     if read_output_language(db)["language"] != language or self._read(db)["value"]["screening"] != stage:
                         return {"interrupted": True}
-                    if not self._screening_preferences_current(db, profile_revision, taste_revision, policy_revision):
-                        return {"interrupted": True}
+                    refreshed = not self._screening_preferences_current(db, profile_revision, taste_revision, policy_revision)
+                    if refreshed:
+                        if not self._screening_preferences_current(
+                            db, profile_revision, taste_revision, policy_revision, allow_realtime_feedback=True,
+                        ):
+                            return {"interrupted": True}
+                        taste_context = (self.taste_provider() if self.taste_provider else None) or {}
+                        taste_revision = taste_context.get("revision")
+                        protected_ids, protected_urls = self._protected_candidates(db)
+                        chunk_protected_ids = {row["id"] for row in survivors if row["id"] in protected_ids
+                                               or canonical_article_key(url=row["url"]) in protected_urls}
+                        runlog.log("SCREEN", "batch", "feedback_refreshed", taste_revision=taste_revision)
+                    finished = _now()
                     written = 0
                     for row, entry in zip(chunk, decisions, strict=True):
                         if row["id"] in chunk_protected_ids and entry.decision == "filtered":
@@ -1315,6 +1384,20 @@ class DiscoveryService:
                                 ),
                                 entry.model_uid,
                             )
+                        elif refreshed and row["id"] not in chunk_protected_ids:
+                            if entry.decision == "filtered" and entry.brief is None:
+                                continue  # 旧裁决缺少可供本地复判的简报。
+                            if entry.brief is not None:
+                                config = policy_for(policy_record, row["domain"])
+                                reason, fit = evaluate_l1_noise(row, config, taste_context=taste_context,
+                                                                discovery_profile=active.get("profile"))
+                                if reason == L1_UNMATCHED_TOPIC_REASON and row["id"] in l1_admitted_ids:
+                                    reason = None
+                                if not reason and entry.brief.method == "model":
+                                    reason = evaluate_l2_gate(asdict(entry.brief), config.get("policy") or {},
+                                                              confirmed_focus=bool(fit.confirmed_direction_id))
+                                entry = PreprocessedEntry("filtered" if reason else "selected", reason or (
+                                    entry.reason if entry.decision == "selected" else ""), entry.brief, entry.model_uid)
                         needs_retry = entry.decision == "selected" and entry.brief is None
                         if needs_retry and not entry.model_uid:
                             continue
@@ -1328,6 +1411,7 @@ class DiscoveryService:
                            JOIN discovery_jobs j ON j.stage='screening' AND j.token=?
                            WHERE c.id=? AND c.seen_at=? AND c.material_revision=? AND j.lease_until>?
                              AND EXISTS(SELECT 1 FROM feed_sources s WHERE s.id=c.source_id AND s.status<>'paused')
+                             {candidate_visibility_sql(db)}
                            ON CONFLICT(candidate_id) DO UPDATE SET
                                decision=excluded.decision,reason=excluded.reason,model_uid=excluded.model_uid,
                                screened_at=excluded.screened_at,material_revision=excluded.material_revision,
@@ -1363,8 +1447,9 @@ class DiscoveryService:
             if interrupted:
                 break
             cursor = (rows[-1]["previous_attempt"], rows[-1]["seen_at"], rows[-1]["id"])
-        return {"interrupted": interrupted,
-                "error": "模型输出未通过标题和摘要校验，相关线索仍待预处理" if deferred and not processed else None}
+        deferred_only = bool(deferred and not processed)
+        return {"interrupted": interrupted, "deferred_only": deferred_only,
+                "error": "模型未生成有效萃取，相关线索仍待处理" if deferred_only else None}
 
     def rescreen_recent(
         self, *, days: int = 14, include_unscored: bool = True, background: bool = False,
@@ -1514,13 +1599,15 @@ class DiscoveryService:
         }
 
     def candidates(
-        self, *, status: str, domain: str, source_id: str, offset: int, day: str = "", query: str = "", date_range: str = ""
+        self, *, status: str, domain: str, source_id: str, offset: int, day: str = "", query: str = "",
+        date_range: str = "", unrated_only: bool = False,
     ) -> dict[str, Any]:
         with self.workspace.connection() as db:
             db.execute("BEGIN")
             return read_intelligence_feed(
                 db, zone=self._read(db)["value"]["timezone"], status=status,
                 domain=domain, source_id=source_id, day=day, query=query, offset=offset, date_range=date_range,
+                unrated_only=unrated_only,
             )
 
     def funnel(

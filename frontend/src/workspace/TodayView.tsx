@@ -13,6 +13,7 @@ import {
 import { AiStopButton } from "./AiStopButton";
 import { api, date, kinds, message } from "./api";
 import { formatPublishedDate, formatRelativeDay, publicationDateLabel } from "./discoveryDisplay";
+import { UnratedFilter } from "./EvaluationBadge";
 import { SignalCard } from "./SignalCard";
 import { SleepLearningSummary } from "./SleepLearningSummary";
 import type {
@@ -62,6 +63,8 @@ export function TodayView({
 }) {
   const [briefing, setBriefing] = useState<DailyBriefingResponse | null>(null);
   const [signals, setSignals] = useState<SignalCluster[]>([]);
+  const [unratedOnly, setUnratedOnly] = useState(false);
+  const [evaluationRevision, setEvaluationRevision] = useState(0);
   const [columnClusters, setColumnClusters] = useState<VaultTopicCluster[]>([]);
   const [recentOutputs, setRecentOutputs] = useState<Output[]>([]);
   const [loading, setLoading] = useState(true);
@@ -76,9 +79,9 @@ export function TodayView({
   const loadBriefing = (signal?: AbortSignal) => {
     setLoading(true);
     setError("");
-    const qs = domain ? `?domain=${encodeURIComponent(domain)}` : "";
+    const qs = new URLSearchParams({ domain, unrated_only: unratedOnly ? "1" : "0" });
     Promise.all([
-      api<DailyBriefingResponse>(`/briefing/today${qs}`, { signal }),
+      api<DailyBriefingResponse>(`/briefing/today?${qs}`, { signal }),
       api<{ clusters: VaultTopicCluster[] }>("/library/clusters?limit=16&include_archive=0", { signal }).catch(
         () => ({ clusters: [] as VaultTopicCluster[] }),
       ),
@@ -106,7 +109,7 @@ export function TodayView({
     const controller = new AbortController();
     loadBriefing(controller.signal);
     return () => controller.abort();
-  }, [domain, refreshKey, screening.completion]);
+  }, [domain, unratedOnly, evaluationRevision, refreshKey, screening.completion]);
 
   useEffect(() => {
     return () => {
@@ -123,6 +126,7 @@ export function TodayView({
   const handleDismissed = (cluster: SignalCluster, effect: string, rev?: number) => {
     if (rev) onTasteRevision(rev);
     setSignals((prev) => prev.filter((s) => s.id !== cluster.id));
+    if (unratedOnly) setEvaluationRevision((value) => value + 1);
     setUndoItem({ cluster, effect });
     if (undoTimer.current) window.clearTimeout(undoTimer.current);
     undoTimer.current = window.setTimeout(() => setUndoItem(null), 4500);
@@ -161,9 +165,7 @@ export function TodayView({
       "",
       `> 扫描 ${briefing.funnel.scanned_sources} 源 · ${briefing.funnel.raw_candidates} 动态 → 过滤 ${briefing.funnel.noise_filtered_pct}% 噪音 → 提纯 ${signals.length} 条一手高价值信息`,
       "",
-      "## 今日态势综述",
-      briefing.synthesis,
-      "",
+      ...(!unratedOnly ? ["## 今日态势综述", briefing.synthesis, ""] : []),
       "## 高价值信息",
       ...signals.flatMap((s, idx) => {
         const primary = s.members.find((m) => m.is_primary === 1) || s.members[0];
@@ -191,8 +193,9 @@ export function TodayView({
   };
 
   const todayStats = briefing?.today_stats;
-  const todaySignals = signals.filter((s) => s.is_today_new !== false);
-  const recentSignals = signals.filter((s) => s.is_today_new === false);
+  const visibleSignals = unratedOnly ? signals.filter((s) => !s.evaluation && !s.user_verdict) : signals;
+  const todaySignals = visibleSignals.filter((s) => s.is_today_new !== false);
+  const recentSignals = visibleSignals.filter((s) => s.is_today_new === false);
   const recentGroups = new Map<string, SignalCluster[]>();
   for (const sig of recentSignals) {
     const dayKey = sig.latest_seen_day || sig.day;
@@ -213,6 +216,7 @@ export function TodayView({
       onDismissed={handleDismissed}
       onFeedback={(verdict, effect, rev) => {
         if (rev) onTasteRevision(rev);
+        if (unratedOnly) setEvaluationRevision((value) => value + 1);
         setToast(`已记录「${verdict}」：${effect}`);
       }}
       onOpenKnowledge={openKnowledge}
@@ -273,6 +277,7 @@ export function TodayView({
           ))}
         </div>
         <div style={{ display: "flex", gap: 6, flex: "none" }}>
+          <UnratedFilter active={unratedOnly} onChange={setUnratedOnly} />
           {briefing && (
             <button
               type="button"
@@ -304,7 +309,7 @@ export function TodayView({
         <div className="v5-stack">
           {todaySignals.length > 0 ? (
             <>
-              {briefing?.synthesis && (
+              {!unratedOnly && briefing?.synthesis && (
                 <section className="v5-synthesis">
                   <div className="v5-synthesis-head">
                     <span className="v5-synthesis-label">今日跨源态势综述</span>
@@ -322,22 +327,13 @@ export function TodayView({
               </div>
 
               {todaySignals.map(renderSignalCard)}
-
-              {sortedRecentGroups.map(([dayKey, group]) => (
-                <div key={dayKey} className="v5-stack">
-                  <div className="radar-day-divider">
-                    <span className="radar-day-divider-label">{formatRelativeDay(dayKey, briefing?.day)}</span>
-                    <span className="radar-day-divider-line" aria-hidden="true" />
-                    <span className="radar-day-divider-count v5-tabular">{group.length} 条</span>
-                  </div>
-                  {group.map(renderSignalCard)}
-                </div>
-              ))}
             </>
           ) : (
             (!loading || briefing) && (
               <>
-                <section className="v5-today-status-card" aria-label="今日新增状态">
+                {unratedOnly ? (
+                  <Empty>{loading ? "正在读取未评价信号…" : "今日暂无未评价的新增信号。"}</Empty>
+                ) : <section className="v5-today-status-card" aria-label="今日新增状态">
                   <div className="v5-today-status-head">
                     <span className="v5-badge neutral">今日 · {briefing?.day || "当前"}</span>
                     <h3>今日暂无新增高价值信号</h3>
@@ -370,21 +366,20 @@ export function TodayView({
                       </AiStopButton>
                     )}
                   </div>
-                </section>
-
-                {sortedRecentGroups.map(([dayKey, group]) => (
-                  <div key={dayKey} className="v5-stack">
-                    <div className="radar-day-divider">
-                      <span className="radar-day-divider-label">{formatRelativeDay(dayKey, briefing?.day)}</span>
-                      <span className="radar-day-divider-line" aria-hidden="true" />
-                      <span className="radar-day-divider-count v5-tabular">{group.length} 条</span>
-                    </div>
-                    {group.map(renderSignalCard)}
-                  </div>
-                ))}
+                </section>}
               </>
             )
           )}
+          {sortedRecentGroups.map(([dayKey, group]) => (
+            <div key={dayKey} className="v5-stack">
+              <div className="radar-day-divider">
+                <span className="radar-day-divider-label">{formatRelativeDay(dayKey, briefing?.day)}</span>
+                <span className="radar-day-divider-line" aria-hidden="true" />
+                <span className="radar-day-divider-count v5-tabular">{group.length} 条</span>
+              </div>
+              {group.map(renderSignalCard)}
+            </div>
+          ))}
         </div>
 
         {/* 右侧轻量化辅助栏（仅保留真正可操作的价值入口） */}
@@ -573,7 +568,7 @@ export function TodayView({
 
       {undoItem && (
         <div className="v5-undo-toast" role="status">
-          <span>已标记没兴趣并学习降噪：{undoItem.effect || undoItem.cluster.title}</span>
+          <span>已标记没用并学习降噪：{undoItem.effect || undoItem.cluster.title}</span>
         </div>
       )}
     </>

@@ -16,6 +16,9 @@ from urllib.parse import urlsplit
 from mica.knowledge.profile import ProfileStore
 from mica.knowledge.questions import QuestionStore
 from mica.knowledge.discovery_preferences import DEPTH_LEVELS, is_confirmed_domain
+from mica.knowledge.source_excerpt import (
+    EVIDENCE_CONDITIONS, SCREENING_CRITERIA, grounded_criterion_matches as _grounded_criterion_matches, source_ranking_quotes,
+)
 from mica.knowledge.usage import ARTICLE_VERDICTS, UsageStore, canonical_article_key, canonical_verdict, is_primary_source
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now, utc_now
 
@@ -264,6 +267,19 @@ def _bayesian_score(pos: float, neg: float) -> float:
 _UTILITY_SCORE = {"high_value": 1.0, "useful": 0.55, "too_shallow": -0.35, "irrelevant": -1.0}
 
 
+def _matching_sleep_rules(item: dict[str, Any], lookup: dict[str, Any]) -> list[str]:
+    domain, direction = item.get("domain"), (item.get("confirmed_direction_id") or item.get("evidence_direction_id"))
+    if (not direction or item.get("evidence_level") != "primary" or item.get("known_penalty")
+            or item.get("excl_hits") or item.get("evidence_preference_blocked")):
+        return []
+    branch = str(item.get("topic_branch") or "")
+    quotes = item.get("grounded_quotes") or ()
+    criteria = lookup.get("sleep_criteria", {}).get((domain, direction), ())
+    return [rule_id for required_branch, name, conditions, rule_id in criteria
+            if (not required_branch or required_branch == branch)
+            and any(_grounded_criterion_matches(name, q, conditions) for q in quotes if isinstance(q, str))]
+
+
 def prepare_taste_lookup(taste_state: dict[str, Any]) -> dict[str, Any]:
     """预构建供简报排序与睡梦反事实回放复用的品味索引。"""
     learning = taste_state.get("sleep_learning") or {}
@@ -278,7 +294,19 @@ def prepare_taste_lookup(taste_state: dict[str, Any]) -> dict[str, Any]:
             scoped_neg[skey] = max(-0.65, scoped_neg.get(skey, 0.0) + weight)
     topics = taste_state.get("topics") or []
     source_signals = taste_state.get("source_signals") or {}
+    criteria: dict[tuple[str, str], list[tuple[str, str, tuple[str, ...], str]]] = defaultdict(list)
+    today = utc_now().date().isoformat()
+    for rule in (taste_state.get("editorial_rules") or []):
+        direction, name = rule.get("direction_id"), rule.get("criterion")
+        if (direction and rule.get("origin") == "sleep" and rule.get("polarity") == "prefer"
+                and name in SCREENING_CRITERIA and rule.get("replay", {}).get("status") != "rejected"
+                and rule.get("expires_on", today) >= today
+                and len(set(rule.get("feedback_ids") or ())) >= 2):
+            conditions = tuple(rule.get("conditions") or ())
+            if set(conditions) <= EVIDENCE_CONDITIONS.keys():
+                criteria[(rule["domain"], direction)].append((rule.get("topic_branch") or "", name, conditions, rule.get("id", "")))
     return {
+        "sleep_criteria": criteria,
         "scoped_pos": scoped_pos,
         "scoped_neg": scoped_neg,
         "topic_map": {(t.get("parent_domain") or t["name"], t["name"].casefold()): t for t in topics if not t.get("direction_id")},
@@ -416,8 +444,11 @@ def score_cluster_with_taste(item: dict[str, Any], lookup: dict[str, Any]) -> di
     vault_score = float(item.get("vault_score", 0.0))
     anchor_score = float(item.get("anchor_score", 0.0))
     known_penalty = float(item.get("known_penalty", 0.0))
+    matched_sleep_rules = _matching_sleep_rules(item, lookup)
+    evidence_bonus = 0.35 if matched_sleep_rules else 0.0
     score = round(
-        max(1.0, min(9.9, 2.7 + quality_score + taste_score + vault_score + anchor_score + freshness_score + calibration_adj) - known_penalty),
+        max(1.0, min(9.9, 2.7 + quality_score + taste_score + vault_score + anchor_score + freshness_score
+                     + calibration_adj + evidence_bonus) - known_penalty),
         1,
     )
     return {
@@ -426,6 +457,8 @@ def score_cluster_with_taste(item: dict[str, Any], lookup: dict[str, Any]) -> di
         "taste": taste_score,
         "freshness": freshness_score,
         "calibration": calibration_adj,
+        "sleep_evidence": evidence_bonus,
+        "sleep_rule_ids": [rule_id for rule_id in matched_sleep_rules if rule_id],
         "host_signal_adj": host_signal_adj,
         "matched_concepts": matched_concepts,
         "suppressed_concepts": suppressed_concepts,
@@ -1018,13 +1051,14 @@ class TasteModelService:
 
     def rate_article(
         self, target_type: str, target_id: str, *, verdict: str, reason: str = "",
-        concepts: list[str] | None = None, release_id: str = "", rule_id: str | None = None,
-        connection: Any = None, include_feedback: bool = False,
+        reason_code: str | None = None, concepts: list[str] | None = None, release_id: str = "", rule_id: str | None = None,
+        connection: Any = None, include_feedback: bool = False, observed_reading: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with (nullcontext(connection) if connection is not None else self.workspace.connection(write=True)) as db:
             saved = self.usage.save_article_feedback(
-                db, target_type=target_type, target_id=target_id, verdict=verdict, reason=reason, concepts=concepts,
-                release_id=release_id, rule_id=rule_id,
+                db, target_type=target_type, target_id=target_id, verdict=verdict, reason=reason,
+                reason_code=reason_code, concepts=concepts,
+                release_id=release_id, rule_id=rule_id, observed_reading=observed_reading,
             )
             verdict = saved["evaluation"]["verdict"]
             dismissed = verdict == "irrelevant"
@@ -1613,7 +1647,7 @@ class TasteModelService:
         depth_by_topic = {key: entry for key, entry in learned_depth.items() if effective(entry)}
         retired_texts = {str(t).strip() for t in (incoming.get("retire_rules") or []) if str(t).strip()}
         rules_by_text = {
-            (rule["polarity"], rule["text"], rule.get("direction_id") or rule.get("domain", "")): rule
+            (rule["polarity"], rule["text"], rule.get("direction_id") or rule.get("domain", ""), rule.get("topic_branch") or ""): rule
             for rule in previous_rules if not rule.get("locked")
             and (rule.get("origin") == "manual" or (effective(rule) and rule.get("text", "") not in retired_texts))
         }
@@ -1637,14 +1671,14 @@ class TasteModelService:
                 pol, txt = entry["polarity"], entry["text"]
                 if txt in retired_texts:
                     continue
-                rkey = (pol, txt, scope)
+                rkey = (pol, txt, scope, entry.get("topic_branch") or "")
                 prev_r = rules_by_text.get(rkey)
                 merged_ids = (
                     list(dict.fromkeys([*(prev_r.get("feedback_ids") or []), *(entry.get("feedback_ids") or [])]))
                     if prev_r and prev_r.get("origin") == "sleep"
                     else list(entry.get("feedback_ids") or [])
                 )
-                rule_id = hashlib.sha256(_json([scope, pol, txt]).encode()).hexdigest()[:32]
+                rule_id = prev_r["id"] if prev_r else hashlib.sha256(_json(rkey).encode()).hexdigest()[:32]
                 rules_by_text[rkey] = {**entry, "feedback_ids": merged_ids, "id": rule_id, "origin": "sleep", "locked": False}
 
         for key, entry in concepts_by_term.items():
@@ -1948,6 +1982,37 @@ class TasteModelService:
             "kept_calibration": bool(chosen_cal and chosen_cal != prev_cal),
         }
 
+    def _replay_sleep_rules(self, db: Any, payload: dict[str, Any], as_of_iso: str) -> dict[str, Any]:
+        rules = payload["editorial_rules"]
+        candidates = [rule for rule in rules if rule.get("accepted_at") and rule.get("evidence_refs")
+                      and rule.get("replay", {}).get("status") != "rejected"]
+        if not candidates:
+            return {}
+        evals = self.usage.recent_evaluated_candidates(db, days=30, limit=120, as_of=as_of_iso)
+        results = {}
+        for rule in candidates:
+            scope = rule["domain"], rule["direction_id"]
+            cited = {ref["article_key"] for ref in rule["evidence_refs"]}
+            accepted_at = rule["accepted_at"]
+            holdout = [
+                {**row, "grounded_quotes": source_ranking_quotes(row["excerpt"]) if is_primary_source(row["adapter"], row["source_tier"]) else ()}
+                for row in evals if (row["domain"], row["confirmed_direction_id"]) == scope
+                and (not rule.get("topic_branch") or row["topic_branch"] == rule["topic_branch"])
+                and row["seen_at"] > accepted_at and row["feedback_at"] > accepted_at and row["article_key"] not in cited
+            ]
+            positive = sum(row["verdict"] in ("useful", "high_value") for row in holdout)
+            result = {"evaluated": len(holdout), "status": "pending"}
+            if positive >= 2 and len(holdout) - positive >= 2:
+                baseline = _eval_ranking_objective(holdout, {**payload, "editorial_rules": [r for r in rules if r["id"] != rule["id"]]})
+                applied = _eval_ranking_objective(holdout, payload)
+                gain = round(applied - baseline, 4)
+                result.update(baseline_score=round(baseline, 4), final_score=round(applied, 4), gain=gain,
+                              status="rejected" if gain < 0 else "improved" if gain > 0 else "no_gain")
+            results[rule["id"]] = result
+        for rule in candidates:
+            rule["replay"] = results[rule["id"]]
+        return results
+
     def consolidate_from_sleep(
         self,
         *,
@@ -1973,12 +2038,13 @@ class TasteModelService:
         new_concept_keys = set((learning.get("concepts") or {}).keys()) - set(previous_concepts.keys())
         as_of_iso = (as_of or utc_now()).isoformat(timespec="microseconds")
         replay_gate: dict[str, Any] = {"evaluated": 0, "skipped": True, "gain": 0.0, "rejected_terms": [], "kept_calibration": False}
-        if fit_calibration:
-            with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
+        with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
+            if fit_calibration:
                 replay_gate = self._apply_replay_gate(
                     db, sleep_day=sleep_day, prev_state=prev, new_payload=new_payload,
                     new_concept_keys=new_concept_keys, as_of_iso=as_of_iso,
                 )
+            rule_replay = self._replay_sleep_rules(db, new_payload, as_of_iso)
 
         prev_cw = prev.get("concept_weights") or {}
         new_cw = new_payload.get("concept_weights") or {}
@@ -2093,6 +2159,7 @@ class TasteModelService:
             "hosts_demoted": hosts_demoted,
             "calibration_changes": cal_changed,
             "replay_gate": replay_gate,
+            "rule_replay": rule_replay,
             "effective_changes": effective_changes,
             "contributions": [entry for entry in (taste_updates or {}).get("contributions", [])
                               if entry.get("feedback_ids")],
@@ -2518,6 +2585,7 @@ class TasteModelService:
             rule for rule in state.get("editorial_rules", [])
             if rule.get("origin") == "manual" or rule.get("locked") or (
                 len(rule.get("feedback_ids") or []) >= 2
+                and rule.get("replay", {}).get("status") != "rejected"
                 and rule.get("expires_on", "9999-12-31") >= today
                 and set(rule["feedback_ids"]) <= valid_rule_refs
             )

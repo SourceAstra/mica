@@ -9,10 +9,10 @@ import {
 } from "./EvaluationBadge";
 import type { EvaluateResponse } from "./EvaluationBadge";
 import { LearningEvidence } from "./LearningEvidence";
-import { TechnicalReadingAction } from "./TechnicalReading";
+import { ReadingClaimSummary, TechnicalReadingAction } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
 import { adapterLabels, discoveryDate, formatPublishedDate, publicationDateLabel } from "./discoveryDisplay";
-import { libraryLocation } from "./routes";
+import { libraryLocation, libraryTopicLabel, libraryTopicsTitle } from "./routes";
 import type { DiscoveryCandidate, UnifiedFeedbackVerdict } from "./types";
 
 const evidenceLabels: Record<string, string> = {
@@ -80,6 +80,8 @@ export function IntelligenceCard({
   const published = formatPublishedDate(entry.published_at, timezone);
   const publishedLabel = publicationDateLabel(entry.adapter, entry.publication_date_source);
   const [evalState, setEvalState] = useState(entry.evaluation ?? null);
+  const [readingClaim, setReadingClaim] = useState(entry.reading_claim ?? null);
+  useEffect(() => setReadingClaim(entry.reading_claim ?? null), [entry.reading_claim]);
   const [verdict, setVerdict] = useState(entry.user_verdict ?? null);
   const [fbBusy, setFbBusy] = useState(false);
   const [localError, setLocalError] = useState("");
@@ -97,11 +99,12 @@ export function IntelligenceCard({
   const isHighValue = activeVerdict === "high_value";
 
   const handleFeedback = async (next: UnifiedFeedbackVerdict) => {
-    if (fbBusy || next === activeVerdict) return;
+    const claimId = readingClaim?.id ?? "";
+    if (fbBusy || (next === activeVerdict && claimId === (evalState?.reading_claim_id ?? ""))) return;
     setFbBusy(true);
     setLocalError("");
     try {
-      const res = await submitUnifiedFeedback("candidate", entry.id, next);
+      const res = await submitUnifiedFeedback("candidate", entry.id, next, undefined, undefined, claimId);
       setVerdict(normalizeUnifiedVerdict(res.verdict, res.evaluation));
       setEvalState(res.evaluation ?? null);
       if (next === "irrelevant" && onDismissed) {
@@ -160,7 +163,7 @@ export function IntelligenceCard({
                     ◎ 探索信号 · {signal.score.toFixed(1)}分
                   </button>
                 ) : (
-                  <span className="stage-badge raw">已标没兴趣</span>
+                  <span className="stage-badge raw">已标没用</span>
                 )
               ) : (
                 <span className="stage-badge raw">已通过 · 待聚簇</span>
@@ -196,7 +199,7 @@ export function IntelligenceCard({
         </div>
       </header>
 
-      {stage === "unprocessed" && (
+      {stage === "unprocessed" && !readingClaim?.text && (
         <>
           {entry.excerpt ? (
             <p className="v5-signal-body">{entry.excerpt}</p>
@@ -210,22 +213,13 @@ export function IntelligenceCard({
         </>
       )}
 
-      {stage === "passed" && (
-        <>
-          {brief && (
-            <>
-              <p className="v5-signal-body" lang={language}>{brief.core_claim || brief.summary}</p>
-              {brief.core_result && brief.core_result !== (brief.core_claim || brief.summary) && (
-                <p className="technical-reading-card-result" lang={language}><strong>核心结果</strong>{brief.core_result}</p>
-              )}
-            </>
-          )}
-          {whyYou && (
-            <div className="v5-signal-insights">
-              <p className="v5-signal-fit"><Target size={14} aria-hidden="true" /> {whyYou}</p>
-            </div>
-          )}
-        </>
+      {(readingClaim?.text || (stage === "passed" && brief)) && (
+        <ReadingClaimSummary claim={readingClaim} fallback={brief?.core_claim || brief?.summary || ""} result={brief?.core_result} language={language} />
+      )}
+      {stage === "passed" && whyYou && (
+        <div className="v5-signal-insights">
+          <p className="v5-signal-fit"><Target size={14} aria-hidden="true" /> {whyYou}</p>
+        </div>
       )}
 
       {stage === "filtered" && (
@@ -234,7 +228,7 @@ export function IntelligenceCard({
             <strong>过滤依据</strong>
             <span>{entry.reason || "未达到当前关注标准或规则阈值"}</span>
           </div>
-          {entry.excerpt && (
+          {entry.excerpt && !readingClaim?.text && (
             <p className="v5-signal-body">{entry.excerpt}</p>
           )}
         </>
@@ -272,6 +266,7 @@ export function IntelligenceCard({
             targetType="candidate"
             targetId={entry.id}
             onEvaluated={handleEvaluated}
+            onClaimChanged={setReadingClaim}
             onKept={onReadingKept}
           />
           {entry.paper ? (
@@ -287,14 +282,15 @@ export function IntelligenceCard({
             keptPageId && onOpenKnowledge ? (
               <button
                 type="button"
-                className="v5-btn soft"
+                className="v5-btn soft v5-kept-topic"
+                title={libraryTopicsTitle(entry.kept_topics)}
                 onClick={() => onOpenKnowledge(keptPageId)}
               >
-                <Check size={14} aria-hidden="true" /> 已收入智库
+                <Check size={14} aria-hidden="true" /> {libraryTopicLabel(entry.kept_topics)}
               </button>
             ) : (
-              <a href={libraryLocation("materials", keptItemId)} className="v5-btn soft">
-                <Check size={14} aria-hidden="true" /> 已收入智库
+              <a href={libraryLocation("materials", keptItemId)} className="v5-btn soft v5-kept-topic" title={libraryTopicsTitle(entry.kept_topics)}>
+                <Check size={14} aria-hidden="true" /> {libraryTopicLabel(entry.kept_topics)}
               </a>
             )
           ) : (

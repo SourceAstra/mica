@@ -61,6 +61,7 @@ TASK_NAMES: dict[str, str] = {
     "READ": "Reading",
     "PAPER": "Paper",
     "KEEP": "Keep",
+    "WEB_CAPTURE": "Web Capture",
     "STUDIO": "Studio",
     "BOOT": "Boot",
     "SLEEP": "Sleep Review",

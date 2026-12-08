@@ -1,0 +1,571 @@
+"""网页正文获取的唯一入口：Mica 自持的浏览器实例（无头自动取、可见窗口人工取）与直连兜底。"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlsplit
+
+from . import runlog
+from .cancellation import check_cancelled
+from .source_excerpt import _matching_title, candidate_article_text
+from .sources import _https_get, _is_fake_ip_tun, _public_address, _verify_direct_dns, public_url
+from .workspace import WorkspaceError
+
+PROFILE_DIR: Path | None = None  # main.py 指到工作区数据目录；未配置时落系统临时目录
+IDLE_SECONDS = 900.0  # 无头实例闲置多久后退出：暖着等下一次伴读，省掉浏览器冷启动
+_LOCK = threading.RLock()  # 浏览器实例与可见窗口会话全程独占
+_NO_KERNEL = "未检测到可用的浏览器内核（需要 Chrome、Edge 或 Chromium）"
+_DENIED = "站点拒绝当前浏览器访问"
+_DENIED_HINT = f"{_DENIED}。可用新标签页打开原文，能看到正文时手动粘贴，也可基于已有摘要伴读。"
+_VERDICTS = (_DENIED, "人机验证", "标题与候选文章不匹配", "没有足够的对应文章正文")
+_LINUX_KERNELS = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "microsoft-edge-stable")
+_WIN_KERNELS = (
+    ("PROGRAMFILES", "Microsoft/Edge/Application/msedge.exe"),
+    ("PROGRAMFILES(X86)", "Microsoft/Edge/Application/msedge.exe"),
+    ("LOCALAPPDATA", "Google/Chrome/Application/chrome.exe"),
+    ("PROGRAMFILES", "Google/Chrome/Application/chrome.exe"),
+)
+_DENIED_DOM = r"""((document.getElementById("cf-error-details") || /cloudflare/i.test(document.title))
+  && /\byou\s+have\s+been\s+blocked\b/i.test(document.querySelector("h1")?.textContent || ""))"""
+_PROBE = ("location.href + '|' + document.readyState + '|' + document.getElementsByTagName('*').length + '|' + "
+          f"({_DENIED_DOM} ? {json.dumps(_DENIED)} : document.title)")
+_CHALLENGE = re.compile(r"just a moment|attention required|安全验证|人机验证|访问验证", re.I)
+_READABILITY: str | None = None
+_EXTRACT = r"""(function (module) {
+if (__DENIED_DOM__) return JSON.stringify({accessDenied: true});
+%s
+const clean = (root) => {
+  root.querySelectorAll("script,style,noscript,template,nav,footer,header,aside,form,svg,#mica-capture-bar").forEach((node) => node.remove());
+  root.querySelectorAll(".katex").forEach((node) => node.replaceWith(node.querySelector("annotation")?.textContent || node.textContent));
+  root.querySelectorAll("td,th").forEach((node) => node.append(node.nextElementSibling ? " | " : " "));
+  root.querySelectorAll("br").forEach((node) => node.replaceWith("\n"));
+  root.querySelectorAll("pre").forEach((node) => { node.textContent = node.textContent.replace(/\n/g, "\u0001"); });
+  root.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,pre,blockquote,tr,figcaption,div,hr,section,article")
+    .forEach((node) => { node.prepend("\n\n"); node.append("\n\n"); });
+  return root.textContent;
+};
+const titles = [...document.querySelectorAll("h1")].map((node) => node.textContent.trim())
+  .concat(document.querySelector('meta[property="og:title"]')?.content || "", document.title).filter(Boolean);
+let text = "";
+try {
+  const parsed = new Readability(document.cloneNode(true)).parse();
+  if (parsed && parsed.length >= 250) text = clean(new DOMParser().parseFromString(parsed.content, "text/html").body);
+} catch (error) {}
+return JSON.stringify({ titles, text: text || clean(document.body.cloneNode(true)) });
+})()""".replace("__DENIED_DOM__", _DENIED_DOM)
+_SNAPSHOT = r"""(async function () {
+  if (__DENIED_DOM__) return "";
+  const budget = __BUDGET_MS__;  // 自适应剩余取文预算（毫秒），由 Python 按剩余时间注入
+  const page = document.documentElement.cloneNode(true);
+  const readSheet = (sheet) => {
+    try {
+      return [...(sheet?.cssRules || [])].map((r) => (r.styleSheet ? (readSheet(r.styleSheet) || r.cssText) : r.cssText)).join("\n");
+    } catch (error) { return ""; }
+  };
+  const liveLinks = [...document.querySelectorAll('link[rel="stylesheet"][href]')];
+  const timeout = Math.min(4000, Math.max(1500, budget * 0.5));
+  await Promise.allSettled([...page.querySelectorAll('link[rel="stylesheet"][href]')].map(async (link, idx) => {
+    let css = readSheet(liveLinks[idx]?.sheet);  // 优先复用浏览器已解析的样式表（零网络请求）
+    if (!css) {
+      const url = new URL(link.getAttribute("href"), location.href);
+      css = await Promise.race([
+        fetch(url.href, { mode: "cors" }).then((response) => response.ok ? response.text() : Promise.reject()),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("css timeout")), timeout)),
+      ]);
+    }
+    if (!css) return;
+    const style = document.createElement("style");
+    style.textContent = css;
+    link.replaceWith(style);
+  }));
+  const live = [...document.querySelectorAll("body *")], copy = page.querySelectorAll("body *");
+  live.forEach((node, index) => {
+    const position = getComputedStyle(node).position;
+    if ((position === "fixed" || position === "sticky") && node.textContent.length < 800) copy[index].remove();
+  });
+  page.querySelectorAll("script,link[rel=preload],link[rel=modulepreload],meta[http-equiv],base,#mica-capture-bar").forEach((node) => node.remove());
+  const base = document.createElement("base");
+  base.href = location.href;
+  const csp = document.createElement("meta");
+  csp.httpEquiv = "Content-Security-Policy";
+  csp.content = "script-src 'none'";
+  page.querySelector("head")?.prepend(base, csp);
+  return "<!DOCTYPE html>" + page.outerHTML;
+})()""".replace("__DENIED_DOM__", _DENIED_DOM)
+_LAZY = """(async () => {
+  for (let step = 0; step < 10; step++) {
+    const before = window.scrollY;
+    window.scrollBy(0, window.innerHeight * 2);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    if (window.scrollY === before) break;
+  }
+  window.scrollTo(0, 0);
+  return true;
+})()"""
+_SCRIPT = re.compile(r"<script\b[^>]*>[\s\S]*?</script\s*>|<script\b[^>]*/>", re.I)
+_HEAD = re.compile(r"<head\b[^>]*>", re.I)
+
+
+@dataclass(frozen=True)
+class Page:
+    text: str  # 送给 AI 伴读与检索的全文
+    html: str = ""  # 原件：渲染后的网页快照；没有快照时为空
+
+
+def _find_kernel() -> str:
+    """定位系统浏览器内核；找不到返回空串，调用方退回直连。"""
+    if (custom := os.environ.get("MICA_BROWSER_PATH")) and Path(custom).is_file():
+        return custom
+    if sys.platform == "win32":
+        return next((str(Path(root) / tail) for var, tail in _WIN_KERNELS
+                     if (root := os.environ.get(var)) and (Path(root) / tail).is_file()), "")
+    return next((found for name in _LINUX_KERNELS if (found := shutil.which(name))), "")
+
+
+def _readability() -> str:
+    global _READABILITY
+    if _READABILITY is None:
+        # @mozilla/readability 0.6.0 原样拷贝（Apache-2.0，许可见同目录 Readability.LICENSE.md）
+        _READABILITY = (Path(__file__).with_name("web_assets") / "Readability.js").read_text(encoding="utf-8")
+    return _READABILITY
+
+
+class _Cdp:
+    """CDP 会话：专职线程独占读取，指令按 id 领取回复、事件进队列；事件回调只允许 send。
+
+    不能让多个线程轮流 recv：短超时轮询会抱着锁微秒级抢回，饿死等锁的取文线程。
+    """
+
+    def __init__(self, endpoint: str) -> None:
+        from websockets.sync.client import connect  # 延迟导入：缺依赖时应用照常启动，只是浏览器档退回直连
+
+        self._ws = connect(endpoint, max_size=64 * 1024 * 1024, open_timeout=10, proxy=None)
+        self.closed = False  # 连接断开后实例作废，下次取文重新拉起浏览器
+        self._seq = 0
+        self._id_lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._pending: dict[int, queue.SimpleQueue[dict[str, Any]]] = {}
+        self._events: queue.SimpleQueue[dict[str, Any] | None] = queue.SimpleQueue()
+        self._handlers: dict[str, dict[str, list[Callable[[dict[str, Any]], None]]]] = {}
+        threading.Thread(target=self._read, daemon=True, name="mica-cdp-reader").start()
+
+    def _message(self, method: str, params: dict[str, Any] | None, session: str) -> dict[str, Any]:
+        with self._id_lock:
+            self._seq += 1
+            message: dict[str, Any] = {"id": self._seq, "method": method, "params": params or {}}
+        if session:
+            message["sessionId"] = session
+        return message
+
+    def _transmit(self, message: dict[str, Any]) -> None:
+        try:
+            with self._send_lock:
+                self._ws.send(json.dumps(message))
+        except Exception:
+            self.closed = True
+            raise WorkspaceError("内嵌浏览器连接已断开", 502) from None
+
+    def send(self, method: str, params: dict[str, Any] | None = None, *, session: str = "") -> None:
+        self._transmit(self._message(method, params, session))
+
+    def call(self, method: str, params: dict[str, Any] | None = None, *, session: str = "", timeout: float = 30.0) -> dict[str, Any]:
+        message = self._message(method, params, session)
+        reply_q: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
+        with self._id_lock:
+            self._pending[message["id"]] = reply_q  # 先登记再发送，回复到达时必然能领取
+        self._transmit(message)
+        deadline = time.monotonic() + timeout
+        while True:
+            check_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._pending.pop(message["id"], None)
+                raise WorkspaceError("内嵌浏览器响应超时", 502)
+            try:
+                reply = reply_q.get(timeout=min(0.5, remaining))
+            except queue.Empty:
+                continue
+            if "error" in reply:
+                raise WorkspaceError(f"内嵌浏览器指令失败（{method}）", 502)
+            if reply.get("closed"):
+                raise WorkspaceError("内嵌浏览器连接已断开", 502)
+            return reply.get("result") or {}
+
+    def on(self, session: str, event: str, handler: Callable[[dict[str, Any]], None]) -> None:
+        self._handlers.setdefault(session, {}).setdefault(event, []).append(handler)
+
+    def forget(self, session: str) -> None:
+        self._handlers.pop(session, None)
+
+    def next_event(self, timeout: float) -> dict[str, Any] | None:
+        """事件监听线程用：等到任意事件就返回，超时或连接已断开返回 None。"""
+        try:
+            return self._events.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def _read(self) -> None:
+        try:
+            while True:
+                message = json.loads(self._ws.recv())
+                if "id" in message:
+                    q = self._pending.pop(message["id"], None)
+                    if q is not None:
+                        q.put(message)
+                    continue
+                session = str(message.get("sessionId") or "")
+                for handler in self._handlers.get(session, {}).get(str(message.get("method")), ()):
+                    with suppress(Exception):
+                        handler(message)
+                self._events.put(message)
+        except Exception:
+            pass
+        self.closed = True
+        for q in self._pending.values():
+            q.put({"closed": True})
+        self._pending.clear()
+        self._events.put(None)
+
+
+class _Browser:
+    def __init__(self, name: str) -> None:
+        self.name = name  # 自动取文与人工窗口各用独立实例和 profile，互不抢占、互不关闭
+        self.proc: subprocess.Popen | None = None
+        self.cdp: _Cdp | None = None
+        self.visible = False  # True：可见窗口已打开，等用户取回
+        self._idle: threading.Timer | None = None
+
+    def launch(self, *, head: bool, url: str = "") -> None:
+        kernel = _find_kernel()
+        if not kernel:
+            raise WorkspaceError(_NO_KERNEL, 422)
+        self.stop()
+        profile = (PROFILE_DIR or Path(tempfile.gettempdir()) / "mica-browser") / self.name
+        profile.mkdir(parents=True, exist_ok=True)
+        port_file = profile / "DevToolsActivePort"
+        port_file.unlink(missing_ok=True)
+        subprocess.run(["pkill", "-f", f"--user-data-dir={profile}"], capture_output=True)  # 上次异常退出的孤儿会锁死同 profile，先清掉
+        for stale in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+            (profile / stale).unlink(missing_ok=True)  # 孤儿死后残留的单例锁会让新内核直接放弃启动
+        self.proc = subprocess.Popen([
+            kernel, f"--user-data-dir={profile}", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
+            "--disable-extensions", "--disable-sync", "--disable-component-update", "--disable-background-networking",
+            "--disable-breakpad", "--password-store=basic", "--disable-features=Translate,TranslateUI",
+            "--disable-blink-features=AutomationControlled",
+            "--headless=new" if head else url,
+        ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        endpoint, deadline = "", time.monotonic() + 15
+        while not endpoint:
+            # 端口文件优先：进程秒退（同 profile 移交给已有实例）时，文件里仍有活实例的端口可用
+            port, _, path = port_file.read_text().partition("\n") if port_file.exists() else ("", "", "")
+            if port.strip() and path.strip():
+                endpoint = f"ws://127.0.0.1:{port.strip()}{path.strip()}"
+                break
+            if self.proc.poll() is not None and not port_file.exists():
+                self.stop()
+                raise WorkspaceError("浏览器内核启动失败", 502)
+            if time.monotonic() > deadline:
+                self.stop()
+                raise WorkspaceError("浏览器内核启动失败", 502)
+            time.sleep(0.1)
+        try:
+            self.cdp = _Cdp(endpoint)
+        except ModuleNotFoundError as exc:
+            self.stop()
+            raise WorkspaceError("缺少 websockets 依赖，内嵌浏览器不可用", 502) from exc
+        except Exception as exc:
+            self.stop()
+            raise WorkspaceError("浏览器内核启动失败", 502) from exc
+        self.visible = not head
+
+    def stop(self) -> None:
+        if self._idle is not None:
+            self._idle.cancel()
+            self._idle = None
+        cdp, proc, self.cdp, self.proc, self.visible = self.cdp, self.proc, None, None, False
+        if cdp is not None:
+            try:
+                cdp._ws.close()
+            except Exception:
+                pass
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    def arm(self) -> None:
+        if self._idle is not None:
+            self._idle.cancel()
+        self._idle = threading.Timer(IDLE_SECONDS, self.stop)
+        self._idle.daemon = True
+        self._idle.start()
+
+
+_HEADLESS = _Browser("headless")
+_WINDOW = _Browser("window")
+
+
+def _attach(cdp: _Cdp, url: str = "about:blank") -> tuple[str, str]:
+    target = cdp.call("Target.createTarget", {"url": url})["targetId"]
+    return target, cdp.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+
+
+def _guard(cdp: _Cdp, session: str) -> None:
+    """页面子请求逐个过公网地址守卫：浏览器不得被页面引去访问内网。"""
+    checked: set[str] = set()
+    checked_lock = threading.Lock()
+
+    def paused(message: dict[str, Any]) -> None:
+        # 校验挪到工作线程：读取线程若在这里做 DNS，整条 CDP 流水线会被页面几十个资源请求串行卡死
+        threading.Thread(target=_vet_request, args=(cdp, session, message, checked, checked_lock), daemon=True).start()
+
+    cdp.on(session, "Fetch.requestPaused", paused)
+    cdp.call("Fetch.enable", {"patterns": [{"urlPattern": "*"}]}, session=session)
+
+
+def _vet_request(cdp: _Cdp, session: str, message: dict[str, Any], checked: set[str], checked_lock: threading.Lock) -> None:
+    params = message.get("params") or {}
+    request_id = params.get("requestId")
+    try:
+        host = (urlsplit((params.get("request") or {}).get("url", "")).hostname or "").lower()
+        with checked_lock:
+            unseen = host and host not in checked
+        if unseen:
+            try:
+                if not _public_address(host) and not _is_fake_ip_tun(host):
+                    raise WorkspaceError("非公网地址", 422)
+            except ValueError:
+                _verify_direct_dns(host)
+            with checked_lock:
+                checked.add(host)
+        method, verdict = "Fetch.continueRequest", {"requestId": request_id}
+    except (WorkspaceError, ValueError):
+        method, verdict = "Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"}
+    cdp.send(method, verdict, session=session)
+
+
+def _probe(cdp: _Cdp, session: str, deadline: float) -> str:
+    result = cdp.call("Runtime.evaluate", {"expression": _PROBE, "returnByValue": True}, session=session,
+                      timeout=max(0.01, deadline - time.monotonic()))["result"]
+    return str(result.get("value") or "")
+
+
+def _settle(cdp: _Cdp, session: str, deadline: float, *, allow_challenge: bool = False) -> str:
+    """等渲染稳定，返回最终探测串「地址|状态|DOM 规模|标题」；人机验证页不等，直接判失败。"""
+    last, same, value = "", 0, ""
+    while True:
+        try:
+            value = _probe(cdp, session, deadline)
+        except WorkspaceError:
+            value = ""  # 导航提交的瞬间执行上下文尚未就绪
+        label = value.rpartition("|")[2]
+        if label == _DENIED:
+            raise WorkspaceError(_DENIED_HINT, 422)
+        if not allow_challenge and _CHALLENGE.search(label):
+            raise WorkspaceError("目标网站要求人机验证，自动取文被拦", 422)
+        same = same + 1 if value == last and not value.startswith(("about:blank|", "|")) else 0
+        if same >= 2 and "|complete|" in value or time.monotonic() >= deadline:
+            return value
+        last = value
+        time.sleep(0.3)
+
+
+def _paragraphs(raw: str) -> str:
+    # 块级边界统一成空行分段供 all_passages 引用；\u0001 是 pre 内的换行，还原后保留缩进，其余空白一律合并。
+    blocks = []
+    for block in raw.split("\n\n"):
+        if "\u0001" in block:
+            block = "\n".join(line.rstrip() for line in block.replace("\u0001", "\n").strip().split("\n"))
+        else:
+            block = " ".join(block.split())
+        if block:
+            blocks.append(block)
+    return "\n\n".join(blocks)
+
+
+def _extract_text(cdp: _Cdp, session: str, title: str, deadline: float) -> str:
+    result = cdp.call("Runtime.evaluate", {"expression": _EXTRACT % _readability(), "returnByValue": True},
+                      session=session, timeout=max(1.0, deadline - time.monotonic()))["result"]
+    if result.get("subtype") == "error":
+        raise WorkspaceError("网页正文提取失败", 502)
+    data = json.loads(str(result.get("value") or "{}"))
+    if data.get("accessDenied"):
+        raise WorkspaceError(_DENIED_HINT, 422)
+    if title and not any(_matching_title(title, known) for known in data.get("titles") or [] if known):
+        raise WorkspaceError("页面标题与候选文章不匹配，未保存通用页面文案", 422)
+    text = _paragraphs(data.get("text") or "")
+    if sum(len(line) for line in text.split("\n") if len(line) >= 40) < 120:
+        raise WorkspaceError("页面没有足够的对应文章正文，未使用站点介绍代替摘要", 422)
+    return text
+
+
+def _snapshot_html(cdp: _Cdp, session: str, deadline: float) -> str:
+    remaining_ms = max(2000, int((deadline - time.monotonic()) * 1000) - 2000)  # 留 2s 序列化余量
+    expression = _SNAPSHOT.replace("__BUDGET_MS__", str(remaining_ms))
+    result = cdp.call("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True},
+                      session=session, timeout=max(3.0, deadline - time.monotonic()))["result"]
+    if result.get("subtype") == "error":
+        return ""  # 网页快照是加分项，取不到不影响全文
+    return str(result.get("value") or "")
+
+
+def _extract(cdp: _Cdp, session: str, title: str, deadline: float) -> Page:
+    text = _extract_text(cdp, session, title, deadline)
+    return Page(text, _snapshot_html(cdp, session, deadline))
+
+
+def _http_text(url: str, title: str, deadline: float) -> Page:
+    body, final_url = _https_get(url, "text/html, application/xhtml+xml", deadline_seconds=max(1.0, deadline - time.monotonic()), check_dns=True)
+    if body.startswith(b"%PDF-") or b"\x00" in body[:2048]:
+        return Page("")
+    html = body.decode("utf-8", errors="replace")
+    original = _SCRIPT.sub("", _HEAD.sub(lambda match: match[0] + f'<base href="{final_url}">', html, count=1))
+    return Page(candidate_article_text(html, title, url, final_url), original)
+
+
+def _browser_text(url: str, title: str, deadline: float) -> Page:
+    if _HEADLESS.proc is None or _HEADLESS.proc.poll() is not None or _HEADLESS.cdp.closed:
+        _HEADLESS.launch(head=True)
+    cdp, target, session = _HEADLESS.cdp, "", ""
+    try:
+        target, session = _attach(cdp)
+        cdp.call("Page.enable", session=session)
+        # 页面一打开就弹的对话框会卡住后续所有指令，一律取消关闭。
+        cdp.on(session, "Page.javascriptDialogOpening", lambda _: cdp.send("Page.handleJavaScriptDialog", {"accept": False}, session=session))
+        _guard(cdp, session)
+        if error := cdp.call("Page.navigate", {"url": url}, session=session).get("errorText"):
+            raise WorkspaceError(f"网页打开失败：{error}", 422)
+        final = _settle(cdp, session, deadline - 5).partition("|")[0]
+        if not final:
+            raise WorkspaceError("网页加载超时", 502)
+        public_url(final)  # 跳转之后也必须停在公开 HTTPS 地址
+        while True:  # SPA 站点正文在 load 之后才由前端渲染：轻量取正文，不足就等一拍再取，预算用完为止
+            try:
+                text = _extract_text(cdp, session, title, deadline)
+                break
+            except WorkspaceError as exc:
+                error = str(exc)
+                if _DENIED in error or "标题与候选文章不匹配" in error or time.monotonic() >= deadline - 2:
+                    raise
+                time.sleep(1)
+        cdp.call("Runtime.evaluate", {"expression": _LAZY, "awaitPromise": True}, session=session, timeout=15)  # 滚到底触发懒加载
+        return Page(text, _snapshot_html(cdp, session, deadline))
+    finally:
+        _HEADLESS.arm()
+        if cdp is not None:
+            cdp.forget(session)
+            with suppress(Exception):
+                cdp.send("Target.closeTarget", {"targetId": target})
+
+
+def friendly(exc: Exception) -> str:
+    if _DENIED in str(exc):
+        return _DENIED_HINT
+    if any(token in str(exc) for token in (*_VERDICTS, "HTTP 403", "HTTP 429")):
+        return "网站限制自动提取或需要登录，可点「用浏览器打开」完成验证后保存正文，或手动粘贴。"
+    return f"未能拉取网页原文：{exc}"
+
+
+def capture(url: str, *, title: str = "", budget: float | None = None) -> Page:
+    """取网页：有内核走无头浏览器，无内核或内核失败时退回直连；取不到抛 WorkspaceError。"""
+    url = public_url(url)
+    host, started = urlsplit(url).hostname or "", time.monotonic()
+    deadline = started + (20.0 if budget is None else budget)
+    with _LOCK:
+        method, failure = "browser", None
+        if _find_kernel():
+            try:
+                page = _browser_text(url, title, deadline)
+            except WorkspaceError as exc:
+                if any(token in str(exc) for token in _VERDICTS):
+                    runlog.log("WEB_CAPTURE", method, "fail", host=host, error=str(exc)[:160])
+                    raise
+                failure = exc
+            else:
+                runlog.log("WEB_CAPTURE", method, "ok", host=host, chars=len(page.text), snapshot=len(page.html), seconds=round(time.monotonic() - started, 1))
+                return page
+        method = "http"
+        try:
+            page = _http_text(url, title, deadline)
+        except (WorkspaceError, ValueError) as exc:
+            runlog.log("WEB_CAPTURE", method, "fail", host=host, error=str(failure or exc)[:160])
+            raise failure or WorkspaceError(friendly(exc), 422) from exc
+        if not page.text:
+            raise failure or WorkspaceError("未能从目标网页提取到足够的正文内容", 422)
+        runlog.log("WEB_CAPTURE", method, "ok", host=host, chars=len(page.text), snapshot=len(page.html), seconds=round(time.monotonic() - started, 1))
+        return page
+
+
+def _page(cdp: _Cdp) -> dict[str, Any]:
+    for _ in range(15):  # 窗口刚拉起时页面目标可能还没登记，稍等片刻
+        pages = [info for info in cdp.call("Target.getTargets").get("targetInfos", []) if info["type"] == "page"]
+        if pages:
+            return pages[-1]
+        time.sleep(0.2)
+    raise WorkspaceError("内嵌浏览器窗口内没有可读取的页面", 409)
+
+
+def open_visible(url: str) -> None:
+    """人工档：以纯净正常窗口打开原文，避免验证期间暴露 CDP 注入；取回时再按需附着。"""
+    with _LOCK:
+        _WINDOW.launch(head=False, url=public_url(url))
+
+
+def _wait_ready(cdp: _Cdp, session: str, timeout: float) -> None:
+    """窗口里点得太早（页面还在加载）时等它就绪，取文不落在半截页面上。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            state = cdp.call("Runtime.evaluate", {"expression": "document.readyState", "returnByValue": True},
+                             session=session, timeout=5)["result"].get("value")
+            if state == "complete":
+                time.sleep(0.5)  # 渲染收尾
+                return
+        except WorkspaceError:
+            pass
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(0.3)
+
+
+def capture_visible() -> Page:
+    with _LOCK:
+        browser = _WINDOW
+        if not browser.visible or browser.proc is None or browser.proc.poll() is not None or browser.cdp is None:
+            browser.stop()
+            raise WorkspaceError("内嵌浏览器窗口已关闭，请重新打开", 409)
+        session = browser.cdp.call("Target.attachToTarget", {"targetId": _page(browser.cdp)["targetId"], "flatten": True})["sessionId"]
+        try:
+            _wait_ready(browser.cdp, session, 8)
+            if browser.cdp.call("Runtime.evaluate", {"expression": f"Boolean({_DENIED_DOM})", "returnByValue": True},
+                                session=session, timeout=5)["result"].get("value"):
+                browser.cdp.call("Page.reload", {}, session=session)
+                _wait_ready(browser.cdp, session, 8)
+            page = _extract(browser.cdp, session, "", time.monotonic() + 20)
+        except Exception as exc:
+            runlog.log("WEB_CAPTURE", "visible", "fail", error=str(exc)[:160])
+            browser.cdp.forget(session)  # 提取失败保留窗口（可能还停在登录页），按钮可再点一次
+            raise
+        browser.stop()
+    runlog.log("WEB_CAPTURE", "visible", "ok", chars=len(page.text), snapshot=len(page.html))
+    return page
+
+
+def shutdown() -> None:
+    _HEADLESS.stop()
+    _WINDOW.stop()

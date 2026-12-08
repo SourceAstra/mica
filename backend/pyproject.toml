@@ -1,6 +1,6 @@
 [project]
 name = "mica"
-version = "0.1.3"
+version = "0.1.5"
 description = "Mica Personal Knowledge Workspace"
 requires-python = ">=3.12"
 dependencies = [
@@ -8,6 +8,7 @@ dependencies = [
   "uvicorn",
   "python-multipart",
   "httpx",
+  "websockets>=14",
   "beautifulsoup4[html5lib]>=4.12",
   "soupsieve>=2.5",
   "tzdata; sys_platform == 'win32'",
@@ -24,6 +25,7 @@ where = ["."]
 [tool.setuptools.package-data]
 mica = [
   "knowledge/catalog.d/*.toml",
+  "knowledge/web_assets/*.js",
   "*.pyd",
   "*.so",
   "api/*.pyd",

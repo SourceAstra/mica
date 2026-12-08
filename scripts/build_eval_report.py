@@ -1,9 +1,10 @@
-"""将 eval_reports/ 下的多组评测 JSON 整合为一份中文 Markdown 最终报告。"""
+"""将 scripts/eval_reports/ 下的评测 JSON 整合为中文 Markdown 总报告；--table 另打终端框线表。"""
 
 from __future__ import annotations
 
 import json
 import sys
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -16,9 +17,14 @@ APPLIED_LABELS = {
 }
 
 CASES = [
-    ("1. 合成难例 (规则桩)", "01_sim_stub.json"),
-    ("2. 真实数据 (规则桩)", "02_real_stub.json"),
-    ("3. 真实数据 (真 LLM)", "03_real_llm.json"),
+    ("1. 合成难例 (规则桩)", "sim/01_sim_stub.json"),
+    ("2. 真实数据 (规则桩)", "sim/02_real_stub.json"),
+    ("3. 真实数据 (真 LLM)", "sim/03_real_llm.json"),
+]
+
+ABC_CASES = [
+    ("ABC 桩（离线）", "abc/abc_acceptance.json"),
+    ("ABC 真模型", "abc/abc_real.json"),
 ]
 
 
@@ -68,6 +74,21 @@ def _daily_table(days: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _abc_summary(data: dict[str, Any]) -> dict[str, Any]:
+    """提炼 ABC 结果 JSON 的汇报字段；画像增益按 profiles 键序拼接。"""
+    profiles = data.get("profiles", {})
+    keys = list(profiles)
+    fmt = lambda field: "/".join(f"{int(profiles[k].get(field, 0)):+d}" for k in keys)
+    return {
+        "engine": str(data.get("engine", "?")),
+        "verdict": str(data.get("verdict", "?")),
+        "comparable": int(data.get("comparable_batches", 0)),
+        "strict": int(data.get("strict_positive_batches", 0)),
+        "fb": fmt("feedback_gain_cum"),
+        "sleep": fmt("sleep_gain_cum"),
+    }
+
+
 def build_report(out_dir: Path) -> Path:
     loaded: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     for label, filename in CASES:
@@ -100,7 +121,7 @@ def build_report(out_dir: Path) -> Path:
             "",
         ])
     else:
-        md.append("- 尚未检测到 `03_real_llm.json`，以下为已完成的离线评测汇总。\n")
+        md.append("- 尚未检测到 `sim/03_real_llm.json`，以下为已完成的离线评测汇总。\n")
 
     md.extend([
         "## 二、三场景横向总览",
@@ -129,6 +150,33 @@ def build_report(out_dir: Path) -> Path:
             "",
         ])
 
+    abc_loaded = []
+    for label, filename in ABC_CASES:
+        path = out_dir / filename
+        if path.exists():
+            abc_loaded.append((label, json.loads(path.read_text(encoding="utf-8"))))
+
+    if abc_loaded:
+        md.extend([
+            "## ABC 净增益验收（对照《Mica 核心验收任务书》，交付线 = ≥10/18 严格提升）",
+            "",
+            "| 场景 | 引擎 | 可比对照批 | 严格提升批 | B−A 反馈增益(画像累计) | C−B 睡梦增益(画像累计) | 判定 |",
+            "| :--- | :--- | :---: | :---: | :---: | :---: | :--- |",
+        ])
+        for label, data in abc_loaded:
+            s = _abc_summary(data)
+            md.append(
+                f"| {label} | {s['engine']} | {s['comparable']} | {s['strict']} "
+                f"| {s['fb']} | {s['sleep']} | {s['verdict']} |"
+            )
+        md.append("")
+        for label, data in abc_loaded:
+            md.append(
+                f"- **{label} 溯源**：`base_commit={str(data.get('base_commit', '?'))[:12]}`，"
+                f"`code_sha256_16={data.get('code_sha256_16', '?')}`"
+            )
+        md.append("")
+
     md.extend(["## 溯源与复现信息", ""])
     for label, data, _ in loaded:
         md.append(
@@ -143,7 +191,68 @@ def build_report(out_dir: Path) -> Path:
     return report_path
 
 
+def _disp_w(s: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(c) in "FW" else 1 for c in s if not unicodedata.combining(c))
+
+
+def _pad(s: str, width: int, align: str) -> str:
+    gap = max(0, width - _disp_w(s))
+    if align == "right":
+        return " " * gap + s
+    if align == "center":
+        return " " * (gap // 2) + s + " " * (gap - gap // 2)
+    return s + " " * gap
+
+
+def _render_box(headers: list[str], rows: list[list[str]], aligns: list[str]) -> str:
+    widths = [max(_disp_w(h), *(_disp_w(r[i]) for r in rows)) for i, h in enumerate(headers)]
+    top = "┌" + "┬".join("─" * (w + 2) for w in widths) + "┐"
+    mid = "├" + "┼".join("─" * (w + 2) for w in widths) + "┤"
+    bot = "└" + "┴".join("─" * (w + 2) for w in widths) + "┘"
+    fmt = lambda r: "│" + "│".join(f" {_pad(c, widths[i], aligns[i])} " for i, c in enumerate(r)) + "│"
+    return "\n".join([top, fmt(headers), mid, *(fmt(r) for r in rows), bot])
+
+
+def print_table(out_dir: Path) -> None:
+    """终端一眼看懂版：三场景总览 + ABC 验收，统计与 Markdown 报告同源。"""
+    rows = []
+    for label, filename in CASES:
+        path = out_dir / filename
+        if not path.exists():
+            continue
+        st = _calc_stats(json.loads(path.read_text(encoding="utf-8"))["days"])
+        b, r, s = st["base"], st["rt"], st["sleep"]
+        rows.append([
+            label, f"{st['days']}天/{st['cap']}篇",
+            f"{b['rec']:5.1f}% ({b['ndcg']:.3f})", f"{r['rec']:5.1f}% ({r['ndcg']:.3f})",
+            f"{s['rec']:5.1f}% ({s['ndcg']:.3f})",
+            f"{s['hits'] - b['hits']:+d}篇 / {s['ndcg'] - b['ndcg']:+.3f}", st["judge"],
+        ])
+    if rows:
+        print(_render_box(
+            ["评测场景", "周期/上限", "无反馈 Recall(NDCG)", "仅实时 Recall(NDCG)",
+             "实时+睡梦 Recall(NDCG)", "总提升(篇/NDCG)", "结论"],
+            rows, ["left", "center", "center", "center", "center", "center", "left"]))
+
+    abc_rows = []
+    for label, filename in ABC_CASES:
+        path = out_dir / filename
+        if not path.exists():
+            continue
+        s = _abc_summary(json.loads(path.read_text(encoding="utf-8")))
+        abc_rows.append([label, s["engine"], f"{s['comparable']} 批", f"{s['strict']} 批",
+                         s["fb"], s["sleep"], s["verdict"]])
+    if abc_rows:
+        print(_render_box(
+            ["ABC 验收", "引擎", "可比对照批", "严格提升批", "B−A 反馈增益", "C−B 睡梦增益", "判定（交付线 ≥10/18）"],
+            abc_rows, ["left", "center", "center", "center", "center", "center", "left"]))
+
+
 if __name__ == "__main__":
-    target_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("eval_reports")
+    show_table = "--table" in sys.argv
+    rest = [a for a in sys.argv[1:] if a != "--table"]
+    target_dir = Path(rest[0]) if rest else Path("scripts/eval_reports")
     out = build_report(target_dir)
     print(f"✅ 最终汇总报告已生成：{out}")
+    if show_table:
+        print_table(target_dir)

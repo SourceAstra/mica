@@ -1034,6 +1034,16 @@ async def update_library_item_topics(request: Request) -> JSONResponse:
     return JSONResponse({"item": item})
 
 
+# 网页快照只在沙箱 iframe 里原样显示：不执行脚本、不把快照当接口响应缓存。
+SNAPSHOT_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; script-src 'none'; style-src * 'unsafe-inline'; img-src * data: blob:;"
+                              " font-src * data:; media-src *; frame-src *; base-uri *",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
 async def library_original(request: Request) -> FileResponse:
     path, filename, media_type = await run_in_threadpool(
         _store(request).get_original, request.path_params["item_id"]
@@ -1044,6 +1054,8 @@ async def library_original(request: Request) -> FileResponse:
             media_type="application/pdf",
             headers={"Content-Disposition": "inline"},
         )
+    if request.query_params.get("inline") == "1" and media_type == "text/html":
+        return FileResponse(path, media_type="text/html", headers=SNAPSHOT_HEADERS)
     return FileResponse(path, filename=filename, media_type="application/octet-stream")
 
 

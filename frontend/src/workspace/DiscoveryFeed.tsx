@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Filter, Search, X } from "lucide-react";
 import { api, message } from "./api";
 import { formatRelativeDay } from "./discoveryDisplay";
+import { UnratedFilter } from "./EvaluationBadge";
 import { IntelligenceCard } from "./IntelligenceCard";
 import { KeepTopicsModal } from "./TopicTagsModal";
 import type { DiscoveryCandidate, DiscoveryDateRange, FeedSource, IntelligenceView, Item, KnowledgeEntry } from "./types";
@@ -28,6 +29,8 @@ export function DiscoveryFeed({
   day,
   today,
   stage,
+  unratedOnly,
+  onUnratedChange,
   onChangeStage,
   refreshKey,
   feedRevision,
@@ -46,6 +49,8 @@ export function DiscoveryFeed({
   day: string;
   today?: string;
   stage: RawFeedStage;
+  unratedOnly: boolean;
+  onUnratedChange: (active: boolean) => void;
   onChangeStage: (stage: RawFeedStage) => void;
   refreshKey: number;
   feedRevision: string;
@@ -84,6 +89,7 @@ export function DiscoveryFeed({
 
   const filters = new URLSearchParams({
     status: effectiveStatus, domain, day, range: dateRange, q: query, source_id: sourceId,
+    unrated_only: unratedOnly ? "1" : "0",
   }).toString();
 
   const load = (offset: number, silent = false) => {
@@ -170,7 +176,7 @@ export function DiscoveryFeed({
   const total = counts ? Object.values(counts).reduce((sum, count) => sum + count, 0) : null;
   const unprocessedCount = counts ? counts.pending + counts.needs_excerpt : null;
   const filteredCount = counts ? counts.filtered : null;
-  const activeFilters = [domain, sourceId].filter(Boolean).length;
+  const activeFilters = [domain, sourceId, unratedOnly].filter(Boolean).length;
 
   return (
     <section className="workspace-card intelligence-reader" aria-label="原始采集流水">
@@ -198,6 +204,7 @@ export function DiscoveryFeed({
         )}
 
         <div className="intelligence-tools">
+          <UnratedFilter active={unratedOnly} onChange={onUnratedChange} />
           <form className="intelligence-search" role="search" onSubmit={(e) => { e.preventDefault(); setQuery(queryDraft.trim()); }}>
             <input
               value={queryDraft}
@@ -248,6 +255,7 @@ export function DiscoveryFeed({
           onClick={() => {
             setDomain("");
             changeSource("");
+            onUnratedChange(false);
           }}
         >
           清除筛选

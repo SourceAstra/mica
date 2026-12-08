@@ -6,9 +6,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
-from mica.knowledge.reader_prompts import prompts_for, render_system_prompt
+from mica.knowledge.reader_prompts import prompts_for, render_prompt, render_system_prompt
+from mica.knowledge.reader_prompts_builtin import TASTE_PROFILE_LABELS
 from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.settings import SettingsStore
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _now
@@ -20,10 +21,13 @@ class DocumentReaderService:
         workspace: WorkspaceStore,
         knowledge: KnowledgeStore,
         settings: SettingsStore,
+        *,
+        taste_context: Callable[[], dict[str, Any]],
     ):
         self.workspace = workspace
         self.knowledge = knowledge
         self.settings = settings
+        self.taste_context = taste_context
 
     def open(self) -> None:
         with self.workspace.connection(write=True) as db:
@@ -64,10 +68,11 @@ class DocumentReaderService:
         return {"cleared": True}
 
     def _load_context(self, target_type: str, target_id: str) -> dict[str, Any]:
-        if target_type == "candidate":
-            from mica.knowledge.reading_sources import ReadingSources
+        from mica.knowledge.reading_sources import ReadingSources
 
-            rs = ReadingSources(self.workspace)
+        rs = ReadingSources(self.workspace)
+        doc_kind = rs.doc_kind(target_type, target_id)
+        if target_type == "candidate":
             cand = rs.candidate(target_id)
             captured = rs.captured_candidate(target_id)
             body = ""
@@ -89,6 +94,7 @@ class DocumentReaderService:
                 "visibility": "public_source",
                 "conditions": "",
                 "body_text": body[:28000],
+                "doc_kind": doc_kind,
             }
         if target_type == "item":
             doc = self.workspace.get_item(target_id)
@@ -100,6 +106,7 @@ class DocumentReaderService:
                 "visibility": item.get("visibility", "local_only"),
                 "conditions": "",
                 "body_text": text[:24000] if text else (item.get("summary") or item.get("excerpt") or ""),
+                "doc_kind": doc_kind,
             }
         detail = self.knowledge.get(target_id)
         entry = detail["entry"]
@@ -119,6 +126,7 @@ class DocumentReaderService:
             "visibility": entry.get("visibility", "local_only"),
             "conditions": entry.get("conditions") or "",
             "body_text": "\n".join(p for p in parts if p)[:25000],
+            "doc_kind": doc_kind,
         }
 
     def _prompts(self) -> dict[str, Any]:
@@ -132,6 +140,19 @@ class DocumentReaderService:
             for pid, p in self._prompts()["presets"].items()
         ]
 
+    def preset_prompt(self, preset: str, *, config: dict[str, Any] | None = None) -> tuple[str, str]:
+        entry = (config if config is not None else self._prompts())["presets"].get(preset)
+        if entry is None:
+            raise WorkspaceError("无效的精读指令预设", 422)
+        instruction = entry["instruction"]
+        if "{taste_context}" in instruction:
+            context = self.taste_context()
+            fields = {key: context[key] for key in TASTE_PROFILE_LABELS}
+            fields["topics"] = [f"{t['name']}(深度 {t['depth_floor']:g})" for t in context["topics"]]
+            lines = [f"{label}：{'、'.join(fields[key])}" for key, label in TASTE_PROFILE_LABELS.items() if fields[key]]
+            instruction = render_prompt(instruction, {"taste_context": "\n".join(lines)})
+        return entry["label"], instruction
+
     def _prepare_ask(
         self,
         target_type: str,
@@ -144,13 +165,10 @@ class DocumentReaderService:
         if target_type not in ("candidate", "item", "knowledge_page"):
             raise WorkspaceError("伴读目标类型无效", 422)
         prompts_cfg = self._prompts()
-        presets = prompts_cfg["presets"]
         user_display = message.strip()
         prompt_text = user_display
         if preset:
-            if preset not in presets:
-                raise WorkspaceError("无效的精读指令预设", 422)
-            label, instr = presets[preset]["label"], presets[preset]["instruction"]
+            label, instr = self.preset_prompt(preset, config=prompts_cfg)
             user_display = user_display or label
             prompt_text = f"{instr}\n\n{message.strip()}" if message.strip() else instr
         if not prompt_text:
@@ -167,7 +185,7 @@ class DocumentReaderService:
             context_block += f"=== 适用条件：{ctx['conditions']} ===\n"
         context_block += f"\n{ctx['body_text']}"
         system_prompt = render_system_prompt(
-            prompts_cfg["system_prompt"],
+            prompts_cfg[f"system_prompt_{ctx['doc_kind']}"],
             role_hint=role_hint,
             domains_hint=domains_hint,
             context_block=context_block,

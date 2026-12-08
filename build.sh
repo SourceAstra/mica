@@ -220,7 +220,7 @@ download_wheels() {
         return
     fi
     mkdir -p "$wheel_dir"
-    local -a pkgs=("starlette" "uvicorn" "python-multipart" "httpx" "beautifulsoup4[html5lib]" "soupsieve" "lark-oapi")
+    local -a pkgs=("starlette" "uvicorn" "python-multipart" "httpx" "websockets" "beautifulsoup4[html5lib]" "soupsieve" "lark-oapi")
     local -a plat_args=()
     case "$platform_key" in
         win32)
@@ -543,7 +543,7 @@ PY
         if "$PIP_BIN" -m pip install --no-compile --target "$runtime_root/Lib/site-packages" \
             --timeout 60 --retries 5 \
             --platform win_amd64 --python-version 3.12 --only-binary=:all: \
-            starlette uvicorn python-multipart httpx tzdata "beautifulsoup4[html5lib]" soupsieve lark-oapi "PyMuPDF<2"; then
+            starlette uvicorn python-multipart httpx websockets tzdata "beautifulsoup4[html5lib]" soupsieve lark-oapi "PyMuPDF<2"; then
             ok=true
             break
         fi
@@ -845,7 +845,7 @@ prepare_linux_runtime() {
         if "$PIP_BIN" -m pip install --no-compile --target "$sp" \
             --timeout 60 --retries 5 \
             --platform "$LINUX_WHEEL_PLATFORM" --python-version 3.12 --only-binary=:all: \
-            starlette uvicorn python-multipart httpx tzdata "beautifulsoup4[html5lib]" soupsieve lark-oapi "PyMuPDF<2"; then
+            starlette uvicorn python-multipart httpx websockets tzdata "beautifulsoup4[html5lib]" soupsieve lark-oapi "PyMuPDF<2"; then
             ok=true
             break
         fi

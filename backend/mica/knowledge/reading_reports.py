@@ -9,7 +9,7 @@ from typing import Any, Iterator
 
 from .output_language import read_value
 from . import runlog
-from .reader_prompts import prompts_for, render_prompt
+from .reader_prompts import DOC_KINDS, prompts_for, render_markdown_prompt
 from .source_recommendations import parse_model_object
 from .taste import extract_concepts, normalize_concept
 from .workspace import WorkspaceError, _id, _json, _now
@@ -20,6 +20,71 @@ SECTIONS = ("mechanism", "findings", "limits")
 _NUMBERS = re.compile(r"(?<![\w])[-+]?\d+(?:[.,]\d+)*(?:%|％)?")
 _METRICS = re.compile(r"[-+]?\d+(?:[.,]\d+)*(?:[ \t]*(?:[%％‰]|(?:ns|us|µs|μs|ms|s|Hz|kHz|MHz|GHz|B|KB|MB|GB|TB|KiB|MiB|GiB|W|kW|J|kJ|FLOPS|TFLOPS|tokens/s)\b|毫秒|微秒|纳秒|秒|分钟|小时|倍|亿|万))?")
 _PRIORITY = re.compile(r"method|result|limitation|evaluation|experiment|discussion|conclusion|方法|结果|限制|实验|评估|结论", re.I)
+_MARKDOWN_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+([^\r\n]+)\r?$", re.M)
+_PASSAGE_REFS = re.compile(r"\[(p\d+(?:\s*[,，]\s*p\d+)*)\]", re.I)
+# 快读论点抽取认的首节节名：前两个=用户文稿五节结构的首节（技术论文/网页技术情报），
+# 其余兜存量报告（旧版六节与更早的 JSON 精读）。
+_THESIS_HEADINGS = {
+    "痛点与实质增量", "核心事实与量化基线",
+    "核心论点", "核心观点", "核心结论", "核心事实", "核心定位", "核心論點", "核心觀點", "核心結論",
+    "core thesis", "central thesis", "core conclusion", "main argument",
+}
+
+
+def _report_section(markdown: str, names: set[str]) -> str:
+    headings = list(_MARKDOWN_HEADING.finditer(markdown))
+    for index, heading in enumerate(headings):
+        title = re.sub(r"^[\d一二三四五六七八九十]+\s*[.．、)）]\s*", "", heading[2].strip("*# ")).casefold()
+        title = re.split(r"[:：]", title, maxsplit=1)[0].strip()
+        if title in names:
+            end = next((h.start() for h in headings[index + 1:] if len(h[1]) <= len(heading[1])), len(markdown))
+            return markdown[heading.end():end].strip()
+    return ""
+
+
+def report_card_thesis(report: dict[str, Any], *, formatted: bool = False) -> str:
+    thesis = report.get("thesis")
+    markdown = report.get("edited_markdown") or report.get("markdown") or ""
+    if not markdown and isinstance(thesis, dict) and isinstance(thesis.get("text"), str):
+        section = thesis["text"]
+    else:
+        section = _report_section(markdown, _THESIS_HEADINGS)
+        if not section and (markdown.startswith(("**导语：**", "**导语**")) or not _MARKDOWN_HEADING.search(markdown)):
+            section = markdown.split("\n\n", 1)[0]
+    if formatted:
+        if len(section) <= 4096:
+            return section
+        if (end := section.rfind("\n", 0, 4096)) > 0:
+            return section[:end].rstrip() + "\n\n…"
+    text = re.sub(r"^\s*(?:>\s*)+(?=\S)|^\s*[-+]\s+", "", _PASSAGE_REFS.sub("", section), flags=re.M)
+    text = re.sub(r"\*\*|__|\x60", "", text)
+    text = " ".join(text.split())
+    return text if len(text) <= 800 else text[:799].rstrip() + "…"
+
+
+def report_thesis_quotes(report: dict[str, Any], text: str = "") -> list[str]:
+    thesis = report.get("thesis")
+    if isinstance(thesis, dict):
+        refs = thesis.get("evidence") or []
+        return [item["quote"] for item in report.get("evidence") or []
+                if item.get("id") in refs and isinstance(item.get("quote"), str) and 0 < len(item["quote"]) <= 800][:2]
+    markdown = report.get("markdown") or ""
+    section = _report_section(markdown, _THESIS_HEADINGS)
+    refs = {ref.casefold() for group in _PASSAGE_REFS.findall(section) for ref in re.findall(r"p\d+", group, re.I)}
+    if not refs or not text:
+        return []
+    passages = {p["id"]: " ".join(p["quote"].split()) for p in all_passages(text) if p["id"] in refs}
+    quotes = []
+    for line in _report_section(markdown, {"关键原文摘录", "關鍵原文摘錄", "key source excerpts"}).splitlines():
+        if not line.lstrip().startswith(">"):
+            continue
+        quote = " ".join(_PASSAGE_REFS.sub("", line.lstrip(" >")).strip(" *\"“”").split())
+        ids = {ref.casefold() for group in _PASSAGE_REFS.findall(line) for ref in re.findall(r"p\d+", group, re.I)}
+        if 0 < len(quote) <= 800 and any(quote in passages.get(ref, "") for ref in ids) and quote not in quotes:
+            quotes.append(quote)
+        if len(quotes) == 2:
+            break
+    return quotes
 
 
 @dataclass(frozen=True)
@@ -30,6 +95,11 @@ class ReadingSource:
     coverage: str
     text_hash: str
     visibility: str
+    source_hash: str = ""  # 原件哈希；旧数据里存的是文本哈希，故须不相等才算带原件（PDF 或网页快照）
+
+    @property
+    def has_original(self) -> bool:
+        return bool(self.source_hash) and self.source_hash != self.text_hash
 
 
 def all_passages(text: str) -> list[dict[str, str]]:
@@ -81,7 +151,7 @@ def report_to_markdown(report: dict[str, Any] | None) -> str:
     """将新版 Markdown 伴读报告或旧版结构化 JSON 精读统一渲染为 Markdown 文本。"""
     if not isinstance(report, dict):
         return ""
-    md = report.get("markdown")
+    md = report.get("edited_markdown") or report.get("markdown")
     if isinstance(md, str) and md.strip():
         return md.strip()
     lines: list[str] = []
@@ -208,19 +278,35 @@ class ReadingReports:
                 "language": language, "saved_language": row["language"] if ready else None,
                 "report": parsed, "markdown": report_to_markdown(parsed)}
 
+    @staticmethod
+    def cached_row(db: Any, source: ReadingSource, language: str, *, saved_fallback: bool = False) -> Any:
+        key = ReadingReports._key(source, language)
+        row = db.execute("SELECT * FROM reading_reports WHERE source_id=? AND language=? AND processor_version=?", key).fetchone()
+        if saved_fallback and (row is None or not row["report_json"]):
+            saved = db.execute(
+                """SELECT * FROM reading_reports WHERE source_id=? AND processor_version=? AND report_json IS NOT NULL
+                   ORDER BY COALESCE(json_extract(report_json,'$.created_at'),created_at) DESC,id DESC LIMIT 1""",
+                (source.id, PROCESSOR_VERSION),
+            ).fetchone()
+            return saved if saved is not None else row
+        return row
+
     def get(self, source: ReadingSource, *, saved_fallback: bool = False) -> dict[str, Any]:
         with self.workspace.connection() as db:
             language = read_value(db)["language"]
-            row = db.execute("SELECT * FROM reading_reports WHERE source_id=? AND language=? AND processor_version=?", self._key(source, language)).fetchone()
-            if saved_fallback and (row is None or not row["report_json"]):
-                saved = db.execute(
-                    """SELECT * FROM reading_reports WHERE source_id=? AND processor_version=? AND report_json IS NOT NULL
-                       ORDER BY COALESCE(json_extract(report_json,'$.created_at'),created_at) DESC,id DESC LIMIT 1""",
-                    (source.id, PROCESSOR_VERSION),
-                ).fetchone()
-                if saved is not None:
-                    row = saved
+            row = self.cached_row(db, source, language, saved_fallback=saved_fallback)
         return self._view(source, language, row)
+
+    @staticmethod
+    def edit_cached(db: Any, source: ReadingSource, version: str, markdown: str) -> None:
+        row = ReadingReports.cached_row(db, source, read_value(db)["language"], saved_fallback=True)
+        if row is None or not row["report_json"]:
+            raise WorkspaceError("当前原文暂无可编辑的内置伴读", 409)
+        report = json.loads(row["report_json"])
+        if report.get("id") != version or (row["status"] == "generating" and row["lease_until"] > time.time()):
+            raise WorkspaceError("伴读版本已变化，请重新打开后编辑", 409)
+        report.update(id=_id(), edited_markdown=markdown, edited_at=_now())
+        db.execute("UPDATE reading_reports SET report_json=? WHERE id=?", (_json(report), row["id"]))
 
     @staticmethod
     def _claim_report(db: Any, key: tuple[Any, ...], token: str) -> None:
@@ -345,8 +431,11 @@ class ReadingReports:
         *,
         model_uid: str = "",
         force: bool = False,
+        doc_kind: str,
     ) -> Iterator[dict[str, Any]]:
         """以 SSE 结构化 Markdown 流式生成并持久化技术伴读报告（命中缓存时 0 Token 瞬开）。"""
+        if doc_kind not in DOC_KINDS:
+            raise WorkspaceError("伴读文档类型无效", 422)
         if source.coverage not in {"full_text", "excerpt"}:
             raise WorkspaceError("精读来源正文覆盖范围无效", 422)
 
@@ -400,12 +489,11 @@ class ReadingReports:
                     else f"本次仅基于摘要/摘录片段（{len(passages)} 段），尚未读取原文全文"
                 )
             )
-            system = render_prompt(
-                prompts_for(self.workspace)["report"]["markdown"], {"coverage_hint": coverage_hint}
+            system = render_markdown_prompt(
+                self.workspace, doc_kind=doc_kind, source_reference="提供的原文片段", coverage_hint=coverage_hint,
             )
             user_msg = (
                 f"标题：{source.title}\n"
-                f"目标语言：{language}\n"
                 f"覆盖范围：{coverage_hint}\n\n"
                 f"=== 分段原文 ===\n{passages_block}"
             )

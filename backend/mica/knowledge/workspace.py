@@ -566,6 +566,7 @@ class WorkspaceStore:
         origin_url: str | None = None,
         anchor_confidence: str = "exact",
         topics: list[str] | None = None,
+        media_type: str = "text/plain",
     ) -> dict[str, Any]:
         """一键 L2 沉淀：写入原文快照并自动计算精确摘录起止行号（免除人工复制摘录）。"""
         selected = self.clean_topics(topics) if topics is not None else []
@@ -592,7 +593,7 @@ class WorkspaceStore:
             title=title[:500],
             filename=filename[:500],
             domain=domain[:500],
-            media_type="text/plain",
+            media_type=media_type,
             origin="signal_snapshot",
             origin_url=origin_url,
             visibility="public_source",
@@ -840,8 +841,8 @@ class WorkspaceStore:
             f"""SELECT i.id, json_extract(r.metadata,'$.origin_url') AS url
                 FROM items i JOIN item_revisions r ON r.revision_id=i.revision_id
                 WHERE json_extract(r.metadata,'$.origin')='signal_snapshot'
-                  AND (json_extract(r.metadata,'$.filename') GLOB 'signal-*.txt'
-                       OR json_extract(r.metadata,'$.filename') GLOB 'candidate-*.txt')
+                  AND (json_extract(r.metadata,'$.filename') GLOB 'signal-*.*'
+                       OR json_extract(r.metadata,'$.filename') GLOB 'candidate-*.*')
                   AND json_extract(r.metadata,'$.origin_url') IN ({placeholders})
                 ORDER BY i.updated_at DESC, i.id""",
             urls,

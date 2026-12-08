@@ -22,7 +22,7 @@ import "./discovery.css";
 const SLEEP_RATING_LABELS: Record<string, string> = {
   high_value: "高价值",
   medium_value: "有用",
-  no_value: "没兴趣",
+  no_value: "没用",
 };
 
 const DIRECTION_STATUS = {
@@ -426,7 +426,7 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
           {sleepRun && sleepRun.status !== "reviewed" && <p className="workspace-note">{sleepRunLabel(sleepRun)}</p>}
           <p className="workspace-note" role="status">
             {sleepRun.day} · 读入 {sleepRun.ingested ?? sleepRun.changed ?? 0} 条 · 复盘完成 {sleepRun.articles ?? 0} 篇 · 待补跑 {sleepRun.pending_after ?? 0} 条 · 实际生效 {sleepRun.effective_changes ?? 0} 项
-            {sleepRun.status === "reviewed" && ` · 高价值 ${sleepRun.high_value ?? sleepRun.high} · 有用 ${sleepRun.medium_value ?? sleepRun.valuable} · 没兴趣 ${sleepRun.no_value ?? sleepRun.low} · 待深挖 ${sleepRun.deeper}`}
+            {sleepRun.status === "reviewed" && ` · 高价值 ${sleepRun.high_value ?? sleepRun.high} · 有用 ${sleepRun.medium_value ?? sleepRun.valuable} · 没用 ${sleepRun.no_value ?? sleepRun.low} · 待深挖 ${sleepRun.deeper}`}
             {sleepRun.input_tokens != null && sleepRun.output_tokens != null
               ? ` · ${compactTokenCount(sleepRun.input_tokens + sleepRun.output_tokens)} Token` : ""}
           </p>

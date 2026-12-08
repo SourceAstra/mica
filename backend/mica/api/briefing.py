@@ -7,6 +7,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from mica.api import Route
+from mica.api.reading_reports import attach_card_claims
 from mica.api.workspace import _field, _object_body, _optional_topics
 from mica.knowledge.workspace import WorkspaceError
 
@@ -15,8 +16,11 @@ async def today_briefing(request: Request) -> JSONResponse:
     domain = request.query_params.get("domain", "")
     day = request.query_params.get("day") or None
     data = await run_in_threadpool(
-        request.app.state.briefing.today_briefing, domain=domain, day=day
+        request.app.state.briefing.today_briefing, domain=domain, day=day,
+        unrated_only=request.query_params.get("unrated_only") == "1",
     )
+    await run_in_threadpool(attach_card_claims, request.app.state,
+                            (card for key in ("signals", "today_signals", "recent_signals") for card in data[key]))
     return JSONResponse(data)
 
 
@@ -38,7 +42,9 @@ async def radar_clusters(request: Request) -> JSONResponse:
         date_range=q.get("range", ""),
         day=q.get("day", ""),
         source_id=q.get("source_id", ""),
+        unrated_only=q.get("unrated_only") == "1",
     )
+    await run_in_threadpool(attach_card_claims, request.app.state, data["clusters"])
     return JSONResponse(data)
 
 

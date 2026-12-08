@@ -4,6 +4,7 @@ import { AiStopButton } from "./AiStopButton";
 import { api, message } from "./api";
 import { DiscoveryFeed } from "./DiscoveryFeed";
 import { DiscoveryFocus } from "./DiscoveryFocus";
+import { UnratedFilter } from "./EvaluationBadge";
 import { adapterLabels, discoveryDate, formatRelativeDay, SourceStatus, SourceValueBadge } from "./discoveryDisplay";
 import { RadarCollection, RadarHeartbeat, RadarTimeControls } from "./RadarCollection";
 import type { RadarPipelineStage } from "./RadarCollection";
@@ -78,6 +79,8 @@ export function DiscoverView({
   const [funnel, setFunnel] = useState<DiscoveryFunnel | null>(null);
   const [radarRead, setRadarRead] = useState<RadarRead | null>(null);
   const [domainFilter, setDomainFilter] = useState("");
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [unratedOnly, setUnratedOnly] = useState(false);
   const [pipelineOpen, setPipelineOpen] = useState(false);
   const [radarQueryDraft, setRadarQueryDraft] = useState("");
   const [radarQuery, setRadarQuery] = useState("");
@@ -109,6 +112,9 @@ export function DiscoverView({
   const screening = useScreeningStatus({ active: tab === "stream", refreshKey });
   const screeningCompletion = screening.completion;
   const canContinueScreening = Boolean(screening.status?.screening?.result.has_more);
+  const screeningResult = screening.status?.screening?.result;
+  const screeningAttention = Boolean(screening.status?.screening?.error || screening.status?.screening?.retry_at
+    || screeningResult?.paused_pending || screeningResult?.missing_excerpt || screeningResult?.waiting_for_model);
 
   const radarQueryString = new URLSearchParams({
     scope: "all",
@@ -117,6 +123,7 @@ export function DiscoverView({
     day: collectionDay,
     source_id: sourceId,
     q: radarQuery,
+    unrated_only: unratedOnly ? "1" : "0",
   }).toString();
   const visibleRadar = radarRead?.key === radarQueryString ? radarRead : null;
   const clusters = visibleRadar?.result?.clusters ?? [];
@@ -313,11 +320,17 @@ export function DiscoverView({
 
   const handleCandidateDismissed = (entry: { id: string; title: string; brief?: { title?: string } | null }, effect: string, tasteRevision?: number) => {
     pushUndo({ kind: "candidate", id: entry.id, title: entry.brief?.title || entry.title }, effect, tasteRevision);
+    if (unratedOnly) refresh();
   };
 
   const healthById = new Map(health.map((h) => [h.source_id, h]));
   const allDomains = [...new Set([...domains, ...sources.map((s) => s.domain)])];
-  const radarDomainChoices = [...new Set([...allDomains, ...clusters.map((c) => c.domain), ...(domainFilter ? [domainFilter] : [])])];
+  const domainCounts = new Map<string, number>();
+  for (const c of clusters) domainCounts.set(c.domain, (domainCounts.get(c.domain) ?? 0) + c.members.length);
+  const radarDomainChoices = [...new Set([...allDomains, ...clusters.map((c) => c.domain), ...(domainFilter ? [domainFilter] : [])])]
+    .sort((a, b) => (domainCounts.get(b) ?? 0) - (domainCounts.get(a) ?? 0));
+  const shownDomains = [...new Set([...(domainFilter ? [domainFilter] : []), ...radarDomainChoices.slice(0, 3)])];
+  const moreDomains = radarDomainChoices.filter((d) => !shownDomains.includes(d));
   const todayIso = funnel?.today || overview?.collection_today.day;
 
   const groupedClusters = new Map<string, SignalCluster[]>();
@@ -336,7 +349,7 @@ export function DiscoverView({
     { id: "probes", label: "问题探针" },
   ];
 
-  const hasRadarFilter = Boolean(domainFilter || sourceId || radarQuery);
+  const hasRadarFilter = Boolean(domainFilter || sourceId || radarQuery || unratedOnly);
 
   return (
     <section className="discovery">
@@ -372,7 +385,7 @@ export function DiscoverView({
                 onClick={() => setPipelineOpen((open) => !open)}
               >
                 <span className="v5-tabular">
-                  采集 {funnel ? funnel.raw_total : "–"} / 萃取 {funnel ? funnel.signal_clusters : "–"}
+                  待筛 {funnel ? funnel.unprocessed : "–"} / 精选 {funnel ? funnel.signal_clusters : "–"}
                 </span>
                 <ChevronDown size={13} aria-hidden="true" style={pipelineOpen || stage !== "signals" ? { transform: "rotate(180deg)" } : undefined} />
               </button>
@@ -473,7 +486,7 @@ export function DiscoverView({
         );
       })()}
 
-      {tab === "stream" && (pipelineOpen || stage !== "signals" || screening.busy || Boolean(screening.status?.screening?.error)) && (
+      {tab === "stream" && (pipelineOpen || stage !== "signals" || screening.busy || screeningAttention) && (
         <RadarCollection
           funnel={funnel}
           analyzing={screening.busy}
@@ -485,7 +498,7 @@ export function DiscoverView({
           onCollectNow={() => void collectAllNow()}
           collecting={collectAllBusy}
         >
-          {(pipelineOpen || screening.busy || Boolean(screening.status?.screening?.error)) && <ScreeningStatus {...screening} />}
+          {(pipelineOpen || screening.busy || screeningAttention) && <ScreeningStatus {...screening} />}
         </RadarCollection>
       )}
 
@@ -495,18 +508,35 @@ export function DiscoverView({
       {tab === "stream" && stage === "signals" && (
         <div className="workspace-stack">
           <div className="radar-stream-toolbar">
-            <div className="v5-channel-scroll">
-              <button type="button" className={`v5-chip${!domainFilter ? " active" : ""}`} onClick={() => setDomainFilter("")}>
-                全部领域
-              </button>
-              {radarDomainChoices.map((d) => (
-                <button type="button" key={d} className={`v5-chip${domainFilter === d ? " active" : ""}`} onClick={() => setDomainFilter(d)}>
-                  {d}
+            <div className="v5-domain-filter">
+              <div className="v5-channel-scroll">
+                <button type="button" className={`v5-chip${!domainFilter ? " active" : ""}`} onClick={() => { setDomainFilter(""); setMoreOpen(false); }}>
+                  全部领域
                 </button>
-              ))}
+                {shownDomains.map((d) => (
+                  <button type="button" key={d} className={`v5-chip${domainFilter === d ? " active" : ""}`} onClick={() => { setDomainFilter(d); setMoreOpen(false); }}>
+                    {d}
+                  </button>
+                ))}
+                {moreDomains.length > 0 && (
+                  <button type="button" className="v5-chip" aria-expanded={moreOpen} onClick={() => setMoreOpen((v) => !v)}>
+                    {moreOpen ? "收起" : `更多(${moreDomains.length})`}
+                  </button>
+                )}
+              </div>
+              {moreOpen && (
+                <div className="v5-domain-pop">
+                  {moreDomains.map((d) => (
+                    <button type="button" key={d} className={`v5-chip${domainFilter === d ? " active" : ""}`} onClick={() => { setDomainFilter(d); setMoreOpen(false); }}>
+                      {d}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="radar-stream-controls">
+              <UnratedFilter active={unratedOnly} onChange={setUnratedOnly} />
               <form
                 className="radar-stream-search"
                 role="search"
@@ -613,6 +643,7 @@ export function DiscoverView({
                     onClick={() => {
                       setDomainFilter("");
                       setSourceId("");
+                      setUnratedOnly(false);
                       setRadarQueryDraft("");
                       setRadarQuery("");
                     }}
@@ -640,6 +671,8 @@ export function DiscoverView({
             day={collectionDay}
             today={todayIso}
             stage={stage}
+            unratedOnly={unratedOnly}
+            onUnratedChange={setUnratedOnly}
             onChangeStage={chooseStage}
             refreshKey={version}
             feedRevision={feedRevision}
@@ -794,7 +827,7 @@ export function DiscoverView({
 
       {undoItem && (
         <div className="v5-undo-toast" role="status">
-          <span>已标记没兴趣并移出《{undoItem.title}》</span>
+          <span>已标记没用并移出《{undoItem.title}》</span>
         </div>
       )}
     </section>

@@ -9,6 +9,7 @@ from mica.api.reading_reports import (
     evaluate_reading,
     reader_chat_stream,
     reading_external_report,
+    reading_original_html,
     reading_pdf_original,
     reading_prepare,
     reading_report,
@@ -17,6 +18,7 @@ from mica.api.reading_reports import (
     restore_reading,
 )
 from mica.api.workspace import _field, _object_body, _offset
+from mica.knowledge.output_language import instruction as language_instruction
 from mica.knowledge.relations import related_documents, topic_clusters, unified_library
 from mica.knowledge.workspace import WorkspaceError
 
@@ -244,6 +246,10 @@ async def reader_chat(request: Request) -> JSONResponse:
     target_id = request.path_params["target_id"]
     reader = request.app.state.reader
     if request.method == "GET":
+        if preset := request.query_params.get("copy_preset"):
+            _, prompt = await run_in_threadpool(reader.preset_prompt, preset)
+            settings = await run_in_threadpool(request.app.state.settings.get_output_language)
+            return JSONResponse({"prompt": f'{prompt}\n\n{language_instruction(settings["value"]["language"])}'})
         msgs, presets = await run_in_threadpool(
             lambda: (reader.list_chat(target_type, target_id), reader.list_presets())
         )
@@ -464,11 +470,12 @@ def knowledge_routes() -> list[Route]:
         Route("/api/v1/library/topics/rename", library_topic_rename, methods=["POST"]),
         Route("/api/v1/reader/{target_type}/{target_id}/workspace", reading_workspace, methods=["GET"]),
         Route("/api/v1/reader/{target_type}/{target_id}/original.pdf", reading_pdf_original, methods=["GET"]),
+        Route("/api/v1/reader/{target_type}/{target_id}/original.html", reading_original_html, methods=["GET"]),
         Route("/api/v1/reader/{target_type}/{target_id}/prepare", reading_prepare, methods=["POST"]),
         Route("/api/v1/reader/{target_type}/{target_id}/stream", reading_stream, methods=["POST"]),
         Route("/api/v1/reader/{target_type}/{target_id}/chat", reader_chat, methods=["GET", "POST", "DELETE"]),
         Route("/api/v1/reader/{target_type}/{target_id}/chat/stream", reader_chat_stream, methods=["POST"]),
-        Route("/api/v1/reader/{target_type}/{target_id}/report", reading_report, methods=["GET", "POST"]),
+        Route("/api/v1/reader/{target_type}/{target_id}/report", reading_report, methods=["GET", "POST", "PATCH"]),
         Route("/api/v1/reader/{target_type}/{target_id}/external-report", reading_external_report, methods=["PUT", "DELETE"]),
         Route("/api/v1/reader/{target_type}/{target_id}/evaluate", evaluate_reading, methods=["POST"]),
         Route("/api/v1/reader/{target_type}/{target_id}/restore", restore_reading, methods=["POST"]),

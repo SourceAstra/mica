@@ -7,6 +7,7 @@ import type { AiOperation } from "./aiOperation";
 import { AiStopButton } from "./AiStopButton";
 import { DocumentReadingToolbar, type DocumentSidePanel } from "./DocumentReadingToolbar";
 import { MarkdownView } from "./MarkdownView";
+import { WebOriginalFrame } from "./webOriginal";
 import { RelatedDocsPanel } from "./RelatedDocsPanel";
 import { libraryLocation, settingsLocation } from "./routes";
 import type { CreationRefItem } from "./CreateOutputModal";
@@ -55,6 +56,7 @@ export function ItemDetailView({
     [sideTab, setSideTab] = useState<DocumentSidePanel>("details"),
     [sideCollapsed, setSideCollapsed] = useState(false),
     [showSource, setShowSource] = useState(false),
+    [textOnly, setTextOnly] = useState(false),
     [topicsOpen, setTopicsOpen] = useState(false),
     [confirmDelete, setConfirmDelete] = useState(false);
   const [fullscreen, setFullscreen] = useFullscreen();
@@ -62,6 +64,10 @@ export function ItemDetailView({
   const item = data?.item;
   const itemPath = `/library/${encodeURIComponent(itemId)}`;
   const isMarkdown = item?.media_type === "text/markdown" || /\.(md|markdown)$/i.test(item?.filename ?? "");
+  const isPage = item?.media_type === "text/html";
+  // 带公开网页出处的资料（含历史快照条目）：详情页默认展示网页原件，首次打开自动补抓
+  const isWeb = Boolean(item && item.visibility === "public_source" && /^https?:\/\//i.test(item.origin_url ?? "")
+    && item.media_type !== "application/pdf");
   const localized = item?.material?.language_mode === "model";
   const hasRelated = Boolean(openItemId && openKnowledge && onSynthesizeWithTheme);
   const panelId = `material-preparation-${itemId}`;
@@ -73,6 +79,8 @@ export function ItemDetailView({
     setSideCollapsed(false);
     requestAnimationFrame(() => document.getElementById(panelId)?.scrollIntoView({ block: "start" }));
   };
+
+  // 历史条目还没有网页原件：自适应原件框会自动补抓（后端缺省重取升级），详情页默认即原件
 
   const refreshItem = () => {
     setRetry((value) => value + 1);
@@ -91,6 +99,7 @@ export function ItemDetailView({
       .then((d) => {
         if (live) {
           setData(d);
+          setTextOnly(false);
           setExcerpt(d.item.excerpt || "");
           setPubTitle(d.item.title);
         }
@@ -340,9 +349,13 @@ export function ItemDetailView({
             <div className="workspace-toolbar workspace-reading-tools">
               <h2 className="workspace-fill">
                 {data.item.text_extraction?.method === "offline_ocr" ? "OCR 提取文本"
-                  : data.item.media_type === "text/html" ? "网页正文提取文本"
+                  : isPage || isWeb ? (textOnly ? "网页正文提取文本" : "网页原件")
                   : data.item.media_type === "application/pdf" ? "PDF 抽取文本" : "原文"}
               </h2>
+              {(isPage || isWeb) && data.text && <button type="button" className="workspace-btn"
+                aria-pressed={textOnly} onClick={() => setTextOnly((value) => !value)}>
+                {textOnly ? "查看网页原件" : "查看抽取文本"}
+              </button>}
               {isMarkdown && data.text && <button type="button" className="workspace-btn"
                 aria-pressed={showSource} onClick={() => setShowSource((value) => !value)}>
                 {showSource ? "阅读排版" : "查看 Markdown 原文"}
@@ -350,7 +363,12 @@ export function ItemDetailView({
               <FullscreenButton fullscreen={fullscreen} onToggle={() => setFullscreen((v) => !v)} />
               <button className="workspace-btn workspace-reading-jump" type="button" onClick={openReview}>提要与核对</button>
             </div>
-            {data.text ? (isMarkdown && !showSource
+            {isPage && !textOnly ? (
+              <iframe className="workspace-html-frame" src={`/api/v1${itemPath}/original?inline=1`} sandbox=""
+                referrerPolicy="no-referrer" title={data.item.title} />
+            ) : isWeb && !isPage && !textOnly ? (
+              <WebOriginalFrame itemId={itemId} title={data.item.title} onUnavailable={() => setTextOnly(true)} />
+            ) : data.text ? (isMarkdown && !showSource
               ? <MarkdownView content={data.text} allowRemoteImages={data.item.visibility === "public_source"} />
               : <pre className={isMarkdown ? "workspace-original material-raw" : "material-plaintext"}>{data.text}</pre>
             ) : <Empty>未提取到可读文本。请下载原文件查看。</Empty>}

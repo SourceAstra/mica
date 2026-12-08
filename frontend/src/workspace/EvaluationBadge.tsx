@@ -18,11 +18,19 @@ export const UNIFIED_VERDICT_LABELS: Record<UnifiedFeedbackVerdict, string> = {
   useful: "有用",
   too_shallow: "太浅",
   known: "已知",
-  irrelevant: "没兴趣",
+  irrelevant: "没用",
 };
 
 export const UNRATED_ICON = "🏷️";
 export const LOCAL_ONLY_EVAL_NOTE = "私有资料评价仅用于本机智库分级，不外发概念";
+
+export function UnratedFilter({ active, onChange }: { active: boolean; onChange: (active: boolean) => void }) {
+  return (
+    <button type="button" className={`v5-chip${active ? " active" : ""}`} aria-pressed={active} onClick={() => onChange(!active)}>
+      优先未评价
+    </button>
+  );
+}
 
 export function normalizeUnifiedVerdict(
   verdict?: string | null,
@@ -131,10 +139,12 @@ export async function submitUnifiedFeedback(
   targetId: string,
   verdict: UnifiedFeedbackVerdict,
   reason?: string,
+  reasonCode?: string,
+  readingClaimId?: string,
 ): Promise<EvaluateResponse> {
   return api<EvaluateResponse>(
     `/reader/${encodeURIComponent(targetType)}/${encodeURIComponent(targetId)}/evaluate`,
-    { method: "POST", body: JSON.stringify({ verdict, reason: reason?.trim() || "" }) },
+    { method: "POST", body: JSON.stringify({ verdict, reason: reason?.trim() || "", reason_code: reasonCode, reading_claim_id: readingClaimId }) },
   );
 }
 

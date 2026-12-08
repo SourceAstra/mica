@@ -51,7 +51,7 @@ from mica.knowledge.questions import QuestionStore
 from mica.knowledge.reader import DocumentReaderService
 from mica.knowledge.reading_reports import ReadingReports
 from mica.knowledge.reading_sources import ReadingSources
-from mica.knowledge import runlog
+from mica.knowledge import runlog, web_capture
 from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.settings import SettingsStore
 from mica.knowledge.sleep_review import SleepReview
@@ -282,6 +282,7 @@ def create_app() -> Starlette:
 
     @asynccontextmanager
     async def lifespan(app: Starlette):
+        web_capture.PROFILE_DIR = data_root / ".mica-browser"  # 内嵌浏览器的独立 profile：保留登录态，不进备份
         store = WorkspaceStore(data_root)
         await run_in_threadpool(store.open)
         materials = MaterialBriefStore(store)
@@ -322,12 +323,12 @@ def create_app() -> Starlette:
         inbox = InboxService(store)
         await run_in_threadpool(inbox.open)
         briefing = BriefingService(
-            store, discovery, taste, usage, questions, knowledge, sources, inbox, settings
+            store, discovery, taste, usage, questions, knowledge, sources, inbox, reading_sources, settings
         )
         await run_in_threadpool(briefing.open)
         deep_intel = DeepIntelService(store, settings, sources, knowledge)
         await run_in_threadpool(deep_intel.open)
-        reader = DocumentReaderService(store, knowledge, settings)
+        reader = DocumentReaderService(store, knowledge, settings, taste_context=taste.public_prompt_context)
         await run_in_threadpool(reader.open)
         chat = ResearchChatService(store, knowledge, settings, usage=usage)
         await run_in_threadpool(chat.open)
@@ -400,6 +401,7 @@ def create_app() -> Starlette:
             yield
         finally:
             runlog.log("BOOT", "mica", "down", note="服务已停止")
+            await run_in_threadpool(web_capture.shutdown)
             await run_in_threadpool(channel_hub.stop)
             for scheduler in schedulers:
                 scheduler.cancel()

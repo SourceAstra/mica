@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from mica.knowledge.discovery_papers import arxiv_id, paper_state
-from mica.knowledge.discovery_preferences import assess_candidate
+from mica.knowledge.discovery_preferences import assess_candidate, evidence_ranking_direction, prepare_ranking_scopes
 from mica.knowledge.domain_policy import policy_for
 from mica.knowledge.intelligence import (
     BRIEF_READY_SQL,
@@ -28,14 +28,16 @@ from mica.knowledge.intelligence_feed import (
     collection_bounds,
     select_unique_active_clusters,
 )
+from mica.knowledge.discovery_papers import DiscoveryPapers, has_pdf_attachment
 from mica.knowledge.inbox import InboxService
+from mica.knowledge.material_catalog import load_item_topics_map
 from mica.knowledge.output_language import read_value as read_output_language
 from mica.knowledge.questions import QuestionStore
 from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.settings import DEFAULT_DOMAIN_POLICY
-from mica.knowledge.source_excerpt import candidate_page_excerpt
+from mica.knowledge.source_excerpt import source_ranking_quotes
 from mica.knowledge.source_recommendations import parse_model_object
-from mica.knowledge.sources import SourceStore, _https_get
+from mica.knowledge.sources import SourceStore
 from mica.knowledge.taste import (
     DIRECTION_TOPIC_BASELINE_AFFINITY,
     TasteModelService,
@@ -53,6 +55,27 @@ LOGGER = logging.getLogger(__name__)
 
 def _evidence_text(value: Any) -> str:
     return " ".join(str(value or "").casefold().split())
+
+
+def _official_arxiv_rss(feed_url: str, article_url: str) -> bool:
+    feed, article = urlsplit(feed_url or ""), urlsplit(article_url or "")
+    return (feed.scheme == article.scheme == "https" and feed.hostname in ("arxiv.org", "rss.arxiv.org")
+            and feed.path.startswith("/rss/") and article.hostname == "arxiv.org"
+            and bool(re.fullmatch(r"/abs/\d{4}\.\d{4,5}(?:v\d+)?", article.path)))
+
+
+def _resolve_ranking_examples(db: Any, profile: dict[str, Any]) -> dict[str, Any]:
+    """Resolve saved candidate examples against the exact material revision, locally."""
+    directions = profile.get("discovery_directions") or []
+    keys = {e["candidate_id"] for d in directions for e in d["examples"] if e.get("candidate_id") and not e.get("url")}
+    if not keys:
+        return profile
+    args = tuple(keys)
+    rows = db.execute(f"SELECT id,material_revision,title FROM feed_candidates WHERE id IN ({','.join('?' for _ in args)})", args)
+    titles = {(r["id"],r["material_revision"]):r["title"] for r in rows}
+    return {**profile, "discovery_directions": [{**d, "examples": [
+        {**e, "title": titles.get((e.get("candidate_id"), e.get("material_revision")), "")} if not e.get("url") else e
+        for e in d["examples"]]} for d in directions]}
 
 
 def _bound_conclusion(brief: dict[str, Any], excerpt: str) -> tuple[str, str, frozenset[str]] | None:
@@ -148,6 +171,13 @@ def _cluster_article_key(cluster_id: str, candidate_id: str | None, url: str | N
     )
 
 
+def _split_rated_cluster_rows(db: Any, rows: list[Any]) -> tuple[list[Any], list[Any]]:
+    keys = [_cluster_article_key(row["id"], row["_primary_candidate_id"], row["_primary_url"]) for row in rows]
+    evaluated = UsageStore.fetch_evaluation_map(db, keys)
+    unrated = [row for row, key in zip(rows, keys, strict=True) if key not in evaluated]
+    return unrated, [row for row, key in zip(rows, keys, strict=True) if key in evaluated]
+
+
 def _legacy_dismissed_cluster_ids(db: Any) -> set[str]:
     return {r["target_id"] for r in db.execute(
         """SELECT target_id FROM feedback_records WHERE target_type='signal_cluster' AND actor='user'
@@ -166,6 +196,7 @@ class BriefingService:
         knowledge: KnowledgeStore,
         sources: SourceStore,
         inbox: InboxService,
+        reading_sources: Any,
         models: Any,
     ):
         self.workspace = workspace
@@ -176,6 +207,7 @@ class BriefingService:
         self.knowledge = knowledge
         self.sources = sources
         self.inbox = inbox
+        self.reading_sources = reading_sources
         self.models = models
 
     def open(self) -> None:
@@ -360,12 +392,13 @@ class BriefingService:
         feedback_cutoff = (now_utc - timedelta(days=config["briefing_feedback_days"])).isoformat(timespec="microseconds")
 
         with self.workspace.connection() as db:
+            ranking_scopes = prepare_ranking_scopes(_resolve_ranking_examples(db, prof), learning_refs)
             lang = read_output_language(db)["language"]
             scanned_sources = db.execute(
                 "SELECT COUNT(*) FROM feed_sources WHERE status='active'"
             ).fetchone()[0]
             candidate_sql = """SELECT c.id, c.source_id, c.title AS raw_title, c.url, c.excerpt, c.seen_at, c.material_revision,
-                          s.title AS source_title, s.domain, s.adapter, s.config_json AS source_config_json,
+                          s.title AS source_title, s.domain, s.adapter, s.url AS source_feed_url, s.config_json AS source_config_json,
                           f.brief_json, f.score_json, f.cluster_key, f.screened_at
                    FROM feed_candidates c
                    JOIN feed_sources s ON s.id=c.source_id
@@ -506,7 +539,7 @@ class BriefingService:
             brief = json.loads(r["brief_json"]) if r["brief_json"] else {}
             score_meta = json.loads(r["score_json"]) if r["score_json"] else {}
             title = brief.get("title") or r["raw_title"]
-            summary = brief.get("summary") or r["excerpt"][:360]
+            summary = brief.get("summary") or r["excerpt"]
             if not title or not summary:
                 continue
             ck = (r["cluster_key"] or brief.get("cluster_key") or "").strip().lower()
@@ -588,10 +621,16 @@ class BriefingService:
                     seen_concepts.add(nc)
                     norm_concepts.append(nc)
 
-            direction_fit = assess_candidate(
-                {"id": r["id"], "material_revision": r["material_revision"], "title": r["raw_title"],
-                 "excerpt": r["excerpt"], "domain": r["domain"], "url": r["url"]}, prof, brief, direction_depths=direction_depths,
-            )
+            direction_row = {"id": r["id"], "material_revision": r["material_revision"], "title": r["raw_title"],
+                             "excerpt": r["excerpt"], "domain": r["domain"], "url": r["url"]}
+            direction_fit = assess_candidate(direction_row, prof, brief, direction_depths=direction_depths)
+            source_quotes = tuple(dict.fromkeys((*quotes, *source_ranking_quotes(excerpt), *(
+                q for raw in (brief.get("ranking_evidence_quotes") or ()) if isinstance(raw, str)
+                and (q := _evidence_text(raw)) and q in excerpt
+            )))) if ev_level == "primary" and (
+                _is_primary_source(r["adapter"], source_tier) or _official_arxiv_rss(r["source_feed_url"], r["url"])
+            ) else ()
+            soft_direction = evidence_ranking_direction(direction_row, ranking_scopes, direction_fit, source_quotes)
             if direction_fit.status == "excluded":
                 continue
             item = {
@@ -627,6 +666,8 @@ class BriefingService:
                 "cluster_key": ck,
                 "canon_url": canonical_signal_url(r["url"]),
                 "grounded_quotes": quotes,
+                "ranking_quotes": source_quotes,
+                "evidence_direction_id": soft_direction,
                 "evidence_text": excerpt,
                 "direction_fit": direction_fit,
                 "already_known": already_known,
@@ -746,6 +787,9 @@ class BriefingService:
                     "concepts": primary["concepts"],
                     "depth": primary["depth"],
                     "metrics": primary["metrics"],
+                    "grounded_quotes": primary.get("ranking_quotes") or (),
+                    "evidence_direction_id": primary.get("evidence_direction_id") or "",
+                    "evidence_preference_blocked": fit.status == "review" and bool(fit.direction_id) and not fit.weak_match,
                     "adapter": primary["adapter"],
                     "source_tier": primary.get("source_tier", ""),
                     "signal_type": primary["signal_type"],
@@ -782,6 +826,8 @@ class BriefingService:
                 "quality": quality_score,
                 "taste": taste_score,
                 "calibration": scored["calibration"],
+                "sleep_evidence": scored["sleep_evidence"],
+                "sleep_rule_ids": scored["sleep_rule_ids"],
                 "taste_revision": taste_state["revision"],
                 "direction_id": fit.direction_id,
                 "feedback_refs": [ref for ref in learning_refs if ref["domain"] == primary["domain"]
@@ -1185,6 +1231,7 @@ class BriefingService:
         eval_map = self.usage.evaluation_map_for_keys(list(key_by_cluster.values()), connection=db)
 
         verdict_by_cluster = {ident: (eval_map.get(key) or {}).get("verdict") for ident, key in key_by_cluster.items()}
+        kept_topics = load_item_topics_map(db, [r["kept_item_id"] for r in rows if r["kept_item_id"]])
 
         out: list[dict[str, Any]] = []
         for r in rows:
@@ -1224,6 +1271,7 @@ class BriefingService:
                     "conflict_page_id": r["conflict_page_id"],
                     "conflict_summary": r["conflict_summary"],
                     "kept_item_id": r["kept_item_id"],
+                    "kept_topics": kept_topics.get(r["kept_item_id"] or "", []),
                     "paper": paper_by_cluster.get(r["id"]),
                     "user_verdict": verdict_by_cluster.get(r["id"]),
                     "evaluation": eval_map.get(key_by_cluster.get(r["id"], "")),
@@ -1258,7 +1306,7 @@ class BriefingService:
 
         return briefing
 
-    def today_briefing(self, *, domain: str = "", day: str | None = None) -> dict[str, Any]:
+    def today_briefing(self, *, domain: str = "", day: str | None = None, unrated_only: bool = False) -> dict[str, Any]:
         target_day = day or self._local_day()
         config = get_worker_settings(self.workspace)["value"]
         briefing = self._refresh_local_ranking(target_day, create=True)
@@ -1293,6 +1341,8 @@ class BriefingService:
                    ORDER BY sc.score DESC, sc.updated_at DESC, sc.cluster_key""",
                 (target_day, domain, domain),
             ).fetchall()
+            if unrated_only:
+                cluster_rows = _split_rated_cluster_rows(db, cluster_rows)[0]
             taste_state = self.taste.current()
             try:
                 quota = float(taste_state.get("exploration_quota", 0.1))
@@ -1376,6 +1426,7 @@ class BriefingService:
         date_range: str = "",
         day: str = "",
         source_id: str = "",
+        unrated_only: bool = False,
     ) -> dict[str, Any]:
         zone = self.discovery._policy()["value"]["timezone"]
         now = utc_now()
@@ -1395,8 +1446,11 @@ class BriefingService:
                 include_exploration=include_exploration,
                 query=query,
                 exclude_headline=exclude_headline,
-            )[:80]
-            clusters = self._hydrate_clusters(db, rows)
+            )
+            if unrated_only:
+                unrated_rows, rated_rows = _split_rated_cluster_rows(db, rows)
+                rows = unrated_rows + rated_rows
+            clusters = self._hydrate_clusters(db, rows[:80])
             queue_counts = {
                 "total_candidates": db.execute("SELECT COUNT(*) FROM feed_candidates").fetchone()[0],
                 "filtered": db.execute(f"SELECT COUNT(*) FROM discovery_screenings f WHERE {SCREENING_FILTERED_SQL}").fetchone()[0],
@@ -1409,6 +1463,51 @@ class BriefingService:
 
     def restore_signal(self, cluster_id: str) -> dict[str, Any]:
         return {"cluster_id": cluster_id, **self.taste.restore_article("signal_cluster", cluster_id)}
+
+    def _keep_original(
+        self, *, candidate_id: str, url: str, filename: str, title: str, domain: str,
+        raw_excerpt: str, key_points: list[str], topics: list[str] | None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """收藏即原件：PDF/网页快照直接入库并锚定原文逐字片段；只有全文入库全文快照；取不到退回摘要快照。"""
+        text, source = "", None
+        if candidate_id and url:
+            try:
+                source = self.reading_sources.prepare("candidate", candidate_id, upgrade_excerpt=True, budget=15)
+                if source.coverage == "full_text":
+                    text = self.workspace.read_object(source.text_hash).decode("utf-8")
+            except WorkspaceError:
+                source = None
+        if source is None or source.coverage != "full_text" or not text:
+            return None, ""
+        if not source.has_original:  # 只有全文（无内核或旧壳全文无原件）：条目仍以全文入库
+            return None, text
+        try:
+            if has_pdf_attachment(url):
+                papers = DiscoveryPapers(self.workspace)
+                paper = papers.read_download(candidate_id)
+                if not paper.item_id:
+                    papers.keep(paper, text, topics=topics,
+                                on_imported=lambda db, item: self.reading_sources.link_item(db, item, source))
+                with self.workspace.connection() as db:
+                    row = db.execute("SELECT item_id FROM paper_downloads WHERE candidate_id=? AND source_hash=?",
+                                     (candidate_id, source.source_hash)).fetchone()
+                if row is None or not row["item_id"]:
+                    return None, text
+                with self.workspace.connection() as db:
+                    return json.loads(WorkspaceStore._item(db, row["item_id"])["metadata"]), text
+            verbatim = [quote for quote in [*key_points, raw_excerpt] if quote and quote in text]
+            excerpt = verbatim[0] if verbatim else text.strip().split("\n", 1)[0]
+            item = self.workspace.import_anchored_item(
+                filename=filename.rsplit(".", 1)[0] + ".html", title=title, domain=domain,
+                data=self.workspace.read_object(source.source_hash), text=text, excerpt=excerpt,
+                origin_url=url, anchor_confidence="exact" if verbatim else "fuzzy",
+                topics=topics, media_type="text/html",
+            )
+            with self.workspace.connection(write=True) as db:
+                self.reading_sources.link_item(db, item, source)
+            return item, text
+        except WorkspaceError:
+            return None, text  # 原件入库失败退回全文快照，不丢全文
 
     def _anchor_and_publish_l2(
         self,
@@ -1427,57 +1526,49 @@ class BriefingService:
         conflict_summary: str,
         request_id: str,
         topics: list[str] | None = None,
+        candidate_id: str = "",
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        fetched_text = ""
-        if url:
-            try:
-                body, final_url = _https_get(
-                    url, "text/html, text/plain, application/xhtml+xml", deadline_seconds=12, check_dns=True
-                )
-                if not body.startswith(b"%PDF-") and b"\x00" not in body[:2048]:
-                    fetched_text = candidate_page_excerpt(
-                        body.decode("utf-8", errors="replace"),
-                        title,
-                        url,
-                        final_url,
-                    )
-            except Exception:
-                fetched_text = ""
-
-        snapshot_parts = [
-            f"# {title}",
-            f"来源：{url or '公开信号聚合'}",
-            "",
-            "## 核心增量",
-            summary,
-        ]
-        if fetched_text and fetched_text not in raw_excerpt:
-            snapshot_parts.extend(["", "## 公开正文摘取", fetched_text])
-        if raw_excerpt:
-            snapshot_parts.extend(["", "## 原始短摘依据", raw_excerpt])
-        snapshot_text = "\n".join(snapshot_parts).strip()
-
-        chosen_excerpt = ""
-        confidence = "exact"
-        for cand in [*key_points, raw_excerpt, summary, title]:
-            if cand and cand in snapshot_text:
-                chosen_excerpt = cand
-                break
-        if not chosen_excerpt:
-            chosen_excerpt = summary or title
-            confidence = "fuzzy"
-
-        item = self.workspace.import_anchored_item(
-            filename=filename,
-            title=title,
-            domain=domain,
-            data=snapshot_text.encode("utf-8"),
-            text=snapshot_text,
-            excerpt=chosen_excerpt,
-            origin_url=url or None,
-            anchor_confidence=confidence,
-            topics=topics,
+        item, fetched_text = self._keep_original(
+            candidate_id=candidate_id, url=url, filename=filename, title=title, domain=domain,
+            raw_excerpt=raw_excerpt, key_points=key_points, topics=topics,
         )
+        if item is not None and item["media_type"] == "application/pdf":
+            return item, None  # PDF 原件沿用论文收藏语义：入库不自动发布知识页
+        if item is None:
+            snapshot_parts = [
+                f"# {title}",
+                f"来源：{url or '公开信号聚合'}",
+                "",
+                "## 核心增量",
+                summary,
+            ]
+            if fetched_text and fetched_text not in raw_excerpt:
+                snapshot_parts.extend(["", "## 公开正文全文", fetched_text])
+            if raw_excerpt:
+                snapshot_parts.extend(["", "## 原始短摘依据", raw_excerpt])
+            snapshot_text = "\n".join(snapshot_parts).strip()
+
+            chosen_excerpt = ""
+            confidence = "exact"
+            for cand in [*key_points, raw_excerpt, summary, title]:
+                if cand and cand in snapshot_text:
+                    chosen_excerpt = cand
+                    break
+            if not chosen_excerpt:
+                chosen_excerpt = summary or title
+                confidence = "fuzzy"
+
+            item = self.workspace.import_anchored_item(
+                filename=filename,
+                title=title,
+                domain=domain,
+                data=snapshot_text.encode("utf-8"),
+                text=snapshot_text,
+                excerpt=chosen_excerpt,
+                origin_url=url or None,
+                anchor_confidence=confidence,
+                topics=topics,
+            )
         conditions = why_you or f"适用于 {domain}（AI 自动锚定于 {day}）"
         page = self.knowledge.publish(
             item_id=item["id"],
@@ -1566,6 +1657,7 @@ class BriefingService:
             conflict_summary=row["conflict_summary"],
             request_id=request_id or f"keep-signal:{cluster_id}",
             topics=topics,
+            candidate_id=primary["id"] if primary else "",
         )
         with self.workspace.connection(write=True) as db:
             sibling_ids = self._sibling_cluster_ids(db, cluster_id)
@@ -1643,8 +1735,8 @@ class BriefingService:
             existing_item_row = db.execute(
                 """SELECT i.id FROM items i
                    JOIN item_revisions r ON r.revision_id=i.revision_id
-                   WHERE json_extract(r.metadata,'$.filename')=? LIMIT 1""",
-                (filename,),
+                   WHERE json_extract(r.metadata,'$.filename') LIKE ? LIMIT 1""",
+                (filename.rsplit(".", 1)[0] + ".%",),  # 同一条目可能以 .txt 摘要或 .html 原件入库
             ).fetchone()
             existing_item_id = existing_item_row["id"] if existing_item_row else None
             if article_only and not existing_item_id:
@@ -1690,6 +1782,7 @@ class BriefingService:
             conflict_summary="",
             request_id=request_id or f"keep-candidate:{candidate_id}",
             topics=topics,
+            candidate_id=candidate_id,
         )
         self.usage.record_event(
             target_type="candidate",

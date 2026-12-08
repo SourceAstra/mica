@@ -397,7 +397,6 @@
 }
 
 .v5-signal-body {
-  max-width: 78ch;
   font-size: 14px;
   line-height: 1.65;
   color: var(--v5-muted);
@@ -547,6 +546,10 @@
   background: var(--v5-mica-soft);
   border-color: var(--v5-mica-border);
   color: var(--v5-mica-strong);
+}
+
+.v5-btn.soft.v5-kept-topic {
+  font-size: 11px;
 }
 
 .v5-fb-group {
@@ -3933,6 +3936,40 @@ form.workspace-stack > .v5-policy-savebar {
   background: var(--v5-surface);
   overflow: hidden;
   box-shadow: var(--v5-shadow);
+}
+
+/* 网页原件视图：iframe 弹性占满阅读区（容器转为纵向 flex 才能撑满），不留固定高度下的空白 */
+.v5-colwb-readerbody.web-embed {
+  display: flex;
+  flex-direction: column;
+  overflow-y: hidden;  /* 原件内部自己滚动，外层不再滚 */
+  padding: 8px;
+}
+
+.v5-colwb-webembed {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.v5-colwb-webembed .v5-colwb-pdf {
+  flex: 1;
+  height: auto;
+  min-height: 0;
+}
+
+/* 全屏阅读：正文占满整页，只留一排精简工具（含退出全屏） */
+.v5-colwb-reader.workspace-fullscreen .v5-colwb-readerhead,
+.v5-colwb-reader.workspace-fullscreen .v5-colwb-summary {
+  display: none;
+}
+
+.v5-colwb-reader.workspace-fullscreen .v5-colwb-readertools {
+  flex-direction: row;
+  flex-wrap: nowrap;
+  overflow-x: auto;
 }
 
 .v5-colwb-readerhead {

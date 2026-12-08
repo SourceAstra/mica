@@ -426,6 +426,22 @@ def unified_library(
             )
             for row in raw_item_rows
         }
+        item_url_map = {
+            m["id"]: m["origin_url"]
+            for row in raw_item_rows
+            for m in (json.loads(row["metadata"]),)
+            if m.get("origin_url")
+        }
+        missing_url_ids = [sid for sid in covered_items if sid not in item_url_map]
+        if missing_url_ids:
+            placeholders = ",".join("?" for _ in missing_url_ids)
+            for r in db.execute(
+                f"SELECT i.id, ir.metadata FROM items i JOIN item_revisions ir ON ir.revision_id=i.revision_id WHERE i.id IN ({placeholders})",
+                missing_url_ids,
+            ).fetchall():
+                url = json.loads(r["metadata"]).get("origin_url") or ""
+                if url:
+                    item_url_map[r["id"]] = url
         domain_item_ids = {
             row["id"] for row in db.execute(
                 f"SELECT i.id FROM items i WHERE {catalog.DOMAIN}",
@@ -458,6 +474,8 @@ def unified_library(
                 "status": p.get("status") or "active",
                 "trust_tier": p.get("trust_tier") or "human_verified",
                 "visibility": p.get("visibility") or "local_only",
+                "origin_url": item_url_map.get(p.get("source_item_id") or "")
+                or (p.get("source_family_id") if str(p.get("source_family_id") or "").startswith(("http://", "https://")) else ""),
                 "usage": usage_map.get(p["id"], {"output_count": 0, "answer_count": 0, "mcp_count": 0}),
                 "updated_at": p.get("updated_at") or "",
                 "group_id": item_group_map.get(p.get("source_item_id") or "", ""),
@@ -487,6 +505,7 @@ def unified_library(
                 "status": m.get("status") or "archived",
                 "trust_tier": m.get("trust_tier") or "archived_vault",
                 "visibility": m.get("visibility") or "local_only",
+                "origin_url": m.get("origin_url") or "",
                 "filename": m.get("filename") or "",
                 "media_type": m.get("media_type") or "",
                 "usage": {"output_count": 0, "answer_count": 0, "mcp_count": 0},

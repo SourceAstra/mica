@@ -911,6 +911,11 @@
   max-height: none;
 }
 
+.workspace-html-frame {
+  width: 100%;
+  border: 0;
+}
+
 .workspace-reading-jump {
   display: none;
 }

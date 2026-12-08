@@ -10,11 +10,12 @@ const phaseLabels: Record<DiscoveryScreeningProgress["phase"], string> = {
   finalizing: "正在整理本轮结果",
 };
 
-export function ScreeningStatus({ status, submitting, unavailable, submissionNote }: {
+export function ScreeningStatus({ status, submitting, unavailable, submissionNote, stop }: {
   status: DiscoveryScreeningStatus | null;
   submitting: boolean;
   unavailable: boolean;
   submissionNote: string;
+  stop: () => Promise<void>;
 }) {
   if (!status && !submitting && !unavailable && !submissionNote) return null;
   const job = status?.screening;
@@ -31,8 +32,10 @@ export function ScreeningStatus({ status, submitting, unavailable, submissionNot
   const budgetExhausted = running ? progress?.budget_exhausted : result?.budget_exhausted;
   const awaitingModel = !running && result?.waiting_for_model;
   const excerptRetry = result?.pending === 0 ? result.next_material_retry_at : null;
+  const autoResumeAt = result?.auto_resume && (result.manual || status?.automatic_enabled) ? job?.retry_at : null;
   const capped = Boolean(result?.pending && progress && progress.evaluated >= progress.round_limit);
-  const warning = !requesting && Boolean(error || interrupted || budgetExhausted || awaitingModel || unavailable);
+  const warning = !requesting && Boolean(error || interrupted || budgetExhausted || awaitingModel || unavailable
+    || result?.paused_pending || result?.excerpt_exhausted || result?.excerpt_blocker);
   const Icon = warning ? AlertCircle : cancelled ? Square : !requesting && job?.finished_at ? CheckCircle2 : Activity;
   let state = "尚无运行记录";
   if (requesting) state = "正在提交请求";
@@ -40,11 +43,15 @@ export function ScreeningStatus({ status, submitting, unavailable, submissionNot
     ? "正在应用筛选规则" : (progress && phaseLabels[progress.phase]) || "本轮进行中";
   else if (cancelled) state = "本轮已停止";
   else if (interrupted) state = "本轮中断";
+  else if (result?.retry_limit_reached) state = "自动重试已达上限";
   else if (rateLimited) state = "模型限流或额度受限";
+  else if (result?.deferred_only) state = "模型输出待重试";
   else if (error) state = "本轮处理失败";
   else if (budgetExhausted) state = "模型预算已用尽";
   else if (awaitingModel) state = "等待可用模型";
   else if (excerptRetry) state = "本轮已结束 · 等待补摘";
+  else if (job?.finished_at && result?.reason === "no_screenable_candidates")
+    state = result.missing_excerpt || result.paused_pending ? "待处理线索暂不可筛选" : "没有待筛选线索";
   else if (capped && progress) state = `本轮已达筛选上限（${progress.round_limit} 条）`;
   else if (job?.finished_at) state = progress?.mode === "rules" ? "本轮规则筛选完成" : "本轮已完成";
   else if (unavailable) state = "暂时无法读取任务状态";
@@ -57,8 +64,12 @@ export function ScreeningStatus({ status, submitting, unavailable, submissionNot
     !requesting && quotaReset ? `供应商提示 ${quotaReset} 后可继续使用` : "",
     !requesting && error && !rateLimited && !interrupted && !cancelled ? error : "",
     !requesting && running && budgetExhausted ? "模型预算已用尽" : "",
-    !requesting && !running && result?.pending ? `${result.pending} 条已有短摘，待筛选` : "",
+    !requesting && !running && result?.pending && result.pending !== progress?.deferred ? `共 ${result.pending} 条待筛选` : "",
     !requesting && !running && result?.missing_excerpt ? `${result.missing_excerpt} 条缺少短摘` : "",
+    !requesting && !running && result?.paused_pending ? `${result.paused_pending} 条所属来源已暂停，启用后可处理` : "",
+    !requesting && !running && result?.excerpt_exhausted ? `${result.excerpt_exhausted} 条补摘已达次数上限，可打开原文` : "",
+    !requesting && !running && result?.excerpt_blocker === "disabled" ? "当前补摘条数为 0，请在设置中启用补摘" : "",
+    !requesting && !running && result?.excerpt_blocker === "budget" ? "公开来源抓取预算已用尽" : "",
     !requesting && Boolean(counts?.supplemented) ? `已补齐 ${counts?.supplemented} 条短摘` : "",
     !requesting && progress?.excerpt_failed ? `${progress.excerpt_failed} 条补摘失败` : "",
     !requesting && progress?.deferred ? `${progress.deferred} 条输出待重试` : "",
@@ -66,8 +77,8 @@ export function ScreeningStatus({ status, submitting, unavailable, submissionNot
   if (!requesting && !running && awaitingModel) {
     details.push("配置可用的筛选模型后继续");
   } else if (!requesting && !running && job && (job.retry_at || result?.has_more)) {
-    details.push(job.retry_at && result?.manual === false && status?.automatic_enabled
-      ? `计划于 ${discoveryDate(job.retry_at, status.timezone)} ${error ? "重试" : "续跑"}`
+    details.push(autoResumeAt
+      ? `计划于 ${discoveryDate(autoResumeAt, status?.timezone)} 自动${error ? "重试" : "续跑"}`
       : quotaReset ? "额度恢复后可手动继续"
         : excerptRetry ? `最早可在 ${discoveryDate(excerptRetry, status?.timezone)} 手动补摘`
           : "仍有待处理线索，可手动继续");
@@ -95,7 +106,7 @@ export function ScreeningStatus({ status, submitting, unavailable, submissionNot
         <strong className="screening-status-label"><Icon size={15} aria-hidden="true" /> AI 萃取 · {state}</strong>
         {counts?.processed !== undefined && (
           <span className="screening-status-counts v5-tabular">
-            <span>已处理 <b>{counts.processed}</b>{roundTotal ? `/${roundTotal}` : ""} 条</span>
+            <span>已完成 <b>{counts.processed}</b>{roundTotal ? `/${roundTotal}` : ""} 条</span>
             <span>通过 <b>{counts.generated ?? 0}</b></span>
             <span>过滤 <b>{counts.filtered ?? 0}</b></span>
             {Boolean(counts.supplemented) && <span>补摘 <b>{counts.supplemented}</b></span>}
@@ -104,6 +115,9 @@ export function ScreeningStatus({ status, submitting, unavailable, submissionNot
         {stamp && <time dateTime={stamp} className="screening-status-time v5-tabular">
           {job?.finished_at ? "结束" : "更新"} {discoveryDate(stamp, status?.timezone)}
         </time>}
+        {autoResumeAt && !requesting && !running && (
+          <button type="button" className="workspace-btn" onClick={() => void stop()}>取消续跑</button>
+        )}
       </div>
       {running && (
         <div className="screening-visual" aria-label="AI 萃取实时流水线">

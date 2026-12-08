@@ -40,7 +40,7 @@ const SOURCE_LABELS: Record<string, string> = {
 const RATING_LABELS: Record<string, string> = {
   high_value: "高价值",
   medium_value: "有用",
-  no_value: "没兴趣",
+  no_value: "没用",
 };
 
 const QUOTA_OPTIONS = [0, 0.1, 0.2, 0.3] as const;
@@ -709,7 +709,7 @@ export function TasteModelDrawer({
                           <span className="v5-badge neutral" style={{ marginLeft: 6 }}>v{log.taste_revision}</span>
                         )}
                         <div style={{ color: "var(--v5-muted)", marginTop: 3 }}>
-                          分析 {log.articles ?? 0} 篇 · 高价值 {log.high_value ?? 0} · 有用 {log.medium_value ?? 0} · 没兴趣 {log.no_value ?? 0} · 待深挖 {log.deeper ?? 0}
+                          分析 {log.articles ?? 0} 篇 · 高价值 {log.high_value ?? 0} · 有用 {log.medium_value ?? 0} · 没用 {log.no_value ?? 0} · 待深挖 {log.deeper ?? 0}
                           {summarizeChangeLog(log.change_log) ? ` · ${summarizeChangeLog(log.change_log)}` : ""}
                         </div>
                       </div>

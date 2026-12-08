@@ -14,6 +14,44 @@ _CONTENT_CONTAINER_CLASSES = frozenset({
     "entry-content", "markdown-body",
 })
 
+SCREENING_CRITERIA = {
+    "evaluated_mechanism": "优先有可核验验证方法、实验设置或原型的技术机制",
+    "quantitative_comparison": "优先给出可核验的定量对照",
+}
+EVIDENCE_CONDITIONS = {"comparison_target": "明确对照对象", "evaluation_scope": "明确评估条件或适用边界"}
+_METRIC = re.compile(r"\d+(?:\.\d+)?\s*(?:%|×|x\b|(?:[TGMK]bps|ms|us|ns|khz|mhz|ghz|gb|tb|mb|mw|kw|db|mg|ml|nm)\b)", re.I)
+_COMPARISON = re.compile(r"lower|higher|reduce|increase|improv|over |compared|baseline|outperform|exceed|surpass|vs\.|降低|提升|相比|基线", re.I)
+_EVALUATION = re.compile(r"experiment|testbed|prototype|evaluat|benchmark|simulation|test suite|实测|实验|对照|原型|评测", re.I)
+_PROSPECTIVE = re.compile(r"\b(?:will|aims? to|expect(?:s|ed)? to|designed to|could)\s+(?:evaluat|reduc|improv|lower|benchmark|increas)|预计|有望", re.I)
+_CONDITION_PATTERNS = {
+    "comparison_target": re.compile(r"\b(?:compared (?:to|with|against)|(?:against|than) (?:the|a)|relative to|vs\.?)\s+[^,.;，。；]{3,100}|\b(?:[a-z-]+ ){0,3}baseline\b|(?:相较于|相比|对照组为)[^，。；]{2,45}", re.I),
+    "evaluation_scope": re.compile(r"\b(?:under|across|at (?:the same|equal)|limited to|only for|using a)\s+[^,.;，。；]{3,100}|仅适用于[^，。；]{2,60}|在[^，。；]{2,45}?(?:条件下|负载下|范围内|场景下)", re.I),
+}
+
+
+def evidence_conditions(quote: str) -> dict[str, str]:
+    return {key: match.group().strip() for key, pattern in _CONDITION_PATTERNS.items() if (match := pattern.search(quote))}
+
+
+def grounded_criterion_matches(name: str, quote: str, conditions: tuple[str, ...] = ()) -> bool:
+    if _PROSPECTIVE.search(quote):
+        return False
+    if name == "quantitative_comparison":
+        supported = bool(_METRIC.search(quote) and _COMPARISON.search(quote))
+    else:
+        supported = name == "evaluated_mechanism" and bool(_EVALUATION.search(quote))
+    return supported and (not conditions or set(conditions) <= evidence_conditions(quote).keys())
+
+
+def source_ranking_quotes(excerpt: str) -> tuple[str, ...]:
+    sentences = re.split(r"(?<=[.!?。！？])\s+", " ".join((excerpt or "").split()))
+    selected = (
+        max((s for s in sentences if 24 <= len(s) <= 480 and grounded_criterion_matches(criterion, s)),
+            key=lambda s: len(evidence_conditions(s)), default="")
+        for criterion in SCREENING_CRITERIA
+    )
+    return tuple(dict.fromkeys(s for s in selected if s))
+
 
 class _VisibleText(HTMLParser):
     def __init__(self) -> None:
@@ -85,10 +123,9 @@ def specific_excerpt(excerpt: str, title: str) -> str:
 class _ArticleText(HTMLParser):
     """补抓专用：正文与标题分开收集，不把站点 metadata 当逐篇正文。"""
 
-    def __init__(self, *, include_headings: bool = False) -> None:
+    def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.stack: list[str] = []
-        self.include_headings = include_headings
         self.article: list[str] = []
         self.main: list[str] = []
         self.headings: list[list[str]] = []
@@ -137,8 +174,6 @@ class _ArticleText(HTMLParser):
 
     def _body(self, data):
         ignored = (*_SKIP, "aside", "form", "button", "select")
-        if not self.include_headings:
-            ignored += ("h1", "h2", "h3", "h4", "h5", "h6")
         if not any(tag in self.stack for tag in ignored):
             for _, parts in self.content_roots:
                 parts.append(data)
@@ -178,7 +213,7 @@ def _matching_title(candidate: str, heading: str) -> bool:
     return len(expected & actual) >= 2 and len(expected & actual) / max(len(expected), 1) >= 0.75
 
 
-def _candidate_paragraphs(value: str, title: str, requested_url: str, final_url: str, *, include_headings: bool) -> list[str]:
+def _candidate_paragraphs(value: str, title: str, requested_url: str, final_url: str) -> list[str]:
     from urllib.parse import urljoin, urlsplit
 
     generic_paths = {"", "/", "/blog", "/blogs", "/news", "/posts", "/articles"}
@@ -186,7 +221,7 @@ def _candidate_paragraphs(value: str, title: str, requested_url: str, final_url:
     if not final.query and final.path.rstrip("/").lower() in generic_paths:
         reason = "候选链接跳转至主页或栏目页" if requested.path != final.path else "候选链接指向主页或栏目页"
         raise ValueError(reason + "，未取得对应文章正文")
-    parser = _ArticleText(include_headings=include_headings)
+    parser = _ArticleText()
     parser.feed(value)
     parser.close()
     titles = ["".join(parts) for parts in parser.headings] + parser.titles + ["".join(parser.page_title)]
@@ -199,14 +234,13 @@ def _candidate_paragraphs(value: str, title: str, requested_url: str, final_url:
     # 通用 SSR 正文语义容器（含 Tailwind prose）优先；不依赖站点或文章标题硬编码。
     # 标题与导航不进入正文片段，保留段落边界，避免从模板中间或半句话起读。
     parts = max(parser.content, key=lambda value: len("".join(value)), default=[]) or parser.article or parser.main
-    if not parts and include_headings:
+    if not parts:
         parts = parser.body
+
     paragraphs = [line for part in "".join(parts).splitlines() if (line := " ".join(part.split()))]
     substantial = [line for line in paragraphs if len(line) >= 40 and specific_excerpt(line, title)]
     if sum(map(len, substantial)) < 120:
         raise ValueError("页面没有足够的对应文章正文，未使用站点介绍代替摘要")
-    if not include_headings:
-        return substantial
     ui_noise = {
         "back to articles", "update on github", "upvote", "published", "share",
         "copy", "copy link", "subscribe", "sign in", "log in", "table of contents", "contents",
@@ -226,24 +260,21 @@ def _candidate_paragraphs(value: str, title: str, requested_url: str, final_url:
 
 
 def candidate_article_text(value: str, title: str, requested_url: str, final_url: str) -> str:
-    return "\n\n".join(_candidate_paragraphs(value, title, requested_url, final_url, include_headings=True))
+    return "\n\n".join(_candidate_paragraphs(value, title, requested_url, final_url))
 
 
-def candidate_page_excerpt(value: str, title: str, requested_url: str, final_url: str) -> str:
-    """只为匹配到候选标题的具体文章取正文；证据不足交回补抓失败状态。"""
-    paragraphs = _candidate_paragraphs(value, title, requested_url, final_url, include_headings=False)
+def clip_excerpt(text: str, title: str = "", limit: int = MAX_EXCERPT_CHARS) -> str:
+    """从已取得的全文截出短摘：只取成段正文，按句收尾，装不下的尾段丢弃。"""
     selected: list[str] = []
-    for paragraph in paragraphs:
-        remaining = MAX_EXCERPT_CHARS - sum(map(len, selected)) - len(selected)
+    for paragraph in text.split("\n"):
+        if len(paragraph) < 40 or specific_excerpt(paragraph, title):
+            continue
+        remaining = limit - sum(map(len, selected)) - len(selected)
         if len(paragraph) <= remaining:
             selected.append(paragraph)
             continue
-        if not selected:
-            import re
-            boundaries = [hit for hit in re.finditer(r"[。！？!?][\"'”’）)]*|\.[\"'”’）)]*(?=\s|$)", paragraph[:remaining]) if hit.end() >= 80]
-            if boundaries:
-                selected.append(paragraph[:boundaries[-1].end()])
+        boundaries = [hit for hit in re.finditer(r"[。！？!?][\"'”’）)]*|\.[\"'”’）)]*(?=\s|$)", paragraph[:remaining]) if hit.end() >= 80]
+        if not selected and boundaries:
+            selected.append(paragraph[:boundaries[-1].end()])
         break
-    if not selected:
-        raise ValueError("正文首段超过短摘上限且无完整句，未保存截断模板")
     return "\n".join(selected).rstrip()

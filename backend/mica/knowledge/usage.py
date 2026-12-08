@@ -108,6 +108,13 @@ def _normalize_visibility(visibility: str | None) -> str:
 
 
 ARTICLE_VERDICTS = ("high_value", "useful", "too_shallow", "known", "irrelevant")
+_POSITIVE_REASON_CODES = frozenset({"useful_method", "primary_evidence", "credible_comparison"})
+PUBLIC_REASON_CODES = {
+    "high_value": _POSITIVE_REASON_CODES,
+    "useful": _POSITIVE_REASON_CODES,
+    "too_shallow": frozenset({"missing_metrics", "missing_tradeoffs", "missing_boundaries"}),
+    "irrelevant": frozenset({"off_topic"}),
+}
 _ARTICLE_VOTE_ALIASES = {"medium_value": "useful", "no_value": "irrelevant"}
 STORED_ARTICLE_VERDICTS = (*ARTICLE_VERDICTS, *_ARTICLE_VOTE_ALIASES)
 _ARTICLE_VOTE_SQL = ",".join("?" for _ in STORED_ARTICLE_VERDICTS)
@@ -950,8 +957,8 @@ class UsageStore:
 
     def save_article_feedback(
         self, db: Any, *, target_type: str, target_id: str, verdict: str,
-        reason: str = "", concepts: list[str] | None = None, release_id: str = "",
-        rule_id: str | None = None,
+        reason: str = "", reason_code: str | None = None, concepts: list[str] | None = None, release_id: str = "",
+        rule_id: str | None = None, observed_reading: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         verdict = canonical_verdict(verdict, reason)
         if verdict not in ARTICLE_VERDICTS:
@@ -964,12 +971,21 @@ class UsageStore:
         previous = self._latest_article_vote(db, key)
         delivery_votes = [] if verdict == "known" else self._legacy_delivery_votes(db, key, target_type, target_id)
         old_evidence = _json_dict(previous["evidence_json"]) if previous else {}
+        same_reading = (old_evidence.get("observed_reading") or {}).get("id") == (observed_reading or {}).get("id")
+        if reason_code is None and same_reading and previous and canonical_verdict(previous["verdict"], previous["reason"]) == verdict:
+            reason_code = old_evidence.get("reason_code")
+        if reason_code and reason_code not in PUBLIC_REASON_CODES.get(verdict, ()):
+            raise WorkspaceError("理由标签与评价不匹配", 422)
         current = self._reading_evaluation(db, key)
         terms = [str(term).strip() for term in (identity["concepts"] or []) if str(term).strip()][:12]
         evidence = self._build_public_feedback_evidence(
             db, identity=identity, article_key=key, concepts=terms, target_type=target_type, target_id=target_id,
         )
         if evidence:
+            if observed_reading:
+                evidence["observed_reading"] = observed_reading
+            if reason_code:
+                evidence["reason_code"] = reason_code
             public_text = " ".join((evidence["title"], evidence["excerpt"])).casefold().replace("-", " ")
             for raw in concepts or []:
                 term = str(raw).strip()[:80]
@@ -985,7 +1001,8 @@ class UsageStore:
             and (not rule_id or previous["rule_id"] == rule_id)
             and canonical_verdict(previous["verdict"], previous["reason"]) == verdict
             and previous["reason"] == reason
-            and all(old_evidence.get(field) == binding.get(field) for field in ("material_revision", "direction_id"))
+            and all(old_evidence.get(field) == binding.get(field) for field in ("material_revision", "direction_id", "reason_code"))
+            and same_reading
             and (verdict != "known" or old_evidence.get("candidate_id") == binding.get("candidate_id"))
         ):
             return {"identity": identity, "evaluation": current, "record": dict(previous), "changed": False}
@@ -1064,6 +1081,7 @@ class UsageStore:
             "url": identity["url"],
             "title": identity["title"][:500],
             "excerpt": (public_evidence or {}).get("excerpt") or identity["summary"][:1500],
+            "excerpt_from_source": bool((public_evidence or {}).get("excerpt")),
             "domain": identity["domain"],
             "topic": identity["topic_branch"] or identity["domain"],
             "topic_branch": identity["topic_branch"],
@@ -1110,6 +1128,8 @@ class UsageStore:
                     "taste_applied": row["visibility"] == "public_source",
                 })
                 out[key] = {**item, "rating": rating, "reason": reason, "verdict": verdict,
+                            "reason_code": evidence.get("reason_code"),
+                            "reading_claim_id": (evidence.get("observed_reading") or {}).get("id"),
                             "target_type": row["target_type"], "target_id": row["target_id"],
                             "visibility": row["visibility"], "updated_at": row["updated_at"],
                             "feedback_id": row["id"], "evidence": evidence,
@@ -1281,6 +1301,10 @@ class UsageStore:
             out.append({
                 "article_key": key,
                 "feedback_id": str(sig.get("feedback_id") or ""),
+                "feedback_at": str(sig.get("updated_at") or "") if not sig.get("adopted") else "",
+                "seen_at": str(cand["seen_at"] or "") if cand else "",
+                "excerpt": str((ev.get("excerpt") if ev.get("excerpt_from_source") is True else
+                               cand["excerpt"] if cand and cand["material_revision"] == ev.get("material_revision") else "") or ""),
                 "verdict": verdict,
                 "candidate_id": cid,
                 "source_id": str(ev.get("source_id") or (cand["source_id"] if cand else "") or "").strip(),

@@ -484,7 +484,7 @@ def _create_sandbox(
     inbox = InboxService(ws)
     inbox.open()
     briefing = BriefingService(
-        ws, discovery, taste, usage, questions, knowledge, sources, inbox, settings
+        ws, discovery, taste, usage, questions, knowledge, sources, inbox, reading_sources, settings
     )
     briefing.open()
 
@@ -506,7 +506,7 @@ def _create_sandbox(
 
     if real_llm:
         import threading as _th
-        _cache_path = _REPO_ROOT / "eval_reports" / ".llm_cache.json"
+        _cache_path = _REPO_ROOT / "scripts" / "eval_reports" / "data" / ".llm_cache.json"
         _cache_path.parent.mkdir(parents=True, exist_ok=True)
         _lock = getattr(_create_sandbox, "_cache_lock", None)
         if _lock is None:
@@ -661,7 +661,7 @@ def _review_night(env: dict[str, Any], day: str, feedback_start: str) -> dict[st
     with env["ws"].connection() as db:
         row = db.execute("SELECT result_json FROM sleep_review_runs WHERE day=?", (day,)).fetchone()
     result = json.loads(row[0]) if row else {}
-    if result.get("status") not in ("reviewed", "no_evidence"):
+    if result.get("status") not in ("reviewed", "rules_only", "no_evidence"):
         if env.get("real_llm"):
             print(f"  ⚠️ {day} 睡梦返回 {result.get('status')}，已容错跳过不中断评测", flush=True)
             return {"status": result.get("status") or "error", "articles": result.get("articles", 0),

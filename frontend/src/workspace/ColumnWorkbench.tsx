@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import {
   ArrowLeft,
+  ArrowUpRight,
   BookOpen,
   Check,
   ChevronDown,
@@ -32,6 +33,7 @@ import { MarkdownView } from "./MarkdownView";
 import { buildThemeSynthesis, RelatedDocsPanel, type ThemeSynthesisPayload } from "./RelatedDocsPanel";
 import { TechnicalReadingAction } from "./TechnicalReading";
 import { TopicTagsModal } from "./TopicTagsModal";
+import { useWebOriginal, WEB_ORIGINAL_HINT } from "./webOriginal";
 import { FullscreenButton, LocalBadge, Modal, useFullscreen } from "./ui";
 import type {
   ColumnSubtopic,
@@ -70,6 +72,12 @@ type CachedDetail =
 
 function isPdfDoc(filename?: string, mediaType?: string): boolean {
   return mediaType === "application/pdf" || /\.pdf$/i.test(filename || "");
+}
+
+function defaultMode(entry: Pick<ColumnEntry, "filename" | "media_type" | "visibility">): "rich" | "pdf_embed" | "web_embed" {
+  return isPdfDoc(entry.filename, entry.media_type)
+    ? "pdf_embed"
+    : entry.visibility === "public_source" ? "web_embed" : "rich";
 }
 
 function isMarkdownDoc(filename?: string, mediaType?: string): boolean {
@@ -136,7 +144,7 @@ export function ColumnWorkbench({
   const [focusedSubtopic, setFocusedSubtopic] = useState<ColumnSubtopic | null>(null);
   const [selectedKey, setSelectedKey] = useState<string>("");
   const [checkedKeys, setCheckedKeys] = useState<string[]>([]);
-  const [readMode, setReadMode] = useState<"rich" | "raw" | "pdf_embed">("rich");
+  const [readMode, setReadMode] = useState<"rich" | "raw" | "pdf_embed" | "web_embed">("rich");
   const [relatedOpen, setRelatedOpen] = useState(false);
   const [relatedSelection, setRelatedSelection] = useState<{ key: string; documents: RelatedDoc[] } | null>(null);
   const relatedButton = useRef<HTMLButtonElement>(null);
@@ -300,7 +308,7 @@ export function ColumnWorkbench({
     }
     if (!selectedKey || !filteredEntries.some((e) => e.key === selectedKey)) {
       setSelectedKey(filteredEntries[0].key);
-      setReadMode("rich");
+      setReadMode(defaultMode(filteredEntries[0]));
     }
   }, [filteredEntries, selectedKey]);
 
@@ -308,6 +316,23 @@ export function ColumnWorkbench({
     () => allEntries.find((e) => e.key === selectedKey) || null,
     [allEntries, selectedKey],
   );
+
+  const cached = selectedEntry ? docCache[selectedEntry.key] : undefined;
+  // 网页原件挂在底层资料上：知识页走其来源资料，普通条目用自身；默认原件，没有就回退排版
+  const webItemId = selectedEntry
+    ? (selectedEntry.entryType === "item" ? selectedEntry.id : selectedEntry.doc?.source_item_id || "")
+    : "";
+  const webDefault = Boolean(selectedEntry && selectedEntry.visibility === "public_source" && webItemId
+    && !isPdfDoc(selectedEntry.filename, selectedEntry.media_type));
+  const { state: webOriginal, src: webOriginalSrc } = useWebOriginal(webDefault ? webItemId : "", readMode === "web_embed");
+  useEffect(() => {
+    if (webOriginal === "none" && readMode === "web_embed") setReadMode("rich");  // 没有原件：安静回退排版阅读
+  }, [webOriginal, readMode]);
+  const rawOriginUrl = selectedEntry?.doc?.origin_url
+    || (cached?.kind === "item" ? cached.item.origin_url : "")
+    || (cached?.kind === "knowledge_page" && /^https?:\/\//i.test(cached.entry.source_family_id || "") ? cached.entry.source_family_id : "")
+    || "";
+  const originUrl = /^https?:\/\//i.test(rawOriginUrl || "") ? rawOriginUrl! : "";
 
   const updateSelectedEvaluation = ({ evaluation }: EvaluateResponse) => {
     if (!selectedEntry) return;
@@ -362,14 +387,9 @@ export function ColumnWorkbench({
     return () => controller.abort();
   }, [selectedEntry, docCache]);
 
-  const entryIsPdf = (entry: ColumnEntry) =>
-    entry.entryType === "item" &&
-    isPdfDoc(entry.filename, entry.media_type);
-
   const selectEntry = (entry: ColumnEntry) => {
     setSelectedKey(entry.key);
-    // PDF 资料默认直接显示原稿，其余默认排版阅读。
-    setReadMode(entryIsPdf(entry) ? "pdf_embed" : "rich");
+    setReadMode(defaultMode(entry));
     setDocError("");
     setMobileReaderOpen(true);
   };
@@ -595,7 +615,6 @@ export function ColumnWorkbench({
   };
 
   const subtopics = cluster?.subtopics || [];
-  const cached = selectedEntry ? docCache[selectedEntry.key] : undefined;
   const isDetailLoading = Boolean(
     selectedEntry &&
       selectedEntry.entryType !== "note" &&
@@ -1173,7 +1192,7 @@ export function ColumnWorkbench({
                     </div>
                   )}
 
-                  {selectedEntry.entryType !== "note" && !selectedIsPdf && (
+                  {selectedEntry.entryType !== "note" && !selectedIsPdf && selectedEntry.visibility !== "public_source" && (
                     <button type="button" className="v5-btn"
                       title={readMode === "raw" ? "切换到排版阅读" : "查看源码"}
                       onClick={() => setReadMode((current) => current === "raw" ? "rich" : "raw")}>
@@ -1188,6 +1207,11 @@ export function ColumnWorkbench({
                     fullscreen={readerFullscreen}
                     onToggle={() => setReaderFullscreen((v) => !v)}
                   />
+                  {originUrl && (
+                    <a className="v5-btn" href={originUrl} target="_blank" rel="noreferrer" title="在新标签页打开原文">
+                      <ArrowUpRight size={13} aria-hidden="true" /> 查看原文
+                    </a>
+                  )}
                   {selectedEntry.entryType !== "note" && (
                     <>
                       <button
@@ -1262,7 +1286,9 @@ export function ColumnWorkbench({
               <div className={`v5-colwb-readercontent${showingRelated ? " has-related" : ""}`}>
                 <div
                   className={`v5-colwb-readerbody${
-                    selectedIsPdf && readMode === "pdf_embed" ? " pdf-full" : ""
+                    selectedIsPdf && readMode === "pdf_embed"
+                      ? " pdf-full"
+                      : readMode === "web_embed" ? " web-embed" : ""
                   }`}
                 >
                   {summaryText && !(selectedIsPdf && readMode === "pdf_embed") && (
@@ -1275,7 +1301,25 @@ export function ColumnWorkbench({
                     </div>
                   )}
 
-                  {isDetailLoading ? (
+                  {readMode === "web_embed" && webItemId ? (
+                    webOriginal === "ready" ? (
+                      <div className="v5-colwb-webembed">
+                        <iframe
+                          title={selectedEntry.title}
+                          src={webOriginalSrc}
+                          className="v5-colwb-pdf"
+                          sandbox=""
+                          referrerPolicy="no-referrer"
+                        />
+                        <p className="workspace-note">{WEB_ORIGINAL_HINT}</p>
+                      </div>
+                    ) : (
+                      <p className="workspace-note" style={{ textAlign: "center", padding: "36px 0" }}>
+                        {webOriginal === "loading" || webOriginal === "" ? "正在获取网页原件…"
+                          : "这份资料没有可用的网页原件（可能不是网页来源）。"}
+                      </p>
+                    )
+                  ) : isDetailLoading ? (
                     <p className="workspace-note" style={{ textAlign: "center", padding: "36px 0" }}>
                       正在加载完整正文内容…
                     </p>

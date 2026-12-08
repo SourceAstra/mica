@@ -1,8 +1,8 @@
-"""从本地 Mica 工作区数据库导出真实历史数据，生成 sim_taste_sleep_14d_4.py 可直接回放的 --dataset JSON。
+"""从本地 Mica 工作区数据库导出真实历史数据，生成 sim_taste_sleep_14d.py 可直接回放的 --dataset JSON。
 
 运行方式（在仓库根目录）：
-    python scripts/export_sim_dataset.py --workspace ~/.mica --days 30 --out real_dataset.json
-    python scripts/sim_taste_sleep_14d_4.py --dataset real_dataset.json
+    python scripts/export_sim_dataset.py --db /home/he/mica/.data/runtime.sqlite --days 30 --out scripts/eval_reports/real_dataset.json
+    python scripts/sim_taste_sleep_14d.py --dataset scripts/eval_reports/real_dataset.json
 """
 
 from __future__ import annotations
@@ -196,7 +196,7 @@ def export_dataset(
         if len(batches) < 5 or total_rated < 15:
             print("   ⚠️ 提示：当前有效评价天数或条数偏少，回放结果可能波动较大，建议积累满 7 天后再做最终评估。")
         print(f"\n下一步直接运行回放：")
-        print(f"   python scripts/sim_taste_sleep_14d_4.py --dataset {out_path}")
+        print(f"   python scripts/sim_taste_sleep_14d.py --dataset {out_path}")
     finally:
         conn.close()
 

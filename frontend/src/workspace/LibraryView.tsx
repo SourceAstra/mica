@@ -12,10 +12,13 @@ import {
   Search,
   ShieldCheck,
   Tag,
+  AppWindow,
+  BookOpen,
   Trash2,
   X,
 } from "lucide-react";
 import { api, date, message } from "./api";
+import { WebOriginalFrame } from "./webOriginal";
 import type {
   ColumnSubtopic,
   Item,
@@ -1335,6 +1338,9 @@ export function KnowledgeDetailView({
   const previousRevisionId = currentRevisionIndex < 0 ? undefined : data?.history[currentRevisionIndex + 1]?.revision_id;
   const onEvaluated = (evaluation: ReadingEvaluation) =>
     setData((current) => current && { ...current, evaluation });
+  const [webView, setWebView] = useState(true);
+  const sourceItemId = data?.entry.source_item_id || "";
+  const webEligible = Boolean(data && data.entry.visibility === "public_source" && sourceItemId);
 
   const load = () => {
     setError("");
@@ -1563,6 +1569,13 @@ export function KnowledgeDetailView({
                   关联文章{relatedDocs.length > 0 ? ` · 已选 ${relatedDocs.length}` : ""}
                 </button>
               )}
+              {webEligible && (
+                <button type="button" className="workspace-btn" aria-pressed={webView}
+                  onClick={() => setWebView((value) => !value)}>
+                  {webView ? <><BookOpen size={15} aria-hidden="true" /> 知识页</>
+                    : <><AppWindow size={15} aria-hidden="true" /> 网页原件</>}
+                </button>
+              )}
               <button type="button" className="workspace-btn" aria-controls={panelId} aria-expanded={sidePanel === "evidence"}
                 onClick={(event) => showPanel("evidence", event.currentTarget)}>
                 核验证据{verificationNotice && ` · ${verificationNotice}`}
@@ -1575,7 +1588,12 @@ export function KnowledgeDetailView({
             </div>
           </div>
           <article className="workspace-reading-panel">
-            <MarkdownView content={readingMarkdown} allowRemoteImages={data.entry.visibility === "public_source"} />
+            {webView && webEligible ? (
+              <WebOriginalFrame itemId={webEligible ? sourceItemId : ""} title={data.entry.title}
+                onUnavailable={() => setWebView(false)} />
+            ) : (
+              <MarkdownView content={readingMarkdown} allowRemoteImages={data.entry.visibility === "public_source"} />
+            )}
           </article>
           {sidePanel && (
             <aside id={panelId} ref={panelRef} tabIndex={-1} className="knowledge-assist settings-panel"

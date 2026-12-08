@@ -18,11 +18,11 @@ import {
 } from "./EvaluationBadge";
 import type { EvaluateResponse } from "./EvaluationBadge";
 import { LearningEvidence } from "./LearningEvidence";
-import { TechnicalReadingAction } from "./TechnicalReading";
+import { ReadingClaimSummary, TechnicalReadingAction } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
 import { KeepTopicsModal } from "./TopicTagsModal";
 import { formatPublishedDate, formatShortDayChip, publicationDateLabel } from "./discoveryDisplay";
-import { libraryLocation } from "./routes";
+import { libraryLocation, libraryTopicLabel, libraryTopicsTitle } from "./routes";
 import type { SignalCluster, UnifiedFeedbackVerdict } from "./types";
 
 const SIGNAL_TYPE_LABELS: Record<string, string> = {
@@ -53,6 +53,8 @@ export function SignalCard({
   const [busy, setBusy] = useState<"" | "keep" | "fb">("");
   const [verdict, setVerdict] = useState(signal.user_verdict);
   const [evalState, setEvalState] = useState(signal.evaluation ?? null);
+  const [readingClaim, setReadingClaim] = useState(signal.reading_claim ?? null);
+  useEffect(() => setReadingClaim(signal.reading_claim ?? null), [signal.reading_claim]);
   const [kept, setKept] = useState<{ itemId: string; pageId?: string } | null>(null);
   const [pickingTopics, setPickingTopics] = useState(false);
   const [localError, setLocalError] = useState("");
@@ -105,11 +107,12 @@ export function SignalCard({
   const isHighValue = activeVerdict === "high_value";
 
   const handleFeedback = async (next: UnifiedFeedbackVerdict) => {
-    if (busy || next === activeVerdict) return;
+    const claimId = readingClaim?.id ?? "";
+    if (busy || (next === activeVerdict && claimId === (evalState?.reading_claim_id ?? ""))) return;
     setBusy("fb");
     setLocalError("");
     try {
-      const res = await submitUnifiedFeedback("signal_cluster", signal.id, next);
+      const res = await submitUnifiedFeedback("signal_cluster", signal.id, next, undefined, undefined, claimId);
       setVerdict(normalizeUnifiedVerdict(res.verdict, res.evaluation));
       setEvalState(res.evaluation ?? null);
       if (next === "irrelevant" && onDismissed) {
@@ -211,7 +214,7 @@ export function SignalCard({
             </div>
           ) : (
             <div className="v5-swipe-bg-drop" style={{ width: "100%", height: "100%", justifyContent: "flex-end" }}>
-              {dragX <= -SWIPE_THRESHOLD ? "松手标记没兴趣并移出" : "左滑没兴趣"}
+              {dragX <= -SWIPE_THRESHOLD ? "松手标记没用并移出" : "左滑没用"}
               <Trash2 size={18} />
             </div>
           )}
@@ -282,8 +285,7 @@ export function SignalCard({
           </div>
         )}
 
-        <p className="v5-signal-body">{signal.core_claim || signal.summary}</p>
-        {signal.core_result && signal.core_result !== (signal.core_claim || signal.summary) && <p className="technical-reading-card-result"><strong>核心结果</strong>{signal.core_result}</p>}
+        <ReadingClaimSummary claim={readingClaim} fallback={signal.core_claim || signal.summary} result={signal.core_result} />
 
         {Boolean(signal.why_you) && (
           <div className="v5-signal-insights">
@@ -313,6 +315,7 @@ export function SignalCard({
                   title: member.title,
                 }))}
                 onEvaluated={handleEvaluated}
+                onClaimChanged={setReadingClaim}
               />
             )}
             {paper ? (
@@ -325,8 +328,8 @@ export function SignalCard({
                 onSaved={() => onKept("paper")}
               />
             ) : keptItemId ? (
-              <a className="v5-btn soft" href={kept?.pageId ? libraryLocation("knowledge", kept.pageId) : libraryLocation("materials", keptItemId)}>
-                <Check size={14} aria-hidden="true" /> 已收入智库
+              <a className="v5-btn soft v5-kept-topic" title={libraryTopicsTitle(signal.kept_topics)} href={kept?.pageId ? libraryLocation("knowledge", kept.pageId) : libraryLocation("materials", keptItemId)}>
+                <Check size={14} aria-hidden="true" /> {libraryTopicLabel(signal.kept_topics)}
               </a>
             ) : (
               <button type="button" className="v5-btn" disabled={busy !== ""} onClick={openKeep}>

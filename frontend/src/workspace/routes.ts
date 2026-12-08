@@ -100,6 +100,14 @@ export function libraryLocation(tab: LibraryTab, id?: string): string {
   return `#library/${tab}${id ? `/${encodeURIComponent(id)}` : ""}`;
 }
 
+export function libraryTopicLabel(topics?: string[]): string {
+  return topics?.[0] || "已收入智库";
+}
+
+export function libraryTopicsTitle(topics?: string[]): string | undefined {
+  return topics && topics.length > 1 ? topics.join("、") : undefined;
+}
+
 export function settingsLocation(tab: SettingsTab, subtab?: SettingsSubtab, app?: string): string {
   const path = `#settings/${tab}`;
   if (tab === "models" && subtab) {

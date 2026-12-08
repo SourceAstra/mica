@@ -8,7 +8,6 @@ import threading
 import time
 from typing import Any
 
-from mica.api.reading_reports import _fetch_web_text
 from mica.channels.control import ChannelController
 from mica.channels.intent import classify_intent
 from mica.channels.protocol import (
@@ -24,7 +23,6 @@ from mica.channels.protocol import (
     SignalCardView,
 )
 from mica.channels.store import ChannelStore
-from mica.knowledge.discovery_papers import DiscoveryPapers, has_pdf_attachment
 from mica.knowledge.reading_reports import ReadingSource
 from mica.knowledge.workspace import WorkspaceError, _now
 
@@ -48,12 +46,6 @@ _READING_WAIT_SECONDS = 180.0  # 等待别处持有的精读生成租约的上�
 _READING_POLL_SECONDS = 3.0  # 等待期间检查生成结果的间隔
 _PEER_SLOT_KEEP = 20  # 每个对端保留的编号槽位条数
 _HEADING_LINE_RE = re.compile(r"#{1,6}\s+\S")
-
-
-def _extract_pdf_sync(data: bytes) -> str:
-    from mica.api.workspace import _pdf_text_python
-
-    return _pdf_text_python(data)
 
 
 def _split_text(text: str, limit: int) -> list[str]:
@@ -185,27 +177,6 @@ class ChannelEngine:
                 return None
             hydrated = self.state.briefing._hydrate_clusters(db, [row])
             return hydrated[0] if hydrated else None
-
-    def _prepare_candidate_source_sync(self, candidate_id: str) -> ReadingSource:
-        existing = self.state.reading_sources.captured_candidate(candidate_id)
-        if existing and existing.coverage == "full_text":
-            return existing
-        candidate = self.state.reading_sources.candidate(candidate_id)
-        text = ""
-        original_hash = ""
-        try:
-            if has_pdf_attachment(candidate.url):
-                papers = DiscoveryPapers(self.state.workspace)
-                papers.download(candidate_id)
-                paper = papers.read_download(candidate_id)
-                original_hash = paper.source_hash
-                text = self.state.reading_sources.extracted_pdf_text(original_hash) or _extract_pdf_sync(paper.data)
-            else:
-                text = _fetch_web_text(candidate)
-        except Exception:
-            if not candidate.excerpt:
-                raise
-        return self.state.reading_sources.capture(candidate, text, original_hash=original_hash)
 
     @staticmethod
     def is_authorized(cfg: dict[str, Any], *, chat_type: str, peer_id: str) -> bool:
@@ -597,7 +568,7 @@ class ChannelEngine:
                 return
             inflight = key
 
-            source = self._prepare_candidate_source_sync(target_id)
+            source = self.state.reading_sources.prepare("candidate", target_id, upgrade_excerpt=True)
             if source.visibility != "public_source":
                 plugin.send_text(peer_id, "依据 P01 隐私红线，私有资料禁止通过外部 IM 生成与外发精读。")
                 return

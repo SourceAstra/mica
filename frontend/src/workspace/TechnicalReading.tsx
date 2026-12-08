@@ -12,6 +12,7 @@ import {
   Columns2,
   Cpu,
   PanelRight,
+  RefreshCw,
   ShieldCheck,
   Trash2,
   X,
@@ -36,9 +37,10 @@ import { MarkdownView } from "./MarkdownView";
 import { modelChoiceLabel } from "./modelPool";
 import { ReadingOriginalPane, useReadingOriginal } from "./ReadingOriginalPane";
 import type { OriginalView } from "./ReadingOriginalPane";
+import { ReadingReportEditor } from "./ReadingReportEditor";
 import { settingsLocation } from "./routes";
 import { KeepTopicsModal } from "./TopicTagsModal";
-import type { KnowledgeEntry, ReaderChatMessage, ReadingEvaluation, UnifiedFeedbackVerdict } from "./types";
+import type { KnowledgeEntry, ReaderChatMessage, ReadingCardClaim, ReadingEvaluation, UnifiedFeedbackVerdict } from "./types";
 import { useReaderChat } from "./useReaderChat";
 import "./technicalReading.css";
 
@@ -56,6 +58,7 @@ type ReadingAttachment = {
   downloaded: boolean;
   pdf_url: string;
   download_url: string;
+  html_url?: string;
   item_id?: string | null;
 };
 
@@ -65,29 +68,8 @@ type ReadingReportView = {
   language: string;
   saved_language?: string | null;
   markdown?: string;
-  report: null | { id?: string; model_uid?: string; created_at?: string };
+  report: null | { id?: string; model_uid?: string; created_at?: string; edited_at?: string };
 };
-
-export type GeminiPromptTemplate = Partial<{
-  web_opening: string;
-  pdf_opening: string;
-  language_use: string;
-  language_follow_source: string;
-  terms_rule: string;
-  evidence: string;
-  format_spec: string;
-  meta_header: string;
-  sections: string;
-  source_url_line: string;
-  verdict_opening: string;
-  verdict_profile_header: string;
-  verdict_topic_label: string;
-  verdict_preferred_label: string;
-  verdict_suppressed_label: string;
-  verdict_prefer_rules_label: string;
-  verdict_suppress_rules_label: string;
-  verdict_ask: string;
-}>;
 
 export type ReadingWorkspaceResponse = {
   target_type: TargetType;
@@ -102,12 +84,22 @@ export type ReadingWorkspaceResponse = {
   source: null | { id: string; title: string; url: string; coverage: "full_text" | "excerpt" | "none" };
   passages: ReadingPassage[];
   report: ReadingReportView;
+  reading_claim?: ReadingCardClaim | null;
   external_revision: string | null;
   external_report: ExternalReadingReport | null;
-  gemini_prompt?: GeminiPromptTemplate;
+  handoff_prompt: string;
   evaluation?: ReadingEvaluation | null;
   kept_item_id?: string | null;
   source_id?: string | null;
+};
+
+const POSITIVE_REASON_LABELS = [
+  ["useful_method", "方法可复用"], ["primary_evidence", "有一手证据"], ["credible_comparison", "有可信对照"],
+];
+const REASON_LABELS: Partial<Record<UnifiedFeedbackVerdict, string[][]>> = {
+  high_value: POSITIVE_REASON_LABELS, useful: POSITIVE_REASON_LABELS,
+  too_shallow: [["missing_metrics", "缺实测"], ["missing_tradeoffs", "缺权衡"], ["missing_boundaries", "缺适用边界"]],
+  irrelevant: [["off_topic", "方向不相关"]],
 };
 
 export function ReadingEvaluationBar({
@@ -115,6 +107,7 @@ export function ReadingEvaluationBar({
   targetId,
   visibility,
   evaluation,
+  readingClaimId,
   title,
   domain,
   keptItemId,
@@ -131,6 +124,7 @@ export function ReadingEvaluationBar({
   targetId: string;
   visibility: "public_source" | "local_only";
   evaluation: ReadingEvaluation | null;
+  readingClaimId?: string;
   title: string;
   domain?: string;
   keptItemId?: string | null;
@@ -143,7 +137,11 @@ export function ReadingEvaluationBar({
   onForceClose?: () => void;
   onKept?: (itemId: string) => void;
 }) {
-  const [reason, setReason] = useState(evaluation?.reason || "");
+  const sameReading = readingClaimId === undefined || readingClaimId === (evaluation?.reading_claim_id ?? "");
+  const savedReason = sameReading ? evaluation?.reason || "" : "";
+  const savedReasonCode = sameReading ? evaluation?.reason_code || "" : "";
+  const [reason, setReason] = useState(savedReason);
+  const [reasonCode, setReasonCode] = useState(savedReasonCode);
   const [busy, setBusy] = useState(false);
   const [pickingTopics, setPickingTopics] = useState(false);
   const [verifyBusy, setVerifyBusy] = useState(false);
@@ -159,8 +157,9 @@ export function ReadingEvaluationBar({
   }, [targetType, targetId]);
 
   useEffect(() => {
-    setReason(evaluation?.reason || "");
-  }, [evaluation?.reason]);
+    setReason(savedReason);
+    setReasonCode(savedReasonCode);
+  }, [targetId, readingClaimId, savedReason, savedReasonCode]);
 
   useEffect(() => {
     setLocalKeptId(keptItemId ?? null);
@@ -193,14 +192,15 @@ export function ReadingEvaluationBar({
 
   const effectiveKeptId = keptItemId || localKeptId;
   const currentVerdict = normalizeUnifiedVerdict(null, evaluation);
-  const reasonDirty = Boolean(currentVerdict) && reason.trim() !== (evaluation?.reason || "").trim();
+  const reasonOptions = visibility === "public_source" && currentVerdict ? REASON_LABELS[currentVerdict] ?? [] : [];
+  const reasonDirty = Boolean(currentVerdict) && (reason.trim() !== savedReason.trim() || reasonCode !== savedReasonCode);
 
   const handleRate = async (verdict: UnifiedFeedbackVerdict) => {
-    if (busy || verdict === currentVerdict) return;
+    if (busy || (verdict === currentVerdict && sameReading && !reasonDirty)) return;
     setBusy(true);
     setError("");
     try {
-      const res = await submitUnifiedFeedback(targetType, targetId, verdict, reason);
+      const res = await submitUnifiedFeedback(targetType, targetId, verdict, reason, verdict === currentVerdict ? reasonCode : "", readingClaimId);
       setEffectMsg(res.effect || "");
       onEvaluated(res);
     } catch (e) {
@@ -314,12 +314,19 @@ export function ReadingEvaluationBar({
           </div>
 
           <form className="tr-eval-reason-row" onSubmit={handleReasonSubmit}>
+            {reasonOptions.length > 0 && (
+              <select className="tr-eval-reason-input tr-eval-reason-tag" aria-label="睡梦公开理由标签"
+                value={reasonCode} disabled={busy} onChange={(event) => setReasonCode(event.currentTarget.value)}>
+                <option value="">公开理由标签（可选）</option>
+                {reasonOptions.map(([code, label]) => <option key={code} value={code}>{label}</option>)}
+              </select>
+            )}
             <input
               type="text"
               className="tr-eval-reason-input"
               value={reason}
               onChange={(e) => setReason(e.target.value)}
-              placeholder="可选：简短理由（如 实测详实 / 概念科普太浅）"
+              placeholder="本地备注（可选）"
               disabled={busy}
               aria-label="评价理由"
             />
@@ -356,7 +363,7 @@ export function ReadingEvaluationBar({
             ) : null
           )}
           {showNoValueHint && (
-            <span className="tr-eval-hint">已标记为无价值</span>
+            <span className="tr-eval-hint">已标记为没用</span>
           )}
           {showVerifyAction && (
             knowledgeMeta?.isL3 ? (
@@ -433,10 +440,20 @@ type Target = {
   modelUid?: string;
   onSavedNote?: () => void;
   onEvaluated?: (res: EvaluateResponse) => void;
+  onClaimChanged?: (claim: ReadingCardClaim | null) => void;
 };
 
 type ReadingArticle = { id: string; title: string };
 type ReadingMode = "choose" | "gemini" | "internal";
+type EditableReport = { kind: "internal" | "external"; revision: string; version: string; markdown: string };
+
+function editableReport(ws: ReadingWorkspaceResponse | null, kind: EditableReport["kind"]): EditableReport | null {
+  const external = kind === "external";
+  const revision = external ? ws?.external_revision : ws?.source?.id;
+  const version = external ? ws?.external_report?.updated_at : ws?.report.report?.id;
+  const markdown = external ? ws?.external_report?.markdown : ws?.report.markdown;
+  return revision && version && markdown ? { kind, revision, version, markdown } : null;
+}
 
 function originalLink(ws: ReadingWorkspaceResponse | null) {
   if (ws?.attachment.pdf_url) return ws.attachment.pdf_url;
@@ -520,6 +537,7 @@ function TechnicalReadingWorkbench({
   onArticleChange,
   onSavedNote,
   onEvaluated,
+  onClaimChanged,
   onKept,
   onClose,
 }: {
@@ -530,6 +548,7 @@ function TechnicalReadingWorkbench({
   onArticleChange?: (id: string) => void;
   onSavedNote?: () => void;
   onEvaluated?: (res: EvaluateResponse) => void;
+  onClaimChanged?: Target["onClaimChanged"];
   onKept?: (itemId: string) => void;
   onClose: () => void;
 }) {
@@ -543,6 +562,7 @@ function TechnicalReadingWorkbench({
   const [reportModel, setReportModel] = useState("");
   const [reportLanguage, setReportLanguage] = useState("");
   const [reportCreatedAt, setReportCreatedAt] = useState("");
+  const [editingReport, setEditingReport] = useState<EditableReport | null>(null);
   const [streaming, setStreaming] = useState(false);
 
   const [layoutMode, setLayoutMode] = useState<"split" | "focus">("split");
@@ -625,7 +645,7 @@ function TechnicalReadingWorkbench({
         current.external_revision === editedExternalRevision.current && next.external_revision === current.external_revision
         ? current.external_report : next.external_report,
     });
-    const hasOriginal = Boolean(next.attachment.pdf_url);
+    const hasOriginal = Boolean(next.attachment.pdf_url || next.attachment.html_url);
     if (!hasOriginal) {
       setLeftMode("text");
     } else if (!hadOriginalRef.current) {
@@ -633,7 +653,8 @@ function TechnicalReadingWorkbench({
     }
     hadOriginalRef.current = hasOriginal;
     applyReport(next.report);
-  }, [applyReport]);
+    onClaimChanged?.(next.reading_claim ?? null);
+  }, [applyReport, onClaimChanged]);
 
   const source = useReadingOriginal(base, ws, applyWorkspace,
     !loading && mode === "internal" && ws?.report.status === "not_generated" && !savedMode(ws));
@@ -836,6 +857,9 @@ function TechnicalReadingWorkbench({
   const normalizedVisibility: "public_source" | "local_only" =
     ws?.visibility === "local_only" ? "local_only" : "public_source";
   const showEvaluation = Boolean(ws && !loading && (targetType === "candidate" || readingModeOpened.current));
+  const claim = ws?.reading_claim;
+  const visibleReportKey = mode === "gemini" ? ws?.external_report?.updated_at : mode === "internal" ? ws?.report.report?.id : null;
+  const observedClaim = claim?.coverage === "short" || (visibleReportKey && claim?.report_key === visibleReportKey) ? claim : null;
   const mustEvaluateBeforeClose = showEvaluation && ws?.evaluation == null;
 
   const showSource = () => {
@@ -847,9 +871,36 @@ function TechnicalReadingWorkbench({
     });
   };
 
-  const canStart = Boolean(ws && models.length && !source.needsDownload && !source.busy && !chatStreaming &&
+  const canStart = Boolean(ws && models.length && !editingReport && !source.needsDownload && !source.busy && !chatStreaming &&
     (ws.passages.length || ws.attachment.downloaded));
   const canAsk = canStart && Boolean(ws?.passages.length) && !streaming;
+
+  function beginReportEdit(kind: EditableReport["kind"]) {
+    if (source.busy || streaming || chatStreaming || noteBusy) return;
+    setNotice("");
+    setEditingReport(editableReport(ws, kind));
+    setMobileTab("ai");
+  }
+
+  const currentEdit = editingReport && editableReport(ws, editingReport.kind);
+  const editor = editingReport && (
+    <ReadingReportEditor initialMarkdown={editingReport.markdown}
+      revision={currentEdit && currentEdit.version === editingReport.version && currentEdit.revision === editingReport.revision
+        ? currentEdit.revision : null}
+      onCancel={() => setEditingReport(null)}
+      onSave={async (content, revision) => {
+        const { kind, version } = editingReport;
+        const next = await api<ReadingWorkspaceResponse>(`${base}/report`, {
+          method: "PATCH",
+          body: JSON.stringify({ kind, revision, version, markdown: content }),
+        });
+        editedExternalRevision.current = null;
+        applyWorkspace(next);
+        setSavedNotes((current) => ({ ...current, [kind === "external" ? "gemini" : "internal"]: false }));
+        setEditingReport(null);
+        setNotice("已保存编辑。");
+      }} />
+  );
 
   const requestClose = useCallback(() => {
     if (mustEvaluateBeforeClose && !evalApiFailed) {
@@ -899,11 +950,13 @@ function TechnicalReadingWorkbench({
           attachment={ws.attachment}
           onOpenSource={showSource}
           privateSource={ws.visibility !== "public_source"}
-          language={ws.report.language}
-          promptTemplate={ws.gemini_prompt}
-          onReportChange={(external_report, revision) => {
+          prompt={ws.handoff_prompt}
+          onEdit={() => beginReportEdit("external")}
+          editor={editor}
+          onReportChange={(external_report, revision, reading_claim) => {
             editedExternalRevision.current = revision;
-            setWs((current) => current && current.external_revision === revision ? { ...current, external_report } : current);
+            setWs((current) => current && current.external_revision === revision ? { ...current, external_report, reading_claim } : current);
+            onClaimChanged?.(reading_claim ?? null);
             setSavedNotes((current) => ({ ...current, gemini: false }));
             setError("");
             setNotice("");
@@ -955,7 +1008,7 @@ function TechnicalReadingWorkbench({
                 type="button"
                 className="v5-btn soft"
                 aria-label={savedNotes.internal ? "已存笔记" : "存为笔记"}
-                disabled={!ws.prepared || !markdown.trim() || streaming || noteBusy || savedNotes.internal}
+                disabled={!ws.prepared || !markdown.trim() || streaming || Boolean(editingReport) || noteBusy || savedNotes.internal}
                 onClick={() => void saveReadingNote("internal")}
               >
                 {savedNotes.internal ? <Check size={13} aria-hidden="true" /> : <BookmarkPlus size={13} aria-hidden="true" />}
@@ -995,12 +1048,13 @@ function TechnicalReadingWorkbench({
               targetId={targetId}
               visibility={normalizedVisibility}
               evaluation={ws.evaluation ?? null}
+              readingClaimId={targetType === "candidate" ? observedClaim?.id ?? "" : undefined}
               title={ws.title}
               domain={ws.domain}
               keptItemId={ws.kept_item_id}
               sourceId={ws.source_id}
               highlightRequired={pendingCloseForEval && ws.evaluation == null}
-              requiredHint="请先评价后再关闭（质量差可直接点「👎 无价值」，无需填写伴读结果）"
+              requiredHint="请先评价后再关闭（质量差可直接点「👎 没用」，无需填写伴读结果）"
               onEvaluated={handleEvaluationSaved}
               onEvaluateError={() => setEvalApiFailed(true)}
               onForceClose={evalApiFailed ? onClose : undefined}
@@ -1054,7 +1108,7 @@ function TechnicalReadingWorkbench({
         ) : (
           <div className={`tr-body ${layoutMode} mobile-${mobileTab}`}>
             <ReadingOriginalPane ws={ws} source={source} sourceUrl={sourceUrl} view={leftMode} setView={setLeftMode}
-              activePassageId={activePassageId} locked={streaming || chatStreaming} paneRef={sourcePaneRef} />
+              activePassageId={activePassageId} locked={streaming || chatStreaming || Boolean(editingReport)} paneRef={sourcePaneRef} />
             {!showGemini && !showInternal ? (
               <section className="tr-pane tr-ai-pane" aria-label="AI 伴读">
                 <div className="tr-ai-scroll">
@@ -1141,7 +1195,7 @@ function TechnicalReadingWorkbench({
                     </div>
                   )}
 
-                  {markdown && (
+                  {editor ?? (markdown && (
                     <div className="tr-ai-report">
                       <MarkdownView
                         content={markdown}
@@ -1153,10 +1207,22 @@ function TechnicalReadingWorkbench({
                           已保存 · {reportModel || "默认模型"} · {new Date(reportCreatedAt).toLocaleString("zh-CN")}
                           {reportLanguage && reportLanguage !== ws.report.language
                             ? ` · 报告语言 ${reportLanguage === "source" ? "原文语言" : reportLanguage}` : ""}
+                          {ws.report.report?.edited_at && " · 已编辑"}
+                          <button type="button" className="tr-clear-btn" disabled={Boolean(source.busy) || chatStreaming || noteBusy}
+                            onClick={() => beginReportEdit("internal")}>编辑伴读结果</button>
+                          <button
+                            type="button"
+                            className="tr-clear-btn"
+                            disabled={!canStart}
+                            title="忽略缓存，按当前提示词与文档类型重新生成伴读"
+                            onClick={() => void startReadingStream(true)}
+                          >
+                            <RefreshCw size={12} aria-hidden="true" /> 重新伴读
+                          </button>
                         </footer>
                       )}
                     </div>
-                  )}
+                  ))}
 
                   {(chatMessages.length > 0 || chatStreaming) && (
                     <section className="tr-followup-list" aria-label="追问记录">
@@ -1272,7 +1338,7 @@ function TechnicalReadingWorkbench({
 }
 
 export function TechnicalReadingAction({
-  targetType, targetId, modelUid, onSavedNote, onEvaluated, articles, onKept, className = "v5-btn soft", label = "AI 伴读",
+  targetType, targetId, modelUid, onSavedNote, onEvaluated, onClaimChanged, articles, onKept, className = "v5-btn soft", label = "AI 伴读",
 }: Target & {
   articles?: ReadingArticle[];
   onKept?: (itemId: string) => void;
@@ -1306,11 +1372,49 @@ export function TechnicalReadingAction({
             onArticleChange={setActiveId}
             onSavedNote={onSavedNote}
             onEvaluated={activeId === targetId ? onEvaluated : undefined}
+            onClaimChanged={activeId === targetId ? onClaimChanged : undefined}
             onKept={onKept}
             onClose={close}
           />,
           document.querySelector(".workspace-app") || document.body,
         )}
+    </>
+  );
+}
+
+const CLAIM_COVERAGE: Record<ReadingCardClaim["coverage"], string> = {
+  short: "基于来源短摘",
+  excerpt: "伴读 · 仅摘要",
+  sampled: "伴读 · 正文抽样",
+  full_text: "伴读 · 全文",
+  unknown: "伴读 · 范围未记录",
+  external: "外部伴读",
+};
+
+export function ReadingClaimSummary({ claim, fallback, result, language }: {
+  claim?: ReadingCardClaim | null;
+  fallback: string;
+  result?: string;
+  language?: string;
+}) {
+  if (claim?.text) return (
+    <div className="v5-signal-body">
+      <div className="tr-card-claim-header">
+        <strong>核心观点</strong>
+        <span className="v5-badge neutral">{CLAIM_COVERAGE[claim.coverage]}</span>
+      </div>
+      <MarkdownView content={claim.markdown || claim.text} compact allowRemoteImages={false} />
+    </div>
+  );
+  return (
+    <>
+      <p className="v5-signal-body">
+        <span className="v5-badge neutral">{claim ? CLAIM_COVERAGE[claim.coverage] : "基于来源短摘"}</span>{" "}
+        <span lang={language}>{fallback}</span>
+      </p>
+      {result && result !== fallback && (
+        <p className="technical-reading-card-result" lang={language}><strong>核心结果</strong>{result}</p>
+      )}
     </>
   );
 }

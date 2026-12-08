@@ -1,11 +1,12 @@
 """公开候选逐条补摘：与发现任务共用租约、采集预算和安全 HTTPS 边界。"""
 from datetime import datetime, timedelta
 
+from . import web_capture
 from .budgets import reserve_feed
 from .discovery_limits import JOB_LEASE, backoff_minutes, stage_limits
-from .intelligence import SCREENING_FILTERED_SQL
-from .source_excerpt import candidate_page_excerpt
-from .sources import _https_get
+from .intelligence import SCREENING_PENDING_SQL
+from .intelligence_feed import candidate_visibility_sql
+from .source_excerpt import clip_excerpt
 from .workspace import WorkspaceError, _now
 
 
@@ -20,7 +21,7 @@ class CandidateExcerpts:
                 attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT,
                 last_attempt_at TEXT, error TEXT, exhausted INTEGER NOT NULL DEFAULT 0)""")
 
-    def supplement(self, token, limit=None, *, stage=None):
+    def supplement(self, token, limit=None, *, stage=None, cutoff=None, profile_revision=None):
         stage = stage_limits("screening", stage)
         limit = stage["excerpt_limit"] if limit is None else limit
         counts = {"supplemented": 0, "failed": 0}
@@ -37,10 +38,13 @@ class CandidateExcerpts:
                     FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id
                     LEFT JOIN discovery_excerpt_attempts a ON a.candidate_id=c.id
                     LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
-                    WHERE NOT {SCREENING_FILTERED_SQL} AND c.excerpt='' AND s.status<>'paused' AND COALESCE(a.attempts,0)<?
-                      AND (a.next_attempt_at IS NULL OR a.next_attempt_at<=?)
-                      AND EXISTS(SELECT 1 FROM discovery_jobs WHERE stage='screening' AND token=? AND lease_until>?)
-                    ORDER BY COALESCE(a.attempts,0),c.seen_at,c.id LIMIT 1""", (stage["excerpt_attempts"], now, token, now)).fetchone()
+                    WHERE {SCREENING_PENDING_SQL} AND c.excerpt='' AND s.status<>'paused' AND COALESCE(a.attempts,0)<:attempts
+                      AND c.seen_at<=:cutoff AND (a.next_attempt_at IS NULL OR a.next_attempt_at<=:now)
+                      {candidate_visibility_sql(db)}
+                      AND EXISTS(SELECT 1 FROM discovery_jobs WHERE stage='screening' AND token=:token AND lease_until>:now)
+                    ORDER BY COALESCE(a.attempts,0),c.seen_at,c.id LIMIT 1""",
+                    {"profile_revision": profile_revision, "attempts": stage["excerpt_attempts"],
+                     "cutoff": cutoff or now, "now": now, "token": token}).fetchone()
                 if row is None:
                     break
                 day = now[:10]
@@ -58,16 +62,7 @@ class CandidateExcerpts:
                     error=NULL,exhausted=excluded.exhausted""", (row['id'], attempts, retry, now, int(attempts >= stage["excerpt_attempts"])))
             error, excerpt = None, ''
             try:
-                body, final_url = _https_get(
-                    row["url"], "text/html, text/plain, application/xhtml+xml",
-                    deadline_seconds=stage["excerpt_timeout_seconds"], check_dns=True,
-                )
-                if body.startswith(b'%PDF-') or b'\x00' in body[:2048]:
-                    raise WorkspaceError('公开页面不是受支持的 HTML/纯文本，未生成摘要', 422)
-                try:
-                    excerpt = candidate_page_excerpt(body.decode('utf-8', errors='replace'), row['title'], row['url'], final_url)
-                except ValueError as exc:
-                    raise WorkspaceError(str(exc), 422) from exc
+                excerpt = clip_excerpt(web_capture.capture(row["url"], title=row["title"], budget=stage["excerpt_timeout_seconds"]))
                 if not excerpt.strip():
                     raise WorkspaceError('公开页面没有可用于摘要的正文短摘', 422)
             except Exception as exc:

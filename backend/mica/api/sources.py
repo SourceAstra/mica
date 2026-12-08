@@ -7,6 +7,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from mica.api import Route
+from mica.api.reading_reports import attach_card_claims
 from pathlib import Path
 
 from mica.knowledge.catalog import list_catalog_domains, match_workspace_catalog
@@ -67,7 +68,7 @@ async def discovery_candidates(request: Request) -> JSONResponse:
         offset = int(filters.get("offset", "0"))
     except ValueError as exc:
         raise WorkspaceError("分页位置无效", 400) from exc
-    return JSONResponse(await run_in_threadpool(
+    data = await run_in_threadpool(
         request.app.state.discovery.candidates,
         status=filters.get("status", "current"),
         domain=filters.get("domain", ""),
@@ -76,7 +77,10 @@ async def discovery_candidates(request: Request) -> JSONResponse:
         date_range=filters.get("range", ""),
         query=filters.get("q", ""),
         offset=_offset(offset),
-    ))
+        unrated_only=filters.get("unrated_only") == "1",
+    )
+    await run_in_threadpool(attach_card_claims, request.app.state, data["candidates"])
+    return JSONResponse(data)
 
 
 async def discovery_paper_pdf(request: Request) -> Response:

@@ -142,6 +142,14 @@
 
 .radar-stream-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 14px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--v5-line); background: var(--v5-surface); }
 
+.v5-domain-filter { position: relative; flex: 1; min-width: 0; display: flex; }
+
+.v5-domain-pop { position: absolute; top: calc(100% + 6px); left: 0; z-index: 35; display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: max-content; min-width: 208px; max-width: min(60vw, 420px); max-height: 300px; overflow: hidden auto; scrollbar-width: none; padding: 10px; border: 1px solid var(--v5-line); border-radius: 12px; background: var(--v5-surface); box-shadow: var(--v5-shadow); animation: v5-pop-in 0.14s ease; }
+
+.v5-domain-pop::-webkit-scrollbar { display: none; }
+
+@keyframes v5-pop-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+
 .radar-stream-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex: 0 1 auto; justify-content: flex-end; }
 
 .radar-stream-search { display: flex; align-items: center; gap: 2px; flex: 1 1 180px; max-width: 260px; min-width: 0px; border: 1px solid var(--v5-line); border-radius: 8px; background: var(--v5-field); padding-inline: 8px 4px; }
@@ -186,6 +194,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .radar-spin { animation: none; }
+  .v5-domain-pop { animation: none; }
 }
 
 @keyframes radar-spin { 
