@@ -2,6 +2,7 @@
 
 import asyncio
 import platform
+import re
 import sys
 
 from starlette.concurrency import run_in_threadpool
@@ -51,8 +52,8 @@ RELEASE_NOTES = {
                 "**网页收藏即原件**：网页快照内嵌原文页，全文 / 摘录分级",
                 "**伴读提示词内置**：用户原文逐字进内置层，前端零提示词",
                 "**睡梦协议重写**：回执只认规则，按证据判重",
-                "**发现页升级**：待筛 / 精选计数、负评统一「没用」、优先未评价、摘要通栏、已收入显智库专题名",
-                "**评测产物归拢**：统一写入 scripts/eval_reports/",
+                "**发现页升级**：待筛 / 精选计数、「没兴趣改」为「没用」、优先未评价、显示伴读核心观点、已收入显智库专题名",
+                "**验收修复一轮**：RSS 实质更新与采集限额、初筛恢复与复筛幂等、移除「太浅」连带扣分、简报滚动窗口与误合并、伴读证据交接、睡梦部分重试",
             ],
         },
     ],
@@ -67,16 +68,12 @@ _UPDATE_TTL_SECONDS = 3600.0
 
 
 def _version_tuple(text: str) -> tuple[int, ...]:
-    cleaned = text.strip().lstrip("vV")
-    parts: list[int] = []
-    for chunk in cleaned.split(".")[:4]:
-        digits = "".join(ch for ch in chunk if ch.isdigit())
-        parts.append(int(digits) if digits else 0)
-    return tuple(parts)
+    match = re.fullmatch(r"[vV]?(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})", text)
+    return tuple(map(int, match.groups())) if match else ()
 
 
 def _check_github_release() -> dict[str, object]:
-    """检查更新：优先 Gitee 版本清单（国内直连快），不可达再降级 GitHub API。"""
+    """镜像有更新时直接返回，否则向 GitHub 核对。"""
     import httpx
 
     err_gitee = ""
@@ -88,16 +85,18 @@ def _check_github_release() -> dict[str, object]:
         if resp.status_code == 200:
             data = resp.json()
             tag = str(data.get("version") or "").strip()
-            if tag:
+            if (version := _version_tuple(tag)) > _version_tuple(__version__):
                 latest = tag.lstrip("vV")
                 return {
                     "state": "ok",
                     "latest": latest,
-                    "has_update": _version_tuple(latest) > _version_tuple(__version__),
-                    "release_url": str(data.get("download_url") or GITEE_RELEASES_PAGE),
+                    "has_update": True,
+                    "release_url": GITEE_RELEASES_PAGE,
                     "source": "gitee",
                 }
-        err_gitee = f"HTTP {resp.status_code}"
+            err_gitee = f"镜像版本 {tag} 未发现更新" if version else "镜像清单版本无效"
+        else:
+            err_gitee = f"镜像返回 HTTP {resp.status_code}"
     except Exception as exc:
         err_gitee = f"{type(exc).__name__}: {exc}"
 
@@ -107,15 +106,15 @@ def _check_github_release() -> dict[str, object]:
         if resp.status_code != 200:
             return {
                 "state": "unavailable",
-                "reason": f"GitHub 返回 {resp.status_code}（仓库未公开或网络不可达）",
+                "reason": f"GitHub 返回 {resp.status_code}（Gitee：{err_gitee}）",
             }
         tag = str(resp.json().get("tag_name") or "").strip()
-        if not tag:
-            return {"state": "unavailable", "reason": "GitHub 响应缺少 tag_name"}
+        if not _version_tuple(tag):
+            return {"state": "unavailable", "reason": f"GitHub 发行版本无效（Gitee：{err_gitee}）"}
     except Exception as exc:  # 网络超时/代理失败：如实报告两条链路的失败原因
         return {
             "state": "unavailable",
-            "reason": f"网络不可达：{type(exc).__name__}（Gitee 直连失败：{err_gitee or '未到达'}）",
+            "reason": f"GitHub 核对失败：{type(exc).__name__}（Gitee：{err_gitee}）",
         }
 
     latest = tag.lstrip("vV")

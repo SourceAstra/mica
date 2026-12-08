@@ -114,6 +114,16 @@ def _html_original_url(target_type: str, target_id: str, revision: str) -> str:
     return f"/api/v1/reader/{target_type}/{target_id}/original.html?{urlencode({'revision': revision})}"
 
 
+def _reading_claim(state: Any, db: Any, target_type: str, target_id: str, *, observed_id: str = "") -> dict[str, Any] | None:
+    identity = state.usage.resolve_article_identity(target_type, target_id, connection=db)
+    candidate_id = identity["candidate_id"]
+    if identity["visibility"] != "public_source" or not candidate_id:
+        return None
+    if target_type in ("item", "knowledge_page"):
+        return state.reading_sources.item_card_claim(db, target_type, target_id, candidate_id, observed_id=observed_id)
+    return state.reading_sources.card_claim(db, candidate_id, observed_id=observed_id)
+
+
 def _workspace_state(state: Any, target_type: str, target_id: str) -> tuple[dict[str, Any], str]:
     """只读组装伴读工作台状态（0 Token），含附件检测、原文段落与已有缓存报告。"""
     settings = state.settings.get_output_language()
@@ -159,7 +169,7 @@ def _workspace_state(state: Any, target_type: str, target_id: str) -> tuple[dict
         pdf_url = ""
         download_url = ""
         if is_pdf and downloaded:
-            pdf_url = _pdf_original_url(target_type, target_id, external["external_revision"])
+            pdf_url = _pdf_original_url(target_type, target_id, f"original:{source_hash}")
             download_url = f"/api/v1/discovery/papers/{target_id}/pdf"
         captured = state.reading_sources.captured_candidate(target_id)
         if captured is not None:
@@ -226,6 +236,7 @@ def _workspace_state(state: Any, target_type: str, target_id: str) -> tuple[dict
         item_meta = json.loads(item_row["metadata"])
         if not domain:
             domain = item_meta.get("domain") or ""
+        reading_claim = _reading_claim(state, db, target_type, target_id) if source.visibility == "public_source" else None
     external = state.reading_sources.external_report(target_type, target_id)
     revision = external["external_revision"]
     doc_kind = reading_doc_kind(external_revision=revision)
@@ -255,6 +266,7 @@ def _workspace_state(state: Any, target_type: str, target_id: str) -> tuple[dict
         "source": report_view["source"],
         "passages": passages,
         "report": report_view,
+        "reading_claim": reading_claim,
         **external,
     }, doc_kind
 
@@ -463,13 +475,12 @@ async def evaluate_reading(request: Request) -> JSONResponse:
 
     def _rate() -> dict[str, Any]:
         observed_id = _field(body, "reading_claim_id")
-        concepts = _cached_report_concepts(state, target_type, target_id) if "reading_claim_id" not in body else None
+        concepts = (_cached_report_concepts(state, target_type, target_id)
+                    if target_type in ("item", "knowledge_page") or "reading_claim_id" not in body else None)
         with state.workspace.connection(write=True) as db:
             observed = None
             if observed_id:
-                identity = state.usage.resolve_article_identity(target_type, target_id, connection=db)
-                if identity["visibility"] == "public_source" and identity["candidate_id"]:
-                    observed = state.reading_sources.card_claim(db, identity["candidate_id"], observed_id=observed_id)
+                observed = _reading_claim(state, db, target_type, target_id, observed_id=observed_id)
                 if not observed or observed["id"] != observed_id:
                     raise WorkspaceError("快读论点已更新，请刷新后重新评价", 409)
             result = state.taste.rate_article(

@@ -24,7 +24,7 @@ from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json,
 
 HALF_LIFE_DAYS = 30.0
 DECAY_LAMBDA = math.log(2.0) / HALF_LIFE_DAYS
-TASTE_PROJECTION_VERSION = 5
+TASTE_PROJECTION_VERSION = 6
 KNOWN_FEEDBACK_REVISION_SOURCE = "known_feedback"
 # 方向 topic 的唯一基线亲和度：从未评价、评过又撤销、改评后三个状态共用同一默认值。
 DIRECTION_TOPIC_BASELINE_AFFINITY = 0.55
@@ -161,7 +161,7 @@ _VERDICT_WEIGHTS: dict[str, dict[str, Any]] = {
         "aff": 0.0, "depth": 0.0, "known_inc": 0, "streak_aff": False,
     },
     "too_shallow": {
-        "c_pos": 0.0, "c_neg": 0.0, "t_pos": 0.0, "t_neg": 0.4,
+        "c_pos": 0.0, "c_neg": 0.0, "t_pos": 0.0, "t_neg": 0.0,
         "aff": 0.0, "depth": 0.5, "known_inc": 0, "streak_aff": False,
     },
     "insufficient": {

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
@@ -483,7 +484,8 @@ def _extract_env_name(raw: str) -> str:
 
 
 
-def _build_http_client(timeout: float, *, target_url: str = "", allow_proxy: bool = True) -> httpx.Client:
+def _build_http_client(timeout: float, *, target_url: str = "", allow_proxy: bool = True,
+                       client_type: Any = httpx.Client) -> Any:
     """统一构造安全客户端：禁止跟随重定向，仅在允许代理且非环回地址时透传 HTTP(S) 代理。"""
     host = (urlsplit(target_url).hostname or "").lower() if target_url else ""
     proxy: str | None = None
@@ -493,12 +495,42 @@ def _build_http_client(timeout: float, *, target_url: str = "", allow_proxy: boo
             if raw.startswith(("http://", "https://")):
                 proxy = raw
                 break
-    return httpx.Client(
+    return client_type(
         proxy=proxy,
         trust_env=False,
         timeout=float(timeout),
         follow_redirects=False,
     )
+
+
+def _post_before_deadline(url: str, endpoint: str, headers: dict[str, str],
+                          payload: dict[str, Any], deadline: float) -> httpx.Response:
+    async def post() -> httpx.Response:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        async with asyncio.timeout(remaining):
+            async with _build_http_client(remaining, target_url=url, client_type=httpx.AsyncClient) as client:
+                return await client.post(endpoint, headers=headers, json=payload)
+
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(post())
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        raise WorkspaceError("睡梦复盘已达整次请求截止时间", 504) from exc
+    finally:
+        loop.close()
+
+
+def _reject_truncated_reply(data: Any) -> None:
+    if not isinstance(data, dict):
+        return
+    choice = (data.get("choices") or [{}])[0]
+    delta = data.get("delta")
+    reasons = (choice.get("finish_reason") if isinstance(choice, dict) else None, data.get("stop_reason"),
+               delta.get("stop_reason") if isinstance(delta, dict) else None, data.get("done_reason"), data.get("status"))
+    if any(reason in ("length", "max_tokens", "incomplete", "content_filter") for reason in reasons):
+        raise WorkspaceError("模型提前结束伴读报告，结果未保存", 502)
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -1700,6 +1732,7 @@ class SettingsStore:
         max_payload_bytes: int = 0,
         custom_pricing: dict[str, Any] | None = None,
         user_agent: str = "",
+        deadline: float | None = None,
     ) -> str:
         url, endpoint, headers, payload = self._prepare_chat_request(
             base_url=base_url,
@@ -1722,19 +1755,22 @@ class SettingsStore:
         data = None
         day = _now()[:10]
         try:
-            with _build_http_client(float(timeout), target_url=url) as client:
-                resp = client.post(endpoint, headers=headers, json=payload)
-                if resp.status_code >= 400:
-                    raise ModelProviderError(resp.status_code, resp.text)
-                try:
-                    data = resp.json()
-                except ValueError as exc:
-                    raise WorkspaceError("模型响应不是有效的 JSON", 502) from exc
-                if usage_result is not None:
-                    used_in, used_out = model_usage._tokens(
-                        protocol, data.get("usage") if isinstance(data, dict) else None
-                    )
-                    usage_result.update(input_tokens=used_in, output_tokens=used_out)
+            if deadline is None:
+                with _build_http_client(float(timeout), target_url=url) as client:
+                    resp = client.post(endpoint, headers=headers, json=payload)
+            else:
+                resp = _post_before_deadline(url, endpoint, headers, payload, deadline)
+            if resp.status_code >= 400:
+                raise ModelProviderError(resp.status_code, resp.text)
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise WorkspaceError("模型响应不是有效的 JSON", 502) from exc
+            if usage_result is not None:
+                used_in, used_out = model_usage._tokens(
+                    protocol, data.get("usage") if isinstance(data, dict) else None
+                )
+                usage_result.update(input_tokens=used_in, output_tokens=used_out)
         finally:
             self._record_usage_safe(
                 day=day,
@@ -1766,6 +1802,7 @@ class SettingsStore:
         reasoning_fields: dict[str, Any] | None = None,
         custom_pricing: dict[str, Any] | None = None,
         user_agent: str = "",
+        require_complete: bool = False,
     ) -> Iterator[str]:
         url, endpoint, headers, payload = self._prepare_chat_request(
             base_url=base_url,
@@ -1810,6 +1847,8 @@ class SettingsStore:
                                 raise WorkspaceError("模型流式响应不是有效的 JSON", 502) from exc
                             if isinstance(data, dict) and isinstance(data.get("usage"), dict):
                                 usage_acc.update(data["usage"])
+                            if require_complete:
+                                _reject_truncated_reply(data)
                             full = self._extract_nonstream_reply(protocol, data)
                             if full:
                                 yield full
@@ -1832,6 +1871,8 @@ class SettingsStore:
                                 continue
                             if not isinstance(event, dict):
                                 continue
+                            if require_complete:
+                                _reject_truncated_reply(event)
                             if event.get("error") and protocol != "anthropic":
                                 raise WorkspaceError(f"模型流式返回错误：{_extract_provider_error(event) or '未知错误'}", 502)
                             if protocol == "anthropic":
@@ -2034,7 +2075,7 @@ class SettingsStore:
                 continue
             if deadline is not None:
                 rem = deadline - time.monotonic()
-                if rem < 2.0:
+                if rem <= 0:
                     last_error = WorkspaceError("睡梦复盘已达整次请求截止时间", 504)
                     break
                 req_timeout = max(1, int(rem))
@@ -2052,6 +2093,7 @@ class SettingsStore:
             totals["estimated_input_tokens"] += est_in
             result: dict[str, Any] = {"model_uid": chosen["uid"], "input_tokens": None, "output_tokens": None}
             t0 = time.monotonic()
+            attempt_deadline = deadline if deadline is not None else t0 + req_timeout
             with self._pool_lock:
                 self._pool_inflight[chosen["uid"]] = self._pool_inflight.get(chosen["uid"], 0) + 1
             try:
@@ -2064,14 +2106,22 @@ class SettingsStore:
                     max_payload_bytes=max(262_144, effective_input * 8), usage_app="sleep",
                     custom_pricing=chosen.get("pricing"),
                     user_agent=str(chosen.get("user_agent") or ""),
+                    deadline=attempt_deadline,
                 )
                 if validate_reply is not None:
                     result["validated"] = validate_reply(result["reply"])
+                if time.monotonic() >= attempt_deadline:
+                    raise WorkspaceError("睡梦复盘已达整次请求截止时间", 504)
             except (httpx.HTTPError, WorkspaceError) as exc:
                 last_error = exc if isinstance(exc, WorkspaceError) else WorkspaceError(str(exc), 502)
-                next_model = candidates[index + 1]["uid"] if index + 1 < len(candidates) else None
+                expired = deadline is not None and time.monotonic() >= deadline
+                if expired:
+                    last_error = WorkspaceError("睡梦复盘已达整次请求截止时间", 504)
+                next_model = candidates[index + 1]["uid"] if not expired and index + 1 < len(candidates) else None
                 runlog.log("LLM", "sleep", "✗", model=chosen["uid"],
-                           dur=f"{time.monotonic() - t0:.1f}s", error=str(exc)[:120], fallback=next_model)
+                           dur=f"{time.monotonic() - t0:.1f}s", error=str(last_error)[:120], fallback=next_model)
+                if expired:
+                    break
                 continue
             finally:
                 for field in ("input_tokens", "output_tokens"):
@@ -2211,6 +2261,7 @@ class SettingsStore:
         allow_local: bool = False,
         strict_model: bool = False,
         max_tokens_cap: int = 0,
+        require_complete: bool = False,
     ) -> Iterator[dict[str, Any]]:
         candidates, policy, app_cfg = self._resolve_pool_candidates(
             model_uid=model_uid,
@@ -2271,6 +2322,7 @@ class SettingsStore:
                         reasoning_fields=chosen["reasoning_fields"],
                         custom_pricing=chosen.get("pricing"),
                         user_agent=str(chosen.get("user_agent") or ""),
+                        **({"require_complete": True} if require_complete else {}),
                     ):
                         parts.append(chunk)
                         if not emitted_any:

@@ -69,7 +69,8 @@ def select_unique_active_clusters(
         return []
     q_clean = query.strip()
     rows = db.execute(
-        """SELECT sc.*, m.candidate_id AS _primary_candidate_id, c.url AS _primary_url
+        """SELECT sc.*, m.candidate_id AS _primary_candidate_id, c.url AS _primary_url,
+                  c.feed_content_revision AS _primary_feed_content_revision
            FROM signal_clusters sc
            LEFT JOIN signal_cluster_members m ON m.cluster_id=sc.id AND m.is_primary=1
            LEFT JOIN feed_candidates c ON c.id=m.candidate_id

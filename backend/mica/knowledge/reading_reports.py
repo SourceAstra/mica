@@ -22,35 +22,56 @@ _METRICS = re.compile(r"[-+]?\d+(?:[.,]\d+)*(?:[ \t]*(?:[%％‰]|(?:ns|us|µs|�
 _PRIORITY = re.compile(r"method|result|limitation|evaluation|experiment|discussion|conclusion|方法|结果|限制|实验|评估|结论", re.I)
 _MARKDOWN_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+([^\r\n]+)\r?$", re.M)
 _PASSAGE_REFS = re.compile(r"\[(p\d+(?:\s*[,，]\s*p\d+)*)\]", re.I)
-# 快读论点抽取认的首节节名：前两个=用户文稿五节结构的首节（技术论文/网页技术情报），
-# 其余兜存量报告（旧版六节与更早的 JSON 精读）。
+_INLINE_QUOTE = re.compile(r'“([^”]+)”|"([^"]+)"|「([^」]+)」')
+_PREFERRED_THESIS_HEADINGS = {"核心论点", "核心論點", "core thesis"}
 _THESIS_HEADINGS = {
     "痛点与实质增量", "核心事实与量化基线",
-    "核心论点", "核心观点", "核心结论", "核心事实", "核心定位", "核心論點", "核心觀點", "核心結論",
-    "core thesis", "central thesis", "core conclusion", "main argument",
+    "核心观点", "核心结论", "核心事实", "核心定位", "核心觀點", "核心結論",
+    "central thesis", "core conclusion", "main argument",
 }
+_RESULT_HEADINGS = {"核心结果", "核心結果", "关键发现与量化指标", "關鍵發現與量化指標",
+                    "core results", "key findings", "key quantitative results"}
+_PAPER_RESULTS_HEADINGS = {"证据、基线与归因分析", "證據、基線與歸因分析"}
+_WEB_FACT_HEADINGS = _PREFERRED_THESIS_HEADINGS | {"核心事实与量化基线", "核心事實與量化基線"}
+_WEB_DATA_HEADINGS = {"关键量化数据", "關鍵量化數據", "key quantitative data"}
+_RESULT_BULLET = re.compile(
+    r"^( {0,3})[-+*][ \t]+\*{0,2}(?:关键量化数据|關鍵量化數據|key quantitative data)"
+    r"[ \t]*\*{0,2}(?:[：:][^\n]*|[ \t]*\r?$)",
+    re.M | re.I,
+)
 
 
-def _report_section(markdown: str, names: set[str]) -> str:
+def _report_section(markdown: str, names: set[str], *, include_heading: bool = False) -> str:
     headings = list(_MARKDOWN_HEADING.finditer(markdown))
     for index, heading in enumerate(headings):
         title = re.sub(r"^[\d一二三四五六七八九十]+\s*[.．、)）]\s*", "", heading[2].strip("*# ")).casefold()
         title = re.split(r"[:：]", title, maxsplit=1)[0].strip()
         if title in names:
             end = next((h.start() for h in headings[index + 1:] if len(h[1]) <= len(heading[1])), len(markdown))
-            return markdown[heading.end():end].strip()
+            return markdown[heading.start() if include_heading else heading.end():end].strip()
     return ""
 
 
-def report_card_thesis(report: dict[str, Any], *, formatted: bool = False) -> str:
+def _thesis_section(markdown: str) -> str:
+    return _report_section(markdown, _PREFERRED_THESIS_HEADINGS) or _report_section(markdown, _THESIS_HEADINGS)
+
+
+def _report_thesis(report: dict[str, Any]) -> str:
     thesis = report.get("thesis")
     markdown = report.get("edited_markdown") or report.get("markdown") or ""
     if not markdown and isinstance(thesis, dict) and isinstance(thesis.get("text"), str):
         section = thesis["text"]
     else:
-        section = _report_section(markdown, _THESIS_HEADINGS)
+        section = _thesis_section(markdown)
+        if not section and report.get("format") == "markdown":
+            section = next(iter(_level_two_sections(markdown)), "")
         if not section and (markdown.startswith(("**导语：**", "**导语**")) or not _MARKDOWN_HEADING.search(markdown)):
             section = markdown.split("\n\n", 1)[0]
+    return section
+
+
+def report_card_thesis(report: dict[str, Any], *, formatted: bool = False) -> str:
+    section = _report_thesis(report)
     if formatted:
         if len(section) <= 4096:
             return section
@@ -59,32 +80,88 @@ def report_card_thesis(report: dict[str, Any], *, formatted: bool = False) -> st
     text = re.sub(r"^\s*(?:>\s*)+(?=\S)|^\s*[-+]\s+", "", _PASSAGE_REFS.sub("", section), flags=re.M)
     text = re.sub(r"\*\*|__|\x60", "", text)
     text = " ".join(text.split())
-    return text if len(text) <= 800 else text[:799].rstrip() + "…"
+    return text
 
 
-def report_thesis_quotes(report: dict[str, Any], text: str = "") -> list[str]:
+def _level_two_sections(markdown: str) -> list[str]:
+    headings = [heading for heading in _MARKDOWN_HEADING.finditer(markdown) if heading[1] == "##"]
+    return [markdown[heading.end():headings[i + 1].start() if i + 1 < len(headings) else len(markdown)].strip()
+            for i, heading in enumerate(headings)]
+
+
+def report_core_result(report: dict[str, Any], *, doc_kind: str) -> str:
+    markdown = report.get("edited_markdown") or report.get("markdown") or ""
+    if not markdown:
+        return "\n".join(item["text"] for item in report.get("findings") or []
+                         if isinstance(item, dict) and isinstance(item.get("text"), str))
+    sections = _level_two_sections(markdown)
+    if doc_kind == "paper":
+        return (_report_section(markdown, _PAPER_RESULTS_HEADINGS)
+                or _report_section(markdown, _RESULT_HEADINGS)
+                or (sections[2] if len(sections) == 5 else ""))
+    if section := _report_section(markdown, _RESULT_HEADINGS, include_heading=True):
+        return section
+    facts = _report_section(markdown, _WEB_FACT_HEADINGS) or (sections[0] if len(sections) == 5 else "")
+    if section := _report_section(facts, _WEB_DATA_HEADINGS, include_heading=True):
+        return section
+    if match := _RESULT_BULLET.search(facts):
+        tail = facts[match.end():]
+        sibling = re.search(rf"^ {{0,{len(match[1])}}}(?:[-+*]|#{{1,6}})[ \t]+", tail, re.M)
+        return facts[match.start():match.end() + (sibling.start() if sibling else len(tail))].strip()
+    return ""
+
+
+def report_review_sections(report: dict[str, Any], *, doc_kind: str) -> tuple[str, str]:
+    claim, result = _report_thesis(report), report_core_result(report, doc_kind=doc_kind)
+    if doc_kind == "web" and result and (report.get("markdown") or report.get("edited_markdown")):
+        claim = claim.replace(result, "", 1).strip()
+    return claim, result
+
+
+def _markdown_section_evidence(markdown: str, passages: list[dict[str, str]], section: str) -> list[dict[str, str]]:
+    refs = {ref.casefold() for group in _PASSAGE_REFS.findall(section) for ref in re.findall(r"p\d+", group, re.I)}
+    by_id = {p["id"]: p for p in passages if p["id"] in refs}
+    if not by_id:
+        return []
+    evidence = []
+    for line in markdown.splitlines():
+        body = _PASSAGE_REFS.sub("", line).strip()
+        quoted = ([body.lstrip(" >").strip(" *\"“”")] if body.startswith(">")
+                  else [next(part for part in match.groups() if part) for match in _INLINE_QUOTE.finditer(body)])
+        ids = [ref.casefold() for group in _PASSAGE_REFS.findall(line) for ref in re.findall(r"p\d+", group, re.I)]
+        for ident in ids:
+            passage = by_id.get(ident)
+            if not passage:
+                continue
+            original = " ".join(passage["quote"].split())
+            for quote in map(lambda value: " ".join(value.split()), quoted):
+                if quote and quote in original and all(item["quote"] != quote for item in evidence):
+                    evidence.append({**passage, "quote": quote})
+                    if len(evidence) == 2:
+                        return evidence
+    return evidence
+
+
+def _markdown_review_evidence(markdown: str, passages: list[dict[str, str]], *, doc_kind: str) -> list[dict[str, str]]:
+    sections = report_review_sections({"markdown": markdown, "format": "markdown"}, doc_kind=doc_kind)
+    return [item for section in sections for item in _markdown_section_evidence(markdown, passages, section)]
+
+
+def report_review_quotes(report: dict[str, Any], text: str = "", *, doc_kind: str) -> list[str]:
     thesis = report.get("thesis")
     if isinstance(thesis, dict):
-        refs = thesis.get("evidence") or []
-        return [item["quote"] for item in report.get("evidence") or []
-                if item.get("id") in refs and isinstance(item.get("quote"), str) and 0 < len(item["quote"]) <= 800][:2]
-    markdown = report.get("markdown") or ""
-    section = _report_section(markdown, _THESIS_HEADINGS)
-    refs = {ref.casefold() for group in _PASSAGE_REFS.findall(section) for ref in re.findall(r"p\d+", group, re.I)}
-    if not refs or not text:
-        return []
-    passages = {p["id"]: " ".join(p["quote"].split()) for p in all_passages(text) if p["id"] in refs}
-    quotes = []
-    for line in _report_section(markdown, {"关键原文摘录", "關鍵原文摘錄", "key source excerpts"}).splitlines():
-        if not line.lstrip().startswith(">"):
-            continue
-        quote = " ".join(_PASSAGE_REFS.sub("", line.lstrip(" >")).strip(" *\"“”").split())
-        ids = {ref.casefold() for group in _PASSAGE_REFS.findall(line) for ref in re.findall(r"p\d+", group, re.I)}
-        if 0 < len(quote) <= 800 and any(quote in passages.get(ref, "") for ref in ids) and quote not in quotes:
-            quotes.append(quote)
-        if len(quotes) == 2:
-            break
-    return quotes
+        claim_refs = set(thesis.get("evidence") or [])
+        result_refs = {ref for finding in report.get("findings") or [] if isinstance(finding, dict)
+                       for ref in finding.get("evidence") or []}
+        evidence = {item.get("id"): item["quote"] for item in report.get("evidence") or []
+                    if isinstance(item.get("quote"), str) and item["quote"].strip()}
+        groups = ([quote for ref, quote in evidence.items() if ref in refs][:2] for refs in (claim_refs, result_refs))
+        return list(dict.fromkeys(quote for group in groups for quote in group))
+    evidence = report.get("review_evidence")
+    if evidence is None:
+        evidence = (_markdown_review_evidence(report.get("markdown") or "", all_passages(text), doc_kind=doc_kind)
+                    if text else report.get("thesis_evidence"))
+    return list(dict.fromkeys(item["quote"] for item in evidence or []))
 
 
 @dataclass(frozen=True)
@@ -208,7 +285,7 @@ def _validate(payload: Any, passages: list[dict[str, str]], language: str) -> di
         verified[item["id"]] = {"id": item["id"], "locator": original["locator"], "quote": quote}
     result = {"thesis": payload["thesis"], **{k: payload[k] for k in SECTIONS}}
     for claim in _claims(result):
-        if not isinstance(claim, dict) or not isinstance(claim.get("text"), str) or not claim["text"].strip() or len(claim["text"]) > 6000:
+        if not isinstance(claim, dict) or not isinstance(claim.get("text"), str) or not claim["text"].strip():
             raise WorkspaceError("精读论点无效", 502)
         refs = claim.get("evidence")
         if not isinstance(refs, list) or not refs or any(not isinstance(ref, str) or ref not in verified for ref in refs):
@@ -492,6 +569,11 @@ class ReadingReports:
             system = render_markdown_prompt(
                 self.workspace, doc_kind=doc_kind, source_reference="提供的原文片段", coverage_hint=coverage_hint,
             )
+            system += (
+                "\n报告须包含五个非空的二级标题章节。"
+                "在「核心论点」和结果所在章节引用对应原文段落 ID（如 [p3]），并另起一行用 Markdown 引用"
+                "按 `> 原文逐字引文 [p3]` 的格式各附至多两条可核验引文，保留完整适用条件。"
+            )
             user_msg = (
                 f"标题：{source.title}\n"
                 f"覆盖范围：{coverage_hint}\n\n"
@@ -504,6 +586,7 @@ class ReadingReports:
                 app="reading",
                 strict_model=bool(chosen),
                 has_local_only=local_only,
+                require_complete=True,
                 system=system,
                 messages=[{"role": "user", "content": user_msg}],
             ):
@@ -523,14 +606,16 @@ class ReadingReports:
                     full_reply = ev["reply"]
                     active_model = ev["model_uid"]
 
-            if not full_reply.strip():
-                raise WorkspaceError("模型未返回有效的伴读内容", 502)
+            sections = _level_two_sections(full_reply)
+            if len(sections) != 5 or not all(re.search(r"[^\W_]", _MARKDOWN_HEADING.sub("", section)) for section in sections):
+                raise WorkspaceError("伴读报告缺少核心结论或五节正文，结果未保存", 502)
 
             created_at = _now()
             stored = {
                 "id": _id(),
                 "format": "markdown",
                 "markdown": full_reply.strip(),
+                "review_evidence": _markdown_review_evidence(full_reply, passages, doc_kind=doc_kind),
                 "model_uid": active_model,
                 "created_at": created_at,
                 "selected_passages": len(passages),

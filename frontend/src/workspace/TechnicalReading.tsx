@@ -1048,7 +1048,7 @@ function TechnicalReadingWorkbench({
               targetId={targetId}
               visibility={normalizedVisibility}
               evaluation={ws.evaluation ?? null}
-              readingClaimId={targetType === "candidate" ? observedClaim?.id ?? "" : undefined}
+              readingClaimId={observedClaim?.id ?? (targetType === "candidate" ? "" : undefined)}
               title={ws.title}
               domain={ws.domain}
               keptItemId={ws.kept_item_id}

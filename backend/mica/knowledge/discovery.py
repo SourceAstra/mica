@@ -23,7 +23,7 @@ from .intelligence import (
     BRIEF_READY_SQL, BRIEF_VERSION, L1_UNMATCHED_TOPIC_REASON, LEGACY_TASTE_FILTER_PATTERN,
     SCREENING_INCOMPLETE_SQL, SCREENING_PENDING_SQL, TASTE_SUPPRESSION_REASON,
     IntelligenceBrief, PartialScreeningFailure, PreprocessedEntry, _fallback_cluster_key,
-    evaluate_l1_noise, evaluate_l2_gate, l1_can_reopen, preprocess_batch, release_noise_reason,
+    empirical_l1_admission_score, evaluate_l1_noise, evaluate_l2_gate, l1_can_reopen, preprocess_batch, release_noise_reason,
     screening_score, select_l1_empirical_admissions,
 )
 from .discovery_preferences import PROFILE_EXCLUDED_REASON
@@ -81,7 +81,7 @@ DEFAULT_POLICY = {
 class DiscoverySources(Protocol):
     def run_startups(self, *, limit: int = 4) -> None: ...
 
-    def run_due(self, *, limit: int = 4, daily_slot: str | None = None) -> int: ...
+    def run_due(self, *, limit: int = 4, daily_slot: str | None = None) -> dict[str, int]: ...
 
 
 def _daily_slot(clock: str, zone: str) -> str | None:
@@ -149,6 +149,8 @@ class DiscoveryService:
                 db.execute("ALTER TABLE discovery_screenings ADD COLUMN cluster_key TEXT")
             if "profile_revision_id" not in screened_cols:
                 db.execute("ALTER TABLE discovery_screenings ADD COLUMN profile_revision_id TEXT")
+            if "policy_revision_id" not in screened_cols:
+                db.execute("ALTER TABLE discovery_screenings ADD COLUMN policy_revision_id TEXT")
             if "taste_revision" not in screened_cols:
                 db.execute("ALTER TABLE discovery_screenings ADD COLUMN taste_revision INTEGER")
             db.execute("CREATE INDEX IF NOT EXISTS feed_candidates_seen ON feed_candidates(seen_at,id)")
@@ -921,6 +923,11 @@ class DiscoveryService:
             reason = None
         else:
             reason, fit = evaluate_l1_noise(row, config, taste_context=taste_context, discovery_profile=profile_data)
+            if reason == L1_UNMATCHED_TOPIC_REASON and brief.get("method") == "model":
+                legacy_admission = row["decision"] == "selected" and row["profile_revision_id"] == profile.get("revision_id")
+                if previous_score.get("l1_empirical", legacy_admission) and empirical_l1_admission_score(row):
+                    previous_score["l1_empirical"] = True
+                    reason = None
             if not reason and brief.get("method") == "model":
                 reason = evaluate_l2_gate({**previous_score, **brief}, config.get("policy") or {},
                                           confirmed_focus=bool(fit.confirmed_direction_id))
@@ -952,7 +959,7 @@ class DiscoveryService:
                 return 0
             if not self._screening_preferences_current(db, profile.get("revision_id"), revision, policy_record.get("revision_id")):
                 return 0
-            rows = db.execute(f"""SELECT c.*,s.domain,s.adapter,f.decision,f.reason,f.brief_json,f.score_json,
+            rows = db.execute(f"""SELECT c.*,s.domain,s.adapter,s.config_json AS source_config_json,f.decision,f.reason,f.brief_json,f.score_json,
                        f.profile_revision_id,f.taste_revision,{BRIEF_READY_SQL} AS brief_ready
                 FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id
                 JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
@@ -1165,7 +1172,7 @@ class DiscoveryService:
                 rows = db.execute(
                     f"""WITH pending AS (
                            SELECT c.id,c.title,c.url,c.seen_at,c.excerpt,c.material_revision,
-                                  s.domain,s.adapter,s.title AS source_title,
+                                  s.domain,s.adapter,s.title AS source_title,s.config_json AS source_config_json,
                                   f.decision,f.reason,f.brief_json,f.score_json,f.profile_revision_id,f.taste_revision,
                                   {BRIEF_READY_SQL} AS brief_ready,
                                   {attempt_order} AS previous_attempt
@@ -1253,7 +1260,7 @@ class DiscoveryService:
                         l1_blocked.append((idx, row, l1_reason))
                     else:
                         pre_rejected.append(
-                            (row, l1_reason, profile_revision if l1_reason == PROFILE_EXCLUDED_REASON else None)
+                            (row, l1_reason, profile_revision if l1_reason in (PROFILE_EXCLUDED_REASON, L1_UNMATCHED_TOPIC_REASON) else None)
                         )
                     continue
                 if len(toks) >= 3:
@@ -1269,7 +1276,7 @@ class DiscoveryService:
                             intra_batch_tokens.append(toks)
                         survivors.append(row)
                     else:
-                        pre_rejected.append((row, l1_reason, None))
+                        pre_rejected.append((row, l1_reason, profile_revision))
                 if l1_admitted_ids:
                     runlog.log("SCREEN", "l1_empirical", "admitted", count=len(l1_admitted_ids), total=len(rows))
 
@@ -1281,8 +1288,8 @@ class DiscoveryService:
                     for prow, pre_reason, pre_prof_rev in pre_rejected:
                         changed = db.execute(
                             f"""INSERT INTO discovery_screenings
-                               (candidate_id,decision,reason,model_uid,screened_at,material_revision,brief_json,score_json,cluster_key,profile_revision_id,taste_revision)
-                               SELECT c.id,'filtered',?,'',?,c.material_revision,NULL,NULL,NULL,?,?
+                               (candidate_id,decision,reason,model_uid,screened_at,material_revision,brief_json,score_json,cluster_key,profile_revision_id,taste_revision,policy_revision_id)
+                               SELECT c.id,'filtered',?,'',?,c.material_revision,NULL,NULL,NULL,?,?,?
                                FROM feed_candidates c JOIN discovery_jobs j ON j.stage='screening' AND j.token=?
                                WHERE c.id=? AND c.seen_at=? AND c.material_revision=? AND j.lease_until>?
                                  AND EXISTS(SELECT 1 FROM feed_sources s WHERE s.id=c.source_id AND s.status<>'paused')
@@ -1290,14 +1297,17 @@ class DiscoveryService:
                                ON CONFLICT(candidate_id) DO UPDATE SET
                                    decision='filtered',reason=excluded.reason,model_uid='',screened_at=excluded.screened_at,
                                    material_revision=excluded.material_revision,brief_json=NULL,score_json=NULL,
-                                   cluster_key=NULL,profile_revision_id=excluded.profile_revision_id,taste_revision=excluded.taste_revision
+                                   cluster_key=NULL,profile_revision_id=excluded.profile_revision_id,taste_revision=excluded.taste_revision,
+                                   policy_revision_id=excluded.policy_revision_id
                                WHERE discovery_screenings.material_revision IS NOT excluded.material_revision
                                   OR discovery_screenings.decision='selected'
                                   OR discovery_screenings.reason LIKE '{LEGACY_TASTE_FILTER_PATTERN}'
+                                  OR (discovery_screenings.reason='{L1_UNMATCHED_TOPIC_REASON}' AND discovery_screenings.model_uid=''
+                                      AND discovery_screenings.brief_json IS NULL)
                                   OR (discovery_screenings.reason='{PROFILE_EXCLUDED_REASON}'
                                       AND discovery_screenings.profile_revision_id IS NOT excluded.profile_revision_id)""",
                             (
-                                pre_reason, pre_at, pre_prof_rev, taste_revision,
+                                pre_reason, pre_at, pre_prof_rev, taste_revision, policy_revision,
                                 token, prow["id"], prow["seen_at"], prow["material_revision"], pre_at,
                             ),
                         ).rowcount
@@ -1378,7 +1388,7 @@ class DiscoveryService:
                             entry = PreprocessedEntry(
                                 "selected", "用户已正评或收录智库，豁免保留",
                                 entry.brief or IntelligenceBrief(
-                                    row["title"], (row["excerpt"] or row["title"])[:480], "source",
+                                    row["title"], row["excerpt"] or row["title"], "source",
                                     topic=row["domain"], language=language, why_you="用户已正评或收录智库",
                                     cluster_key=_fallback_cluster_key(row["title"], row["domain"]),
                                 ),
@@ -1402,7 +1412,10 @@ class DiscoveryService:
                         if needs_retry and not entry.model_uid:
                             continue
                         brief = asdict(entry.brief) if entry.brief else {}
-                        score_json = _json(screening_score(row, brief, active.get("profile") or {}, taste_context))
+                        score = screening_score(row, brief, active.get("profile") or {}, taste_context)
+                        if row["id"] in l1_admitted_ids:
+                            score["l1_empirical"] = True
+                        score_json = _json(score)
                         cluster_key = entry.brief.cluster_key if entry.brief else None
                         changed = db.execute(
                             f"""INSERT INTO discovery_screenings
@@ -1420,6 +1433,8 @@ class DiscoveryService:
                            WHERE discovery_screenings.material_revision IS NOT excluded.material_revision
                               OR discovery_screenings.decision='selected'
                               OR discovery_screenings.reason LIKE '{LEGACY_TASTE_FILTER_PATTERN}'
+                              OR (discovery_screenings.reason='{L1_UNMATCHED_TOPIC_REASON}' AND discovery_screenings.model_uid=''
+                                  AND discovery_screenings.brief_json IS NULL)
                               OR (discovery_screenings.reason='{PROFILE_EXCLUDED_REASON}'
                                   AND discovery_screenings.profile_revision_id IS NOT excluded.profile_revision_id)""",
                         (
@@ -1489,7 +1504,8 @@ class DiscoveryService:
             )
             rows = db.execute(
                 f"""SELECT c.id,c.title,c.url,c.excerpt,c.material_revision,
-                           s.domain,s.adapter,s.title AS source_title,f.decision,f.reason,f.model_uid,f.brief_json,f.score_json,
+                           s.domain,s.adapter,s.title AS source_title,s.config_json AS source_config_json,
+                           f.decision,f.reason,f.model_uid,f.brief_json,f.score_json,
                            f.profile_revision_id,f.taste_revision,{BRIEF_READY_SQL} AS brief_ready,
                            {SCREENING_INCOMPLETE_SQL} AS incomplete
                     FROM discovery_screenings f

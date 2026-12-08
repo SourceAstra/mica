@@ -112,9 +112,11 @@ def _world(tmp_path: Path, *, today: int = 0, old: int = 0, t0_first: bool = Fal
         _seed_cluster(env, source_id=add_source(100 + i)["id"], title=f"OLD-{i}", url=f"https://example.invalid/o/{i}",
                       excerpt=f"excerpt old {i}", domain="AI算力", day=old_day)
     with env.workspace.connection(write=True) as db:
-        today_ids = [r["id"] for r in db.execute("SELECT id FROM signal_clusters WHERE title LIKE 'TODAY-%'").fetchall()]
         if t0_first:
             db.execute("UPDATE signal_clusters SET score=9.2, tier='T0' WHERE title='TODAY-1'")
+        today_ids = [r["id"] for r in db.execute(
+            "SELECT id FROM signal_clusters WHERE title LIKE 'TODAY-%' ORDER BY score DESC,updated_at DESC,cluster_key",
+        )]
         # 让预热出的日报行指向播种的头条，场景中途不再重建
         db.execute(
             "UPDATE daily_briefings SET top_cluster_ids_json=? WHERE day=(SELECT MAX(day) FROM daily_briefings)",

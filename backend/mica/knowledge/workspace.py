@@ -767,7 +767,7 @@ class WorkspaceStore:
         if new == old:
             return {"topic": old, "new_topic": new, "items": 0, "skipped_items": 0, "pages": 0}
         renamed_items: set[str] = set()
-        skipped = 0
+        skipped_items: set[str] = set()
         pages = 0
         with self.connection(write=True) as db:
             item_rows = db.execute(
@@ -783,11 +783,11 @@ class WorkspaceStore:
                 if new not in topics:
                     topics.append(new)  # 仅以标签挂在旧专题上的条目也要跟进新名
                 try:
-                    self._imported_item(db, row["item_id"], topics)
+                    self._imported_item(db, row["item_id"], self.clean_topics(topics))
                 except WorkspaceError as exc:
                     if exc.status != 409:
                         raise
-                    skipped += 1  # 目标专题下已有相同原文，保留在原专题
+                    skipped_items.add(row["item_id"])
                     continue
                 renamed_items.add(row["item_id"])
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -803,11 +803,12 @@ class WorkspaceStore:
             ts = _now()
             for row in page_rows:
                 entry = json.loads(row["metadata"])
-                if str(entry.get("source_item_id") or "") in renamed_items:
-                    continue  # 已随条目一起改写
+                source_item_id = entry.get("source_item_id")
+                if source_item_id in renamed_items or source_item_id in skipped_items:
+                    continue
                 if entry.get("domain") != old and old not in (entry.get("topics") or []):
                     continue  # LIKE 预筛的误报
-                entry["topics"] = [new if t == old else t for t in (entry.get("topics") or [entry.get("domain") or old])]
+                entry["topics"] = self.clean_topics([new if t == old else t for t in (entry.get("topics") or [entry.get("domain") or old])])
                 if entry.get("domain") == old:
                     entry["domain"] = new
                 entry["updated_at"] = ts
@@ -818,7 +819,7 @@ class WorkspaceStore:
                     (_json(entry), row["revision_id"]),
                 )
                 pages += 1
-        return {"topic": old, "new_topic": new, "items": len(renamed_items), "skipped_items": skipped, "pages": pages}
+        return {"topic": old, "new_topic": new, "items": len(renamed_items), "skipped_items": len(skipped_items), "pages": pages}
 
     def list_library_topics(self) -> list[str]:
         with self.connection() as db:

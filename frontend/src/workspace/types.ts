@@ -679,6 +679,7 @@ export type SleepLearning = {
     day: string;
     running: boolean;
     status?: "no_evidence" | "reviewed" | "rules_only" | "degraded_no_llm" | "invalid_model_review" | "model_interrupted"
+      | "partially_reviewed" | "input_budget_insufficient"
       | "model_authorization_revoked" | "failed";
     retry_at?: string | null;
     ingested?: number;

@@ -200,7 +200,11 @@ def test_stream_markdown_force_regenerates_and_respects_cache(tmp_path: Path, mo
 
     def fake_stream(*, model_uid: str = "", **_kw: Any) -> Any:
         generations["n"] += 1
-        reply = f"# 伴读报告 v{generations['n']}\n\n正文。"
+        reply = (
+            f"# 伴读报告 v{generations['n']}\n\n## 1. 痛点与实质增量\n核心结论。"
+            "\n\n## 2. 核心机制与设计权衡\n机制。\n\n## 3. 证据、基线与归因分析\n证据。"
+            "\n\n## 4. 隐含假设与失效场景\n边界。\n\n## 5. 可迁移启发、复现门槛与审稿人质询\n复现条件。"
+        )
         yield {"type": "start", "model_uid": "stub-model"}
         yield {"type": "delta", "text": reply}
         yield {"type": "done", "reply": reply, "model_uid": "stub-model", "duration_ms": 5}

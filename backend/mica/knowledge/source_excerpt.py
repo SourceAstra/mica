@@ -43,10 +43,11 @@ def grounded_criterion_matches(name: str, quote: str, conditions: tuple[str, ...
     return supported and (not conditions or set(conditions) <= evidence_conditions(quote).keys())
 
 
-def source_ranking_quotes(excerpt: str) -> tuple[str, ...]:
+def source_ranking_quotes(excerpt: str, *, max_sentence_chars: int | None = 480) -> tuple[str, ...]:
     sentences = re.split(r"(?<=[.!?。！？])\s+", " ".join((excerpt or "").split()))
     selected = (
-        max((s for s in sentences if 24 <= len(s) <= 480 and grounded_criterion_matches(criterion, s)),
+        max((s for s in sentences if (max_sentence_chars is None or 24 <= len(s) <= max_sentence_chars)
+             and grounded_criterion_matches(criterion, s)),
             key=lambda s: len(evidence_conditions(s)), default="")
         for criterion in SCREENING_CRITERIA
     )

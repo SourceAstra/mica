@@ -13,7 +13,7 @@ from typing import Any
 from .discovery_papers import DiscoveryPapers, arxiv_id, has_pdf_attachment
 from . import runlog, web_capture
 from .output_language import read_value
-from .reading_reports import ReadingReports, ReadingSource, report_card_thesis, report_thesis_quotes
+from .reading_reports import ReadingReports, ReadingSource, report_card_thesis, report_review_quotes, report_review_sections
 from .releases import KnowledgeStore
 from .sources import public_url
 from .workspace import MAX_SOURCE_BYTES, MAX_TEXT_BYTES, WorkspaceError, WorkspaceStore, _json, _now
@@ -49,6 +49,7 @@ class ReadingCandidate:
     url: str
     excerpt: str
     material_revision: int = 0
+    feed_content_revision: int = 0
 
     @property
     def origin(self) -> str:
@@ -57,6 +58,10 @@ class ReadingCandidate:
     @property
     def excerpt_hash(self) -> str:
         return hashlib.sha256(self.excerpt.encode("utf-8")).hexdigest()
+
+    @property
+    def capture_key(self) -> str:
+        return f"feed:{self.id}:{self.feed_content_revision}" if self.feed_content_revision else self.excerpt_hash
 
 
 class ReadingSources:
@@ -120,10 +125,11 @@ class ReadingSources:
 
     @staticmethod
     def _candidate(db: sqlite3.Connection, candidate_id: str) -> ReadingCandidate:
-        row = db.execute("SELECT id,title,url,excerpt,material_revision FROM feed_candidates WHERE id=?", (candidate_id,)).fetchone()
+        row = db.execute("SELECT * FROM feed_candidates WHERE id=?", (candidate_id,)).fetchone()
         if row is None:
             raise WorkspaceError("这条发现记录已不存在", 404)
-        return ReadingCandidate(row["id"], row["title"], row["url"], row["excerpt"].strip(), row["material_revision"])
+        return ReadingCandidate(row["id"], row["title"], row["url"], row["excerpt"].strip(),
+                                row["material_revision"], row["feed_content_revision"])
 
     def candidate(self, candidate_id: str) -> ReadingCandidate:
         with self.workspace.connection() as db:
@@ -164,17 +170,35 @@ class ReadingSources:
         projection = {"id": version, "text": claim, "coverage": coverage, "report_key": report_key}
         if not observed_id:
             projection["markdown"] = report_card_thesis(report, formatted=True)
-        if observed_id == version and coverage != "external" and not report.get("edited_markdown"):
-            quotes: list[str] = []
-            # 五节文稿结构没有「关键原文摘录」节、quotes 恒空：只有含摘录节的存量报告才值得读原文全文。
-            if source and "关键原文摘录" in (report.get("markdown") or ""):
+        if observed_id == version and coverage != "external":
+            original = ""
+            if source and report.get("markdown") and "review_evidence" not in report:
                 try:
                     original = self.workspace.read_object(source.text_hash).decode("utf-8", errors="replace")
                 except WorkspaceError:
-                    original = ""
-                quotes = report_thesis_quotes(report, original)
-            projection["quotes"] = quotes
+                    pass
+            doc_kind = reading_doc_kind(candidate_url=candidate.url, external_revision=revision)
+            review_claim, result = report_review_sections(report, doc_kind=doc_kind)
+            if report.get("edited_markdown"):
+                # 改写后的结论需另行核验，同版本的原文引文仍可作为独立依据。
+                original_claim, original_result = report_review_sections({**report, "edited_markdown": ""}, doc_kind=doc_kind)
+                review_claim = original_claim if review_claim.split() == original_claim.split() else ""
+                result = original_result if result.split() == original_result.split() else ""
+            projection.update(doc_kind=doc_kind, evidence_claim=review_claim, core_result=result,
+                              review_quotes=report_review_quotes(report, original, doc_kind=doc_kind))
         return projection
+
+    def item_card_claim(self, db: sqlite3.Connection, target_type: str, target_id: str, candidate_id: str, *,
+                        observed_id: str = "") -> dict[str, Any] | None:
+        source, _ = self._item_source(db, target_type, target_id)
+        if source.visibility != "public_source":
+            return None
+        row = ReadingReports.cached_row(db, source, read_value(db)["language"], saved_fallback=True)
+        report_key = json.loads(row["report_json"]).get("id") if row and row["report_json"] else None
+        if not report_key:
+            return None
+        claim = self.card_claim(db, candidate_id, observed_id=observed_id)
+        return claim if claim["coverage"] not in ("external", "short") and claim["report_key"] == report_key else None
 
     def _shared_external_revision(self, db: sqlite3.Connection, origin: str) -> str | None:
         if not origin:
@@ -182,10 +206,10 @@ class ReadingSources:
         saved = {r["revision"] for r in db.execute("SELECT revision FROM external_reading_reports ORDER BY updated_at DESC").fetchall()}
         if not saved:
             return None
-        for row in db.execute("SELECT source_id FROM reading_source_captures WHERE origin=?", (origin,)).fetchall():
+        for row in db.execute("SELECT source_id FROM reading_source_captures WHERE origin=? AND excerpt_hash NOT LIKE 'feed:%'", (origin,)).fetchall():
             if (rev := "source:" + row["source_id"]) in saved:
                 return rev
-        for row in db.execute("SELECT id,url,excerpt,material_revision FROM feed_candidates ORDER BY id DESC").fetchall():
+        for row in db.execute("SELECT id,url,excerpt,material_revision FROM feed_candidates WHERE feed_content_revision=0 ORDER BY id DESC").fetchall():
             if _normalized_origin(row["url"]) != origin:
                 continue
             cand = ReadingCandidate(row["id"], "", row["url"], row["excerpt"].strip(), row["material_revision"])
@@ -217,7 +241,8 @@ class ReadingSources:
         paper = db.execute("SELECT source_hash FROM paper_downloads WHERE candidate_id=?", (candidate.id,)).fetchone()
         if paper and paper["source_hash"]:
             return "original:" + paper["source_hash"]
-        captured = ReadingSources._captured_by_origin(db, candidate.origin, candidate.excerpt_hash)
+        captured = ReadingSources._captured_by_origin(db, candidate.origin, candidate.capture_key,
+                                                      match_full_text=not candidate.feed_content_revision)
         if captured:
             return "source:" + captured.id
         return "candidate:" + hashlib.sha256(
@@ -228,7 +253,9 @@ class ReadingSources:
         if target_type == "candidate":
             candidate = self._candidate(db, target_id)
             default_rev = self._candidate_default_revision(db, candidate)
-            if db.execute("SELECT 1 FROM external_reading_reports WHERE revision=?", (default_rev,)).fetchone():
+            if candidate.feed_content_revision or has_pdf_attachment(candidate.url) or default_rev.startswith("original:") or db.execute(
+                "SELECT 1 FROM external_reading_reports WHERE revision=?", (default_rev,),
+            ).fetchone():
                 return default_rev
             return self._shared_external_revision(db, _normalized_origin(candidate.url)) or default_rev
         if target_type not in ("item", "knowledge_page"):
@@ -322,16 +349,22 @@ class ReadingSources:
                 ReadingReports.edit_cached(db, source, version, markdown)
 
     @staticmethod
-    def _captured_by_origin(db: sqlite3.Connection, origin: str, excerpt_hash: str) -> ReadingSource | None:
+    def _captured_by_origin(db: sqlite3.Connection, origin: str, excerpt_hash: str, *,
+                            match_full_text: bool = True) -> ReadingSource | None:
         row = db.execute("""SELECT r.* FROM reading_source_captures c
             JOIN reading_source_revisions r ON r.id=c.source_id
-            WHERE c.origin=? AND c.excerpt_hash IN ('',?) ORDER BY c.excerpt_hash LIMIT 1""",
-            (origin, excerpt_hash)).fetchone()
+            WHERE c.origin=? AND (c.excerpt_hash=? OR (? AND c.excerpt_hash='')) ORDER BY c.excerpt_hash LIMIT 1""",
+            (origin, excerpt_hash, match_full_text)).fetchone()
         return ReadingSources._source_from_row(row, "public_source") if row else None
 
     def _captured(self, db: sqlite3.Connection, candidate: ReadingCandidate) -> ReadingSource | None:
-        direct = self._captured_by_origin(db, candidate.origin, candidate.excerpt_hash)
-        if direct:
+        if has_pdf_attachment(candidate.url):
+            paper = db.execute("SELECT source_hash FROM paper_downloads WHERE candidate_id=?", (candidate.id,)).fetchone()
+            if paper and paper["source_hash"]:
+                return self._pdf_source(db, candidate, paper["source_hash"])
+        direct = self._captured_by_origin(db, candidate.origin, candidate.capture_key,
+                                          match_full_text=not candidate.feed_content_revision)
+        if direct or candidate.feed_content_revision:
             return direct
         # 对称复用同源智库资料已生成的内置伴读原件，避免跨端重复伴读。
         origin = _normalized_origin(candidate.url)
@@ -496,7 +529,8 @@ class ReadingSources:
             raise WorkspaceError("原文超过本地可读正文大小上限", 413)
         with self.workspace.object_maintenance(exclusive=False), self.workspace.connection(write=True) as db:
             current = self._candidate(db, candidate.id)
-            if current.url != candidate.url or (coverage == "excerpt" and current.excerpt != candidate.excerpt):
+            if (current.url != candidate.url or current.feed_content_revision != candidate.feed_content_revision
+                    or (coverage == "excerpt" and current.excerpt != candidate.excerpt)):
                 raise WorkspaceError("来源内容已更新，请刷新后再精读", 409)
             if material_revision is not None and material_revision != current.material_revision:
                 raise WorkspaceError("原文版本已变更，请重新打开后导入正文", 409)
@@ -516,7 +550,7 @@ class ReadingSources:
             source = ReadingSource(self._identity(source_hash, text_hash, coverage, candidate.origin),
                                    candidate.title, url, coverage, text_hash, "public_source", source_hash)
             self._insert(db, source, source_hash)
-            excerpt_hash = current.excerpt_hash if coverage == "excerpt" else ""
+            excerpt_hash = current.capture_key if current.feed_content_revision or coverage == "excerpt" else ""
             db.execute("""INSERT INTO reading_source_captures(origin,excerpt_hash,source_id) VALUES(?,?,?)
                 ON CONFLICT(origin,excerpt_hash) DO UPDATE SET source_id=excluded.source_id""",
                 (candidate.origin, excerpt_hash, source.id))
@@ -524,11 +558,13 @@ class ReadingSources:
 
     @staticmethod
     def link_item(db: sqlite3.Connection, item: dict[str, Any], source: ReadingSource) -> None:
-        # 全文版可顶替同一资料的短摘版链接，反向不覆盖；已生成的伴读仍各自绑定原版本。
         db.execute("""INSERT INTO reading_item_sources(item_id,item_source_hash,source_id) VALUES(?,?,?)
             ON CONFLICT(item_id,item_source_hash) DO UPDATE SET source_id=excluded.source_id
             WHERE (SELECT coverage FROM reading_source_revisions WHERE id=excluded.source_id)='full_text'
-              AND (SELECT coverage FROM reading_source_revisions WHERE id=reading_item_sources.source_id)='excerpt'""",
+              AND EXISTS (SELECT 1 FROM reading_source_revisions old, reading_source_revisions new
+                          WHERE old.id=reading_item_sources.source_id AND new.id=excluded.source_id
+                            AND (old.coverage='excerpt'
+                                 OR (old.source_hash=old.text_hash AND new.source_hash<>new.text_hash)))""",
             (item["id"], item["source_sha256"], source.id))
 
     def link_kept_item(
@@ -582,11 +618,14 @@ class ReadingSources:
 
     def candidate_pdf_source(self, candidate_id: str, source_hash: str) -> ReadingSource | None:
         with self.workspace.connection() as db:
-            candidate = self._candidate(db, candidate_id)
-            row = db.execute("""SELECT * FROM reading_source_revisions WHERE source_hash=? AND url=?
-                ORDER BY (coverage='full_text') DESC,created_at DESC LIMIT 1""",
-                (source_hash, candidate.origin)).fetchone()
-        return self._source_from_row(row, "public_source") if row else None
+            return self._pdf_source(db, self._candidate(db, candidate_id), source_hash)
+
+    @staticmethod
+    def _pdf_source(db: sqlite3.Connection, candidate: ReadingCandidate, source_hash: str) -> ReadingSource | None:
+        row = db.execute("""SELECT * FROM reading_source_revisions WHERE source_hash=? AND url=?
+            ORDER BY (coverage='full_text') DESC,created_at DESC LIMIT 1""",
+            (source_hash, candidate.origin)).fetchone()
+        return ReadingSources._source_from_row(row, "public_source") if row else None
 
     def _item_source(self, db: sqlite3.Connection, target_type: str, target_id: str) -> tuple[ReadingSource, str]:
         entry = None
@@ -613,18 +652,19 @@ class ReadingSources:
         else:
             row = current
         source_hash, text_hash = item["source_sha256"], row["text_hash"]
+        is_pdf = item.get("media_type") == "application/pdf" or str(item.get("filename") or "").lower().endswith(".pdf")
         linked = db.execute("""SELECT r.* FROM reading_item_sources l
             JOIN reading_source_revisions r ON r.id=l.source_id
             WHERE l.item_id=? AND l.item_source_hash=?""", (target_id, source_hash)).fetchone()
-        if linked:
+        if linked and (not is_pdf or linked["source_hash"] == source_hash):
             return self._source_from_row(linked, visibility), linked["source_hash"]
         url = _normalized_origin(item.get("origin_url") or "")
-        if visibility == "public_source" and url:
+        if visibility == "public_source" and url and not is_pdf:
             shared = db.execute(
                 """SELECT r.* FROM reading_source_captures c
                    JOIN reading_source_revisions r ON r.id=c.source_id
                    JOIN reading_reports rr ON rr.source_id=r.id AND rr.status='ready' AND rr.report_json IS NOT NULL
-                   WHERE c.origin=?
+                   WHERE c.origin=? AND c.excerpt_hash NOT LIKE 'feed:%'
                    ORDER BY (r.coverage='full_text') DESC, rr.created_at DESC LIMIT 1""",
                 (url,),
             ).fetchone()

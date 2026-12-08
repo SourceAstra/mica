@@ -331,28 +331,24 @@ def fetch_source(
     return _apply_time_window(entries)
 
 
-def _window_cutoff() -> date | None:
-    """当前采集源的文章时间窗下限（发表日期早于该日即丢弃），未设置为 None。"""
+def _window_cutoff() -> datetime | None:
     days = (_COLLECTION_OPTIONS.get() or {}).get("max_age_days")
     try:
         days = int(days)
     except (TypeError, ValueError):
         return None
-    return utc_now().date() - timedelta(days=days) if days > 0 else None
+    return utc_now().astimezone(timezone.utc) - timedelta(days=days) if days > 0 else None
 
 
-def _entry_date(value: object) -> date | None:
+def _entry_date(value: object) -> date | datetime | None:
     raw = str(value or "").strip()[:40]
     if not raw:
         return None
     try:
-        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw[:10]):
-            return date.fromisoformat(raw[:10])
-        if re.fullmatch(r"\d{4}-\d{2}", raw[:7]):  # 月精度（OpenAlex 卷期）
-            return date.fromisoformat(raw[:7] + "-01")
-        if re.fullmatch(r"\d{4}", raw[:4]):  # 仅年份（OpenAlex publication_year）
-            return date.fromisoformat(raw[:4] + "-01-01")
-        return parsedate_to_datetime(raw).date()  # RSS 常见的 RFC 822 pubDate
+        if re.fullmatch(r"\d{4}(?:-\d{2}){0,2}", raw):
+            return date.fromisoformat(raw + {4: "-01-01", 7: "-01", 10: ""}[len(raw)])
+        parsed = datetime.fromisoformat(raw) if re.match(r"\d{4}-", raw) else parsedate_to_datetime(raw)
+        return (parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed).astimezone(timezone.utc)
     except (TypeError, ValueError):
         return None
 
@@ -362,11 +358,16 @@ def _apply_time_window(entries: list[dict[str, str | None]]) -> list[dict[str, s
     cutoff = _window_cutoff()
     if cutoff is None:
         return entries
-    return [
-        entry for entry in entries
-        if (parsed := _entry_date(entry.get("publication_date") or entry.get("published_at"))) is None
-        or parsed >= cutoff
-    ]
+    kept = []
+    for entry in entries:
+        authority = _entry_date(entry.get("publication_date"))
+        published = _entry_date(entry.get("published_at"))
+        parsed = authority or published
+        if isinstance(published, datetime) and authority == published.date():
+            parsed = published
+        if parsed is None or (parsed >= cutoff if isinstance(parsed, datetime) else parsed >= cutoff.date()):
+            kept.append(entry)
+    return kept
 
 
 def _normalize_max_age(value: Any) -> int | None:
@@ -671,7 +672,7 @@ class PublicFeedAdapter:
                     "excerpt_kind": "feed",
                 }
             )
-            if len(results) == MAX_ENTRIES:
+            if len(results) == MAX_ENTRIES * 10:
                 break
         if not results:
             raise WorkspaceError("feed 未提供可保存的公开 HTTPS 条目（需要标题和链接）", 422)
@@ -799,7 +800,7 @@ class OpenAlexAdapter:
     def _normalize_query_url(url: str, per_page: int) -> str:
         raw = (url or "").strip()
         cutoff = _window_cutoff()
-        date_filter = f",from_publication_date:{cutoff.isoformat()}" if cutoff else ""
+        date_filter = f",from_publication_date:{cutoff.date().isoformat()}" if cutoff else ""
         if "api.openalex.org/works" not in raw:
             return (
                 "https://api.openalex.org/works?"
@@ -911,7 +912,7 @@ def fetch_pubmed_eutils(query: str, max_results: int = 12) -> list[dict[str, str
     limit = max(1, min(int(max_results), 25))
     cutoff = _window_cutoff()
     window_args = (
-        {"datetype": "pdat", "mindate": cutoff.isoformat(),
+        {"datetype": "pdat", "mindate": cutoff.date().isoformat(),
          "maxdate": datetime.now(timezone.utc).date().isoformat()}
         if cutoff else {}
     )
@@ -1122,6 +1123,8 @@ class SourceStore:
                 ("excerpt", "TEXT NOT NULL DEFAULT ''"),
                 ("excerpt_kind", "TEXT NOT NULL DEFAULT ''"),
                 ("material_revision", "INTEGER NOT NULL DEFAULT 0"),
+                ("feed_excerpt", "TEXT"),
+                ("feed_content_revision", "INTEGER NOT NULL DEFAULT 0"),
                 ("publication_date", "TEXT"),
                 ("publication_date_source", "TEXT"),
             ):
@@ -1580,33 +1583,57 @@ class SourceStore:
     @staticmethod
     def _save_candidates(db: Any, source_id: str, entries: list, ts: str, limit: int) -> tuple[list, int, list[str]]:
         saved_entries, supplemented, candidate_ids = [], 0, []
-        for entry in entries[:limit]:
+        seen_urls = set()
+        for entry in entries:
+            if entry["url"] in seen_urls:
+                continue
+            seen_urls.add(entry["url"])
             candidate_id = hashlib.sha256(
                 (source_id + "\n" + str(entry["url"])).encode()
             ).hexdigest()
             excerpt = (entry.get("excerpt") or "")[:MAX_EXCERPT_CHARS]
             excerpt_kind = (entry.get("excerpt_kind") or "") if excerpt else ""
-            cursor = db.execute(
+            feed_excerpt = " ".join(excerpt.split()) if excerpt_kind == "feed" else None
+            if len(saved_entries) < limit and db.execute(
                 """INSERT OR IGNORE INTO feed_candidates
                    (id,source_id,title,url,published_at,seen_at,excerpt,excerpt_kind,
-                    publication_date,publication_date_source)
-                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    publication_date,publication_date_source,feed_excerpt)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                 (candidate_id, source_id, entry["title"], entry["url"], entry["published_at"],
-                 ts, excerpt, excerpt_kind, entry.get("publication_date"), entry.get("publication_date_source")),
-            )
-            if cursor.rowcount:
+                 ts, excerpt, excerpt_kind, entry.get("publication_date"), entry.get("publication_date_source"), feed_excerpt),
+            ).rowcount:
                 saved_entries.append(entry)
                 candidate_ids.append(candidate_id)
                 continue
             if "publication_date" in entry and entry["published_at"]:
                 db.execute(
-                    """UPDATE feed_candidates SET published_at=:published_at, publication_date=:publication_date,
-                           publication_date_source=:publication_date_source
+                    """UPDATE feed_candidates SET published_at=:published_at,
+                           publication_date=COALESCE(:publication_date,publication_date),
+                           publication_date_source=COALESCE(:publication_date_source,publication_date_source)
                        WHERE id=:id AND (published_at IS NOT :published_at OR
                            (:publication_date IS NOT NULL AND (publication_date IS NOT :publication_date OR
                             publication_date_source IS NOT :publication_date_source)))""",
                     {**entry, "id": candidate_id},
                 )
+            elif _entry_date(entry["published_at"]) is not None:
+                db.execute("UPDATE feed_candidates SET published_at=? WHERE id=? AND published_at IS NULL",
+                           (entry["published_at"], candidate_id))
+            if feed_excerpt:
+                current = db.execute("SELECT feed_excerpt,excerpt,excerpt_kind FROM feed_candidates WHERE id=?",
+                                     (candidate_id,)).fetchone()
+                if current is not None:
+                    previous = current["feed_excerpt"] or (
+                        " ".join(current["excerpt"].split()) if current["excerpt_kind"] == "feed" else ""
+                    )
+                    if previous and previous != feed_excerpt:
+                        supplemented += db.execute(
+                            """UPDATE feed_candidates SET title=?,excerpt=?,excerpt_kind='feed',seen_at=?,feed_excerpt=?,
+                               feed_content_revision=material_revision+1,material_revision=material_revision+1 WHERE id=?""",
+                            (entry["title"], excerpt, ts, feed_excerpt, candidate_id),
+                        ).rowcount
+                        continue
+                    if current["feed_excerpt"] is None:
+                        db.execute("UPDATE feed_candidates SET feed_excerpt=? WHERE id=?", (feed_excerpt, candidate_id))
             if excerpt:
                 supplemented += db.execute(
                     """UPDATE feed_candidates SET title=?,excerpt=?,excerpt_kind=?,
@@ -1754,7 +1781,7 @@ class SourceStore:
                     query_id=query_version(direction_id, domain, scope["route"]["version"] if scope else adapter_name, query),
                     profile_revision=scope["profile_revision"] if scope else None, collected_at=ts,
                     hits=collected_material(db, source_id, entries, excerpt_cap=MAX_EXCERPT_CHARS,
-                                            bind_urls={entry["url"] for entry in new_entries[:limits["entries_per_source_run"]]}),
+                                            bind_urls={entry["url"] for entry in saved_entries}),
                     result={"imported": len(saved_entries), "returned": len(entries)},
                 )
             status = "inactive" if revoked else "failed" if failure else "collected"
@@ -1874,7 +1901,7 @@ class SourceStore:
         try:
             with self._keep_collection_lease(source_id, token):
                 if credentials is not None and isinstance(adapter, LicensedAdapter):
-                    entries = adapter.fetch_authorized(url, credentials)
+                    entries = _apply_time_window(adapter.fetch_authorized(url, credentials))
                 else:
                     entries = fetch_source(adapter, url, adapter_name=adapter_name, web_list=web_list)
         except BudgetExhausted:
@@ -1891,7 +1918,7 @@ class SourceStore:
         with self.workspace.connection(write=True) as db:
             row = self._row(db, source_id)
             if row["lease_token"] != token:
-                return {"source": self._view(db, row), "imported_count": 0}
+                return {"source": self._view(db, row), "imported_count": 0, "attempted": True}
             startup = self._startup(db, startup_revision, row["url"]) if startup_revision else None
             try:
                 self._check_profile_query(db, row)
@@ -1929,7 +1956,7 @@ class SourceStore:
                     provider=actual_provider, direction_id=direction_id, domain=row["domain"], query=query,
                     query_id=source_version, profile_revision=bound.get("revision_id"), collected_at=ts,
                     hits=collected_material(db, source_id, entries, excerpt_cap=MAX_EXCERPT_CHARS,
-                                            bind_urls={entry["url"] for entry in save_entries[:limits["entries_per_source_run"]]}),
+                                            bind_urls={entry["url"] for entry in save_entries}),
                     result={"imported": len(saved_entries), "returned": len(entries)},
                 )
             failures = row["failures"] + 1 if failure else 0
@@ -1971,6 +1998,7 @@ class SourceStore:
                 "imported_count": len(saved_entries),
                 "supplemented_count": supplemented,
                 "batch_id": token if failure is None else None,
+                "attempted": True,
             }
             runlog.log("COLLECT", adapter_name, "ok" if failure is None else "✗",
                        source=row["title"][:40], adapter=adapter_name,
@@ -2030,12 +2058,9 @@ class SourceStore:
                     limits = read_stage_limits(db, "collection")
                     self._retry_startup(db, job, str(exc), blocked=blocked, limits=limits)
 
-    def run_due(self, *, limit: int = 4, daily_slot: str | None = None) -> int:
+    def run_due(self, *, limit: int = 4, daily_slot: str | None = None) -> dict[str, int]:
         now = _now()
         with self.workspace.connection() as db:
-            feed_budget = budget_usage(db, now[:10], "feed")
-            if feed_budget["used"] >= feed_budget["cap"]:
-                return 0
             search_enabled = True
             if self.settings is not None:
                 row = db.execute("SELECT value FROM workspace_settings WHERE key='search'").fetchone()
@@ -2053,12 +2078,21 @@ class SourceStore:
                     (now, now, daily_slot, daily_slot, search_enabled, min(max(limit, 0), 100)),
                 )
             ]
-        for source_id in ids:
+        counts = {"due": len(ids), "attempted": 0, "succeeded": 0, "budget_skipped": 0}
+        for index, source_id in enumerate(ids):
             try:
-                self.collect(source_id, scheduled=True, daily_slot=daily_slot)
+                result = self.collect(source_id, scheduled=True, daily_slot=daily_slot)
+            except BudgetExhausted as exc:
+                if exc.kind == "feed":
+                    counts["budget_skipped"] += len(ids) - index
+                    break
+                counts["budget_skipped"] += 1
             except WorkspaceError:
                 continue
-        return len(ids)
+            else:
+                counts["attempted"] += int(bool(result.get("attempted")))
+                counts["succeeded"] += int(bool(result.get("batch_id")))
+        return counts
 
     def candidates(self, source_id: str) -> list[dict[str, Any]]:
         with self.workspace.connection() as db:

@@ -184,7 +184,9 @@ def record_materials(db: Any, batch_id: str, hits: list[dict[str, Any]]) -> None
 
 def collected_material(db: Any, source_id: str, entries: list[dict[str, Any]], *, excerpt_cap: int,
                        bind_urls: set[str] | None = None) -> list[dict[str, Any]]:
-    by_url = {entry["url"]: entry for entry in entries}
+    by_url = {}
+    for entry in entries:
+        by_url.setdefault(entry["url"], entry)
     allowed = set(by_url) if bind_urls is None else bind_urls
     bound = {row["url"]: dict(row) for row in db.execute(
         """SELECT id AS candidate_id,url,title,excerpt,material_revision FROM feed_candidates

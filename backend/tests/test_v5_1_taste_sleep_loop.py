@@ -489,7 +489,7 @@ def test_01_negative_learning_protected_set_and_zero_token_gate(tmp_path: Path) 
 
 
 def test_02_orthogonal_depth_calibration_preserves_concepts_and_affinity(tmp_path: Path) -> None:
-    """Test 2: too_shallow 与 insufficient 仅抬高 depth_floor 并对浅层 signal_type 写负分，绝不扣概念分、不降 affinity。"""
+    """太浅只抬高深度门槛，证据不足评价保留独立类型权重。"""
     env = _make_env(tmp_path)
     _activate_profile(env, domains=["AI算力"], depth="practical")
 
@@ -526,9 +526,7 @@ def test_02_orthogonal_depth_calibration_preserves_concepts_and_affinity(tmp_pat
     assert s1["concept_weights"]["kv-cache"]["neg"] == before_kv["neg"] == 0.0
     assert s1["concept_weights"]["kv-cache"]["score"] == before_kv["score"]
     assert "flash-attention" not in s1["concept_weights"]
-    # 仅对浅层 signal_type 写负分
-    assert s1["signal_type_weights"]["trend"]["neg"] == pytest.approx(0.4)
-    assert s1["signal_type_weights"]["trend"]["score"] < 0
+    assert "trend" not in s1["signal_type_weights"]
 
     # 再提交 insufficient
     s2 = env.taste.apply_signal_feedback(
@@ -1503,7 +1501,7 @@ def test_10_whitebox_preferences_and_409_optimistic_lock(tmp_path: Path) -> None
         signal_type="trend",
         concepts=["tensor-parallel"],
     )
-    env.briefing.submit_feedback(cluster_id, verdict="too_shallow")
+    env.briefing.submit_feedback(cluster_id, verdict="useful")
     # P1 新协议：睡梦增量以 contributions 携带真实反馈票 ID（可溯源、可整条失效）
     with env.workspace.connection() as db:
         fb_id = db.execute(
@@ -1876,7 +1874,7 @@ def test_signal_depth_feedback_preserves_value_before_and_after_replay(tmp_path:
     assert depth_eval["reason"] == "太浅"
     for state in (env.taste.current(), env.taste.evolve_if_due(force=True, use_model=False)):
         assert "kv-cache" not in state["concept_weights"]
-        assert state["signal_type_weights"]["benchmark"]["neg"] == pytest.approx(0.4)
+        assert "benchmark" not in state["signal_type_weights"]
         assert state["topics"][0]["depth_floor"] == pytest.approx(1.5)
     env.briefing.submit_feedback(cluster_id, verdict="useful")
     for state in (env.taste.current(), env.taste.evolve_if_due(force=True, use_model=False)):
@@ -2186,7 +2184,7 @@ def test_sleep_configurable_budget_batching_and_failover(tmp_path: Path) -> None
     with env.workspace.connection(write=True) as db:
         app_row = db.execute("SELECT value FROM workspace_settings WHERE key='app_configs'").fetchone()
         app_cfg = json.loads(app_row[0]) if app_row else {}
-        app_cfg.setdefault("sleep", {}).update(max_input_tokens=800, max_output_tokens=1200, timeout_seconds=45)
+        app_cfg.setdefault("sleep", {}).update(max_input_tokens=1050, max_output_tokens=1200, timeout_seconds=45)
         db.execute("INSERT OR REPLACE INTO workspace_settings VALUES ('app_configs',?,?,?)", (_json(app_cfg), _id(), _now()))
         disc_row = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
         disc_cfg = json.loads(disc_row[0])
@@ -2205,7 +2203,7 @@ def test_sleep_configurable_budget_batching_and_failover(tmp_path: Path) -> None
     env.sleep_review.run(day=day1, start=start_ts, cutoff=cutoff, use_model=True)
     with env.workspace.connection() as db:
         r1 = json.loads(db.execute("SELECT result_json FROM sleep_review_runs WHERE day=?", (day1,)).fetchone()[0])
-    assert r1["status"] == "reviewed"
+    assert r1["status"] == "partially_reviewed"
     assert r1["requests"] == 1 and r1["ingested"] == total_items
     assert 0 < r1["articles"] < total_items
     assert r1["pending_after"] == total_items - r1["articles"]
@@ -2585,7 +2583,7 @@ def test_invoke_bounded_review_enforces_deadline_and_backup_repacking(tmp_path: 
 
     def _timeout_on_primary(**kw: Any) -> str:
         chat_calls.append({"model_id": kw["model_id"], "timeout": kw["timeout"], "content": kw["messages"][0]["content"]})
-        clock[0] += 29.0
+        clock[0] += 30.0
         raise httpx.ReadTimeout("timed out")
 
     monkeypatch.setattr(env.settings, "_invoke_chat", _timeout_on_primary)

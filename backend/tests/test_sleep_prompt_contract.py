@@ -4,7 +4,7 @@ import pytest
 from mica.knowledge.sleep_review import SleepReview, _review_groups, _review_proof, _review_receipt
 
 
-def _row(n, *, vote="useful", reason_code="primary_evidence", direction_id="public-direction", excerpt=None):
+def _row(n, *, vote="useful", reason_code=None, direction_id="public-direction", excerpt=None):
     source = excerpt if excerpt is not None else (
         f"The prototype measured {20 + n}% lower tail latency than the baseline at equal throughput."
     )
@@ -22,22 +22,34 @@ def _pack(rows, *, anchors=None):
 
 def test_prompt_keeps_public_evidence_and_drops_freeform_context():
     source = "Background context. " * 26 + "The prototype measured 23.2% lower tail latency than the baseline at equal throughput."
-    rows = [_row(1, excerpt=source), _row(2, reason_code=None),
-            _row(3, vote="too_shallow", reason_code="missing_metrics", excerpt=""),
+    rows = [_row(1, excerpt=source, reason_code="primary_evidence"), _row(2),
+            {**_row(3, vote="too_shallow", reason_code="missing_metrics", excerpt=""), "summary": "Describes a prototype without measured results."},
             _row(4, direction_id="unapproved")]
     body = _pack(rows)["content"]
     p = json.loads(body)
     assert [(s["name"], s["goal"]) for s in p["scopes"]] == [("数据中心交换实现", "可核验的时延对照")]
     assert "private-" not in body and "Background context" not in body and "article-" not in body
     assert len(p["articles"]) == 3
-    assert [(a["vote"], a["reason_code"]) for a in p["articles"]] == [
-        ("useful", "primary_evidence"), ("useful", None), ("too_shallow", "missing_metrics"),
-    ]
+    assert [a["vote"] for a in p["articles"]] == ["useful", "useful", "too_shallow"]
+    assert "reason_code" not in body and "primary_evidence" not in body and "missing_metrics" not in body
     first, _, shallow = p["articles"]
     assert first["conclusion"] == source.rsplit(". ", 1)[1]
     assert set(first["conditions"]) == {"comparison_target", "evaluation_scope"}
     assert shallow["conclusion"] is shallow["conditions"] is None
     assert not _pack([_row(4, direction_id="unapproved"), _row(5, direction_id="unapproved")])["content"]
+
+
+def test_reading_result_only_adds_grounded_conditions_missing_from_the_claim_and_proof():
+    proof = "The test compared the prototype against the baseline and found 24% lower tail latency."
+    scope_quote = "The experiment measured the same system under a mixed transactional workload."
+    claim = "The prototype lowers tail latency. " * 40
+    result = "The result applies under a mixed transactional workload."
+    first = {**_row(1, excerpt=proof), "core_claim": claim, "core_result": result, "review_quotes": [scope_quote]}
+    second = {**_row(2), "core_claim": claim, "core_result": result, "review_quotes": [scope_quote]}
+    articles = json.loads(_pack([first, second])["content"])["articles"]
+    assert [a["core_claim"] for a in articles] == [claim, claim]
+    assert articles[0]["core_result"] == result
+    assert "core_result" not in articles[1]
 
 
 def test_model_cannot_regrade_retire_rules_or_request_searches():

@@ -1080,7 +1080,7 @@ class UsageStore:
             "article_key": article_key,
             "url": identity["url"],
             "title": identity["title"][:500],
-            "excerpt": (public_evidence or {}).get("excerpt") or identity["summary"][:1500],
+            "excerpt": (public_evidence or {}).get("excerpt") or identity["summary"],
             "excerpt_from_source": bool((public_evidence or {}).get("excerpt")),
             "domain": identity["domain"],
             "topic": identity["topic_branch"] or identity["domain"],
@@ -1540,14 +1540,14 @@ class UsageStore:
         return {
             "version": 1, "candidate_id": candidate["id"], "source_id": candidate["source_id"],
             "material_revision": candidate["material_revision"], "url": candidate["url"],
-            "title": candidate["title"][:500], "excerpt": (candidate["excerpt"] or "")[:4000],
+            "title": candidate["title"][:500], "excerpt": candidate["excerpt"] or "",
             "source_title": candidate["source_title"][:300], "domain": candidate["source_domain"],
             "topic": str(brief.get("topic") or candidate["source_domain"])[:300],
             "topic_branch": str(brief.get("topic_branch") or "")[:120],
             "direction_id": direction.get("id", ""),
             "direction_name": direction.get("name", ""), "batches": batches,
             "concepts": [str(x).strip() for x in (brief.get("concepts") or []) if str(x).strip()][:8],
-            "screening": {key: str(brief.get(key) or "")[:1500]
+            "screening": {key: str(brief.get(key) or "")
                           for key in ("title", "summary", "signal_type", "core_claim", "core_claim_evidence",
                                       "core_result", "core_result_evidence")},
             "card": {key: str(context.get(key) or "")[:1500]

@@ -27,7 +27,7 @@ type UpdateCheck = {
   reason?: string;
   latest?: string;
   has_update?: boolean;
-  release_url?: string;
+  source?: "gitee" | "github";
 };
 
 function repoSlug(url: string): string | null {
@@ -180,26 +180,26 @@ export function AboutSettings() {
               国内下载（Gitee）
             </a>
           )}
-          <a className="workspace-btn" href={update?.release_url ?? `${projectUrl}/releases`} target="_blank" rel="noreferrer">
+          <a className="workspace-btn" href={`${projectUrl}/releases`} target="_blank" rel="noreferrer">
             GitHub Releases
           </a>
         </div>
         {update?.state === "ok" && update.has_update && (
           <p className="workspace-banner" role="status">
-            新版本 v{update.latest} 已发布。
+            新版本 v{update.latest} 已发布{update.source === "gitee" ? "（Gitee）" : "（GitHub）"}。
             {info.gitee_url && <a href={`${info.gitee_url}/releases`} target="_blank" rel="noreferrer">国内下载（Gitee）</a>}
-            <a href={update.release_url} target="_blank" rel="noreferrer">前往 GitHub 下载</a>
+            <a href={`${projectUrl}/releases`} target="_blank" rel="noreferrer">前往 GitHub 下载</a>
             （仅提醒，不自动安装）
           </p>
         )}
         {update?.state === "ok" && !update.has_update && (
-          <p className="workspace-note" role="status">已是最新版本。</p>
+          <p className="workspace-note" role="status">经 GitHub 核对，已是最新版本。</p>
         )}
         {update?.state === "unavailable" && (
           <p className="workspace-note" role="status">暂时无法检查：{update.reason}。</p>
         )}
         <p className="workspace-note">
-          检查更新优先读取 Gitee 版本清单（国内直连），不可达时走 GitHub Releases；安装包从上述发行版页面手动下载，mica 不会自动下载或安装。
+          优先检查 Gitee 版本清单。镜像未发现更新时向 GitHub 核对。安装包可在发行版页面手动下载。
         </p>
       </section>
 

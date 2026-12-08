@@ -17,7 +17,7 @@ from . import runlog
 from .source_excerpt import source_ranking_quotes, specific_excerpt
 from .source_recommendations import DiscoveryModels, parse_json_block
 from .taste import extract_concepts, normalize_concept
-from .usage import PRIMARY_ADAPTERS
+from .usage import is_primary_source, parse_source_tier
 from .workspace import WorkspaceError, _json
 
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
@@ -87,8 +87,14 @@ LEGACY_TASTE_FILTER_PATTERN = LEGACY_TASTE_FILTER_PREFIX + "%"
 LEGACY_TASTE_FILTER_SQL = f"(f.decision='filtered' AND f.reason LIKE '{LEGACY_TASTE_FILTER_PATTERN}')"
 SCREENING_FILTERED_SQL = f"COALESCE(f.decision='filtered' AND NOT {LEGACY_TASTE_FILTER_SQL}, 0)"
 SCREENING_INCOMPLETE_SQL = f"(f.decision='selected' AND NOT {BRIEF_READY_SQL})"
+L1_UNMATCHED_TOPIC_REASON = "未命中活跃专题或核心关注词（0-Token 前置降噪）"
 SCREENING_PENDING_SQL = f"""(f.candidate_id IS NULL OR {SCREENING_INCOMPLETE_SQL}
     OR {LEGACY_TASTE_FILTER_SQL}
+    OR (f.decision='filtered' AND f.reason='{L1_UNMATCHED_TOPIC_REASON}' AND f.model_uid='' AND f.brief_json IS NULL
+        AND c.seen_at>=strftime('%Y-%m-%dT%H:%M:%f', :cutoff, '-14 days')
+        AND ((:profile_revision IS NOT NULL AND f.profile_revision_id IS NOT :profile_revision)
+             OR COALESCE(f.policy_revision_id,'') IS NOT
+                COALESCE((SELECT revision_id FROM workspace_settings WHERE key='domain_prompts'),'')))
     OR (f.reason='{PROFILE_EXCLUDED_REASON}' AND :profile_revision IS NOT NULL
         AND f.profile_revision_id IS NOT :profile_revision
         AND (f.model_uid='' OR {BRIEF_READY_SQL})))"""
@@ -141,9 +147,9 @@ class PartialScreeningFailure(Exception):
         self.entries = entries
 
 
-def _field(value: Any, limit: int) -> str:
+def _field(value: Any, limit: int | None = None) -> str:
     text = " ".join(value.split()) if isinstance(value, str) else ""
-    return text if len(text) <= limit else ""
+    return text if limit is None or len(text) <= limit else ""
 
 
 def _match_term(term: str, text_lower: str) -> bool:
@@ -281,7 +287,7 @@ def _grounded_core(result: dict[str, Any], field: str, excerpt: str, limit: int)
 def _editorial_brief(result: dict[str, Any], material: dict[str, Any], language: str) -> IntelligenceBrief | None:
     excerpt = material["excerpt"]
     title = _field(result.get("title"), 180)
-    summary = _field(result.get("summary"), 480)
+    summary = _field(result.get("summary"))
     topic = _field(result.get("topic"), 60)
     supplied_numbers = set(_NUMBER.findall(material["title"] + "\n" + excerpt))
     extra = set(_NUMBER.findall(title + "\n" + summary)) - supplied_numbers
@@ -490,7 +496,6 @@ def screening_score(row: Any, brief: dict[str, Any], profile: dict[str, Any],
     }
 
 
-L1_UNMATCHED_TOPIC_REASON = "未命中活跃专题或核心关注词（0-Token 前置降噪）"
 _ROUNDUP_TITLE_RE = re.compile(r"\b(?:roundup|weekly|digest|newsletter|webinar|press\s+release|sponsored|hype)\b|周报|快讯|盘点|汇总", re.I)
 _EMPIRICAL_QUANT_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:%|ms|us|ns|gbps|tbps|mhz|ghz|db|ber|pj/bit|flops|tokens?|x|qubits?)\b|\d+(?:\.\d+)?\s*倍", re.I)
 _EMPIRICAL_CUES_RE = re.compile(r"\b(?:benchmark|ablation|dataset|latency|throughput|accuracy|error\s+rate|baseline|outperform|regression|measured|open-?source|code\s+released|repository)\b|实测|消融|吞吐|延迟|基准|开源", re.I)
@@ -504,10 +509,13 @@ def empirical_l1_admission_score(row: Any) -> int:
     text = f"{title} {excerpt[:800]}"
     q = len({m.group(0).casefold() for m in _EMPIRICAL_QUANT_RE.finditer(text)})
     e = len({m.group(0).casefold() for m in _EMPIRICAL_CUES_RE.finditer(text)})
+    fields = row.keys() if hasattr(row, "keys") else ()
+    adapter = str(row["adapter"]) if "adapter" in fields else ""
+    tier = parse_source_tier(row["source_config_json"]) if "source_config_json" in fields else ""
+    primary = is_primary_source(adapter, tier)
     if not ((q >= 1 and e >= 1) or (q >= 2 and len(excerpt.strip()) >= 120)):
-        return 0
-    adapter = str(row["adapter"]) if hasattr(row, "keys") and "adapter" in row.keys() else ""
-    sc = (2 if q >= 2 else q) + min(3, e) + (1 if adapter in PRIMARY_ADAPTERS else 0)
+        return 3 if primary and source_ranking_quotes(excerpt) else 0
+    sc = min(2, q) + min(3, e) + int(primary)
     return sc if sc >= 3 else 0
 
 

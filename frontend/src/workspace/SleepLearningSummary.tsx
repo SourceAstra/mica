@@ -23,6 +23,8 @@ const RUN_STATUS: Record<NonNullable<SleepLearning["status"]>, string> = {
   no_evidence: "本地巩固完成 · 暂无可归纳的公开反馈",
   rules_only: "本地巩固完成 · 0 模型 Token",
   reviewed: "已完成模型复盘",
+  partially_reviewed: "模型复盘部分完成 · 剩余证据留队",
+  input_budget_insufficient: "模型输入预算不足 · 证据留队",
   degraded_no_llm: "无可用归纳额度或模型 · 已完成本地巩固",
   invalid_model_review: "模型输出校验未通过 · 已完成本地巩固",
   model_interrupted: "模型归纳中断 · 已完成本地巩固",

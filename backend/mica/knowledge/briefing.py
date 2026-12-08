@@ -174,8 +174,20 @@ def _cluster_article_key(cluster_id: str, candidate_id: str | None, url: str | N
 def _split_rated_cluster_rows(db: Any, rows: list[Any]) -> tuple[list[Any], list[Any]]:
     keys = [_cluster_article_key(row["id"], row["_primary_candidate_id"], row["_primary_url"]) for row in rows]
     evaluated = UsageStore.fetch_evaluation_map(db, keys)
-    unrated = [row for row, key in zip(rows, keys, strict=True) if key not in evaluated]
-    return unrated, [row for row, key in zip(rows, keys, strict=True) if key in evaluated]
+    unrated, rated = [], []
+    for row, key in zip(rows, keys, strict=True):
+        vote = _cluster_evaluation(row["_primary_candidate_id"], row["_primary_feed_content_revision"], evaluated.get(key))
+        (rated if vote else unrated).append(row)
+    return unrated, rated
+
+
+def _cluster_evaluation(candidate_id: str | None, revision: int | None,
+                        vote: dict[str, Any] | None) -> dict[str, Any] | None:
+    if vote and revision:
+        evidence = vote.get("evidence") or {}
+        if evidence.get("candidate_id") != candidate_id or (evidence.get("material_revision") or 0) < revision:
+            return None
+    return vote
 
 
 def _legacy_dismissed_cluster_ids(db: Any) -> set[str]:
@@ -663,6 +675,7 @@ class BriefingService:
                 "excl_hits": excl_hits,
                 "concepts": norm_concepts[:8],
                 "tokens": _title_tokens(title),
+                "source_title_tokens": _title_tokens(r["raw_title"]),
                 "cluster_key": ck,
                 "canon_url": canonical_signal_url(r["url"]),
                 "grounded_quotes": quotes,
@@ -671,6 +684,7 @@ class BriefingService:
                 "evidence_text": excerpt,
                 "direction_fit": direction_fit,
                 "already_known": already_known,
+                "reviewed": already_known or bool(verdict and (same_material or same_excerpt or original_vote)),
             }
             canon_url = item["canon_url"]
             def compatible(group: dict[str, Any]) -> bool:
@@ -678,10 +692,16 @@ class BriefingService:
                 return not (_contains_new_evidence(quotes, first["evidence_text"])
                             or _contains_new_evidence(first["grounded_quotes"], excerpt))
 
-            merged = next((grp for grp in (*by_url.get(canon_url, []), *by_key.get(ck, [])) if compatible(grp)), None)
+            merged = next((grp for grp in by_url.get(canon_url, []) if compatible(grp)), None)
             if merged is None:
-                merged = next((grp for grp in groups if grp["domain"] == item["domain"]
-                               and _jaccard(grp["tokens"], item["tokens"]) >= 0.65 and compatible(grp)), None)
+                hinted = by_key.get(ck, [])
+                merged = next((grp for grp in hinted if grp["domain"] == item["domain"]
+                               and set(quotes).intersection(grp["members"][0]["grounded_quotes"])
+                               and compatible(grp)), None)
+                if merged is None:
+                    merged = next((grp for grp in groups if grp["domain"] == item["domain"]
+                                   and _jaccard(grp["members"][0]["source_title_tokens"], item["source_title_tokens"]) >= 0.65
+                                   and compatible(grp)), None)
             if merged:
                 merged["members"].append(item)
             else:
@@ -909,6 +929,7 @@ class BriefingService:
                     "score_breakdown": breakdown,
                     "quality_score": quality_score,
                     "needs_direction_review": fit.status == "review",
+                    "reviewed": all(member["reviewed"] for member in members),
                     "tokens": grp["tokens"],
                     "tier": tier,
                     "is_exploration": 0,
@@ -925,7 +946,7 @@ class BriefingService:
 
         # MMR 多样性重排与跨界探索槽（防同质化与信息茧房）
         active_pool = [c for c in built_clusters if not c["dismissed"]]
-        active_pool.sort(key=lambda c: (c["score"], len(c["members"])), reverse=True)
+        active_pool.sort(key=lambda c: (c["reviewed"], -c["score"], -len(c["members"])))
         for c in active_pool:
             if c["tier"] == "T2":
                 pass
@@ -958,7 +979,7 @@ class BriefingService:
                 pick = capped[0]
                 remaining.remove(pick)
             else:
-                pick = max(capped, key=_mmr_val)
+                pick = max(capped, key=lambda c: (not c["reviewed"], _mmr_val(c)))
                 remaining.remove(pick)
             if pick["tier"] not in ("T0", "T1"):
                 pick["tier"] = "T1"
@@ -982,7 +1003,8 @@ class BriefingService:
             lead_domains = {c["domain"] for c in selected_head[:5]}
             exploration_pool = [
                 c for c in built_clusters
-                if not c["dismissed"] and not c["needs_direction_review"] and c["id"] not in selected_ids and c["quality_score"] >= 2.2
+                if not c["reviewed"] and not c["dismissed"] and not c["needs_direction_review"]
+                and c["id"] not in selected_ids and c["quality_score"] >= 2.2
             ]
             cross_domain = [c for c in exploration_pool if c["domain"] not in lead_domains]
             same_domain = [c for c in exploration_pool if c["domain"] in lead_domains]
@@ -995,8 +1017,7 @@ class BriefingService:
 
         top_clusters = sorted(
             [c for c in built_clusters if c["id"] in selected_ids],
-            key=lambda c: c["score"],
-            reverse=True,
+            key=lambda c: (c["reviewed"], -c["score"]),
         )[:config["briefing_head_limit"] + exp_count]
         top_cluster_ids = _json([c["id"] for c in top_clusters])
         zone_name = self.discovery._policy()["value"].get("timezone", "Asia/Shanghai")
@@ -1193,7 +1214,7 @@ class BriefingService:
         member_rows = db.execute(
             f"""SELECT m.cluster_id, m.is_primary, c.id AS candidate_id, c.source_id, c.title,
                        c.url, COALESCE(c.publication_date,c.published_at) AS published_at,
-                       c.publication_date_source, c.seen_at, c.excerpt, s.title AS source_title, s.adapter,
+                       c.publication_date_source, c.seen_at, c.excerpt, c.feed_content_revision, s.title AS source_title, s.adapter,
                        p.source_hash AS paper_hash, p.item_id AS paper_item_id, f.brief_json AS primary_brief_json
                 FROM signal_cluster_members m
                 JOIN feed_candidates c ON c.id=m.candidate_id
@@ -1205,12 +1226,15 @@ class BriefingService:
             cluster_ids,
         ).fetchall()
         members_by_cluster: dict[str, list[dict[str, Any]]] = {cid: [] for cid in cluster_ids}
+        primary_material: dict[str, tuple[str | None, int | None]] = {}
         paper_by_cluster: dict[str, dict[str, Any]] = {}
         core_by_cluster: dict[str, dict[str, str]] = {}
         for m in member_rows:
             member = dict(m)
+            revision = member.pop("feed_content_revision")
             brief = json.loads(member.pop("primary_brief_json") or "{}")
             if m["is_primary"]:
+                primary_material[m["cluster_id"]] = (m["candidate_id"], revision)
                 core_by_cluster[m["cluster_id"]] = {
                     key: brief[key] for key in ("core_claim", "core_result", "core_claim_evidence", "core_result_evidence")
                     if isinstance(brief.get(key), str) and brief[key]
@@ -1230,11 +1254,12 @@ class BriefingService:
             key_by_cluster[r["id"]] = _cluster_article_key(r["id"], primary_cid, primary_url)
         eval_map = self.usage.evaluation_map_for_keys(list(key_by_cluster.values()), connection=db)
 
-        verdict_by_cluster = {ident: (eval_map.get(key) or {}).get("verdict") for ident, key in key_by_cluster.items()}
         kept_topics = load_item_topics_map(db, [r["kept_item_id"] for r in rows if r["kept_item_id"]])
 
         out: list[dict[str, Any]] = []
         for r in rows:
+            candidate_id, revision = primary_material.get(r["id"], (None, None))
+            evaluation = _cluster_evaluation(candidate_id, revision, eval_map.get(key_by_cluster[r["id"]]))
             bd = json.loads(r["score_breakdown_json"] or "{}") if "score_breakdown_json" in r.keys() else {}
             members = members_by_cluster.get(r["id"], [])
             latest_seen_at = max((m["seen_at"] for m in members if m.get("seen_at")), default="") or r["created_at"]
@@ -1273,8 +1298,8 @@ class BriefingService:
                     "kept_item_id": r["kept_item_id"],
                     "kept_topics": kept_topics.get(r["kept_item_id"] or "", []),
                     "paper": paper_by_cluster.get(r["id"]),
-                    "user_verdict": verdict_by_cluster.get(r["id"]),
-                    "evaluation": eval_map.get(key_by_cluster.get(r["id"], "")),
+                    "user_verdict": evaluation.get("verdict") if evaluation else None,
+                    "evaluation": evaluation,
                     "members": members,
                     "created_at": r["created_at"],
                     "updated_at": r["updated_at"],
@@ -1333,7 +1358,8 @@ class BriefingService:
                 {"start": today_start, "end": today_end, "domain": domain},
             ).fetchone()
             cluster_rows = db.execute(
-                """SELECT sc.*, m.candidate_id AS _primary_candidate_id, c.url AS _primary_url
+                """SELECT sc.*, m.candidate_id AS _primary_candidate_id, c.url AS _primary_url,
+                          c.feed_content_revision AS _primary_feed_content_revision
                    FROM signal_clusters sc
                    LEFT JOIN signal_cluster_members m ON m.cluster_id=sc.id AND m.is_primary=1
                    LEFT JOIN feed_candidates c ON c.id=m.candidate_id
@@ -1343,6 +1369,9 @@ class BriefingService:
             ).fetchall()
             if unrated_only:
                 cluster_rows = _split_rated_cluster_rows(db, cluster_rows)[0]
+            if briefing:
+                head_order = {key: i for i, key in enumerate(json.loads(briefing["top_cluster_ids_json"] or "[]"))}
+                cluster_rows.sort(key=lambda row: head_order.get(row["id"], len(head_order)))
             taste_state = self.taste.current()
             try:
                 quota = float(taste_state.get("exploration_quota", 0.1))
@@ -1839,7 +1868,7 @@ class BriefingService:
             lang = read_output_language(db)["language"]
             brief_dict = json.loads(row["brief_json"]) if row["brief_ready"] and row["brief_json"] else asdict(
                 _source_brief(row["title"], row["excerpt"], lang, domain=row["domain"]) or IntelligenceBrief(
-                    row["title"], (row["excerpt"] or row["title"])[:480], "source",
+                    row["title"], row["excerpt"] or row["title"], "source",
                     topic=row["domain"], language=lang, why_you=reason[:60],
                     cluster_key=_fallback_cluster_key(row["title"], row["domain"]),
                 )

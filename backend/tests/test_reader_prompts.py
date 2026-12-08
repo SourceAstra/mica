@@ -171,8 +171,10 @@ def test_builtin_report_prompts_composed_from_shared_body() -> None:
     cfg = load_reader_prompts()
     assert cfg["report"]["read"] == LEGACY_REPORT_PROMPTS["read"]
     assert cfg["report"]["translate"] == LEGACY_REPORT_PROMPTS["translate"]
-    assert cfg["report"]["markdown_web"] == _WEB_OPENING + "\n" + _WEB_BODY + _REPORT_DISCIPLINE
-    assert cfg["report"]["markdown_paper"] == _PAPER_OPENING + "\n" + _PAPER_BODY + _REPORT_DISCIPLINE
+    web_body = _WEB_BODY.replace("## 1. 核心事实与量化基线\n", "## 1. 核心论点\n", 1)
+    paper_body = _PAPER_BODY.replace("## 2. 核心机制与设计权衡\n", "## 2. 核心论点\n", 1)
+    assert cfg["report"]["markdown_web"] == _WEB_OPENING + "\n" + web_body + _REPORT_DISCIPLINE
+    assert cfg["report"]["markdown_paper"] == _PAPER_OPENING + "\n" + paper_body + _REPORT_DISCIPLINE
 
 
 def test_prompt_body_matches_user_source_files() -> None:
@@ -194,10 +196,11 @@ def test_prompt_body_matches_user_source_files() -> None:
 
 
 def test_report_variants_keep_layout_contract() -> None:
-    """两版报告=用户文稿五节结构+内置附加纪律；首节节名是快读论点抽取契约。"""
+    """两版报告保留五节结构，各自在对应节次使用统一的核心论点标题。"""
     cfg = load_reader_prompts()
     assert "## 1. 痛点与实质增量" in cfg["report"]["markdown_paper"]
-    assert "## 1. 核心事实与量化基线" in cfg["report"]["markdown_web"]
+    assert "## 2. 核心论点" in cfg["report"]["markdown_paper"]
+    assert "## 1. 核心论点" in cfg["report"]["markdown_web"]
     for key in ("markdown_web", "markdown_paper"):
         md = cfg["report"][key]
         assert "分五节撰写" in md and "## 5." in md and "## 6." not in md, "用户文稿为五节结构"
