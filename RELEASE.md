@@ -11,6 +11,12 @@
 ./build.sh v0.1.3           # 首参=版本号 → 自动升级版本信息（6 处）+ 生成 docs/releases/v0.1.3.md 草稿 + 本机出全平台安装包
 ```
 
+打包冒烟（deb 安装后建议跑一次；包内运行时直起 ASGI 应用验 health+4 端点，脚本自建临时数据目录、不占端口不碰真实数据）：
+
+```bash
+PYTHONPATH=/opt/mica/app/backend /opt/mica/runtime/python/bin/python3.12 scripts/verify-packaged-api.py
+```
+
 随后润色一份文件：`docs/releases/v0.1.3.md`（GitHub Release 正文），并跑
 `./release_sync.sh v0.1.3` 派生 CHANGELOG 节与关于页更新卡。
 

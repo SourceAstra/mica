@@ -14,7 +14,12 @@ from .cancellation import copy_token_context
 from .discovery_preferences import PROFILE_EXCLUDED_REASON, assess_candidate
 from .domain_policy import domain_key, policy_for
 from . import runlog
-from .source_excerpt import source_ranking_quotes, specific_excerpt
+from .source_excerpt import (
+    source_ranking_quotes,
+    specific_excerpt,
+    verify_structured_claims,
+    check_text_relations_against_quote,
+)
 from .source_recommendations import DiscoveryModels, parse_json_block
 from .taste import extract_concepts, normalize_concept
 from .usage import is_primary_source, parse_source_tier
@@ -129,6 +134,7 @@ class IntelligenceBrief:
     core_claim_evidence: str = ""
     core_result_evidence: str = ""
     ranking_evidence_quotes: tuple[str, ...] = ()
+    verified_claims: tuple[dict[str, str], ...] = ()
     concepts: tuple[str, ...] = ()
 
 
@@ -275,12 +281,20 @@ def _grounded_core(result: dict[str, Any], field: str, excerpt: str, limit: int)
     if not text or not quote or quote not in excerpt:
         return "", ""
     def quantities(value: str) -> set[str]:
-        value = value.casefold().replace("％", "%").replace("倍", "x")
+        value = value.casefold().replace("％", "%").replace("×", "x").replace("倍", "x")
+        value = re.sub(r"\s*(?:times|-?fold)\b", "x", value)
+        value = re.sub(r"\s*percent(?:age)?\b", "%", value)
+        value = re.sub(r"(\d+(?:\.\d+)?)\s+and\s+(\d+(?:\.\d+)?)\s*(x|%)", r"\1\3 and \2\3", value)
         return {re.sub(r"\s+", "", m.group()) for m in re.finditer(
             r"\d+(?:[.,]\d+)*(?:\s*(?:%|x|ms|us|ns|gb|tb|mb|s|tokens?)(?![a-z]))?", value,
         )}
     if quantities(text) - quantities(quote):
         return "", ""
+    rel_status = check_text_relations_against_quote(text, quote)
+    if rel_status == "contradiction":
+        return "", ""
+    if rel_status == "unverifiable_cross_lang":
+        return quote[:limit], quote
     return text, quote
 
 
@@ -365,6 +379,7 @@ def _editorial_brief(result: dict[str, Any], material: dict[str, Any], language:
     if not concepts_list:
         concepts_list = extract_concepts(f"{title} {excerpt[:200]}", limit=5)
 
+    verified_claims = verify_structured_claims(result.get("quantitative_claims"), excerpt) if ev_level == "primary" else ()
     return IntelligenceBrief(
         title,
         summary,
@@ -384,7 +399,8 @@ def _editorial_brief(result: dict[str, Any], material: dict[str, Any], language:
         core_result=core_result,
         core_claim_evidence=claim_evidence,
         core_result_evidence=result_evidence,
-        ranking_evidence_quotes=source_ranking_quotes(excerpt) if ev_level == "primary" else (),
+        ranking_evidence_quotes=tuple(dict.fromkeys((*source_ranking_quotes(excerpt), *(c["verbatim_quote"] for c in verified_claims)))) if ev_level == "primary" else (),
+        verified_claims=verified_claims,
         evidence_level=ev_level,  # type: ignore[arg-type]
         topic_branch=topic_branch,
         knowledge_delta=k_delta,  # type: ignore[arg-type]
@@ -778,13 +794,14 @@ def preprocess_batch(
         "knowledge_delta('new_evidence'|'data_update'|'counter_evidence'|'routine')、"
         "why_you(<=60字具体关联理由)、cluster_key(用于多源同事件聚合的英文短横线标识)、metrics(至多4个来自原文的量化短标签)、"
         "concepts(可选，2至5个标准化中英技术术语数组，英文用小写短横线如448g-serdes，无明显专有名词可留空数组)。"
-        "core_claim(<=160字，简洁核心论点，说明对象和机制)、core_result(<=280字，主要结论，保留对象、指标名、单位、比较基线/适用条件及代价，原文缺失则不补写)。"
+        "core_claim(<=160字，简洁核心论点，说明对象和机制)、core_result(<=280字，主要结论，保留对象、指标名、单位、限定词[最高/平均/中位数/至少，严禁将最高改平均]与英文原名比较基线，原文缺失则不补写)。"
         "各自提供 core_claim_evidence、core_result_evidence(<=600字符的连续原文逐字片段，必须完整支撑对应结论)；无依据的字段留空。"
+        "quantitative_claims(可选数组，仅原文有明确量化对照时填，每项含 metric、value、baseline、verbatim_quote，后三者须逐字抄自原文；同句多组数字与不同基线必须拆成多条，无明确对照对象留空数组)。"
         "数字必须保持所绑定片段中的单位、口径和方向，不能用另一个指标的同值数字充当依据；metrics须含指标名和口径，禁止裸数字标签。"
         "标题、摘要、专题中的数字保留原写法与单位（含千分位），不换算、不四舍五入。"
         "数字口径不明则省略该数字。严禁补写原文未给出的结论。\n"
         "只输出 JSON 数组，每个输入原 index 出现一次，字段 index、keep(bool)、reason(简短理由)、title、summary、topic、key_points、"
-        "relevance、novelty、depth、signal_type、evidence_level、topic_branch、knowledge_delta、why_you、cluster_key、metrics、concepts、core_claim、core_result、core_claim_evidence、core_result_evidence。\n"
+        "relevance、novelty、depth、signal_type、evidence_level、topic_branch、knowledge_delta、why_you、cluster_key、metrics、concepts、core_claim、core_result、core_claim_evidence、core_result_evidence、quantitative_claims。\n"
         f"{taste_block}"
     )
 

@@ -1,7 +1,7 @@
 """从本地 Mica 工作区数据库导出真实历史数据，生成 sim_taste_sleep_14d.py 可直接回放的 --dataset JSON。
 
 运行方式（在仓库根目录）：
-    python scripts/export_sim_dataset.py --db /home/he/mica/.data/runtime.sqlite --days 30 --out scripts/eval_reports/real_dataset.json
+    python scripts/export_sim_dataset.py --db .data/runtime.sqlite --days 30 --out scripts/eval_reports/real_dataset.json
     python scripts/sim_taste_sleep_14d.py --dataset scripts/eval_reports/real_dataset.json
 """
 
@@ -38,7 +38,7 @@ def _find_db_path(workspace: Path | None, db_path: Path | None) -> Path:
             raise FileNotFoundError(f"找不到数据库文件: {db_path}")
         return db_path
     root = (workspace or Path.home() / ".mica").expanduser()
-    for name in ("mica.db", "workspace.db", "knowledge.db"):
+    for name in ("runtime.sqlite", "mica.db", "workspace.db", "knowledge.db"):
         cand = root / name
         if cand.exists():
             return cand

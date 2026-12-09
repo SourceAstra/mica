@@ -179,6 +179,7 @@ export type OutputReference = {
   title: string;
   domain?: string;
   source_item_id?: string | null;
+  media_type?: string;
   excerpt?: string;
   trust_tier?: "human_verified" | "ai_anchored" | "archived_vault";
   visibility?: "public_source" | "local_only";

@@ -18,22 +18,6 @@
 
 .theme-light .radar-date-segmented button[aria-pressed="true"] { color: rgb(255, 255, 255); }
 
-.radar-day-picker { position: relative; display: inline-flex; align-items: center; }
-
-.radar-day-native { position: absolute; inset: 0px; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
-
-.radar-day-trigger { display: inline-flex; align-items: center; gap: 5px; min-height: 36px; padding: 4px 11px; border: 1px dashed var(--v5-line); border-radius: 8px; background: var(--v5-field); color: var(--v5-muted); font-size: 12.5px; font-weight: 500; white-space: nowrap; transition: border-color 0.14s, color 0.14s, background 0.14s; }
-
-.radar-day-trigger:hover { border-color: var(--v5-mica-border); color: var(--v5-mica-strong); background: var(--v5-mica-soft); }
-
-.radar-day-chip { display: inline-flex; align-items: center; gap: 2px; min-height: 36px; padding: 2px 6px 2px 11px; border: 1px solid var(--v5-mica-border); border-radius: 8px; background: var(--v5-mica-soft); color: var(--v5-mica-strong); }
-
-.radar-day-chip-main { display: inline-flex; align-items: center; gap: 5px; border: 0px; background: transparent; color: inherit; font-size: 12.5px; font-weight: 600; padding: 2px 4px 2px 0px; white-space: nowrap; }
-
-.radar-day-chip-clear { display: inline-grid; place-items: center; width: 22px; height: 22px; border: 0px; border-radius: 6px; background: transparent; color: inherit; opacity: 0.8; }
-
-.radar-day-chip-clear:hover { opacity: 1; background: var(--v5-surface); }
-
 .radar-heartbeat { display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 5px 12px; border: 1px solid var(--v5-line); border-radius: 999px; background: var(--v5-field); color: var(--v5-muted); font: inherit; font-size: 12.5px; text-align: left; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
 
 .radar-heartbeat:hover { border-color: var(--v5-mica-border); color: var(--v5-text); }
@@ -54,8 +38,6 @@
 .discovery-header-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 
 .discovery-header-actions .radar-time-controls { flex: 0 1 auto; }
-
-.discovery-header-actions .radar-day-picker { margin-inline-start: 4px; }
 
 /* 微缩流水线条（默认态）：一行四枚层级 chip + 按需展开 */
 .radar-funnel-strip { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 8px; border: 1px solid var(--v5-line); border-radius: 11px; background: var(--v5-field); }

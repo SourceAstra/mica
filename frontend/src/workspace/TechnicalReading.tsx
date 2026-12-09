@@ -31,6 +31,7 @@ import {
   UNIFIED_VERDICT_LABELS,
 } from "./EvaluationBadge";
 import type { EvaluateResponse } from "./EvaluationBadge";
+import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
 import { GeminiReading } from "./GeminiReading";
 import type { ExternalReadingReport } from "./GeminiReading";
 import { MarkdownView } from "./MarkdownView";
@@ -40,7 +41,7 @@ import type { OriginalView } from "./ReadingOriginalPane";
 import { ReadingReportEditor } from "./ReadingReportEditor";
 import { settingsLocation } from "./routes";
 import { KeepTopicsModal } from "./TopicTagsModal";
-import type { KnowledgeEntry, ReaderChatMessage, ReadingCardClaim, ReadingEvaluation, UnifiedFeedbackVerdict } from "./types";
+import type { DiscoveryPaper, KnowledgeEntry, ReaderChatMessage, ReadingCardClaim, ReadingEvaluation, UnifiedFeedbackVerdict } from "./types";
 import { useReaderChat } from "./useReaderChat";
 import "./technicalReading.css";
 
@@ -112,6 +113,7 @@ export function ReadingEvaluationBar({
   domain,
   keptItemId,
   sourceId,
+  paper,
   variant = "ribbon",
   highlightRequired = false,
   requiredHint = "",
@@ -129,6 +131,7 @@ export function ReadingEvaluationBar({
   domain?: string;
   keptItemId?: string | null;
   sourceId?: string | null;
+  paper?: DiscoveryPaper;
   variant?: "ribbon" | "card";
   highlightRequired?: boolean;
   requiredHint?: string;
@@ -256,7 +259,7 @@ export function ReadingEvaluationBar({
     }
   };
 
-  const showKeepAction = targetType === "candidate" && currentVerdict === "high_value";
+  const showKeepAction = targetType === "candidate" && !paper && currentVerdict === "high_value";
   const showNoValueHint = targetType === "candidate" && currentVerdict === "irrelevant";
   const showVerifyAction =
     targetType === "knowledge_page" &&
@@ -339,12 +342,16 @@ export function ReadingEvaluationBar({
         </div>
       </div>
 
-      {(effectMsg || showKeepAction || showNoValueHint || showVerifyAction || error) && (
+      {(effectMsg || paper?.downloaded || showKeepAction || showNoValueHint || showVerifyAction || error) && (
         <div className="tr-eval-feedback">
           {effectMsg && (
             <span className="tr-eval-effect" role="status">
               {effectMsg}
             </span>
+          )}
+          {paper?.downloaded && (
+            <DiscoveryPaperActions paper={paper} title={title} suggestedTopic={domain} showOriginalActions={false}
+              onSaved={(itemId) => onKept?.(itemId)} />
           )}
           {showKeepAction && (
             effectiveKeptId ? (
@@ -549,7 +556,7 @@ function TechnicalReadingWorkbench({
   onSavedNote?: () => void;
   onEvaluated?: (res: EvaluateResponse) => void;
   onClaimChanged?: Target["onClaimChanged"];
-  onKept?: (itemId: string) => void;
+  onKept?: (itemId: string, kind: "snapshot" | "paper") => void;
   onClose: () => void;
 }) {
   const [mode, setMode] = useState<ReadingMode>("choose");
@@ -1053,14 +1060,21 @@ function TechnicalReadingWorkbench({
               domain={ws.domain}
               keptItemId={ws.kept_item_id}
               sourceId={ws.source_id}
+              paper={targetType === "candidate" && ws.attachment.kind === "pdf" ? {
+                candidate_id: targetId, downloaded: ws.attachment.downloaded, item_id: ws.attachment.item_id ?? null,
+              } : undefined}
               highlightRequired={pendingCloseForEval && ws.evaluation == null}
               requiredHint="请先评价后再关闭（质量差可直接点「👎 没用」，无需填写伴读结果）"
               onEvaluated={handleEvaluationSaved}
               onEvaluateError={() => setEvalApiFailed(true)}
               onForceClose={evalApiFailed ? onClose : undefined}
               onKept={(itemId) => {
-                setWs((current) => current && { ...current, kept_item_id: itemId });
-                onKept?.(itemId);
+                const isPaper = ws.attachment.kind === "pdf";
+                setWs((current) => current && {
+                  ...current, kept_item_id: itemId,
+                  attachment: isPaper ? { ...current.attachment, item_id: itemId } : current.attachment,
+                });
+                onKept?.(itemId, isPaper ? "paper" : "snapshot");
               }}
             />
           </div>
@@ -1341,7 +1355,7 @@ export function TechnicalReadingAction({
   targetType, targetId, modelUid, onSavedNote, onEvaluated, onClaimChanged, articles, onKept, className = "v5-btn soft", label = "AI 伴读",
 }: Target & {
   articles?: ReadingArticle[];
-  onKept?: (itemId: string) => void;
+  onKept?: (itemId: string, kind: "snapshot" | "paper") => void;
   className?: string;
   label?: string;
 }) {

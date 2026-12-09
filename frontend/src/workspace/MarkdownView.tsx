@@ -4,6 +4,11 @@ import { renderToString } from "katex";
 import "katex/dist/katex.min.css";
 
 const HEADING = /^(#{1,6})\s+(.+)$/;
+const TABLE_DIVIDER = /^\s*\|?[\s:-]+\|[\s|:-]*$/;
+const HTML_BREAK = "<br[ \\t]*/?>";
+const LEADING_BREAK = new RegExp(`^${HTML_BREAK}`, "i");
+const TRAILING_BREAK = new RegExp(`${HTML_BREAK}$`, "i");
+const INLINE_BREAK = new RegExp(HTML_BREAK, "iy");
 let mermaidQueue: Promise<unknown> = Promise.resolve();
 
 function renderCodePre(code: string, lang = "", key?: string) {
@@ -205,6 +210,45 @@ function safeImageSrc(raw: string, allowRemoteImages: boolean): string | null {
   return null;
 }
 
+function parseTableCells(row: string): string[] {
+  return row.replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
+}
+
+function readTable(lines: string[], start: number) {
+  const header = lines[start].trim();
+  if (!header.includes("|") || !TABLE_DIVIDER.test(lines[start + 1] ?? "")) return null;
+
+  const headers = parseTableCells(header);
+  const rows: string[][] = [];
+  let endLine = start + 2;
+  while (endLine < lines.length) {
+    const row = lines[endLine].trim();
+    if (!row.includes("|") || row.startsWith("```")) break;
+
+    const cells = parseTableCells(row);
+    endLine++;
+    if (row.startsWith("|") && cells.length <= headers.length && TRAILING_BREAK.test(row)) {
+      let joined = row;
+      let next = endLine;
+      while (TRAILING_BREAK.test(joined)) {
+        while (next < lines.length && !lines[next].trim()) next++;
+        const continuation = lines[next]?.trim() ?? "";
+        if (!LEADING_BREAK.test(continuation)) break;
+        joined += continuation;
+        next++;
+      }
+      const joinedCells = parseTableCells(joined);
+      if (joined.endsWith("|") && joinedCells.length === headers.length) {
+        rows.push(joinedCells);
+        endLine = next;
+        continue;
+      }
+    }
+    rows.push(cells);
+  }
+  return { headers, rows, endLine };
+}
+
 export function splitMarkdownBlocks(content: string): MarkdownBlock[] {
   const lines = (content || "").replace(/\r\n/g, "\n").split("\n");
   const out: MarkdownBlock[] = [];
@@ -298,19 +342,9 @@ export function splitMarkdownBlocks(content: string): MarkdownBlock[] {
       continue;
     }
 
-    if (
-      trimmed.includes("|") &&
-      i + 1 < lines.length &&
-      /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])
-    ) {
-      i += 2;
-      while (
-        i < lines.length &&
-        lines[i].trim().includes("|") &&
-        !lines[i].trim().startsWith("```")
-      ) {
-        i++;
-      }
+    const table = readTable(lines, i);
+    if (table) {
+      i = table.endLine;
       out.push({
         id: `blk-${startLine}`,
         startLine,
@@ -376,6 +410,16 @@ function renderInline(
 
   while (pos < text.length) {
     const ch = text[pos];
+
+    if (ch === "<") {
+      INLINE_BREAK.lastIndex = pos;
+      if (INLINE_BREAK.test(text)) {
+        flushPlain(pos);
+        nodes.push(<br key={`in-${idx++}`} />);
+        pos = plainStart = INLINE_BREAK.lastIndex;
+        continue;
+      }
+    }
 
     if (ch === "\\" && text[pos + 1] === "$") {
       flushPlain(pos);
@@ -611,29 +655,10 @@ export function MarkdownView({
       continue;
     }
 
-    if (
-      trimmed.includes("|") &&
-      i + 1 < lines.length &&
-      /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])
-    ) {
-      const parseRow = (ln: string) =>
-        ln
-          .trim()
-          .replace(/^\|/, "")
-          .replace(/\|$/, "")
-          .split("|")
-          .map((c) => c.trim());
-      const headers = parseRow(trimmed);
-      i += 2;
-      const rows: string[][] = [];
-      while (
-        i < lines.length &&
-        lines[i].trim().includes("|") &&
-        !lines[i].trim().startsWith("```")
-      ) {
-        rows.push(parseRow(lines[i]));
-        i++;
-      }
+    const table = readTable(lines, i);
+    if (table) {
+      const { headers, rows, endLine } = table;
+      i = endLine;
       blocks.push(
         <div key={`b-${bKey++}`} className="md-tablewrap">
           <table className="md-table">

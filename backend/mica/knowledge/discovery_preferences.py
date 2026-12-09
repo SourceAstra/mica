@@ -470,24 +470,16 @@ def _is_plain_single_word(term: str) -> bool:
 
 
 def _direction_task_anchors(direction_terms: Sequence[str], exclude_term: str) -> tuple[str, ...]:
-    """当方向包含多个复合任务词（>=2）时，提取具体任务锚点词，避免孤立单词命中脱离画像任务上下文。"""
+    """当方向包含多个复合任务词（>=2）时，保留完整复合任务词作为锚点，避免把复合词拆成泛化单词放水。"""
     excluded = set(_term_forms(exclude_term))
     compound_terms = [
         _term_key(raw or "").strip()
         for raw in direction_terms
-        if _term_key(raw or "").strip() and not _is_plain_single_word(raw)
+        if _term_key(raw or "").strip() and not _is_plain_single_word(raw) and _term_key(raw or "").strip() not in excluded
     ]
     if len(set(compound_terms)) < 2:
         return ()
-    anchors: list[str] = []
-    for key in compound_terms:
-        if key.isascii():
-            for tok in re.findall(r"[a-z][a-z0-9]{2,}", key):
-                if tok not in _SCOPE_STOP and tok not in excluded:
-                    anchors.append(tok)
-        elif key not in excluded:
-            anchors.append(key)
-    return tuple(dict.fromkeys(anchors))
+    return tuple(dict.fromkeys(compound_terms))
 
 
 def _links_to_direction_task(term: str, direction_terms: Sequence[str], title: str, excerpt: str) -> bool:
@@ -581,6 +573,58 @@ def evidence_ranking_direction(row: Any, scopes: list[tuple[dict[str, Any], set[
     return matches[0] if len(matches) == 1 else ""
 
 
+def evaluate_sleep_evidence(
+    fit: DirectionFit,
+    *,
+    title: str = "",
+    excerpt: str = "",
+    quotes: Sequence[str] = (),
+    metrics: Sequence[str] = (),
+    evidence_direction_id: str = "",
+) -> tuple[bool, str, str, float]:
+    """方向门与子任务覆盖度调制合二为一：返回 (是否通过, 简明原因, 对口依据句, 加分比例 0.0~1.0)。"""
+    if fit.status == "excluded":
+        return False, "方向已排除", "", 0.0
+    if fit.status == "review" or fit.weak_match:
+        return False, f"方向待确认（{fit.reason or '弱匹配'}）", "", 0.0
+    if fit.confirmed_direction_id:
+        if fit.via_example:
+            return True, "显式校准正样本", (title or "").strip(), 1.0
+        if not fit.matched_terms:
+            return False, "缺少具体方向依据", "", 0.0
+        non_metric = [t for t in fit.matched_terms if not _is_measured_metric_role(t, quotes, metrics)]
+        if not non_metric:
+            return False, f"仅命中被测指标词「{'、'.join(fit.matched_terms[:3])}」", "", 0.0
+        evidenced = [
+            (t, ev) for t in non_metric
+            if (ev := _find_direction_evidence_sentence(t, title, excerpt, quotes, metrics, direction_terms=fit.direction_terms))
+        ]
+        if evidenced:
+            ev_term, ev_sent = evidenced[0]
+            if len({_term_key(t) for t, _ in evidenced}) >= 2:
+                scale = 1.0
+            else:
+                ev_ascii = _term_key(ev_term).isascii()
+                all_same = {_term_key(t) for t in fit.direction_terms if _term_key(t) and _term_key(t).isascii() == ev_ascii}
+                matched_same = {_term_key(t) for t in fit.matched_terms if _term_key(t) and _term_key(t).isascii() == ev_ascii}
+                clean_title = (title or "").strip().casefold()
+                in_title = bool(clean_title and any(_match(form, clean_title) for form in _term_forms(ev_term)))
+                full = (
+                    len(all_same) <= 1
+                    or (len(matched_same) >= 2 and (len(matched_same) / len(all_same)) >= 0.45)
+                    or (not _is_plain_single_word(ev_term) and in_title and len(all_same) <= 4)
+                )
+                scale = 1.0 if full else 0.4
+            return True, f"命中方向依据「{ev_term}」", ev_sent, scale
+        unlinked = [t for t in non_metric if not _links_to_direction_task(t, fit.direction_terms, title, excerpt)]
+        if unlinked and len(unlinked) == len(non_metric):
+            return False, f"方向词「{'、'.join(unlinked[:3])}」未与当前方向的具体任务关联", "", 0.0
+        return False, f"方向词「{'、'.join(non_metric[:3])}」仅在背景或基线中顺带提及", "", 0.0
+    if evidence_direction_id:
+        return True, "命中方向正样本复现短语", (title or "").strip(), 1.0
+    return False, "未命中规则方向", "", 0.0
+
+
 def sleep_evidence_admission(
     fit: DirectionFit,
     *,
@@ -591,31 +635,9 @@ def sleep_evidence_admission(
     evidence_direction_id: str = "",
 ) -> tuple[bool, str, str]:
     """方向门：返回 (是否通过方向门, 简明原因, 凭哪句判对口)。零词表硬编码、零批次耦合、不改基础分。"""
-    if fit.status == "excluded":
-        return False, "方向已排除", ""
-    if fit.status == "review" or fit.weak_match:
-        return False, f"方向待确认（{fit.reason or '弱匹配'}）", ""
-    if fit.confirmed_direction_id:
-        if fit.via_example:
-            return True, "显式校准正样本", (title or "").strip()
-        if not fit.matched_terms:
-            return False, "缺少具体方向依据", ""
-        non_metric = [t for t in fit.matched_terms if not _is_measured_metric_role(t, quotes, metrics)]
-        if not non_metric:
-            return False, f"仅命中被测指标词「{'、'.join(fit.matched_terms[:3])}」", ""
-        for term in non_metric:
-            ev_sent = _find_direction_evidence_sentence(
-                term, title, excerpt, quotes, metrics, direction_terms=fit.direction_terms
-            )
-            if ev_sent:
-                return True, f"命中方向依据「{term}」", ev_sent
-        unlinked = [t for t in non_metric if not _links_to_direction_task(t, fit.direction_terms, title, excerpt)]
-        if unlinked and len(unlinked) == len(non_metric):
-            return False, f"方向词「{'、'.join(unlinked[:3])}」未与当前方向的具体任务关联", ""
-        return False, f"方向词「{'、'.join(non_metric[:3])}」仅在背景或基线中顺带提及", ""
-    if evidence_direction_id:
-        return True, "命中方向正样本复现短语", (title or "").strip()
-    return False, "未命中规则方向", ""
+    return evaluate_sleep_evidence(
+        fit, title=title, excerpt=excerpt, quotes=quotes, metrics=metrics, evidence_direction_id=evidence_direction_id
+    )[:3]
 
 
 def learning_direction(profile: dict[str, Any], row: Any, brief: dict[str, Any] | None = None) -> dict[str, Any]:

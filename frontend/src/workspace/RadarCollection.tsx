@@ -1,10 +1,9 @@
-import { useRef } from "react";
 import type { ReactNode } from "react";
 import {
-  ArrowRight, CalendarDays, Radio, RefreshCw, Sparkles, X,
+  ArrowRight, Radio, RefreshCw, Sparkles,
 } from "lucide-react";
 import { AiStopButton } from "./AiStopButton";
-import { discoveryDate, formatShortDayChip } from "./discoveryDisplay";
+import { discoveryDate } from "./discoveryDisplay";
 import type { DiscoveryCollectionToday, DiscoveryDateRange, DiscoveryFunnel } from "./types";
 
 export type RadarPipelineStage = "raw_all" | "unprocessed" | "filtered" | "signals";
@@ -20,94 +19,25 @@ const rangePresets: { id: DiscoveryDateRange; label: string }[] = [
 /** 时间范围控件（挂在页头 actions 区，与标题同行） */
 export function RadarTimeControls({
   dateRange,
-  day,
-  maxDay,
   onSelectRange,
-  onSelectDay,
 }: {
   dateRange: DiscoveryDateRange;
-  day: string;
-  maxDay?: string;
   onSelectRange: (range: DiscoveryDateRange) => void;
-  onSelectDay: (day: string) => void;
 }) {
-  const dateInputRef = useRef<HTMLInputElement>(null);
-
-  const openDatePicker = () => {
-    const input = dateInputRef.current;
-    if (!input) return;
-    const pickerInput = input as HTMLInputElement & { showPicker?: () => void };
-    if (typeof pickerInput.showPicker === "function") {
-      try {
-        pickerInput.showPicker();
-        return;
-      } catch {
-        // Fallback to focus/click below when browser blocks showPicker
-      }
-    }
-    input.focus();
-    input.click();
-  };
-
   return (
     <div className="radar-time-controls">
       <select
         className="radar-source-select"
         aria-label="时间范围"
-        value={day ? "" : dateRange}
+        value={dateRange}
         onChange={(e) => {
           if (e.target.value) onSelectRange(e.target.value as DiscoveryDateRange);
         }}
       >
-        {day && <option value="">已选日期</option>}
         {rangePresets.map(({ id, label }) => (
           <option key={id} value={id}>{label}</option>
         ))}
       </select>
-
-      <div className="radar-day-picker">
-        <input
-          ref={dateInputRef}
-          type="date"
-          className="radar-day-native"
-          value={day}
-          max={maxDay}
-          aria-label="选择指定日期"
-          onChange={(e) => onSelectDay(e.target.value)}
-        />
-        {day ? (
-          <span className="radar-day-chip active">
-            <button
-              type="button"
-              className="radar-day-chip-main"
-              onClick={openDatePicker}
-              title="更换指定日期"
-            >
-              <CalendarDays size={13} aria-hidden="true" />
-              <span>{formatShortDayChip(day, maxDay)}</span>
-            </button>
-            <button
-              type="button"
-              className="radar-day-chip-clear"
-              aria-label="清除指定日期"
-              title="回到预设时间范围"
-              onClick={() => onSelectDay("")}
-            >
-              <X size={12} aria-hidden="true" />
-            </button>
-          </span>
-        ) : (
-          <button
-            type="button"
-            className="radar-day-trigger"
-            onClick={openDatePicker}
-            title="按日历选择具体某一天"
-          >
-            <CalendarDays size={14} aria-hidden="true" />
-            <span>指定日</span>
-          </button>
-        )}
-      </div>
     </div>
   );
 }

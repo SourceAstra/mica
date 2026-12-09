@@ -44,7 +44,7 @@ export function IntelligenceCard({
   keptItemId?: string | null;
   keptPageId?: string;
   onKeep: () => void;
-  onReadingKept: (itemId: string) => void;
+  onReadingKept: (itemId: string, kind: "snapshot" | "paper") => void;
   onPaperKept: () => void;
   onOpenKnowledge?: (id: string) => void;
   onOpenSignals?: () => void;

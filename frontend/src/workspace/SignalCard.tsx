@@ -316,6 +316,7 @@ export function SignalCard({
                 }))}
                 onEvaluated={handleEvaluated}
                 onClaimChanged={setReadingClaim}
+                onKept={(_itemId, kind) => onKept(kind)}
               />
             )}
             {paper ? (

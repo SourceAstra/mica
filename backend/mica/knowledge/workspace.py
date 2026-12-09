@@ -1193,6 +1193,7 @@ class WorkspaceStore:
                             "title": meta.get("title") or ref.get("title") or "未命名资料",
                             "domain": meta.get("domain") or "未分类",
                             "source_item_id": ref_id,
+                            "media_type": meta.get("media_type") or "",
                             "excerpt": (meta.get("summary") or meta.get("excerpt") or ref.get("excerpt") or "")[:300],
                             "trust_tier": meta.get("trust_tier") or "ai_anchored",
                             "visibility": meta.get("visibility") or "local_only",

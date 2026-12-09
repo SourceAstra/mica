@@ -1321,6 +1321,7 @@ class UsageStore:
                 "depth": float(raw_depth) if raw_depth is not None else (3.0 if metrics else 2.0),
                 "signal_type": str(score_meta.get("signal_type") or brief.get("signal_type") or screening.get("signal_type") or card.get("signal_type") or "trend").strip(),
                 "evidence_level": ev_level if ev_level in ("primary", "secondary", "noise") else "secondary",
+                "verified_claims": brief.get("verified_claims") or brief.get("quantitative_claims") or [],
             })
         return out
 

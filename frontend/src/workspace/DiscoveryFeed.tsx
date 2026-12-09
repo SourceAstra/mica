@@ -26,7 +26,6 @@ export function DiscoveryFeed({
   sourceId,
   changeSource,
   dateRange,
-  day,
   today,
   stage,
   unratedOnly,
@@ -46,7 +45,6 @@ export function DiscoveryFeed({
   sourceId: string;
   changeSource: (id: string) => void;
   dateRange: DiscoveryDateRange;
-  day: string;
   today?: string;
   stage: RawFeedStage;
   unratedOnly: boolean;
@@ -88,7 +86,7 @@ export function DiscoveryFeed({
         : rawFilter;
 
   const filters = new URLSearchParams({
-    status: effectiveStatus, domain, day, range: dateRange, q: query, source_id: sourceId,
+    status: effectiveStatus, domain, range: dateRange, q: query, source_id: sourceId,
     unrated_only: unratedOnly ? "1" : "0",
   }).toString();
 
@@ -287,9 +285,9 @@ export function DiscoveryFeed({
                   keptItemId={kept?.itemId || entry.kept_item_id}
                   keptPageId={kept?.pageId}
                   onKeep={() => setKeepTarget(entry)}
-                  onReadingKept={(itemId) => {
+                  onReadingKept={(itemId, kind) => {
                     markKept(entry.id, itemId);
-                    onKept(entry, "snapshot");
+                    onKept(entry, kind);
                   }}
                   onPaperKept={() => onKept(entry, "paper")}
                   onOpenKnowledge={onOpenKnowledge}

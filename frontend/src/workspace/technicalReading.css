@@ -374,18 +374,6 @@
   font-size: 15px;
 }
 
-.tr-source-paste,
-.tr-source-paste label {
-  width: 100%;
-  display: grid;
-  gap: 8px;
-  justify-items: start;
-}
-
-.tr-source-paste textarea {
-  width: 100%;
-}
-
 .tr-passage {
   padding: 12px 14px;
   border-radius: 10px;

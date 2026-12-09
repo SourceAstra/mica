@@ -38,6 +38,7 @@ import {
   splitMarkdownBlocks,
   type MarkdownBlock,
 } from "./MarkdownView";
+import { libraryPdfUrl } from "./PdfOriginal";
 import type {
   ChannelVariant,
   DeepIntelFinding,
@@ -2427,6 +2428,7 @@ export function StudioWorkbench({
                       const isPinned = pinnedRefs.some(
                         (p) => p.target_type === ref.type && p.id === ref.id,
                       );
+                      const pdfUrl = ref.type === "item" && ref.media_type === "application/pdf" ? libraryPdfUrl(ref.id) : "";
                       const viewHref =
                         ref.type === "knowledge_page"
                           ? `#library/knowledge/${encodeURIComponent(ref.id)}`
@@ -2470,12 +2472,14 @@ export function StudioWorkbench({
                               ＋ 插入引用
                             </button>
                             <a
-                              href={viewHref}
+                              href={pdfUrl || viewHref}
+                              target={pdfUrl ? "_blank" : undefined}
+                              rel={pdfUrl ? "noreferrer" : undefined}
                               className="v5-btn soft"
                               style={{ padding: "3px 8px", fontSize: 11 }}
-                              title="跳转到智库查看原文"
+                              title={pdfUrl ? "在新标签页打开 PDF 原件" : "跳转到智库查看原文"}
                             >
-                              <ExternalLink size={11} /> 原文
+                              <ExternalLink size={11} aria-hidden="true" /> {pdfUrl ? "阅读 PDF 原件" : "原文"}
                             </a>
                           </div>
                         </div>

@@ -312,7 +312,7 @@ export function WorkspaceApp({
               refs: [{ type: "item", id: source.id, title: source.title, domain: source.domain }],
               title: source.title,
               sourceId: source.id,
-              prefill: true,
+              prefill: source.media_type !== "application/pdf",
               prefillId: source.id,
               defaultKind: profile.output_kind,
             })}

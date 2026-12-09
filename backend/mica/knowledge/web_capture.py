@@ -29,7 +29,7 @@ IDLE_SECONDS = 900.0  # 无头实例闲置多久后退出：暖着等下一次�
 _LOCK = threading.RLock()  # 浏览器实例与可见窗口会话全程独占
 _NO_KERNEL = "未检测到可用的浏览器内核（需要 Chrome、Edge 或 Chromium）"
 _DENIED = "站点拒绝当前浏览器访问"
-_DENIED_HINT = f"{_DENIED}。可用新标签页打开原文，能看到正文时手动粘贴，也可基于已有摘要伴读。"
+_DENIED_HINT = f"{_DENIED}。可点「用浏览器打开」完成验证后取回正文，也可基于已有摘要伴读。"
 _VERDICTS = (_DENIED, "人机验证", "标题与候选文章不匹配", "没有足够的对应文章正文")
 _LINUX_KERNELS = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "microsoft-edge-stable")
 _WIN_KERNELS = (
@@ -133,6 +133,32 @@ def _find_kernel() -> str:
         return next((str(Path(root) / tail) for var, tail in _WIN_KERNELS
                      if (root := os.environ.get(var)) and (Path(root) / tail).is_file()), "")
     return next((found for name in _LINUX_KERNELS if (found := shutil.which(name))), "")
+
+
+def _stop_orphaned_browser(profile: Path) -> None:
+    if sys.platform == "win32":
+        return
+    pkill, pgrep = shutil.which("pkill"), shutil.which("pgrep")
+    if not pkill or not pgrep:
+        return
+    literal = re.sub(r"([\\.^$*+?{}\[\]()|])", r"\\\1", str(profile))
+    pattern = f" --user-data-dir={literal} --remote-debugging-port=0 --no-first-run([[:space:]]|$)"
+    options = ["-u", str(os.geteuid()), "-P", "1", "-f", "--", pattern]
+    try:
+        sent = subprocess.run([pkill, *options], capture_output=True, text=True, timeout=2)
+        if sent.returncode not in (0, 1):
+            raise WorkspaceError(f"清理残留浏览器进程失败（pkill {sent.returncode}）：{sent.stderr.strip()[:160]}", 502)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            active = subprocess.run([pgrep, *options], capture_output=True, text=True, timeout=1)
+            if active.returncode == 1:
+                return
+            if active.returncode != 0:
+                raise WorkspaceError(f"检查残留浏览器进程失败（pgrep {active.returncode}）：{active.stderr.strip()[:160]}", 502)
+            time.sleep(0.1)
+    except subprocess.TimeoutExpired as exc:
+        raise WorkspaceError("清理残留浏览器进程超时", 502) from exc
+    raise WorkspaceError("残留浏览器进程未退出", 502)
 
 
 def _readability() -> str:
@@ -249,17 +275,24 @@ class _Browser:
         self._idle: threading.Timer | None = None
 
     def launch(self, *, head: bool, url: str = "") -> None:
+        try:
+            self._launch(head=head, url=url)
+        except OSError as exc:
+            with suppress(OSError):
+                self.stop()
+            runlog.log("WEB_CAPTURE", self.name, "launch_failed", error=str(exc)[:160])
+            raise WorkspaceError(f"浏览器内核启动失败：{exc.strerror or exc}", 502) from exc
+
+    def _launch(self, *, head: bool, url: str) -> None:
         kernel = _find_kernel()
         if not kernel:
             raise WorkspaceError(_NO_KERNEL, 422)
         self.stop()
         profile = (PROFILE_DIR or Path(tempfile.gettempdir()) / "mica-browser") / self.name
         profile.mkdir(parents=True, exist_ok=True)
+        _stop_orphaned_browser(profile)
         port_file = profile / "DevToolsActivePort"
-        port_file.unlink(missing_ok=True)
-        subprocess.run(["pkill", "-f", f"--user-data-dir={profile}"], capture_output=True)  # 上次异常退出的孤儿会锁死同 profile，先清掉
-        for stale in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
-            (profile / stale).unlink(missing_ok=True)  # 孤儿死后残留的单例锁会让新内核直接放弃启动
+        previous_address = port_file.read_text(encoding="ascii", errors="replace") if port_file.exists() else ""
         self.proc = subprocess.Popen([
             kernel, f"--user-data-dir={profile}", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
             "--disable-extensions", "--disable-sync", "--disable-component-update", "--disable-background-networking",
@@ -269,12 +302,12 @@ class _Browser:
         ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         endpoint, deadline = "", time.monotonic() + 15
         while not endpoint:
-            # 端口文件优先：进程秒退（同 profile 移交给已有实例）时，文件里仍有活实例的端口可用
-            port, _, path = port_file.read_text().partition("\n") if port_file.exists() else ("", "", "")
-            if port.strip() and path.strip():
+            address = port_file.read_text(encoding="ascii", errors="replace") if port_file.exists() else ""
+            port, _, path = address.partition("\n")
+            if address != previous_address and port.strip() and path.strip():
                 endpoint = f"ws://127.0.0.1:{port.strip()}{path.strip()}"
                 break
-            if self.proc.poll() is not None and not port_file.exists():
+            if self.proc.poll() is not None:
                 self.stop()
                 raise WorkspaceError("浏览器内核启动失败", 502)
             if time.monotonic() > deadline:
@@ -477,7 +510,7 @@ def friendly(exc: Exception) -> str:
     if _DENIED in str(exc):
         return _DENIED_HINT
     if any(token in str(exc) for token in (*_VERDICTS, "HTTP 403", "HTTP 429")):
-        return "网站限制自动提取或需要登录，可点「用浏览器打开」完成验证后保存正文，或手动粘贴。"
+        return "网站限制自动提取或需要登录，可点「用浏览器打开」完成验证后取回正文。"
     return f"未能拉取网页原文：{exc}"
 
 

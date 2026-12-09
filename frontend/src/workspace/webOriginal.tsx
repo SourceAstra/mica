@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "./api";
 
 export type WebOriginalState = "" | "loading" | "ready" | "none";
@@ -34,49 +34,22 @@ export function useWebOriginal(itemId: string, active: boolean) {
   return { state, src };
 }
 
-/** 页面流式详情视图用的自适应原件框：iframe 顶到自身布局位置，高度顶满视口剩余空间（随窗口自适应）。 */
-export function WebOriginalFrame({ itemId, title, onUnavailable, minHeight = 420 }: {
+export function WebOriginalFrame({ itemId, title, onUnavailable }: {
   itemId: string;
   title: string;
   onUnavailable?: () => void;
-  minHeight?: number;
 }) {
   const { state, src } = useWebOriginal(itemId, true);
-  const holder = useRef<HTMLDivElement>(null);
-  const [height, setHeight] = useState(minHeight);
   useEffect(() => {
     if (state === "none" && onUnavailable) onUnavailable();  // 没有原件：交回调用方回退排版
   }, [state, onUnavailable]);
-  useEffect(() => {
-    if (state !== "ready") return;
-    const node = holder.current;
-    if (!node) return;
-    const update = () => {
-      const top = node.getBoundingClientRect().top;
-      setHeight(Math.max(minHeight, Math.round(window.innerHeight - top - 52)));  // 52：提示行与页脚呼吸空间
-    };
-    update();
-    // 布局早期量的 top 会失真（字体/上方摘要渲染后变化）、进出全屏也会改布局：延迟复测直至收敛
-    const timers = [window.setTimeout(update, 350), window.setTimeout(update, 1000), window.setTimeout(update, 2500)];
-    const observer = new ResizeObserver(update);
-    observer.observe(document.body);
-    observer.observe(node);
-    window.addEventListener("resize", update);
-    document.addEventListener("fullscreenchange", update);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("resize", update);
-      document.removeEventListener("fullscreenchange", update);
-      timers.forEach((timer) => window.clearTimeout(timer));
-    };
-  }, [state, minHeight]);
   if (state === "") return <p className="workspace-note" role="status" style={{ textAlign: "center", padding: "36px 0" }}>正在获取网页原件…</p>;
   if (state !== "ready") return null;
   return (
-    <div ref={holder}>
-      <iframe className="workspace-html-frame" style={{ height }} src={src} sandbox=""
+    <>
+      <iframe className="workspace-html-frame" src={src} sandbox=""
         referrerPolicy="no-referrer" title={title} />
       <p className="workspace-note">{WEB_ORIGINAL_HINT}</p>
-    </div>
+    </>
   );
 }

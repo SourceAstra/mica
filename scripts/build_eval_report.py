@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import unicodedata
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -186,6 +187,18 @@ def build_report(out_dir: Path) -> Path:
         )
     md.append("")
 
+    unit_xml = out_dir / "unit" / "pytest_last.xml"
+    if unit_xml.exists():
+        node = ET.parse(unit_xml).getroot()
+        if node.tag != "testsuite":  # junitxml 根可为 <testsuites> 包裹
+            node = node.find("testsuite")
+        if node is not None:
+            md.extend([
+                "## 单元回归（pytest 上次留档）", "",
+                f"- tests={node.get('tests')}，failures={node.get('failures')}，errors={node.get('errors')}，"
+                f"skipped={node.get('skipped')}，耗时={node.get('time')}s（{str(node.get('timestamp'))[:19]}）", "",
+            ])
+
     report_path = out_dir / "FINAL_EVAL_REPORT.md"
     report_path.write_text("\n".join(md), encoding="utf-8")
     return report_path
@@ -248,11 +261,43 @@ def print_table(out_dir: Path) -> None:
             abc_rows, ["left", "center", "center", "center", "center", "center", "left"]))
 
 
+def run_gate(out_dir: Path) -> int:
+    """桩模式结构性金线：只拦产线断裂（不可比夜/平台非确定/反馈负增益/跑偏变多）；效果基线（C−B）另册观察不在此拦。"""
+    problems: list[str] = []
+    for _, filename in CASES[:2]:  # 只卡桩模式产物；03 是真模型终审，仅 full 分支产出
+        if not (out_dir / filename).exists():
+            problems.append(f"缺少 {filename}")
+    abc_path = out_dir / ABC_CASES[0][1]
+    if abc_path.exists():
+        data = json.loads(abc_path.read_text(encoding="utf-8"))
+        profiles = data.get("profiles", {})
+        total = len(profiles) * int(data.get("batches", 0))
+        if data.get("comparable_batches") != total:
+            problems.append(f"可比批 {data.get('comparable_batches')}/{total}，存在不可比夜（超时/无效/降级）")
+        if not all(x.get("aa_stable") for p in profiles.values() for x in p.get("daily", [])):
+            problems.append("存在 A/A 波动批：平台非确定，对照不可比")
+        for name, p in profiles.items():
+            if int(p.get("feedback_gain_cum", 0)) < 0:
+                problems.append(f"{name} 反馈累计增益 {int(p.get('feedback_gain_cum', 0)):+d} 为负")
+            if int(p.get("offtrack_tail", 0)) > int(p.get("offtrack_head", 0)):
+                problems.append(f"{name} 跑偏尾 {p.get('offtrack_tail')} > 头 {p.get('offtrack_head')}")
+    if problems:
+        print("❌ 结构金线未过：")
+        for p in problems:
+            print("  -", p)
+        return 1
+    print("✅ 结构金线通过：可比批齐、A/A 确定、反馈增益非负、跑偏不增")
+    return 0
+
+
 if __name__ == "__main__":
     show_table = "--table" in sys.argv
-    rest = [a for a in sys.argv[1:] if a != "--table"]
+    gate = "--gate" in sys.argv
+    rest = [a for a in sys.argv[1:] if a not in ("--table", "--gate")]
     target_dir = Path(rest[0]) if rest else Path("scripts/eval_reports")
     out = build_report(target_dir)
     print(f"✅ 最终汇总报告已生成：{out}")
     if show_table:
         print_table(target_dir)
+    if gate:
+        raise SystemExit(run_gate(target_dir))

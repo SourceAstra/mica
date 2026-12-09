@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from mica.knowledge.discovery_papers import arxiv_id, paper_state
-from mica.knowledge.discovery_preferences import assess_candidate, evidence_ranking_direction, prepare_ranking_scopes, sleep_evidence_admission
+from mica.knowledge.discovery_preferences import assess_candidate, evaluate_sleep_evidence, evidence_ranking_direction, prepare_ranking_scopes
 from mica.knowledge.domain_policy import policy_for
 from mica.knowledge.intelligence import (
     BRIEF_READY_SQL,
@@ -34,7 +34,7 @@ from mica.knowledge.material_catalog import load_item_topics_map
 from mica.knowledge.output_language import read_value as read_output_language
 from mica.knowledge.questions import QuestionStore
 from mica.knowledge.releases import KnowledgeStore
-from mica.knowledge.source_excerpt import is_complete_quote, source_ranking_quotes
+from mica.knowledge.source_excerpt import is_complete_quote, source_ranking_quotes, verify_structured_claims
 from mica.knowledge.source_recommendations import parse_model_object
 from mica.knowledge.sources import SourceStore
 from mica.knowledge.taste import (
@@ -636,16 +636,21 @@ class BriefingService:
                              "excerpt": r["excerpt"], "domain": r["domain"], "url": r["url"]}
             direction_fit = assess_candidate(direction_row, prof, brief, direction_depths=direction_depths)
             raw_excerpt = str(r["excerpt"] or "")
+            primary_ok = ev_level == "primary" and (
+                _is_primary_source(r["adapter"], source_tier) or _official_arxiv_rss(r["source_feed_url"], r["url"])
+            )
+            verified_claims = verify_structured_claims(
+                brief.get("verified_claims") or brief.get("quantitative_claims"), raw_excerpt
+            ) if primary_ok else ()
             source_quotes = tuple(dict.fromkeys((
                 *source_ranking_quotes(raw_excerpt),
+                *(c["verbatim_quote"] for c in verified_claims),
                 *(q for q in quotes if is_complete_quote(q)),
                 *(
                     q for raw in (brief.get("ranking_evidence_quotes") or ()) if isinstance(raw, str)
                     and (q := _evidence_text(raw)) and q in excerpt and is_complete_quote(q)
                 ),
-            ))) if ev_level == "primary" and (
-                _is_primary_source(r["adapter"], source_tier) or _official_arxiv_rss(r["source_feed_url"], r["url"])
-            ) else ()
+            ))) if primary_ok else ()
             soft_direction = evidence_ranking_direction(direction_row, ranking_scopes, direction_fit, source_quotes)
             if direction_fit.status == "excluded":
                 continue
@@ -684,6 +689,7 @@ class BriefingService:
                 "canon_url": canonical_signal_url(r["url"]),
                 "grounded_quotes": quotes,
                 "ranking_quotes": source_quotes,
+                "verified_claims": verified_claims,
                 "evidence_direction_id": soft_direction,
                 "evidence_text": excerpt,
                 "direction_fit": direction_fit,
@@ -800,7 +806,7 @@ class BriefingService:
                 anchor_score += 0.35
             anchor_score = round(min(1.8, anchor_score), 2)
 
-            sleep_allowed, sleep_reason, sleep_dir_evidence = sleep_evidence_admission(
+            sleep_allowed, sleep_reason, sleep_dir_evidence, sleep_scale = evaluate_sleep_evidence(
                 fit,
                 title=primary["title"],
                 excerpt=primary["excerpt"],
@@ -820,8 +826,10 @@ class BriefingService:
                     "depth": primary["depth"],
                     "metrics": primary["metrics"],
                     "grounded_quotes": primary.get("ranking_quotes") or (),
+                    "verified_claims": primary.get("verified_claims") or (),
                     "evidence_direction_id": primary.get("evidence_direction_id") or "",
                     "evidence_preference_blocked": not sleep_allowed,
+                    "sleep_evidence_scale": sleep_scale,
                     "adapter": primary["adapter"],
                     "source_tier": primary.get("source_tier", ""),
                     "signal_type": primary["signal_type"],
@@ -860,12 +868,18 @@ class BriefingService:
                 "calibration": scored["calibration"],
                 "sleep_evidence": scored["sleep_evidence"],
                 "sleep_rule_ids": scored["sleep_rule_ids"],
+                "shadow_sleep_rule_ids": scored.get("shadow_sleep_rule_ids") or [],
+                "shadow_sleep_evidence_quote": scored.get("shadow_sleep_evidence_quote") or "",
                 "sleep_direction_evidence": sleep_dir_evidence,
                 "sleep_evidence_quote": scored.get("sleep_evidence_quote") or "",
                 "sleep_evidence_reason": (
                     f"{sleep_reason}｜对口依据：「{sleep_dir_evidence}」｜加分依据：「{scored.get('sleep_evidence_quote') or ''}」"
                     if scored["sleep_evidence"] > 0
-                    else (sleep_reason if not sleep_allowed else f"{sleep_reason}，但未命中可核验定量对照")
+                    else (
+                        f"影子观测中（待留出验证通过后放权）｜对口依据：「{sleep_dir_evidence}」｜候选依据：「{scored.get('shadow_sleep_evidence_quote') or ''}」"
+                        if scored.get("shadow_sleep_rule_ids")
+                        else (sleep_reason if not sleep_allowed else f"{sleep_reason}，但未命中可核验定量对照")
+                    )
                 ),
                 "taste_revision": taste_state["revision"],
                 "direction_id": fit.direction_id,

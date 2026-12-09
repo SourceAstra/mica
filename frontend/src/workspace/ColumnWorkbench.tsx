@@ -30,6 +30,7 @@ import { api, date, message } from "./api";
 import { EvaluationBadge } from "./EvaluationBadge";
 import type { EvaluateResponse } from "./EvaluationBadge";
 import { MarkdownView } from "./MarkdownView";
+import { libraryPdfUrl, PdfOriginalFrame } from "./PdfOriginal";
 import { buildThemeSynthesis, RelatedDocsPanel, type ThemeSynthesisPayload } from "./RelatedDocsPanel";
 import { TechnicalReadingAction } from "./TechnicalReading";
 import { TopicTagsModal } from "./TopicTagsModal";
@@ -1207,9 +1208,14 @@ export function ColumnWorkbench({
                     fullscreen={readerFullscreen}
                     onToggle={() => setReaderFullscreen((v) => !v)}
                   />
+                  {selectedIsPdf && (
+                    <a className="v5-btn" href={libraryPdfUrl(selectedEntry.id)} target="_blank" rel="noreferrer">
+                      <ArrowUpRight size={13} aria-hidden="true" /> 新标签页打开 PDF
+                    </a>
+                  )}
                   {originUrl && (
                     <a className="v5-btn" href={originUrl} target="_blank" rel="noreferrer" title="在新标签页打开原文">
-                      <ArrowUpRight size={13} aria-hidden="true" /> 查看原文
+                      <ArrowUpRight size={13} aria-hidden="true" /> {selectedIsPdf ? "外部原文" : "查看原文"}
                     </a>
                   )}
                   {selectedEntry.entryType !== "note" && (
@@ -1345,11 +1351,7 @@ export function ColumnWorkbench({
                   ) : cached?.kind === "item" ? (
                     selectedIsPdf ? (
                       readMode === "pdf_embed" ? (
-                        <iframe
-                          title={cached.item.title}
-                          src={`/api/v1/library/${encodeURIComponent(cached.item.id)}/original?inline=1`}
-                          className="v5-colwb-pdf"
-                        />
+                        <PdfOriginalFrame className="v5-colwb-pdf" src={libraryPdfUrl(cached.item.id)} title={cached.item.title} />
                       ) : cached.text.trim() ? (
                         <div className="v5-colwb-article v5-colwb-plaintext">
                           {cached.text}

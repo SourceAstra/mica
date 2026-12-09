@@ -912,8 +912,52 @@
 }
 
 .workspace-html-frame {
-  width: 100%;
   border: 0;
+}
+
+.workspace-html-frame,
+.workspace-material-pdf {
+  display: block;
+  width: 100%;
+  height: max(320px, calc(100dvh - 250px));
+}
+
+.workspace-material-pdf {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--soft);
+}
+
+html:has(.workspace-fullscreen:not([hidden] *) :is(.v5-colwb-readerbody.pdf-full, .workspace-material-pdf, .workspace-html-frame)) {
+  overflow: hidden;
+}
+
+.workspace-reading-panel.workspace-fullscreen:has(> :is(.workspace-material-pdf, .workspace-html-frame)) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0 !important;
+}
+
+.workspace-fullscreen:has(> :is(.workspace-material-pdf, .workspace-html-frame)) > .workspace-reading-tools {
+  flex: none;
+  max-width: none;
+  margin-block: 0;
+  padding: 8px 14px;
+}
+
+.workspace-reading-panel.workspace-fullscreen > :is(.workspace-material-pdf, .workspace-html-frame),
+.knowledge-reading-layout.workspace-fullscreen .workspace-html-frame {
+  flex: 1;
+  height: auto;
+  min-height: 0;
+  max-width: none;
+  border: 0;
+  border-radius: 0;
+}
+
+.workspace-fullscreen:has(> :is(.workspace-material-pdf, .workspace-html-frame)) > .workspace-sourceidentity {
+  display: none;
 }
 
 .workspace-reading-jump {

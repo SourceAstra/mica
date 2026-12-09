@@ -24,6 +24,16 @@
   max-width: 60rem;
   justify-self: center;
 }
+.knowledge-reading-layout.workspace-fullscreen:has(.workspace-html-frame) {
+  grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+  overflow: hidden;
+}
+.knowledge-reading-layout.workspace-fullscreen > .workspace-reading-panel:has(> .workspace-html-frame) {
+  display: flex;
+  flex-direction: column;
+  align-self: stretch;
+  min-height: 0;
+}
 .knowledge-assist {
   min-width: 0;
   display: flex;

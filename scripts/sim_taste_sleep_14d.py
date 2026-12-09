@@ -5,7 +5,7 @@
     python3 scripts/sim_taste_sleep_14d.py --days 14 --seed 42
 
 2. 真实历史数据 + 真实大模型（真刀真枪验收，无假桩、无合成噪音）：
-    python3 scripts/sim_taste_sleep_14d.py --dataset real_dataset.json --real-llm --source-db /home/he/mica/.data/runtime.sqlite
+    python3 scripts/sim_taste_sleep_14d.py --dataset real_dataset.json --real-llm --source-db .data/runtime.sqlite
 """
 
 from __future__ import annotations

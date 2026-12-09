@@ -210,7 +210,7 @@ export function TodayView({
       key={signal.id}
       signal={signal}
       onKept={(kind) => {
-        setToast(kind === "paper" ? `已收藏《${signal.title}》的 PDF 原件。` : `已收入智库（L2 自动锚定）：《${signal.title}》`);
+        setToast(kind === "paper" ? "PDF 原件已存入智库。" : "资料已收入智库。");
         refresh();
       }}
       onDismissed={handleDismissed}

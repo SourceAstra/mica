@@ -72,7 +72,6 @@ export function DiscoverView({
   const [tab, setTab] = useState<DiscoverTab>("stream");
   const [stage, setStage] = useState<RadarPipelineStage>(collected ? "raw_all" : "signals");
   const [dateRange, setDateRange] = useState<DiscoveryDateRange>("7d");
-  const [collectionDay, setCollectionDay] = useState("");
   const [sourceId, setSourceId] = useState("");
   const [sources, setSources] = useState<FeedSource[]>([]);
   const [health, setHealth] = useState<SourceHealthItem[]>([]);
@@ -120,7 +119,6 @@ export function DiscoverView({
     scope: "all",
     domain: domainFilter,
     range: dateRange,
-    day: collectionDay,
     source_id: sourceId,
     q: radarQuery,
     unrated_only: unratedOnly ? "1" : "0",
@@ -130,7 +128,6 @@ export function DiscoverView({
 
   const selectDateRange = (range: DiscoveryDateRange) => {
     setDateRange(range);
-    setCollectionDay("");
   };
 
   useEffect(() => {
@@ -156,7 +153,7 @@ export function DiscoverView({
     const controller = new AbortController();
     const { signal } = controller;
     setOverviewLoading(true);
-    const funnelParams = new URLSearchParams({ range: dateRange, day: collectionDay }).toString();
+    const funnelParams = new URLSearchParams({ range: dateRange }).toString();
     void Promise.all([
       api<DiscoveryOverview>("/settings/discovery", { signal }).catch(() => null),
       api<DiscoveryFunnel>(`/discovery/funnel?${funnelParams}`, { signal }).catch(() => null),
@@ -170,7 +167,7 @@ export function DiscoverView({
         if (!signal.aborted) setOverviewLoading(false);
       });
     return () => controller.abort();
-  }, [version, pollTick, dateRange, collectionDay, screeningCompletion]);
+  }, [version, pollTick, dateRange, screeningCompletion]);
 
   useEffect(() => {
     if (collected) {
@@ -362,10 +359,7 @@ export function DiscoverView({
             {tab === "stream" && (
               <RadarTimeControls
                 dateRange={dateRange}
-                day={collectionDay}
-                maxDay={funnel?.today || overview?.collection_today?.day}
                 onSelectRange={selectDateRange}
-                onSelectDay={setCollectionDay}
               />
             )}
             {tab === "stream" && (
@@ -390,9 +384,11 @@ export function DiscoverView({
                 <ChevronDown size={13} aria-hidden="true" style={pipelineOpen || stage !== "signals" ? { transform: "rotate(180deg)" } : undefined} />
               </button>
             )}
-            <button type="button" className="workspace-primary" onClick={() => openSettings("sources")}>
-              <Plus size={15} aria-hidden="true" /> 新增信源
-            </button>
+            {tab === "sources" && (
+              <button type="button" className="workspace-primary" onClick={() => openSettings("sources")}>
+                <Plus size={15} aria-hidden="true" /> 新增信源
+              </button>
+            )}
           </div>
         }
       />
@@ -600,7 +596,7 @@ export function DiscoverView({
                         key={sig.id}
                         signal={sig}
                         onKept={(kind) => {
-                          setNotice(kind === "paper" ? `已收藏《${sig.title}》的 PDF 原件。` : `已将《${sig.title}》自动锚定并收入智库。`);
+                          setNotice(kind === "paper" ? "PDF 原件已存入智库。" : "资料已收入智库。");
                           onChanged();
                         }}
                         onDismissed={handleDismissed}
@@ -668,7 +664,6 @@ export function DiscoverView({
             sourceId={sourceId}
             changeSource={setSourceId}
             dateRange={dateRange}
-            day={collectionDay}
             today={todayIso}
             stage={stage}
             unratedOnly={unratedOnly}
@@ -679,7 +674,7 @@ export function DiscoverView({
             manageSources={() => openSettings("sources")}
             onKept={(entry, kind) => {
               const title = entry.brief?.title || entry.title;
-              setNotice(kind === "paper" ? `已收藏《${title}》的 PDF 原件。` : `已将《${title}》自动锚定并收入智库。`);
+              setNotice(kind === "paper" ? `《${title}》的 PDF 原件已存入智库。` : `已将《${title}》自动锚定并收入智库。`);
               onChanged();
               refresh();
             }}

@@ -3961,15 +3961,13 @@ form.workspace-stack > .v5-policy-savebar {
 }
 
 /* 全屏阅读：正文占满整页，只留一排精简工具（含退出全屏） */
-.v5-colwb-reader.workspace-fullscreen .v5-colwb-readerhead,
+.v5-colwb-reader.workspace-fullscreen .v5-colwb-readertitle,
 .v5-colwb-reader.workspace-fullscreen .v5-colwb-summary {
   display: none;
 }
 
 .v5-colwb-reader.workspace-fullscreen .v5-colwb-readertools {
-  flex-direction: row;
-  flex-wrap: nowrap;
-  overflow-x: auto;
+  justify-content: flex-start;
 }
 
 .v5-colwb-readerhead {
@@ -4200,7 +4198,7 @@ form.workspace-stack > .v5-policy-savebar {
     letter-spacing: 2px;
   }
 
-  .v5-colwb:not(.mobile-reader-open) :is(.v5-colwb-reader, .v5-colwb-create) {
+  .v5-colwb:not(.mobile-reader-open) :is(.v5-colwb-reader:not(.workspace-fullscreen), .v5-colwb-create) {
     display: none;
   }
 
@@ -4853,6 +4851,21 @@ form.workspace-stack > .v5-policy-savebar {
 .v5-colwb-readerbody.pdf-full .v5-colwb-pdf {
   height: calc(100dvh - 190px);
   border-radius: 8px;
+}
+
+.v5-colwb-reader.workspace-fullscreen .v5-colwb-readerbody.pdf-full {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+
+.v5-colwb-reader.workspace-fullscreen .pdf-full .v5-colwb-pdf {
+  flex: 1;
+  height: auto;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
 }
 
 /* TasteModel Unread Dot, Sleep Card, Segmented Pills & Version History */

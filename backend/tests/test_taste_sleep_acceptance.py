@@ -61,6 +61,21 @@ def _queue(env: Any) -> list[dict[str, Any]]:
         return [dict(r) for r in db.execute("SELECT article_key,status,attempts,verdict FROM sleep_review_items").fetchall()]
 
 
+def _taste_payload(env: Any) -> dict[str, Any]:
+    cur = env.taste.current()
+    return {k: v for k, v in cur.items() if k not in ("revision", "created_at", "source", "change_log", "acknowledged_at", "unseen_sleep_update")}
+
+
+def _promote_sleep_rules(env: Any, *, status: str = "improved") -> None:
+    """测试辅助：将当前画像中的睡梦规则标记为已通过留出验证（improved），用于验证转正后的排序与撤销闭环。"""
+    payload = _taste_payload(env)
+    payload["editorial_rules"] = [
+        {**r, "replay": {**(r.get("replay") or {}), "status": status}} if r.get("origin") == "sleep" else r
+        for r in (payload.get("editorial_rules") or [])
+    ]
+    env.taste._commit_new_revision(payload, signal_count_30d=2, source="sleep_consolidation")
+
+
 def _night(env: Any, *, day: str | None = None, start: str | None = None, minute: int = 1) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
     day = day or env.briefing._local_day()
@@ -459,8 +474,18 @@ def test_sleep_learns_shared_criterion_not_method_words(tmp_path: Path) -> None:
     assert len(rules) == 1 and rules[0]["criterion"] == "quantitative_comparison"
     assert rules[0]["direction_id"] == "core" and len(rules[0]["feedback_ids"]) == 2
     assert all("flow-adaptive" not in rule["text"] and "pressure" not in rule["text"] for rule in rules)
-    lookup_b, lookup_c = prepare_taste_lookup(b.taste.current()), prepare_taste_lookup(c.taste.current())
+    shadow_lookup_c = prepare_taste_lookup(c.taste.current())
     nova_q = _COMPARISON_TMPL.format(19)
+    nova_quote_shadow = f"{nova_q} under bursts."
+    shadow_scored = score_cluster_with_taste(
+        {"domain": "AI算力", "confirmed_direction_id": "core", "grounded_quotes": (nova_quote_shadow,),
+         "evidence_level": "primary", "signal_type": "deep_dive", "depth": 2, "title": "nova",
+         "summary": "", "concepts": [], "kw_hits": [], "excl_hits": [], "metrics": [], "known_penalty": 0.0},
+        shadow_lookup_c,
+    )
+    assert shadow_scored["sleep_evidence"] == 0.0 and shadow_scored["shadow_sleep_rule_ids"]  # 未过留出验证仅影子观测
+    _promote_sleep_rules(c)
+    lookup_b, lookup_c = prepare_taste_lookup(b.taste.current()), prepare_taste_lookup(c.taste.current())
     nova_quote = f"{nova_q} under bursts."  # 带评估条件短语，规则条件才能命中
     nb_q = "Throughput measured 8% higher compared with the baseline"
 
@@ -574,7 +599,7 @@ def test_sleep_admission_is_batch_invariant(tmp_path: Path) -> None:
             "id": "rule-quant", "origin": "sleep", "polarity": "prefer",
             "domain": "网络与互连", "direction_id": "dc-switch", "topic_branch": "",
             "criterion": "quantitative_comparison", "conditions": ["comparison_target"],
-            "feedback_ids": ["fb-1", "fb-2"],
+            "feedback_ids": ["fb-1", "fb-2"], "replay": {"status": "improved"},
         }]
         env.taste._commit_new_revision(payload, signal_count_30d=2, source="sleep_consolidation")
         src = env.sources.add(title="USENIX NSDI", domain="网络与互连", url="https://www.usenix.org/conference/nsdi24", adapter="academic_arxiv")
@@ -611,7 +636,7 @@ def test_sleep_admits_abstract_studied_object_but_blocks_background_mention(tmp_
         "id": "rule-quant", "origin": "sleep", "polarity": "prefer",
         "domain": "网络与互连", "direction_id": "dc-switch", "topic_branch": "",
         "criterion": "quantitative_comparison", "conditions": ["comparison_target"],
-        "feedback_ids": ["fb-1", "fb-2"],
+        "feedback_ids": ["fb-1", "fb-2"], "replay": {"status": "improved"},
     }]
     env.taste._commit_new_revision(payload, signal_count_30d=2, source="sleep_consolidation")
     src = env.sources.add(title="USENIX NSDI", domain="网络与互连", url="https://www.usenix.org/conference/nsdi24", adapter="academic_arxiv")
@@ -1052,6 +1077,14 @@ def test_sleep_promotion_traceable_and_support_removable(tmp_path: Path) -> None
         _rate(env, cid, "useful", reason_code="primary_evidence")
     env.sleep_review.model = _StubReviewModel(_typed_handler)
     assert _comparable(_night(env))
+    shadow_lookup = prepare_taste_lookup(env.taste.current())
+    shadow_res = score_cluster_with_taste({"domain": "交换芯片技术", "confirmed_direction_id": "core",
+                                           "grounded_quotes": (nova_quote,), "evidence_level": "primary",
+                                           "signal_type": "deep_dive", "depth": 2, "title": "nova", "summary": "",
+                                           "concepts": [], "kw_hits": [], "excl_hits": [], "metrics": [],
+                                           "known_penalty": 0.0}, shadow_lookup)
+    assert shadow_res["sleep_evidence"] == 0.0 and shadow_res["shadow_sleep_rule_ids"]
+    _promote_sleep_rules(env)
     lookup = prepare_taste_lookup(env.taste.current())
     assert score_cluster_with_taste({"domain": "交换芯片技术", "confirmed_direction_id": "core",
                                      "grounded_quotes": (nova_quote,), "evidence_level": "primary",
@@ -1224,6 +1257,7 @@ def test_sleep_ai_rd_blocks_unlinked_benchmark_and_keeps_full_vs_quote(tmp_path)
         and "comparison_target" in (r.get("conditions") or [])
     ]
     assert ai_rules, f"Expected sleep quantitative_comparison rule with comparison_target, got: {env.taste.current().get('editorial_rules')}"
+    _promote_sleep_rules(env)
 
     gpqa_url = "https://arxiv.org/abs/2311.12022"
     coverup_url = "https://arxiv.org/abs/2403.16218"
@@ -1353,3 +1387,151 @@ def test_all_rejected_rules_stay_pending_for_retry_while_valid_empty_closes(tmp_
     assert ok_partial["status"] == "reviewed" and ok_partial["pending_after"] == 0
     assert ok_partial.get("rejected_rules") and len(ok_partial["rejected_rules"]) == 1
     assert partial_env.taste.current()["editorial_rules"]
+
+
+def test_subtask_alignment_prevents_broad_background_leapfrogging(tmp_path: Path) -> None:
+    """长上下文在线 KV 缓存推理任务下：PagedAttention（LaTeX 倍数 + 多面直达任务）拿满 +0.35，
+    FlexGen（单卡离线大批量背景文，仅泛化沾边）不得吃满固定奖励越级；切换为离线单卡高吞吐任务后结果自然反转。"""
+    paged_url, flex_url = "https://arxiv.org/abs/2309.06180", "https://arxiv.org/abs/2303.06865"
+    paged_paper = dict(
+        url=paged_url,
+        title="Efficient Memory Management for Large Language Model Serving with PagedAttention",
+        excerpt=(
+            "High throughput serving of large language models requires batching many requests, where KV cache memory is a bottleneck. "
+            r"Our evaluations show that vLLM improves the throughput of popular LLMs by 2--4$\times$ "
+            "with the same level of latency compared to FasterTransformer and Orca."
+        ),
+        concepts=["kv-cache", "llm-serving"],
+    )
+    flex_paper = dict(
+        url=flex_url,
+        title="FlexGen: High-Throughput Generative Inference of Large Language Models with a Single GPU",
+        excerpt=(
+            "We present FlexGen, a high-throughput generation engine for running LLM inference on a single GPU via offloading. "
+            "FlexGen achieves up to 100x higher throughput compared to DeepSpeed ZeRO-Inference."
+        ),
+        concepts=["offloading", "batch-inference"],
+    )
+
+    def _rank_for(sub: str, direction: dict[str, Any], papers: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        env = _dir_env(tmp_path / sub, "AI推理", directions=[direction])
+        payload = _taste_payload(env)
+        payload["editorial_rules"] = [{
+            "id": f"r-{sub}", "origin": "sleep", "polarity": "prefer", "domain": "AI推理",
+            "direction_id": direction["id"], "topic_branch": "",
+            "criterion": "quantitative_comparison", "conditions": ["comparison_target"],
+            "feedback_ids": ["fb-1", "fb-2"], "replay": {"status": "improved"},
+        }]
+        env.taste._commit_new_revision(payload, signal_count_30d=2, source="sleep_consolidation")
+        src = env.sources.add(title="arXiv", domain="AI推理", url="https://arxiv.org/rss/cs.DC", adapter="academic_arxiv")
+        for p in papers:
+            _seed_paper(env, source_id=src["id"], domain="AI推理", **p)
+        day = env.briefing._local_day()
+        env.briefing._refresh_local_ranking(day, create=True)
+        with env.workspace.connection() as db:
+            return {
+                r["url"]: json.loads(r["score_breakdown_json"])
+                for r in db.execute(
+                    """SELECT c.url, s.score_breakdown_json FROM signal_cluster_members m
+                       JOIN signal_clusters s ON s.id=m.cluster_id JOIN feed_candidates c ON c.id=m.candidate_id
+                       WHERE s.day=? AND m.is_primary=1 AND s.dismissed=0""",
+                    (day,),
+                ).fetchall()
+            }
+
+    online = _rank_for(
+        "online",
+        {"id": "llm-serving", "domain": "AI推理", "name": "长上下文在线推理",
+         "terms": ["long-context LLM serving", "KV cache", "scheduling", "LLM inference", "latency", "throughput"]},
+        [paged_paper, flex_paper],
+    )
+    assert online[paged_url]["sleep_evidence"] == pytest.approx(0.35)
+    assert r"2--4$\times$" in online[paged_url]["sleep_evidence_quote"]
+    assert online[flex_url]["sleep_evidence"] < online[paged_url]["sleep_evidence"]
+    assert online[flex_url]["sleep_evidence"] <= 0.15
+
+    # 反事实切换任务为“单卡离线高吞吐推理” -> FlexGen 自然升为满额 +0.35（零硬编码）
+    offline = _rank_for(
+        "offline",
+        {"id": "offline-gpu", "domain": "AI推理", "name": "单卡离线高吞吐推理",
+         "terms": ["single GPU", "generative inference", "offloading"]},
+        [flex_paper],
+    )
+    assert offline[flex_url]["sleep_evidence"] == pytest.approx(0.35)
+
+
+def test_shadow_rule_replay_gate_promotes_on_positive_holdout_and_rejects_on_regression(tmp_path: Path) -> None:
+    """规则先影子排序：样本不足停在 pending（0 加分、有 shadow 记录）；留出集真正改善名次自动转正为 improved；
+    名次不变仅拉大分差判 no_gain 维持 shadow；留出集退步自动标 rejected 永不放权。"""
+    probe_q = f"{_COMPARISON_TMPL.format(33)} under load."
+
+    def _probe(state: dict[str, Any]) -> dict[str, Any]:
+        return score_cluster_with_taste(
+            {"domain": "交换芯片技术", "confirmed_direction_id": "core", "grounded_quotes": (probe_q,),
+             "evidence_level": "primary", "signal_type": "deep_dive", "depth": 2, "title": "probe",
+             "summary": "", "concepts": [], "kw_hits": [], "excl_hits": [], "metrics": [], "known_penalty": 0.0},
+            prepare_taste_lookup(state),
+        )
+
+    def _run_holdout_case(sub: str, specs: list[tuple[str, str, int, bool]], *, pad_no_quote: bool = True) -> dict[str, Any]:
+        dirs = [{"id": "core", "name": "主线", "domain": "交换芯片技术", "terms": ["controller"], "sleep_public_name": "方向A"}]
+        env = _dir_env(tmp_path / sub, "交换芯片技术", directions=dirs)
+        _enable_sleep_model_review(env)
+        train_src = env.sources.add(title="Lab", domain="交换芯片技术", url="https://lab.example/rss", adapter="academic_arxiv")
+        for i in (1, 2):
+            cid = _seed_paper(
+                env, source_id=train_src["id"], title=f"Controller study part {i}", url=f"https://lab.example/p{i}",
+                excerpt=f"Deployment {i} keeps the prior controller. {_COMPARISON_TMPL.format(20 + i)} at equal throughput across 64 nodes.",
+                domain="交换芯片技术", concepts=["controller-latency"],
+            )
+            _rate(env, cid, "useful", reason_code="primary_evidence")
+        env.sleep_review.model = _StubReviewModel(_typed_handler)
+        assert _comparable(_night(env))
+        rules = env.taste.current()["editorial_rules"]
+        assert len(rules) == 1 and (rules[0].get("replay") or {}).get("status", "pending") == "pending"
+        sh = _probe(env.taste.current())
+        assert sh["sleep_evidence"] == 0.0 and sh["shadow_sleep_rule_ids"]
+
+        src = env.sources.add(title="Holdout Lab", domain="交换芯片技术", url="https://holdout.example/rss", adapter="academic_arxiv")
+        future_ts = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec="microseconds")
+        for idx, (tag, verdict, depth_val, with_quote) in enumerate(specs, 1):
+            pad = "Background operational notes covering routine deployment practices and monitoring checklists. " * 3 if pad_no_quote else ""
+            exc = (
+                f"Holdout {tag} controller latency study. {_COMPARISON_TMPL.format(15 + idx)} across 64 nodes."
+                if with_quote else f"Holdout {tag} controller latency overview without comparison. {pad}".strip()
+            )
+            cid = _seed_paper(
+                env, source_id=src["id"], domain="交换芯片技术", title=f"Holdout controller paper {tag}",
+                url=f"https://holdout.example/{tag}", excerpt=exc, concepts=["holdout-shared"], depth=depth_val,
+            )
+            with env.workspace.connection(write=True) as db:
+                db.execute("UPDATE feed_candidates SET seen_at=? WHERE id=?", (future_ts, cid))
+            _rate(env, cid, verdict, reason_code="primary_evidence" if verdict != "irrelevant" else None)
+
+        past_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(timespec="microseconds")
+        payload = _taste_payload(env)
+        payload["editorial_rules"][0] = {**payload["editorial_rules"][0], "accepted_at": past_ts}
+        with env.workspace.connection() as db:
+            env.taste._replay_sleep_rules(db, payload, (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="microseconds"))
+        return {"rule": payload["editorial_rules"][0], "payload": payload}
+
+    # Case 1: 规则真正扭转留出名次 -> improved 并放权 +0.35
+    good = _run_holdout_case("holdout_improved", [("pos1", "high_value", 2, True), ("pos2", "useful", 2, True),
+                                                  ("neg1", "irrelevant", 2, False), ("neg2", "irrelevant", 2, False)])
+    assert good["rule"]["replay"]["status"] == "improved" and good["rule"]["replay"]["gain"] > 0
+    assert _probe(good["payload"])["sleep_evidence"] == 0.35
+
+    # Case 2: 规则让负样本反超 -> rejected 永不放权
+    bad = _run_holdout_case("holdout_rejected", [("pos1", "high_value", 2, False), ("pos2", "useful", 2, False),
+                                                 ("neg1", "irrelevant", 2, True), ("neg2", "irrelevant", 2, True)])
+    assert bad["rule"]["replay"]["status"] == "rejected" and bad["rule"]["replay"]["gain"] < 0
+    scored_bad = _probe(bad["payload"])
+    assert scored_bad["sleep_evidence"] == 0.0 and not scored_bad["shadow_sleep_rule_ids"]
+
+    # Case 3: 四篇留出文本身已按正>负排好（仅拉大分差、名次不变）-> 必须判 no_gain 并维持 shadow
+    nogain = _run_holdout_case("holdout_nogain", [("pos1", "high_value", 4, True), ("pos2", "useful", 4, True),
+                                                  ("neg1", "irrelevant", 1, False), ("neg2", "irrelevant", 1, False)],
+                               pad_no_quote=False)
+    assert nogain["rule"]["replay"]["status"] == "no_gain" and nogain["rule"]["replay"]["gain"] == 0.0
+    scored_ng = _probe(nogain["payload"])
+    assert scored_ng["sleep_evidence"] == 0.0 and scored_ng["shadow_sleep_rule_ids"]

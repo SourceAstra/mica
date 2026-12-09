@@ -3,7 +3,7 @@
 stub 模式（0 Token，确定性回归，随时可跑）：
     python3 scripts/abc_acceptance_eval.py
 真实模型模式（睡梦直连线上模型池，不经任何回答缓存）：
-    python3 scripts/abc_acceptance_eval.py --real-llm --source-db /home/he/mica/.data/runtime.sqlite
+    python3 scripts/abc_acceptance_eval.py --real-llm --source-db .data/runtime.sqlite
 
 协议（任务书一/二/三）：
 - 3 个独立画像（数据库/天文学/水务，其中 ≥2 个非交换芯片/AI 工程），每画像 2 个确认方向；同一套代码无画像特例。

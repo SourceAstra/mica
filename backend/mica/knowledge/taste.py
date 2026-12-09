@@ -17,7 +17,8 @@ from mica.knowledge.profile import ProfileStore
 from mica.knowledge.questions import QuestionStore
 from mica.knowledge.discovery_preferences import DEPTH_LEVELS, is_confirmed_domain
 from mica.knowledge.source_excerpt import (
-    EVIDENCE_CONDITIONS, SCREENING_CRITERIA, grounded_criterion_matches as _grounded_criterion_matches, source_ranking_quotes,
+    EVIDENCE_CONDITIONS, SCREENING_CRITERIA, evidence_conditions as _evidence_conditions, grounded_criterion_matches as _grounded_criterion_matches,
+    is_verified_claim_record as _is_verified_claim_record, source_ranking_quotes, verify_structured_claims,
 )
 from mica.knowledge.usage import ARTICLE_VERDICTS, UsageStore, canonical_article_key, canonical_verdict, is_primary_source
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now, utc_now
@@ -260,22 +261,36 @@ def _bayesian_score(pos: float, neg: float) -> float:
 _UTILITY_SCORE = {"high_value": 1.0, "useful": 0.55, "too_shallow": -0.35, "irrelevant": -1.0}
 
 
-def _matching_sleep_matches(item: dict[str, Any], lookup: dict[str, Any]) -> list[tuple[str, str]]:
+def _matching_sleep_matches(item: dict[str, Any], lookup: dict[str, Any], *, shadow: bool = False) -> list[tuple[str, str]]:
     domain, direction = item.get("domain"), (item.get("confirmed_direction_id") or item.get("evidence_direction_id"))
     if (not direction or item.get("evidence_level") != "primary" or item.get("known_penalty")
             or item.get("excl_hits") or item.get("evidence_preference_blocked")):
         return []
     branch = str(item.get("topic_branch") or "")
     quotes = item.get("grounded_quotes") or ()
-    criteria = lookup.get("sleep_criteria", {}).get((domain, direction), ())
+    verified_claims = item.get("verified_claims") or ()
+    bucket = "shadow_sleep_criteria" if shadow else "sleep_criteria"
+    criteria = lookup.get(bucket, {}).get((domain, direction), ())
     matches: list[tuple[str, str]] = []
     for required_branch, name, conditions, rule_id in criteria:
         if required_branch and required_branch != branch:
             continue
-        hit_quote = next(
-            (q for q in quotes if isinstance(q, str) and _grounded_criterion_matches(name, q, conditions)),
-            "",
-        )
+        hit_quote = ""
+        if name == "quantitative_comparison" and verified_claims:
+            extra_conds = set(conditions) - {"comparison_target"}
+            hit_quote = next(
+                (
+                    c["verbatim_quote"] for c in verified_claims
+                    if _is_verified_claim_record(c)
+                    and (not extra_conds or extra_conds <= _evidence_conditions(c["verbatim_quote"]).keys())
+                ),
+                "",
+            )
+        if not hit_quote:
+            hit_quote = next(
+                (q for q in quotes if isinstance(q, str) and _grounded_criterion_matches(name, q, conditions)),
+                "",
+            )
         if hit_quote:
             matches.append((rule_id, hit_quote))
     return matches
@@ -300,18 +315,25 @@ def prepare_taste_lookup(taste_state: dict[str, Any]) -> dict[str, Any]:
     topics = taste_state.get("topics") or []
     source_signals = taste_state.get("source_signals") or {}
     criteria: dict[tuple[str, str], list[tuple[str, str, tuple[str, ...], str]]] = defaultdict(list)
+    shadow_criteria: dict[tuple[str, str], list[tuple[str, str, tuple[str, ...], str]]] = defaultdict(list)
     today = utc_now().date().isoformat()
     for rule in (taste_state.get("editorial_rules") or []):
         direction, name = rule.get("direction_id"), rule.get("criterion")
+        replay_status = (rule.get("replay") or {}).get("status", "pending")
         if (direction and rule.get("origin") == "sleep" and rule.get("polarity") == "prefer"
-                and name in SCREENING_CRITERIA and rule.get("replay", {}).get("status") != "rejected"
+                and name in SCREENING_CRITERIA and replay_status != "rejected"
                 and rule.get("expires_on", today) >= today
                 and len(set(rule.get("feedback_ids") or ())) >= 2):
             conditions = tuple(rule.get("conditions") or ())
             if set(conditions) <= EVIDENCE_CONDITIONS.keys():
-                criteria[(rule["domain"], direction)].append((rule.get("topic_branch") or "", name, conditions, rule.get("id", "")))
+                entry = (rule.get("topic_branch") or "", name, conditions, rule.get("id", ""))
+                if replay_status == "improved":
+                    criteria[(rule["domain"], direction)].append(entry)
+                else:
+                    shadow_criteria[(rule["domain"], direction)].append(entry)
     return {
         "sleep_criteria": criteria,
+        "shadow_sleep_criteria": shadow_criteria,
         "scoped_pos": scoped_pos,
         "scoped_neg": scoped_neg,
         "topic_map": {(t.get("parent_domain") or t["name"], t["name"].casefold()): t for t in topics if not t.get("direction_id")},
@@ -452,11 +474,15 @@ def score_cluster_with_taste(item: dict[str, Any], lookup: dict[str, Any]) -> di
     matched_sleep = _matching_sleep_matches(item, lookup)
     matched_sleep_rules = [rule_id for rule_id, _ in matched_sleep]
     matched_sleep_quote = next((q for _, q in matched_sleep if q), "")
-    evidence_bonus = 0.35 if matched_sleep_rules else 0.0
+    matched_shadow = _matching_sleep_matches(item, lookup, shadow=True)
+    shadow_sleep_rules = [rule_id for rule_id, _ in matched_shadow]
+    shadow_sleep_quote = next((q for _, q in matched_shadow if q), "")
+    sleep_scale = max(0.0, min(1.0, float(item.get("sleep_evidence_scale", 1.0))))
+    evidence_bonus = round(0.35 * sleep_scale, 2) if matched_sleep_rules else 0.0
     score = round(
         max(1.0, min(9.9, 2.7 + quality_score + taste_score + vault_score + anchor_score + freshness_score
                      + calibration_adj + evidence_bonus) - known_penalty),
-        1,
+        2,
     )
     return {
         "score": score,
@@ -467,6 +493,8 @@ def score_cluster_with_taste(item: dict[str, Any], lookup: dict[str, Any]) -> di
         "sleep_evidence": evidence_bonus,
         "sleep_rule_ids": [rule_id for rule_id in matched_sleep_rules if rule_id],
         "sleep_evidence_quote": matched_sleep_quote,
+        "shadow_sleep_rule_ids": [rule_id for rule_id in shadow_sleep_rules if rule_id],
+        "shadow_sleep_evidence_quote": shadow_sleep_quote,
         "host_signal_adj": host_signal_adj,
         "matched_concepts": matched_concepts,
         "suppressed_concepts": suppressed_concepts,
@@ -475,25 +503,33 @@ def score_cluster_with_taste(item: dict[str, Any], lookup: dict[str, Any]) -> di
     }
 
 
-def _eval_ranking_objective(evals: list[dict[str, Any]], state: dict[str, Any]) -> float:
-    """基于近 30 日人工裁决计算成对排序分离度与 Top-K 效用，作反事实门禁目标函数。"""
-    if len(evals) < 4:
-        return 0.0
+_HOLDOUT_REL = {"high_value": 3.0, "useful": 2.0, "too_shallow": 1.0, "irrelevant": 0.0}
+
+
+def _score_evals(evals: list[dict[str, Any]], state: dict[str, Any]) -> list[tuple[float, float, float]]:
     lookup = prepare_taste_lookup(state)
-    scored = [
+    return [
         (
             score_cluster_with_taste(
                 {**ev, "concepts": [normalize_concept(c) or c.lower() for c in (ev.get("concepts") or ())], "baseline_affinity": 0.65},
                 lookup,
             )["score"],
             _UTILITY_SCORE.get(ev.get("verdict", ""), 0.0),
+            _HOLDOUT_REL.get(ev.get("verdict", ""), 0.0),
         )
         for ev in evals
     ]
+
+
+def _eval_ranking_objective(evals: list[dict[str, Any]], state: dict[str, Any]) -> float:
+    """基于近 30 日人工裁决计算成对排序分离度与 Top-K 效用，作反事实门禁目标函数。"""
+    if len(evals) < 4:
+        return 0.0
+    scored = _score_evals(evals, state)
     pair_sum = 0.0
     pairs = 0
-    for i, (si, ui) in enumerate(scored):
-        for sj, uj in scored[i + 1:]:
+    for i, (si, ui, _) in enumerate(scored):
+        for sj, uj, _ in scored[i + 1:]:
             if abs(ui - uj) < 0.25:
                 continue
             diff = (si - sj) if ui > uj else (sj - si)
@@ -504,8 +540,43 @@ def _eval_ranking_objective(evals: list[dict[str, Any]], state: dict[str, Any]) 
         return 0.0
     top_k = min(5, len(scored))
     ranked = sorted(scored, key=lambda x: x[0], reverse=True)[:top_k]
-    top_util = sum(u for _, u in ranked) / top_k
+    top_util = sum(u for _, u, _ in ranked) / top_k
     return 0.7 * (pair_sum / pairs) + 0.3 * top_util
+
+
+def _eval_holdout_ranking(evals: list[dict[str, Any]], state: dict[str, Any]) -> tuple[float, float]:
+    """计算留出集上的纯排序质量 (成对胜率, 同分期望 NDCG@5)，不受同序分差拉大干扰。"""
+    if len(evals) < 4:
+        return 0.0, 0.0
+    scored = _score_evals(evals, state)
+    wins = 0.0
+    pairs = 0
+    for i, (si, ui, _) in enumerate(scored):
+        for sj, uj, _ in scored[i + 1:]:
+            if abs(ui - uj) < 0.25:
+                continue
+            diff = (si - sj) if ui > uj else (sj - si)
+            wins += 1.0 if diff > 0.02 else (0.5 if abs(diff) <= 0.02 else 0.0)
+            pairs += 1
+    win_rate = (wins / pairs) if pairs else 0.0
+
+    # 同分期望 DCG@5：把分差 <= 0.02 的同分桶按桶内平均增益分摊到对应名次，避免假同分或 URL 破平制造伪增益
+    ordered = sorted(scored, key=lambda x: x[0], reverse=True)
+    k = min(5, len(ordered))
+    dcg = 0.0
+    idx = 0
+    while idx < len(ordered) and idx < k:
+        end = idx + 1
+        while end < len(ordered) and abs(ordered[end][0] - ordered[idx][0]) <= 0.02:
+            end += 1
+        avg_gain = sum((2.0 ** r - 1.0) for _, _, r in ordered[idx:end]) / (end - idx)
+        for rank in range(idx, min(end, k)):
+            dcg += avg_gain / math.log2(rank + 2)
+        idx = end
+    ideal_rels = sorted((r for _, _, r in scored), reverse=True)[:k]
+    idcg = sum((2.0 ** r - 1.0) / math.log2(rank + 2) for rank, r in enumerate(ideal_rels))
+    ndcg = (dcg / idcg) if idcg > 0 else 0.0
+    return round(win_rate, 6), round(ndcg, 6)
 
 
 def _normalize_terms(raw_terms: list[str] | None, *, fallback_text: str = "", limit: int = 6) -> list[str]:
@@ -2007,19 +2078,58 @@ class TasteModelService:
         }
 
     def _replay_sleep_rules(self, db: Any, payload: dict[str, Any], as_of_iso: str) -> dict[str, Any]:
+        from .discovery_preferences import assess_candidate, evaluate_sleep_evidence
+
         rules = payload["editorial_rules"]
         candidates = [rule for rule in rules if rule.get("accepted_at") and rule.get("evidence_refs")
                       and rule.get("replay", {}).get("status") != "rejected"]
         if not candidates:
             return {}
         evals = self.usage.recent_evaluated_candidates(db, days=30, limit=120, as_of=as_of_iso)
+        active_profile = (self.profiles.current() or {}).get("profile") or {}
+        has_dirs = bool(active_profile.get("discovery_directions"))
+        enriched_cache: dict[Any, dict[str, Any]] = {}
+
+        def _enrich_holdout(row: dict[str, Any]) -> dict[str, Any]:
+            cache_key = row.get("candidate_id") or id(row)
+            if cache_key in enriched_cache:
+                return enriched_cache[cache_key]
+            is_prim = is_primary_source(row["adapter"], row["source_tier"])
+            verified = verify_structured_claims(row.get("verified_claims"), row["excerpt"]) if is_prim else ()
+            quotes = tuple(dict.fromkeys((*source_ranking_quotes(row["excerpt"]), *(c["verbatim_quote"] for c in verified)))) if is_prim else ()
+            if not has_dirs:
+                out = {**row, "grounded_quotes": quotes, "verified_claims": verified}
+                enriched_cache[cache_key] = out
+                return out
+            cand_row = {
+                "id": row.get("candidate_id") or "", "material_revision": 0,
+                "domain": row.get("domain") or "", "title": row.get("title") or "",
+                "excerpt": row.get("excerpt") or "", "url": row.get("url") or "",
+            }
+            brief = {
+                "depth": int(round(float(row.get("depth") or 2))),
+                "evidence_level": row.get("evidence_level") or "secondary",
+                "metrics": row.get("metrics") or [],
+                "signal_type": row.get("signal_type") or "trend",
+                "core_claim": cand_row["title"],
+                "core_claim_evidence": cand_row["excerpt"],
+                "core_result_evidence": quotes[0] if quotes else "",
+            }
+            fit = assess_candidate(cand_row, active_profile, brief)
+            allowed, _, _, scale = evaluate_sleep_evidence(
+                fit, title=cand_row["title"], excerpt=cand_row["excerpt"], quotes=quotes, metrics=row.get("metrics") or (),
+            )
+            out = {**row, "grounded_quotes": quotes, "verified_claims": verified, "evidence_preference_blocked": not allowed, "sleep_evidence_scale": scale}
+            enriched_cache[cache_key] = out
+            return out
+
         results = {}
         for rule in candidates:
             scope = rule["domain"], rule["direction_id"]
             cited = {ref["article_key"] for ref in rule["evidence_refs"]}
             accepted_at = rule["accepted_at"]
             holdout = [
-                {**row, "grounded_quotes": source_ranking_quotes(row["excerpt"]) if is_primary_source(row["adapter"], row["source_tier"]) else ()}
+                _enrich_holdout(row)
                 for row in evals if (row["domain"], row["confirmed_direction_id"]) == scope
                 and (not rule.get("topic_branch") or row["topic_branch"] == rule["topic_branch"])
                 and row["seen_at"] > accepted_at and row["feedback_at"] > accepted_at and row["article_key"] not in cited
@@ -2027,11 +2137,25 @@ class TasteModelService:
             positive = sum(row["verdict"] in ("useful", "high_value") for row in holdout)
             result = {"evaluated": len(holdout), "status": "pending"}
             if positive >= 2 and len(holdout) - positive >= 2:
-                baseline = _eval_ranking_objective(holdout, {**payload, "editorial_rules": [r for r in rules if r["id"] != rule["id"]]})
-                applied = _eval_ranking_objective(holdout, payload)
-                gain = round(applied - baseline, 4)
-                result.update(baseline_score=round(baseline, 4), final_score=round(applied, 4), gain=gain,
-                              status="rejected" if gain < 0 else "improved" if gain > 0 else "no_gain")
+                base_state = {**payload, "editorial_rules": [r for r in rules if r["id"] != rule["id"]]}
+                applied_state = {
+                    **payload,
+                    "editorial_rules": [
+                        {**r, "replay": {**(r.get("replay") or {}), "status": "improved"}} if r["id"] == rule["id"] else r
+                        for r in rules
+                    ],
+                }
+                base_win, base_ndcg = _eval_holdout_ranking(holdout, base_state)
+                app_win, app_ndcg = _eval_holdout_ranking(holdout, applied_state)
+                win_delta = round(app_win - base_win, 6)
+                ndcg_delta = round(app_ndcg - base_ndcg, 6)
+                status = "rejected" if (win_delta < 0 or ndcg_delta < 0) else ("improved" if (win_delta > 0 or ndcg_delta > 0) else "no_gain")
+                result.update(
+                    baseline_score=round(0.5 * base_win + 0.5 * base_ndcg, 4),
+                    final_score=round(0.5 * app_win + 0.5 * app_ndcg, 4),
+                    gain=round(0.5 * win_delta + 0.5 * ndcg_delta, 4),
+                    status=status,
+                )
             results[rule["id"]] = result
         for rule in candidates:
             rule["replay"] = results[rule["id"]]
@@ -2611,7 +2735,7 @@ class TasteModelService:
             rule for rule in state.get("editorial_rules", [])
             if rule.get("origin") == "manual" or rule.get("locked") or (
                 len(rule.get("feedback_ids") or []) >= 2
-                and rule.get("replay", {}).get("status") != "rejected"
+                and (rule.get("replay") or {}).get("status") == "improved"
                 and rule.get("expires_on", "9999-12-31") >= today
                 and set(rule["feedback_ids"]) <= valid_rule_refs
             )

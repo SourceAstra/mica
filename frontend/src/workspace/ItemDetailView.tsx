@@ -7,6 +7,7 @@ import type { AiOperation } from "./aiOperation";
 import { AiStopButton } from "./AiStopButton";
 import { DocumentReadingToolbar, type DocumentSidePanel } from "./DocumentReadingToolbar";
 import { MarkdownView } from "./MarkdownView";
+import { libraryPdfUrl, PdfOriginalFrame } from "./PdfOriginal";
 import { WebOriginalFrame } from "./webOriginal";
 import { RelatedDocsPanel } from "./RelatedDocsPanel";
 import { libraryLocation, settingsLocation } from "./routes";
@@ -65,9 +66,10 @@ export function ItemDetailView({
   const itemPath = `/library/${encodeURIComponent(itemId)}`;
   const isMarkdown = item?.media_type === "text/markdown" || /\.(md|markdown)$/i.test(item?.filename ?? "");
   const isPage = item?.media_type === "text/html";
+  const isPdf = item?.media_type === "application/pdf";
+  const pdfUrl = isPdf ? libraryPdfUrl(itemId) : "";
   // 带公开网页出处的资料（含历史快照条目）：详情页默认展示网页原件，首次打开自动补抓
-  const isWeb = Boolean(item && item.visibility === "public_source" && /^https?:\/\//i.test(item.origin_url ?? "")
-    && item.media_type !== "application/pdf");
+  const isWeb = Boolean(item && item.visibility === "public_source" && !isPdf && /^https?:\/\//i.test(item.origin_url ?? ""));
   const localized = item?.material?.language_mode === "model";
   const hasRelated = Boolean(openItemId && openKnowledge && onSynthesizeWithTheme);
   const panelId = `material-preparation-${itemId}`;
@@ -348,14 +350,18 @@ export function ItemDetailView({
           <article className={fullscreen ? "workspace-reading-panel workspace-fullscreen" : "workspace-reading-panel"}>
             <div className="workspace-toolbar workspace-reading-tools">
               <h2 className="workspace-fill">
-                {data.item.text_extraction?.method === "offline_ocr" ? "OCR 提取文本"
+                {isPdf && !textOnly ? "PDF 原件"
+                  : data.item.text_extraction?.method === "offline_ocr" ? "OCR 提取文本"
                   : isPage || isWeb ? (textOnly ? "网页正文提取文本" : "网页原件")
-                  : data.item.media_type === "application/pdf" ? "PDF 抽取文本" : "原文"}
+                  : isPdf ? "PDF 抽取文本" : "原文"}
               </h2>
-              {(isPage || isWeb) && data.text && <button type="button" className="workspace-btn"
+              {(isPdf || isPage || isWeb) && data.text && <button type="button" className="workspace-btn"
                 aria-pressed={textOnly} onClick={() => setTextOnly((value) => !value)}>
-                {textOnly ? "查看网页原件" : "查看抽取文本"}
+                {textOnly ? (isPdf ? "查看 PDF 原件" : "查看网页原件") : "查看抽取文本"}
               </button>}
+              {pdfUrl && <a className="workspace-btn" href={pdfUrl} target="_blank" rel="noreferrer">
+                <ExternalLink size={15} aria-hidden="true" /> 新标签页打开 PDF
+              </a>}
               {isMarkdown && data.text && <button type="button" className="workspace-btn"
                 aria-pressed={showSource} onClick={() => setShowSource((value) => !value)}>
                 {showSource ? "阅读排版" : "查看 Markdown 原文"}
@@ -363,7 +369,9 @@ export function ItemDetailView({
               <FullscreenButton fullscreen={fullscreen} onToggle={() => setFullscreen((v) => !v)} />
               <button className="workspace-btn workspace-reading-jump" type="button" onClick={openReview}>提要与核对</button>
             </div>
-            {isPage && !textOnly ? (
+            {pdfUrl && !textOnly ? (
+              <PdfOriginalFrame className="workspace-material-pdf" src={pdfUrl} title={data.item.title} />
+            ) : isPage && !textOnly ? (
               <iframe className="workspace-html-frame" src={`/api/v1${itemPath}/original?inline=1`} sandbox=""
                 referrerPolicy="no-referrer" title={data.item.title} />
             ) : isWeb && !isPage && !textOnly ? (
@@ -372,7 +380,7 @@ export function ItemDetailView({
               ? <MarkdownView content={data.text} allowRemoteImages={data.item.visibility === "public_source"} />
               : <pre className={isMarkdown ? "workspace-original material-raw" : "material-plaintext"}>{data.text}</pre>
             ) : <Empty>未提取到可读文本。请下载原文件查看。</Empty>}
-            {data.truncated && <p className="workspace-note">当前为部分预览，可下载完整原件。</p>}
+            {data.truncated && (!isPdf || textOnly) && <p className="workspace-note">当前为部分预览，可下载完整原件。</p>}
             <div className="workspace-sourceidentity">
               {data.item.filename} · SHA-256 {data.item.source_sha256}
               {data.item.start_line !== null && <> · 摘录第 {data.item.start_line}–{data.item.end_line} 行</>}

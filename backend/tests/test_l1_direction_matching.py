@@ -309,6 +309,7 @@ def test_redteam_excerpt_splitting_comparison_targets_and_concept_plurals():
     assert normalize_concept("news") == "news"
     assert normalize_concept("optics") == "optics"
     assert not is_complete_quote("CoverUp achieves 80% coverage compared to CodaMosa...")
+    assert not is_complete_quote("CoverUp achieves 80% coverage compared to CodaMosa…")
     assert not is_complete_quote('The paper states "we reduce latency by 40% compared to baseline')
     assert not is_complete_quote("Our method improves F1 by 12% compared to BERT using")
     assert not grounded_criterion_matches("quantitative_comparison", "Our approach promises to reduce latency by 50% compared to existing systems.")

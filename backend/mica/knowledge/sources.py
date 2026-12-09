@@ -34,7 +34,7 @@ from . import runlog
 from .licensed_sources import Credentials, LicensedAdapter, PROVIDERS, is_licensed_api_url, provider_for
 from .publication_dates import PUBLISHER_ISSUES, verify_openalex_dates
 from .search_providers import source_search_enabled
-from .source_excerpt import MAX_EXCERPT_CHARS, page_text, source_text, specific_excerpt
+from .source_excerpt import MAX_EXCERPT_CHARS, page_text, select_evidence_preserving_excerpt, source_text, specific_excerpt
 from .web_list import extract_web_list, normalize_web_list
 from .workspace import WorkspaceError, WorkspaceStore, _json, utc_now
 
@@ -565,26 +565,9 @@ def _extract_web_articles(html_text: str, base_url: str) -> list[dict[str, str |
 
 
 def _academic_excerpt(value: str | None) -> str:
-    """在原有短摘预算内保留摘要完整句，优先实验结论、限制与机制。"""
+    """在原有短摘预算内保留摘要完整句，优先保留带明确对照对象的完整定量对照句与验证机制。"""
     text = source_text(value, MAX_FEED_BYTES)
-    if len(text) <= MAX_EXCERPT_CHARS:
-        return text
-    sentences = re.split(r"(?<=[.!?。！？])\s+(?=[A-Z\u3400-\u9fff])", text)
-    def priority(sentence: str) -> int:
-        if re.search(r"\b(?:results?|outperforms?|achieves?|reduces?|improves?|accuracy|latency|cost|overhead|limitations?|trade.off|however)\b", sentence, re.I):
-            return 0
-        if re.search(r"\b(?:propose|introduce|mechanism|framework|method|approach|design)\b", sentence, re.I):
-            return 1
-        return 2
-    selected: list[int] = []
-    used = 0
-    for index in sorted(range(len(sentences)), key=lambda n: (priority(sentences[n]), n)):
-        size = len(sentences[index]) + bool(selected)
-        if used + size <= MAX_EXCERPT_CHARS:
-            selected.append(index)
-            used += size
-    # 不制造半句；若原文没有可容纳的完整句，保留既有短摘行为。
-    return " ".join(sentences[n] for n in sorted(selected)) or source_text(value)
+    return select_evidence_preserving_excerpt(text, MAX_EXCERPT_CHARS) or source_text(value)
 
 
 class PublicFeedAdapter:

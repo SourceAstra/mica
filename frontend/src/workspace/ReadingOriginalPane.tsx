@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { FormEvent, Ref } from "react";
-import { AppWindow, ArrowUpRight, Check, ClipboardPaste, Download, RefreshCw } from "lucide-react";
+import type { Ref } from "react";
+import { AppWindow, Check, Download, RefreshCw } from "lucide-react";
 import { api, message } from "./api";
+import { PdfOriginalFrame } from "./PdfOriginal";
 import { WEB_ORIGINAL_HINT } from "./webOriginal";
 import type { ReadingWorkspaceResponse } from "./TechnicalReading";
 
 export type OriginalView = "original" | "text";
-type OriginalAction = "auto" | "paste" | "pdf" | "browser" | "browser_save" | "recapture";
+type OriginalAction = "auto" | "pdf" | "browser" | "browser_save" | "recapture";
 
 export function useReadingOriginal(base: string, ws: ReadingWorkspaceResponse | null, onPrepared: (ws: ReadingWorkspaceResponse) => void, autoFetch: boolean) {
   const [busy, setBusy] = useState<OriginalAction | "">("");
@@ -19,7 +20,7 @@ export function useReadingOriginal(base: string, ws: ReadingWorkspaceResponse | 
   const webCandidate = Boolean(ws && !ws.attachment.has_attachment && /^https?:\/\//i.test(ws.url));
   const needsWeb = webCandidate && (ws?.source?.coverage !== "full_text" || !ws.attachment.html_url);
 
-  const run = useCallback(async (action: OriginalAction, text?: string) => {
+  const run = useCallback(async (action: OriginalAction) => {
     if (!ws || requestRef.current) return false;
     const controller = new AbortController();
     const { signal } = controller;
@@ -35,13 +36,11 @@ export function useReadingOriginal(base: string, ws: ReadingWorkspaceResponse | 
         });
         next = await api<ReadingWorkspaceResponse>(`${base}/workspace`, { signal });
       } else {
-        const body = action === "paste"
-          ? { mode: action, text, material_revision: ws.material_revision }
-          : {
-            mode: action === "browser" ? "visible_open" : action === "browser_save" ? "visible_save" : "full",  // auto：浏览器自动取文
-            strict: true, preserve_external: action === "auto" || action === "recapture",
-            refresh: action === "recapture",
-          };
+        const body = {
+          mode: action === "browser" ? "visible_open" : action === "browser_save" ? "visible_save" : "full",  // auto：浏览器自动取文
+          strict: true, preserve_external: action === "auto" || action === "recapture",
+          refresh: action === "recapture",
+        };
         next = await api<ReadingWorkspaceResponse>(`${base}/prepare`, {
           method: "POST", body: JSON.stringify(body), signal, timeoutMs: 45000,
         });
@@ -117,7 +116,6 @@ type OriginalState = ReturnType<typeof useReadingOriginal>;
 
 const actionText: Record<OriginalAction, string> = {
   auto: "正在提取网页原文…",
-  paste: "正在保存正文…",
   pdf: "正在下载 PDF 原件…",
   browser: "正在打开 Mica 网页窗口…",
   browser_save: "正在保存正文…",
@@ -134,8 +132,6 @@ export function ReadingOriginalPane({ ws, view, setView, activePassageId, source
   locked: boolean;
   paneRef: Ref<HTMLElement>;
 }) {
-  const [pasteOpen, setPasteOpen] = useState(false);
-  const [draft, setDraft] = useState("");
   const [frameLoading, setFrameLoading] = useState(false);
   const pdfUrl = ws.attachment.pdf_url;
   const htmlUrl = ws.attachment.html_url || "";
@@ -145,21 +141,6 @@ export function ReadingOriginalPane({ ws, view, setView, activePassageId, source
   useEffect(() => {
     setFrameLoading(view === "original" && Boolean(originalUrl));
   }, [view, originalUrl]);
-
-  useEffect(() => {
-    setPasteOpen(false);
-    setDraft("");
-  }, [ws.target_type, ws.target_id]);
-
-  async function pasteOriginal(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!draft.trim() || working) return;
-    if (await source.run("paste", draft)) {
-      setDraft("");
-      setPasteOpen(false);
-      setView("text");
-    }
-  }
 
   function downloadText() {
     const paragraphs = ws.passages.map(({ id, locator, quote }) => `[${id}] ${locator}\n${quote}`);
@@ -184,6 +165,7 @@ export function ReadingOriginalPane({ ws, view, setView, activePassageId, source
           </div>
         ) : <span className="tr-pane-label">{ws.source?.coverage === "excerpt" ? "摘要对照" : "原文对照"}</span>}
         <div className="tr-pane-subactions">
+          {pdfUrl && <a className="tr-sublink" href={pdfUrl} target="_blank" rel="noreferrer">新标签页打开 PDF</a>}
           {source.webCandidate && (
             <button type="button" className="tr-sublink-btn" disabled={working}
               title="当前网页内容不对时，重新从源站抓取原件与正文"
@@ -204,7 +186,7 @@ export function ReadingOriginalPane({ ws, view, setView, activePassageId, source
         </div>
       </div>
 
-      {(source.needsDownload || source.needsWeb || source.panelOpen || source.error || pasteOpen) && (
+      {(source.needsDownload || source.needsWeb || source.panelOpen || source.error) && (
         <div className="tr-source-prepare">
           {source.busy && <p role="status">{actionText[source.busy]}</p>}
           {source.error && <p className="workspace-error" role="alert">{source.error}</p>}
@@ -216,39 +198,23 @@ export function ReadingOriginalPane({ ws, view, setView, activePassageId, source
               </button>
             </>
           )}
-          {(source.needsWeb || source.panelOpen || pasteOpen) && (
+          {(source.needsWeb || source.panelOpen) && (
             <>
               {!source.busy && !source.error && (
                 <p>{source.waiting
-                  ? "Mica 网页窗口已打开。完成验证并看到文章正文后，回到这里点「保存正文」。"
+                  ? "Mica 网页窗口已打开。完成验证并看到文章正文后，回到这里点「取回正文」。"
                   : "可提取网页正文用于内置伴读，或直接在原文页使用 Chrome Gemini 伴读。"}</p>
               )}
               <div className="tr-guide-actions">
                 {source.waiting && (
                   <button type="button" className="v5-btn primary" disabled={working} onClick={() => void source.run("browser_save")}>
-                    <Check size={14} aria-hidden="true" /> 保存正文
+                    <Check size={14} aria-hidden="true" /> 取回正文
                   </button>
                 )}
                 <button type="button" className="v5-btn" disabled={working} onClick={() => void source.run("browser")}>
                   <AppWindow size={14} aria-hidden="true" /> 用浏览器打开
                 </button>
-                <button type="button" className="v5-btn" aria-expanded={pasteOpen} onClick={() => setPasteOpen((open) => !open)}>
-                  <ClipboardPaste size={14} aria-hidden="true" /> 手动粘贴正文
-                </button>
-                {sourceUrl && <a className="v5-btn" href={sourceUrl} target="_blank" rel="noreferrer">
-                  <ArrowUpRight size={14} aria-hidden="true" /> 新标签页打开原文
-                </a>}
               </div>
-              {pasteOpen && (
-                <form className="tr-source-paste" onSubmit={(event) => void pasteOriginal(event)}>
-                  <label>
-                    用于伴读的公开正文
-                    <textarea className="tr-gemini-text" rows={6} value={draft} maxLength={200000}
-                      onChange={(event) => setDraft(event.target.value)} placeholder="在原文页 Ctrl+A 全选复制后粘贴纯文本" />
-                  </label>
-                  <button type="submit" className="v5-btn primary" disabled={working || !draft.trim()}>导入正文</button>
-                </form>
-              )}
             </>
           )}
         </div>
@@ -256,10 +222,14 @@ export function ReadingOriginalPane({ ws, view, setView, activePassageId, source
 
       {view === "original" && originalUrl ? (
         <>
-          {frameLoading && <p className="workspace-note" role="status">网页原件加载中…</p>}
-          <iframe className="tr-pdf-frame" src={originalUrl} title={ws.title} sandbox={pdfUrl ? undefined : ""}
-            referrerPolicy="no-referrer" onLoad={() => setFrameLoading(false)} />
-          {!frameLoading && <p className="workspace-note">{WEB_ORIGINAL_HINT}</p>}
+          {frameLoading && <p className="workspace-note" role="status">{pdfUrl ? "PDF 加载中…" : "网页原件加载中…"}</p>}
+          {pdfUrl ? (
+            <PdfOriginalFrame className="tr-pdf-frame" src={pdfUrl} title={ws.title} onLoad={() => setFrameLoading(false)} />
+          ) : (
+            <iframe className="tr-pdf-frame" src={htmlUrl} title={ws.title} sandbox=""
+              referrerPolicy="no-referrer" onLoad={() => setFrameLoading(false)} />
+          )}
+          {!pdfUrl && !frameLoading && <p className="workspace-note">{WEB_ORIGINAL_HINT}</p>}
         </>
       ) : (
         <div className="tr-source-scroll">
