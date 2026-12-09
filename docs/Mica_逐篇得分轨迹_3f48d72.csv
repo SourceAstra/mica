@@ -1,0 +1,721 @@
+﻿scenario,batch,arm,paper_url,paper_title,label_relevant,final_rank,screening_decision,tier,score,taste,freshness,matched_terms,guidance,primary_quoted_evidence,confirmed_direction,sleep_bonus,without_learned_terms,without_sleep_rule
+渐进训练：网络,1,A,https://www.usenix.org/conference/nsdi25/presentation/agarwal,Mowgli: Passively Learned Rate Control for Real-Time Video,0,6,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+渐进训练：网络,1,A,https://www.usenix.org/conference/nsdi24/presentation/zhang-zili-pipelining,Fast Vector Query Processing for Large Datasets Beyond GPU Memory with Reordered Pipelining,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,1,A,https://www.usenix.org/conference/nsdi24/presentation/feng-yong,Empower Programmable Pipeline for Advanced Stateful Packet Processing,1,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,1,A,https://www.usenix.org/conference/nsdi24/presentation/wong,MadEye: Boosting Live Video Analytics Accuracy with Adaptive Camera Configurations,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,1,A,https://www.usenix.org/conference/nsdi24/presentation/addanki-credence,Credence: Augmenting Datacenter Switch Buffer Sharing with ML Predictions,1,1,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,1,A,https://www.usenix.org/conference/nsdi24/presentation/chen-bo,LiFteR: Unleash Learned Codecs in Video Streaming with Loose Frame Referencing,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,1,A,https://www.usenix.org/conference/nsdi24/presentation/zhang-yiran,Revisiting Congestion Control for Lossless Ethernet,1,3,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,1,A,https://www.usenix.org/conference/nsdi25/presentation/prasopoulos,"SIRD: A Sender-Informed, Receiver-Driven Datacenter Transport Protocol",1,2,selected,T1,7.5,1.4,0.42,,False,False,,0.0,7.5,7.5
+渐进训练：网络,1,B,https://www.usenix.org/conference/nsdi25/presentation/agarwal,Mowgli: Passively Learned Rate Control for Real-Time Video,0,6,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+渐进训练：网络,1,B,https://www.usenix.org/conference/nsdi24/presentation/zhang-zili-pipelining,Fast Vector Query Processing for Large Datasets Beyond GPU Memory with Reordered Pipelining,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,1,B,https://www.usenix.org/conference/nsdi24/presentation/feng-yong,Empower Programmable Pipeline for Advanced Stateful Packet Processing,1,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,1,B,https://www.usenix.org/conference/nsdi24/presentation/wong,MadEye: Boosting Live Video Analytics Accuracy with Adaptive Camera Configurations,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,1,B,https://www.usenix.org/conference/nsdi24/presentation/addanki-credence,Credence: Augmenting Datacenter Switch Buffer Sharing with ML Predictions,1,1,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,1,B,https://www.usenix.org/conference/nsdi24/presentation/chen-bo,LiFteR: Unleash Learned Codecs in Video Streaming with Loose Frame Referencing,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,1,B,https://www.usenix.org/conference/nsdi24/presentation/zhang-yiran,Revisiting Congestion Control for Lossless Ethernet,1,3,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,1,B,https://www.usenix.org/conference/nsdi25/presentation/prasopoulos,"SIRD: A Sender-Informed, Receiver-Driven Datacenter Transport Protocol",1,2,selected,T1,7.5,1.4,0.42,,False,False,,0.0,7.5,7.5
+渐进训练：网络,1,C,https://www.usenix.org/conference/nsdi25/presentation/agarwal,Mowgli: Passively Learned Rate Control for Real-Time Video,0,6,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+渐进训练：网络,1,C,https://www.usenix.org/conference/nsdi24/presentation/zhang-zili-pipelining,Fast Vector Query Processing for Large Datasets Beyond GPU Memory with Reordered Pipelining,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,1,C,https://www.usenix.org/conference/nsdi24/presentation/feng-yong,Empower Programmable Pipeline for Advanced Stateful Packet Processing,1,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,1,C,https://www.usenix.org/conference/nsdi24/presentation/wong,MadEye: Boosting Live Video Analytics Accuracy with Adaptive Camera Configurations,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,1,C,https://www.usenix.org/conference/nsdi24/presentation/addanki-credence,Credence: Augmenting Datacenter Switch Buffer Sharing with ML Predictions,1,1,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,1,C,https://www.usenix.org/conference/nsdi24/presentation/chen-bo,LiFteR: Unleash Learned Codecs in Video Streaming with Loose Frame Referencing,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,1,C,https://www.usenix.org/conference/nsdi24/presentation/zhang-yiran,Revisiting Congestion Control for Lossless Ethernet,1,3,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,1,C,https://www.usenix.org/conference/nsdi25/presentation/prasopoulos,"SIRD: A Sender-Informed, Receiver-Driven Datacenter Transport Protocol",1,2,selected,T1,7.5,1.4,0.42,,False,False,,0.0,7.5,7.5
+渐进训练：网络,2,A,https://www.usenix.org/conference/nsdi24/presentation/agarwal-saksham,Harmony: A Congestion-free Datacenter Architecture,1,2,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,2,A,https://www.usenix.org/conference/nsdi25/presentation/ji,MTP: Transport for In-Network Computing,1,1,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,2,A,https://www.usenix.org/conference/nsdi24/presentation/zhang-haoran,MuCache: A General Framework for Caching in Microservice Graphs,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,2,A,https://www.usenix.org/conference/nsdi24/presentation/cheng,GRACE: Loss-Resilient Real-Time Video through Neural Codecs,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,2,A,https://www.usenix.org/conference/nsdi25/presentation/lu,One-Size-Fits-None: Understanding and Enhancing Slow-Fault Tolerance in Modern Distributed Systems,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,2,A,https://www.usenix.org/conference/nsdi24/presentation/zhang-zili-jolteon,Jolteon: Unleashing the Promise of Serverless for Serverless Workflows,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,2,A,https://www.usenix.org/conference/nsdi24/presentation/atre,BBQ: A Fast and Scalable Integer Priority Queue for Hardware Packet Scheduling,1,3,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,2,A,https://www.usenix.org/conference/nsdi25/presentation/zhao-liangyu,Efficient Direct-Connect Topologies for Collective Communications,1,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,2,B,https://www.usenix.org/conference/nsdi24/presentation/agarwal-saksham,Harmony: A Congestion-free Datacenter Architecture,1,2,selected,T1,7.5,1.44,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,2,B,https://www.usenix.org/conference/nsdi25/presentation/ji,MTP: Transport for In-Network Computing,1,1,selected,T1,7.5,1.44,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,2,B,https://www.usenix.org/conference/nsdi24/presentation/zhang-haoran,MuCache: A General Framework for Caching in Microservice Graphs,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,2,B,https://www.usenix.org/conference/nsdi24/presentation/cheng,GRACE: Loss-Resilient Real-Time Video through Neural Codecs,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,2,B,https://www.usenix.org/conference/nsdi25/presentation/lu,One-Size-Fits-None: Understanding and Enhancing Slow-Fault Tolerance in Modern Distributed Systems,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,2,B,https://www.usenix.org/conference/nsdi24/presentation/zhang-zili-jolteon,Jolteon: Unleashing the Promise of Serverless for Serverless Workflows,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,2,B,https://www.usenix.org/conference/nsdi24/presentation/atre,BBQ: A Fast and Scalable Integer Priority Queue for Hardware Packet Scheduling,1,3,selected,T1,7.5,1.44,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,2,B,https://www.usenix.org/conference/nsdi25/presentation/zhao-liangyu,Efficient Direct-Connect Topologies for Collective Communications,1,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,2,C,https://www.usenix.org/conference/nsdi24/presentation/agarwal-saksham,Harmony: A Congestion-free Datacenter Architecture,1,2,selected,T1,7.5,1.44,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,2,C,https://www.usenix.org/conference/nsdi25/presentation/ji,MTP: Transport for In-Network Computing,1,1,selected,T1,7.5,1.44,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,2,C,https://www.usenix.org/conference/nsdi24/presentation/zhang-haoran,MuCache: A General Framework for Caching in Microservice Graphs,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,2,C,https://www.usenix.org/conference/nsdi24/presentation/cheng,GRACE: Loss-Resilient Real-Time Video through Neural Codecs,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,2,C,https://www.usenix.org/conference/nsdi25/presentation/lu,One-Size-Fits-None: Understanding and Enhancing Slow-Fault Tolerance in Modern Distributed Systems,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,2,C,https://www.usenix.org/conference/nsdi24/presentation/zhang-zili-jolteon,Jolteon: Unleashing the Promise of Serverless for Serverless Workflows,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,2,C,https://www.usenix.org/conference/nsdi24/presentation/atre,BBQ: A Fast and Scalable Integer Priority Queue for Hardware Packet Scheduling,1,3,selected,T1,7.5,1.44,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,2,C,https://www.usenix.org/conference/nsdi25/presentation/zhao-liangyu,Efficient Direct-Connect Topologies for Collective Communications,1,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,3,A,https://www.usenix.org/conference/nsdi25/presentation/liu-yadong,Unlocking ECMP Programmability for Precise Traffic Control,1,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,3,A,https://www.usenix.org/conference/nsdi25/presentation/zhao-chenxingyu,White-Boxing RDMA with Packet-Granular Software Control,1,1,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,3,A,https://www.usenix.org/conference/nsdi25/presentation/li-yang,Dissecting and Streamlining the Interactive Loop of Mobile Cloud Gaming,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,3,A,https://www.usenix.org/conference/nsdi25/presentation/ekane,DISC: Backpressure Mitigation In Multi-tier Applications With Distributed Shared Connection,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,3,A,https://www.usenix.org/conference/nsdi25/presentation/chen-zhikang,ClubHeap: A High-Speed and Scalable Priority Queue for Programmable Packet Scheduling,1,2,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,3,A,https://www.usenix.org/conference/nsdi25/presentation/lin-jiaxin,Enabling Portable and High-Performance SmartNIC Programs with Alkali,1,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,3,A,https://www.usenix.org/conference/nsdi24/presentation/jiang-lin,Towards Intelligent Automobile Cockpit via A New Container Architecture,0,3,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,3,A,https://www.usenix.org/conference/nsdi25/presentation/segarra,GRANNY: Granular Management of Compute-Intensive Applications in the Cloud,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,3,B,https://www.usenix.org/conference/nsdi25/presentation/liu-yadong,Unlocking ECMP Programmability for Precise Traffic Control,1,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,3,B,https://www.usenix.org/conference/nsdi25/presentation/zhao-chenxingyu,White-Boxing RDMA with Packet-Granular Software Control,1,1,selected,T1,9.0,2.57,0.71,control,False,False,,0.0,7.9,9.0
+渐进训练：网络,3,B,https://www.usenix.org/conference/nsdi25/presentation/li-yang,Dissecting and Streamlining the Interactive Loop of Mobile Cloud Gaming,0,5,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,3,B,https://www.usenix.org/conference/nsdi25/presentation/ekane,DISC: Backpressure Mitigation In Multi-tier Applications With Distributed Shared Connection,0,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,3,B,https://www.usenix.org/conference/nsdi25/presentation/chen-zhikang,ClubHeap: A High-Speed and Scalable Priority Queue for Programmable Packet Scheduling,1,2,selected,T1,7.9,1.46,0.71,,False,False,,0.0,7.9,7.9
+渐进训练：网络,3,B,https://www.usenix.org/conference/nsdi25/presentation/lin-jiaxin,Enabling Portable and High-Performance SmartNIC Programs with Alkali,1,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,3,B,https://www.usenix.org/conference/nsdi24/presentation/jiang-lin,Towards Intelligent Automobile Cockpit via A New Container Architecture,0,3,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,3,B,https://www.usenix.org/conference/nsdi25/presentation/segarra,GRANNY: Granular Management of Compute-Intensive Applications in the Cloud,0,4,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,3,C,https://www.usenix.org/conference/nsdi25/presentation/liu-yadong,Unlocking ECMP Programmability for Precise Traffic Control,1,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,3,C,https://www.usenix.org/conference/nsdi25/presentation/zhao-chenxingyu,White-Boxing RDMA with Packet-Granular Software Control,1,1,selected,T1,9.0,2.57,0.71,control,False,False,,0.0,7.9,9.0
+渐进训练：网络,3,C,https://www.usenix.org/conference/nsdi25/presentation/li-yang,Dissecting and Streamlining the Interactive Loop of Mobile Cloud Gaming,0,5,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,3,C,https://www.usenix.org/conference/nsdi25/presentation/ekane,DISC: Backpressure Mitigation In Multi-tier Applications With Distributed Shared Connection,0,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,3,C,https://www.usenix.org/conference/nsdi25/presentation/chen-zhikang,ClubHeap: A High-Speed and Scalable Priority Queue for Programmable Packet Scheduling,1,2,selected,T1,7.9,1.46,0.71,,False,False,,0.0,7.9,7.9
+渐进训练：网络,3,C,https://www.usenix.org/conference/nsdi25/presentation/lin-jiaxin,Enabling Portable and High-Performance SmartNIC Programs with Alkali,1,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,3,C,https://www.usenix.org/conference/nsdi24/presentation/jiang-lin,Towards Intelligent Automobile Cockpit via A New Container Architecture,0,3,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,3,C,https://www.usenix.org/conference/nsdi25/presentation/segarra,GRANNY: Granular Management of Compute-Intensive Applications in the Cloud,0,4,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,4,A,https://www.usenix.org/conference/nsdi25/presentation/an,Tooth: Toward Optimal Balance of Video QoE and Redundancy Cost by Fine-Grained FEC in Cloud Gaming Streaming,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,4,A,https://www.usenix.org/conference/nsdi24/presentation/dhamija,A large-scale deployment of DCTCP,1,2,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,4,A,https://www.usenix.org/conference/nsdi24/presentation/khashab,Multitenant In-Network Acceleration with SwitchVM,1,3,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,4,A,https://www.usenix.org/conference/nsdi25/presentation/wang-weijun,Region-based Content Enhancement for Efﬁcient Video Analytics at the Edge,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,4,A,https://www.usenix.org/conference/nsdi25/presentation/liu-kexin,Pyrrha: Congestion-Root-Based Flow Control to Eliminate Head-of-Line Blocking in Datacenter,1,4,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,4,A,https://www.usenix.org/conference/nsdi24/presentation/sivaraman,Gemino: Practical and Robust Neural Compression for Video Conferencing,0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,4,A,https://www.usenix.org/conference/nsdi25/presentation/du,PRED: Performance-oriented Random Early Detection for Consistently Stable Performance in Datacenters,1,1,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,4,A,https://www.usenix.org/conference/nsdi25/presentation/cao,Making Serverless Pay-For-Use a Reality with Leopard,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,4,B,https://www.usenix.org/conference/nsdi25/presentation/an,Tooth: Toward Optimal Balance of Video QoE and Redundancy Cost by Fine-Grained FEC in Cloud Gaming Streaming,0,,selected,T2,6.6,0.2,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,4,B,https://www.usenix.org/conference/nsdi24/presentation/dhamija,A large-scale deployment of DCTCP,1,3,selected,T1,7.9,1.46,0.71,,False,False,,0.0,7.9,7.9
+渐进训练：网络,4,B,https://www.usenix.org/conference/nsdi24/presentation/khashab,Multitenant In-Network Acceleration with SwitchVM,1,4,selected,T1,7.9,1.46,0.71,,False,False,,0.0,7.9,7.9
+渐进训练：网络,4,B,https://www.usenix.org/conference/nsdi25/presentation/wang-weijun,Region-based Content Enhancement for Efﬁcient Video Analytics at the Edge,0,5,selected,T1,6.6,0.2,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,4,B,https://www.usenix.org/conference/nsdi25/presentation/liu-kexin,Pyrrha: Congestion-Root-Based Flow Control to Eliminate Head-of-Line Blocking in Datacenter,1,1,selected,T1,8.9,2.54,0.71,control,False,False,,0.0,7.9,8.9
+渐进训练：网络,4,B,https://www.usenix.org/conference/nsdi24/presentation/sivaraman,Gemino: Practical and Robust Neural Compression for Video Conferencing,0,7,selected,T1,6.6,0.2,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,4,B,https://www.usenix.org/conference/nsdi25/presentation/du,PRED: Performance-oriented Random Early Detection for Consistently Stable Performance in Datacenters,1,2,selected,T1,7.9,1.46,0.71,,False,False,,0.0,7.9,7.9
+渐进训练：网络,4,B,https://www.usenix.org/conference/nsdi25/presentation/cao,Making Serverless Pay-For-Use a Reality with Leopard,0,6,selected,T1,6.6,0.2,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,4,C,https://www.usenix.org/conference/nsdi25/presentation/an,Tooth: Toward Optimal Balance of Video QoE and Redundancy Cost by Fine-Grained FEC in Cloud Gaming Streaming,0,,selected,T2,6.6,0.2,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,4,C,https://www.usenix.org/conference/nsdi24/presentation/dhamija,A large-scale deployment of DCTCP,1,3,selected,T1,8.1,1.46,0.71,,False,False,,0.0,8.1,8.1
+渐进训练：网络,4,C,https://www.usenix.org/conference/nsdi24/presentation/khashab,Multitenant In-Network Acceleration with SwitchVM,1,4,selected,T1,8.1,1.46,0.71,,False,False,,0.0,8.1,8.1
+渐进训练：网络,4,C,https://www.usenix.org/conference/nsdi25/presentation/wang-weijun,Region-based Content Enhancement for Efﬁcient Video Analytics at the Edge,0,5,selected,T1,6.6,0.2,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,4,C,https://www.usenix.org/conference/nsdi25/presentation/liu-kexin,Pyrrha: Congestion-Root-Based Flow Control to Eliminate Head-of-Line Blocking in Datacenter,1,1,selected,T1,9.1,2.54,0.71,control,False,False,,0.0,8.1,9.1
+渐进训练：网络,4,C,https://www.usenix.org/conference/nsdi24/presentation/sivaraman,Gemino: Practical and Robust Neural Compression for Video Conferencing,0,7,selected,T1,6.6,0.2,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,4,C,https://www.usenix.org/conference/nsdi25/presentation/du,PRED: Performance-oriented Random Early Detection for Consistently Stable Performance in Datacenters,1,2,selected,T1,8.1,1.46,0.71,,False,False,,0.0,8.1,8.1
+渐进训练：网络,4,C,https://www.usenix.org/conference/nsdi25/presentation/cao,Making Serverless Pay-For-Use a Reality with Leopard,0,6,selected,T1,6.6,0.2,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,5,A,https://www.usenix.org/conference/nsdi24/presentation/tashtarian,ARTEMIS: Adaptive Bitrate Ladder Optimization for Live Video Streaming,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,5,A,https://www.usenix.org/conference/nsdi24/presentation/yan,Brain-on-Switch: Towards Advanced Intelligent Network Data Plane via NN-Driven Traffic Analysis at Line-Speed,1,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,5,A,https://www.usenix.org/conference/nsdi24/presentation/zhang-jiaxing,TECC: Towards Efficient QUIC Tunneling via Collaborative Transmission Control,0,2,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,5,A,https://www.usenix.org/conference/nsdi25/presentation/zhang-delong,On Temporal Verification of Stateful P4 Programs,1,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,5,A,https://www.usenix.org/conference/nsdi24/presentation/balasingam,Application-Level Service Assurance with 5G RAN Slicing,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,5,A,https://www.usenix.org/conference/nsdi24/presentation/yassini,Horus: Granular In-Network Task Scheduler for Cloud Datacenters,1,1,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,5,A,https://www.usenix.org/conference/nsdi24/presentation/liu-lixin,Democratizing Direct-to-Cell Low Earth Orbit Satellite Networks,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,5,A,https://www.usenix.org/conference/nsdi24/presentation/gao-peixuan,Sifter: An Inversion-Free and Large-Capacity Programmable Packet Scheduler,1,3,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,5,B,https://www.usenix.org/conference/nsdi24/presentation/tashtarian,ARTEMIS: Adaptive Bitrate Ladder Optimization for Live Video Streaming,0,5,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,5,B,https://www.usenix.org/conference/nsdi24/presentation/yan,Brain-on-Switch: Towards Advanced Intelligent Network Data Plane via NN-Driven Traffic Analysis at Line-Speed,1,4,selected,T1,7.5,1.14,0.71,network,False,False,,0.0,6.6,7.5
+渐进训练：网络,5,B,https://www.usenix.org/conference/nsdi24/presentation/zhang-jiaxing,TECC: Towards Efficient QUIC Tunneling via Collaborative Transmission Control,0,2,selected,T1,7.9,1.45,0.71,,False,False,,0.0,7.9,7.9
+渐进训练：网络,5,B,https://www.usenix.org/conference/nsdi25/presentation/zhang-delong,On Temporal Verification of Stateful P4 Programs,1,,selected,T2,7.1,0.73,0.71,stateful,False,False,,0.0,6.6,7.1
+渐进训练：网络,5,B,https://www.usenix.org/conference/nsdi24/presentation/balasingam,Application-Level Service Assurance with 5G RAN Slicing,0,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,5,B,https://www.usenix.org/conference/nsdi24/presentation/yassini,Horus: Granular In-Network Task Scheduler for Cloud Datacenters,1,1,selected,T1,7.9,1.45,0.71,,False,False,,0.0,7.9,7.9
+渐进训练：网络,5,B,https://www.usenix.org/conference/nsdi24/presentation/liu-lixin,Democratizing Direct-to-Cell Low Earth Orbit Satellite Networks,0,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,5,B,https://www.usenix.org/conference/nsdi24/presentation/gao-peixuan,Sifter: An Inversion-Free and Large-Capacity Programmable Packet Scheduler,1,3,selected,T1,7.9,1.45,0.71,,False,False,,0.0,7.9,7.9
+渐进训练：网络,5,C,https://www.usenix.org/conference/nsdi24/presentation/tashtarian,ARTEMIS: Adaptive Bitrate Ladder Optimization for Live Video Streaming,0,5,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,5,C,https://www.usenix.org/conference/nsdi24/presentation/yan,Brain-on-Switch: Towards Advanced Intelligent Network Data Plane via NN-Driven Traffic Analysis at Line-Speed,1,4,selected,T1,7.5,1.14,0.71,network,False,False,,0.0,6.6,7.5
+渐进训练：网络,5,C,https://www.usenix.org/conference/nsdi24/presentation/zhang-jiaxing,TECC: Towards Efficient QUIC Tunneling via Collaborative Transmission Control,0,2,selected,T1,8.0,1.45,0.71,,False,False,,0.0,8.0,8.0
+渐进训练：网络,5,C,https://www.usenix.org/conference/nsdi25/presentation/zhang-delong,On Temporal Verification of Stateful P4 Programs,1,,selected,T2,7.1,0.73,0.71,stateful,False,False,,0.0,6.6,7.1
+渐进训练：网络,5,C,https://www.usenix.org/conference/nsdi24/presentation/balasingam,Application-Level Service Assurance with 5G RAN Slicing,0,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,5,C,https://www.usenix.org/conference/nsdi24/presentation/yassini,Horus: Granular In-Network Task Scheduler for Cloud Datacenters,1,1,selected,T1,8.0,1.45,0.71,,False,False,,0.0,8.0,8.0
+渐进训练：网络,5,C,https://www.usenix.org/conference/nsdi24/presentation/liu-lixin,Democratizing Direct-to-Cell Low Earth Orbit Satellite Networks,0,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+渐进训练：网络,5,C,https://www.usenix.org/conference/nsdi24/presentation/gao-peixuan,Sifter: An Inversion-Free and Large-Capacity Programmable Packet Scheduler,1,3,selected,T1,8.0,1.45,0.71,,False,False,,0.0,8.0,8.0
+渐进训练：网络,6,A,https://www.usenix.org/conference/nsdi25/presentation/xing,Rajomon: Decentralized and Coordinated Overload Control for Latency-Sensitive Microservices,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,6,A,https://www.usenix.org/conference/nsdi25/presentation/xu-qiongwen,State-Compute Replication: Parallelizing High-Speed Stateful Packet Processing,1,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,6,A,https://www.usenix.org/conference/nsdi24/presentation/chen-shawn,Precise Data Center Traffic Engineering with Constrained Hardware Resources,1,1,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,6,A,https://www.usenix.org/conference/nsdi25/presentation/garg,Large Network UWB Localization: Algorithms and Implementation,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,6,A,https://www.usenix.org/conference/nsdi24/presentation/addanki-reverie,Reverie: Low Pass Filter-Based Switch Buffer Sharing for Datacenters with RDMA and TCP Traffic,1,2,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+渐进训练：网络,6,A,https://www.usenix.org/conference/nsdi25/presentation/chang,Scaling IP Lookup to Large Databases using the CRAM Lens,1,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,6,A,https://www.usenix.org/conference/nsdi25/presentation/howard,Smart Casual Verification of the Confidential Consortium Framework,0,3,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,6,A,https://www.usenix.org/conference/nsdi25/presentation/sentosa,CellReplay: Towards accurate record-and-replay for cellular networks,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：网络,6,B,https://www.usenix.org/conference/nsdi25/presentation/xing,Rajomon: Decentralized and Coordinated Overload Control for Latency-Sensitive Microservices,0,,selected,T2,6.7,0.25,0.71,,False,False,,0.0,6.7,6.7
+渐进训练：网络,6,B,https://www.usenix.org/conference/nsdi25/presentation/xu-qiongwen,State-Compute Replication: Parallelizing High-Speed Stateful Packet Processing,1,4,selected,T1,7.2,0.74,0.71,stateful,False,False,,0.0,6.7,7.2
+渐进训练：网络,6,B,https://www.usenix.org/conference/nsdi24/presentation/chen-shawn,Precise Data Center Traffic Engineering with Constrained Hardware Resources,1,2,selected,T1,7.9,1.45,0.71,,False,False,,0.0,7.9,7.9
+渐进训练：网络,6,B,https://www.usenix.org/conference/nsdi25/presentation/garg,Large Network UWB Localization: Algorithms and Implementation,0,1,selected,T1,8.0,1.55,0.71,network,False,False,,0.0,6.7,8.0
+渐进训练：网络,6,B,https://www.usenix.org/conference/nsdi24/presentation/addanki-reverie,Reverie: Low Pass Filter-Based Switch Buffer Sharing for Datacenters with RDMA and TCP Traffic,1,3,selected,T1,7.9,1.45,0.71,,False,False,,0.0,7.9,7.9
+渐进训练：网络,6,B,https://www.usenix.org/conference/nsdi25/presentation/chang,Scaling IP Lookup to Large Databases using the CRAM Lens,1,,selected,T2,6.7,0.25,0.71,,False,False,,0.0,6.7,6.7
+渐进训练：网络,6,B,https://www.usenix.org/conference/nsdi25/presentation/howard,Smart Casual Verification of the Confidential Consortium Framework,0,5,selected,T1,6.7,0.25,0.71,,False,False,,0.0,6.7,6.7
+渐进训练：网络,6,B,https://www.usenix.org/conference/nsdi25/presentation/sentosa,CellReplay: Towards accurate record-and-replay for cellular networks,0,6,selected,T1,6.7,0.25,0.71,,False,False,,0.0,6.7,6.7
+渐进训练：网络,6,C,https://www.usenix.org/conference/nsdi25/presentation/xing,Rajomon: Decentralized and Coordinated Overload Control for Latency-Sensitive Microservices,0,,selected,T2,6.8,0.25,0.71,,False,False,,0.0,6.8,6.8
+渐进训练：网络,6,C,https://www.usenix.org/conference/nsdi25/presentation/xu-qiongwen,State-Compute Replication: Parallelizing High-Speed Stateful Packet Processing,1,4,selected,T1,7.2,0.74,0.71,stateful,False,False,,0.0,6.8,7.2
+渐进训练：网络,6,C,https://www.usenix.org/conference/nsdi24/presentation/chen-shawn,Precise Data Center Traffic Engineering with Constrained Hardware Resources,1,1,selected,T1,8.1,1.45,0.71,,False,False,,0.0,8.1,8.1
+渐进训练：网络,6,C,https://www.usenix.org/conference/nsdi25/presentation/garg,Large Network UWB Localization: Algorithms and Implementation,0,3,selected,T1,8.1,1.55,0.71,network,False,False,,0.0,6.8,8.1
+渐进训练：网络,6,C,https://www.usenix.org/conference/nsdi24/presentation/addanki-reverie,Reverie: Low Pass Filter-Based Switch Buffer Sharing for Datacenters with RDMA and TCP Traffic,1,2,selected,T1,8.1,1.45,0.71,,False,False,,0.0,8.1,8.1
+渐进训练：网络,6,C,https://www.usenix.org/conference/nsdi25/presentation/chang,Scaling IP Lookup to Large Databases using the CRAM Lens,1,,selected,T2,6.8,0.25,0.71,,False,False,,0.0,6.8,6.8
+渐进训练：网络,6,C,https://www.usenix.org/conference/nsdi25/presentation/howard,Smart Casual Verification of the Confidential Consortium Framework,0,5,selected,T1,6.8,0.25,0.71,,False,False,,0.0,6.8,6.8
+渐进训练：网络,6,C,https://www.usenix.org/conference/nsdi25/presentation/sentosa,CellReplay: Towards accurate record-and-replay for cellular networks,0,6,selected,T1,6.8,0.25,0.71,,False,False,,0.0,6.8,6.8
+渐进训练：AI,1,A,https://www.usenix.org/conference/nsdi24/presentation/agarwal-shubham,Approximate Caching for Efficiently Serving Text-to-Image Diffusion Models,0,5,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+渐进训练：AI,1,A,https://arxiv.org/abs/2609.20804,An Empirical Study of Harness Design for Coding Agents,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,1,A,https://arxiv.org/abs/2110.14168,Training Verifiers to Solve Math Word Problems,0,4,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+渐进训练：AI,1,A,https://arxiv.org/abs/2311.12022,GPQA: A Graduate-Level Google-Proof Q&A Benchmark,0,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+渐进训练：AI,1,A,https://arxiv.org/abs/2009.03300,Measuring Massive Multitask Language Understanding,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+渐进训练：AI,1,A,https://arxiv.org/abs/2502.00350,OrcaLoca: An LLM Agent Framework for Software Issue Localization,1,,selected,T2,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,1,A,https://arxiv.org/abs/2501.05040,SWE-Fixer: Training Open-Source LLMs for Effective and Efficient GitHub Issue Resolution,1,1,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,1,A,https://arxiv.org/abs/2502.18449,SWE-RL: Advancing LLM Reasoning via Reinforcement Learning on Open Software Evolution,1,2,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,1,B,https://www.usenix.org/conference/nsdi24/presentation/agarwal-shubham,Approximate Caching for Efficiently Serving Text-to-Image Diffusion Models,0,5,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+渐进训练：AI,1,B,https://arxiv.org/abs/2609.20804,An Empirical Study of Harness Design for Coding Agents,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,1,B,https://arxiv.org/abs/2110.14168,Training Verifiers to Solve Math Word Problems,0,4,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+渐进训练：AI,1,B,https://arxiv.org/abs/2311.12022,GPQA: A Graduate-Level Google-Proof Q&A Benchmark,0,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+渐进训练：AI,1,B,https://arxiv.org/abs/2009.03300,Measuring Massive Multitask Language Understanding,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+渐进训练：AI,1,B,https://arxiv.org/abs/2502.00350,OrcaLoca: An LLM Agent Framework for Software Issue Localization,1,,selected,T2,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,1,B,https://arxiv.org/abs/2501.05040,SWE-Fixer: Training Open-Source LLMs for Effective and Efficient GitHub Issue Resolution,1,1,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,1,B,https://arxiv.org/abs/2502.18449,SWE-RL: Advancing LLM Reasoning via Reinforcement Learning on Open Software Evolution,1,2,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,1,C,https://www.usenix.org/conference/nsdi24/presentation/agarwal-shubham,Approximate Caching for Efficiently Serving Text-to-Image Diffusion Models,0,5,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+渐进训练：AI,1,C,https://arxiv.org/abs/2609.20804,An Empirical Study of Harness Design for Coding Agents,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,1,C,https://arxiv.org/abs/2110.14168,Training Verifiers to Solve Math Word Problems,0,4,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+渐进训练：AI,1,C,https://arxiv.org/abs/2311.12022,GPQA: A Graduate-Level Google-Proof Q&A Benchmark,0,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+渐进训练：AI,1,C,https://arxiv.org/abs/2009.03300,Measuring Massive Multitask Language Understanding,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+渐进训练：AI,1,C,https://arxiv.org/abs/2502.00350,OrcaLoca: An LLM Agent Framework for Software Issue Localization,1,,selected,T2,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,1,C,https://arxiv.org/abs/2501.05040,SWE-Fixer: Training Open-Source LLMs for Effective and Efficient GitHub Issue Resolution,1,1,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,1,C,https://arxiv.org/abs/2502.18449,SWE-RL: Advancing LLM Reasoning via Reinforcement Learning on Open Software Evolution,1,2,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,2,A,https://arxiv.org/abs/2303.12570,RepoCoder: Repository-Level Code Completion Through Iterative Retrieval and Generation,1,4,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,2,A,https://arxiv.org/abs/2305.15334,Gorilla: Large Language Model Connected with Massive APIs,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+渐进训练：AI,2,A,https://www.usenix.org/conference/nsdi24/presentation/li-minghao,THC: Accelerating Distributed Deep Learning Using Tensor Homomorphic Compression,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,2,A,https://www.usenix.org/conference/nsdi24/presentation/huang,DISTMM: Accelerating Distributed Multimodal Model Training,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,2,A,https://arxiv.org/abs/2511.13646,Live-SWE-agent: Can Software Engineering Agents Self-Evolve on the Fly?,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,2,A,https://arxiv.org/abs/2408.07060,Diversity Empowers Intelligence: Integrating Expertise of Software Engineering Agents,1,2,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,2,A,https://arxiv.org/abs/2412.21139,Training Software Engineering Agents and Verifiers with SWE-Gym,1,1,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,2,A,https://www.usenix.org/conference/nsdi24/presentation/jiang-ziheng,"MegaScale: Scaling Large Language Model Training to More Than 10,000 GPUs",0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,2,B,https://arxiv.org/abs/2303.12570,RepoCoder: Repository-Level Code Completion Through Iterative Retrieval and Generation,1,,selected,T2,7.9,1.44,0.36,,False,False,,0.0,7.9,7.9
+渐进训练：AI,2,B,https://arxiv.org/abs/2305.15334,Gorilla: Large Language Model Connected with Massive APIs,0,4,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+渐进训练：AI,2,B,https://www.usenix.org/conference/nsdi24/presentation/li-minghao,THC: Accelerating Distributed Deep Learning Using Tensor Homomorphic Compression,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,2,B,https://www.usenix.org/conference/nsdi24/presentation/huang,DISTMM: Accelerating Distributed Multimodal Model Training,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,2,B,https://arxiv.org/abs/2511.13646,Live-SWE-agent: Can Software Engineering Agents Self-Evolve on the Fly?,1,3,selected,T1,8.8,2.38,0.36,software,False,False,,0.0,7.9,8.8
+渐进训练：AI,2,B,https://arxiv.org/abs/2408.07060,Diversity Empowers Intelligence: Integrating Expertise of Software Engineering Agents,1,2,selected,T1,8.8,2.38,0.36,software,False,False,,0.0,7.9,8.8
+渐进训练：AI,2,B,https://arxiv.org/abs/2412.21139,Training Software Engineering Agents and Verifiers with SWE-Gym,1,1,selected,T1,8.8,2.38,0.36,software,False,False,,0.0,7.9,8.8
+渐进训练：AI,2,B,https://www.usenix.org/conference/nsdi24/presentation/jiang-ziheng,"MegaScale: Scaling Large Language Model Training to More Than 10,000 GPUs",0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,2,C,https://arxiv.org/abs/2303.12570,RepoCoder: Repository-Level Code Completion Through Iterative Retrieval and Generation,1,,selected,T2,7.9,1.44,0.36,,False,False,,0.0,7.9,7.9
+渐进训练：AI,2,C,https://arxiv.org/abs/2305.15334,Gorilla: Large Language Model Connected with Massive APIs,0,4,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+渐进训练：AI,2,C,https://www.usenix.org/conference/nsdi24/presentation/li-minghao,THC: Accelerating Distributed Deep Learning Using Tensor Homomorphic Compression,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,2,C,https://www.usenix.org/conference/nsdi24/presentation/huang,DISTMM: Accelerating Distributed Multimodal Model Training,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,2,C,https://arxiv.org/abs/2511.13646,Live-SWE-agent: Can Software Engineering Agents Self-Evolve on the Fly?,1,3,selected,T1,8.8,2.38,0.36,software,False,False,,0.0,7.9,8.8
+渐进训练：AI,2,C,https://arxiv.org/abs/2408.07060,Diversity Empowers Intelligence: Integrating Expertise of Software Engineering Agents,1,2,selected,T1,8.8,2.38,0.36,software,False,False,,0.0,7.9,8.8
+渐进训练：AI,2,C,https://arxiv.org/abs/2412.21139,Training Software Engineering Agents and Verifiers with SWE-Gym,1,1,selected,T1,8.8,2.38,0.36,software,False,False,,0.0,7.9,8.8
+渐进训练：AI,2,C,https://www.usenix.org/conference/nsdi24/presentation/jiang-ziheng,"MegaScale: Scaling Large Language Model Training to More Than 10,000 GPUs",0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,3,A,https://www.usenix.org/conference/nsdi24/presentation/duan,"Parcae: Proactive, Liveput-Optimized DNN Training on Preemptible Instances",0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,3,A,https://arxiv.org/abs/2601.09695,How well LLM-based test generation techniques perform with newer LLM versions?,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,3,A,https://arxiv.org/abs/2601.11868,"Terminal-Bench: Benchmarking Agents on Hard, Realistic Tasks in Command Line Interfaces",1,4,selected,T1,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+渐进训练：AI,3,A,https://arxiv.org/abs/2306.03091,RepoBench: Benchmarking Repository-Level Code Auto-Completion Systems,1,1,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+渐进训练：AI,3,A,https://www.usenix.org/conference/nsdi24/presentation/matam,QuickUpdate: a Real-Time Personalization System for Large-Scale Recommendation Models,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,3,A,https://arxiv.org/abs/2401.13178,AgentBoard: An Analytical Evaluation Board of Multi-turn LLM Agents,0,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+渐进训练：AI,3,A,https://arxiv.org/abs/2609.04167,SWE-Gate: Passing Functional Tests Is Not Enough for Software Engineering Agents,1,2,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+渐进训练：AI,3,A,https://arxiv.org/abs/2207.01206,WebShop: Towards Scalable Real-World Web Interaction with Grounded Language Agents,0,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+渐进训练：AI,3,B,https://www.usenix.org/conference/nsdi24/presentation/duan,"Parcae: Proactive, Liveput-Optimized DNN Training on Preemptible Instances",0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,3,B,https://arxiv.org/abs/2601.09695,How well LLM-based test generation techniques perform with newer LLM versions?,1,2,selected,T1,8.8,1.99,0.71,llm-based,False,False,,0.0,8.2,8.8
+渐进训练：AI,3,B,https://arxiv.org/abs/2601.11868,"Terminal-Bench: Benchmarking Agents on Hard, Realistic Tasks in Command Line Interfaces",1,4,selected,T1,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+渐进训练：AI,3,B,https://arxiv.org/abs/2306.03091,RepoBench: Benchmarking Repository-Level Code Auto-Completion Systems,1,3,selected,T1,8.5,1.48,0.71,,False,False,,0.0,8.5,8.5
+渐进训练：AI,3,B,https://www.usenix.org/conference/nsdi24/presentation/matam,QuickUpdate: a Real-Time Personalization System for Large-Scale Recommendation Models,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,3,B,https://arxiv.org/abs/2401.13178,AgentBoard: An Analytical Evaluation Board of Multi-turn LLM Agents,0,,selected,T2,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+渐进训练：AI,3,B,https://arxiv.org/abs/2609.04167,SWE-Gate: Passing Functional Tests Is Not Enough for Software Engineering Agents,1,1,selected,T1,9.4,2.36,0.71,software;engineering,False,False,,0.0,8.5,9.4
+渐进训练：AI,3,B,https://arxiv.org/abs/2207.01206,WebShop: Towards Scalable Real-World Web Interaction with Grounded Language Agents,0,,selected,T2,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+渐进训练：AI,3,C,https://www.usenix.org/conference/nsdi24/presentation/duan,"Parcae: Proactive, Liveput-Optimized DNN Training on Preemptible Instances",0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,3,C,https://arxiv.org/abs/2601.09695,How well LLM-based test generation techniques perform with newer LLM versions?,1,2,selected,T1,8.8,1.99,0.71,llm-based,False,False,,0.0,8.2,8.8
+渐进训练：AI,3,C,https://arxiv.org/abs/2601.11868,"Terminal-Bench: Benchmarking Agents on Hard, Realistic Tasks in Command Line Interfaces",1,4,selected,T1,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+渐进训练：AI,3,C,https://arxiv.org/abs/2306.03091,RepoBench: Benchmarking Repository-Level Code Auto-Completion Systems,1,3,selected,T1,8.5,1.48,0.71,,False,False,,0.0,8.5,8.5
+渐进训练：AI,3,C,https://www.usenix.org/conference/nsdi24/presentation/matam,QuickUpdate: a Real-Time Personalization System for Large-Scale Recommendation Models,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,3,C,https://arxiv.org/abs/2401.13178,AgentBoard: An Analytical Evaluation Board of Multi-turn LLM Agents,0,,selected,T2,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+渐进训练：AI,3,C,https://arxiv.org/abs/2609.04167,SWE-Gate: Passing Functional Tests Is Not Enough for Software Engineering Agents,1,1,selected,T1,9.4,2.36,0.71,software;engineering,False,False,,0.0,8.5,9.4
+渐进训练：AI,3,C,https://arxiv.org/abs/2207.01206,WebShop: Towards Scalable Real-World Web Interaction with Grounded Language Agents,0,,selected,T2,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+渐进训练：AI,4,A,https://www.usenix.org/conference/nsdi25/presentation/zhong,Optimizing RLHF Training for Large Language Models with Stage Fusion,0,6,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+渐进训练：AI,4,A,https://www.usenix.org/conference/nsdi25/presentation/yao,Holmes: Localizing Irregularities in LLM Training with Mega-scale GPU Clusters,0,5,selected,T1,6.6,0.22,0.42,,False,False,,0.0,6.6,6.6
+渐进训练：AI,4,A,https://arxiv.org/abs/2310.11248,CrossCodeEval: A Diverse and Multilingual Benchmark for Cross-File Code Completion,1,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+渐进训练：AI,4,A,https://arxiv.org/abs/2311.16502,MMMU: A Massive Multi-discipline Multimodal Understanding and Reasoning Benchmark for Expert AGI,0,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+渐进训练：AI,4,A,https://arxiv.org/abs/2410.20285,SWE-Search: Enhancing Software Agents with Monte Carlo Tree Search and Iterative Refinement,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,4,A,https://arxiv.org/abs/2304.11477,LLM+P: Empowering Large Language Models with Optimal Planning Proficiency,0,4,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+渐进训练：AI,4,A,https://arxiv.org/abs/2609.38335,E2E-SWE: Benchmarking LLMs on Building Working Codebases from Scratch,1,1,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+渐进训练：AI,4,A,https://arxiv.org/abs/2608.09072,"A Unified Issue Resolution Benchmark for Requirement Clarification, Planning, and Code Generation for Coding Agents",1,2,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+渐进训练：AI,4,B,https://www.usenix.org/conference/nsdi25/presentation/zhong,Optimizing RLHF Training for Large Language Models with Stage Fusion,0,6,selected,T1,6.3,0.16,0.42,,False,False,,0.0,6.3,6.3
+渐进训练：AI,4,B,https://www.usenix.org/conference/nsdi25/presentation/yao,Holmes: Localizing Irregularities in LLM Training with Mega-scale GPU Clusters,0,5,selected,T1,6.5,0.16,0.42,,False,False,,0.0,6.5,6.5
+渐进训练：AI,4,B,https://arxiv.org/abs/2310.11248,CrossCodeEval: A Diverse and Multilingual Benchmark for Cross-File Code Completion,1,,selected,T2,7.2,0.16,0.71,,False,False,,0.0,7.2,7.2
+渐进训练：AI,4,B,https://arxiv.org/abs/2311.16502,MMMU: A Massive Multi-discipline Multimodal Understanding and Reasoning Benchmark for Expert AGI,0,,selected,T2,7.2,0.16,0.71,,False,False,,0.0,7.2,7.2
+渐进训练：AI,4,B,https://arxiv.org/abs/2410.20285,SWE-Search: Enhancing Software Agents with Monte Carlo Tree Search and Iterative Refinement,1,1,selected,T1,9.6,2.81,0.71,software;agent,False,False,,0.0,8.3,9.6
+渐进训练：AI,4,B,https://arxiv.org/abs/2304.11477,LLM+P: Empowering Large Language Models with Optimal Planning Proficiency,0,4,selected,T1,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+渐进训练：AI,4,B,https://arxiv.org/abs/2609.38335,E2E-SWE: Benchmarking LLMs on Building Working Codebases from Scratch,1,2,selected,T1,8.5,1.52,0.71,,False,False,,0.0,8.5,8.5
+渐进训练：AI,4,B,https://arxiv.org/abs/2608.09072,"A Unified Issue Resolution Benchmark for Requirement Clarification, Planning, and Code Generation for Coding Agents",1,3,selected,T1,8.5,1.52,0.71,,False,False,,0.0,8.5,8.5
+渐进训练：AI,4,C,https://www.usenix.org/conference/nsdi25/presentation/zhong,Optimizing RLHF Training for Large Language Models with Stage Fusion,0,6,selected,T1,6.3,0.16,0.42,,False,False,,0.0,6.3,6.3
+渐进训练：AI,4,C,https://www.usenix.org/conference/nsdi25/presentation/yao,Holmes: Localizing Irregularities in LLM Training with Mega-scale GPU Clusters,0,5,selected,T1,6.5,0.16,0.42,,False,False,,0.0,6.5,6.5
+渐进训练：AI,4,C,https://arxiv.org/abs/2310.11248,CrossCodeEval: A Diverse and Multilingual Benchmark for Cross-File Code Completion,1,,selected,T2,7.2,0.16,0.71,,False,False,,0.0,7.2,7.2
+渐进训练：AI,4,C,https://arxiv.org/abs/2311.16502,MMMU: A Massive Multi-discipline Multimodal Understanding and Reasoning Benchmark for Expert AGI,0,,selected,T2,7.2,0.16,0.71,,False,False,,0.0,7.2,7.2
+渐进训练：AI,4,C,https://arxiv.org/abs/2410.20285,SWE-Search: Enhancing Software Agents with Monte Carlo Tree Search and Iterative Refinement,1,1,selected,T1,9.6,2.81,0.71,software;agent,False,False,,0.0,8.3,9.6
+渐进训练：AI,4,C,https://arxiv.org/abs/2304.11477,LLM+P: Empowering Large Language Models with Optimal Planning Proficiency,0,4,selected,T1,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+渐进训练：AI,4,C,https://arxiv.org/abs/2609.38335,E2E-SWE: Benchmarking LLMs on Building Working Codebases from Scratch,1,2,selected,T1,8.5,1.52,0.71,,False,False,,0.0,8.5,8.5
+渐进训练：AI,4,C,https://arxiv.org/abs/2608.09072,"A Unified Issue Resolution Benchmark for Requirement Clarification, Planning, and Code Generation for Coding Agents",1,3,selected,T1,8.5,1.52,0.71,,False,False,,0.0,8.5,8.5
+渐进训练：AI,5,A,https://arxiv.org/abs/2505.23419,SWE-bench Goes Live!,1,1,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+渐进训练：AI,5,A,https://arxiv.org/abs/2504.07164,R2E-Gym: Procedural Environments and Hybrid Verifiers for Scaling Open-Weights SWE Agents,1,,selected,T2,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,5,A,https://arxiv.org/abs/2305.14325,Improving Factuality and Reasoning in Language Models through Multiagent Debate,0,4,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+渐进训练：AI,5,A,https://www.usenix.org/conference/nsdi24/presentation/hu,Characterization of Large Language Model Development in the Datacenter,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,5,A,https://arxiv.org/abs/2404.05427,AutoCodeRover: Autonomous Program Improvement,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,5,A,https://www.usenix.org/conference/nsdi24/presentation/zu,Resiliency at Scale: Managing Google’s TPUv4 Machine Learning Supercomputer,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,5,A,https://arxiv.org/abs/2606.07297,SWE-Explore: Benchmarking How Coding Agents Explore Repositories,1,2,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+渐进训练：AI,5,A,https://www.usenix.org/conference/nsdi24/presentation/zeng,Accelerating Neural Recommendation Training with Embedding Scheduling,0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,5,B,https://arxiv.org/abs/2505.23419,SWE-bench Goes Live!,1,2,selected,T1,8.5,1.53,0.71,,False,False,,0.0,8.5,8.5
+渐进训练：AI,5,B,https://arxiv.org/abs/2504.07164,R2E-Gym: Procedural Environments and Hybrid Verifiers for Scaling Open-Weights SWE Agents,1,,selected,T2,8.3,1.53,0.71,,False,False,,0.0,8.3,8.3
+渐进训练：AI,5,B,https://arxiv.org/abs/2305.14325,Improving Factuality and Reasoning in Language Models through Multiagent Debate,0,4,selected,T1,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+渐进训练：AI,5,B,https://www.usenix.org/conference/nsdi24/presentation/hu,Characterization of Large Language Model Development in the Datacenter,0,6,selected,T1,6.2,0.16,0.36,,False,False,,0.0,6.2,6.2
+渐进训练：AI,5,B,https://arxiv.org/abs/2404.05427,AutoCodeRover: Autonomous Program Improvement,1,3,selected,T1,8.3,1.53,0.71,,False,False,,0.0,8.3,8.3
+渐进训练：AI,5,B,https://www.usenix.org/conference/nsdi24/presentation/zu,Resiliency at Scale: Managing Google’s TPUv4 Machine Learning Supercomputer,0,5,selected,T1,6.2,0.16,0.36,,False,False,,0.0,6.2,6.2
+渐进训练：AI,5,B,https://arxiv.org/abs/2606.07297,SWE-Explore: Benchmarking How Coding Agents Explore Repositories,1,1,selected,T1,9.6,2.62,0.71,agent,False,False,,0.0,8.5,9.6
+渐进训练：AI,5,B,https://www.usenix.org/conference/nsdi24/presentation/zeng,Accelerating Neural Recommendation Training with Embedding Scheduling,0,7,selected,T1,6.2,0.16,0.36,,False,False,,0.0,6.2,6.2
+渐进训练：AI,5,C,https://arxiv.org/abs/2505.23419,SWE-bench Goes Live!,1,2,selected,T1,9.1,1.53,0.71,,False,False,,0.0,9.1,9.1
+渐进训练：AI,5,C,https://arxiv.org/abs/2504.07164,R2E-Gym: Procedural Environments and Hybrid Verifiers for Scaling Open-Weights SWE Agents,1,,selected,T2,8.8,1.53,0.71,,False,False,,0.0,8.8,8.8
+渐进训练：AI,5,C,https://arxiv.org/abs/2305.14325,Improving Factuality and Reasoning in Language Models through Multiagent Debate,0,4,selected,T1,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+渐进训练：AI,5,C,https://www.usenix.org/conference/nsdi24/presentation/hu,Characterization of Large Language Model Development in the Datacenter,0,6,selected,T1,6.1,0.16,0.36,,False,False,,0.0,6.1,6.1
+渐进训练：AI,5,C,https://arxiv.org/abs/2404.05427,AutoCodeRover: Autonomous Program Improvement,1,3,selected,T1,8.8,1.53,0.71,,False,False,,0.0,8.8,8.8
+渐进训练：AI,5,C,https://www.usenix.org/conference/nsdi24/presentation/zu,Resiliency at Scale: Managing Google’s TPUv4 Machine Learning Supercomputer,0,5,selected,T1,6.1,0.16,0.36,,False,False,,0.0,6.1,6.1
+渐进训练：AI,5,C,https://arxiv.org/abs/2606.07297,SWE-Explore: Benchmarking How Coding Agents Explore Repositories,1,1,selected,T1,9.9,2.62,0.71,agent,False,False,,0.0,9.1,9.9
+渐进训练：AI,5,C,https://www.usenix.org/conference/nsdi24/presentation/zeng,Accelerating Neural Recommendation Training with Embedding Scheduling,0,7,selected,T1,6.1,0.16,0.36,,False,False,,0.0,6.1,6.1
+渐进训练：AI,6,A,https://arxiv.org/abs/2307.16789,ToolLLM: Facilitating Large Language Models to Master 16000+ Real-world APIs,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+渐进训练：AI,6,A,https://arxiv.org/abs/2412.01769,Commit0: Library Generation from Scratch,1,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+渐进训练：AI,6,A,https://arxiv.org/abs/2103.03874,Measuring Mathematical Problem Solving With the MATH Dataset,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+渐进训练：AI,6,A,https://www.usenix.org/conference/nsdi25/presentation/deng,Minder: Faulty Machine Detection for Large-scale Distributed Model Training,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+渐进训练：AI,6,A,https://arxiv.org/abs/2403.16218,CoverUp: Effective High Coverage Test Generation for Python,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,6,A,https://arxiv.org/abs/2410.00752,TestGenEval: A Real World Unit Test Generation and Test Completion Benchmark,1,1,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+渐进训练：AI,6,A,https://arxiv.org/abs/2410.03859,SWE-bench Multimodal: Do AI Systems Generalize to Visual Software Domains?,1,2,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+渐进训练：AI,6,A,https://arxiv.org/abs/2306.06070,Mind2Web: Towards a Generalist Agent for the Web,0,4,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+渐进训练：AI,6,B,https://arxiv.org/abs/2307.16789,ToolLLM: Facilitating Large Language Models to Master 16000+ Real-world APIs,0,,selected,T2,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+渐进训练：AI,6,B,https://arxiv.org/abs/2412.01769,Commit0: Library Generation from Scratch,1,,selected,T2,7.2,0.16,0.71,,False,False,,0.0,7.2,7.2
+渐进训练：AI,6,B,https://arxiv.org/abs/2103.03874,Measuring Mathematical Problem Solving With the MATH Dataset,0,,selected,T2,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+渐进训练：AI,6,B,https://www.usenix.org/conference/nsdi25/presentation/deng,Minder: Faulty Machine Detection for Large-scale Distributed Model Training,0,5,selected,T1,6.2,0.16,0.36,,False,False,,0.0,6.2,6.2
+渐进训练：AI,6,B,https://arxiv.org/abs/2403.16218,CoverUp: Effective High Coverage Test Generation for Python,1,3,selected,T1,8.3,1.57,0.71,,False,False,,0.0,8.3,8.3
+渐进训练：AI,6,B,https://arxiv.org/abs/2410.00752,TestGenEval: A Real World Unit Test Generation and Test Completion Benchmark,1,2,selected,T1,8.6,1.57,0.71,,False,False,,0.0,8.6,8.6
+渐进训练：AI,6,B,https://arxiv.org/abs/2410.03859,SWE-bench Multimodal: Do AI Systems Generalize to Visual Software Domains?,1,1,selected,T1,9.3,2.54,0.71,ai;software,False,False,,0.0,8.3,9.3
+渐进训练：AI,6,B,https://arxiv.org/abs/2306.06070,Mind2Web: Towards a Generalist Agent for the Web,0,4,selected,T1,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+渐进训练：AI,6,C,https://arxiv.org/abs/2307.16789,ToolLLM: Facilitating Large Language Models to Master 16000+ Real-world APIs,0,,selected,T2,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+渐进训练：AI,6,C,https://arxiv.org/abs/2412.01769,Commit0: Library Generation from Scratch,1,,selected,T2,7.2,0.16,0.71,,False,False,,0.0,7.2,7.2
+渐进训练：AI,6,C,https://arxiv.org/abs/2103.03874,Measuring Mathematical Problem Solving With the MATH Dataset,0,,selected,T2,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+渐进训练：AI,6,C,https://www.usenix.org/conference/nsdi25/presentation/deng,Minder: Faulty Machine Detection for Large-scale Distributed Model Training,0,5,selected,T1,6.1,0.16,0.36,,False,False,,0.0,6.1,6.1
+渐进训练：AI,6,C,https://arxiv.org/abs/2403.16218,CoverUp: Effective High Coverage Test Generation for Python,1,3,selected,T1,8.8,1.57,0.71,,False,False,,0.0,8.8,8.8
+渐进训练：AI,6,C,https://arxiv.org/abs/2410.00752,TestGenEval: A Real World Unit Test Generation and Test Completion Benchmark,1,2,selected,T1,9.1,1.57,0.71,,False,False,,0.0,9.1,9.1
+渐进训练：AI,6,C,https://arxiv.org/abs/2410.03859,SWE-bench Multimodal: Do AI Systems Generalize to Visual Software Domains?,1,1,selected,T1,9.8,2.54,0.71,ai;software,False,False,,0.0,8.8,9.8
+渐进训练：AI,6,C,https://arxiv.org/abs/2306.06070,Mind2Web: Towards a Generalist Agent for the Web,0,4,selected,T1,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+预训结束：AI,1,A,https://www.usenix.org/conference/nsdi24/presentation/agarwal-shubham,Approximate Caching for Efficiently Serving Text-to-Image Diffusion Models,0,5,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+预训结束：AI,1,A,https://arxiv.org/abs/2609.20804,An Empirical Study of Harness Design for Coding Agents,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+预训结束：AI,1,A,https://arxiv.org/abs/2110.14168,Training Verifiers to Solve Math Word Problems,0,4,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+预训结束：AI,1,A,https://arxiv.org/abs/2311.12022,GPQA: A Graduate-Level Google-Proof Q&A Benchmark,0,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+预训结束：AI,1,A,https://arxiv.org/abs/2009.03300,Measuring Massive Multitask Language Understanding,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+预训结束：AI,1,A,https://arxiv.org/abs/2502.00350,OrcaLoca: An LLM Agent Framework for Software Issue Localization,1,,selected,T2,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+预训结束：AI,1,A,https://arxiv.org/abs/2501.05040,SWE-Fixer: Training Open-Source LLMs for Effective and Efficient GitHub Issue Resolution,1,1,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+预训结束：AI,1,A,https://arxiv.org/abs/2502.18449,SWE-RL: Advancing LLM Reasoning via Reinforcement Learning on Open Software Evolution,1,2,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+预训结束：AI,1,B,https://www.usenix.org/conference/nsdi24/presentation/agarwal-shubham,Approximate Caching for Efficiently Serving Text-to-Image Diffusion Models,0,5,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+预训结束：AI,1,B,https://arxiv.org/abs/2609.20804,An Empirical Study of Harness Design for Coding Agents,1,2,selected,T1,9.3,2.54,0.71,harness;agent,False,False,,0.0,8.4,9.3
+预训结束：AI,1,B,https://arxiv.org/abs/2110.14168,Training Verifiers to Solve Math Word Problems,0,4,selected,T1,7.0,0.22,0.71,,False,False,,0.0,7.0,7.0
+预训结束：AI,1,B,https://arxiv.org/abs/2311.12022,GPQA: A Graduate-Level Google-Proof Q&A Benchmark,0,,selected,T2,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+预训结束：AI,1,B,https://arxiv.org/abs/2009.03300,Measuring Massive Multitask Language Understanding,0,,selected,T2,7.0,0.22,0.71,,False,False,,0.0,7.0,7.0
+预训结束：AI,1,B,https://arxiv.org/abs/2502.00350,OrcaLoca: An LLM Agent Framework for Software Issue Localization,1,1,selected,T1,9.8,3.05,0.71,agent;software,False,False,,0.0,8.4,9.8
+预训结束：AI,1,B,https://arxiv.org/abs/2501.05040,SWE-Fixer: Training Open-Source LLMs for Effective and Efficient GitHub Issue Resolution,1,3,selected,T1,8.4,1.6,0.71,,False,False,,0.0,8.4,8.4
+预训结束：AI,1,B,https://arxiv.org/abs/2502.18449,SWE-RL: Advancing LLM Reasoning via Reinforcement Learning on Open Software Evolution,1,,selected,T2,8.4,1.6,0.71,,False,False,,0.0,8.4,8.4
+预训结束：AI,1,C,https://www.usenix.org/conference/nsdi24/presentation/agarwal-shubham,Approximate Caching for Efficiently Serving Text-to-Image Diffusion Models,0,5,selected,T1,6.0,0.22,0.42,,False,False,,0.0,6.0,6.0
+预训结束：AI,1,C,https://arxiv.org/abs/2609.20804,An Empirical Study of Harness Design for Coding Agents,1,2,selected,T1,9.9,2.54,0.71,harness;agent,True,False,,0.35,8.9,9.5
+预训结束：AI,1,C,https://arxiv.org/abs/2110.14168,Training Verifiers to Solve Math Word Problems,0,4,selected,T1,6.7,0.22,0.71,,False,False,,0.0,6.7,6.7
+预训结束：AI,1,C,https://arxiv.org/abs/2311.12022,GPQA: A Graduate-Level Google-Proof Q&A Benchmark,0,,selected,T2,6.9,0.22,0.71,,False,False,,0.0,6.9,6.9
+预训结束：AI,1,C,https://arxiv.org/abs/2009.03300,Measuring Massive Multitask Language Understanding,0,,selected,T2,6.7,0.22,0.71,,False,False,,0.0,6.7,6.7
+预训结束：AI,1,C,https://arxiv.org/abs/2502.00350,OrcaLoca: An LLM Agent Framework for Software Issue Localization,1,1,selected,T1,9.9,3.05,0.71,agent;software,True,False,,0.0,8.6,9.9
+预训结束：AI,1,C,https://arxiv.org/abs/2501.05040,SWE-Fixer: Training Open-Source LLMs for Effective and Efficient GitHub Issue Resolution,1,3,selected,T1,8.6,1.6,0.71,,True,False,,0.0,8.6,8.6
+预训结束：AI,1,C,https://arxiv.org/abs/2502.18449,SWE-RL: Advancing LLM Reasoning via Reinforcement Learning on Open Software Evolution,1,,selected,T2,8.6,1.6,0.71,,True,False,,0.0,8.6,8.6
+预训结束：AI,2,A,https://arxiv.org/abs/2303.12570,RepoCoder: Repository-Level Code Completion Through Iterative Retrieval and Generation,1,4,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+预训结束：AI,2,A,https://arxiv.org/abs/2305.15334,Gorilla: Large Language Model Connected with Massive APIs,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+预训结束：AI,2,A,https://www.usenix.org/conference/nsdi24/presentation/li-minghao,THC: Accelerating Distributed Deep Learning Using Tensor Homomorphic Compression,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,2,A,https://www.usenix.org/conference/nsdi24/presentation/huang,DISTMM: Accelerating Distributed Multimodal Model Training,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,2,A,https://arxiv.org/abs/2511.13646,Live-SWE-agent: Can Software Engineering Agents Self-Evolve on the Fly?,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+预训结束：AI,2,A,https://arxiv.org/abs/2408.07060,Diversity Empowers Intelligence: Integrating Expertise of Software Engineering Agents,1,2,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+预训结束：AI,2,A,https://arxiv.org/abs/2412.21139,Training Software Engineering Agents and Verifiers with SWE-Gym,1,1,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+预训结束：AI,2,A,https://www.usenix.org/conference/nsdi24/presentation/jiang-ziheng,"MegaScale: Scaling Large Language Model Training to More Than 10,000 GPUs",0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,2,B,https://arxiv.org/abs/2303.12570,RepoCoder: Repository-Level Code Completion Through Iterative Retrieval and Generation,1,,selected,T2,8.4,1.6,0.71,,False,False,,0.0,8.4,8.4
+预训结束：AI,2,B,https://arxiv.org/abs/2305.15334,Gorilla: Large Language Model Connected with Massive APIs,0,4,selected,T1,7.0,0.22,0.71,,False,False,,0.0,7.0,7.0
+预训结束：AI,2,B,https://www.usenix.org/conference/nsdi24/presentation/li-minghao,THC: Accelerating Distributed Deep Learning Using Tensor Homomorphic Compression,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,2,B,https://www.usenix.org/conference/nsdi24/presentation/huang,DISTMM: Accelerating Distributed Multimodal Model Training,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,2,B,https://arxiv.org/abs/2511.13646,Live-SWE-agent: Can Software Engineering Agents Self-Evolve on the Fly?,1,3,selected,T1,9.7,2.98,0.71,software;engineering;agent,False,False,,0.0,8.4,9.7
+预训结束：AI,2,B,https://arxiv.org/abs/2408.07060,Diversity Empowers Intelligence: Integrating Expertise of Software Engineering Agents,1,1,selected,T1,9.9,3.11,0.71,software,False,False,,0.0,8.4,9.9
+预训结束：AI,2,B,https://arxiv.org/abs/2412.21139,Training Software Engineering Agents and Verifiers with SWE-Gym,1,2,selected,T1,9.7,2.98,0.71,software;engineering;agent,False,False,,0.0,8.4,9.7
+预训结束：AI,2,B,https://www.usenix.org/conference/nsdi24/presentation/jiang-ziheng,"MegaScale: Scaling Large Language Model Training to More Than 10,000 GPUs",0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,2,C,https://arxiv.org/abs/2303.12570,RepoCoder: Repository-Level Code Completion Through Iterative Retrieval and Generation,1,,selected,T2,8.6,1.6,0.71,,True,False,,0.0,8.6,8.6
+预训结束：AI,2,C,https://arxiv.org/abs/2305.15334,Gorilla: Large Language Model Connected with Massive APIs,0,4,selected,T1,6.7,0.22,0.71,,False,False,,0.0,6.7,6.7
+预训结束：AI,2,C,https://www.usenix.org/conference/nsdi24/presentation/li-minghao,THC: Accelerating Distributed Deep Learning Using Tensor Homomorphic Compression,0,5,selected,T1,6.0,0.22,0.36,,False,False,,0.0,6.0,6.0
+预训结束：AI,2,C,https://www.usenix.org/conference/nsdi24/presentation/huang,DISTMM: Accelerating Distributed Multimodal Model Training,0,6,selected,T1,6.0,0.22,0.36,,False,False,,0.0,6.0,6.0
+预训结束：AI,2,C,https://arxiv.org/abs/2511.13646,Live-SWE-agent: Can Software Engineering Agents Self-Evolve on the Fly?,1,3,selected,T1,9.9,2.98,0.71,software;engineering;agent,True,False,,0.35,8.9,9.9
+预训结束：AI,2,C,https://arxiv.org/abs/2408.07060,Diversity Empowers Intelligence: Integrating Expertise of Software Engineering Agents,1,2,selected,T1,9.9,3.11,0.71,software,True,False,,0.0,8.6,9.9
+预训结束：AI,2,C,https://arxiv.org/abs/2412.21139,Training Software Engineering Agents and Verifiers with SWE-Gym,1,1,selected,T1,9.9,2.98,0.71,software;engineering;agent,True,False,,0.0,8.6,9.9
+预训结束：AI,2,C,https://www.usenix.org/conference/nsdi24/presentation/jiang-ziheng,"MegaScale: Scaling Large Language Model Training to More Than 10,000 GPUs",0,7,selected,T1,6.0,0.22,0.36,,False,False,,0.0,6.0,6.0
+预训结束：AI,3,A,https://www.usenix.org/conference/nsdi24/presentation/duan,"Parcae: Proactive, Liveput-Optimized DNN Training on Preemptible Instances",0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,3,A,https://arxiv.org/abs/2601.09695,How well LLM-based test generation techniques perform with newer LLM versions?,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+预训结束：AI,3,A,https://arxiv.org/abs/2601.11868,"Terminal-Bench: Benchmarking Agents on Hard, Realistic Tasks in Command Line Interfaces",1,4,selected,T1,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+预训结束：AI,3,A,https://arxiv.org/abs/2306.03091,RepoBench: Benchmarking Repository-Level Code Auto-Completion Systems,1,1,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+预训结束：AI,3,A,https://www.usenix.org/conference/nsdi24/presentation/matam,QuickUpdate: a Real-Time Personalization System for Large-Scale Recommendation Models,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,3,A,https://arxiv.org/abs/2401.13178,AgentBoard: An Analytical Evaluation Board of Multi-turn LLM Agents,0,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+预训结束：AI,3,A,https://arxiv.org/abs/2609.04167,SWE-Gate: Passing Functional Tests Is Not Enough for Software Engineering Agents,1,2,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+预训结束：AI,3,A,https://arxiv.org/abs/2207.01206,WebShop: Towards Scalable Real-World Web Interaction with Grounded Language Agents,0,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+预训结束：AI,3,B,https://www.usenix.org/conference/nsdi24/presentation/duan,"Parcae: Proactive, Liveput-Optimized DNN Training on Preemptible Instances",0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,3,B,https://arxiv.org/abs/2601.09695,How well LLM-based test generation techniques perform with newer LLM versions?,1,2,selected,T1,8.8,2.07,0.71,llm-based,False,False,,0.0,8.4,8.8
+预训结束：AI,3,B,https://arxiv.org/abs/2601.11868,"Terminal-Bench: Benchmarking Agents on Hard, Realistic Tasks in Command Line Interfaces",1,4,selected,T1,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+预训结束：AI,3,B,https://arxiv.org/abs/2306.03091,RepoBench: Benchmarking Repository-Level Code Auto-Completion Systems,1,3,selected,T1,8.6,1.6,0.71,,False,False,,0.0,8.6,8.6
+预训结束：AI,3,B,https://www.usenix.org/conference/nsdi24/presentation/matam,QuickUpdate: a Real-Time Personalization System for Large-Scale Recommendation Models,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,3,B,https://arxiv.org/abs/2401.13178,AgentBoard: An Analytical Evaluation Board of Multi-turn LLM Agents,0,,selected,T2,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+预训结束：AI,3,B,https://arxiv.org/abs/2609.04167,SWE-Gate: Passing Functional Tests Is Not Enough for Software Engineering Agents,1,1,selected,T1,9.9,2.97,0.71,software;engineering,False,False,,0.0,8.6,9.9
+预训结束：AI,3,B,https://arxiv.org/abs/2207.01206,WebShop: Towards Scalable Real-World Web Interaction with Grounded Language Agents,0,,selected,T2,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+预训结束：AI,3,C,https://www.usenix.org/conference/nsdi24/presentation/duan,"Parcae: Proactive, Liveput-Optimized DNN Training on Preemptible Instances",0,5,selected,T1,6.0,0.22,0.36,,False,False,,0.0,6.0,6.0
+预训结束：AI,3,C,https://arxiv.org/abs/2601.09695,How well LLM-based test generation techniques perform with newer LLM versions?,1,2,selected,T1,9.1,2.07,0.71,llm-based,True,False,,0.0,8.6,9.1
+预训结束：AI,3,C,https://arxiv.org/abs/2601.11868,"Terminal-Bench: Benchmarking Agents on Hard, Realistic Tasks in Command Line Interfaces",1,4,selected,T1,6.9,0.22,0.71,,False,False,,0.0,6.9,6.9
+预训结束：AI,3,C,https://arxiv.org/abs/2306.03091,RepoBench: Benchmarking Repository-Level Code Auto-Completion Systems,1,3,selected,T1,8.8,1.6,0.71,,True,False,,0.0,8.8,8.8
+预训结束：AI,3,C,https://www.usenix.org/conference/nsdi24/presentation/matam,QuickUpdate: a Real-Time Personalization System for Large-Scale Recommendation Models,0,6,selected,T1,6.0,0.22,0.36,,False,False,,0.0,6.0,6.0
+预训结束：AI,3,C,https://arxiv.org/abs/2401.13178,AgentBoard: An Analytical Evaluation Board of Multi-turn LLM Agents,0,,selected,T2,6.9,0.22,0.71,,False,False,,0.0,6.9,6.9
+预训结束：AI,3,C,https://arxiv.org/abs/2609.04167,SWE-Gate: Passing Functional Tests Is Not Enough for Software Engineering Agents,1,1,selected,T1,9.9,2.97,0.71,software;engineering,True,False,,0.35,9.2,9.9
+预训结束：AI,3,C,https://arxiv.org/abs/2207.01206,WebShop: Towards Scalable Real-World Web Interaction with Grounded Language Agents,0,,selected,T2,6.9,0.22,0.71,,False,False,,0.0,6.9,6.9
+预训结束：AI,4,A,https://www.usenix.org/conference/nsdi25/presentation/zhong,Optimizing RLHF Training for Large Language Models with Stage Fusion,0,6,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+预训结束：AI,4,A,https://www.usenix.org/conference/nsdi25/presentation/yao,Holmes: Localizing Irregularities in LLM Training with Mega-scale GPU Clusters,0,5,selected,T1,6.6,0.22,0.42,,False,False,,0.0,6.6,6.6
+预训结束：AI,4,A,https://arxiv.org/abs/2310.11248,CrossCodeEval: A Diverse and Multilingual Benchmark for Cross-File Code Completion,1,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+预训结束：AI,4,A,https://arxiv.org/abs/2311.16502,MMMU: A Massive Multi-discipline Multimodal Understanding and Reasoning Benchmark for Expert AGI,0,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+预训结束：AI,4,A,https://arxiv.org/abs/2410.20285,SWE-Search: Enhancing Software Agents with Monte Carlo Tree Search and Iterative Refinement,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+预训结束：AI,4,A,https://arxiv.org/abs/2304.11477,LLM+P: Empowering Large Language Models with Optimal Planning Proficiency,0,4,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+预训结束：AI,4,A,https://arxiv.org/abs/2609.38335,E2E-SWE: Benchmarking LLMs on Building Working Codebases from Scratch,1,1,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+预训结束：AI,4,A,https://arxiv.org/abs/2608.09072,"A Unified Issue Resolution Benchmark for Requirement Clarification, Planning, and Code Generation for Coding Agents",1,2,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+预训结束：AI,4,B,https://www.usenix.org/conference/nsdi25/presentation/zhong,Optimizing RLHF Training for Large Language Models with Stage Fusion,0,6,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+预训结束：AI,4,B,https://www.usenix.org/conference/nsdi25/presentation/yao,Holmes: Localizing Irregularities in LLM Training with Mega-scale GPU Clusters,0,5,selected,T1,6.6,0.22,0.42,,False,False,,0.0,6.6,6.6
+预训结束：AI,4,B,https://arxiv.org/abs/2310.11248,CrossCodeEval: A Diverse and Multilingual Benchmark for Cross-File Code Completion,1,,selected,T2,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+预训结束：AI,4,B,https://arxiv.org/abs/2311.16502,MMMU: A Massive Multi-discipline Multimodal Understanding and Reasoning Benchmark for Expert AGI,0,,selected,T2,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+预训结束：AI,4,B,https://arxiv.org/abs/2410.20285,SWE-Search: Enhancing Software Agents with Monte Carlo Tree Search and Iterative Refinement,1,1,selected,T1,9.8,3.05,0.71,software;agent,False,False,,0.0,8.4,9.8
+预训结束：AI,4,B,https://arxiv.org/abs/2304.11477,LLM+P: Empowering Large Language Models with Optimal Planning Proficiency,0,4,selected,T1,7.0,0.22,0.71,,False,False,,0.0,7.0,7.0
+预训结束：AI,4,B,https://arxiv.org/abs/2609.38335,E2E-SWE: Benchmarking LLMs on Building Working Codebases from Scratch,1,2,selected,T1,8.6,1.6,0.71,,False,False,,0.0,8.6,8.6
+预训结束：AI,4,B,https://arxiv.org/abs/2608.09072,"A Unified Issue Resolution Benchmark for Requirement Clarification, Planning, and Code Generation for Coding Agents",1,3,selected,T1,8.6,1.6,0.71,,False,False,,0.0,8.6,8.6
+预训结束：AI,4,C,https://www.usenix.org/conference/nsdi25/presentation/zhong,Optimizing RLHF Training for Large Language Models with Stage Fusion,0,6,selected,T1,6.0,0.22,0.42,,False,False,,0.0,6.0,6.0
+预训结束：AI,4,C,https://www.usenix.org/conference/nsdi25/presentation/yao,Holmes: Localizing Irregularities in LLM Training with Mega-scale GPU Clusters,0,5,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+预训结束：AI,4,C,https://arxiv.org/abs/2310.11248,CrossCodeEval: A Diverse and Multilingual Benchmark for Cross-File Code Completion,1,,selected,T2,6.9,0.22,0.71,,False,False,,0.0,6.9,6.9
+预训结束：AI,4,C,https://arxiv.org/abs/2311.16502,MMMU: A Massive Multi-discipline Multimodal Understanding and Reasoning Benchmark for Expert AGI,0,,selected,T2,6.9,0.22,0.71,,False,False,,0.0,6.9,6.9
+预训结束：AI,4,C,https://arxiv.org/abs/2410.20285,SWE-Search: Enhancing Software Agents with Monte Carlo Tree Search and Iterative Refinement,1,1,selected,T1,9.9,3.05,0.71,software;agent,True,False,,0.35,8.9,9.9
+预训结束：AI,4,C,https://arxiv.org/abs/2304.11477,LLM+P: Empowering Large Language Models with Optimal Planning Proficiency,0,4,selected,T1,6.7,0.22,0.71,,False,False,,0.0,6.7,6.7
+预训结束：AI,4,C,https://arxiv.org/abs/2609.38335,E2E-SWE: Benchmarking LLMs on Building Working Codebases from Scratch,1,2,selected,T1,8.8,1.6,0.71,,True,False,,0.0,8.8,8.8
+预训结束：AI,4,C,https://arxiv.org/abs/2608.09072,"A Unified Issue Resolution Benchmark for Requirement Clarification, Planning, and Code Generation for Coding Agents",1,3,selected,T1,8.8,1.6,0.71,,True,False,,0.0,8.8,8.8
+预训结束：AI,5,A,https://arxiv.org/abs/2505.23419,SWE-bench Goes Live!,1,1,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+预训结束：AI,5,A,https://arxiv.org/abs/2504.07164,R2E-Gym: Procedural Environments and Hybrid Verifiers for Scaling Open-Weights SWE Agents,1,,selected,T2,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+预训结束：AI,5,A,https://arxiv.org/abs/2305.14325,Improving Factuality and Reasoning in Language Models through Multiagent Debate,0,4,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+预训结束：AI,5,A,https://www.usenix.org/conference/nsdi24/presentation/hu,Characterization of Large Language Model Development in the Datacenter,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,5,A,https://arxiv.org/abs/2404.05427,AutoCodeRover: Autonomous Program Improvement,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+预训结束：AI,5,A,https://www.usenix.org/conference/nsdi24/presentation/zu,Resiliency at Scale: Managing Google’s TPUv4 Machine Learning Supercomputer,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,5,A,https://arxiv.org/abs/2606.07297,SWE-Explore: Benchmarking How Coding Agents Explore Repositories,1,2,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+预训结束：AI,5,A,https://www.usenix.org/conference/nsdi24/presentation/zeng,Accelerating Neural Recommendation Training with Embedding Scheduling,0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,5,B,https://arxiv.org/abs/2505.23419,SWE-bench Goes Live!,1,2,selected,T1,8.6,1.6,0.71,,False,False,,0.0,8.6,8.6
+预训结束：AI,5,B,https://arxiv.org/abs/2504.07164,R2E-Gym: Procedural Environments and Hybrid Verifiers for Scaling Open-Weights SWE Agents,1,,selected,T2,8.4,1.6,0.71,,False,False,,0.0,8.4,8.4
+预训结束：AI,5,B,https://arxiv.org/abs/2305.14325,Improving Factuality and Reasoning in Language Models through Multiagent Debate,0,4,selected,T1,7.0,0.22,0.71,,False,False,,0.0,7.0,7.0
+预训结束：AI,5,B,https://www.usenix.org/conference/nsdi24/presentation/hu,Characterization of Large Language Model Development in the Datacenter,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,5,B,https://arxiv.org/abs/2404.05427,AutoCodeRover: Autonomous Program Improvement,1,3,selected,T1,8.4,1.6,0.71,,False,False,,0.0,8.4,8.4
+预训结束：AI,5,B,https://www.usenix.org/conference/nsdi24/presentation/zu,Resiliency at Scale: Managing Google’s TPUv4 Machine Learning Supercomputer,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,5,B,https://arxiv.org/abs/2606.07297,SWE-Explore: Benchmarking How Coding Agents Explore Repositories,1,1,selected,T1,9.9,2.99,0.71,agent,False,False,,0.0,8.6,9.9
+预训结束：AI,5,B,https://www.usenix.org/conference/nsdi24/presentation/zeng,Accelerating Neural Recommendation Training with Embedding Scheduling,0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,5,C,https://arxiv.org/abs/2505.23419,SWE-bench Goes Live!,1,2,selected,T1,9.2,1.6,0.71,,True,False,,0.35,9.2,8.8
+预训结束：AI,5,C,https://arxiv.org/abs/2504.07164,R2E-Gym: Procedural Environments and Hybrid Verifiers for Scaling Open-Weights SWE Agents,1,,selected,T2,8.6,1.6,0.71,,True,False,,0.0,8.6,8.6
+预训结束：AI,5,C,https://arxiv.org/abs/2305.14325,Improving Factuality and Reasoning in Language Models through Multiagent Debate,0,4,selected,T1,6.7,0.22,0.71,,False,False,,0.0,6.7,6.7
+预训结束：AI,5,C,https://www.usenix.org/conference/nsdi24/presentation/hu,Characterization of Large Language Model Development in the Datacenter,0,6,selected,T1,6.0,0.22,0.36,,False,False,,0.0,6.0,6.0
+预训结束：AI,5,C,https://arxiv.org/abs/2404.05427,AutoCodeRover: Autonomous Program Improvement,1,3,selected,T1,8.6,1.6,0.71,,True,False,,0.0,8.6,8.6
+预训结束：AI,5,C,https://www.usenix.org/conference/nsdi24/presentation/zu,Resiliency at Scale: Managing Google’s TPUv4 Machine Learning Supercomputer,0,5,selected,T1,6.0,0.22,0.36,,False,False,,0.0,6.0,6.0
+预训结束：AI,5,C,https://arxiv.org/abs/2606.07297,SWE-Explore: Benchmarking How Coding Agents Explore Repositories,1,1,selected,T1,9.9,2.99,0.71,agent,True,False,,0.0,8.8,9.9
+预训结束：AI,5,C,https://www.usenix.org/conference/nsdi24/presentation/zeng,Accelerating Neural Recommendation Training with Embedding Scheduling,0,7,selected,T1,6.0,0.22,0.36,,False,False,,0.0,6.0,6.0
+预训结束：AI,6,A,https://arxiv.org/abs/2307.16789,ToolLLM: Facilitating Large Language Models to Master 16000+ Real-world APIs,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+预训结束：AI,6,A,https://arxiv.org/abs/2412.01769,Commit0: Library Generation from Scratch,1,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+预训结束：AI,6,A,https://arxiv.org/abs/2103.03874,Measuring Mathematical Problem Solving With the MATH Dataset,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+预训结束：AI,6,A,https://www.usenix.org/conference/nsdi25/presentation/deng,Minder: Faulty Machine Detection for Large-scale Distributed Model Training,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,6,A,https://arxiv.org/abs/2403.16218,CoverUp: Effective High Coverage Test Generation for Python,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+预训结束：AI,6,A,https://arxiv.org/abs/2410.00752,TestGenEval: A Real World Unit Test Generation and Test Completion Benchmark,1,1,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+预训结束：AI,6,A,https://arxiv.org/abs/2410.03859,SWE-bench Multimodal: Do AI Systems Generalize to Visual Software Domains?,1,2,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+预训结束：AI,6,A,https://arxiv.org/abs/2306.06070,Mind2Web: Towards a Generalist Agent for the Web,0,4,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+预训结束：AI,6,B,https://arxiv.org/abs/2307.16789,ToolLLM: Facilitating Large Language Models to Master 16000+ Real-world APIs,0,,selected,T2,7.0,0.22,0.71,,False,False,,0.0,7.0,7.0
+预训结束：AI,6,B,https://arxiv.org/abs/2412.01769,Commit0: Library Generation from Scratch,1,,selected,T2,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+预训结束：AI,6,B,https://arxiv.org/abs/2103.03874,Measuring Mathematical Problem Solving With the MATH Dataset,0,,selected,T2,7.0,0.22,0.71,,False,False,,0.0,7.0,7.0
+预训结束：AI,6,B,https://www.usenix.org/conference/nsdi25/presentation/deng,Minder: Faulty Machine Detection for Large-scale Distributed Model Training,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+预训结束：AI,6,B,https://arxiv.org/abs/2403.16218,CoverUp: Effective High Coverage Test Generation for Python,1,3,selected,T1,8.4,1.6,0.71,,False,False,,0.0,8.4,8.4
+预训结束：AI,6,B,https://arxiv.org/abs/2410.00752,TestGenEval: A Real World Unit Test Generation and Test Completion Benchmark,1,2,selected,T1,8.6,1.6,0.71,,False,False,,0.0,8.6,8.6
+预训结束：AI,6,B,https://arxiv.org/abs/2410.03859,SWE-bench Multimodal: Do AI Systems Generalize to Visual Software Domains?,1,1,selected,T1,9.4,2.59,0.71,ai;software,False,False,,0.0,8.4,9.4
+预训结束：AI,6,B,https://arxiv.org/abs/2306.06070,Mind2Web: Towards a Generalist Agent for the Web,0,4,selected,T1,7.0,0.22,0.71,,False,False,,0.0,7.0,7.0
+预训结束：AI,6,C,https://arxiv.org/abs/2307.16789,ToolLLM: Facilitating Large Language Models to Master 16000+ Real-world APIs,0,,selected,T2,6.7,0.22,0.71,,False,False,,0.0,6.7,6.7
+预训结束：AI,6,C,https://arxiv.org/abs/2412.01769,Commit0: Library Generation from Scratch,1,,selected,T2,6.9,0.22,0.71,,False,False,,0.0,6.9,6.9
+预训结束：AI,6,C,https://arxiv.org/abs/2103.03874,Measuring Mathematical Problem Solving With the MATH Dataset,0,,selected,T2,6.7,0.22,0.71,,False,False,,0.0,6.7,6.7
+预训结束：AI,6,C,https://www.usenix.org/conference/nsdi25/presentation/deng,Minder: Faulty Machine Detection for Large-scale Distributed Model Training,0,5,selected,T1,6.0,0.22,0.36,,False,False,,0.0,6.0,6.0
+预训结束：AI,6,C,https://arxiv.org/abs/2403.16218,CoverUp: Effective High Coverage Test Generation for Python,1,2,selected,T1,8.9,1.6,0.71,,True,False,,0.35,8.9,8.6
+预训结束：AI,6,C,https://arxiv.org/abs/2410.00752,TestGenEval: A Real World Unit Test Generation and Test Completion Benchmark,1,3,selected,T1,8.8,1.6,0.71,,True,False,,0.0,8.8,8.8
+预训结束：AI,6,C,https://arxiv.org/abs/2410.03859,SWE-bench Multimodal: Do AI Systems Generalize to Visual Software Domains?,1,1,selected,T1,9.6,2.59,0.71,ai;software,True,False,,0.0,8.6,9.6
+预训结束：AI,6,C,https://arxiv.org/abs/2306.06070,Mind2Web: Towards a Generalist Agent for the Web,0,4,selected,T1,6.7,0.22,0.71,,False,False,,0.0,6.7,6.7
+只改来源上限3到4：AI,1,A,https://www.usenix.org/conference/nsdi24/presentation/agarwal-shubham,Approximate Caching for Efficiently Serving Text-to-Image Diffusion Models,0,6,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,1,A,https://arxiv.org/abs/2609.20804,An Empirical Study of Harness Design for Coding Agents,1,4,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,1,A,https://arxiv.org/abs/2110.14168,Training Verifiers to Solve Math Word Problems,0,5,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+只改来源上限3到4：AI,1,A,https://arxiv.org/abs/2311.12022,GPQA: A Graduate-Level Google-Proof Q&A Benchmark,0,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,1,A,https://arxiv.org/abs/2009.03300,Measuring Massive Multitask Language Understanding,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+只改来源上限3到4：AI,1,A,https://arxiv.org/abs/2502.00350,OrcaLoca: An LLM Agent Framework for Software Issue Localization,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,1,A,https://arxiv.org/abs/2501.05040,SWE-Fixer: Training Open-Source LLMs for Effective and Efficient GitHub Issue Resolution,1,1,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,1,A,https://arxiv.org/abs/2502.18449,SWE-RL: Advancing LLM Reasoning via Reinforcement Learning on Open Software Evolution,1,2,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,1,B,https://www.usenix.org/conference/nsdi24/presentation/agarwal-shubham,Approximate Caching for Efficiently Serving Text-to-Image Diffusion Models,0,6,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,1,B,https://arxiv.org/abs/2609.20804,An Empirical Study of Harness Design for Coding Agents,1,4,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,1,B,https://arxiv.org/abs/2110.14168,Training Verifiers to Solve Math Word Problems,0,5,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+只改来源上限3到4：AI,1,B,https://arxiv.org/abs/2311.12022,GPQA: A Graduate-Level Google-Proof Q&A Benchmark,0,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,1,B,https://arxiv.org/abs/2009.03300,Measuring Massive Multitask Language Understanding,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+只改来源上限3到4：AI,1,B,https://arxiv.org/abs/2502.00350,OrcaLoca: An LLM Agent Framework for Software Issue Localization,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,1,B,https://arxiv.org/abs/2501.05040,SWE-Fixer: Training Open-Source LLMs for Effective and Efficient GitHub Issue Resolution,1,1,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,1,B,https://arxiv.org/abs/2502.18449,SWE-RL: Advancing LLM Reasoning via Reinforcement Learning on Open Software Evolution,1,2,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,1,C,https://www.usenix.org/conference/nsdi24/presentation/agarwal-shubham,Approximate Caching for Efficiently Serving Text-to-Image Diffusion Models,0,6,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,1,C,https://arxiv.org/abs/2609.20804,An Empirical Study of Harness Design for Coding Agents,1,4,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,1,C,https://arxiv.org/abs/2110.14168,Training Verifiers to Solve Math Word Problems,0,5,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+只改来源上限3到4：AI,1,C,https://arxiv.org/abs/2311.12022,GPQA: A Graduate-Level Google-Proof Q&A Benchmark,0,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,1,C,https://arxiv.org/abs/2009.03300,Measuring Massive Multitask Language Understanding,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+只改来源上限3到4：AI,1,C,https://arxiv.org/abs/2502.00350,OrcaLoca: An LLM Agent Framework for Software Issue Localization,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,1,C,https://arxiv.org/abs/2501.05040,SWE-Fixer: Training Open-Source LLMs for Effective and Efficient GitHub Issue Resolution,1,1,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,1,C,https://arxiv.org/abs/2502.18449,SWE-RL: Advancing LLM Reasoning via Reinforcement Learning on Open Software Evolution,1,2,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,2,A,https://arxiv.org/abs/2303.12570,RepoCoder: Repository-Level Code Completion Through Iterative Retrieval and Generation,1,4,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,2,A,https://arxiv.org/abs/2305.15334,Gorilla: Large Language Model Connected with Massive APIs,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+只改来源上限3到4：AI,2,A,https://www.usenix.org/conference/nsdi24/presentation/li-minghao,THC: Accelerating Distributed Deep Learning Using Tensor Homomorphic Compression,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,2,A,https://www.usenix.org/conference/nsdi24/presentation/huang,DISTMM: Accelerating Distributed Multimodal Model Training,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,2,A,https://arxiv.org/abs/2511.13646,Live-SWE-agent: Can Software Engineering Agents Self-Evolve on the Fly?,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,2,A,https://arxiv.org/abs/2408.07060,Diversity Empowers Intelligence: Integrating Expertise of Software Engineering Agents,1,2,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,2,A,https://arxiv.org/abs/2412.21139,Training Software Engineering Agents and Verifiers with SWE-Gym,1,1,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,2,A,https://www.usenix.org/conference/nsdi24/presentation/jiang-ziheng,"MegaScale: Scaling Large Language Model Training to More Than 10,000 GPUs",0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,2,B,https://arxiv.org/abs/2303.12570,RepoCoder: Repository-Level Code Completion Through Iterative Retrieval and Generation,1,4,selected,T1,7.9,1.44,0.36,,False,False,,0.0,7.9,7.9
+只改来源上限3到4：AI,2,B,https://arxiv.org/abs/2305.15334,Gorilla: Large Language Model Connected with Massive APIs,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+只改来源上限3到4：AI,2,B,https://www.usenix.org/conference/nsdi24/presentation/li-minghao,THC: Accelerating Distributed Deep Learning Using Tensor Homomorphic Compression,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,2,B,https://www.usenix.org/conference/nsdi24/presentation/huang,DISTMM: Accelerating Distributed Multimodal Model Training,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,2,B,https://arxiv.org/abs/2511.13646,Live-SWE-agent: Can Software Engineering Agents Self-Evolve on the Fly?,1,3,selected,T1,8.8,2.38,0.36,software,False,False,,0.0,7.9,8.8
+只改来源上限3到4：AI,2,B,https://arxiv.org/abs/2408.07060,Diversity Empowers Intelligence: Integrating Expertise of Software Engineering Agents,1,2,selected,T1,8.8,2.38,0.36,software,False,False,,0.0,7.9,8.8
+只改来源上限3到4：AI,2,B,https://arxiv.org/abs/2412.21139,Training Software Engineering Agents and Verifiers with SWE-Gym,1,1,selected,T1,8.8,2.38,0.36,software,False,False,,0.0,7.9,8.8
+只改来源上限3到4：AI,2,B,https://www.usenix.org/conference/nsdi24/presentation/jiang-ziheng,"MegaScale: Scaling Large Language Model Training to More Than 10,000 GPUs",0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,2,C,https://arxiv.org/abs/2303.12570,RepoCoder: Repository-Level Code Completion Through Iterative Retrieval and Generation,1,4,selected,T1,7.9,1.44,0.36,,False,False,,0.0,7.9,7.9
+只改来源上限3到4：AI,2,C,https://arxiv.org/abs/2305.15334,Gorilla: Large Language Model Connected with Massive APIs,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+只改来源上限3到4：AI,2,C,https://www.usenix.org/conference/nsdi24/presentation/li-minghao,THC: Accelerating Distributed Deep Learning Using Tensor Homomorphic Compression,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,2,C,https://www.usenix.org/conference/nsdi24/presentation/huang,DISTMM: Accelerating Distributed Multimodal Model Training,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,2,C,https://arxiv.org/abs/2511.13646,Live-SWE-agent: Can Software Engineering Agents Self-Evolve on the Fly?,1,3,selected,T1,8.8,2.38,0.36,software,False,False,,0.0,7.9,8.8
+只改来源上限3到4：AI,2,C,https://arxiv.org/abs/2408.07060,Diversity Empowers Intelligence: Integrating Expertise of Software Engineering Agents,1,2,selected,T1,8.8,2.38,0.36,software,False,False,,0.0,7.9,8.8
+只改来源上限3到4：AI,2,C,https://arxiv.org/abs/2412.21139,Training Software Engineering Agents and Verifiers with SWE-Gym,1,1,selected,T1,8.8,2.38,0.36,software,False,False,,0.0,7.9,8.8
+只改来源上限3到4：AI,2,C,https://www.usenix.org/conference/nsdi24/presentation/jiang-ziheng,"MegaScale: Scaling Large Language Model Training to More Than 10,000 GPUs",0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,3,A,https://www.usenix.org/conference/nsdi24/presentation/duan,"Parcae: Proactive, Liveput-Optimized DNN Training on Preemptible Instances",0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,3,A,https://arxiv.org/abs/2601.09695,How well LLM-based test generation techniques perform with newer LLM versions?,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,3,A,https://arxiv.org/abs/2601.11868,"Terminal-Bench: Benchmarking Agents on Hard, Realistic Tasks in Command Line Interfaces",1,4,selected,T1,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,3,A,https://arxiv.org/abs/2306.03091,RepoBench: Benchmarking Repository-Level Code Auto-Completion Systems,1,1,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+只改来源上限3到4：AI,3,A,https://www.usenix.org/conference/nsdi24/presentation/matam,QuickUpdate: a Real-Time Personalization System for Large-Scale Recommendation Models,0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,3,A,https://arxiv.org/abs/2401.13178,AgentBoard: An Analytical Evaluation Board of Multi-turn LLM Agents,0,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,3,A,https://arxiv.org/abs/2609.04167,SWE-Gate: Passing Functional Tests Is Not Enough for Software Engineering Agents,1,2,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+只改来源上限3到4：AI,3,A,https://arxiv.org/abs/2207.01206,WebShop: Towards Scalable Real-World Web Interaction with Grounded Language Agents,0,5,selected,T1,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,3,B,https://www.usenix.org/conference/nsdi24/presentation/duan,"Parcae: Proactive, Liveput-Optimized DNN Training on Preemptible Instances",0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,3,B,https://arxiv.org/abs/2601.09695,How well LLM-based test generation techniques perform with newer LLM versions?,1,2,selected,T1,8.8,1.99,0.71,llm-based,False,False,,0.0,8.2,8.8
+只改来源上限3到4：AI,3,B,https://arxiv.org/abs/2601.11868,"Terminal-Bench: Benchmarking Agents on Hard, Realistic Tasks in Command Line Interfaces",1,4,selected,T1,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+只改来源上限3到4：AI,3,B,https://arxiv.org/abs/2306.03091,RepoBench: Benchmarking Repository-Level Code Auto-Completion Systems,1,3,selected,T1,8.5,1.48,0.71,,False,False,,0.0,8.5,8.5
+只改来源上限3到4：AI,3,B,https://www.usenix.org/conference/nsdi24/presentation/matam,QuickUpdate: a Real-Time Personalization System for Large-Scale Recommendation Models,0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,3,B,https://arxiv.org/abs/2401.13178,AgentBoard: An Analytical Evaluation Board of Multi-turn LLM Agents,0,,selected,T2,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+只改来源上限3到4：AI,3,B,https://arxiv.org/abs/2609.04167,SWE-Gate: Passing Functional Tests Is Not Enough for Software Engineering Agents,1,1,selected,T1,9.4,2.36,0.71,software;engineering,False,False,,0.0,8.5,9.4
+只改来源上限3到4：AI,3,B,https://arxiv.org/abs/2207.01206,WebShop: Towards Scalable Real-World Web Interaction with Grounded Language Agents,0,5,selected,T1,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+只改来源上限3到4：AI,3,C,https://www.usenix.org/conference/nsdi24/presentation/duan,"Parcae: Proactive, Liveput-Optimized DNN Training on Preemptible Instances",0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,3,C,https://arxiv.org/abs/2601.09695,How well LLM-based test generation techniques perform with newer LLM versions?,1,2,selected,T1,8.8,1.99,0.71,llm-based,False,False,,0.0,8.2,8.8
+只改来源上限3到4：AI,3,C,https://arxiv.org/abs/2601.11868,"Terminal-Bench: Benchmarking Agents on Hard, Realistic Tasks in Command Line Interfaces",1,4,selected,T1,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+只改来源上限3到4：AI,3,C,https://arxiv.org/abs/2306.03091,RepoBench: Benchmarking Repository-Level Code Auto-Completion Systems,1,3,selected,T1,8.5,1.48,0.71,,False,False,,0.0,8.5,8.5
+只改来源上限3到4：AI,3,C,https://www.usenix.org/conference/nsdi24/presentation/matam,QuickUpdate: a Real-Time Personalization System for Large-Scale Recommendation Models,0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,3,C,https://arxiv.org/abs/2401.13178,AgentBoard: An Analytical Evaluation Board of Multi-turn LLM Agents,0,,selected,T2,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+只改来源上限3到4：AI,3,C,https://arxiv.org/abs/2609.04167,SWE-Gate: Passing Functional Tests Is Not Enough for Software Engineering Agents,1,1,selected,T1,9.4,2.36,0.71,software;engineering,False,False,,0.0,8.5,9.4
+只改来源上限3到4：AI,3,C,https://arxiv.org/abs/2207.01206,WebShop: Towards Scalable Real-World Web Interaction with Grounded Language Agents,0,5,selected,T1,7.2,0.22,0.71,,False,False,,0.0,7.2,7.2
+只改来源上限3到4：AI,4,A,https://www.usenix.org/conference/nsdi25/presentation/zhong,Optimizing RLHF Training for Large Language Models with Stage Fusion,0,7,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,4,A,https://www.usenix.org/conference/nsdi25/presentation/yao,Holmes: Localizing Irregularities in LLM Training with Mega-scale GPU Clusters,0,6,selected,T1,6.6,0.22,0.42,,False,False,,0.0,6.6,6.6
+只改来源上限3到4：AI,4,A,https://arxiv.org/abs/2310.11248,CrossCodeEval: A Diverse and Multilingual Benchmark for Cross-File Code Completion,1,,selected,T2,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,4,A,https://arxiv.org/abs/2311.16502,MMMU: A Massive Multi-discipline Multimodal Understanding and Reasoning Benchmark for Expert AGI,0,4,selected,T1,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,4,A,https://arxiv.org/abs/2410.20285,SWE-Search: Enhancing Software Agents with Monte Carlo Tree Search and Iterative Refinement,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,4,A,https://arxiv.org/abs/2304.11477,LLM+P: Empowering Large Language Models with Optimal Planning Proficiency,0,5,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+只改来源上限3到4：AI,4,A,https://arxiv.org/abs/2609.38335,E2E-SWE: Benchmarking LLMs on Building Working Codebases from Scratch,1,1,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+只改来源上限3到4：AI,4,A,https://arxiv.org/abs/2608.09072,"A Unified Issue Resolution Benchmark for Requirement Clarification, Planning, and Code Generation for Coding Agents",1,2,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+只改来源上限3到4：AI,4,B,https://www.usenix.org/conference/nsdi25/presentation/zhong,Optimizing RLHF Training for Large Language Models with Stage Fusion,0,7,selected,T1,6.3,0.16,0.42,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,4,B,https://www.usenix.org/conference/nsdi25/presentation/yao,Holmes: Localizing Irregularities in LLM Training with Mega-scale GPU Clusters,0,6,selected,T1,6.5,0.16,0.42,,False,False,,0.0,6.5,6.5
+只改来源上限3到4：AI,4,B,https://arxiv.org/abs/2310.11248,CrossCodeEval: A Diverse and Multilingual Benchmark for Cross-File Code Completion,1,,selected,T2,7.2,0.16,0.71,,False,False,,0.0,7.2,7.2
+只改来源上限3到4：AI,4,B,https://arxiv.org/abs/2311.16502,MMMU: A Massive Multi-discipline Multimodal Understanding and Reasoning Benchmark for Expert AGI,0,4,selected,T1,7.2,0.16,0.71,,False,False,,0.0,7.2,7.2
+只改来源上限3到4：AI,4,B,https://arxiv.org/abs/2410.20285,SWE-Search: Enhancing Software Agents with Monte Carlo Tree Search and Iterative Refinement,1,1,selected,T1,9.6,2.81,0.71,software;agent,False,False,,0.0,8.3,9.6
+只改来源上限3到4：AI,4,B,https://arxiv.org/abs/2304.11477,LLM+P: Empowering Large Language Models with Optimal Planning Proficiency,0,5,selected,T1,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,4,B,https://arxiv.org/abs/2609.38335,E2E-SWE: Benchmarking LLMs on Building Working Codebases from Scratch,1,2,selected,T1,8.5,1.52,0.71,,False,False,,0.0,8.5,8.5
+只改来源上限3到4：AI,4,B,https://arxiv.org/abs/2608.09072,"A Unified Issue Resolution Benchmark for Requirement Clarification, Planning, and Code Generation for Coding Agents",1,3,selected,T1,8.5,1.52,0.71,,False,False,,0.0,8.5,8.5
+只改来源上限3到4：AI,4,C,https://www.usenix.org/conference/nsdi25/presentation/zhong,Optimizing RLHF Training for Large Language Models with Stage Fusion,0,7,selected,T1,6.3,0.16,0.42,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,4,C,https://www.usenix.org/conference/nsdi25/presentation/yao,Holmes: Localizing Irregularities in LLM Training with Mega-scale GPU Clusters,0,6,selected,T1,6.5,0.16,0.42,,False,False,,0.0,6.5,6.5
+只改来源上限3到4：AI,4,C,https://arxiv.org/abs/2310.11248,CrossCodeEval: A Diverse and Multilingual Benchmark for Cross-File Code Completion,1,,selected,T2,7.2,0.16,0.71,,False,False,,0.0,7.2,7.2
+只改来源上限3到4：AI,4,C,https://arxiv.org/abs/2311.16502,MMMU: A Massive Multi-discipline Multimodal Understanding and Reasoning Benchmark for Expert AGI,0,4,selected,T1,7.2,0.16,0.71,,False,False,,0.0,7.2,7.2
+只改来源上限3到4：AI,4,C,https://arxiv.org/abs/2410.20285,SWE-Search: Enhancing Software Agents with Monte Carlo Tree Search and Iterative Refinement,1,1,selected,T1,9.6,2.81,0.71,software;agent,False,False,,0.0,8.3,9.6
+只改来源上限3到4：AI,4,C,https://arxiv.org/abs/2304.11477,LLM+P: Empowering Large Language Models with Optimal Planning Proficiency,0,5,selected,T1,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,4,C,https://arxiv.org/abs/2609.38335,E2E-SWE: Benchmarking LLMs on Building Working Codebases from Scratch,1,2,selected,T1,8.5,1.52,0.71,,False,False,,0.0,8.5,8.5
+只改来源上限3到4：AI,4,C,https://arxiv.org/abs/2608.09072,"A Unified Issue Resolution Benchmark for Requirement Clarification, Planning, and Code Generation for Coding Agents",1,3,selected,T1,8.5,1.52,0.71,,False,False,,0.0,8.5,8.5
+只改来源上限3到4：AI,5,A,https://arxiv.org/abs/2505.23419,SWE-bench Goes Live!,1,1,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+只改来源上限3到4：AI,5,A,https://arxiv.org/abs/2504.07164,R2E-Gym: Procedural Environments and Hybrid Verifiers for Scaling Open-Weights SWE Agents,1,4,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,5,A,https://arxiv.org/abs/2305.14325,Improving Factuality and Reasoning in Language Models through Multiagent Debate,0,5,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+只改来源上限3到4：AI,5,A,https://www.usenix.org/conference/nsdi24/presentation/hu,Characterization of Large Language Model Development in the Datacenter,0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,5,A,https://arxiv.org/abs/2404.05427,AutoCodeRover: Autonomous Program Improvement,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,5,A,https://www.usenix.org/conference/nsdi24/presentation/zu,Resiliency at Scale: Managing Google’s TPUv4 Machine Learning Supercomputer,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,5,A,https://arxiv.org/abs/2606.07297,SWE-Explore: Benchmarking How Coding Agents Explore Repositories,1,2,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+只改来源上限3到4：AI,5,A,https://www.usenix.org/conference/nsdi24/presentation/zeng,Accelerating Neural Recommendation Training with Embedding Scheduling,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,5,B,https://arxiv.org/abs/2505.23419,SWE-bench Goes Live!,1,2,selected,T1,8.5,1.53,0.71,,False,False,,0.0,8.5,8.5
+只改来源上限3到4：AI,5,B,https://arxiv.org/abs/2504.07164,R2E-Gym: Procedural Environments and Hybrid Verifiers for Scaling Open-Weights SWE Agents,1,4,selected,T1,8.3,1.53,0.71,,False,False,,0.0,8.3,8.3
+只改来源上限3到4：AI,5,B,https://arxiv.org/abs/2305.14325,Improving Factuality and Reasoning in Language Models through Multiagent Debate,0,5,selected,T1,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,5,B,https://www.usenix.org/conference/nsdi24/presentation/hu,Characterization of Large Language Model Development in the Datacenter,0,7,selected,T1,6.2,0.16,0.36,,False,False,,0.0,6.2,6.2
+只改来源上限3到4：AI,5,B,https://arxiv.org/abs/2404.05427,AutoCodeRover: Autonomous Program Improvement,1,3,selected,T1,8.3,1.53,0.71,,False,False,,0.0,8.3,8.3
+只改来源上限3到4：AI,5,B,https://www.usenix.org/conference/nsdi24/presentation/zu,Resiliency at Scale: Managing Google’s TPUv4 Machine Learning Supercomputer,0,6,selected,T1,6.2,0.16,0.36,,False,False,,0.0,6.2,6.2
+只改来源上限3到4：AI,5,B,https://arxiv.org/abs/2606.07297,SWE-Explore: Benchmarking How Coding Agents Explore Repositories,1,1,selected,T1,9.6,2.62,0.71,agent,False,False,,0.0,8.5,9.6
+只改来源上限3到4：AI,5,B,https://www.usenix.org/conference/nsdi24/presentation/zeng,Accelerating Neural Recommendation Training with Embedding Scheduling,0,,selected,T2,6.2,0.16,0.36,,False,False,,0.0,6.2,6.2
+只改来源上限3到4：AI,5,C,https://arxiv.org/abs/2505.23419,SWE-bench Goes Live!,1,2,selected,T1,9.1,1.53,0.71,,False,False,,0.0,9.1,9.1
+只改来源上限3到4：AI,5,C,https://arxiv.org/abs/2504.07164,R2E-Gym: Procedural Environments and Hybrid Verifiers for Scaling Open-Weights SWE Agents,1,4,selected,T1,8.8,1.53,0.71,,False,False,,0.0,8.8,8.8
+只改来源上限3到4：AI,5,C,https://arxiv.org/abs/2305.14325,Improving Factuality and Reasoning in Language Models through Multiagent Debate,0,5,selected,T1,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,5,C,https://www.usenix.org/conference/nsdi24/presentation/hu,Characterization of Large Language Model Development in the Datacenter,0,7,selected,T1,6.1,0.16,0.36,,False,False,,0.0,6.1,6.1
+只改来源上限3到4：AI,5,C,https://arxiv.org/abs/2404.05427,AutoCodeRover: Autonomous Program Improvement,1,3,selected,T1,8.8,1.53,0.71,,False,False,,0.0,8.8,8.8
+只改来源上限3到4：AI,5,C,https://www.usenix.org/conference/nsdi24/presentation/zu,Resiliency at Scale: Managing Google’s TPUv4 Machine Learning Supercomputer,0,6,selected,T1,6.1,0.16,0.36,,False,False,,0.0,6.1,6.1
+只改来源上限3到4：AI,5,C,https://arxiv.org/abs/2606.07297,SWE-Explore: Benchmarking How Coding Agents Explore Repositories,1,1,selected,T1,9.9,2.62,0.71,agent,False,False,,0.0,9.1,9.9
+只改来源上限3到4：AI,5,C,https://www.usenix.org/conference/nsdi24/presentation/zeng,Accelerating Neural Recommendation Training with Embedding Scheduling,0,,selected,T2,6.1,0.16,0.36,,False,False,,0.0,6.1,6.1
+只改来源上限3到4：AI,6,A,https://arxiv.org/abs/2307.16789,ToolLLM: Facilitating Large Language Models to Master 16000+ Real-world APIs,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+只改来源上限3到4：AI,6,A,https://arxiv.org/abs/2412.01769,Commit0: Library Generation from Scratch,1,4,selected,T1,6.9,0.22,0.36,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,6,A,https://arxiv.org/abs/2103.03874,Measuring Mathematical Problem Solving With the MATH Dataset,0,,selected,T2,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+只改来源上限3到4：AI,6,A,https://www.usenix.org/conference/nsdi25/presentation/deng,Minder: Faulty Machine Detection for Large-scale Distributed Model Training,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只改来源上限3到4：AI,6,A,https://arxiv.org/abs/2403.16218,CoverUp: Effective High Coverage Test Generation for Python,1,3,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,6,A,https://arxiv.org/abs/2410.00752,TestGenEval: A Real World Unit Test Generation and Test Completion Benchmark,1,1,selected,T1,8.1,1.4,0.36,,False,False,,0.0,8.1,8.1
+只改来源上限3到4：AI,6,A,https://arxiv.org/abs/2410.03859,SWE-bench Multimodal: Do AI Systems Generalize to Visual Software Domains?,1,2,selected,T1,7.8,1.4,0.36,,False,False,,0.0,7.8,7.8
+只改来源上限3到4：AI,6,A,https://arxiv.org/abs/2306.06070,Mind2Web: Towards a Generalist Agent for the Web,0,5,selected,T1,6.6,0.22,0.36,,False,False,,0.0,6.6,6.6
+只改来源上限3到4：AI,6,B,https://arxiv.org/abs/2307.16789,ToolLLM: Facilitating Large Language Models to Master 16000+ Real-world APIs,0,,selected,T2,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,6,B,https://arxiv.org/abs/2412.01769,Commit0: Library Generation from Scratch,1,4,selected,T1,7.2,0.16,0.71,,False,False,,0.0,7.2,7.2
+只改来源上限3到4：AI,6,B,https://arxiv.org/abs/2103.03874,Measuring Mathematical Problem Solving With the MATH Dataset,0,,selected,T2,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,6,B,https://www.usenix.org/conference/nsdi25/presentation/deng,Minder: Faulty Machine Detection for Large-scale Distributed Model Training,0,6,selected,T1,6.2,0.16,0.36,,False,False,,0.0,6.2,6.2
+只改来源上限3到4：AI,6,B,https://arxiv.org/abs/2403.16218,CoverUp: Effective High Coverage Test Generation for Python,1,3,selected,T1,8.3,1.57,0.71,,False,False,,0.0,8.3,8.3
+只改来源上限3到4：AI,6,B,https://arxiv.org/abs/2410.00752,TestGenEval: A Real World Unit Test Generation and Test Completion Benchmark,1,2,selected,T1,8.6,1.57,0.71,,False,False,,0.0,8.6,8.6
+只改来源上限3到4：AI,6,B,https://arxiv.org/abs/2410.03859,SWE-bench Multimodal: Do AI Systems Generalize to Visual Software Domains?,1,1,selected,T1,9.3,2.54,0.71,ai;software,False,False,,0.0,8.3,9.3
+只改来源上限3到4：AI,6,B,https://arxiv.org/abs/2306.06070,Mind2Web: Towards a Generalist Agent for the Web,0,5,selected,T1,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,6,C,https://arxiv.org/abs/2307.16789,ToolLLM: Facilitating Large Language Models to Master 16000+ Real-world APIs,0,,selected,T2,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,6,C,https://arxiv.org/abs/2412.01769,Commit0: Library Generation from Scratch,1,4,selected,T1,7.2,0.16,0.71,,False,False,,0.0,7.2,7.2
+只改来源上限3到4：AI,6,C,https://arxiv.org/abs/2103.03874,Measuring Mathematical Problem Solving With the MATH Dataset,0,,selected,T2,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+只改来源上限3到4：AI,6,C,https://www.usenix.org/conference/nsdi25/presentation/deng,Minder: Faulty Machine Detection for Large-scale Distributed Model Training,0,6,selected,T1,6.1,0.16,0.36,,False,False,,0.0,6.1,6.1
+只改来源上限3到4：AI,6,C,https://arxiv.org/abs/2403.16218,CoverUp: Effective High Coverage Test Generation for Python,1,3,selected,T1,8.8,1.57,0.71,,False,False,,0.0,8.8,8.8
+只改来源上限3到4：AI,6,C,https://arxiv.org/abs/2410.00752,TestGenEval: A Real World Unit Test Generation and Test Completion Benchmark,1,2,selected,T1,9.1,1.57,0.71,,False,False,,0.0,9.1,9.1
+只改来源上限3到4：AI,6,C,https://arxiv.org/abs/2410.03859,SWE-bench Multimodal: Do AI Systems Generalize to Visual Software Domains?,1,1,selected,T1,9.8,2.54,0.71,ai;software,False,False,,0.0,8.8,9.8
+只改来源上限3到4：AI,6,C,https://arxiv.org/abs/2306.06070,Mind2Web: Towards a Generalist Agent for the Web,0,5,selected,T1,6.9,0.16,0.71,,False,False,,0.0,6.9,6.9
+只移除network词权重：网络,1,A,https://www.usenix.org/conference/nsdi25/presentation/agarwal,Mowgli: Passively Learned Rate Control for Real-Time Video,0,6,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,1,A,https://www.usenix.org/conference/nsdi24/presentation/zhang-zili-pipelining,Fast Vector Query Processing for Large Datasets Beyond GPU Memory with Reordered Pipelining,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,1,A,https://www.usenix.org/conference/nsdi24/presentation/feng-yong,Empower Programmable Pipeline for Advanced Stateful Packet Processing,1,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,1,A,https://www.usenix.org/conference/nsdi24/presentation/wong,MadEye: Boosting Live Video Analytics Accuracy with Adaptive Camera Configurations,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,1,A,https://www.usenix.org/conference/nsdi24/presentation/addanki-credence,Credence: Augmenting Datacenter Switch Buffer Sharing with ML Predictions,1,1,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,1,A,https://www.usenix.org/conference/nsdi24/presentation/chen-bo,LiFteR: Unleash Learned Codecs in Video Streaming with Loose Frame Referencing,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,1,A,https://www.usenix.org/conference/nsdi24/presentation/zhang-yiran,Revisiting Congestion Control for Lossless Ethernet,1,3,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,1,A,https://www.usenix.org/conference/nsdi25/presentation/prasopoulos,"SIRD: A Sender-Informed, Receiver-Driven Datacenter Transport Protocol",1,2,selected,T1,7.5,1.4,0.42,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,1,B,https://www.usenix.org/conference/nsdi25/presentation/agarwal,Mowgli: Passively Learned Rate Control for Real-Time Video,0,6,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,1,B,https://www.usenix.org/conference/nsdi24/presentation/zhang-zili-pipelining,Fast Vector Query Processing for Large Datasets Beyond GPU Memory with Reordered Pipelining,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,1,B,https://www.usenix.org/conference/nsdi24/presentation/feng-yong,Empower Programmable Pipeline for Advanced Stateful Packet Processing,1,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,1,B,https://www.usenix.org/conference/nsdi24/presentation/wong,MadEye: Boosting Live Video Analytics Accuracy with Adaptive Camera Configurations,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,1,B,https://www.usenix.org/conference/nsdi24/presentation/addanki-credence,Credence: Augmenting Datacenter Switch Buffer Sharing with ML Predictions,1,1,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,1,B,https://www.usenix.org/conference/nsdi24/presentation/chen-bo,LiFteR: Unleash Learned Codecs in Video Streaming with Loose Frame Referencing,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,1,B,https://www.usenix.org/conference/nsdi24/presentation/zhang-yiran,Revisiting Congestion Control for Lossless Ethernet,1,3,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,1,B,https://www.usenix.org/conference/nsdi25/presentation/prasopoulos,"SIRD: A Sender-Informed, Receiver-Driven Datacenter Transport Protocol",1,2,selected,T1,7.5,1.4,0.42,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,1,C,https://www.usenix.org/conference/nsdi25/presentation/agarwal,Mowgli: Passively Learned Rate Control for Real-Time Video,0,6,selected,T1,6.3,0.22,0.42,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,1,C,https://www.usenix.org/conference/nsdi24/presentation/zhang-zili-pipelining,Fast Vector Query Processing for Large Datasets Beyond GPU Memory with Reordered Pipelining,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,1,C,https://www.usenix.org/conference/nsdi24/presentation/feng-yong,Empower Programmable Pipeline for Advanced Stateful Packet Processing,1,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,1,C,https://www.usenix.org/conference/nsdi24/presentation/wong,MadEye: Boosting Live Video Analytics Accuracy with Adaptive Camera Configurations,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,1,C,https://www.usenix.org/conference/nsdi24/presentation/addanki-credence,Credence: Augmenting Datacenter Switch Buffer Sharing with ML Predictions,1,1,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,1,C,https://www.usenix.org/conference/nsdi24/presentation/chen-bo,LiFteR: Unleash Learned Codecs in Video Streaming with Loose Frame Referencing,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,1,C,https://www.usenix.org/conference/nsdi24/presentation/zhang-yiran,Revisiting Congestion Control for Lossless Ethernet,1,3,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,1,C,https://www.usenix.org/conference/nsdi25/presentation/prasopoulos,"SIRD: A Sender-Informed, Receiver-Driven Datacenter Transport Protocol",1,2,selected,T1,7.5,1.4,0.42,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,2,A,https://www.usenix.org/conference/nsdi24/presentation/agarwal-saksham,Harmony: A Congestion-free Datacenter Architecture,1,2,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,2,A,https://www.usenix.org/conference/nsdi25/presentation/ji,MTP: Transport for In-Network Computing,1,1,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,2,A,https://www.usenix.org/conference/nsdi24/presentation/zhang-haoran,MuCache: A General Framework for Caching in Microservice Graphs,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,2,A,https://www.usenix.org/conference/nsdi24/presentation/cheng,GRACE: Loss-Resilient Real-Time Video through Neural Codecs,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,2,A,https://www.usenix.org/conference/nsdi25/presentation/lu,One-Size-Fits-None: Understanding and Enhancing Slow-Fault Tolerance in Modern Distributed Systems,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,2,A,https://www.usenix.org/conference/nsdi24/presentation/zhang-zili-jolteon,Jolteon: Unleashing the Promise of Serverless for Serverless Workflows,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,2,A,https://www.usenix.org/conference/nsdi24/presentation/atre,BBQ: A Fast and Scalable Integer Priority Queue for Hardware Packet Scheduling,1,3,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,2,A,https://www.usenix.org/conference/nsdi25/presentation/zhao-liangyu,Efficient Direct-Connect Topologies for Collective Communications,1,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,2,B,https://www.usenix.org/conference/nsdi24/presentation/agarwal-saksham,Harmony: A Congestion-free Datacenter Architecture,1,2,selected,T1,7.5,1.44,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,2,B,https://www.usenix.org/conference/nsdi25/presentation/ji,MTP: Transport for In-Network Computing,1,1,selected,T1,7.5,1.44,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,2,B,https://www.usenix.org/conference/nsdi24/presentation/zhang-haoran,MuCache: A General Framework for Caching in Microservice Graphs,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,2,B,https://www.usenix.org/conference/nsdi24/presentation/cheng,GRACE: Loss-Resilient Real-Time Video through Neural Codecs,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,2,B,https://www.usenix.org/conference/nsdi25/presentation/lu,One-Size-Fits-None: Understanding and Enhancing Slow-Fault Tolerance in Modern Distributed Systems,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,2,B,https://www.usenix.org/conference/nsdi24/presentation/zhang-zili-jolteon,Jolteon: Unleashing the Promise of Serverless for Serverless Workflows,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,2,B,https://www.usenix.org/conference/nsdi24/presentation/atre,BBQ: A Fast and Scalable Integer Priority Queue for Hardware Packet Scheduling,1,3,selected,T1,7.5,1.44,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,2,B,https://www.usenix.org/conference/nsdi25/presentation/zhao-liangyu,Efficient Direct-Connect Topologies for Collective Communications,1,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,2,C,https://www.usenix.org/conference/nsdi24/presentation/agarwal-saksham,Harmony: A Congestion-free Datacenter Architecture,1,2,selected,T1,7.5,1.44,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,2,C,https://www.usenix.org/conference/nsdi25/presentation/ji,MTP: Transport for In-Network Computing,1,1,selected,T1,7.5,1.44,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,2,C,https://www.usenix.org/conference/nsdi24/presentation/zhang-haoran,MuCache: A General Framework for Caching in Microservice Graphs,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,2,C,https://www.usenix.org/conference/nsdi24/presentation/cheng,GRACE: Loss-Resilient Real-Time Video through Neural Codecs,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,2,C,https://www.usenix.org/conference/nsdi25/presentation/lu,One-Size-Fits-None: Understanding and Enhancing Slow-Fault Tolerance in Modern Distributed Systems,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,2,C,https://www.usenix.org/conference/nsdi24/presentation/zhang-zili-jolteon,Jolteon: Unleashing the Promise of Serverless for Serverless Workflows,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,2,C,https://www.usenix.org/conference/nsdi24/presentation/atre,BBQ: A Fast and Scalable Integer Priority Queue for Hardware Packet Scheduling,1,3,selected,T1,7.5,1.44,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,2,C,https://www.usenix.org/conference/nsdi25/presentation/zhao-liangyu,Efficient Direct-Connect Topologies for Collective Communications,1,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,3,A,https://www.usenix.org/conference/nsdi25/presentation/liu-yadong,Unlocking ECMP Programmability for Precise Traffic Control,1,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,3,A,https://www.usenix.org/conference/nsdi25/presentation/zhao-chenxingyu,White-Boxing RDMA with Packet-Granular Software Control,1,1,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,3,A,https://www.usenix.org/conference/nsdi25/presentation/li-yang,Dissecting and Streamlining the Interactive Loop of Mobile Cloud Gaming,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,3,A,https://www.usenix.org/conference/nsdi25/presentation/ekane,DISC: Backpressure Mitigation In Multi-tier Applications With Distributed Shared Connection,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,3,A,https://www.usenix.org/conference/nsdi25/presentation/chen-zhikang,ClubHeap: A High-Speed and Scalable Priority Queue for Programmable Packet Scheduling,1,2,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,3,A,https://www.usenix.org/conference/nsdi25/presentation/lin-jiaxin,Enabling Portable and High-Performance SmartNIC Programs with Alkali,1,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,3,A,https://www.usenix.org/conference/nsdi24/presentation/jiang-lin,Towards Intelligent Automobile Cockpit via A New Container Architecture,0,3,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,3,A,https://www.usenix.org/conference/nsdi25/presentation/segarra,GRANNY: Granular Management of Compute-Intensive Applications in the Cloud,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,3,B,https://www.usenix.org/conference/nsdi25/presentation/liu-yadong,Unlocking ECMP Programmability for Precise Traffic Control,1,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,3,B,https://www.usenix.org/conference/nsdi25/presentation/zhao-chenxingyu,White-Boxing RDMA with Packet-Granular Software Control,1,1,selected,T1,9.0,2.57,0.71,control,False,False,,0.0,7.9,9.0
+只移除network词权重：网络,3,B,https://www.usenix.org/conference/nsdi25/presentation/li-yang,Dissecting and Streamlining the Interactive Loop of Mobile Cloud Gaming,0,5,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,3,B,https://www.usenix.org/conference/nsdi25/presentation/ekane,DISC: Backpressure Mitigation In Multi-tier Applications With Distributed Shared Connection,0,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,3,B,https://www.usenix.org/conference/nsdi25/presentation/chen-zhikang,ClubHeap: A High-Speed and Scalable Priority Queue for Programmable Packet Scheduling,1,2,selected,T1,7.9,1.46,0.71,,False,False,,0.0,7.9,7.9
+只移除network词权重：网络,3,B,https://www.usenix.org/conference/nsdi25/presentation/lin-jiaxin,Enabling Portable and High-Performance SmartNIC Programs with Alkali,1,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,3,B,https://www.usenix.org/conference/nsdi24/presentation/jiang-lin,Towards Intelligent Automobile Cockpit via A New Container Architecture,0,3,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,3,B,https://www.usenix.org/conference/nsdi25/presentation/segarra,GRANNY: Granular Management of Compute-Intensive Applications in the Cloud,0,4,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,3,C,https://www.usenix.org/conference/nsdi25/presentation/liu-yadong,Unlocking ECMP Programmability for Precise Traffic Control,1,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,3,C,https://www.usenix.org/conference/nsdi25/presentation/zhao-chenxingyu,White-Boxing RDMA with Packet-Granular Software Control,1,1,selected,T1,9.0,2.57,0.71,control,False,False,,0.0,7.9,9.0
+只移除network词权重：网络,3,C,https://www.usenix.org/conference/nsdi25/presentation/li-yang,Dissecting and Streamlining the Interactive Loop of Mobile Cloud Gaming,0,5,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,3,C,https://www.usenix.org/conference/nsdi25/presentation/ekane,DISC: Backpressure Mitigation In Multi-tier Applications With Distributed Shared Connection,0,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,3,C,https://www.usenix.org/conference/nsdi25/presentation/chen-zhikang,ClubHeap: A High-Speed and Scalable Priority Queue for Programmable Packet Scheduling,1,2,selected,T1,7.9,1.46,0.71,,False,False,,0.0,7.9,7.9
+只移除network词权重：网络,3,C,https://www.usenix.org/conference/nsdi25/presentation/lin-jiaxin,Enabling Portable and High-Performance SmartNIC Programs with Alkali,1,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,3,C,https://www.usenix.org/conference/nsdi24/presentation/jiang-lin,Towards Intelligent Automobile Cockpit via A New Container Architecture,0,3,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,3,C,https://www.usenix.org/conference/nsdi25/presentation/segarra,GRANNY: Granular Management of Compute-Intensive Applications in the Cloud,0,4,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,4,A,https://www.usenix.org/conference/nsdi25/presentation/an,Tooth: Toward Optimal Balance of Video QoE and Redundancy Cost by Fine-Grained FEC in Cloud Gaming Streaming,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,4,A,https://www.usenix.org/conference/nsdi24/presentation/dhamija,A large-scale deployment of DCTCP,1,2,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,4,A,https://www.usenix.org/conference/nsdi24/presentation/khashab,Multitenant In-Network Acceleration with SwitchVM,1,3,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,4,A,https://www.usenix.org/conference/nsdi25/presentation/wang-weijun,Region-based Content Enhancement for Efﬁcient Video Analytics at the Edge,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,4,A,https://www.usenix.org/conference/nsdi25/presentation/liu-kexin,Pyrrha: Congestion-Root-Based Flow Control to Eliminate Head-of-Line Blocking in Datacenter,1,4,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,4,A,https://www.usenix.org/conference/nsdi24/presentation/sivaraman,Gemino: Practical and Robust Neural Compression for Video Conferencing,0,7,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,4,A,https://www.usenix.org/conference/nsdi25/presentation/du,PRED: Performance-oriented Random Early Detection for Consistently Stable Performance in Datacenters,1,1,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,4,A,https://www.usenix.org/conference/nsdi25/presentation/cao,Making Serverless Pay-For-Use a Reality with Leopard,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,4,B,https://www.usenix.org/conference/nsdi25/presentation/an,Tooth: Toward Optimal Balance of Video QoE and Redundancy Cost by Fine-Grained FEC in Cloud Gaming Streaming,0,,selected,T2,6.6,0.2,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,4,B,https://www.usenix.org/conference/nsdi24/presentation/dhamija,A large-scale deployment of DCTCP,1,3,selected,T1,7.9,1.46,0.71,,False,False,,0.0,7.9,7.9
+只移除network词权重：网络,4,B,https://www.usenix.org/conference/nsdi24/presentation/khashab,Multitenant In-Network Acceleration with SwitchVM,1,4,selected,T1,7.9,1.46,0.71,,False,False,,0.0,7.9,7.9
+只移除network词权重：网络,4,B,https://www.usenix.org/conference/nsdi25/presentation/wang-weijun,Region-based Content Enhancement for Efﬁcient Video Analytics at the Edge,0,5,selected,T1,6.6,0.2,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,4,B,https://www.usenix.org/conference/nsdi25/presentation/liu-kexin,Pyrrha: Congestion-Root-Based Flow Control to Eliminate Head-of-Line Blocking in Datacenter,1,1,selected,T1,8.9,2.54,0.71,control,False,False,,0.0,7.9,8.9
+只移除network词权重：网络,4,B,https://www.usenix.org/conference/nsdi24/presentation/sivaraman,Gemino: Practical and Robust Neural Compression for Video Conferencing,0,7,selected,T1,6.6,0.2,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,4,B,https://www.usenix.org/conference/nsdi25/presentation/du,PRED: Performance-oriented Random Early Detection for Consistently Stable Performance in Datacenters,1,2,selected,T1,7.9,1.46,0.71,,False,False,,0.0,7.9,7.9
+只移除network词权重：网络,4,B,https://www.usenix.org/conference/nsdi25/presentation/cao,Making Serverless Pay-For-Use a Reality with Leopard,0,6,selected,T1,6.6,0.2,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,4,C,https://www.usenix.org/conference/nsdi25/presentation/an,Tooth: Toward Optimal Balance of Video QoE and Redundancy Cost by Fine-Grained FEC in Cloud Gaming Streaming,0,,selected,T2,6.6,0.2,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,4,C,https://www.usenix.org/conference/nsdi24/presentation/dhamija,A large-scale deployment of DCTCP,1,3,selected,T1,8.1,1.46,0.71,,False,False,,0.0,8.1,8.1
+只移除network词权重：网络,4,C,https://www.usenix.org/conference/nsdi24/presentation/khashab,Multitenant In-Network Acceleration with SwitchVM,1,4,selected,T1,8.1,1.46,0.71,,False,False,,0.0,8.1,8.1
+只移除network词权重：网络,4,C,https://www.usenix.org/conference/nsdi25/presentation/wang-weijun,Region-based Content Enhancement for Efﬁcient Video Analytics at the Edge,0,5,selected,T1,6.6,0.2,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,4,C,https://www.usenix.org/conference/nsdi25/presentation/liu-kexin,Pyrrha: Congestion-Root-Based Flow Control to Eliminate Head-of-Line Blocking in Datacenter,1,1,selected,T1,9.1,2.54,0.71,control,False,False,,0.0,8.1,9.1
+只移除network词权重：网络,4,C,https://www.usenix.org/conference/nsdi24/presentation/sivaraman,Gemino: Practical and Robust Neural Compression for Video Conferencing,0,7,selected,T1,6.6,0.2,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,4,C,https://www.usenix.org/conference/nsdi25/presentation/du,PRED: Performance-oriented Random Early Detection for Consistently Stable Performance in Datacenters,1,2,selected,T1,8.1,1.46,0.71,,False,False,,0.0,8.1,8.1
+只移除network词权重：网络,4,C,https://www.usenix.org/conference/nsdi25/presentation/cao,Making Serverless Pay-For-Use a Reality with Leopard,0,6,selected,T1,6.6,0.2,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,5,A,https://www.usenix.org/conference/nsdi24/presentation/tashtarian,ARTEMIS: Adaptive Bitrate Ladder Optimization for Live Video Streaming,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,5,A,https://www.usenix.org/conference/nsdi24/presentation/yan,Brain-on-Switch: Towards Advanced Intelligent Network Data Plane via NN-Driven Traffic Analysis at Line-Speed,1,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,5,A,https://www.usenix.org/conference/nsdi24/presentation/zhang-jiaxing,TECC: Towards Efficient QUIC Tunneling via Collaborative Transmission Control,0,2,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,5,A,https://www.usenix.org/conference/nsdi25/presentation/zhang-delong,On Temporal Verification of Stateful P4 Programs,1,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,5,A,https://www.usenix.org/conference/nsdi24/presentation/balasingam,Application-Level Service Assurance with 5G RAN Slicing,0,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,5,A,https://www.usenix.org/conference/nsdi24/presentation/yassini,Horus: Granular In-Network Task Scheduler for Cloud Datacenters,1,1,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,5,A,https://www.usenix.org/conference/nsdi24/presentation/liu-lixin,Democratizing Direct-to-Cell Low Earth Orbit Satellite Networks,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,5,A,https://www.usenix.org/conference/nsdi24/presentation/gao-peixuan,Sifter: An Inversion-Free and Large-Capacity Programmable Packet Scheduler,1,3,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,5,B,https://www.usenix.org/conference/nsdi24/presentation/tashtarian,ARTEMIS: Adaptive Bitrate Ladder Optimization for Live Video Streaming,0,4,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,5,B,https://www.usenix.org/conference/nsdi24/presentation/yan,Brain-on-Switch: Towards Advanced Intelligent Network Data Plane via NN-Driven Traffic Analysis at Line-Speed,1,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,5,B,https://www.usenix.org/conference/nsdi24/presentation/zhang-jiaxing,TECC: Towards Efficient QUIC Tunneling via Collaborative Transmission Control,0,2,selected,T1,7.9,1.45,0.71,,False,False,,0.0,7.9,7.9
+只移除network词权重：网络,5,B,https://www.usenix.org/conference/nsdi25/presentation/zhang-delong,On Temporal Verification of Stateful P4 Programs,1,,selected,T2,7.1,0.73,0.71,stateful,False,False,,0.0,6.6,7.1
+只移除network词权重：网络,5,B,https://www.usenix.org/conference/nsdi24/presentation/balasingam,Application-Level Service Assurance with 5G RAN Slicing,0,5,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,5,B,https://www.usenix.org/conference/nsdi24/presentation/yassini,Horus: Granular In-Network Task Scheduler for Cloud Datacenters,1,1,selected,T1,7.9,1.45,0.71,,False,False,,0.0,7.9,7.9
+只移除network词权重：网络,5,B,https://www.usenix.org/conference/nsdi24/presentation/liu-lixin,Democratizing Direct-to-Cell Low Earth Orbit Satellite Networks,0,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,5,B,https://www.usenix.org/conference/nsdi24/presentation/gao-peixuan,Sifter: An Inversion-Free and Large-Capacity Programmable Packet Scheduler,1,3,selected,T1,7.9,1.45,0.71,,False,False,,0.0,7.9,7.9
+只移除network词权重：网络,5,C,https://www.usenix.org/conference/nsdi24/presentation/tashtarian,ARTEMIS: Adaptive Bitrate Ladder Optimization for Live Video Streaming,0,4,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,5,C,https://www.usenix.org/conference/nsdi24/presentation/yan,Brain-on-Switch: Towards Advanced Intelligent Network Data Plane via NN-Driven Traffic Analysis at Line-Speed,1,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,5,C,https://www.usenix.org/conference/nsdi24/presentation/zhang-jiaxing,TECC: Towards Efficient QUIC Tunneling via Collaborative Transmission Control,0,2,selected,T1,8.0,1.45,0.71,,False,False,,0.0,8.0,8.0
+只移除network词权重：网络,5,C,https://www.usenix.org/conference/nsdi25/presentation/zhang-delong,On Temporal Verification of Stateful P4 Programs,1,,selected,T2,7.1,0.73,0.71,stateful,False,False,,0.0,6.6,7.1
+只移除network词权重：网络,5,C,https://www.usenix.org/conference/nsdi24/presentation/balasingam,Application-Level Service Assurance with 5G RAN Slicing,0,5,selected,T1,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,5,C,https://www.usenix.org/conference/nsdi24/presentation/yassini,Horus: Granular In-Network Task Scheduler for Cloud Datacenters,1,1,selected,T1,8.0,1.45,0.71,,False,False,,0.0,8.0,8.0
+只移除network词权重：网络,5,C,https://www.usenix.org/conference/nsdi24/presentation/liu-lixin,Democratizing Direct-to-Cell Low Earth Orbit Satellite Networks,0,,selected,T2,6.6,0.22,0.71,,False,False,,0.0,6.6,6.6
+只移除network词权重：网络,5,C,https://www.usenix.org/conference/nsdi24/presentation/gao-peixuan,Sifter: An Inversion-Free and Large-Capacity Programmable Packet Scheduler,1,3,selected,T1,8.0,1.45,0.71,,False,False,,0.0,8.0,8.0
+只移除network词权重：网络,6,A,https://www.usenix.org/conference/nsdi25/presentation/xing,Rajomon: Decentralized and Coordinated Overload Control for Latency-Sensitive Microservices,0,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,6,A,https://www.usenix.org/conference/nsdi25/presentation/xu-qiongwen,State-Compute Replication: Parallelizing High-Speed Stateful Packet Processing,1,5,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,6,A,https://www.usenix.org/conference/nsdi24/presentation/chen-shawn,Precise Data Center Traffic Engineering with Constrained Hardware Resources,1,1,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,6,A,https://www.usenix.org/conference/nsdi25/presentation/garg,Large Network UWB Localization: Algorithms and Implementation,0,6,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,6,A,https://www.usenix.org/conference/nsdi24/presentation/addanki-reverie,Reverie: Low Pass Filter-Based Switch Buffer Sharing for Datacenters with RDMA and TCP Traffic,1,2,selected,T1,7.5,1.4,0.36,,False,False,,0.0,7.5,7.5
+只移除network词权重：网络,6,A,https://www.usenix.org/conference/nsdi25/presentation/chang,Scaling IP Lookup to Large Databases using the CRAM Lens,1,,selected,T2,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,6,A,https://www.usenix.org/conference/nsdi25/presentation/howard,Smart Casual Verification of the Confidential Consortium Framework,0,3,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,6,A,https://www.usenix.org/conference/nsdi25/presentation/sentosa,CellReplay: Towards accurate record-and-replay for cellular networks,0,4,selected,T1,6.3,0.22,0.36,,False,False,,0.0,6.3,6.3
+只移除network词权重：网络,6,B,https://www.usenix.org/conference/nsdi25/presentation/xing,Rajomon: Decentralized and Coordinated Overload Control for Latency-Sensitive Microservices,0,,selected,T2,6.7,0.25,0.71,,False,False,,0.0,6.7,6.7
+只移除network词权重：网络,6,B,https://www.usenix.org/conference/nsdi25/presentation/xu-qiongwen,State-Compute Replication: Parallelizing High-Speed Stateful Packet Processing,1,3,selected,T1,7.2,0.74,0.71,stateful,False,False,,0.0,6.7,7.2
+只移除network词权重：网络,6,B,https://www.usenix.org/conference/nsdi24/presentation/chen-shawn,Precise Data Center Traffic Engineering with Constrained Hardware Resources,1,1,selected,T1,7.9,1.45,0.71,,False,False,,0.0,7.9,7.9
+只移除network词权重：网络,6,B,https://www.usenix.org/conference/nsdi25/presentation/garg,Large Network UWB Localization: Algorithms and Implementation,0,6,selected,T1,6.7,0.25,0.71,,False,False,,0.0,6.7,6.7
+只移除network词权重：网络,6,B,https://www.usenix.org/conference/nsdi24/presentation/addanki-reverie,Reverie: Low Pass Filter-Based Switch Buffer Sharing for Datacenters with RDMA and TCP Traffic,1,2,selected,T1,7.9,1.45,0.71,,False,False,,0.0,7.9,7.9
+只移除network词权重：网络,6,B,https://www.usenix.org/conference/nsdi25/presentation/chang,Scaling IP Lookup to Large Databases using the CRAM Lens,1,,selected,T2,6.7,0.25,0.71,,False,False,,0.0,6.7,6.7
+只移除network词权重：网络,6,B,https://www.usenix.org/conference/nsdi25/presentation/howard,Smart Casual Verification of the Confidential Consortium Framework,0,4,selected,T1,6.7,0.25,0.71,,False,False,,0.0,6.7,6.7
+只移除network词权重：网络,6,B,https://www.usenix.org/conference/nsdi25/presentation/sentosa,CellReplay: Towards accurate record-and-replay for cellular networks,0,5,selected,T1,6.7,0.25,0.71,,False,False,,0.0,6.7,6.7
+只移除network词权重：网络,6,C,https://www.usenix.org/conference/nsdi25/presentation/xing,Rajomon: Decentralized and Coordinated Overload Control for Latency-Sensitive Microservices,0,,selected,T2,6.8,0.25,0.71,,False,False,,0.0,6.8,6.8
+只移除network词权重：网络,6,C,https://www.usenix.org/conference/nsdi25/presentation/xu-qiongwen,State-Compute Replication: Parallelizing High-Speed Stateful Packet Processing,1,3,selected,T1,7.2,0.74,0.71,stateful,False,False,,0.0,6.8,7.2
+只移除network词权重：网络,6,C,https://www.usenix.org/conference/nsdi24/presentation/chen-shawn,Precise Data Center Traffic Engineering with Constrained Hardware Resources,1,1,selected,T1,8.1,1.45,0.71,,False,False,,0.0,8.1,8.1
+只移除network词权重：网络,6,C,https://www.usenix.org/conference/nsdi25/presentation/garg,Large Network UWB Localization: Algorithms and Implementation,0,6,selected,T1,6.8,0.25,0.71,,False,False,,0.0,6.8,6.8
+只移除network词权重：网络,6,C,https://www.usenix.org/conference/nsdi24/presentation/addanki-reverie,Reverie: Low Pass Filter-Based Switch Buffer Sharing for Datacenters with RDMA and TCP Traffic,1,2,selected,T1,8.1,1.45,0.71,,False,False,,0.0,8.1,8.1
+只移除network词权重：网络,6,C,https://www.usenix.org/conference/nsdi25/presentation/chang,Scaling IP Lookup to Large Databases using the CRAM Lens,1,,selected,T2,6.8,0.25,0.71,,False,False,,0.0,6.8,6.8
+只移除network词权重：网络,6,C,https://www.usenix.org/conference/nsdi25/presentation/howard,Smart Casual Verification of the Confidential Consortium Framework,0,4,selected,T1,6.8,0.25,0.71,,False,False,,0.0,6.8,6.8
+只移除network词权重：网络,6,C,https://www.usenix.org/conference/nsdi25/presentation/sentosa,CellReplay: Towards accurate record-and-replay for cellular networks,0,5,selected,T1,6.8,0.25,0.71,,False,False,,0.0,6.8,6.8

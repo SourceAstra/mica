@@ -355,21 +355,6 @@ export function DomainPolicySettings({ active, domains, section: promptsTab, onS
                   }
                 />
               </label>
-              <label>
-                每日简报单源上限条数（1–15）
-                <input
-                  type="number"
-                  min={1}
-                  max={15}
-                  value={domainPolicy.max_per_source_in_briefing}
-                  onChange={(e) =>
-                    setDomainPolicy({
-                      ...domainPolicy,
-                      max_per_source_in_briefing: Number(e.target.value) || 3,
-                    })
-                  }
-                />
-              </label>
             </div>
 
             </div>

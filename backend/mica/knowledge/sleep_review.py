@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import logging
@@ -18,6 +19,7 @@ from .discovery_lineage import approved_search_scope, profile_query, query_versi
 from .discovery_preferences import assess_candidate
 from .intelligence import LEGACY_TASTE_FILTER_SQL
 from .profile import ProfileStore
+from .reading_reports import CLAIM_VERIFICATION_VERSION
 from .settings import SettingsStore, estimate_text_tokens
 from .source_excerpt import EVIDENCE_CONDITIONS, SCREENING_CRITERIA, evidence_conditions, grounded_criterion_matches, source_ranking_quotes
 from .source_recommendations import parse_json_block
@@ -30,6 +32,7 @@ LOGGER = logging.getLogger(__name__)
 VOTES = ("high_value", "useful", "too_shallow", "known", "irrelevant")
 DEFAULT_SLEEP_INPUT_TOKENS = SettingsStore.DEFAULT_APP_CONFIGS["sleep"]["max_input_tokens"]
 _MAX_ITEM_ATTEMPTS = 5
+_LEGACY_MISSED_SEND_MIGRATION = "v1_backfill_zero_call_reviewed"
 _RETRYABLE_REVIEWS = ("model_interrupted", "invalid_model_review")
 _LEASE_TIMEOUT = timedelta(minutes=20)
 _PROMPT = (
@@ -42,7 +45,7 @@ _PROMPT = (
     "只有共同证据时，可以提出软偏好，不能把共同特征归因为用户点赞的原因。"
     "太浅只提供证据深度信号，已知只影响熟悉度。准则应适用于新材料，不记住原论文的作者、方法名或数字。"
     '只返回 {"rules":[{"scope_id":1,"criterion":"quantitative_comparison",'
-    '"conditions":["comparison_target"],"evidence_ids":["E1","E2"]}]}。'
+    '"conditions":["comparison_target"],"evidence_ids":["E1","E2"]}]}（多条引文时可引用如 "E1.1"）。'
     '证据不足或准则已覆盖时返回 {"rules":[]}。'
 )
 _POSITIVE_VOTES = frozenset({"high_value", "useful"})
@@ -94,15 +97,190 @@ def _review_receipt(item: dict[str, Any]) -> dict[str, Any]:
     return {"feedback_id": item["id"], "value": level, "deeper": vote == "too_shallow"}
 
 
+def _review_evidences(*excerpts: str) -> list[str]:
+    unique: dict[str, str] = {}
+    for excerpt in excerpts:
+        for quote in source_ranking_quotes(excerpt, max_sentence_chars=None, all_matches=True):
+            norm = " ".join(quote.split()).casefold()
+            unique.setdefault(norm, quote)
+    return sorted(
+        unique.values(),
+        key=lambda q: (-len(evidence_conditions(q)), not grounded_criterion_matches("quantitative_comparison", q), q.casefold()),
+    )
+
+
 def _review_proof(*excerpts: str) -> str:
-    return max((quote for excerpt in excerpts for quote in source_ranking_quotes(excerpt, max_sentence_chars=None)), default="",
-               key=lambda q: (len(evidence_conditions(q)), grounded_criterion_matches("quantitative_comparison", q)))
+    evs = _review_evidences(*excerpts)
+    return evs[0] if evs else ""
+
+
+def _row_evidences(row: dict[str, Any]) -> list[str]:
+    if row.get("evidences"):
+        return list(row["evidences"])
+    return _review_evidences(*(row.get("review_quotes") or ()), row.get("proof") or "")
+
+
+_DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s\"'<>#?;]+)", re.I)
+_ARXIV_RE = re.compile(r"(?:arxiv\.org/(?:abs|pdf|html)/|arxiv:)(\d{4}\.\d{4,5})(?:v\d+)?", re.I)
+_TRACKING_PARAMS = frozenset({"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "ref", "fbclid", "gclid", "spm", "from"})
+
+
+def _norm_evidence(quote: str) -> str:
+    return " ".join(quote.split()).casefold()
+
+
+def _evidence_hash(quote: str) -> str:
+    return hashlib.sha1(_norm_evidence(quote).encode("utf-8")).hexdigest()[:12]
+
+
+def _compact_text(text: str, max_chars: int) -> str:
+    clean = " ".join((text or "").split())
+    if max_chars <= 0 or not clean:
+        return ""
+    if len(clean) <= max_chars:
+        return clean
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?。！？])\s+", clean) if s.strip()]
+    prioritized = sorted(sentences, key=lambda s: (not evidence_conditions(s), sentences.index(s)))
+    kept: list[str] = []
+    total = 0
+    for sent in prioritized:
+        add = len(sent) + (1 if kept else 0)
+        if kept and total + add > max_chars:
+            continue
+        if not kept and len(sent) > max_chars:
+            return sent[: max(1, max_chars - 1)].rstrip() + "…"
+        kept.append(sent)
+        total += add
+    result = " ".join(kept)
+    return result if len(result) <= max_chars else result[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def _normalize_url_identity(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text or "://" not in text:
+        return ""
+    parts = urlsplit(text)
+    host = (parts.hostname or "").casefold()
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return ""
+    path = re.sub(r"/+", "/", parts.path or "").rstrip("/").casefold()
+    query_pairs = sorted(
+        (k.casefold(), v)
+        for k, vals in parse_qs(parts.query, keep_blank_values=False).items()
+        if k.casefold() not in _TRACKING_PARAMS
+        for v in vals
+    )
+    query = "&".join(f"{k}={v}" for k, v in query_pairs)
+    return f"url:{host}{path}{('?' + query) if query else ''}"
+
+
+def _article_identities(row: dict[str, Any]) -> set[str]:
+    ids: set[str] = set()
+    for field in ("article_key", "canonical_article_key", "reprint_of", "source_article_key"):
+        val = str(row.get(field) or "").strip()
+        if val:
+            ids.add(f"key:{val.casefold()}")
+    title = " ".join(str(row.get("title") or "").split()).casefold()
+    if title:
+        ids.add(f"title:{title}")
+    for field in ("article_key", "url", "canonical_url", "source_url", "doi", "arxiv_id"):
+        val = str(row.get(field) or "").strip()
+        if not val:
+            continue
+        for m in _DOI_RE.finditer(val):
+            ids.add(f"doi:{m.group(1).rstrip('.,);').casefold()}")
+        for m in _ARXIV_RE.finditer(val):
+            ids.add(f"arxiv:{m.group(1).casefold()}")
+        if field == "arxiv_id":
+            if m_bare := re.fullmatch(r"(?:arxiv:)?(\d{4}\.\d{4,5})(?:v\d+)?", val, re.I):
+                ids.add(f"arxiv:{m_bare.group(1).casefold()}")
+        if field in ("url", "canonical_url", "source_url"):
+            if norm_url := _normalize_url_identity(val):
+                ids.add(norm_url)
+    return ids
 
 
 def _same_review_article(left: dict[str, Any], right: dict[str, Any]) -> bool:
-    return (left["article_key"] == right["article_key"]
-            or left["title"].casefold().strip() == right["title"].casefold().strip()
-            or bool(left["proof"] and left["proof"].casefold() == right["proof"].casefold()))
+    """第一层：基于文章身份判同篇，DOI/arXiv 等强标识优先于标题，标题仅在无冲突强标识时兜底。"""
+    left_ids = _article_identities(left)
+    right_ids = _article_identities(right)
+    left_keys = {i for i in left_ids if i.startswith("key:")}
+    right_keys = {i for i in right_ids if i.startswith("key:")}
+    if left_keys & right_keys:
+        return True
+    left_dois = {i for i in left_ids if i.startswith("doi:")}
+    right_dois = {i for i in right_ids if i.startswith("doi:")}
+    if left_dois & right_dois:
+        return True
+    if left_dois and right_dois:
+        return False
+    left_arxivs = {i for i in left_ids if i.startswith("arxiv:")}
+    right_arxivs = {i for i in right_ids if i.startswith("arxiv:")}
+    if left_arxivs & right_arxivs:
+        return True
+    if left_arxivs and right_arxivs:
+        return False
+    left_urls = {i for i in left_ids if i.startswith("url:")}
+    right_urls = {i for i in right_ids if i.startswith("url:")}
+    if left_urls & right_urls:
+        return True
+    left_titles = {i for i in left_ids if i.startswith("title:")}
+    right_titles = {i for i in right_ids if i.startswith("title:")}
+    return bool(left_titles & right_titles)
+
+
+def _matching_evidences(row: dict[str, Any], name: str, conditions: tuple[str, ...]) -> list[str]:
+    return sorted(
+        (q for q in _row_evidences(row) if grounded_criterion_matches(name, q, conditions)),
+        key=_norm_evidence,
+    )
+
+
+def _has_independent_evidence_pair(
+    left: dict[str, Any], right: dict[str, Any], name: str, conditions: tuple[str, ...],
+) -> bool:
+    """第二层：两篇不同文章针对该候选规则存在一条互不相同的独立命中引文对（允许复现论文引用源论文并给出自身独立实证；仅当一方仅有转载引文且无独立对时禁止）。"""
+    if _same_review_article(left, right):
+        return False
+    left_m = {_norm_evidence(q) for q in _matching_evidences(left, name, conditions)}
+    right_m = {_norm_evidence(q) for q in _matching_evidences(right, name, conditions)}
+    if not left_m or not right_m:
+        return False
+    return any(lq != rq for lq in left_m for rq in right_m)
+
+
+def _select_distinct_quotes(per_ref_quotes: list[list[str]]) -> list[str] | None:
+    """为每条引用选择一条命中引文，使所有选中引文规范化后两两不同且结果不依赖输入顺序。"""
+    if not per_ref_quotes or any(not qs for qs in per_ref_quotes):
+        return None
+    norm_sets = [{_norm_evidence(q) for q in qs} for qs in per_ref_quotes]
+    ordered_choices: list[list[tuple[str, str]]] = []
+    for idx, qs in enumerate(per_ref_quotes):
+        others = set().union(*(norm_sets[j] for j in range(len(norm_sets)) if j != idx)) if len(norm_sets) > 1 else set()
+        dedup = {_norm_evidence(q): q for q in qs}
+        # 优先选择不与其他引用共享的独立引文，再按规范化文本排序以保证换序不变
+        ordered = sorted(dedup.items(), key=lambda item: (item[0] in others, item[0]))
+        ordered_choices.append(ordered)
+    chosen: list[str] = []
+    used: set[str] = set()
+
+    def _backtrack(pos: int) -> bool:
+        if pos == len(ordered_choices):
+            return True
+        for norm_q, raw_q in ordered_choices[pos]:
+            if norm_q in used:
+                continue
+            used.add(norm_q)
+            chosen.append(raw_q)
+            if _backtrack(pos + 1):
+                return True
+            chosen.pop()
+            used.remove(norm_q)
+        return False
+
+    return chosen if _backtrack(0) else None
 
 
 def _review_groups(
@@ -126,8 +304,11 @@ def _review_groups(
         if direction.get("domain") != scope[0] or not direction.get("sleep_public_name"):
             continue
         current_ids = {row["id"] for row in current}
-        rows = [row for row in (*current, *anchors.get(scope, ())) if row.get("actor") == "user" and _review_scope(row) == scope]
-        positives = [row for row in rows if row["vote"] in _POSITIVE_VOTES and row["proof"]]
+        rows = sorted(
+            (row for row in (*current, *anchors.get(scope, ())) if row.get("actor") == "user" and _review_scope(row) == scope),
+            key=lambda r: (r["article_key"], r["id"]),
+        )
+        positives = [row for row in rows if row["vote"] in _POSITIVE_VOTES and _row_evidences(row)]
         if len(positives) < 2:
             continue
         selected = {}
@@ -136,16 +317,21 @@ def _review_groups(
             for conditions in _CONDITION_SETS:
                 if any(existing <= set(conditions) for existing in covered[(*scope, name)]):
                     continue
-                supporting = [row for row in positives if grounded_criterion_matches(name, row["proof"], conditions)]
-                first = next((row for row in supporting if row["id"] in current_ids), None)
-                if not first:
+                supporting = [
+                    row for row in positives
+                    if _matching_evidences(row, name, conditions)
+                ]
+                pair = next(
+                    ((a, b) for a in supporting if a["id"] in current_ids
+                     for b in supporting if _has_independent_evidence_pair(a, b, name, conditions)),
+                    None,
+                )
+                if not pair:
                     continue
+                first, second = pair
                 contrast = next((row for row in rows if row["vote"] == "too_shallow" and
-                                 (row["proof"] or row.get("core_claim") or row.get("summary"))
-                                 and not grounded_criterion_matches(name, row["proof"], conditions)), None)
-                second = next((row for row in supporting if not _same_review_article(row, first)), None)
-                if not second:
-                    continue
+                                 (_row_evidences(row) or row.get("core_claim") or row.get("summary"))
+                                 and not any(grounded_criterion_matches(name, q, conditions) for q in _row_evidences(row))), None)
                 choices.append({"criterion": name, "conditions": list(conditions)})
                 selected.update((row["id"], row) for row in (first, second, contrast) if row)
                 break
@@ -215,6 +401,14 @@ class SleepReview:
             db.execute(
                 "CREATE INDEX IF NOT EXISTS sleep_review_items_due ON sleep_review_items(status, attempts, domain, direction_id, updated_at)"
             )
+            db.execute("""CREATE TABLE IF NOT EXISTS sleep_review_migrations (
+                migration_version TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                article_key TEXT NOT NULL,
+                feedback_id TEXT NOT NULL,
+                applied_at TEXT NOT NULL,
+                PRIMARY KEY (migration_version, idempotency_key)
+            )""")
             query_columns = {row[1] for row in db.execute("PRAGMA table_info(sleep_review_queries)")}
             if query_columns and "direction_id" not in query_columns:
                 db.execute("ALTER TABLE sleep_review_queries RENAME TO sleep_review_queries_migration")
@@ -236,6 +430,137 @@ class SleepReview:
                 term TEXT PRIMARY KEY, domain TEXT NOT NULL, cooled_until TEXT NOT NULL,
                 reason TEXT NOT NULL, created_at TEXT NOT NULL
             )""")
+            self.backfill_legacy_missed_reviews(connection=db)
+
+    def audit_legacy_missed_reviews(self, *, connection: Any = None) -> dict[str, Any]:
+        """只读统计旧版已标 reviewed 但可证实零送模且按新规则仍符合送模条件的反馈。"""
+        with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if not {"sleep_review_items", "feedback_records"} <= tables:
+                return {
+                    "migration_version": _LEGACY_MISSED_SEND_MIGRATION,
+                    "eligible_count": 0, "skipped_ambiguous": 0,
+                    "skipped_revoked_or_known": 0, "skipped_already_sent": 0,
+                    "skipped_already_migrated": 0, "skipped_ineligible": 0, "items": [],
+                }
+            migrated: set[str] = set()
+            if "sleep_review_migrations" in tables:
+                migrated = {
+                    r[0] for r in db.execute(
+                        "SELECT idempotency_key FROM sleep_review_migrations WHERE migration_version=?",
+                        (_LEGACY_MISSED_SEND_MIGRATION,),
+                    ).fetchall()
+                }
+            run_map: dict[str, dict[str, Any] | None] = {}
+            if "sleep_review_runs" in tables:
+                for r in db.execute("SELECT day, result_json FROM sleep_review_runs").fetchall():
+                    try:
+                        parsed = json.loads(r["result_json"] or "{}")
+                        run_map[r["day"]] = parsed if isinstance(parsed, dict) else None
+                    except (ValueError, TypeError):
+                        run_map[r["day"]] = None
+            rows = db.execute(
+                """SELECT q.article_key, q.feedback_id, q.verdict, q.domain, q.direction_id,
+                          q.reviewed_day, q.payload_json, f.actor, f.evidence_json
+                   FROM sleep_review_items q
+                   LEFT JOIN feedback_records f ON f.id=q.feedback_id
+                   WHERE q.status='reviewed'
+                   ORDER BY q.enqueued_at, q.article_key"""
+            ).fetchall()
+            all_fb_ids = {r["feedback_id"] for r in rows if r["feedback_id"]}
+            valid_ids = UsageStore.valid_public_feedback_ids(db, all_fb_ids) if all_fb_ids else set()
+
+            eligible: list[dict[str, Any]] = []
+            skipped_ambiguous = skipped_revoked_or_known = skipped_already_sent = 0
+            skipped_already_migrated = skipped_ineligible = 0
+            for r in rows:
+                idem_key = f"{r['article_key']}:{r['feedback_id']}"
+                if idem_key in migrated:
+                    skipped_already_migrated += 1
+                    continue
+                if r["verdict"] == "known" or r["actor"] != "user" or r["feedback_id"] not in valid_ids:
+                    skipped_revoked_or_known += 1
+                    continue
+                day = r["reviewed_day"] or ""
+                run_res = run_map.get(day)
+                if not day or not isinstance(run_res, dict):
+                    skipped_ambiguous += 1
+                    continue
+                req_val = run_res.get("requests")
+                if type(req_val) is not int or req_val < 0:
+                    skipped_ambiguous += 1
+                    continue
+                if req_val > 0:
+                    skipped_already_sent += 1
+                    continue
+                if "model_articles" in run_res:
+                    ma_val = run_res.get("model_articles")
+                    if type(ma_val) is not int or ma_val < 0:
+                        skipped_ambiguous += 1
+                        continue
+                    if ma_val > 0:
+                        skipped_already_sent += 1
+                        continue
+                if r["verdict"] not in (*_POSITIVE_VOTES, "too_shallow"):
+                    skipped_ineligible += 1
+                    continue
+                payload = json.loads(r["payload_json"] or "{}")
+                ev_json = json.loads(r["evidence_json"] or "{}")
+                excerpt = payload.get("source_excerpt") or ev_json.get("excerpt") or ""
+                reading = ev_json.get("observed_reading") or {}
+                quotes = reading.get("review_quotes", reading.get("quotes")) or []
+                evs = _review_evidences(*quotes, excerpt)
+                if r["verdict"] in _POSITIVE_VOTES and not evs:
+                    skipped_ineligible += 1
+                    continue
+                if r["verdict"] == "too_shallow" and not (evs or excerpt or (ev_json.get("screening") or {}).get("summary")):
+                    skipped_ineligible += 1
+                    continue
+                eligible.append({
+                    "article_key": r["article_key"],
+                    "feedback_id": r["feedback_id"],
+                    "verdict": r["verdict"],
+                    "reviewed_day": day,
+                    "idempotency_key": idem_key,
+                })
+            return {
+                "migration_version": _LEGACY_MISSED_SEND_MIGRATION,
+                "eligible_count": len(eligible),
+                "skipped_ambiguous": skipped_ambiguous,
+                "skipped_revoked_or_known": skipped_revoked_or_known,
+                "skipped_already_sent": skipped_already_sent,
+                "skipped_already_migrated": skipped_already_migrated,
+                "skipped_ineligible": skipped_ineligible,
+                "items": eligible,
+            }
+
+    def backfill_legacy_missed_reviews(self, *, connection: Any = None) -> dict[str, Any]:
+        """幂等补回旧版可证实零送模的有效反馈（带迁移版本号与每条幂等键）。"""
+        with (nullcontext(connection) if connection is not None else self.workspace.connection(write=True)) as db:
+            audit = self.audit_legacy_missed_reviews(connection=db)
+            if not audit["items"]:
+                return {"migration_version": _LEGACY_MISSED_SEND_MIGRATION, "backfilled": 0, "audit": audit}
+            now = _now()
+            backfilled = 0
+            for item in audit["items"]:
+                inserted = db.execute(
+                    """INSERT OR IGNORE INTO sleep_review_migrations
+                       (migration_version, idempotency_key, article_key, feedback_id, applied_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (_LEGACY_MISSED_SEND_MIGRATION, item["idempotency_key"], item["article_key"], item["feedback_id"], now),
+                ).rowcount
+                if not inserted:
+                    continue
+                updated = db.execute(
+                    """UPDATE sleep_review_items
+                       SET status='pending', attempts=0, next_retry_at=NULL, last_error='',
+                           reviewed_day=NULL, updated_at=?,
+                           payload_json=json_remove(payload_json, '$.retry_day', '$.sent_evidence_hashes')
+                       WHERE article_key=? AND feedback_id=? AND status='reviewed'""",
+                    (now, item["article_key"], item["feedback_id"]),
+                ).rowcount
+                backfilled += int(updated)
+            return {"migration_version": _LEGACY_MISSED_SEND_MIGRATION, "backfilled": backfilled, "audit": audit}
 
     @staticmethod
     def _cooling(db: Any, day: str, plan: Any) -> bool:
@@ -367,7 +692,10 @@ class SleepReview:
             for direction in directions:
                 key = direction["domain"], direction["query"]
                 matches = sources[key]
-                criteria = {name: direction[name] for name in ("domain", "terms", "avoid_terms", "depth", "evidence", "examples")}
+                criteria = {
+                    **{name: direction[name] for name in ("domain", "terms", "avoid_terms", "depth", "evidence", "examples")},
+                    **({"aliases": direction["aliases"]} if direction.get("aliases") else {}),
+                }
                 if criteria["depth"] == "inherit":
                     criteria["depth"] = profile["depth"]
                 item = {"direction_id": direction["id"], "name": direction["name"], "domain": key[0],
@@ -717,39 +1045,53 @@ class SleepReview:
         pending = []
         anchors = defaultdict(list)
         for row in rows:
+            item = json.loads(row["payload_json"])
             if row["status"] == "pending":
+                retry_day = item.get("retry_day") or row["updated_at"][:10]
                 if row["attempts"] >= _MAX_ITEM_ATTEMPTS or (
-                    row["next_retry_at"] and row["next_retry_at"] > now and row["updated_at"][:10] >= day
+                    row["next_retry_at"] and row["next_retry_at"] > now and retry_day >= day
                 ):
                     continue
             elif (row["reviewed_day"] or row["updated_at"][:10]) < since:
                 continue
-            item = json.loads(row["payload_json"])
             evidence = json.loads(row["evidence_json"] or "{}")
             excerpt = item.get("source_excerpt") or row["candidate_excerpt"] or ""
             if evidence.get("excerpt_from_source") is True:
                 excerpt = evidence.get("excerpt") or excerpt
             reading = evidence.get("observed_reading") or {}
             internal = reading.get("coverage") not in (None, "short", "external")
-            if internal and "review_quotes" not in reading and reading.get("id") and row["candidate_excerpt"] is not None:
-                observed = self.pdf_text.card_claim(db, evidence["candidate_id"], observed_id=reading["id"])
-                if observed["id"] == reading["id"]:
+            needs_quotes_refresh = internal and (
+                "review_quotes" not in reading
+                or reading.get("claim_verification_version") != CLAIM_VERIFICATION_VERSION
+            )
+            if needs_quotes_refresh and reading.get("id") and evidence.get("candidate_id"):
+                try:
+                    observed = self.pdf_text.card_claim(db, evidence["candidate_id"], observed_id=reading["id"])
+                except Exception:
+                    observed = {}
+                if observed.get("id") == reading["id"] and observed.get("claim_verification_version") == CLAIM_VERIFICATION_VERSION:
                     reading = observed
             quotes = reading.get("review_quotes", reading.get("quotes")) or []
-            proof = _review_proof(*quotes) if internal else ""
+            evidences = _review_evidences(*quotes) if internal else []
+            if not evidences and evidence.get("material_revision") is not None:
+                evidences = _review_evidences(excerpt)
             screening = evidence.get("screening") or {}
-            context = {
-                "core_claim": reading.get("evidence_claim", reading.get("text")) if internal else None,
-                "core_result": reading.get("core_result") if internal else None,
-            }
-            context = {field: value for field, value in context.items() if value} or {
-                "summary": screening.get("summary") or excerpt,
-            }
-            if internal and "summary" not in context and reading.get("doc_kind") in ("web", "paper"):
-                context["doc_kind"] = reading["doc_kind"]
+            context: dict[str, Any] = {}
+            if internal and quotes:
+                # 睡梦学习彻底只消费原文逐字引文，不再注入伴读改写句（core_claim / core_result）。
+                ev_norms = {_norm_evidence(q) for q in evidences}
+                extra_quotes = [q for q in quotes if _norm_evidence(q) not in ev_norms]
+                if extra_quotes:
+                    context["summary"] = "\n".join(extra_quotes)
+                if reading.get("doc_kind") in ("web", "paper"):
+                    context["doc_kind"] = reading["doc_kind"]
+            else:
+                fallback_summary = screening.get("summary") or excerpt
+                if fallback_summary:
+                    context["summary"] = fallback_summary
             item.update(
                 actor=row["actor"], material_revision=evidence.get("material_revision"),
-                proof=(proof or _review_proof(excerpt)) if evidence.get("material_revision") is not None else "",
+                evidences=evidences, proof=evidences[0] if evidences else "",
                 review_quotes=quotes if internal else [],
                 public_terms=list(dict.fromkeys([*extract_concepts(f"{item['title']} {excerpt}", limit=32), *(item.get("concepts") or [])])),
                 **context,
@@ -763,48 +1105,247 @@ class SleepReview:
         return pending, anchors
 
     @staticmethod
-    def _pack_batch(groups: list[dict[str, Any]], *, input_budget: int) -> dict[str, Any]:
+    def _build_article_entry(
+        ident: str, scope_id: int, row: dict[str, Any], current_ids: set[str], *,
+        ev_list: list[str], compact_chars: int | None = None, dedup_context: bool = False,
+    ) -> dict[str, Any]:
+        quote = ev_list[0] if ev_list else ""
+        conditions = evidence_conditions(quote)
+        context: dict[str, Any] = {}
+        if row.get("doc_kind"):
+            context["doc_kind"] = row["doc_kind"]
+        ev_norms = {_norm_evidence(q) for q in ev_list}
+        for field in ("core_claim", "summary"):
+            val = row.get(field)
+            if not val:
+                continue
+            if dedup_context and _norm_evidence(val) in ev_norms:
+                continue
+            if compact_chars is not None:
+                val = _compact_text(val, compact_chars)
+            if val:
+                context[field] = val
+        if result := row.get("core_result"):
+            claim = row.get("core_claim") or ""
+            missing = evidence_conditions(result).keys() - conditions.keys() - evidence_conditions(claim).keys()
+            if not claim or any(missing & evidence_conditions(anchor).keys() for anchor in row.get("review_quotes") or ()):
+                val = _compact_text(result, compact_chars) if compact_chars is not None else result
+                if val and (not dedup_context or _norm_evidence(val) not in ev_norms):
+                    context["core_result"] = val
+        entry: dict[str, Any] = {
+            "id": ident, "scope_id": scope_id, "vote": row["vote"],
+            "current": row["id"] in current_ids,
+            "conclusion": quote or None, "conditions": conditions or None,
+            **context,
+        }
+        if len(ev_list) > 1:
+            entry["evidence_items"] = [
+                {"id": f"{ident}.{i}", "quote": q, "conditions": evidence_conditions(q) or None}
+                for i, q in enumerate(ev_list, 1)
+            ]
+        return entry
+
+    @classmethod
+    def _fit_group_to_budget(
+        cls, group: dict[str, Any], *, scopes: list[dict[str, Any]], articles: list[dict[str, Any]],
+        base_tokens: int, input_budget: int,
+    ) -> dict[str, Any]:
+        scope_id = len(scopes) + 1
+        current_ids = set(group["current_ids"])
+        group_rows = list(group["rows"])
+
+        def _unsent_evs(row: dict[str, Any]) -> list[str]:
+            all_evs = _row_evidences(row)
+            sent = set(row.get("sent_evidence_hashes") or ())
+            if not sent:
+                return all_evs
+            rem = [q for q in all_evs if _evidence_hash(q) not in sent]
+            return rem or all_evs[:1]
+
+        def _try_pack(
+            sel_choices: list[dict[str, Any]], sel_rows: list[dict[str, Any]],
+            ev_map: dict[str, list[str]], *, compact_chars: int | None, dedup_context: bool,
+        ) -> tuple[int, str, dict[str, Any], list[dict[str, Any]]]:
+            scope = {"id": scope_id, **group["public"], "available_rules": sel_choices}
+            built = [
+                cls._build_article_entry(
+                    f"E{idx}", scope_id, row, current_ids,
+                    ev_list=ev_map[row["id"]], compact_chars=compact_chars, dedup_context=dedup_context,
+                )
+                for idx, row in enumerate(sel_rows, start=len(articles) + 1)
+            ]
+            packed = _json({"scopes": [*scopes, scope], "articles": [*articles, *built]})
+            return base_tokens + estimate_text_tokens(packed), packed, scope, built
+
+        # 1. 优先原样打包（未超预算时与既有载荷完全一致）
+        full_ev_map = {row["id"]: _unsent_evs(row) for row in group_rows}
+        needed, packed, scope, built = _try_pack(
+            group["choices"], group_rows, full_ev_map, compact_chars=None, dedup_context=False,
+        )
+        if needed <= input_budget:
+            sent_hashes = {
+                row["article_key"]: {_evidence_hash(q) for q in full_ev_map[row["id"]]}
+                for row in group_rows if row["id"] in current_ids
+            }
+            return {
+                "fit": True, "needed": needed, "packed": packed, "scope": scope,
+                "articles": built, "rows": group_rows, "partial_keys": set(),
+                "sent_hashes": sent_hashes,
+            }
+
+        min_needed = needed
+        # 2. 去重上下文 + 渐进压缩非引文上下文（不裁剪任何原文引文）
+        for chars in (400, 160, 0):
+            c_needed, c_packed, c_scope, c_built = _try_pack(
+                group["choices"], group_rows, full_ev_map, compact_chars=chars, dedup_context=True,
+            )
+            min_needed = min(min_needed, c_needed)
+            if c_needed <= input_budget:
+                sent_hashes = {
+                    row["article_key"]: {_evidence_hash(q) for q in full_ev_map[row["id"]]}
+                    for row in group_rows if row["id"] in current_ids
+                }
+                return {
+                    "fit": True, "needed": c_needed, "packed": c_packed, "scope": c_scope,
+                    "articles": c_built, "rows": group_rows, "partial_keys": set(),
+                    "sent_hashes": sent_hashes,
+                }
+
+        # 3. 组内按规则与证据拆批：保证「两份独立支持 + 关键反证(若存在)」完整入包
+        contrasts = [row for row in group_rows if row["vote"] == "too_shallow"]
+        positives = [row for row in group_rows if row["vote"] in _POSITIVE_VOTES and _row_evidences(row)]
+        for choice in group["choices"]:
+            name, conds = choice["criterion"], tuple(choice["conditions"])
+            pair = next(
+                ((a, b) for a in positives if a["id"] in current_ids
+                 for b in positives if _has_independent_evidence_pair(a, b, name, conds)),
+                None,
+            )
+            if not pair:
+                continue
+            first, second = pair
+            contrast = next(
+                (row for row in contrasts if not any(grounded_criterion_matches(name, q, conds) for q in _row_evidences(row))),
+                contrasts[0] if contrasts else None,
+            )
+            # 为两篇正例先选一对独立命中的最小引文
+            m1, m2 = _matching_evidences(first, name, conds), _matching_evidences(second, name, conds)
+            seed_pair = _select_distinct_quotes([m1, m2])
+            if not seed_pair:
+                continue
+            sel_rows = [first, second] + ([contrast] if contrast else [])
+            ev_map: dict[str, list[str]] = {first["id"]: [seed_pair[0]], second["id"]: [seed_pair[1]]}
+            if contrast:
+                c_evs = _unsent_evs(contrast)
+                ev_map[contrast["id"]] = c_evs[:1]
+
+            # 尝试最小闭环（若存在关键反证，必须一起装下，绝不丢弃反证仅送正例）
+            best_compact: int | None = None
+            best_state = None
+            for chars in (240, 120, 0):
+                b_needed, b_packed, b_scope, b_built = _try_pack(
+                    [choice], sel_rows, ev_map, compact_chars=chars, dedup_context=True,
+                )
+                min_needed = min(min_needed, b_needed)
+                if b_needed <= input_budget:
+                    best_compact = chars
+                    best_state = (b_needed, b_packed, b_scope, b_built)
+                    break
+            if best_state is None:
+                continue
+
+            # 最小闭环装得下：按预算贪心补装剩余未送证据切片，确保每批推进进度且不超预算
+            queues = {
+                row["id"]: [q for q in _unsent_evs(row) if _norm_evidence(q) not in {_norm_evidence(x) for x in ev_map[row["id"]]}]
+                for row in sel_rows
+            }
+            progressed = True
+            while progressed:
+                progressed = False
+                for row in sel_rows:
+                    qlist = queues[row["id"]]
+                    if not qlist:
+                        continue
+                    candidate_quote = qlist[0]
+                    trial_map = {k: list(v) for k, v in ev_map.items()}
+                    trial_map[row["id"]].append(candidate_quote)
+                    t_needed, t_packed, t_scope, t_built = _try_pack(
+                        [choice], sel_rows, trial_map, compact_chars=best_compact, dedup_context=True,
+                    )
+                    if t_needed <= input_budget:
+                        ev_map = trial_map
+                        best_state = (t_needed, t_packed, t_scope, t_built)
+                        qlist.pop(0)
+                        progressed = True
+
+            b_needed, b_packed, b_scope, b_built = best_state
+            sent_hashes = {
+                row["article_key"]: {_evidence_hash(q) for q in ev_map[row["id"]]}
+                for row in sel_rows if row["id"] in current_ids
+            }
+            partial_keys: set[str] = set()
+            for row in sel_rows:
+                if row["id"] not in current_ids:
+                    continue
+                prior_sent = set(row.get("sent_evidence_hashes") or ())
+                now_sent = prior_sent | sent_hashes.get(row["article_key"], set())
+                all_hashes = {_evidence_hash(q) for q in _row_evidences(row)}
+                if all_hashes - now_sent:
+                    partial_keys.add(row["article_key"])
+            return {
+                "fit": True, "needed": b_needed, "packed": b_packed, "scope": b_scope,
+                "articles": b_built, "rows": sel_rows, "partial_keys": partial_keys,
+                "sent_hashes": sent_hashes,
+            }
+
+        return {
+            "fit": False, "needed": min_needed,
+            "deferred_reason": "contrast_or_minimal_exceeds_budget" if contrasts else "minimal_exceeds_budget",
+        }
+
+    @classmethod
+    def _pack_batch(cls, groups: list[dict[str, Any]], *, input_budget: int) -> dict[str, Any]:
         base_tokens = estimate_text_tokens(_PROMPT) + 80
         scopes, articles, rows, samples = [], [], {}, {}
         content = ""
         minimum_input = None
+        partial_keys: set[str] = set()
+        chunk_sent_hashes: dict[str, list[str]] = {}
+        deferred_groups: list[dict[str, Any]] = []
         for group in groups:
-            scope_id = len(scopes) + 1
-            scope = {"id": scope_id, **group["public"], "available_rules": group["choices"]}
-            group_articles = []
-            for index, row in enumerate(group["rows"], start=len(articles) + 1):
-                ident = f"E{index}"
-                quote = row["proof"]
-                conditions = evidence_conditions(quote)
-                context = {field: row[field] for field in ("doc_kind", "core_claim", "summary") if row.get(field)}
-                if result := row.get("core_result"):
-                    claim = row.get("core_claim") or ""
-                    missing = evidence_conditions(result).keys() - conditions.keys() - evidence_conditions(claim).keys()
-                    if not claim or any(missing & evidence_conditions(anchor).keys() for anchor in row.get("review_quotes") or ()):
-                        context["core_result"] = result
-                group_articles.append({
-                    "id": ident, "scope_id": scope_id, "vote": row["vote"],
-                    "current": row["id"] in group["current_ids"],
-                    "conclusion": quote or None, "conditions": conditions or None,
-                    **context,
-                })
-            packed = _json({"scopes": [*scopes, scope], "articles": [*articles, *group_articles]})
-            needed = base_tokens + estimate_text_tokens(packed)
+            fitted = cls._fit_group_to_budget(
+                group, scopes=scopes, articles=articles,
+                base_tokens=base_tokens, input_budget=input_budget,
+            )
             if not articles:
-                minimum_input = needed if minimum_input is None else min(needed, minimum_input)
-            if needed > input_budget:
-                if articles:
-                    break
+                minimum_input = fitted["needed"] if minimum_input is None else min(fitted["needed"], minimum_input)
+            if not fitted["fit"]:
+                deferred_groups.append({
+                    "scope": group["public"].get("name", ""),
+                    "reason": fitted.get("deferred_reason", "budget_exceeded"),
+                    "minimum_input": fitted["needed"],
+                    "keys": [row["article_key"] for row in group["rows"] if row["id"] in group["current_ids"]],
+                })
+                # 不阻塞排在后面的短组：无论前面是否已有组，继续尝试后续组
                 continue
-            scopes.append(scope)
-            articles.extend(group_articles)
-            for article, row in zip(group_articles, group["rows"]):
+            scopes.append(fitted["scope"])
+            articles.extend(fitted["articles"])
+            for article, row in zip(fitted["articles"], fitted["rows"]):
                 rows[article["id"]] = row
                 if article["current"]:
                     samples[article["id"]] = row
-            content = packed
-        return {"content": content, "rows": rows, "samples": samples,
-                "keys": [row["article_key"] for row in samples.values()], "minimum_input": minimum_input}
+            partial_keys.update(fitted["partial_keys"])
+            for k, hs in fitted["sent_hashes"].items():
+                chunk_sent_hashes[k] = sorted(set(chunk_sent_hashes.get(k, ())) | hs)
+            content = fitted["packed"]
+        return {
+            "content": content, "rows": rows, "samples": samples,
+            "keys": [row["article_key"] for row in samples.values() if row["article_key"] not in partial_keys],
+            "partial_keys": sorted(partial_keys),
+            "chunk_sent_hashes": chunk_sent_hashes,
+            "deferred_groups": deferred_groups,
+            "minimum_input": minimum_input,
+        }
 
     def _invoke_batch(
         self, *, day: str, lease: str, groups: list[dict[str, Any]], profile_revision: str,
@@ -827,9 +1368,15 @@ class SleepReview:
             state = initial if effective_budget >= budget else self._pack_batch(groups, input_budget=effective_budget)
             return ([{"role": "user", "content": state["content"]}], state) if state["samples"] else ([], None)
 
+        rejected: list[dict[str, Any]] = []
+
         def validate_reply(text: str) -> Any:
             try:
-                return self._decode(text, state)
+                rejected.clear()
+                contributions = self._decode(text, state, rejected=rejected)
+                if not contributions and rejected:
+                    raise ValueError("all proposed sleep rules rejected")
+                return contributions
             except (ValueError, KeyError, TypeError) as exc:
                 raise InvalidModelReview("睡梦规则输出格式无效", 502) from exc
 
@@ -867,19 +1414,24 @@ class SleepReview:
             status = (
                 "model_authorization_revoked" if isinstance(exc, ReviewAuthorizationRevoked)
                 else "invalid_model_review" if isinstance(exc, InvalidModelReview)
+                else "input_budget_insufficient" if exc.status == 422 and attempts == 0
                 else "degraded_no_llm" if exc.status in (403, 409, 429) and attempts == 0
                 else "model_interrupted"
             )
             if status == "degraded_no_llm":
                 self._checkpoint(day, lease, {"state": "unavailable"})
             return {
-                "status": status, "keys": state["keys"] or initial["keys"], "requests": attempts, "error": str(exc)[:180],
+                "status": status,
+                "keys": [] if status == "input_budget_insufficient" else (state["keys"] or initial["keys"]),
+                "requests": attempts, "error": str(exc)[:180],
                 "input_tokens": attempt_usage.get("input_tokens", 0 if attempts == 0 else None),
                 "output_tokens": attempt_usage.get("output_tokens", 0 if attempts == 0 else None),
                 "estimated_input_tokens": attempt_usage.get("estimated_input_tokens", 0),
+                **({"rejected_rules": list(rejected)} if rejected else {}),
             }
         used_state = response.pop("batch_context", None) or state
-        batch_res = self._decode_response(response, used_state, validated=response.pop("validated", None))
+        batch_res = self._decode_response(response, used_state, validated=response.pop("validated", None),
+                                          rejected=rejected if rejected else None)
         if batch_res["status"] == "reviewed":
             self._checkpoint(day, lease, {"state": "received", "response": response, "batch": used_state,
                                           "profile_revision": profile_revision})
@@ -888,6 +1440,7 @@ class SleepReview:
     @classmethod
     def _decode_response(
         cls, response: dict[str, Any], batch: dict[str, Any], *, validated: Any = None,
+        rejected: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         usage = {
             "requests": response.get("requests", 1),
@@ -895,12 +1448,29 @@ class SleepReview:
             "output_tokens": response.get("output_tokens"),
             "estimated_input_tokens": response.get("estimated_input_tokens", 0),
         }
+        rej = list(rejected or ())
         try:
-            contributions = validated if validated is not None else cls._decode(response["reply"], batch)
+            contributions = validated if validated is not None else cls._decode(response["reply"], batch, rejected=rej)
         except (ValueError, KeyError, TypeError):
-            return {"status": "invalid_model_review", "keys": batch["keys"], "error": "invalid_model_review", **usage}
-        return {"status": "reviewed", "samples": batch["samples"], "keys": batch["keys"],
-                "contributions": contributions, **usage}
+            return {
+                "status": "invalid_model_review", "keys": batch["keys"], "error": "invalid_model_review",
+                **({"rejected_rules": rej} if rej else {}), **usage,
+            }
+        if not contributions and rej:
+            return {
+                "status": "invalid_model_review", "keys": batch["keys"], "error": "all_proposed_rules_rejected",
+                "rejected_rules": rej, **usage,
+            }
+        out: dict[str, Any] = {
+            "status": "reviewed", "samples": batch["samples"], "keys": batch["keys"],
+            "partial_keys": list(batch.get("partial_keys") or ()),
+            "chunk_sent_hashes": dict(batch.get("chunk_sent_hashes") or {}),
+            "deferred_groups": list(batch.get("deferred_groups") or ()),
+            "contributions": contributions, **usage,
+        }
+        if rej:
+            out["rejected_rules"] = rej
+        return out
 
     @staticmethod
     def _local_search_plans(samples: Any, directions: dict[str, Any]) -> list[dict[str, Any]]:
@@ -971,6 +1541,7 @@ class SleepReview:
             retryable_batch = False
             terminal_status = "rules_only" if pending_items else "no_evidence"
             total_reqs = 0
+            prior_rules = int(checkpoint.get("accepted_rules") or 0)
             total_in: int | None = checkpoint.get("input_tokens", 0)
             total_out: int | None = checkpoint.get("output_tokens", 0)
             total_est = int(checkpoint.get("estimated_input_tokens") or 0)
@@ -983,6 +1554,41 @@ class SleepReview:
                 total_in = (total_in + bi) if (total_in is not None and bi is not None) else None
                 total_out = (total_out + bo) if (total_out is not None and bo is not None) else None
 
+            persisted_sent_hashes: dict[str, set[str]] = {
+                row["article_key"]: set(row.get("sent_evidence_hashes") or ())
+                for row in pending_items if row.get("sent_evidence_hashes")
+            }
+            still_partial_keys: set[str] = set()
+            deferred_groups: list[dict[str, Any]] = []
+
+            def _apply_batch_progress(batch_res: dict[str, Any]) -> bool:
+                nonlocal groups, deferred_groups
+                made_progress = False
+                batch_partial = set(batch_res.get("partial_keys") or ())
+                for akey, hs in (batch_res.get("chunk_sent_hashes") or {}).items():
+                    prev = persisted_sent_hashes.setdefault(akey, set())
+                    before_len = len(prev)
+                    prev.update(hs)
+                    if len(prev) > before_len:
+                        made_progress = True
+                for item in pending_items:
+                    if item["article_key"] in persisted_sent_hashes:
+                        item["sent_evidence_hashes"] = sorted(persisted_sent_hashes[item["article_key"]])
+                done_full_ids = {
+                    row["id"] for row in batch_res["samples"].values()
+                    if row["article_key"] not in batch_partial
+                }
+                still_partial_keys.difference_update(
+                    row["article_key"] for row in batch_res["samples"].values()
+                    if row["article_key"] not in batch_partial
+                )
+                still_partial_keys.update(batch_partial)
+                if done_full_ids:
+                    made_progress = True
+                    groups = [group for group in groups if not group["current_ids"].intersection(done_full_ids)]
+                deferred_groups = list(batch_res.get("deferred_groups") or ())
+                return made_progress
+
             for receipt in checkpoint.get("receipts") or []:
                 saved_batch = receipt["batch"]
                 if (not groups or receipt["profile_revision"] != profile_revision
@@ -991,12 +1597,12 @@ class SleepReview:
                 recovered = self._decode_response(receipt["response"], saved_batch)
                 if recovered["status"] == "reviewed":
                     completed_batches.append(recovered)
-                    recovered_ids = {row["id"] for row in recovered["samples"].values()}
-                    groups = [group for group in groups if not group["current_ids"].intersection(recovered_ids)]
+                    _apply_batch_progress(recovered)
                     _accum_usage(recovered)
+            failed_rejected: list[dict[str, Any]] = []
             total_reqs = max(total_reqs, int(checkpoint.get("requests") or 0))
             while (groups and total_reqs < sleep_cfg["max_calls_per_night"]
-                   and sum(len(batch["contributions"]) for batch in completed_batches) < 2):
+                   and prior_rules + sum(len(batch["contributions"]) for batch in completed_batches) < 2):
                 batch_res = self._invoke_batch(
                     day=day, lease=lease, groups=groups, profile_revision=profile_revision,
                     sleep_cfg=sleep_cfg, requests_so_far=total_reqs,
@@ -1006,18 +1612,23 @@ class SleepReview:
                 if bstatus != "reviewed":
                     retryable_batch = bstatus in _RETRYABLE_REVIEWS
                     failed_keys.extend(batch_res.get("keys") or [])
+                    failed_rejected.extend(batch_res.get("rejected_rules") or ())
                     last_error = str(batch_res.get("error") or bstatus)
                     if not completed_batches:
                         terminal_status = bstatus
                     break
                 completed_batches.append(batch_res)
-                done_ids = {row["id"] for row in batch_res["samples"].values()}
-                groups = [group for group in groups if not group["current_ids"].intersection(done_ids)]
+                if not _apply_batch_progress(batch_res):
+                    break
             if completed_batches:
-                terminal_status = "partially_reviewed" if groups else "reviewed"
+                terminal_status = "partially_reviewed" if (groups or still_partial_keys or deferred_groups) else "reviewed"
 
-            model_samples = [sample for batch in completed_batches for sample in batch["samples"].values()]
+            model_samples = [
+                sample for batch in completed_batches for sample in batch["samples"].values()
+                if sample["article_key"] not in still_partial_keys
+            ]
             contributions = [entry for batch in completed_batches for entry in batch["contributions"]]
+            rejected_rules = [*[r for batch in completed_batches for r in (batch.get("rejected_rules") or ())], *failed_rejected]
             result: dict[str, Any] = {
                 "status": terminal_status,
                 "ingested": ingested,
@@ -1033,6 +1644,10 @@ class SleepReview:
                 "input_budget_tokens": sleep_cfg["max_input_tokens"],
                 "reviews": [],
             }
+            if rejected_rules:
+                result["rejected_rules"] = rejected_rules
+            if deferred_groups:
+                result["deferred_evidence"] = deferred_groups
             if last_error:
                 result["error"] = last_error
 
@@ -1074,25 +1689,45 @@ class SleepReview:
                 now_dt = datetime.fromisoformat(now)
                 db.executemany(
                     """UPDATE sleep_review_items SET status='reviewed', reviewed_day=?, attempts=attempts+1,
-                       next_retry_at=NULL, last_error='', updated_at=?
+                       next_retry_at=NULL, last_error='', updated_at=?,
+                       payload_json=json_remove(payload_json,'$.retry_day','$.sent_evidence_hashes')
                        WHERE article_key=? AND feedback_id=? AND status='pending'""",
                     [
                         (day, now, s["article_key"], s["id"])
                         for s in live_samples if s["id"] in reviewed_map
                     ],
                 )
+                if still_partial_keys:
+                    db.executemany(
+                        """UPDATE sleep_review_items SET updated_at=?,
+                           payload_json=json_set(payload_json,'$.sent_evidence_hashes',json(?))
+                           WHERE article_key=? AND feedback_id=? AND status='pending'""",
+                        [
+                            (now, _json(sorted(persisted_sent_hashes[pkey])), pkey, pending_map[pkey])
+                            for pkey in sorted(still_partial_keys)
+                            if pkey in persisted_sent_hashes and pkey in pending_map
+                        ],
+                    )
                 db.executemany(
-                    "UPDATE sleep_review_items SET attempts=attempts+1, next_retry_at=?, last_error=?, updated_at=? WHERE article_key=? AND feedback_id=? AND status='pending'",
+                    """UPDATE sleep_review_items SET attempts=attempts+1, next_retry_at=?, last_error=?, updated_at=?,
+                       payload_json=json_set(payload_json,'$.retry_day',?)
+                       WHERE article_key=? AND feedback_id=? AND status='pending'""",
                     [
                         (
                             (now_dt + timedelta(minutes=min(240, 10 * (1 << min(current_queue.get(fkey, ("", "", 0))[2], 4))))).isoformat(timespec="microseconds"),
-                            last_error[:180], now, fkey, pending_map[fkey],
+                            last_error[:180], now, day, fkey, pending_map[fkey],
                         )
                         for fkey in dict.fromkeys(failed_keys)
                     ],
                 )
+                model_fb_ids = {row["id"] for row in model_samples if row["id"] in live_fb_ids}
                 result["reviews"], result["articles"] = reviewed_rows, len(reviewed_articles)
-                result["model_articles"] = sum(row["id"] in live_fb_ids for row in model_samples)
+                result["model_articles"] = len(model_fb_ids)
+                result["local_articles"] = max(0, result["articles"] - result["model_articles"])
+                result["model_batch_sends"] = len(completed_batches)
+                result["model_chunk_sends"] = sum(
+                    len(batch.get("samples") or ()) for batch in completed_batches
+                )
 
                 cooled = self._audit_recent_query_roi(db, day)
                 plans = []
@@ -1124,13 +1759,14 @@ class SleepReview:
                         plans.append({**plan, "id": ident, "status": status, "baseline_version": baseline})
                         if len(plans) == 2:
                             break
+                remaining_rule_cap = max(0, 2 - prior_rules)
                 verified = [
                     {**entry, "day": day, "accepted_at": now,
                      "expires_on": (datetime.fromisoformat(day) + timedelta(days=30)).date().isoformat()}
                     for entry in contributions if set(entry["feedback_ids"]) <= valid
                     and live_fb_ids.intersection(entry["feedback_ids"])
                     and (scope.get(entry["direction_id"]) or {}).get("sleep_public_name")
-                ][:2]
+                ][:remaining_rule_cap]
                 direction_depths = {}
                 if self.taste is not None:
                     current = self.taste.current(connection=db)
@@ -1159,7 +1795,22 @@ class SleepReview:
                         plans.append({"id": ident, "query": query, "reason": item["suggestion"],
                                       "direction_id": item["direction_id"], "status": row["status"],
                                       "feedback_ids": item.get("feedback_ids", [])})
-                if self.taste is not None and (pending_items or needs_reconcile or plans or not use_model):
+                pending_after, next_item_retry = db.execute(
+                    """SELECT COUNT(*),MIN(CASE WHEN next_retry_at>? THEN next_retry_at END)
+                       FROM sleep_review_items WHERE status='pending' AND attempts<?""",
+                    (now, _MAX_ITEM_ATTEMPTS),
+                ).fetchone()
+                result["pending_after"] = int(pending_after)
+                retry_at = (
+                    next_item_retry
+                    or ((now_dt + timedelta(minutes=10)).isoformat(timespec="microseconds") if still_partial_keys else None)
+                ) if (
+                    (retryable_batch or bool(still_partial_keys))
+                    and result["status"] in ("partially_reviewed", *_RETRYABLE_REVIEWS)
+                    and owned_run["attempts"] < 4 and total_reqs < sleep_cfg["max_calls_per_night"]
+                ) else None
+                skip_retry_commit = bool(retry_at) and not reviewed_articles and not verified and not plans and not needs_reconcile
+                if self.taste is not None and not skip_retry_commit and (pending_items or needs_reconcile or plans or not use_model):
                     consolidated = self.taste.consolidate_from_sleep(
                         sleep_day=day, reviewed_articles=reviewed_articles,
                         taste_updates={"contributions": verified},
@@ -1174,19 +1825,12 @@ class SleepReview:
                         replay_gate=changelog.get("replay_gate") or {},
                         rule_replay=changelog.get("rule_replay") or {},
                     )
-                pending_after, next_item_retry = db.execute(
-                    """SELECT COUNT(*),MIN(CASE WHEN next_retry_at>? THEN next_retry_at END)
-                       FROM sleep_review_items WHERE status='pending' AND attempts<?""",
-                    (now, _MAX_ITEM_ATTEMPTS),
-                ).fetchone()
-                result["pending_after"] = int(pending_after)
-                retry_at = next_item_retry if (
-                    retryable_batch and result["status"] in ("partially_reviewed", *_RETRYABLE_REVIEWS)
-                    and owned_run["attempts"] < 4 and total_reqs < sleep_cfg["max_calls_per_night"]
-                ) else None
-                resume = _json({key: result[key] for key in (
-                    "requests", "input_tokens", "output_tokens", "estimated_input_tokens",
-                )}) if retry_at else None
+                resume = _json({
+                    **{key: result[key] for key in (
+                        "requests", "input_tokens", "output_tokens", "estimated_input_tokens",
+                    )},
+                    "accepted_rules": prior_rules + len(verified),
+                }) if retry_at else None
                 db.execute("""UPDATE sleep_review_runs SET finished_at=?,cursor_at=?,cursor_id=?,result_json=?,
                             lease_id=NULL,retry_at=?,checkpoint_json=?
                             WHERE day=? AND lease_id=?""",
@@ -1231,34 +1875,71 @@ class SleepReview:
         return ""
 
     @staticmethod
-    def _decode(reply: str, batch: dict[str, Any]) -> list[dict[str, Any]]:
+    def _decode(reply: str, batch: dict[str, Any], *, rejected: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         value = parse_json_block(reply)
         if not isinstance(value, dict) or set(value) != {"rules"} or not isinstance(value["rules"], list) or len(value["rules"]) > 2:
             raise ValueError("invalid sleep rules")
         sent = json.loads(batch["content"])
-        articles = {row["id"]: row for row in sent["articles"]}
         scopes = {scope["id"]: scope["available_rules"] for scope in sent["scopes"]}
+        ref_map: dict[str, tuple[dict[str, Any], list[str]]] = {}
+        for art in sent["articles"]:
+            items = art.get("evidence_items") or []
+            quotes = [item["quote"] for item in items if item.get("quote")] or ([art["conclusion"]] if art.get("conclusion") else [])
+            ref_map[art["id"]] = (art, quotes)
+            for item in items:
+                if item.get("id") and item.get("quote"):
+                    ref_map[item["id"]] = (art, [item["quote"]])
+
+        def _reject(reason: str, rule: Any) -> None:
+            if rejected is not None:
+                rejected.append({
+                    "reason": reason,
+                    "scope_id": rule.get("scope_id") if isinstance(rule, dict) else None,
+                    "criterion": rule.get("criterion") if isinstance(rule, dict) else None,
+                })
+
         contributions = []
         accepted = set()
         for rule in value["rules"]:
             if not isinstance(rule, dict) or set(rule) != {"scope_id", "criterion", "conditions", "evidence_ids"}:
+                _reject("invalid_rule_fields", rule)
                 continue
             scope_id, name = rule["scope_id"], rule["criterion"]
             conditions, refs = rule["conditions"], rule["evidence_ids"]
             if (type(scope_id) is not int or not isinstance(name, str)
                     or not isinstance(conditions, list) or not all(isinstance(c, str) for c in conditions)
-                    or not isinstance(refs, list) or len(refs) < 2 or not all(isinstance(ref, str) and ref in articles for ref in refs)
+                    or not isinstance(refs, list) or len(refs) < 2 or not all(isinstance(ref, str) and ref in ref_map for ref in refs)
                     or len(set(refs)) != len(refs)):
+                _reject("invalid_rule_types_or_refs", rule)
+                continue
+            art_ids = [ref_map[ref][0]["id"] for ref in refs]
+            if len(set(art_ids)) != len(refs):
+                _reject("duplicate_article_refs", rule)
                 continue
             choice = {"criterion": name, "conditions": sorted(conditions)}
             key = scope_id, name, tuple(choice["conditions"])
-            if key in accepted or choice not in scopes.get(scope_id, []) or not any(ref in batch["samples"] for ref in refs):
+            if key in accepted or choice not in scopes.get(scope_id, []) or not any(aid in batch["samples"] for aid in art_ids):
+                _reject("rule_not_in_available_scope_or_missing_current", rule)
                 continue
-            rows = [batch["rows"][ref] for ref in refs]
+            rows = [batch["rows"][aid] for aid in art_ids]
             if any(_same_review_article(row, prior) for index, row in enumerate(rows) for prior in rows[:index]):
+                _reject("same_review_article", rule)
                 continue
-            if not all(articles[ref]["scope_id"] == scope_id and articles[ref]["vote"] in _POSITIVE_VOTES
-                       and grounded_criterion_matches(name, articles[ref]["conclusion"] or "", tuple(conditions)) for ref in refs):
+            per_ref_matches: list[list[str]] = []
+            scope_ok = True
+            for ref in refs:
+                art, quotes = ref_map[ref]
+                if art["scope_id"] != scope_id or art["vote"] not in _POSITIVE_VOTES:
+                    scope_ok = False
+                    break
+                matches = [q for q in quotes if grounded_criterion_matches(name, q, tuple(conditions))]
+                if not matches:
+                    scope_ok = False
+                    break
+                per_ref_matches.append(matches)
+            matched_quotes = _select_distinct_quotes(per_ref_matches) if scope_ok else None
+            if not matched_quotes or len(matched_quotes) != len(refs):
+                _reject("ungrounded_evidence_or_scope_mismatch", rule)
                 continue
             domain, direction, branch = _review_scope(rows[0])
             text = SCREENING_CRITERIA[name] + "，" + "、".join(EVIDENCE_CONDITIONS[c] for c in choice["conditions"]) + "。"
@@ -1268,8 +1949,8 @@ class SleepReview:
                 "direction_id": direction, "topic_branch": branch, "feedback_ids": [row["id"] for row in rows],
                 "evidence_refs": [
                     {"id": ref, "feedback_id": row["id"], "article_key": row["article_key"],
-                     "material_revision": row["material_revision"], "excerpt": articles[ref]["conclusion"]}
-                    for ref, row in zip(refs, rows)
+                     "material_revision": row["material_revision"], "excerpt": quote}
+                    for ref, row, quote in zip(refs, rows, matched_quotes)
                 ],
             })
         return contributions

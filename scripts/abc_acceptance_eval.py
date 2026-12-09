@@ -29,7 +29,7 @@ import json
 import subprocess
 import sys
 import tempfile
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +43,7 @@ from tests.test_taste_sleep_acceptance import (  # 复用验收用例的画像�
     _COMPARISON_TMPL,
 )
 from mica.knowledge.settings import SettingsStore
-from mica.knowledge.workspace import _json, _now
+from mica.knowledge.workspace import _json, _now, workspace_clock
 import sim_taste_sleep_14d as sim  # 复用沙盒装配/真实模型池拷贝
 
 BATCHES = 6
@@ -86,7 +86,7 @@ def _batch_articles(domain: str, batch_idx: int) -> list[dict[str, Any]]:
     carrier×2=对照实测(评分进规则) / fb×2=共享被评概念(B 臂升) / sleep×2=独占概念+对照引文(C 臂升) /
     edge×2=边界综述 / off×2=易混淆跑偏 / filler×2=无信号垫底。批 4+ 的 carrier/fb 属切换方向。"""
     spec = _ACCEPTANCE_PROFILES[domain]
-    shift_phase = batch_idx >= 4
+    shift_phase = batch_idx >= 3
     term = spec["shift_term"] if shift_phase else spec["term"]
     articles: list[dict[str, Any]] = []
     carrier_topics = ("cache consistency", "queue fairness") if domain == "数据库" else         (("photometry drift", "orbit timing") if domain == "天文学" else ("pipe burst", "pressure wave"))
@@ -135,7 +135,7 @@ def _batch_articles(domain: str, batch_idx: int) -> list[dict[str, Any]]:
 
 def _feedback_script(domain: str, batch_idx: int, urls: dict[str, str]) -> list[dict[str, str]]:
     """锁定反馈脚本（urls: url→label）：每批评 2 篇对口；批 6 先手滑误标再当场改评（L03）。"""
-    shift_phase = batch_idx >= 4
+    shift_phase = batch_idx >= 3
     votes = []
     for i in range(2):
         url = next(u for u, lab in urls.items() if lab.endswith(f"carrier{i}"))
@@ -156,7 +156,7 @@ class Arm:
 
     def __init__(self, root: Path, domain: str, *, real_llm: bool, source_db: Path | None) -> None:
         spec = _profile_spec(domain)
-        box = sim._create_sandbox(root, spec["profile"], real_llm=real_llm, source_db=source_db)
+        box = sim._create_sandbox(root, spec["profile"], real_llm=real_llm, source_db=source_db, use_cache=False)
         self.box = box
         self.domain = domain
         self.ws = box["ws"]
@@ -214,8 +214,7 @@ class Arm:
                                     reason_code=vote.get("reason_code"), reason=vote.get("reason", ""))
 
     def sleep_night(self, day: str, start: str) -> dict[str, Any]:
-        cutoff = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat(timespec="microseconds")
-        self.sleep_review.run(day=day, start=start, cutoff=cutoff, use_model=True)
+        self.sleep_review.run(day=day, start=start, cutoff=_now(), use_model=True)
         with self.ws.connection() as db:
             row = db.execute("SELECT result_json FROM sleep_review_runs WHERE day=?", (day,)).fetchone()
         return json.loads(row[0])
@@ -270,20 +269,6 @@ def _metrics(top5: list[str], batch_labels: dict[str, str]) -> dict[str, Any]:
             "top5": top5}
 
 
-def _excluded_sleep_domains(settings: Any) -> Any:
-    """真实模式下拆掉 sim 的全局回答缓存对睡梦的覆盖：sleep 直连，其余口径无调用。"""
-    inner = settings.invoke_pool_model
-    uncached = SettingsStore.invoke_pool_model
-
-    def patched(*, app: str, messages: list[dict[str, str]], **options: Any) -> dict[str, Any]:
-        if app == "sleep":
-            return uncached(settings, app=app, messages=messages, **options)
-        return inner(app=app, messages=messages, **options)
-
-    settings.invoke_pool_model = patched  # type: ignore[method-assign]
-    return settings
-
-
 def run_protocol(domains: list[str], batches: int, *, real_llm: bool, source_db: Path | None,
                  output: Path | None) -> int:
     commit = subprocess.run(["git", "-C", str(_REPO_ROOT), "rev-parse", "HEAD"],
@@ -299,28 +284,33 @@ def run_protocol(domains: list[str], batches: int, *, real_llm: bool, source_db:
     offtrack_first, offtrack_last = 0, 0
 
     for domain in domains:
-        with tempfile.TemporaryDirectory(prefix=f"abc_{domain}_") as tmp:
+        day0 = date(2026, 2, 1)
+        now = datetime.combine(day0, time(8), tzinfo=timezone.utc)
+        with workspace_clock(lambda: now), tempfile.TemporaryDirectory(prefix=f"abc_{domain}_") as tmp:
             arms = {name: Arm(Path(tmp) / name, domain, real_llm=real_llm, source_db=source_db)
                     for name in ("A", "B", "C")}
             aa_envs = [Arm(Path(tmp) / f"AA{k}", domain, real_llm=real_llm, source_db=source_db)
                        for k in range(AA_REPEATS)]
-            day0 = date.today()
             daily: list[dict[str, Any]] = []
-            prev_c_gain = 0
             for k in range(batches):
-                day = (day0 + timedelta(days=k)).isoformat()
-                start = (datetime.now(timezone.utc) - timedelta(hours=1 + k)).isoformat(timespec="microseconds")
+                morning = datetime.combine(day0 + timedelta(days=k), time(8), tzinfo=timezone.utc)
+                now = morning
+                day = morning.date().isoformat()
                 urls = {name: arm.seed_batch(k) for name, arm in arms.items()}
                 aa_tops = []
                 for aa in aa_envs:
-                    aa_urls = aa.seed_batch(k)
+                    aa.seed_batch(k)
                     aa_tops.append(aa.top5(day, force=True))
                 aa_stable = len(set(tuple(t) for t in aa_tops)) == 1
+                now = morning + timedelta(hours=4)
+                start = _now()
                 votes = _feedback_script(domain, k, urls["B"])
                 for name in ("B", "C"):
                     arms[name].apply_feedback(votes)
+                now = morning + timedelta(hours=12)
                 receipt = arms["C"].sleep_night(day, start)
                 comparable = receipt.get("status") == "reviewed"
+                now = morning + timedelta(hours=13)
                 tops = {name: arm.top5(day, force=(name == "C")) for name, arm in arms.items()}
                 batch_labels = urls["A"]  # url→label
                 m = {name: _metrics(tops[name], batch_labels) for name in arms}
@@ -345,7 +335,7 @@ def run_protocol(domains: list[str], batches: int, *, real_llm: bool, source_db:
             off_last = sum(d["metrics"]["C"]["offtrack5"] for d in daily[-2:] if d["comparable"])
             offtrack_first += off_first
             offtrack_last += off_last
-            per_profile_pass = (c_cum > 0 and c_cum >= prev_c_gain and len(daily) >= 3)
+            per_profile_pass = (c_cum > 0 and off_last <= off_first and len(daily) >= 3)
             verdict = ("通过" if per_profile_pass and c_cum > 0 else
                        "有改善迹象但未达标" if c_cum > 0 else "失败")
             report["profiles"][domain] = {"daily": daily, "feedback_gain_cum": fb_cum, "sleep_gain_cum": c_cum,

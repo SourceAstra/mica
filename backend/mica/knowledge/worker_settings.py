@@ -26,7 +26,6 @@ FIELDS = [
     _field("briefing_knowledge_page_limit", "知识摘要筛选", "冲突比对知识页上限", 80, 1, 2000, "页"),
     _field("briefing_head_candidate_limit", "知识摘要产出", "头条重排候选上限", 48, 1, 1000, "条"),
     _field("briefing_head_limit", "知识摘要产出", "常规头条上限", 6, 1, 200, "条", "另保留原有的一个跨界探索槽。"),
-    _field("briefing_min_head_count", "知识摘要产出", "放宽同源限制的头条数量", 4, 1, 200, "条", "不足此数量时允许继续补入同源候选。"),
     _field("briefing_synthesis_candidate_limit", "知识摘要产出", "模型合成输入上限", 5, 1, 200, "条"),
     _field("briefing_idea_limit", "知识摘要产出", "跨信号研判切入点上限", 2, 0, 20, "个"),
 ]

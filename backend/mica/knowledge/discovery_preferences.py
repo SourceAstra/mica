@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
 
+from .source_excerpt import split_sentences
 from .workspace import WorkspaceError, _id
 
 DEPTH_LEVELS = {"inherit": 0, "overview": 1, "practical": 2, "expert": 3}
@@ -93,6 +94,7 @@ def normalize_directions(raw: Any, domains: list[str], description: str, *, infe
         directions.append({
             "id": ident, "domain": domain, "name": name, "question": text(item.get("question", ""), 500),
             "terms": terms(item.get("terms", [])), "avoid_terms": terms(item.get("avoid_terms", [])),
+            **({"aliases": aliases} if (aliases := terms(item.get("aliases", []))) else {}),
             "depth": depth, "evidence": evidence, "quote": quote if quote in description else "",
             "origin": "inferred" if inferred or item.get("origin") == "inferred" else "manual",
             "public_search": not inferred and item.get("public_search") is True and bool(query),
@@ -214,6 +216,9 @@ class DirectionFit:
     reason: str = ""
     weight: float = 0.0
     weak_match: bool = False
+    matched_terms: tuple[str, ...] = ()
+    via_example: bool = False
+    direction_terms: tuple[str, ...] = ()
 
     @property
     def confirmed_direction_id(self) -> str:
@@ -221,39 +226,98 @@ class DirectionFit:
 
 
 _TERM_SEPARATORS = re.compile(r"[\s_-]+")
-_TERM_EQUIVALENTS = {
-    term: forms
-    for forms in (
-        ("data center network", "data center networks", "datacenter network", "datacenter networks"),
-        ("programmable switch", "programmable switches", "programmable network switch", "programmable network switches"),
-        ("switch pipeline", "switch pipelines"),
-        ("packet scheduling", "packet scheduler", "packet schedulers"),
-    )
-    for term in forms
-}
-_AMBIGUOUS_TERMS = {"p4", "dpu", "dpus"}
-_DATA_PLANE_FOCUS = {
-    *_TERM_EQUIVALENTS["programmable switch"], *_TERM_EQUIVALENTS["switch pipeline"],
-    *_TERM_EQUIVALENTS["packet scheduling"], "data plane", "dataplane",
-    "可编程交换机", "数据中心交换", "交换流水线", "数据平面", "分组调度", "包调度",
-}
-_DATA_PLANE_CONTEXT = (
-    "data plane", "dataplane", "forwarding device", "forwarding devices", "packet forwarding",
-    "packet processing", "数据平面", "转发设备", "报文转发", "分组处理",
+# 仅过滤通用英语虚词与高频泛学术词，不包含任何行业/硬件/芯片/网络领域词表。
+_STEM_STOP = frozenset(
+    "a an the of for in on to from with and or by at as is are be via into over under up down out per non "
+    "data center scale control level system systems model models method methods approach framework "
+    "based using high large multi real time new fast".split()
 )
-_PROGRAM_CONTEXT = ("program", "programs", "programming", "compiler", "compilation", "程序", "编程", "编译")
-# 每条规则依次声明方向词、对象词和必需语境组。
-_RELATED_EVIDENCE = (
-    (_DATA_PLANE_FOCUS | {"p4"}, ("p4",), _DATA_PLANE_CONTEXT, (*_PROGRAM_CONTEXT, "verification", "验证")),
-    (_DATA_PLANE_FOCUS, ("smartnic", "smartnics"), (*_PROGRAM_CONTEXT, *_DATA_PLANE_CONTEXT)),
-    (_DATA_PLANE_FOCUS, ("dpu", "dpus", "tofino", "pensando", "bluefield"),
-     ("ip lookup", "forwarding table", "packet forwarding", "packet processing", "路由查表", "报文转发")),
-)
+_CJK_STOP_CHARS = frozenset("的和与在中有于对为及等")
 
 
 def _term_key(term: str) -> str:
-    normalized = term.casefold()
+    normalized = term.casefold().strip()
     return _TERM_SEPARATORS.sub(" ", normalized) if normalized.isascii() else normalized
+
+
+def _is_short_alnum_code(key: str) -> bool:
+    """2 字符以内的字母+数字短代号（如 P4/L2/V8/5G）单凭字面易歧义，需结合方向语境触发。"""
+    return len(key) <= 2 and key.isascii() and any(c.isalpha() for c in key) and any(c.isdigit() for c in key)
+
+
+def _word_morphs(word: str) -> list[str]:
+    """通用英语词形变化（单复数与 -ing/-er 派生），零领域硬编码。"""
+    forms = [word]
+    if not word.isascii() or len(word) < 4:
+        return forms
+    if word.endswith("ies") and len(word) >= 5:
+        forms.append(word[:-3] + "y")
+    elif word.endswith("y") and word[-2] not in "aeiou":
+        forms.append(word[:-1] + "ies")
+    if word.endswith(("tches", "shes", "xes", "zes", "sses")) and len(word) >= 5:
+        forms.append(word[:-2])
+    elif word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        forms.append(word[:-1])
+    else:
+        forms.append(word + ("es" if word.endswith(("ch", "sh", "x", "z", "s")) else "s"))
+    if word.endswith("ing") and len(word) >= 6:
+        base = word[:-3]
+        forms.extend((base + "er", base + "ers"))
+    elif word.endswith("ers") and len(word) >= 6:
+        forms.extend((word[:-3] + "ing", word[:-1]))
+    elif word.endswith("er") and len(word) >= 5:
+        forms.extend((word[:-2] + "ing", word + "s"))
+    return list(dict.fromkeys(forms))
+
+
+def _term_forms(term: str) -> tuple[str, ...]:
+    """生成通用词形与相邻复合词空格变体（如 data center networks <-> datacenter networks）。"""
+    key = _term_key(term or "")
+    if not key:
+        return ()
+    if not key.isascii():
+        return (key,)
+    parts = key.split()
+    forms = [key]
+    prefix = " ".join(parts[:-1])
+    for morph in _word_morphs(parts[-1]):
+        forms.append(f"{prefix} {morph}".strip() if prefix else morph)
+    if 2 <= len(parts) <= 3:
+        for form in list(forms):
+            fp = form.split()
+            if len(fp) == 2:
+                forms.append(fp[0] + fp[1])
+            elif len(fp) == 3:
+                forms.append(fp[0] + fp[1] + " " + fp[2])
+                forms.append(fp[0] + " " + fp[1] + fp[2])
+    return tuple(dict.fromkeys(forms))
+
+
+def _stem_token(tok: str) -> str:
+    w = tok.casefold()
+    if not w.isascii() or len(w) < 4 or w in _STEM_STOP:
+        return ""
+    for suf in (
+        "ability", "ibility", "ations", "ation", "ments", "ment", "ities", "ity",
+        "ings", "ing", "able", "ible", "ers", "er", "ies", "es", "ed", "s",
+    ):
+        if w.endswith(suf) and len(w) - len(suf) >= 4:
+            w = w[:-len(suf)]
+            break
+    if len(w) >= 5 and w[-1] == w[-2] and w[-1] in "bdgmnprt":
+        w = w[:-1]
+    return "" if w in _STEM_STOP else w
+
+
+def _extract_stems(text: str) -> set[str]:
+    low = text.casefold()
+    stems = {s for tok in re.findall(r"[a-z][a-z0-9]{3,}", low) if (s := _stem_token(tok))}
+    for seg in re.findall(r"[\u4e00-\u9fff]{2,}", low):
+        for i in range(len(seg) - 1):
+            bg = seg[i : i + 2]
+            if not any(ch in _CJK_STOP_CHARS for ch in bg):
+                stems.add(bg)
+    return stems
 
 
 def _match(term: str, text: str) -> bool:
@@ -264,34 +328,206 @@ def _match(term: str, text: str) -> bool:
     return normalized in text
 
 
-def _strong_hits(terms: list[str], text: str) -> list[str]:
+def _direction_match_terms(direction: dict[str, Any]) -> list[str]:
+    """合并方向主词与用户可编辑的双语任务别名（零全局词表硬编码）。"""
+    return list(dict.fromkeys([*(direction.get("terms") or ()), *(direction.get("aliases") or ())]))
+
+
+def _strong_hits(terms: list[str], text: str, *, alias_keys: set[str] | None = None) -> list[str]:
     hits: dict[str, str] = {}
-    contextual_terms = _AMBIGUOUS_TERMS if any(_term_key(term) in _DATA_PLANE_FOCUS for term in terms) else {"p4"}
+    alias_keys = alias_keys or set()
     for term in terms:
         key = _term_key(term)
-        if key in contextual_terms:
+        if not key or _is_short_alnum_code(key):
             continue
-        forms = _TERM_EQUIVALENTS.get(key, (key,))
+        forms = _term_forms(term)
+        canonical = forms[0]
         if _match(term, text):
-            hits[forms[0]] = f"字面命中「{term}」"
+            label = "别名命中" if key in alias_keys else "字面命中"
+            hits[canonical] = f"{label}「{term}」"
         elif alias := next((form for form in forms if form != key and _match(form, text)), ""):
-            hits.setdefault(forms[0], f"等价词形「{alias}」")
+            hits.setdefault(canonical, f"等价词形「{alias}」")
     return list(hits.values())
 
 
-def _related_reason(direction: dict[str, Any], text: str) -> str:
-    keys = {_term_key(term) for term in direction["terms"]}
-    for focus, anchors, *contexts in _RELATED_EVIDENCE:
-        if keys.isdisjoint(focus):
+def _related_reason(direction: dict[str, Any], title: str, excerpt: str) -> str:
+    """零硬编码组合词干弱关联：从用户自身方向词提取词干，跨词干共现且标题命中时进入待确认。"""
+    full_text = f"{title} {excerpt}".casefold()
+    if any(_match(term, full_text) for term in direction["avoid_terms"]):
+        return ""
+    title_stems = _extract_stems(title)
+    full_stems = _extract_stems(full_text)
+    stem_to_terms: dict[str, set[int]] = {}
+    all_terms = _direction_match_terms(direction)
+    for idx, term in enumerate(all_terms):
+        key = _term_key(term)
+        if not key or _is_short_alnum_code(key):
             continue
-        if anchor := next((term for term in anchors if _match(term, text)), ""):
-            support = [next((term for term in group if _match(term, text)), "") for group in contexts]
-            if all(support) and not any(_match(term, text) for term in direction["avoid_terms"]):
-                return f"语义关联「{'、'.join([anchor, *support])}」（候选待确认）"
+        for stem in _extract_stems(key):
+            stem_to_terms.setdefault(stem, set()).add(idx)
+    matched_stems = set(stem_to_terms) & full_stems
+    matched_title_stems = set(stem_to_terms) & title_stems
+    contributing_terms = {idx for s in matched_stems for idx in stem_to_terms[s]}
+    if len(matched_stems) >= 3 and len(contributing_terms) >= 2 and len(matched_title_stems) >= 1:
+        shown = sorted(matched_stems)[:4]
+        return f"语义关联「{'、'.join(shown)}」（候选待确认）"
+    for term in all_terms:
+        key = _term_key(term)
+        if _is_short_alnum_code(key) and _match(key, full_text) and len(matched_stems) >= 2:
+            shown = [term, *sorted(matched_stems)[:3]]
+            return f"语义关联「{'、'.join(shown)}」（候选待确认）"
     return ""
 
 
 _SCOPE_STOP = frozenset("a an the of for in on to from with our new study analysis approach method based and or by toward towards evaluation framework".split())
+# 通用谓词/语篇结构正则（不含任何领域词或指标词表）：用于区分「被测指标」「背景对比」与「本文研究对象/设计约束/验证机制」。
+_METRIC_PRED_BEFORE = re.compile(
+    r"\b(?:reduces?|lowers?|decreases?|cuts?|minimizes?|improves?|increases?|boosts?|enhances?|achieves?|attains?|yields?|measures?|"
+    r"outperforms?|lower|higher|better|faster|slower|smaller|larger|"
+    r"(?:by\s+(?:up\s+to\s+)?)?\d[\d.,%×x~-]*\s*(?:%|×|x)?\s+(?:on|in|for))\b|"
+    r"(?:降低|减少|提升|提高|改善|优化|缩短|增加)",
+    re.IGNORECASE,
+)
+_ENV_MODIFIER_AFTER = re.compile(
+    r"^\s+(?:conditions?|dynamics|traces?|environments?|settings?|scenarios?|fluctuations?)\b|"
+    r"^(?:条件|环境|波动|动态|场景)",
+    re.IGNORECASE,
+)
+_METRIC_NOUN_AFTER = re.compile(
+    r"\b(?:reduction|gain|improvement|increase|decrease|drop|violation|violations|overhead|bounds?|by\s+\d|than\b|compared\b|vs\.?\b)\b|"
+    r"(?:下降|提升|降低|改善|减少|增加)",
+    re.IGNORECASE,
+)
+_STUDY_FRAME_RE = re.compile(
+    r"\b(?:our\s+(?:design|system|approach|method|algorithm|technique|architecture|prototype|framework|solution|work)|"
+    r"we\s+(?:design|propose|present|build|implement|develop|introduce|study|investigate|formulate|prototype)|"
+    r"this\s+(?:paper|work|study)\s+(?:proposes?|presents?|introduces?|studies|investigates|addresses|tackles|solves)|"
+    r"challenging|challenge|constraints?|fundamental\s+(?:problem|issue|limitation|challenge)|"
+    r"diminishing|degrading|bottlenecks?|ineffective|insufficient|"
+    r"avoids?|eliminates?|prevents?|implemented\s+on|prototyped\s+on|deployed\s+on)\b|"
+    r"(?:本文|我们)(?:提出|设计|实现|构建|研究|解决)|(?:设计约束|核心问题|关键挑战|瓶颈|失效|不足|避免|消除|部署在)",
+    re.IGNORECASE,
+)
+_CONTRAST_PREFIX_RE = re.compile(
+    r"^(?:unlike|in contrast to|contrary to|compared (?:to|with)|relative to|while (?:existing|prior|traditional|conventional|legacy)|"
+    r"whereas (?:existing|prior|traditional|conventional)|不同于|与.{1,24}相比)",
+    re.IGNORECASE,
+)
+
+
+
+
+def _is_measured_metric_role(term: str, quotes: Sequence[str], metrics: Sequence[str]) -> bool:
+    """按谓词-论元语法判断：该方向词在本文中是否仅作为被测指标/结果度量出现，而非研究对象。"""
+    forms = _term_forms(term)
+    if any(any(_match(form, str(m or "").casefold()) for form in forms) for m in metrics):
+        return True
+    for quote in quotes:
+        ql = str(quote or "").casefold()
+        for form in forms:
+            pat = r"[\s_-]+".join(re.escape(p) for p in re.split(r"[\s_-]+", form)) if form.isascii() else re.escape(form)
+            rx = re.compile(rf"(?<![a-z0-9]){pat}(?![a-z0-9])" if form.isascii() else pat)
+            for m in rx.finditer(ql):
+                left = ql[max(0, m.start() - 40): m.start()]
+                right = ql[m.end(): min(len(ql), m.end() + 40)]
+                if _METRIC_PRED_BEFORE.search(left) or _METRIC_NOUN_AFTER.search(right):
+                    return True
+    return False
+
+
+def _effective_clause(sent: str) -> str:
+    """若句子以背景/基线对比从句开头（如 'Unlike X, our Y...'），仅检验主句陈述的本文工作。"""
+    if _CONTRAST_PREFIX_RE.search(sent.strip()):
+        parts = re.split(r"[,，]", sent, maxsplit=1)
+        return parts[1].strip() if len(parts) > 1 else ""
+    return sent
+
+
+def _match_in_prose(form: str, clause: str) -> bool:
+    """在正文句子中匹配方向词；若英文单词仅作为专有名词词组一部分（如 'Radio Access Network'）出现，则不视作独立命中。"""
+    normalized = form.casefold()
+    if not normalized.isascii():
+        return normalized in clause.casefold()
+    pattern = _TERM_SEPARATORS.pattern.join(re.escape(part) for part in _TERM_SEPARATORS.split(normalized))
+    rx = re.compile(rf"(?<![a-z0-9]){pattern}(?![a-z0-9])", re.IGNORECASE)
+    single_word = " " not in normalized and "-" not in normalized and "_" not in normalized
+    for m in rx.finditer(clause):
+        token = clause[m.start():m.end()]
+        if single_word and token[:1].isupper():
+            before = clause[:m.start()]
+            if re.search(r"[A-Z][a-z]+\s+$", before):
+                continue
+        after = clause[m.end():]
+        if _ENV_MODIFIER_AFTER.search(after):
+            continue
+        return True
+    return False
+
+
+def _is_plain_single_word(term: str) -> bool:
+    key = _term_key(term or "").strip()
+    return bool(key) and key.isascii() and " " not in key and "-" not in key and "_" not in key
+
+
+def _direction_task_anchors(direction_terms: Sequence[str], exclude_term: str) -> tuple[str, ...]:
+    """当方向包含多个复合任务词（>=2）时，提取具体任务锚点词，避免孤立单词命中脱离画像任务上下文。"""
+    excluded = set(_term_forms(exclude_term))
+    compound_terms = [
+        _term_key(raw or "").strip()
+        for raw in direction_terms
+        if _term_key(raw or "").strip() and not _is_plain_single_word(raw)
+    ]
+    if len(set(compound_terms)) < 2:
+        return ()
+    anchors: list[str] = []
+    for key in compound_terms:
+        if key.isascii():
+            for tok in re.findall(r"[a-z][a-z0-9]{2,}", key):
+                if tok not in _SCOPE_STOP and tok not in excluded:
+                    anchors.append(tok)
+        elif key not in excluded:
+            anchors.append(key)
+    return tuple(dict.fromkeys(anchors))
+
+
+def _links_to_direction_task(term: str, direction_terms: Sequence[str], title: str, excerpt: str) -> bool:
+    if not _is_plain_single_word(term) or not direction_terms:
+        return True
+    anchors = _direction_task_anchors(direction_terms, term)
+    if not anchors:
+        return True
+    full_text = f"{title or ''} {excerpt or ''}".casefold()
+    return any(
+        any(_match(form, full_text) for form in _term_forms(anchor))
+        for anchor in anchors
+    )
+
+
+def _find_direction_evidence_sentence(
+    term: str,
+    title: str,
+    excerpt: str,
+    quotes: Sequence[str] = (),
+    metrics: Sequence[str] = (),
+    direction_terms: Sequence[str] = (),
+) -> str:
+    """从标题和摘要中找出能证明文章以该词为研究对象、设计约束或验证机制的原句（不限单词/多词）。"""
+    if _is_measured_metric_role(term, quotes, metrics):
+        return ""
+    if not _links_to_direction_task(term, direction_terms, title, excerpt):
+        return ""
+    forms = _term_forms(term)
+    clean_title = (title or "").strip()
+    if clean_title and any(_match(form, clean_title.casefold()) for form in forms):
+        return clean_title
+    for sent in split_sentences(excerpt or ""):
+        clause = _effective_clause(sent)
+        if not clause:
+            continue
+        cl = clause.casefold()
+        if any(_match_in_prose(form, clause) for form in forms) and _STUDY_FRAME_RE.search(cl):
+            return sent
+    return ""
 
 
 def _example_phrases(text: str) -> set[str]:
@@ -334,13 +570,52 @@ def prepare_ranking_scopes(profile: dict[str, Any], feedback: Sequence[dict[str,
 def evidence_ranking_direction(row: Any, scopes: list[tuple[dict[str, Any], set[str]]],
                                fit: DirectionFit, quotes: tuple[str, ...]) -> str:
     """A soft local ranking association only; never changes the confirmed feedback direction."""
-    if fit.confirmed_direction_id or fit.status == "excluded" or not quotes or (fit.reason and not fit.weak_match):
+    if fit.confirmed_direction_id or fit.status in ("excluded", "review") or fit.weak_match or not quotes or fit.reason:
         return ""
     title, excerpt = str(row["title"] or "").casefold(), str(row["excerpt"] or "").casefold()
     candidate = _example_phrases(title)
+    if not candidate:
+        return ""
     matches = [d["id"] for d, cues in scopes if d["domain"] == row["domain"] and candidate & cues
-               and not any(_match(t, title+" "+excerpt) for t in d["avoid_terms"])]
+               and not any(_match(t, title + " " + excerpt) for t in d["avoid_terms"])]
     return matches[0] if len(matches) == 1 else ""
+
+
+def sleep_evidence_admission(
+    fit: DirectionFit,
+    *,
+    title: str = "",
+    excerpt: str = "",
+    quotes: Sequence[str] = (),
+    metrics: Sequence[str] = (),
+    evidence_direction_id: str = "",
+) -> tuple[bool, str, str]:
+    """方向门：返回 (是否通过方向门, 简明原因, 凭哪句判对口)。零词表硬编码、零批次耦合、不改基础分。"""
+    if fit.status == "excluded":
+        return False, "方向已排除", ""
+    if fit.status == "review" or fit.weak_match:
+        return False, f"方向待确认（{fit.reason or '弱匹配'}）", ""
+    if fit.confirmed_direction_id:
+        if fit.via_example:
+            return True, "显式校准正样本", (title or "").strip()
+        if not fit.matched_terms:
+            return False, "缺少具体方向依据", ""
+        non_metric = [t for t in fit.matched_terms if not _is_measured_metric_role(t, quotes, metrics)]
+        if not non_metric:
+            return False, f"仅命中被测指标词「{'、'.join(fit.matched_terms[:3])}」", ""
+        for term in non_metric:
+            ev_sent = _find_direction_evidence_sentence(
+                term, title, excerpt, quotes, metrics, direction_terms=fit.direction_terms
+            )
+            if ev_sent:
+                return True, f"命中方向依据「{term}」", ev_sent
+        unlinked = [t for t in non_metric if not _links_to_direction_task(t, fit.direction_terms, title, excerpt)]
+        if unlinked and len(unlinked) == len(non_metric):
+            return False, f"方向词「{'、'.join(unlinked[:3])}」未与当前方向的具体任务关联", ""
+        return False, f"方向词「{'、'.join(non_metric[:3])}」仅在背景或基线中顺带提及", ""
+    if evidence_direction_id:
+        return True, "命中方向正样本复现短语", (title or "").strip()
+    return False, "未命中规则方向", ""
 
 
 def learning_direction(profile: dict[str, Any], row: Any, brief: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -377,11 +652,20 @@ def assess_candidate(
             status = "excluded" if example["vote"] == "irrelevant" else "review"
             reason = PROFILE_EXCLUDED_REASON if status == "excluded" else "已标为太浅"
             return DirectionFit(status, direction["id"], direction["name"], reason, -1.5)
-        hits = _strong_hits(direction["terms"], text)
+        match_terms = _direction_match_terms(direction)
+        primary_keys = {_term_key(t) for t in (direction.get("terms") or ())}
+        alias_keys = {_term_key(t) for t in (direction.get("aliases") or ()) if _term_key(t) not in primary_keys}
+        hits = _strong_hits(match_terms, text, alias_keys=alias_keys)
+        raw_matched = tuple(
+            term for term in match_terms
+            if not _is_short_alnum_code(_term_key(term))
+            and any(_match(form, text) for form in _term_forms(term))
+        )
         if (example and example["vote"] == "wanted") or hits:
-            eligible.append((len(hits) + (20 if example else 0), direction, hits))
+            eligible.append((len(hits) + (20 if example else 0), direction, hits, raw_matched, bool(example and example["vote"] == "wanted")))
     if not eligible:
-        weak_hits = [(d, reason) for d in directions if (reason := _related_reason(d, text))]
+        title_raw, excerpt_raw = str(row["title"] or ""), str(row["excerpt"] or "")
+        weak_hits = [(d, reason) for d in directions if (reason := _related_reason(d, title_raw, excerpt_raw))]
         if len(weak_hits) == 1:
             direction, reason = weak_hits[0]
             return DirectionFit("review", direction["id"], direction["name"],
@@ -392,7 +676,7 @@ def assess_candidate(
     eligible.sort(key=lambda item: item[0], reverse=True)
     if len(eligible) > 1 and eligible[0][0] == eligible[1][0]:
         return DirectionFit(reason="同时匹配多个方向")
-    _, direction, hits = eligible[0]
+    _, direction, hits, raw_matched, via_example = eligible[0]
     ident, name = direction["id"], direction["name"]
     excluded = next((term for term in direction["avoid_terms"] if _match(term, text)), "")
     if excluded:
@@ -414,4 +698,4 @@ def assess_candidate(
     if not brief and floor:
         return DirectionFit("review", ident, name, "材料待评估深度", 0.0)
     reason = "、".join(hits[:3]) if hits else "已选作想看的样本"
-    return DirectionFit("priority", ident, name, reason, 1.35)
+    return DirectionFit("priority", ident, name, reason, 1.35, matched_terms=raw_matched, via_example=via_example, direction_terms=tuple(_direction_match_terms(direction)))

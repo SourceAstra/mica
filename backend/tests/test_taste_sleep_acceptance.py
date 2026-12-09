@@ -377,8 +377,8 @@ def test_sleep_learns_shared_criterion_not_method_words(tmp_path: Path) -> None:
     邻向好文两臂分数逐项不变（让出席位但无任何负向）。
     判定: 学到的是「同方向内优先可核验对照」这一共性，而非甲乙两种具体做法。
     （规则 grounding 与 scope 定向的纯函数契约由 test_sleep_prompt_contract 覆盖。）"""
-    dirs = [{"id": "core", "name": "调度主线", "domain": "AI算力", "terms": ["latency"], "sleep_public_name": "方向A"},
-            {"id": "neighbor", "name": "邻近吞吐", "domain": "AI算力", "terms": ["throughput"], "sleep_public_name": "方向B"}]
+    dirs = [{"id": "core", "name": "调度主线", "domain": "AI算力", "terms": ["scheduling", "latency"], "sleep_public_name": "方向A"},
+            {"id": "neighbor", "name": "邻近吞吐", "domain": "AI算力", "terms": ["crossbars", "throughput"], "sleep_public_name": "方向B"}]
     b, c = _dir_env(tmp_path / "b", "AI算力", directions=dirs), _dir_env(tmp_path / "c", "AI算力", directions=dirs)
 
     def seed(env: Any) -> dict[str, str]:
@@ -482,6 +482,183 @@ def test_sleep_learns_shared_criterion_not_method_words(tmp_path: Path) -> None:
     assert nova_url in top_c and off_url not in top_c, f"C 应换入丙；词像跑偏文被拉开不入榜：{_swaps(top_b, top_c)}"
     score_b, score_c = _scores(b), _scores(c)
     assert score_c[nova_url] > score_b[nova_url]  # 丙凭规则加成升分（aggregate 校准对全域合法生效）
+
+
+def test_sleep_blocks_pure_metric_only_direction_from_top5(tmp_path: Path) -> None:
+    """同样有定量对照数字、但方向词仅命中纯指标（latency）的文章，睡梦加分归零且不能靠该规则进前五，基础分不变。"""
+    dirs = [{"id": "core", "name": "调度主线", "domain": "AI算力", "terms": ["latency"], "sleep_public_name": "方向A"}]
+    b, c = _dir_env(tmp_path / "b_metric", "AI算力", directions=dirs), _dir_env(tmp_path / "c_metric", "AI算力", directions=dirs)
+
+    def seed(env: Any) -> dict[str, str]:
+        good = env.sources.add(title="ArXiv Good", domain="AI算力", url="https://arxiv.org/rss/cs.LG", adapter="academic_arxiv")
+        nova_src = env.sources.add(title="Nova ArXiv", domain="AI算力", url="https://arxiv.org/rss/cs.DC", adapter="academic_arxiv")
+        neutral = env.sources.add(title="Neutral ArXiv", domain="AI算力", url="https://neutral.example/rss", adapter="academic_arxiv")
+        nova_q = _COMPARISON_TMPL.format(19)
+        out = dict(
+            flow=_seed_paper(env, source_id=good["id"], title="Flow-adaptive scheduling for congestion control",
+                             url="https://arxiv.org/abs/2503.1001", excerpt=f"Flow-adaptive study. {_COMPARISON_TMPL.format(31)} across 64 nodes.",
+                             domain="AI算力", concepts=["flow-adaptive"]),
+            salt=_seed_paper(env, source_id=good["id"], title="Pressure-aware placement of tenants",
+                             url="https://arxiv.org/abs/2503.1002", excerpt=f"Pressure-aware study. {_COMPARISON_TMPL.format(12)} across 32 nodes.",
+                             domain="AI算力", concepts=["pressure-placement"]),
+            nova=_seed_paper(env, source_id=nova_src["id"], title="Microservice overload control with latency bounds",
+                             url="https://arxiv.org/abs/2503.1003", excerpt=f"Overload control. {nova_q} under bursts.",
+                             domain="AI算力", quote=f"{nova_q} under bursts.", concepts=["overload-ctrl"], relevance=4.3),
+        )
+        pad_specs = [
+            ("Thermal budget engineering for rack enclosures", "thermal-rack"),
+            ("Memory channel interleaving in server blades", "mem-interleave"),
+            ("Optical transceiver link power budgeting", "optical-power"),
+            ("Firmware telemetry compression for fleet monitoring", "fw-telemetry"),
+            ("Cluster power capping under peak cooling load", "power-capping"),
+        ]
+        for i, (ptitle, pconcept) in enumerate(pad_specs, 1):
+            psrc = env.sources.add(title=f"Neutral ArXiv {i}", domain="AI算力", url=f"https://neutral-{i}.example/rss", adapter="academic_arxiv")
+            out[f"pad{i}"] = _seed_paper(
+                env, source_id=psrc["id"], title=f"{ptitle} with latency headroom",
+                url=f"https://neutral-{i}.example/pad-{i}", excerpt=f"{ptitle} claiming 32% latency headroom gains without comparison.",
+                domain="AI算力", concepts=[pconcept], depth=4, relevance=4.2, metrics=["32% capacity gain"],
+            )
+        return out
+
+    ids_b, ids_c = seed(b), seed(c)
+    for env, ids in ((b, ids_b), (c, ids_c)):
+        _enable_sleep_model_review(env)
+        _rate(env, ids["flow"], "high_value", reason_code="primary_evidence")
+        _rate(env, ids["salt"], "useful", reason_code="primary_evidence")
+
+    def _pick_quant(*, messages: list[dict[str, str]], **_: Any) -> dict[str, Any]:
+        payload = json.loads(messages[0]["content"])
+        rules = []
+        for scope in payload.get("scopes", []):
+            choices = scope.get("available_rules") or []
+            ids = [a["id"] for a in payload.get("articles", [])
+                   if a["scope_id"] == scope["id"] and a.get("current") and a["vote"] in ("high_value", "useful")]
+            choice = next((ch for ch in choices if ch["criterion"] == "quantitative_comparison"), None)
+            if choice and len(ids) >= 2:
+                rules.append({"scope_id": scope["id"], "criterion": choice["criterion"],
+                              "conditions": list(choice["conditions"]), "evidence_ids": ids[:2]})
+        return {"reply": json.dumps({"rules": rules}, ensure_ascii=False), "input_tokens": 100, "output_tokens": 60}
+
+    c.sleep_review.model = _StubReviewModel(_pick_quant)
+    assert _comparable(_night(c))
+    assert any(r["criterion"] == "quantitative_comparison" for r in c.taste.current()["editorial_rules"])
+    nova_url = "https://arxiv.org/abs/2503.1003"
+    top_b, top_c = _top5(b), _top5(c)
+    assert nova_url not in top_b and nova_url not in top_c
+    day = c.briefing._local_day()
+    with c.workspace.connection() as db:
+        row = db.execute(
+            "SELECT score_breakdown_json FROM signal_clusters WHERE day=? AND title LIKE 'Microservice overload%'",
+            (day,),
+        ).fetchone()
+    sb = json.loads(row["score_breakdown_json"])
+    assert sb["sleep_evidence"] == 0.0
+    assert "被测指标" in sb["sleep_evidence_reason"]
+
+
+def test_sleep_admission_is_batch_invariant(tmp_path: Path) -> None:
+    """同一篇对口好文（Credence）与同一画像（terms=['switch']），无论同批里 switch 出现 1/6 还是 3/6，睡梦加分资格完全不变。"""
+    dirs = [{"id": "dc-switch", "name": "数据中心交换网络", "domain": "网络与互连", "terms": ["switch"]}]
+    credence_url = "https://www.usenix.org/conference/nsdi24/presentation/addanki-credence"
+    credence_exc = (
+        "Packet buffers in datacenter switches are shared across all switch ports. "
+        "Our evaluations show that CREDENCE improves throughput by 1.5x compared to traditional approaches."
+    )
+
+    def run_batch(sub: str, extra_switch_papers: int) -> tuple[float, float]:
+        env = _dir_env(tmp_path / sub, "网络与互连", directions=dirs)
+        cur = env.taste.current()
+        payload = {k: v for k, v in cur.items() if k not in ("revision", "created_at", "source", "change_log", "acknowledged_at", "unseen_sleep_update")}
+        payload["editorial_rules"] = [{
+            "id": "rule-quant", "origin": "sleep", "polarity": "prefer",
+            "domain": "网络与互连", "direction_id": "dc-switch", "topic_branch": "",
+            "criterion": "quantitative_comparison", "conditions": ["comparison_target"],
+            "feedback_ids": ["fb-1", "fb-2"],
+        }]
+        env.taste._commit_new_revision(payload, signal_count_30d=2, source="sleep_consolidation")
+        src = env.sources.add(title="USENIX NSDI", domain="网络与互连", url="https://www.usenix.org/conference/nsdi24", adapter="academic_arxiv")
+        _seed_paper(env, source_id=src["id"], title="Credence: Augmenting Datacenter Switch Buffer Sharing with ML Predictions",
+                    url=credence_url, excerpt=credence_exc, domain="网络与互连", concepts=["switch-buffer"], metrics=["1.5x"])
+        for i in range(5):
+            is_sw = i < extra_switch_papers
+            title = f"Programmable switch pipeline design {i}" if is_sw else f"Distributed storage study {i}"
+            exc = f"Datacenter switch pipeline study {i} without comparison." if is_sw else f"Storage study {i} without comparison."
+            _seed_paper(env, source_id=src["id"], title=title, url=f"https://example.org/p-{i}", excerpt=exc, domain="网络与互连")
+        env.briefing.build_due(force=True, synthesize=False)
+        day = env.briefing._local_day()
+        with env.workspace.connection() as db:
+            row = db.execute(
+                "SELECT score, score_breakdown_json FROM signal_clusters WHERE day=? AND title LIKE 'Credence:%'",
+                (day,),
+            ).fetchone()
+        return row["score"], json.loads(row["score_breakdown_json"])["sleep_evidence"]
+
+    score_1of6, bonus_1of6 = run_batch("one_of_six", extra_switch_papers=0)
+    score_3of6, bonus_3of6 = run_batch("three_of_six", extra_switch_papers=2)
+    assert bonus_1of6 == 0.35 and bonus_3of6 == 0.35
+    assert score_1of6 == score_3of6
+
+
+def test_sleep_admits_abstract_studied_object_but_blocks_background_mention(tmp_path: Path) -> None:
+    """锁住三件事：画像仅填 switch 时，标题无 switch 但摘要研究交换机约束的 Precise TE 与 Credence 均可拿 +0.35；
+    仅在背景里顺带提及 switch 的文章不加分（0.0）。"""
+    dirs = [{"id": "dc-switch", "name": "数据中心交换网络", "domain": "网络与互连", "terms": ["switch"]}]
+    env = _dir_env(tmp_path / "abstract_obj", "网络与互连", directions=dirs)
+    cur = env.taste.current()
+    payload = {k: v for k, v in cur.items() if k not in ("revision", "created_at", "source", "change_log", "acknowledged_at", "unseen_sleep_update")}
+    payload["editorial_rules"] = [{
+        "id": "rule-quant", "origin": "sleep", "polarity": "prefer",
+        "domain": "网络与互连", "direction_id": "dc-switch", "topic_branch": "",
+        "criterion": "quantitative_comparison", "conditions": ["comparison_target"],
+        "feedback_ids": ["fb-1", "fb-2"],
+    }]
+    env.taste._commit_new_revision(payload, signal_count_30d=2, source="sleep_consolidation")
+    src = env.sources.add(title="USENIX NSDI", domain="网络与互连", url="https://www.usenix.org/conference/nsdi24", adapter="academic_arxiv")
+
+    _seed_paper(
+        env, source_id=src["id"],
+        title="Credence: Augmenting Datacenter Switch Buffer Sharing with ML Predictions",
+        url="https://www.usenix.org/conference/nsdi24/presentation/addanki-credence",
+        excerpt="Packet buffers in datacenter switches are shared across switch ports. Our evaluations show that CREDENCE improves throughput by 1.5x compared to traditional approaches.",
+        domain="网络与互连", concepts=["switch-buffer"], metrics=["1.5x"],
+    )
+    _seed_paper(
+        env, source_id=src["id"],
+        title="Precise Data Center Traffic Engineering with Constrained Hardware Resources",
+        url="https://www.usenix.org/conference/nsdi24/presentation/chen-shawn",
+        excerpt=(
+            "However, as a result of hardware constraints, it is challenging to precisely implement the TE weight distributions "
+            "on the data plane switches. Evaluation shows our techniques approximate ideal TE solutions within 7% error, "
+            "compared to a 67% error for today's state-of-the-art approach. In addition, our design avoids traffic loss triggered by switch rule overflow."
+        ),
+        domain="网络与互连", concepts=["traffic-engineering"], metrics=["7% error"],
+    )
+    _seed_paper(
+        env, source_id=src["id"],
+        title="FastRPC: Low-Latency Microservice Proxy in User Space",
+        url="https://example.org/fastrpc-bg-switch",
+        excerpt=(
+            "Unlike traditional hardware switches that require fixed pipelines, our software RPC proxy runs on commodity CPUs. "
+            "Compared against Envoy, FastRPC reduces tail latency by 45% under bursty loads."
+        ),
+        domain="网络与互连", concepts=["rpc-proxy"], metrics=["45%"],
+    )
+
+    env.briefing.build_due(force=True, synthesize=False)
+    day = env.briefing._local_day()
+    with env.workspace.connection() as db:
+        rows = {
+            r["title"]: json.loads(r["score_breakdown_json"])
+            for r in db.execute("SELECT title, score_breakdown_json FROM signal_clusters WHERE day=?", (day,)).fetchall()
+        }
+    assert rows["Credence: Augmenting Datacenter Switch Buffer Sharing with ML Predictions"]["sleep_evidence"] == 0.35
+    precise_sb = rows["Precise Data Center Traffic Engineering with Constrained Hardware Resources"]
+    assert precise_sb["sleep_evidence"] == 0.35
+    assert "switch" in precise_sb["sleep_direction_evidence"].casefold()
+    assert "67%" in precise_sb["sleep_evidence_quote"] or "7%" in precise_sb["sleep_evidence_quote"]
+    assert "对口依据" in precise_sb["sleep_evidence_reason"] and "加分依据" in precise_sb["sleep_evidence_reason"]
+    assert rows["FastRPC: Low-Latency Microservice Proxy in User Space"]["sleep_evidence"] == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -981,3 +1158,198 @@ def test_sparse_batch_no_stuffing_and_counter_evidence(tmp_path: Path) -> None:
     env.briefing.build_due(force=True, day=env.briefing._local_day(), synthesize=False)  # 画像版本未变，强制重建纳入批2
     scores2 = _scores(env)
     assert min(scores2[u] for u in b2_urls) > max(scores2[u] for u in c2_urls)  # 旧规则不漏推无对照好文
+
+
+def test_sleep_ai_rd_blocks_unlinked_benchmark_and_keeps_full_vs_quote(tmp_path):
+    """端到端验收：AI 研发画像下 Agentless/AutoCodeRover 正评跑睡梦后，GPQA=0、SWE-Search=+0.35、CoverUp=+0.35 且引文不断在 vs. 处。"""
+    env = _dir_env(
+        tmp_path,
+        "AI 软件研发",
+        directions=[{
+            "id": "ai-se",
+            "domain": "AI 软件研发",
+            "name": "AI 软件研发智能体",
+            "sleep_public_name": "AI 软件研发智能体",
+            "terms": ["software engineering agents", "SWE-bench", "test generation", "benchmark"],
+            "avoid_terms": [],
+            "depth": "inherit",
+            "evidence": "any",
+            "examples": [],
+        }],
+    )
+    _enable_sleep_model_review(env)
+    src = env.sources.add(title="arXiv SE", domain="AI 软件研发", url="https://arxiv.org/rss/cs.SE", adapter="academic_arxiv")
+    agentless_excerpt = (
+        "To attempt to answer this question, we build Agentless to automatically solve software development problems. "
+        "Our results on the popular SWE-bench Lite benchmark show that Agentless achieves the highest performance "
+        "(32.00%, 96 correct fixes) and low cost ($0.70) compared with all existing open-source software agents."
+    )
+    acr_excerpt = (
+        "In this paper, we propose AutoCodeRover for solving GitHub issues to autonomously achieve program improvement. "
+        "Experiments on SWE-bench-lite show increased efficacy in solving GitHub issues (19% on SWE-bench-lite), "
+        "which is higher than the efficacy of the recently reported SWE-agent."
+    )
+    ag_url = "https://arxiv.org/abs/2407.01489"
+    acr_url = "https://arxiv.org/abs/2404.05427"
+    _seed_paper(
+        env, source_id=src["id"], domain="AI 软件研发",
+        title="Agentless: Demystifying LLM-based Software Engineering Agents",
+        url=ag_url, excerpt=agentless_excerpt, signal_type="benchmark",
+    )
+    _seed_paper(
+        env, source_id=src["id"], domain="AI 软件研发",
+        title="AutoCodeRover: Autonomous Program Improvement",
+        url=acr_url, excerpt=acr_excerpt, signal_type="benchmark",
+    )
+    _rate(env, _cid_of(env, ag_url), "high_value", reason_code="primary_evidence")
+    _rate(env, _cid_of(env, acr_url), "high_value", reason_code="primary_evidence")
+
+    def _quant_handler(*, messages, **_):
+        payload = json.loads(messages[0]["content"])
+        scope = payload["scopes"][0]
+        choice = next(c for c in scope["available_rules"] if c["criterion"] == "quantitative_comparison")
+        ids = [a["id"] for a in payload["articles"] if a["scope_id"] == scope["id"] and a.get("current")]
+        return {
+            "reply": json.dumps({"rules": [{"scope_id": scope["id"], "criterion": "quantitative_comparison",
+                                            "conditions": ["comparison_target"], "evidence_ids": ids[:2]}]}),
+            "usage": {"input_tokens": 100, "output_tokens": 60},
+        }
+
+    env.sleep_review.model = _StubReviewModel(_quant_handler)
+    assert _comparable(_night(env))
+    ai_rules = [
+        r for r in env.taste.current().get("editorial_rules", [])
+        if r.get("origin") == "sleep" and r.get("direction_id") == "ai-se"
+        and r.get("criterion") == "quantitative_comparison"
+        and "comparison_target" in (r.get("conditions") or [])
+    ]
+    assert ai_rules, f"Expected sleep quantitative_comparison rule with comparison_target, got: {env.taste.current().get('editorial_rules')}"
+
+    gpqa_url = "https://arxiv.org/abs/2311.12022"
+    coverup_url = "https://arxiv.org/abs/2403.16218"
+    swesearch_url = "https://arxiv.org/abs/2410.20285"
+    _seed_paper(
+        env, source_id=src["id"], domain="AI 软件研发",
+        title="GPQA: A Graduate-Level Google-Proof Q&A Benchmark",
+        url=gpqa_url,
+        excerpt=(
+            "We present GPQA, a challenging dataset of 448 multiple-choice questions written by domain experts in biology, "
+            "physics, and chemistry. Experts reach 65% accuracy, while highly skilled non-expert validators only reach 34% "
+            "accuracy compared with GPT-4 baseline achieving 39% accuracy."
+        ),
+        signal_type="benchmark",
+    )
+    _seed_paper(
+        env, source_id=src["id"], domain="AI 软件研发",
+        title="CoverUp: Effective High Coverage Test Generation for Python",
+        url=coverup_url,
+        excerpt=(
+            "This paper proposes CoverUp, a novel approach to driving the generation of high-coverage Python regression tests. "
+            "Compared to CodaMosa, a hybrid search/LLM-based test generator, CoverUp achieves a per-module median line+branch "
+            "coverage of 80% (vs. 47%). Compared to MuTAP, a mutation- and LLM-based test generator, CoverUp achieves an "
+            "overall line+branch coverage of 89% (vs. 77%)."
+        ),
+        signal_type="benchmark",
+    )
+    _seed_paper(
+        env, source_id=src["id"], domain="AI 软件研发",
+        title="SWE-Search: Enhancing Software Agents with Monte Carlo Tree Search",
+        url=swesearch_url,
+        excerpt=(
+            "We propose SWE-Search, a multi-agent framework that integrates Monte Carlo Tree Search to enhance software agents. "
+            "Applied to the SWE-bench benchmark, our approach demonstrates a 23% relative improvement in performance across "
+            "five models compared to standard open-source agents without MCTS."
+        ),
+        signal_type="benchmark",
+    )
+
+    day = env.briefing._local_day()
+    env.briefing._refresh_local_ranking(day, create=True)
+    with env.workspace.connection() as db:
+        rows = {
+            r["url"]: json.loads(r["score_breakdown_json"])
+            for r in db.execute(
+                """SELECT c.url, s.score_breakdown_json FROM signal_cluster_members m
+                   JOIN signal_clusters s ON s.id=m.cluster_id JOIN feed_candidates c ON c.id=m.candidate_id
+                   WHERE s.day=? AND m.is_primary=1 AND s.dismissed=0""",
+                (day,),
+            ).fetchall()
+        }
+
+    assert rows[gpqa_url]["sleep_evidence"] == 0.0
+    assert rows[swesearch_url]["sleep_evidence"] == pytest.approx(0.35)
+    assert rows[coverup_url]["sleep_evidence"] == pytest.approx(0.35)
+    cu_quote = rows[coverup_url]["sleep_evidence_quote"]
+    assert "CodaMosa" in cu_quote and "80%" in cu_quote and "47%" in cu_quote
+    assert "line+branch coverage" in cu_quote
+    assert "MuTAP" not in cu_quote and "77%" not in cu_quote
+
+
+def test_all_rejected_rules_stay_pending_for_retry_while_valid_empty_closes(tmp_path: Path) -> None:
+    """模型提出的规则全部被拒时不得标 reviewed 清空待处理，必须标 invalid_model_review 保留 pending 待下一轮补跑；合法空回执仍正常结案。"""
+    start = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="microseconds")
+
+    # 1. 模型提了 1 条非法规则（全部被拒）-> invalid_model_review + 保留 pending -> 下一轮自动补跑成功
+    env, cids = _receipt_env(tmp_path / "all_rejected")
+    for cid in cids:
+        _rate(env, cid, "useful", reason_code="primary_evidence")
+    env.sleep_review.model = _StubReviewModel(
+        lambda **_: {
+            "reply": json.dumps({"rules": [{
+                "scope_id": 1, "criterion": "quantitative_comparison",
+                "conditions": ["comparison_target"], "evidence_ids": ["nonexistent-1", "nonexistent-2"],
+            }]}),
+            "input_tokens": 80, "output_tokens": 40,
+        }
+    )
+    bad = _night(env, start=start)
+    assert bad["status"] == "invalid_model_review" and not _comparable(bad)
+    assert bad["pending_after"] == 2
+    assert bad.get("rejected_rules") and bad["rejected_rules"][0]["reason"] == "invalid_rule_types_or_refs"
+    assert all(row["status"] == "pending" for row in _queue(env))
+    assert not env.taste.current()["editorial_rules"]
+
+    # 下一轮模型恢复正常 -> 自动补跑并落规则结案
+    env.sleep_review.model = _StubReviewModel(_typed_handler)
+    recovered = _night(env, day=(datetime.now(timezone.utc) + timedelta(days=1)).date().isoformat(), start=start, minute=2)
+    assert recovered["status"] == "reviewed" and recovered["pending_after"] == 0
+    assert all(row["status"] == "reviewed" for row in _queue(env))
+    assert env.taste.current()["editorial_rules"]
+
+    # 2. 模型返回合法空结果 {"rules": []} -> 正常 reviewed 结案、待处理清零
+    empty_env, empty_cids = _receipt_env(tmp_path / "valid_empty")
+    for cid in empty_cids:
+        _rate(empty_env, cid, "useful", reason_code="primary_evidence")
+    empty_env.sleep_review.model = _StubReviewModel(
+        lambda **_: {"reply": json.dumps({"rules": []}), "input_tokens": 80, "output_tokens": 10}
+    )
+    ok_empty = _night(empty_env, start=start)
+    assert ok_empty["status"] == "reviewed" and ok_empty["pending_after"] == 0
+    assert all(row["status"] == "reviewed" for row in _queue(empty_env))
+    assert not empty_env.taste.current()["editorial_rules"]
+
+    # 3. 部分通过（1 条合法 + 1 条被拒）-> 保留合法规则并记录 rejected_rules，正常 reviewed 结案
+    partial_env, partial_cids = _receipt_env(tmp_path / "partial_accept")
+    for cid in partial_cids:
+        _rate(partial_env, cid, "useful", reason_code="primary_evidence")
+
+    def _partial_handler(*, messages: list[dict[str, str]], **_: Any) -> dict[str, Any]:
+        payload = json.loads(messages[0]["content"])
+        scope = payload["scopes"][0]
+        choice = scope["available_rules"][0]
+        ids = [a["id"] for a in payload["articles"] if a["scope_id"] == scope["id"] and a.get("current")]
+        return {
+            "reply": json.dumps({"rules": [
+                {"scope_id": scope["id"], "criterion": choice["criterion"],
+                 "conditions": list(choice["conditions"]), "evidence_ids": ids[:2]},
+                {"scope_id": scope["id"], "criterion": choice["criterion"],
+                 "conditions": list(choice["conditions"]), "evidence_ids": ["bad-1", "bad-2"]},
+            ]}),
+            "input_tokens": 100, "output_tokens": 70,
+        }
+
+    partial_env.sleep_review.model = _StubReviewModel(_partial_handler)
+    ok_partial = _night(partial_env, start=start)
+    assert ok_partial["status"] == "reviewed" and ok_partial["pending_after"] == 0
+    assert ok_partial.get("rejected_rules") and len(ok_partial["rejected_rules"]) == 1
+    assert partial_env.taste.current()["editorial_rules"]

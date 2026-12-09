@@ -19,13 +19,38 @@ SCREENING_CRITERIA = {
     "quantitative_comparison": "优先给出可核验的定量对照",
 }
 EVIDENCE_CONDITIONS = {"comparison_target": "明确对照对象", "evaluation_scope": "明确评估条件或适用边界"}
-_METRIC = re.compile(r"\d+(?:\.\d+)?\s*(?:%|×|x\b|(?:[TGMK]bps|ms|us|ns|khz|mhz|ghz|gb|tb|mb|mw|kw|db|mg|ml|nm)\b)", re.I)
-_COMPARISON = re.compile(r"lower|higher|reduce|increase|improv|over |compared|baseline|outperform|exceed|surpass|vs\.|降低|提升|相比|基线", re.I)
+_METRIC = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:%|×|倍|(?:个)?百分点|x(?![a-z0-9])|(?:[TGMK]?bps|ms|us|ns|khz|mhz|ghz|gb|tb|mb|mw|kw|db|mg|ml|nm)(?![a-z0-9]))",
+    re.I,
+)
+_COMPARISON = re.compile(
+    r"\b(?:lower|higher|reduce|increase|improv|faster|slower|smaller|larger|better|worse|over |compared|baseline|outperform|exceed|surpass|vs\.)|"
+    r"(?:相比|相较|对比|基线|降低|下降|减少|提升|提高|增加|优于|高于|低于|快于|慢于)",
+    re.I,
+)
 _EVALUATION = re.compile(r"experiment|testbed|prototype|evaluat|benchmark|simulation|test suite|实测|实验|对照|原型|评测", re.I)
-_PROSPECTIVE = re.compile(r"\b(?:will|aims? to|expect(?:s|ed)? to|designed to|could)\s+(?:evaluat|reduc|improv|lower|benchmark|increas)|预计|有望", re.I)
+_PROSPECTIVE = re.compile(
+    r"\b(?:will|may|might|could|aims? to|plans? to|promises? to|hopes? to|intends? to|seeks? to|"
+    r"expect(?:s|ed)? to)\s+[a-z]{3,}|\bdesigned to\s+(?:evaluat|reduc|improv|lower|benchmark|increas)|"
+    r"预计|有望|计划将|拟将|旨在将",
+    re.I,
+)
 _CONDITION_PATTERNS = {
-    "comparison_target": re.compile(r"\b(?:compared (?:to|with|against)|(?:against|than) (?:the|a)|relative to|vs\.?)\s+[^,.;，。；]{3,100}|\b(?:[a-z-]+ ){0,3}baseline\b|(?:相较于|相比|对照组为)[^，。；]{2,45}", re.I),
-    "evaluation_scope": re.compile(r"\b(?:under|across|at (?:the same|equal)|limited to|only for|using a)\s+[^,.;，。；]{3,100}|仅适用于[^，。；]{2,60}|在[^，。；]{2,45}?(?:条件下|负载下|范围内|场景下)", re.I),
+    "comparison_target": re.compile(
+        r"\b(?:compared (?:to|with|against)|relative to|vs\.?|against|than|outperforms?|exceeds?|surpasses?|beats?|"
+        r"(?:speedup|gain|improvement|reduction|faster|lower|higher|better)\s+over)\s+[^,.;，。；]{2,100}|"
+        r"\b(?:[a-z-]+ ){0,3}baseline\b|"
+        r"(?:与|和|跟|同)\s*[^，。；,.;]{1,40}?\s*(?:相比|比较|对比|而言)|"
+        r"(?:相较于?|相比于?|对比|优于|快于|慢于|高于|低于|对照组为)\s*[^，。；,.;]{1,45}|"
+        r"(?:较|比(?![如例特重较]))\s*[^，。；,.;]{1,35}",
+        re.I,
+    ),
+    "evaluation_scope": re.compile(
+        r"\b(?:under|across|at (?:the same|equal)|limited to|only for|using a)\s+[^,.;，。；]{3,100}|"
+        r"仅适用于[^，。；]{2,60}|"
+        r"在[^，。；]{2,45}?(?:下|上|中|内)(?=[，。；]|$)",
+        re.I,
+    ),
 }
 
 
@@ -36,18 +61,89 @@ def evidence_conditions(quote: str) -> dict[str, str]:
 def grounded_criterion_matches(name: str, quote: str, conditions: tuple[str, ...] = ()) -> bool:
     if _PROSPECTIVE.search(quote):
         return False
+    conds = evidence_conditions(quote)
     if name == "quantitative_comparison":
-        supported = bool(_METRIC.search(quote) and _COMPARISON.search(quote))
+        supported = bool(_METRIC.search(quote) and ("comparison_target" in conds or _COMPARISON.search(quote)))
     else:
         supported = name == "evaluated_mechanism" and bool(_EVALUATION.search(quote))
-    return supported and (not conditions or set(conditions) <= evidence_conditions(quote).keys())
+    return supported and (not conditions or set(conditions) <= conds.keys())
 
 
-def source_ranking_quotes(excerpt: str, *, max_sentence_chars: int | None = 480) -> tuple[str, ...]:
-    sentences = re.split(r"(?<=[.!?。！？])\s+", " ".join((excerpt or "").split()))
+_NON_TERMINAL_ABBREV = re.compile(
+    r"(?:\b(?:vs|v\.s|e\.g|i\.e|w\.r\.t|s\.t|et\s+al|resp|fig|figs|eq|eqs|sec|tab|no|ref|dr|prof|approx|ca|cf|etc))\.$",
+    re.IGNORECASE,
+)
+_DANGLING_TAIL = re.compile(
+    r"(?:\.\.\.|…|[,;:—–-]|\b(?:and|or|but|while|with|without|for|to|of|in|into|on|over|under|within|across|through|"
+    r"between|against|via|using|including|where|when|the|a|an|that|which|as|by|from|than|vs|compared))$",
+    re.IGNORECASE,
+)
+_CLOSING_PUNCT = frozenset(")\"'”’」』]")
+
+
+def split_sentences(text: str) -> list[str]:
+    """按完整句切分中英文文本，不把 vs./e.g./i.e. 等非句末缩写或未闭合括号内的句点当成断句边界。"""
+    normalized = " ".join((text or "").split())
+    if not normalized:
+        return []
+    out: list[str] = []
+    start = 0
+    paren_depth = 0
+    n = len(normalized)
+    for i, ch in enumerate(normalized):
+        if ch in "(（":
+            paren_depth += 1
+        elif ch in ")）":
+            paren_depth = max(0, paren_depth - 1)
+        elif ch in "。！？":
+            if paren_depth == 0:
+                seg = normalized[start:i + 1].strip()
+                if seg:
+                    out.append(seg)
+                start = i + 1
+        elif ch in ".!?" and paren_depth == 0:
+            end_pos = i + 1
+            while end_pos < n and normalized[end_pos] in _CLOSING_PUNCT:
+                end_pos += 1
+            if end_pos < n and normalized[end_pos].isspace():
+                if ch == "." and _NON_TERMINAL_ABBREV.search(normalized[start:i + 1]):
+                    continue
+                candidate = normalized[start:end_pos].strip()
+                if candidate:
+                    out.append(candidate)
+                start = end_pos + 1
+    tail = normalized[start:].strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+def is_complete_quote(sentence: str) -> bool:
+    s = (sentence or "").strip()
+    if not s:
+        return False
+    if (
+        s.count("(") != s.count(")")
+        or s.count("（") != s.count("）")
+        or s.count("[") != s.count("]")
+        or s.count("“") != s.count("”")
+        or s.count('"') % 2 != 0
+    ):
+        return False
+    if _NON_TERMINAL_ABBREV.search(s) or _DANGLING_TAIL.search(s):
+        return False
+    return True
+
+
+def source_ranking_quotes(excerpt: str, *, max_sentence_chars: int | None = 480, all_matches: bool = False) -> tuple[str, ...]:
+    sentences = [s for s in split_sentences(excerpt or "") if is_complete_quote(s)]
+    valid = [s for s in sentences if max_sentence_chars is None or 24 <= len(s) <= max_sentence_chars]
+    if all_matches:
+        return tuple(dict.fromkeys(
+            s for s in valid if any(grounded_criterion_matches(criterion, s) for criterion in SCREENING_CRITERIA)
+        ))
     selected = (
-        max((s for s in sentences if (max_sentence_chars is None or 24 <= len(s) <= max_sentence_chars)
-             and grounded_criterion_matches(criterion, s)),
+        max((s for s in valid if grounded_criterion_matches(criterion, s)),
             key=lambda s: len(evidence_conditions(s)), default="")
         for criterion in SCREENING_CRITERIA
     )
@@ -268,7 +364,7 @@ def clip_excerpt(text: str, title: str = "", limit: int = MAX_EXCERPT_CHARS) -> 
     """从已取得的全文截出短摘：只取成段正文，按句收尾，装不下的尾段丢弃。"""
     selected: list[str] = []
     for paragraph in text.split("\n"):
-        if len(paragraph) < 40 or specific_excerpt(paragraph, title):
+        if len(paragraph) < 40 or not specific_excerpt(paragraph, title):
             continue
         remaining = limit - sum(map(len, selected)) - len(selected)
         if len(paragraph) <= remaining:

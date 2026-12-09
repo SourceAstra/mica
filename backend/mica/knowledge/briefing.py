@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from mica.knowledge.discovery_papers import arxiv_id, paper_state
-from mica.knowledge.discovery_preferences import assess_candidate, evidence_ranking_direction, prepare_ranking_scopes
+from mica.knowledge.discovery_preferences import assess_candidate, evidence_ranking_direction, prepare_ranking_scopes, sleep_evidence_admission
 from mica.knowledge.domain_policy import policy_for
 from mica.knowledge.intelligence import (
     BRIEF_READY_SQL,
@@ -34,8 +34,7 @@ from mica.knowledge.material_catalog import load_item_topics_map
 from mica.knowledge.output_language import read_value as read_output_language
 from mica.knowledge.questions import QuestionStore
 from mica.knowledge.releases import KnowledgeStore
-from mica.knowledge.settings import DEFAULT_DOMAIN_POLICY
-from mica.knowledge.source_excerpt import source_ranking_quotes
+from mica.knowledge.source_excerpt import is_complete_quote, source_ranking_quotes
 from mica.knowledge.source_recommendations import parse_model_object
 from mica.knowledge.sources import SourceStore
 from mica.knowledge.taste import (
@@ -636,10 +635,15 @@ class BriefingService:
             direction_row = {"id": r["id"], "material_revision": r["material_revision"], "title": r["raw_title"],
                              "excerpt": r["excerpt"], "domain": r["domain"], "url": r["url"]}
             direction_fit = assess_candidate(direction_row, prof, brief, direction_depths=direction_depths)
-            source_quotes = tuple(dict.fromkeys((*quotes, *source_ranking_quotes(excerpt), *(
-                q for raw in (brief.get("ranking_evidence_quotes") or ()) if isinstance(raw, str)
-                and (q := _evidence_text(raw)) and q in excerpt
-            )))) if ev_level == "primary" and (
+            raw_excerpt = str(r["excerpt"] or "")
+            source_quotes = tuple(dict.fromkeys((
+                *source_ranking_quotes(raw_excerpt),
+                *(q for q in quotes if is_complete_quote(q)),
+                *(
+                    q for raw in (brief.get("ranking_evidence_quotes") or ()) if isinstance(raw, str)
+                    and (q := _evidence_text(raw)) and q in excerpt and is_complete_quote(q)
+                ),
+            ))) if ev_level == "primary" and (
                 _is_primary_source(r["adapter"], source_tier) or _official_arxiv_rss(r["source_feed_url"], r["url"])
             ) else ()
             soft_direction = evidence_ranking_direction(direction_row, ranking_scopes, direction_fit, source_quotes)
@@ -796,6 +800,14 @@ class BriefingService:
                 anchor_score += 0.35
             anchor_score = round(min(1.8, anchor_score), 2)
 
+            sleep_allowed, sleep_reason, sleep_dir_evidence = sleep_evidence_admission(
+                fit,
+                title=primary["title"],
+                excerpt=primary["excerpt"],
+                quotes=primary.get("ranking_quotes") or (),
+                metrics=primary["metrics"],
+                evidence_direction_id=primary.get("evidence_direction_id") or "",
+            )
             scored = score_cluster_with_taste(
                 {
                     "domain": domain,
@@ -809,7 +821,7 @@ class BriefingService:
                     "metrics": primary["metrics"],
                     "grounded_quotes": primary.get("ranking_quotes") or (),
                     "evidence_direction_id": primary.get("evidence_direction_id") or "",
-                    "evidence_preference_blocked": fit.status == "review" and bool(fit.direction_id) and not fit.weak_match,
+                    "evidence_preference_blocked": not sleep_allowed,
                     "adapter": primary["adapter"],
                     "source_tier": primary.get("source_tier", ""),
                     "signal_type": primary["signal_type"],
@@ -848,6 +860,13 @@ class BriefingService:
                 "calibration": scored["calibration"],
                 "sleep_evidence": scored["sleep_evidence"],
                 "sleep_rule_ids": scored["sleep_rule_ids"],
+                "sleep_direction_evidence": sleep_dir_evidence,
+                "sleep_evidence_quote": scored.get("sleep_evidence_quote") or "",
+                "sleep_evidence_reason": (
+                    f"{sleep_reason}｜对口依据：「{sleep_dir_evidence}」｜加分依据：「{scored.get('sleep_evidence_quote') or ''}」"
+                    if scored["sleep_evidence"] > 0
+                    else (sleep_reason if not sleep_allowed else f"{sleep_reason}，但未命中可核验定量对照")
+                ),
                 "taste_revision": taste_state["revision"],
                 "direction_id": fit.direction_id,
                 "feedback_refs": [ref for ref in learning_refs if ref["domain"] == primary["domain"]
@@ -961,31 +980,12 @@ class BriefingService:
         eligible_head = [c for c in active_pool if c["score"] >= 5.6 and not c["needs_direction_review"]][:config["briefing_head_candidate_limit"]]
         selected_head: list[dict[str, Any]] = []
         remaining = list(eligible_head)
-        source_pick_counts: dict[str, int] = {}
-        def source_head_limit(cluster: dict[str, Any]) -> int:
-            domain = cluster["members"][0]["domain"]
-            return (domain_configs[domain].get("policy") or {}).get(
-                "max_per_source_in_briefing", DEFAULT_DOMAIN_POLICY["max_per_source_in_briefing"],
-            )
-
         while remaining and len(selected_head) < config["briefing_head_limit"]:
-            capped = [c for c in remaining if source_pick_counts.get(c["members"][0]["source_id"], 0) < source_head_limit(c)]
-            if not capped:
-                if len(selected_head) < config["briefing_min_head_count"]:
-                    capped = remaining
-                else:
-                    break
-            if not selected_head:
-                pick = capped[0]
-                remaining.remove(pick)
-            else:
-                pick = max(capped, key=lambda c: (not c["reviewed"], _mmr_val(c)))
-                remaining.remove(pick)
+            pick = max(remaining, key=lambda c: (not c["reviewed"], _mmr_val(c))) if selected_head else remaining[0]
+            remaining.remove(pick)
             if pick["tier"] not in ("T0", "T1"):
                 pick["tier"] = "T1"
             selected_head.append(pick)
-            src_id = pick["members"][0]["source_id"]
-            source_pick_counts[src_id] = source_pick_counts.get(src_id, 0) + 1
 
         selected_ids = {c["id"] for c in selected_head}
         # 精选之外的标记为 T2，供发现页「候补与探索」承接

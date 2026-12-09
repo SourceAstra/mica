@@ -205,7 +205,7 @@ def request_fields(
     wire = control.wire
     if thinking == "off":
         if control.mandatory:
-            raise ReasoningError("模型强制思考，无法关闭")
+            return {}
         if wire == "router":
             return {"reasoning": {"enabled": False}, "provider": {"require_parameters": True}}
         if wire == "effort":

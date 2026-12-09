@@ -1566,7 +1566,7 @@ class UsageStore:
         with self.workspace.connection() as db:
             changed = db.execute(
                 """SELECT * FROM feedback_records WHERE
-                   (updated_at>? OR (updated_at=? AND id>?)) AND updated_at<=?
+                   (updated_at>? OR (updated_at=? AND id>?)) AND updated_at<?
                    ORDER BY updated_at,id LIMIT ?""",
                 (after_at, after_at, after_id, cutoff, limit + 1),
             ).fetchall()
@@ -1583,21 +1583,25 @@ class UsageStore:
                 if key in states:
                     continue
                 explicit = db.execute(
-                    f"""SELECT * FROM feedback_records WHERE article_key=? AND actor='user' AND at<=?
+                    f"""SELECT * FROM feedback_records WHERE article_key=? AND actor='user' AND at<?
                         AND verdict IN ({_ARTICLE_VOTE_SQL}) AND NOT {_KNOWN_VOTE_SQL}
                         ORDER BY at DESC,id DESC LIMIT 1""",
                     (key, cutoff, *STORED_ARTICLE_VERDICTS),
                 ).fetchone()
                 kept = db.execute(
                     """SELECT * FROM feedback_records WHERE article_key=? AND actor='behavior:reading_kept'
-                       AND at<=? AND (revoked_at IS NULL OR revoked_at>?) ORDER BY at DESC,id DESC LIMIT 1""",
+                       AND at<? AND (revoked_at IS NULL OR revoked_at>=?) ORDER BY at DESC,id DESC LIMIT 1""",
                     (key, cutoff, cutoff),
                 ).fetchone()
-                explicit_active = explicit is not None and (not explicit["revoked_at"] or explicit["revoked_at"] > cutoff)
-                item = dict((explicit if explicit_active else kept) or explicit or row)
+                explicit_active = explicit is not None and (not explicit["revoked_at"] or explicit["revoked_at"] >= cutoff)
+                # 显式撤销作为 tombstone，仅更晚的阅读留存才可接替。
+                kept_after = kept if (kept and (explicit is None or kept["at"] > (explicit["revoked_at"] or ""))) else None
+                item = dict((explicit if explicit_active else kept_after) or explicit or row)
                 visibility = _normalize_visibility(item["visibility"])
                 evidence = _json_dict(item["evidence_json"]) if visibility == "public_source" else {}
-                adoption = _json_dict(kept["evidence_json"]) if kept and kept["visibility"] == visibility else {}
+                revoked = bool(item["revoked_at"] and item["revoked_at"] < cutoff)
+                effective_kept = None if revoked else (kept if explicit_active else kept_after)
+                adoption = _json_dict(effective_kept["evidence_json"]) if effective_kept and effective_kept["visibility"] == visibility else {}
                 exact_adoption = bool(adoption and evidence.get("candidate_id") and
                                       all(evidence.get(field) == adoption.get(field)
                                           for field in ("candidate_id", "material_revision")))
@@ -1605,9 +1609,9 @@ class UsageStore:
                     visibility=visibility, evidence=evidence, article_key=key,
                     verdict=canonical_verdict(item["verdict"], item["reason"]),
                     value_from_reading=exact_adoption, high_value_from_reading=exact_adoption,
-                    reading_feedback_ids=[kept["id"]] if exact_adoption else [],
+                    reading_feedback_ids=[effective_kept["id"]] if exact_adoption else [],
                     evidence_recovered=False, evidence_status="bound" if evidence and visibility == "public_source" else "unresolved",
-                    revoked=bool(item["revoked_at"] and item["revoked_at"] <= cutoff),
+                    revoked=revoked,
                 )
                 states[key] = item
             cursor = {"at": page[-1]["updated_at"], "id": page[-1]["id"]} if page else {"at": after_at, "id": after_id}

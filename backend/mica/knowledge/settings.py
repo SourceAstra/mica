@@ -320,7 +320,6 @@ DEFAULT_DOMAIN_POLICY: dict[str, Any] = {
     "min_relevance": 3.0,
     "min_depth": 2,
     "dedup_threshold": 0.78,
-    "max_per_source_in_briefing": 3,
     "drop_routine_signals": True,
     "academic_engine": "auto",  # "auto" | "pubmed" | "arxiv" | "both" | "none"
     "audit_pass_score": 8.0,
@@ -433,7 +432,6 @@ def _normalize_domain_policy(raw: Any) -> dict[str, Any]:
         "min_relevance": _clamp_num(src.get("min_relevance"), 0.0, 5.0, 3.0),
         "min_depth": _clamp_num(src.get("min_depth"), 1, 4, 2, as_int=True),
         "dedup_threshold": _clamp_num(src.get("dedup_threshold"), 0.5, 0.98, 0.78),
-        "max_per_source_in_briefing": _clamp_num(src.get("max_per_source_in_briefing"), 1, 15, 3, as_int=True),
         "drop_routine_signals": (
             src["drop_routine_signals"]
             if isinstance(src.get("drop_routine_signals"), bool)
@@ -907,6 +905,12 @@ class SettingsStore:
                     (key, _json(default), _id(), _now()),
                 )
             self._apply_defaults_upgrade(db)
+            db.execute(
+                """UPDATE workspace_settings SET value=json_remove(value,'$.briefing_min_head_count'),
+                   revision_id=?,updated_at=? WHERE key='worker_settings'
+                   AND json_type(value,'$.briefing_min_head_count') IS NOT NULL""",
+                (_id(), _now()),
+            )
 
     def _apply_defaults_upgrade(self, db: Any) -> None:
         """默认值升级迁移（v2→v3）：仅把等于旧版默认的值改为新默认，用户自定义保留；幂等。"""

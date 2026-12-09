@@ -160,12 +160,18 @@ def build_day_candidates(day_idx: int, rng: random.Random, drift_day: int) -> li
         plat = platforms[(day_idx * 5 + i) % len(platforms)]
         pool.append(
             SimArticle(
-                url=f"https://sim-optics.org/d{day_idx}-good-{i}",
+                url=f"https://arxiv.org/abs/2601.{10000 + day_idx * 100 + i}",
                 title=f"{c.upper()} {exp} measurements on {plat} at {18 + day_idx} dB",
-                excerpt=f"Measured 1e-12 BER and 4.8pJ/bit for {c} with {exp} on {plat} under {18 + day_idx} dB loss.",
+                excerpt=(
+                    f"Measured 1e-12 BER and 4.8pJ/bit for {c} with {exp} on {plat}: "
+                    f"reduces link power by {16 + day_idx + i}% compared to conventional NRZ baseline "
+                    f"under {18 + day_idx} dB channel loss."
+                ),
                 domain="光互连",
                 true_gain=3,
                 true_verdict="high_value",
+                source_url="https://export.arxiv.org/rss/cs.AR",
+                adapter="academic_arxiv",
             )
         )
 
@@ -272,6 +278,8 @@ class _ReplaySettings(SettingsStore):
 
 
 class _SimReviewModel:
+    """对齐现行 SleepReview 协议（scopes/articles -> rules）的离线确定性桩。"""
+
     def invoke_bounded_review(
         self,
         *,
@@ -282,81 +290,35 @@ class _SimReviewModel:
         before_send: Any = None,
         validate_reply: Any = None,
         attempt_usage: Any = None,
+        prepare_messages: Any = None,
+        timeout_override: int = 0,
     ) -> dict[str, Any]:
         payload = json.loads(messages[0]["content"])
-        reviews = []
-        prefer_concepts = []
-        suppress_concepts = []
-        depth_adjustments = []
-        editorial_rules = []
-        all_pos_vocab = {
-            normalize_concept(t)
-            for row in payload.get("rows", [])
-            if row[2] in ("high_value", "useful")
-            for t in extract_concepts(f"{row[4]} {row[6]}", limit=10)
-        } - {""}
-        by_sec: dict[Any, list[Any]] = {}
-        for row in payload.get("rows", []):
-            by_sec.setdefault(row[1], []).append(row)
-
-        for sec_rows in by_sec.values():
-            high_keys, shallow_keys, neg_keys = [], [], []
-            neg_mentions: dict[str, list[int]] = {}
-            sec_neg_vocab: set[str] = set()
-            for row in sec_rows:
-                key, _sec, vote, _eng, title, _claim, excerpt = row
-                terms = [t for raw in extract_concepts(f"{title} {excerpt}", limit=8) if (t := normalize_concept(raw))]
-                if vote in ("no_value", "irrelevant"):
-                    reviews.append([key, "no_value", False])
-                    neg_keys.append(key)
-                    sec_neg_vocab.update(terms)
-                    for t in set(terms):
-                        neg_mentions.setdefault(t, []).append(key)
-                elif vote == "high_value":
-                    reviews.append([key, "high_value", True])
-                    high_keys.append(key)
-                    clean = next((t for t in terms if t not in sec_neg_vocab), terms[0] if terms else "")
-                    if clean:
-                        prefer_concepts.append({"term": clean, "refs": [key]})
-                elif vote in ("too_shallow", "insufficient"):
-                    reviews.append([key, "medium_value", True])
-                    shallow_keys.append(key)
-                else:
-                    reviews.append([key, "medium_value", False])
-
-            for term, refs in sorted(neg_mentions.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-                if len(refs) >= 2 and term not in all_pos_vocab:
-                    suppress_concepts.append({"term": term, "refs": refs[:4]})
-            if shallow_keys:
-                depth_adjustments.append(
-                    {"refs": shallow_keys[:2], "delta": 0.3, "reason": "多篇浅层综述，抬高实证深度底线"}
-                )
-            if len(high_keys) >= 2:
-                editorial_rules.append(
-                    {"refs": high_keys[:2], "polarity": "prefer", "text": "优先保留含实测眼图与功耗边界的报告"}
-                )
-            if len(neg_keys) >= 2:
-                editorial_rules.append(
-                    {"refs": neg_keys[:2], "polarity": "suppress", "text": "剔除无测试方法学的厂商公关宣称"}
-                )
-
-        return {
-            "reply": json.dumps(
-                {
-                    "reviews": reviews,
-                    "searches": [],
-                    "taste_updates": {
-                        "prefer_concepts": prefer_concepts[:4],
-                        "suppress_concepts": suppress_concepts[:4],
-                        "depth_adjustments": depth_adjustments,
-                        "editorial_rules": editorial_rules[:4],
-                    },
-                },
-                ensure_ascii=False,
-            ),
-            "input_tokens": 300,
-            "output_tokens": 120,
-        }
+        rules = []
+        for scope in payload.get("scopes", []):
+            choices = scope.get("available_rules") or []
+            pos_ids = [
+                a["id"] for a in payload.get("articles", [])
+                if a.get("scope_id") == scope["id"] and a.get("vote") in ("high_value", "useful")
+            ]
+            current_pos = [
+                a["id"] for a in payload.get("articles", [])
+                if a.get("scope_id") == scope["id"] and a.get("current") and a.get("vote") in ("high_value", "useful")
+            ]
+            if not choices or not current_pos or len(pos_ids) < 2:
+                continue
+            choice = next((c for c in choices if c.get("criterion") == "quantitative_comparison"), choices[0])
+            refs = list(dict.fromkeys([*current_pos[:2], *pos_ids]))[:2]
+            rules.append({
+                "scope_id": scope["id"],
+                "criterion": choice["criterion"],
+                "conditions": list(choice.get("conditions") or []),
+                "evidence_ids": refs,
+            })
+        reply = json.dumps({"rules": rules}, ensure_ascii=False)
+        if validate_reply:
+            validate_reply(reply)
+        return {"reply": reply, "input_tokens": 300, "output_tokens": 120}
 
 
 # ==============================================================================
@@ -376,7 +338,9 @@ _SYNTHETIC_PROFILE = {
     "output_kind": "research_memo",
     "discovery_directions": [
         {"id": "serdes", "domain": "光互连", "name": "高速收发",
-         "terms": ["coherent-dsp", "448g-serdes"]},
+         "terms": ["coherent-dsp", "448g-serdes"], "sleep_public_name": "高速收发"},
+        {"id": "cpo", "domain": "光互连", "name": "共封装光学",
+         "terms": ["silicon-photonics", "co-packaged-optics"], "sleep_public_name": "共封装光学"},
     ],
 }
 
@@ -420,6 +384,7 @@ def _create_sandbox(
     real_llm: bool = False,
     source_db: Path | None = None,
     base_taste_provider: Any = None,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     root.mkdir(parents=True, exist_ok=True)
     ws = WorkspaceStore(root)
@@ -504,7 +469,7 @@ def _create_sandbox(
             (_json({**DEFAULT_WORKER_SETTINGS, "briefing_window_hours": 24}), "sim-ws", _now()),
         )
 
-    if real_llm:
+    if real_llm and use_cache:
         import threading as _th
         _cache_path = _REPO_ROOT / "scripts" / "eval_reports" / "data" / ".llm_cache.json"
         _cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -514,7 +479,13 @@ def _create_sandbox(
             _create_sandbox._cache_lock = _lock
         _orig_invoke = settings.invoke_pool_model
         def _cached_invoke(*, app: str, messages: list[dict[str, str]], **options: Any) -> dict[str, Any]:
-            key = hashlib.sha256(json.dumps({"app": app, "messages": messages}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            cache_payload = {
+                "app": app,
+                "system": options.get("system", ""),
+                "model_uid": options.get("model_uid", ""),
+                "messages": messages,
+            }
+            key = hashlib.sha256(json.dumps(cache_payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
             with _lock:
                 cache = json.loads(_cache_path.read_text(encoding="utf-8")) if _cache_path.exists() else {}
                 if key in cache:
@@ -817,6 +788,7 @@ def run_simulation(
     real_llm: bool = False,
     source_db: Path | None = None,
     max_per_day: int = 0,
+    use_cache: bool = True,
 ) -> None:
     if noise_rate is None:
         noise_rate = 0.0 if dataset else 0.1
@@ -832,12 +804,12 @@ def run_simulation(
     now = datetime.combine(start_date, time(8), tzinfo=timezone.utc)
     daily, all_gains = [], {}
     with workspace_clock(lambda: now), tempfile.TemporaryDirectory(prefix="mica_sim_") as tmp:
-        base_env = _create_sandbox(Path(tmp) / "base", profile, real_llm=real_llm, source_db=source_db)
+        base_env = _create_sandbox(Path(tmp) / "base", profile, real_llm=real_llm, source_db=source_db, use_cache=use_cache)
         rt_env = _create_sandbox(
             Path(tmp) / "rt", profile, real_llm=real_llm, source_db=source_db,
-            base_taste_provider=None,
+            base_taste_provider=None, use_cache=use_cache,
         )
-        sleep_env = _create_sandbox(Path(tmp) / "sleep", profile, real_llm=real_llm, source_db=source_db)
+        sleep_env = _create_sandbox(Path(tmp) / "sleep", profile, real_llm=real_llm, source_db=source_db, use_cache=use_cache)
         envs = {"base": base_env, "rt": rt_env, "sleep": sleep_env}
         for offset, articles in enumerate(batches):
             morning = datetime.combine(start_date + timedelta(days=offset), time(8), tzinfo=timezone.utc)
@@ -906,6 +878,7 @@ if __name__ == "__main__":
     parser.add_argument("--real-llm", action="store_true", help="关闭离线假桩，调用线上真实大模型跑初筛与睡梦巩固")
     parser.add_argument("--source-db", type=Path, default=None, help="配合 --real-llm 使用，指定线上 runtime.sqlite 路径以读取模型配置")
     parser.add_argument("--max-per-day", type=int, default=0, help="单日最大候选数（保留全部好文，负例按固定种子抽样，0=不限制）")
+    parser.add_argument("--no-cache", action="store_true", help="关闭 --real-llm 下的本地 .llm_cache.json 缓存")
     args = parser.parse_args()
     run_simulation(
         days=args.days,
@@ -917,4 +890,5 @@ if __name__ == "__main__":
         real_llm=args.real_llm,
         source_db=args.source_db,
         max_per_day=args.max_per_day,
+        use_cache=not args.no_cache,
     )

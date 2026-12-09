@@ -145,6 +145,8 @@ def export_dataset(
                 if verdict == "known" and not include_known:
                     continue
                 seen_keys.add(dedup_key)
+                adapter = (row["adapter"] or "rss").strip()
+                source_url = _normalize_https_url(row["source_url"] or "")
                 by_day_rated[day_str].append({
                     "url": url,
                     "title": title,
@@ -152,10 +154,13 @@ def export_dataset(
                     "domain": domain,
                     "true_gain": _VERDICT_TO_GAIN[verdict],
                     "true_verdict": verdict,
-                    "adapter": "rss",
+                    "source_url": source_url,
+                    "adapter": adapter,
                 })
             elif include_unrated:
                 seen_keys.add(dedup_key)
+                adapter = (row["adapter"] or "rss").strip()
+                source_url = _normalize_https_url(row["source_url"] or "")
                 by_day_unrated[day_str].append({
                     "url": url,
                     "title": title,
@@ -163,7 +168,8 @@ def export_dataset(
                     "domain": domain,
                     "true_gain": 0,
                     "true_verdict": "irrelevant",
-                    "adapter": "rss",
+                    "source_url": source_url,
+                    "adapter": adapter,
                 })
 
         all_days = sorted(by_day_rated.keys())

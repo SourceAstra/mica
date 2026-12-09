@@ -1040,7 +1040,6 @@ export type DomainPolicyConfig = {
   min_relevance: number;
   min_depth: number;
   dedup_threshold: number;
-  max_per_source_in_briefing: number;
   drop_routine_signals: boolean;
   academic_engine: "auto" | "pubmed" | "arxiv" | "both" | "none";
   audit_pass_score: number;

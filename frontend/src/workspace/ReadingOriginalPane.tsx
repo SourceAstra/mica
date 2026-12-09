@@ -1,17 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, Ref } from "react";
-import { AppWindow, ArrowUpRight, Check, ClipboardPaste, Download } from "lucide-react";
+import { AppWindow, ArrowUpRight, Check, ClipboardPaste, Download, RefreshCw } from "lucide-react";
 import { api, message } from "./api";
 import { WEB_ORIGINAL_HINT } from "./webOriginal";
 import type { ReadingWorkspaceResponse } from "./TechnicalReading";
 
 export type OriginalView = "original" | "text";
-type OriginalAction = "auto" | "paste" | "pdf" | "browser" | "browser_save";
+type OriginalAction = "auto" | "paste" | "pdf" | "browser" | "browser_save" | "recapture";
 
 export function useReadingOriginal(base: string, ws: ReadingWorkspaceResponse | null, onPrepared: (ws: ReadingWorkspaceResponse) => void, autoFetch: boolean) {
   const [busy, setBusy] = useState<OriginalAction | "">("");
   const [error, setError] = useState("");
   const [waiting, setWaiting] = useState(false);
+  const [panelOpen, setPanelOpen] = useState(false);
   const requestRef = useRef<AbortController | null>(null);
   const autoAttempted = useRef(false);
   const needsDownload = Boolean(ws?.attachment.has_attachment && !ws.attachment.downloaded);
@@ -25,6 +26,7 @@ export function useReadingOriginal(base: string, ws: ReadingWorkspaceResponse | 
     requestRef.current = controller;
     setBusy(action);
     setError("");
+    if (action === "recapture") setPanelOpen(true);
     try {
       let next: ReadingWorkspaceResponse;
       if (action === "pdf") {
@@ -37,7 +39,8 @@ export function useReadingOriginal(base: string, ws: ReadingWorkspaceResponse | 
           ? { mode: action, text, material_revision: ws.material_revision }
           : {
             mode: action === "browser" ? "visible_open" : action === "browser_save" ? "visible_save" : "full",  // auto：浏览器自动取文
-            strict: true, preserve_external: action === "auto",
+            strict: true, preserve_external: action === "auto" || action === "recapture",
+            refresh: action === "recapture",
           };
         next = await api<ReadingWorkspaceResponse>(`${base}/prepare`, {
           method: "POST", body: JSON.stringify(body), signal, timeoutMs: 45000,
@@ -45,6 +48,7 @@ export function useReadingOriginal(base: string, ws: ReadingWorkspaceResponse | 
       }
       if (signal.aborted) return false;
       setWaiting(action === "browser");
+      if (action === "recapture") setPanelOpen(false);  // 重抓成功即收起面板，失败保留浏览器入口
       onPrepared(next);
       return true;
     } catch (err) {
@@ -65,6 +69,7 @@ export function useReadingOriginal(base: string, ws: ReadingWorkspaceResponse | 
     setBusy("");
     setError("");
     setWaiting(false);
+    setPanelOpen(false);
     autoAttempted.current = false;
   }, [ws?.target_type, ws?.target_id]);
 
@@ -105,7 +110,7 @@ export function useReadingOriginal(base: string, ws: ReadingWorkspaceResponse | 
 
   useEffect(() => () => requestRef.current?.abort(), []);
 
-  return { needsDownload, needsWeb, busy, error, waiting, run };
+  return { needsDownload, needsWeb, webCandidate, panelOpen, busy, error, waiting, run };
 }
 
 type OriginalState = ReturnType<typeof useReadingOriginal>;
@@ -116,6 +121,7 @@ const actionText: Record<OriginalAction, string> = {
   pdf: "正在下载 PDF 原件…",
   browser: "正在打开 Mica 网页窗口…",
   browser_save: "正在保存正文…",
+  recapture: "正在重新抓取网页…",
 };
 
 export function ReadingOriginalPane({ ws, view, setView, activePassageId, sourceUrl, source, locked, paneRef }: {
@@ -178,6 +184,14 @@ export function ReadingOriginalPane({ ws, view, setView, activePassageId, source
           </div>
         ) : <span className="tr-pane-label">{ws.source?.coverage === "excerpt" ? "摘要对照" : "原文对照"}</span>}
         <div className="tr-pane-subactions">
+          {source.webCandidate && (
+            <button type="button" className="tr-sublink-btn" disabled={working}
+              title="当前网页内容不对时，重新从源站抓取原件与正文"
+              onClick={() => void source.run("recapture")}>
+              <RefreshCw size={13} aria-hidden="true" />
+              {source.busy === "recapture" ? "正在重新抓取…" : "重新抓取"}
+            </button>
+          )}
           {ws.attachment.download_url ? (
             <a className="tr-sublink" href={ws.attachment.download_url} download>
               <Download size={13} aria-hidden="true" /> 下载到设备
@@ -190,6 +204,56 @@ export function ReadingOriginalPane({ ws, view, setView, activePassageId, source
         </div>
       </div>
 
+      {(source.needsDownload || source.needsWeb || source.panelOpen || source.error || pasteOpen) && (
+        <div className="tr-source-prepare">
+          {source.busy && <p role="status">{actionText[source.busy]}</p>}
+          {source.error && <p className="workspace-error" role="alert">{source.error}</p>}
+          {source.needsDownload && (
+            <>
+              <h3>先下载 PDF 原件</h3>
+              <button type="button" className="v5-btn primary" disabled={working} onClick={() => void source.run("pdf")}>
+                <Download size={15} aria-hidden="true" /> 下载 PDF 原件
+              </button>
+            </>
+          )}
+          {(source.needsWeb || source.panelOpen || pasteOpen) && (
+            <>
+              {!source.busy && !source.error && (
+                <p>{source.waiting
+                  ? "Mica 网页窗口已打开。完成验证并看到文章正文后，回到这里点「保存正文」。"
+                  : "可提取网页正文用于内置伴读，或直接在原文页使用 Chrome Gemini 伴读。"}</p>
+              )}
+              <div className="tr-guide-actions">
+                {source.waiting && (
+                  <button type="button" className="v5-btn primary" disabled={working} onClick={() => void source.run("browser_save")}>
+                    <Check size={14} aria-hidden="true" /> 保存正文
+                  </button>
+                )}
+                <button type="button" className="v5-btn" disabled={working} onClick={() => void source.run("browser")}>
+                  <AppWindow size={14} aria-hidden="true" /> 用浏览器打开
+                </button>
+                <button type="button" className="v5-btn" aria-expanded={pasteOpen} onClick={() => setPasteOpen((open) => !open)}>
+                  <ClipboardPaste size={14} aria-hidden="true" /> 手动粘贴正文
+                </button>
+                {sourceUrl && <a className="v5-btn" href={sourceUrl} target="_blank" rel="noreferrer">
+                  <ArrowUpRight size={14} aria-hidden="true" /> 新标签页打开原文
+                </a>}
+              </div>
+              {pasteOpen && (
+                <form className="tr-source-paste" onSubmit={(event) => void pasteOriginal(event)}>
+                  <label>
+                    用于伴读的公开正文
+                    <textarea className="tr-gemini-text" rows={6} value={draft} maxLength={200000}
+                      onChange={(event) => setDraft(event.target.value)} placeholder="在原文页 Ctrl+A 全选复制后粘贴纯文本" />
+                  </label>
+                  <button type="submit" className="v5-btn primary" disabled={working || !draft.trim()}>导入正文</button>
+                </form>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
       {view === "original" && originalUrl ? (
         <>
           {frameLoading && <p className="workspace-note" role="status">网页原件加载中…</p>}
@@ -199,55 +263,6 @@ export function ReadingOriginalPane({ ws, view, setView, activePassageId, source
         </>
       ) : (
         <div className="tr-source-scroll">
-          {(source.needsDownload || source.needsWeb || source.error || pasteOpen) && (
-            <div className="tr-source-prepare">
-              {source.busy && <p role="status">{actionText[source.busy]}</p>}
-              {source.error && <p className="workspace-error" role="alert">{source.error}</p>}
-              {source.needsDownload && (
-                <>
-                  <h3>先下载 PDF 原件</h3>
-                  <button type="button" className="v5-btn primary" disabled={working} onClick={() => void source.run("pdf")}>
-                    <Download size={15} aria-hidden="true" /> 下载 PDF 原件
-                  </button>
-                </>
-              )}
-              {(source.needsWeb || pasteOpen) && (
-                <>
-                  {!source.busy && !source.error && (
-                    <p>{source.waiting
-                      ? "Mica 网页窗口已打开。完成验证并看到文章正文后，回到这里点「保存正文」。"
-                      : "可提取网页正文用于内置伴读，或直接在原文页使用 Chrome Gemini 伴读。"}</p>
-                  )}
-                  <div className="tr-guide-actions">
-                    {source.waiting && (
-                      <button type="button" className="v5-btn primary" disabled={working} onClick={() => void source.run("browser_save")}>
-                        <Check size={14} aria-hidden="true" /> 保存正文
-                      </button>
-                    )}
-                    <button type="button" className="v5-btn" disabled={working} onClick={() => void source.run("browser")}>
-                      <AppWindow size={14} aria-hidden="true" /> 用浏览器打开
-                    </button>
-                    <button type="button" className="v5-btn" aria-expanded={pasteOpen} onClick={() => setPasteOpen((open) => !open)}>
-                      <ClipboardPaste size={14} aria-hidden="true" /> 手动粘贴正文
-                    </button>
-                    {sourceUrl && <a className="v5-btn" href={sourceUrl} target="_blank" rel="noreferrer">
-                      <ArrowUpRight size={14} aria-hidden="true" /> 新标签页打开原文
-                    </a>}
-                  </div>
-                  {pasteOpen && (
-                    <form className="tr-source-paste" onSubmit={(event) => void pasteOriginal(event)}>
-                      <label>
-                        用于伴读的公开正文
-                        <textarea className="tr-gemini-text" rows={6} value={draft} maxLength={200000}
-                          onChange={(event) => setDraft(event.target.value)} placeholder="在原文页 Ctrl+A 全选复制后粘贴纯文本" />
-                      </label>
-                      <button type="submit" className="v5-btn primary" disabled={working || !draft.trim()}>导入正文</button>
-                    </form>
-                  )}
-                </>
-              )}
-            </div>
-          )}
           {ws.passages.map(({ id, locator, quote }) => (
             <article key={id} id={`tr-passage-${id}`} className={`tr-passage${activePassageId === id ? " active" : ""}`}>
               <header className="tr-passage-head">

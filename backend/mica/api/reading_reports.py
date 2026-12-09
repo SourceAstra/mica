@@ -544,13 +544,15 @@ async def reading_prepare(request: Request) -> JSONResponse:
                 await _prepare(
                     request, target_type, target_id, upgrade_excerpt=True, strict=strict,
                     preserve_external=body.get("preserve_external") is True, visible=mode == "visible_save",
+                    refresh=body.get("refresh") is True,
                 )
             except ExternalReadingBound:
                 pass  # 已导入的结果保持绑定到原文版本，仍返回当前工作台状态。
     elif mode == "paste":
         raise WorkspaceError("请从发现条目的原文区导入网页正文", 422)
     else:
-        await _prepare(request, target_type, target_id, strict=strict, visible=mode == "visible_save")
+        await _prepare(request, target_type, target_id, strict=strict, visible=mode == "visible_save",
+                       refresh=body.get("refresh") is True)
     payload = await run_in_threadpool(_build_workspace_payload, state, target_type, target_id)
     return JSONResponse(payload)
 

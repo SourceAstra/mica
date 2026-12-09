@@ -207,7 +207,7 @@ export function WorkspaceApp({
   }, [screen]);
 
   // 新版本徽标：挂载时做一次最佳努力检查（服务端有 1h 缓存，失败静默）。
-  // 打开设置即标记已读（localStorage 记版本号），同版本不再提示。
+  // 「✕」/打开设置即标记已读（localStorage 记版本号），同版本不再提示。
   const [updateLatest, setUpdateLatest] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
@@ -226,6 +226,16 @@ export function WorkspaceApp({
     return () => { alive = false; };
   }, []);
 
+  const dismissUpdate = useCallback(() => {
+    if (!updateLatest) return;
+    try {
+      localStorage.setItem(UPDATE_SEEN_KEY, updateLatest);
+    } catch {
+      // 浏览器限制存储时，本次会话内也已读
+    }
+    setUpdateLatest(null);
+  }, [updateLatest]);
+
   const detailId = screen.page === "library" || screen.page === "outputs" ? screen.id : undefined;
   useEffect(() => {
     document.getElementById("workspace-content")?.focus({ preventScroll: true });
@@ -242,6 +252,7 @@ export function WorkspaceApp({
         tasteRevision={tasteRevision}
         unseenSleepUpdate={unseenSleepUpdate}
         updateAvailable={updateLatest}
+        dismissUpdate={dismissUpdate}
         openSearch={() => {
           go("search");
           window.setTimeout(() => {
@@ -250,14 +261,7 @@ export function WorkspaceApp({
         }}
         openTaste={() => setTasteOpen(true)}
         openSettings={() => {
-          if (updateLatest) {
-            setUpdateLatest(null);
-            try {
-              localStorage.setItem(UPDATE_SEEN_KEY, updateLatest);
-            } catch {
-              // 浏览器限制存储时，本次会话内也已读
-            }
-          }
+          dismissUpdate();
           if (route !== "settings") openSettings(route === "discover" ? "discovery" : "models");
         }}
         toggleTheme={toggleTheme}

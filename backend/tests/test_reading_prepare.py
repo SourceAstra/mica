@@ -50,6 +50,21 @@ def test_prepare_candidate_registers_full_text_and_web_original(tmp_path: Path, 
         assert db.execute("SELECT 1 FROM reading_item_sources LIMIT 1").fetchone() is None  # 未收藏前不挂条目
 
 
+def test_prepare_refresh_recaptures_saved_full_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """拦截页被当全文存下后，缺省仍复用，refresh=True 必须真重抓并登记新版本。"""
+    env, calls = _make_env(tmp_path), []
+    cid = _candidate(env, tmp_path)
+    better = web_capture.Page(_FULL + "\n\nUpdated body.", "<html><body>real article</body></html>")
+    monkeypatch.setattr(web_capture, "capture", lambda url, **_kw: calls.append(url) or (_page() if len(calls) == 1 else better))
+    rs = env.reading_sources
+    wrong = rs.prepare("candidate", cid)
+    assert rs.prepare("candidate", cid).id == wrong.id and len(calls) == 1  # 缺省复用
+    fresh = rs.prepare("candidate", cid, refresh=True)
+    assert fresh.id != wrong.id and calls == [_URL, _URL]  # refresh 强制重抓出新版本
+    revision, digest = rs.html_original("candidate", cid)
+    assert revision == "source:" + fresh.id and digest == fresh.source_hash
+
+
 def test_prepare_item_reuses_the_candidate_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env, calls = _make_env(tmp_path), []
     cid = _candidate(env, tmp_path)

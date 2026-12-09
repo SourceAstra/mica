@@ -5322,3 +5322,10 @@ form.workspace-stack > .v5-policy-savebar {
 @media (min-width: 961px) and (max-height: 720px) {
   .v5-colwb { min-height: 0; }
 }
+
+/* 顶栏更新胶囊：未读新版本常驻显示，点文本进设置看下载、✕ 点掉（记已读）。 */
+.v5-update-pill { display: inline-flex; align-items: center; gap: 2px; padding: 3px 4px 3px 10px; border-radius: 999px; border: 1px solid var(--v5-line, #dfe6e1); background: var(--v5-surface, #ffffff); color: var(--v5-text, #16231f); font-size: 12px; }
+.v5-update-pill button { border: 0; background: none; padding: 0; font: inherit; color: inherit; cursor: pointer; }
+.v5-update-pill-go { font-weight: 600; }
+.v5-update-pill-close { padding: 0 6px; opacity: 0.6; }
+.v5-update-pill-close:hover { opacity: 1; }

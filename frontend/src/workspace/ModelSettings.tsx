@@ -505,6 +505,7 @@ function ModelRoutes({ app, labels, draft, recommendations, patch, busy }: {
                   onChange={(event) => editConfig({ thinking: event.target.value as AppRouteConfig["thinking"] })}>
                   {Object.entries(thinkingLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                 </select>
+                {config.thinking === "off" && <small>强制思考的模型会按模型默认方式运行。</small>}
               </label>
               <NumberInputs fields={common} values={config} drafts={draft.appValues[currentApp]} disabled={busy} onChange={editNumber} />
             </div>

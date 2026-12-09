@@ -74,21 +74,7 @@ _ZH_STOPWORDS = frozenset({
     "支持", "同时", "其中", "包括", "关于", "目前", "显著", "主要", "利用", "不同",
 })
 
-_CONCEPT_SYNONYMS: dict[str, str] = {
-    "llms": "llm",
-    "large-language-model": "llm",
-    "large-language-models": "llm",
-    "gpus": "gpu",
-    "cpus": "cpu",
-    "rags": "rag",
-    "agents": "agent",
-    "transformers": "transformer",
-    "benchmarks": "benchmark",
-    "kv_cache": "kv-cache",
-    "co-packaged-optics": "cpo",
-    "copackaged-optics": "cpo",
-    "serdes-448g": "448g-serdes",
-}
+# 通用词形归一化（不含任何领域/硬件/光模块同义词硬编码）
 
 # 实时回响与账本回放共用五态权重。
 _VERDICT_WEIGHTS: dict[str, dict[str, Any]] = {
@@ -202,7 +188,14 @@ def normalize_concept(term: str) -> str:
         return ""
     cleaned = re.sub(r"[\s_]+", "-", cleaned.lower())
     cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
-    cleaned = _CONCEPT_SYNONYMS.get(cleaned, cleaned)
+    cleaned = cleaned.replace("_", "-")
+    if cleaned.isascii() and "-" not in cleaned and len(cleaned) >= 5:
+        if cleaned.endswith("ies") and not cleaned.endswith(("series", "species")):
+            cleaned = cleaned[:-3] + "y"
+        elif cleaned.endswith(("tches", "shes", "xes", "zes", "sses")):
+            cleaned = cleaned[:-2]
+        elif cleaned.endswith("s") and not cleaned.endswith(("ss", "us", "is", "os", "ics", "series", "species")):
+            cleaned = cleaned[:-1]
     if len(cleaned) > 40:
         cleaned = cleaned[:40].rstrip("-")
     if len(cleaned) < 2 or cleaned.isdigit():
@@ -267,7 +260,7 @@ def _bayesian_score(pos: float, neg: float) -> float:
 _UTILITY_SCORE = {"high_value": 1.0, "useful": 0.55, "too_shallow": -0.35, "irrelevant": -1.0}
 
 
-def _matching_sleep_rules(item: dict[str, Any], lookup: dict[str, Any]) -> list[str]:
+def _matching_sleep_matches(item: dict[str, Any], lookup: dict[str, Any]) -> list[tuple[str, str]]:
     domain, direction = item.get("domain"), (item.get("confirmed_direction_id") or item.get("evidence_direction_id"))
     if (not direction or item.get("evidence_level") != "primary" or item.get("known_penalty")
             or item.get("excl_hits") or item.get("evidence_preference_blocked")):
@@ -275,9 +268,21 @@ def _matching_sleep_rules(item: dict[str, Any], lookup: dict[str, Any]) -> list[
     branch = str(item.get("topic_branch") or "")
     quotes = item.get("grounded_quotes") or ()
     criteria = lookup.get("sleep_criteria", {}).get((domain, direction), ())
-    return [rule_id for required_branch, name, conditions, rule_id in criteria
-            if (not required_branch or required_branch == branch)
-            and any(_grounded_criterion_matches(name, q, conditions) for q in quotes if isinstance(q, str))]
+    matches: list[tuple[str, str]] = []
+    for required_branch, name, conditions, rule_id in criteria:
+        if required_branch and required_branch != branch:
+            continue
+        hit_quote = next(
+            (q for q in quotes if isinstance(q, str) and _grounded_criterion_matches(name, q, conditions)),
+            "",
+        )
+        if hit_quote:
+            matches.append((rule_id, hit_quote))
+    return matches
+
+
+def _matching_sleep_rules(item: dict[str, Any], lookup: dict[str, Any]) -> list[str]:
+    return [rule_id for rule_id, _ in _matching_sleep_matches(item, lookup)]
 
 
 def prepare_taste_lookup(taste_state: dict[str, Any]) -> dict[str, Any]:
@@ -444,7 +449,9 @@ def score_cluster_with_taste(item: dict[str, Any], lookup: dict[str, Any]) -> di
     vault_score = float(item.get("vault_score", 0.0))
     anchor_score = float(item.get("anchor_score", 0.0))
     known_penalty = float(item.get("known_penalty", 0.0))
-    matched_sleep_rules = _matching_sleep_rules(item, lookup)
+    matched_sleep = _matching_sleep_matches(item, lookup)
+    matched_sleep_rules = [rule_id for rule_id, _ in matched_sleep]
+    matched_sleep_quote = next((q for _, q in matched_sleep if q), "")
     evidence_bonus = 0.35 if matched_sleep_rules else 0.0
     score = round(
         max(1.0, min(9.9, 2.7 + quality_score + taste_score + vault_score + anchor_score + freshness_score
@@ -459,6 +466,7 @@ def score_cluster_with_taste(item: dict[str, Any], lookup: dict[str, Any]) -> di
         "calibration": calibration_adj,
         "sleep_evidence": evidence_bonus,
         "sleep_rule_ids": [rule_id for rule_id in matched_sleep_rules if rule_id],
+        "sleep_evidence_quote": matched_sleep_quote,
         "host_signal_adj": host_signal_adj,
         "matched_concepts": matched_concepts,
         "suppressed_concepts": suppressed_concepts,
@@ -1671,15 +1679,28 @@ class TasteModelService:
                 pol, txt = entry["polarity"], entry["text"]
                 if txt in retired_texts:
                     continue
-                rkey = (pol, txt, scope, entry.get("topic_branch") or "")
+                rule_scope = entry.get("direction_id") or entry.get("domain", "")
+                rkey = (pol, txt, rule_scope, entry.get("topic_branch") or "")
                 prev_r = rules_by_text.get(rkey)
                 merged_ids = (
                     list(dict.fromkeys([*(prev_r.get("feedback_ids") or []), *(entry.get("feedback_ids") or [])]))
                     if prev_r and prev_r.get("origin") == "sleep"
                     else list(entry.get("feedback_ids") or [])
                 )
+                merged_refs = list(entry.get("evidence_refs") or [])
+                if prev_r and prev_r.get("origin") == "sleep":
+                    seen_refs = {(ref.get("article_key"), ref.get("feedback_id")) for ref in merged_refs}
+                    merged_refs = [
+                        *(ref for ref in (prev_r.get("evidence_refs") or [])
+                          if (ref.get("article_key"), ref.get("feedback_id")) not in seen_refs),
+                        *merged_refs,
+                    ]
                 rule_id = prev_r["id"] if prev_r else hashlib.sha256(_json(rkey).encode()).hexdigest()[:32]
-                rules_by_text[rkey] = {**entry, "feedback_ids": merged_ids, "id": rule_id, "origin": "sleep", "locked": False}
+                merged = {**(prev_r if prev_r and prev_r.get("origin") == "sleep" else {}), **entry,
+                          "feedback_ids": merged_ids, "evidence_refs": merged_refs, "id": rule_id, "origin": "sleep", "locked": False}
+                if prev_r and prev_r.get("accepted_at"):
+                    merged["accepted_at"] = prev_r["accepted_at"]
+                rules_by_text[rkey] = merged
 
         for key, entry in concepts_by_term.items():
             age = max(0, (now_utc.date() - datetime.fromisoformat(entry["day"]).date()).days)
@@ -1810,11 +1831,14 @@ class TasteModelService:
 
         # 6. 锁定条款 100% 保留，手动条款保留，睡梦条款按作用域至多 3 条、总未锁定上限 16 条
         locked_rules = [dict(r) for r in (state.get("editorial_rules") or []) if r.get("locked")]
-        locked_texts = {(r.get("polarity"), r.get("text")) for r in locked_rules}
-        manual_unlocked = [rule for key, rule in rules_by_text.items() if key[:2] not in locked_texts and rule.get("origin") == "manual"]
+        locked_sigs = {
+            (r.get("polarity"), r.get("text"), r.get("direction_id") or r.get("domain", ""), r.get("topic_branch") or "")
+            for r in locked_rules
+        }
+        manual_unlocked = [rule for key, rule in rules_by_text.items() if key not in locked_sigs and rule.get("origin") == "manual"]
         sleep_by_scope: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for key, rule in rules_by_text.items():
-            if key[:2] in locked_texts or rule.get("origin") == "manual":
+            if key in locked_sigs or rule.get("origin") == "manual":
                 continue
             sleep_by_scope[key[2]].append(rule)
         sleep_unlocked = [r for grp in sleep_by_scope.values() for r in grp[-3:]]
@@ -2094,8 +2118,10 @@ class TasteModelService:
 
         old_rules = prev.get("editorial_rules") or []
         new_rules = new_payload.get("editorial_rules") or []
-        old_rule_sigs = {(r.get("polarity"), r.get("text")) for r in old_rules}
-        new_rule_sigs = {(r.get("polarity"), r.get("text")) for r in new_rules}
+        def _rule_sig(r: dict[str, Any]) -> tuple[Any, ...]:
+            return (r.get("polarity"), r.get("text"), r.get("direction_id") or r.get("domain", ""), r.get("topic_branch") or "")
+        old_rule_sigs = {_rule_sig(r) for r in old_rules}
+        new_rule_sigs = {_rule_sig(r) for r in new_rules}
         rules_added = [
             {
                 "id": r["id"],
@@ -2104,12 +2130,12 @@ class TasteModelService:
                 "evidence": r.get("evidence", ""),
             }
             for r in new_rules
-            if (r.get("polarity"), r.get("text")) not in old_rule_sigs
+            if _rule_sig(r) not in old_rule_sigs
         ]
         rules_removed = [
             {"id": r["id"], "text": r["text"]}
             for r in old_rules
-            if (r.get("polarity"), r.get("text")) not in new_rule_sigs
+            if _rule_sig(r) not in new_rule_sigs
         ]
 
         old_sig = prev.get("source_signals") or {}

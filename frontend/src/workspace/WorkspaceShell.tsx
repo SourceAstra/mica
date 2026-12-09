@@ -51,6 +51,7 @@ export function WorkspaceShell({
   tasteRevision,
   unseenSleepUpdate,
   updateAvailable,
+  dismissUpdate,
   openSearch,
   openTaste,
   openSettings,
@@ -63,6 +64,7 @@ export function WorkspaceShell({
   tasteRevision?: number;
   unseenSleepUpdate?: SleepChangeLog | null;
   updateAvailable?: string | null;
+  dismissUpdate?: () => void;
   openSearch: () => void;
   openTaste: () => void;
   openSettings: () => void;
@@ -298,6 +300,16 @@ export function WorkspaceShell({
                   </span>
                 )}
               </a>
+              {updateAvailable && (
+                <span className="v5-update-pill">
+                  <button type="button" className="v5-update-pill-go" onClick={openSettings}>
+                    新版本 v{updateAvailable}
+                  </button>
+                  <button type="button" className="v5-update-pill-close" onClick={() => dismissUpdate?.()} aria-label="忽略该版本更新">
+                    ✕
+                  </button>
+                </span>
+              )}
               <button
                 type="button"
                 className="v5-topbar-icon"

@@ -7,7 +7,7 @@ from .discovery_limits import JOB_LEASE, backoff_minutes, stage_limits
 from .intelligence import SCREENING_PENDING_SQL
 from .intelligence_feed import candidate_visibility_sql
 from .source_excerpt import clip_excerpt
-from .workspace import WorkspaceError, _now
+from .workspace import WorkspaceError, _id, _now
 
 
 class CandidateExcerpts:
@@ -20,6 +20,13 @@ class CandidateExcerpts:
                 candidate_id TEXT PRIMARY KEY REFERENCES feed_candidates(id) ON DELETE CASCADE,
                 attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT,
                 last_attempt_at TEXT, error TEXT, exhausted INTEGER NOT NULL DEFAULT 0)""")
+            if db.execute(
+                "INSERT OR IGNORE INTO workspace_settings VALUES ('repair_excerpt_page_capture','true',?,?)",
+                (_id(), _now()),
+            ).rowcount:
+                db.execute("""UPDATE discovery_excerpt_attempts
+                    SET attempts=MAX(0,attempts-1),next_attempt_at=NULL,error=NULL,exhausted=0
+                    WHERE error='公开材料抽取失败：AttributeError'""")
 
     def supplement(self, token, limit=None, *, stage=None, cutoff=None, profile_revision=None):
         stage = stage_limits("screening", stage)
@@ -62,7 +69,8 @@ class CandidateExcerpts:
                     error=NULL,exhausted=excluded.exhausted""", (row['id'], attempts, retry, now, int(attempts >= stage["excerpt_attempts"])))
             error, excerpt = None, ''
             try:
-                excerpt = clip_excerpt(web_capture.capture(row["url"], title=row["title"], budget=stage["excerpt_timeout_seconds"]))
+                page = web_capture.capture(row["url"], title=row["title"], budget=stage["excerpt_timeout_seconds"])
+                excerpt = clip_excerpt(page.text)
                 if not excerpt.strip():
                     raise WorkspaceError('公开页面没有可用于摘要的正文短摘', 422)
             except Exception as exc:

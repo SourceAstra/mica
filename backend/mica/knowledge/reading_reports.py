@@ -17,9 +17,20 @@ from .workspace import WorkspaceError, _id, _json, _now
 PROCESSOR_VERSION = 1
 LEASE_SECONDS = 900
 SECTIONS = ("mechanism", "findings", "limits")
-_NUMBERS = re.compile(r"(?<![\w])[-+]?\d+(?:[.,]\d+)*(?:%|％)?")
+_NUMBERS = re.compile(r"(?<![A-Za-z0-9_])[-+]?\d+(?:[.,]\d+)*(?:%|％)?")
+_CLAIM_NUMBERS = re.compile(
+    r"(?<![A-Za-z0-9_])[-+]?\d+(?:[.,]\d+)*"
+    r"(?:[ \t]*(?:[%％‰×]|[xX](?![A-Za-z0-9_])|"
+    r"(?:[TGMK]bps|ns|us|µs|μs|ms|Hz|kHz|MHz|GHz|KB|MB|GB|TB|KiB|MiB|GiB|GB/s|TB/s|MB/s|dB|mW|kW|kJ|FLOPS|TFLOPS|TOPS|tokens/s)(?![A-Za-z0-9_])|"
+    r"毫秒|微秒|纳秒|秒|分钟|小时|倍|亿|万))"
+    r"|(?<![A-Za-z0-9_])[-+]?\d+\.\d+(?![A-Za-z0-9_.])",
+    re.I,
+)
 _METRICS = re.compile(r"[-+]?\d+(?:[.,]\d+)*(?:[ \t]*(?:[%％‰]|(?:ns|us|µs|μs|ms|s|Hz|kHz|MHz|GHz|B|KB|MB|GB|TB|KiB|MiB|GiB|W|kW|J|kJ|FLOPS|TFLOPS|tokens/s)\b|毫秒|微秒|纳秒|秒|分钟|小时|倍|亿|万))?")
 _PRIORITY = re.compile(r"method|result|limitation|evaluation|experiment|discussion|conclusion|方法|结果|限制|实验|评估|结论", re.I)
+# 伴读证据协议版本：v6 起睡梦学习仅消费经原文子串校验的逐字引文（review_quotes），不再接收伴读模型改写句。
+CLAIM_VERIFICATION_VERSION = 6
+
 _MARKDOWN_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+([^\r\n]+)\r?$", re.M)
 _PASSAGE_REFS = re.compile(r"\[(p\d+(?:\s*[,，]\s*p\d+)*)\]", re.I)
 _INLINE_QUOTE = re.compile(r'“([^”]+)”|"([^"]+)"|「([^」]+)」')
@@ -124,10 +135,11 @@ def _markdown_section_evidence(markdown: str, passages: list[dict[str, str]], se
     if not by_id:
         return []
     evidence = []
-    for line in markdown.splitlines():
+    for line in section.splitlines():
         body = _PASSAGE_REFS.sub("", line).strip()
-        quoted = ([body.lstrip(" >").strip(" *\"“”")] if body.startswith(">")
-                  else [next(part for part in match.groups() if part) for match in _INLINE_QUOTE.finditer(body)])
+        quoted = ([body.lstrip(" >").strip(" *\"“”「」")] if body.startswith(">")
+                  else [q for match in _INLINE_QUOTE.finditer(body)
+                        if (q := next((part for part in match.groups() if part), "")) and len(q.strip()) >= 12])
         ids = [ref.casefold() for group in _PASSAGE_REFS.findall(line) for ref in re.findall(r"p\d+", group, re.I)]
         for ident in ids:
             passage = by_id.get(ident)
@@ -137,7 +149,7 @@ def _markdown_section_evidence(markdown: str, passages: list[dict[str, str]], se
             for quote in map(lambda value: " ".join(value.split()), quoted):
                 if quote and quote in original and all(item["quote"] != quote for item in evidence):
                     evidence.append({**passage, "quote": quote})
-                    if len(evidence) == 2:
+                    if len(evidence) == 6:
                         return evidence
     return evidence
 
@@ -145,6 +157,44 @@ def _markdown_section_evidence(markdown: str, passages: list[dict[str, str]], se
 def _markdown_review_evidence(markdown: str, passages: list[dict[str, str]], *, doc_kind: str) -> list[dict[str, str]]:
     sections = report_review_sections({"markdown": markdown, "format": "markdown"}, doc_kind=doc_kind)
     return [item for section in sections for item in _markdown_section_evidence(markdown, passages, section)]
+
+
+def _norm_nums(text: str, pattern: re.Pattern[str] = _NUMBERS) -> set[str]:
+    out = set()
+    for raw in pattern.findall(text):
+        if not (num := _NUMBERS.search(raw)):
+            continue
+        token = num.group().strip("+%％").replace(",", "")
+        if token.count(".") == 1:
+            token = token.rstrip("0").rstrip(".")
+        out.add(token)
+    return out
+
+
+def _verify_markdown_evidence(
+    markdown: str, passages: list[dict[str, str]], *, doc_kind: str, had_verified: bool,
+) -> list[dict[str, str]]:
+    by_id = {p["id"]: " ".join(p["quote"].split()) for p in passages}
+    for section in report_review_sections({"markdown": markdown, "format": "markdown"}, doc_kind=doc_kind):
+        for line in section.splitlines():
+            ids = [ref.casefold() for group in _PASSAGE_REFS.findall(line) for ref in re.findall(r"p\d+", group, re.I)]
+            if not ids:
+                continue
+            if any(ident not in by_id for ident in ids):
+                raise WorkspaceError("伴读报告引用了不存在的原文段落，结果未保存", 502)
+            cited = [by_id[ident] for ident in ids]
+            body = _PASSAGE_REFS.sub("", line).strip()
+            if body.startswith(">"):
+                quote = " ".join(body.lstrip(" >").strip(" *\"“”「」").split())
+                if not quote or not any(quote in orig for orig in cited):
+                    raise WorkspaceError("伴读引文与所指原文段落不一致，结果未保存", 502)
+            clean = re.sub(r"^(?:\s*(?:>+|#{1,6}|[-+*]|\*{0,2}\d+(?:\.\d+)*[.)、]?\*{0,2})\s+)+", "", body)
+            if (nums := _norm_nums(clean, _CLAIM_NUMBERS)) and not (nums <= _norm_nums("\n".join(cited))):
+                raise WorkspaceError("伴读核心结论或结果中的数值与对应原文不一致，结果未保存", 502)
+    evidence = _markdown_review_evidence(markdown, passages, doc_kind=doc_kind)
+    if had_verified and not evidence:
+        raise WorkspaceError("重生成的伴读缺少可核验原文证据，已保留原报告", 502)
+    return evidence
 
 
 def report_review_quotes(report: dict[str, Any], text: str = "", *, doc_kind: str) -> list[str]:
@@ -518,6 +568,7 @@ class ReadingReports:
 
         token = _id()
         saved = False
+        had_verified = False
         with self.workspace.connection(write=True) as db:
             policy = read_value(db)
             language = policy["language"]
@@ -526,6 +577,7 @@ class ReadingReports:
                 "SELECT * FROM reading_reports WHERE source_id=? AND language=? AND processor_version=?",
                 key,
             ).fetchone()
+            had_verified = bool(existing and existing["report_json"] and json.loads(existing["report_json"]).get("review_evidence"))
             cached_json = existing["report_json"] if existing is not None and not force else None
             if not cached_json:
                 if existing is not None and existing["status"] == "generating" and existing["lease_until"] > time.time():
@@ -572,7 +624,12 @@ class ReadingReports:
             system += (
                 "\n报告须包含五个非空的二级标题章节。"
                 "在「核心论点」和结果所在章节引用对应原文段落 ID（如 [p3]），并另起一行用 Markdown 引用"
-                "按 `> 原文逐字引文 [p3]` 的格式各附至多两条可核验引文，保留完整适用条件。"
+                "按 `> 原文逐字引文 [p3]` 的格式各附至多两条可核验引文，保留完整适用条件。\n"
+                "事实忠实要求（严格遵守）：\n"
+                "1. 指标名与统计口径必须与原文完全一致，严禁替换或混淆（例如不得把尾延迟写成能耗、把 p50/中位数写成 p99/尾延迟、把带宽利用率写成吞吐量、把容量差距写成延迟差距，也不得凭空引入原文未出现的指标）。\n"
+                "2. 数值、单位、增减方向及范围表述必须忠于原文，严禁把区间或上限夸大为全称（例如不得把 30%–67% 或「最高 67%」改写为「每个负载都降 67%」）。\n"
+                "3. 多组结果或「分别」对应的数值、对照组（基线系统）与适用条件（如冷/热缓存、负载、数据集）必须逐条绑定，严禁跨句拼接或互换对照组。\n"
+                "4. 每条核心定量结论后紧跟对应的 `> 原文逐字引文 [pN]` 逐字摘录，以便读者直接对照原文核验。"
             )
             user_msg = (
                 f"标题：{source.title}\n"
@@ -610,12 +667,17 @@ class ReadingReports:
             if len(sections) != 5 or not all(re.search(r"[^\W_]", _MARKDOWN_HEADING.sub("", section)) for section in sections):
                 raise WorkspaceError("伴读报告缺少核心结论或五节正文，结果未保存", 502)
 
+            review_evidence = _verify_markdown_evidence(
+                full_reply, passages, doc_kind=doc_kind, had_verified=had_verified,
+            )
             created_at = _now()
             stored = {
                 "id": _id(),
                 "format": "markdown",
                 "markdown": full_reply.strip(),
-                "review_evidence": _markdown_review_evidence(full_reply, passages, doc_kind=doc_kind),
+                "review_evidence": review_evidence,
+                "evidence_status": "verified" if review_evidence else "unverified",
+                "claim_verification_version": CLAIM_VERIFICATION_VERSION,
                 "model_uid": active_model,
                 "created_at": created_at,
                 "selected_passages": len(passages),

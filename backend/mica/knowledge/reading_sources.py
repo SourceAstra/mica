@@ -13,7 +13,7 @@ from typing import Any
 from .discovery_papers import DiscoveryPapers, arxiv_id, has_pdf_attachment
 from . import runlog, web_capture
 from .output_language import read_value
-from .reading_reports import ReadingReports, ReadingSource, report_card_thesis, report_review_quotes, report_review_sections
+from .reading_reports import CLAIM_VERIFICATION_VERSION, ReadingReports, ReadingSource, report_card_thesis, report_review_quotes
 from .releases import KnowledgeStore
 from .sources import public_url
 from .workspace import MAX_SOURCE_BYTES, MAX_TEXT_BYTES, WorkspaceError, WorkspaceStore, _json, _now
@@ -178,14 +178,14 @@ class ReadingSources:
                 except WorkspaceError:
                     pass
             doc_kind = reading_doc_kind(candidate_url=candidate.url, external_revision=revision)
-            review_claim, result = report_review_sections(report, doc_kind=doc_kind)
-            if report.get("edited_markdown"):
-                # 改写后的结论需另行核验，同版本的原文引文仍可作为独立依据。
-                original_claim, original_result = report_review_sections({**report, "edited_markdown": ""}, doc_kind=doc_kind)
-                review_claim = original_claim if review_claim.split() == original_claim.split() else ""
-                result = original_result if result.split() == original_result.split() else ""
-            projection.update(doc_kind=doc_kind, evidence_claim=review_claim, core_result=result,
-                              review_quotes=report_review_quotes(report, original, doc_kind=doc_kind))
+            # 睡梦学习仅消费经原文子串校验的逐字引文（review_quotes），不再透传伴读改写句。
+            projection.update(
+                doc_kind=doc_kind,
+                evidence_claim="",
+                core_result="",
+                claim_verification_version=CLAIM_VERIFICATION_VERSION,
+                review_quotes=report_review_quotes(report, original, doc_kind=doc_kind),
+            )
         return projection
 
     def item_card_claim(self, db: sqlite3.Connection, target_type: str, target_id: str, candidate_id: str, *,
@@ -400,16 +400,16 @@ class ReadingSources:
 
     def prepare(
         self, target_type: str, target_id: str, *, upgrade_excerpt: bool = False, strict: bool = False,
-        preserve_external: bool = False, visible: bool = False, budget: float | None = None,
+        preserve_external: bool = False, visible: bool = False, refresh: bool = False, budget: float | None = None,
     ) -> ReadingSource:
         """取原文的唯一入口（发现条目、智库条目与 IM 共用）：PDF 下载、网页走 web_capture，取不到退回短摘并登记。"""
         if target_type != "candidate":
-            return self._prepare_item(target_type, target_id, strict=strict, visible=visible, budget=budget)
+            return self._prepare_item(target_type, target_id, strict=strict, visible=visible, refresh=refresh, budget=budget)
         with self._prepare_lock:
             existing, candidate = self.captured_candidate(target_id), self.candidate(target_id)
             # 只存了全文、没存网页快照的旧版本：按需重取一次把原件补上
-            refresh = bool(upgrade_excerpt and existing and existing.coverage == "full_text" and not existing.has_original and not has_pdf_attachment(candidate.url))
-            if existing and not (refresh or visible) and (existing.coverage == "full_text" or not upgrade_excerpt):
+            legacy_refresh = bool(upgrade_excerpt and existing and existing.coverage == "full_text" and not existing.has_original and not has_pdf_attachment(candidate.url))
+            if existing and not (refresh or legacy_refresh or visible) and (existing.coverage == "full_text" or not upgrade_excerpt):
                 return existing
             text = original_hash = ""
             try:
@@ -436,7 +436,7 @@ class ReadingSources:
             if strict and not text.strip():
                 raise WorkspaceError("未能从目标网页提取到足够的正文内容", 422)
             return self.capture(
-                candidate, text, original_hash=original_hash, force=refresh or visible, preserve_external=preserve_external,
+                candidate, text, original_hash=original_hash, force=refresh or legacy_refresh or visible, preserve_external=preserve_external,
             )
 
     def _write_original(self, html: str) -> str:
@@ -465,7 +465,7 @@ class ReadingSources:
             self.link_item(db, item, source)
         return source
 
-    def _prepare_item(self, target_type: str, target_id: str, *, strict: bool, visible: bool, budget: float | None) -> ReadingSource:
+    def _prepare_item(self, target_type: str, target_id: str, *, strict: bool, visible: bool, refresh: bool = False, budget: float | None) -> ReadingSource:
         """智库条目取全文：只对带公开 HTTPS 出处的公开资料取，取到即登记并挂到条目。"""
         with self._prepare_lock:
             with self.workspace.connection() as db:
@@ -482,7 +482,7 @@ class ReadingSources:
             if source.coverage != "full_text" and strict and has_pdf_attachment(item.get("origin_url") or ""):
                 raise WorkspaceError("这篇是 PDF 论文，全文请在发现页下载原件后伴读", 422)
             # 已有全文且带原件才算齐；旧全文缺原件时一律重取升级（与发现条目同一语义）
-            settled = source.coverage == "full_text" and source.has_original
+            settled = source.coverage == "full_text" and source.has_original and not refresh
             if settled or source.visibility != "public_source" or not url or has_pdf_attachment(item.get("origin_url") or ""):
                 return self.item_source(target_type, target_id, register=True)
             try:
