@@ -384,6 +384,7 @@ def create_app() -> Starlette:
         app.state.storage = storage
         app.state.mcp = mcp
         app.state.upload_slot = asyncio.Semaphore(1)
+        app.state.paper_keep_slot = asyncio.Lock()
 
         channel_hub = ChannelHub(app.state)
         await run_in_threadpool(channel_hub.open)

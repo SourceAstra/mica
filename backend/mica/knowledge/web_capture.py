@@ -307,7 +307,9 @@ class _Browser:
             if address != previous_address and port.strip() and path.strip():
                 endpoint = f"ws://127.0.0.1:{port.strip()}{path.strip()}"
                 break
-            if self.proc.poll() is not None:
+            returncode = self.proc.poll()
+            # Windows Edge may exit its launcher before the browser publishes the CDP port.
+            if returncode is not None and (sys.platform != "win32" or returncode != 0):
                 self.stop()
                 raise WorkspaceError("浏览器内核启动失败", 502)
             if time.monotonic() > deadline:
@@ -330,6 +332,8 @@ class _Browser:
             self._idle = None
         cdp, proc, self.cdp, self.proc, self.visible = self.cdp, self.proc, None, None, False
         if cdp is not None:
+            with suppress(WorkspaceError):
+                cdp.send("Browser.close")
             try:
                 cdp._ws.close()
             except Exception:
@@ -472,7 +476,7 @@ def _http_text(url: str, title: str, deadline: float) -> Page:
 
 
 def _browser_text(url: str, title: str, deadline: float) -> Page:
-    if _HEADLESS.proc is None or _HEADLESS.proc.poll() is not None or _HEADLESS.cdp.closed:
+    if _HEADLESS.cdp is None or _HEADLESS.cdp.closed:
         _HEADLESS.launch(head=True)
     cdp, target, session = _HEADLESS.cdp, "", ""
     try:
@@ -579,7 +583,7 @@ def _wait_ready(cdp: _Cdp, session: str, timeout: float) -> None:
 def capture_visible() -> Page:
     with _LOCK:
         browser = _WINDOW
-        if not browser.visible or browser.proc is None or browser.proc.poll() is not None or browser.cdp is None:
+        if not browser.visible or browser.cdp is None or browser.cdp.closed:
             browser.stop()
             raise WorkspaceError("内嵌浏览器窗口已关闭，请重新打开", 409)
         session = browser.cdp.call("Target.attachToTarget", {"targetId": _page(browser.cdp)["targetId"], "flatten": True})["sessionId"]

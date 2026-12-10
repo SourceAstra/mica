@@ -105,7 +105,7 @@ async def discovery_paper_pdf(request: Request) -> Response:
 async def keep_discovery_paper(request: Request) -> JSONResponse:
     topics = _optional_topics(await _object_body(request))
     papers = DiscoveryPapers(request.app.state.workspace)
-    async with request.app.state.upload_slot:
+    async with request.app.state.paper_keep_slot:
         paper = await run_in_threadpool(papers.read_download, request.path_params["candidate_id"])
         if paper.item_id:
             if topics is not None:

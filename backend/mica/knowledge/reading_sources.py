@@ -405,6 +405,10 @@ class ReadingSources:
         """取原文的唯一入口（发现条目、智库条目与 IM 共用）：PDF 下载、网页走 web_capture，取不到退回短摘并登记。"""
         if target_type != "candidate":
             return self._prepare_item(target_type, target_id, strict=strict, visible=visible, refresh=refresh, budget=budget)
+        if not (refresh or visible):
+            cached = self.captured_candidate(target_id)
+            if cached and (not upgrade_excerpt or (cached.coverage == "full_text" and cached.has_original)):
+                return cached
         with self._prepare_lock:
             existing, candidate = self.captured_candidate(target_id), self.candidate(target_id)
             # 只存了全文、没存网页快照的旧版本：按需重取一次把原件补上
