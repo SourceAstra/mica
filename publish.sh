@@ -223,7 +223,7 @@ assert_no_private_leak() {
     # 泄漏断言：过滤后的索引不允许再有任何清单内路径（docs/assets 公开三件除外）
     local idx="$1" leak
     leak="$(GIT_INDEX_FILE="$idx" git -C "$MICA_ROOT" ls-files -- $(private_specs) \
-        | grep -vxE 'docs/assets/(mica-banner\.png|mica-banner-zh-CN\.png|mica\.ico)' | head -5)"
+        | grep -vxE 'docs/assets/(mica-banner\.png|mica-banner-zh-CN\.png|mica\.ico)' | head -5 || true)"
     [[ -z "$leak" ]] || { printf '✗ 拒发：公共快照泄漏断言失败，仍含私有路径：\n%s\n' "$leak" >&2; exit 1; }
 }
 
