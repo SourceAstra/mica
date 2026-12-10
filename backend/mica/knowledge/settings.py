@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
@@ -36,6 +37,12 @@ from ..platform_compat import file_lock
 from .output_language import DEFAULT as DEFAULT_OUTPUT_LANGUAGE, OPTIONS as OUTPUT_LANGUAGES, instruction as language_instruction, read_value as read_language_value, template_words
 
 LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ReviewAttemptBudget:
+    reserve: Callable[[sqlite3.Connection, int], None]
+    settle: Callable[[int], None]
 
 
 class ModelProviderError(WorkspaceError):
@@ -2041,6 +2048,7 @@ class SettingsStore:
         attempt_usage: dict[str, Any] | None = None,
         prepare_messages: Callable[[int], tuple[list[dict[str, str]], Any]] | None = None,
         timeout_override: int = 0,
+        attempt_budget: ReviewAttemptBudget | None = None,
     ) -> dict[str, Any]:
         """按睡梦应用路由尝试候选，支持故障切换按备模容量重装批及独立计量。"""
         if not 0 <= max_input_tokens <= 256000 or not 0 <= max_output_tokens <= 65536:
@@ -2086,8 +2094,16 @@ class SettingsStore:
             else:
                 req_timeout = chosen["timeout_seconds"]
             check_cancelled()
+
+            def authorize(db: sqlite3.Connection) -> None:
+                if before_send is not None:
+                    before_send(db)
+                if attempt_budget is not None:
+                    attempt_budget.reserve(db, est_in + max_tokens)
+
             try:
-                self.consume_budget("model", 1, model=chosen, estimated_input_tokens=est_in, before_send=before_send)
+                self.consume_budget("model", 1, model=chosen, estimated_input_tokens=est_in,
+                                    before_send=authorize if attempt_budget is not None else before_send)
             except WorkspaceError as exc:
                 if exc.status != 409:
                     raise
@@ -2133,6 +2149,10 @@ class SettingsStore:
                     totals[field] = total + used if total is not None and used is not None else None
                 with self._pool_lock:
                     self._pool_inflight[chosen["uid"]] = max(0, self._pool_inflight.get(chosen["uid"], 1) - 1)
+                if attempt_budget is not None:
+                    used_in = result["input_tokens"] if result["input_tokens"] is not None else est_in
+                    used_out = result["output_tokens"] if result["output_tokens"] is not None else max_tokens
+                    attempt_budget.settle(used_in + used_out - est_in - max_tokens)
             runlog.log("LLM", "sleep", "✓", model=chosen["uid"],
                        dur=f"{time.monotonic() - t0:.1f}s", reply_chars=len(result["reply"]))
             out = {**result, **totals}
@@ -2856,10 +2876,11 @@ class SettingsStore:
             "policy": _normalize_domain_policy(policy),
         }
 
-    def update_domain_prompts(self, body: dict[str, Any], domain: str = "") -> dict[str, Any]:
+    def update_domain_prompts(self, body: dict[str, Any], domain: str = "", *, db: Any | None = None) -> dict[str, Any]:
         key = domain_key(domain)
-        with self.workspace.connection(write=True) as db:
-            row = db.execute(
+
+        def _apply(conn: Any) -> dict[str, Any]:
+            row = conn.execute(
                 "SELECT value, revision_id, updated_at FROM workspace_settings WHERE key='domain_prompts'"
             ).fetchone()
             record = self._domain_prompt_record(row)
@@ -2877,10 +2898,24 @@ class SettingsStore:
                     overrides.pop(key, None)
             else:
                 shared = self._patch_domain_prompts(shared, body, DEFAULT_DOMAIN_PROMPTS)
-            db.execute(
+            new_rev = _id()
+            now_iso = _now()
+            conn.execute(
                 "INSERT OR REPLACE INTO workspace_settings VALUES ('domain_prompts',?,?,?)",
-                (_json({**shared, "version": 2, "overrides": overrides}), _id(), _now()),
+                (_json({**shared, "version": 2, "overrides": overrides}), new_rev, now_iso),
             )
+            return {
+                "key": "domain_prompts",
+                "value": shared,
+                "overrides": overrides,
+                "revision_id": new_rev,
+                "updated_at": now_iso,
+            }
+
+        if db is not None:
+            return _apply(db)
+        with self.workspace.connection(write=True) as conn:
+            _apply(conn)
         return self.get_domain_prompts()
 
     def generate_domain_prompts(self, profile: dict[str, Any]) -> dict[str, Any]:

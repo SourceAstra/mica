@@ -45,6 +45,7 @@ export function WorkspaceApp({
     [loading, setLoading] = useState(true),
     [domain, setDomain] = useState(""),
     [tasteOpen, setTasteOpen] = useState(false),
+    [tasteInitialTab, setTasteInitialTab] = useState<"consolidation" | "tuning">("consolidation"),
     [tasteRevision, setTasteRevision] = useState<number | undefined>(undefined),
     [unseenSleepUpdate, setUnseenSleepUpdate] = useState<SleepChangeLog | null>(null),
     [inboxCount, setInboxCount] = useState(0),
@@ -259,7 +260,7 @@ export function WorkspaceApp({
             document.querySelector<HTMLTextAreaElement>('[data-chat-input="true"]')?.focus();
           }, 40);
         }}
-        openTaste={() => setTasteOpen(true)}
+        openTaste={() => { setTasteInitialTab("consolidation"); setTasteOpen(true); }}
         openSettings={() => {
           dismissUpdate();
           if (route !== "settings") openSettings(route === "discover" ? "discovery" : "models");
@@ -287,7 +288,8 @@ export function WorkspaceApp({
             openOutput={openOutput}
             openInbox={() => go("inbox")}
             openProfile={openProfile}
-            openTaste={() => setTasteOpen(true)}
+            openTaste={() => { setTasteInitialTab("consolidation"); setTasteOpen(true); }}
+            openTuning={() => { setTasteInitialTab("tuning"); setTasteOpen(true); }}
             openLibraryColumn={(dom) => {
               setLibraryColumn(dom);
               navigate(libraryLocation("columns"));
@@ -396,7 +398,7 @@ export function WorkspaceApp({
           onTabChange={openSettings} backHref={settingsBackId ? outputLocation(settingsBackId) : undefined}
           domains={domains} profileDomains={profile.domains} onChanged={() => { refresh(); setSettingsVersion((value) => value + 1); }}
           openProfile={openProfile}
-          openTaste={() => setTasteOpen(true)} />}
+          openTaste={() => { setTasteInitialTab("consolidation"); setTasteOpen(true); }} />}
         {route === "inbox" && <InboxView navigate={(target, entry) => {
           if (entry.category === "pending_review_item") navigate(libraryLocation("materials", entry.target_id));
           else if (entry.category === "disputed_knowledge") openKnowledge(entry.target_id);
@@ -416,7 +418,12 @@ export function WorkspaceApp({
 
       {tasteOpen && (
         <TasteModelDrawer
+          initialTab={tasteInitialTab}
           close={() => setTasteOpen(false)}
+          openProfile={(suggestion) => {
+            setTasteOpen(false);
+            openProfile(suggestion);
+          }}
           onAcknowledged={() => setUnseenSleepUpdate(null)}
           onUpdated={(rev) => {
             setTasteRevision(rev);

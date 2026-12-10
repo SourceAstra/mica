@@ -30,7 +30,7 @@ raw = os.environ["RAW"]
 version = os.environ["VERSION"]
 notes = Path(os.environ["NOTES"]).read_text(encoding="utf-8")
 
-# ---- 解析发布说明：`## 节` + `- 条目`，跳过 `## 下载` ----
+# ---- 解析发布说明：`## 节` + `- 条目`，跳过 `## 下载` 与 `## 历史版本`（历史只上 Release 正文） ----
 date_m = re.search(r"^>\s*发布日期：([0-9-]+)", notes, re.M)
 date = date_m.group(1) if date_m else ""
 sections: list[tuple[str, list[str]]] = []
@@ -38,7 +38,7 @@ cur: tuple[str, list[str]] | None = None
 for line in notes.split("\n"):
     if line.startswith("## "):
         title = line[3:].strip()
-        cur = None if title == "下载" else (title, [])
+        cur = None if title in ("下载", "历史版本") else (title, [])
         if cur:
             sections.append(cur)
     elif line.startswith("- ") and cur is not None:

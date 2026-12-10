@@ -158,6 +158,16 @@ def _field(value: Any, limit: int | None = None) -> str:
     return text if limit is None or len(text) <= limit else ""
 
 
+L1_EXCLUDE_HIT_PREFIX = "命中排除词「"
+_L1_EXCLUDE_HIT_RE = re.compile(r"命中排除词「([^」]+)」")
+
+
+def extract_l1_excluded_term(reason: str) -> str:
+    """从 L1 降噪理由中解析命中的排除词；未命中返回空串。"""
+    m = _L1_EXCLUDE_HIT_RE.search(reason or "")
+    return m.group(1).strip() if m else ""
+
+
 def _match_term(term: str, text_lower: str) -> bool:
     clean = term.strip().casefold()
     if not clean or len(clean) < 2:
@@ -578,9 +588,14 @@ def evaluate_l1_noise(
             return rel_reason, fit
 
     # L1 闸门 2：中英双语负向词 + 明确抑制概念 + 跨行业通用商业/非正文噪音
-    hit = next((word for word in excludes if _match_term(word, head_lower)), None)
+    # 归属未判定（未归类）或策略显式绑定了另一领域时，严禁提前套用目标领域的排除词硬拦截
+    raw_dom = str(domain or "").strip()
+    domain_assigned = bool(raw_dom) and raw_dom.casefold() not in ("unclassified", "unknown", "pending", "none")
+    scoped_dom = str(config.get("domain") or policy.get("domain") or "").strip()
+    allow_domain_excludes = domain_assigned and (not scoped_dom or domain_key(raw_dom) == domain_key(scoped_dom))
+    hit = next((word for word in excludes if _match_term(word, head_lower)), None) if allow_domain_excludes else None
     if hit:
-        return f"命中排除词「{hit}」（0-Token 前置降噪）", fit
+        return f"{L1_EXCLUDE_HIT_PREFIX}{hit}」（0-Token 前置降噪）", fit
     suppression = taste_suppression(row, taste_context)
     if suppression:
         return suppression, fit

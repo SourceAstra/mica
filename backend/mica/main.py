@@ -23,6 +23,7 @@ from starlette.staticfiles import StaticFiles
 from mica import __version__
 from mica.api import Route, cancel_operation
 from mica.api.briefing import briefing_routes
+from mica.api.sleep_tuning import sleep_tuning_routes
 from mica.api.connectors import connector_routes
 from mica.api.delivery import delivery_routes
 from mica.api.inbox import inbox_routes
@@ -55,6 +56,7 @@ from mica.knowledge import runlog, web_capture
 from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.settings import SettingsStore
 from mica.knowledge.sleep_review import SleepReview
+from mica.knowledge.sleep_tuning import SleepTuningService
 from mica.knowledge.sources import DomainBranchStore, SourceStore, WatchTargetStore
 from mica.knowledge.storage import StorageService
 from mica.knowledge.studio import StudioStore
@@ -307,9 +309,14 @@ def create_app() -> Starlette:
         taste = TasteModelService(store, profiles, usage, questions, settings)
         await run_in_threadpool(taste.open)
         sleep_review = SleepReview(store, usage, settings, sources, reading_sources, taste=taste)
+        sleep_tuning = SleepTuningService(
+            store, settings, sources, profile_provider=profiles.current,
+            direction_query_updater=profiles.update_direction_query, taste_provider=taste.screening_context,
+            protected_terms_provider=taste._protected_concepts,
+        )
         discovery = DiscoveryService(
             store, sources, settings, taste_provider=taste.screening_context, sleep_review=sleep_review,
-            profile_provider=profiles.current,
+            sleep_tuning=sleep_tuning, profile_provider=profiles.current,
         )
         await run_in_threadpool(discovery.open)
         branches = DomainBranchStore(store)
@@ -333,6 +340,7 @@ def create_app() -> Starlette:
         chat = ResearchChatService(store, knowledge, settings, usage=usage)
         await run_in_threadpool(chat.open)
         discovery.add_screen_hook(lambda synthesize: briefing.build_due(force=True, synthesize=synthesize))
+        sleep_tuning.on_applied = lambda: briefing.build_due(force=True, synthesize=False)
         connectors = ConnectorStore(store, knowledge)
         await run_in_threadpool(connectors.open)
         packs = PackStore(store, sources, branches)
@@ -358,6 +366,7 @@ def create_app() -> Starlette:
         app.state.sources = sources
         app.state.taste = taste
         app.state.discovery = discovery
+        app.state.sleep_tuning = sleep_tuning
         app.state.branches = branches
         app.state.watches = watches
         app.state.questions = questions
@@ -415,6 +424,7 @@ def create_app() -> Starlette:
         *knowledge_routes(),
         *workspace_routes(),
         *briefing_routes(),
+        *sleep_tuning_routes(),
         *source_routes(),
         *question_routes(),
         *studio_routes(),

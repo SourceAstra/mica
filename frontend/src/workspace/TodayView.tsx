@@ -41,6 +41,7 @@ export function TodayView({
   openInbox,
   openProfile,
   openTaste,
+  openTuning,
   openLibraryColumn,
   go,
   refresh,
@@ -57,6 +58,7 @@ export function TodayView({
   openInbox: () => void;
   openProfile: (suggestion?: DiscoveryQuerySuggestion) => void;
   openTaste: () => void;
+  openTuning?: () => void;
   openLibraryColumn?: (domain: string) => void;
   go: (r: WorkspaceRoute) => void;
   refresh: () => void;
@@ -301,7 +303,7 @@ export function TodayView({
       )}
       {toast && <p className="workspace-banner" role="status">{toast}</p>}
       {briefing && <SleepLearningSummary key={briefing.sleep_learning?.day || "none"} run={briefing.sleep_learning}
-        pendingSources={briefing.pending_source_suggestions || 0} openTaste={openTaste} openProfile={openProfile} />}
+        pendingSources={briefing.pending_source_suggestions || 0} openTaste={openTaste} openTuning={openTuning} openProfile={openProfile} />}
       {loading && !briefing && <p className="workspace-note" role="status">正在加载今日高价值信息流…</p>}
 
       <div className="v5-grid-briefing">

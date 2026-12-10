@@ -1014,6 +1014,21 @@ class TavilySearchAdapter:
         return out
 
 
+def _classify_collect_outcome(failure: str | None, exc: BaseException | None, entries_count: int) -> str:
+    """将单次采集结果精确归类：ok / zero_results / timeout / rate_limited / syntax_error / error。"""
+    if failure is None:
+        return "zero_results" if entries_count == 0 else "ok"
+    low = failure.casefold()
+    status = getattr(exc, "status", None) if exc is not None else None
+    if isinstance(exc, TimeoutError) or status in (408, 504) or any(k in low for k in ("超时", "timeout", "timed out")):
+        return "timeout"
+    if status == 429 or any(k in low for k in ("429", "限流", "rate limit", "too many requests")):
+        return "rate_limited"
+    if status in (400, 422) or any(k in low for k in ("语法", "syntax", "bad request", "invalid query", "400", "解析失败")):
+        return "syntax_error"
+    return "error"
+
+
 class SourceStore:
     def __init__(
         self,
@@ -1089,6 +1104,12 @@ class SourceStore:
         with self.workspace.connection(write=True) as db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS feed_sources (id TEXT PRIMARY KEY, revision_id TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL UNIQUE, domain TEXT NOT NULL, status TEXT NOT NULL, interval_hours INTEGER NOT NULL, last_error TEXT, last_run_at TEXT, next_run_at TEXT, sampled_at TEXT, lease_token TEXT, lease_until TEXT, failures INTEGER NOT NULL DEFAULT 0, adapter TEXT NOT NULL DEFAULT 'rss', locked INTEGER NOT NULL DEFAULT 0, config_json TEXT NOT NULL DEFAULT '{}')"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS source_collect_outcomes (id INTEGER PRIMARY KEY AUTOINCREMENT, source_id TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT, recorded_at TEXT NOT NULL)"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_source_collect_outcomes_src_at ON source_collect_outcomes(source_id, recorded_at DESC)" 
             )
             cols = {r[1] for r in db.execute("PRAGMA table_info(feed_sources)")}
             if "adapter" not in cols:
@@ -1434,23 +1455,58 @@ class SourceStore:
         if self._profile_bound(db, row) and (row["adapter"], row["domain"], row["url"]) not in self._approved_profile_queries(db):
             raise WorkspaceError("该查询未获当前人物画像授权", 409)
 
-    def set_status(self, source_id: str, *, revision_id: str, active: bool) -> dict[str, Any]:
-        with self.workspace.connection(write=True) as db:
-            row = self._row(db, source_id, revision_id)
+    def set_status(self, source_id: str, *, revision_id: str, active: bool, db: Any | None = None) -> dict[str, Any]:
+        def _apply(conn: Any) -> dict[str, Any]:
+            row = self._row(conn, source_id, revision_id)
             if active:
                 if row["adapter"] in PROVIDERS:
-                    self._require_licensed_key(db, row["adapter"])
-                self._check_profile_query(db, row)
-                has_entries = db.execute("SELECT 1 FROM feed_candidates WHERE source_id=? LIMIT 1", (source_id,)).fetchone()
+                    self._require_licensed_key(conn, row["adapter"])
+                self._check_profile_query(conn, row)
+                has_entries = conn.execute("SELECT 1 FROM feed_candidates WHERE source_id=? LIMIT 1", (source_id,)).fetchone()
                 if not row["sampled_at"] or row["last_error"] or not has_entries:
                     raise WorkspaceError("启用前须成功试采并确认", 409)
-            db.execute("UPDATE source_startups SET status='cancelled' WHERE source_id=? AND status IN ('queued','retry')", (source_id,))
-            db.execute(
+            conn.execute("UPDATE source_startups SET status='cancelled' WHERE source_id=? AND status IN ('queued','retry')", (source_id,))
+            conn.execute(
                 "UPDATE feed_sources SET revision_id=?,status=?,next_run_at=?,lease_token=NULL,lease_until=NULL WHERE id=?",
                 (_id(), "active" if active else "paused", _now() if active else None, source_id),
             )
-            set_source_decision(db, row["url"], "adopted" if active else "revoked", source_id=source_id)
-            return self._view(db, self._row(db, source_id))
+            set_source_decision(conn, row["url"], "adopted" if active else "revoked", source_id=source_id)
+            return self._view(conn, self._row(conn, source_id))
+
+        if db is not None:
+            return _apply(db)
+        with self.workspace.connection(write=True) as conn:
+            return _apply(conn)
+
+    def update_url(
+        self,
+        source_id: str,
+        *,
+        revision_id: str,
+        url: str,
+        db: Any | None = None,
+    ) -> str:
+        """校验修订号后原子更新知识源 URL，防重复并取消待跑的首次采集，返回新 revision_id。"""
+        def _apply(conn: Any) -> str:
+            self._row(conn, source_id, revision_id)
+            if conn.execute("SELECT id FROM feed_sources WHERE url=? AND id<>?", (url, source_id)).fetchone():
+                raise WorkspaceError("改写后的检索地址与已有知识源重复", 409)
+            new_rev = _id()
+            conn.execute(
+                "UPDATE feed_sources SET url=?, revision_id=?, last_error=NULL, failures=0 WHERE id=?",
+                (url, new_rev, source_id),
+            )
+            conn.execute(
+                """UPDATE source_startups SET status='cancelled', error='检索词已调优，原首次采集已取消'
+                   WHERE source_id=? AND status IN ('queued','retry')""",
+                (source_id,),
+            )
+            return new_rev
+
+        if db is not None:
+            return _apply(db)
+        with self.workspace.connection(write=True) as conn:
+            return _apply(conn)
 
     def set_lock(self, source_id: str, *, revision_id: str, locked: bool) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:
@@ -1783,6 +1839,40 @@ class SourceStore:
                 hook({**result, "entries": saved_entries})
         return result
 
+    def trial_fetch(self, source_id: str, trial_url: str) -> list[dict[str, Any]]:
+        """零副作用只读试采：按临时 URL 调用适配器抓取样本，不写库、不推进游标、不写去重或简报。"""
+        with self.workspace.connection() as db:
+            row = self._row(db, source_id)
+            adapter_name = row["adapter"] if "adapter" in row.keys() else "rss"
+            source_config = self._source_config(row)
+            if self.settings is not None and adapter_name == "tavily_search":
+                search_row = db.execute("SELECT value FROM workspace_settings WHERE key='search'").fetchone()
+                search = json.loads(search_row[0]) if search_row else {}
+                if not source_search_enabled(search):
+                    raise WorkspaceError("公开搜索授权已撤回或关闭，已阻止试采外发请求", 409)
+            if source_config.get("external_fetch_revoked") or (
+                self.settings is not None
+                and hasattr(self.settings, "is_local_external_forbidden")
+                and self.settings.is_local_external_forbidden()
+                and source_config.get("require_external_auth")
+            ):
+                raise WorkspaceError("外发抓取授权已撤回，已阻止试采外发请求", 409)
+            web_list = source_config.get("web_list")
+            limits = read_stage_limits(db, "collection")
+            credentials = self._require_licensed_key(db, adapter_name) if adapter_name in PROVIDERS else None
+        adapter = self._adapters.get(adapter_name, self._adapters["rss"])
+        options_token = _COLLECTION_OPTIONS.set({
+            **limits,
+            "deadline": time.monotonic() + limits["http_total_timeout_seconds"],
+            "max_age_days": source_config.get("max_age_days"),
+        })
+        try:
+            if credentials is not None and isinstance(adapter, LicensedAdapter):
+                return _apply_time_window(adapter.fetch_authorized(trial_url, credentials))
+            return fetch_source(adapter, trial_url, adapter_name=adapter_name, web_list=web_list)
+        finally:
+            _COLLECTION_OPTIONS.reset(options_token)
+
     def collect(
         self,
         source_id: str,
@@ -1847,6 +1937,16 @@ class SourceStore:
                 search_budget = budget_usage(db, day, "search")
                 if search_budget["used"] >= search_budget["cap"]:
                     raise BudgetExhausted("search", search_budget["cap"])
+            pre_cfg = self._source_config(row)
+            if pre_cfg.get("external_fetch_revoked") or (
+                self.settings is not None
+                and hasattr(self.settings, "is_local_external_forbidden")
+                and self.settings.is_local_external_forbidden()
+                and pre_cfg.get("require_external_auth")
+            ):
+                if scheduled:
+                    return {"source": self._view(db, row), "imported_count": 0, "skipped": "outbound_revoked", "attempted": False}
+                raise WorkspaceError("外发抓取授权已撤回，已阻止发出新请求", 409)
             reserve_feed(db, day)
             db.execute(
                 "UPDATE feed_sources SET lease_token=?,lease_until=? WHERE id=?",
@@ -1874,7 +1974,7 @@ class SourceStore:
                                      if d["id"] == assigned and d["domain"] == row["domain"]), "")
 
         adapter = self._adapters.get(adapter_name, self._adapters["rss"])
-        failure, entries = None, []
+        failure, failure_exc, entries = None, None, []
         collect_t0 = time.monotonic()
         options_token = _COLLECTION_OPTIONS.set({
             **limits,
@@ -1892,16 +1992,35 @@ class SourceStore:
                 db.execute("UPDATE feed_sources SET lease_token=NULL,lease_until=NULL WHERE id=? AND lease_token=?", (source_id, token))
             raise
         except WorkspaceError as exc:
-            failure = str(exc)
-        except Exception:
-            failure = "采集器发生异常；未保存本次结果，请稍后重试"
+            failure, failure_exc = str(exc), exc
+        except TimeoutError as exc:
+            failure, failure_exc = f"采集请求超时: {exc}", exc
+        except Exception as exc:
+            failure, failure_exc = "采集器发生异常；未保存本次结果，请稍后重试", exc
         finally:
             _COLLECTION_OPTIONS.reset(options_token)
 
         with self.workspace.connection(write=True) as db:
             row = self._row(db, source_id)
             if row["lease_token"] != token:
-                return {"source": self._view(db, row), "imported_count": 0, "attempted": True}
+                return {"source": self._view(db, row), "imported_count": 0, "stale_discarded": True, "attempted": True}
+            cur_cfg = self._source_config(row)
+            stale_cfg = (
+                row["url"] != url
+                or (not sample and row["status"] != "active")
+                or bool(cur_cfg.get("external_fetch_revoked"))
+            )
+            if stale_cfg:
+                db.execute(
+                    "UPDATE feed_sources SET lease_token=NULL,lease_until=NULL WHERE id=? AND lease_token=?",
+                    (source_id, token),
+                )
+                return {
+                    "source": self._view(db, self._row(db, source_id)),
+                    "imported_count": 0,
+                    "stale_discarded": True,
+                    "attempted": True,
+                }
             startup = self._startup(db, startup_revision, row["url"]) if startup_revision else None
             try:
                 self._check_profile_query(db, row)
@@ -1976,11 +2095,17 @@ class SourceStore:
                     source_id,
                 ),
             )
+            outcome = _classify_collect_outcome(failure, failure_exc, len(entries))
+            db.execute(
+                "INSERT INTO source_collect_outcomes (source_id, outcome, detail, recorded_at) VALUES (?, ?, ?, ?)",
+                (source_id, outcome, (failure or "")[:240], ts),
+            )
             result = {
                 "source": self._view(db, self._row(db, source_id)),
                 "imported_count": len(saved_entries),
                 "supplemented_count": supplemented,
                 "batch_id": token if failure is None else None,
+                "outcome": outcome,
                 "attempted": True,
             }
             runlog.log("COLLECT", adapter_name, "ok" if failure is None else "✗",

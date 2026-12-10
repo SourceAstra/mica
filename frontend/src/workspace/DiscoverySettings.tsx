@@ -400,6 +400,17 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
                   ...value, sleep: { ...sleep, max_calls_per_night: event.target.valueAsNumber },
                 }))} />
             </label>
+            <label>调优观察窗口
+              <select
+                value={sleep.tuning_window_days === 14 ? 14 : 7}
+                onChange={(event) => patchDraft((value) => ({
+                  ...value, sleep: { ...sleep, tuning_window_days: Number(event.target.value) === 14 ? 14 : 7 },
+                }))}
+              >
+                <option value={7}>最近 7 天（推荐）</option>
+                <option value={14}>最近 14 天</option>
+              </select>
+            </label>
             <NumberInputs fields={sleepFields} values={sleepPoolValues} drafts={sleepModelDraft ?? undefined}
               disabled={busy || !pool} onChange={(k, v) => {
                 setNotice("");

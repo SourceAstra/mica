@@ -67,7 +67,7 @@ def _title_jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(a | b)
 
 
-DEFAULT_SLEEP = {"enabled": True, "time": "00:30", "use_model": False, "auto_search": True, "max_calls_per_night": 4}
+DEFAULT_SLEEP = {"enabled": True, "time": "00:30", "use_model": False, "auto_search": True, "max_calls_per_night": 4, "tuning_window_days": 7, "tuning_enabled": True}
 
 DEFAULT_POLICY = {
     "version": 1,
@@ -102,6 +102,7 @@ class DiscoveryService:
         *,
         taste_provider: Callable[[], dict[str, Any]] | None = None,
         sleep_review: SleepReview | None = None,
+        sleep_tuning: Any = None,
         profile_provider: Callable[[], dict[str, Any] | None] | None = None,
     ):
         self.workspace = workspace
@@ -110,6 +111,7 @@ class DiscoveryService:
         self.taste_provider = taste_provider
         self.profile_provider = profile_provider
         self.sleep_review = sleep_review
+        self.sleep_tuning = sleep_tuning
         self.excerpts = CandidateExcerpts(workspace)
         self._after_screen_hooks: list[Callable[[bool], None]] = []
         # 正在执行的任务 token → 取消令牌；stop_screening 据此让在途的模型调用作废。
@@ -163,6 +165,8 @@ class DiscoveryService:
         self.excerpts.open()
         if self.sleep_review is not None:
             self.sleep_review.open()
+        if self.sleep_tuning is not None:
+            self.sleep_tuning.open()
 
     @staticmethod
     def _release_orphan_leases(db: Any, now: str) -> int:
@@ -343,8 +347,8 @@ class DiscoveryService:
             if not isinstance(clock, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", clock):
                 raise WorkspaceError("睡梦时间须采用 HH:MM 格式", 422)
             value["sleep"] = {"enabled": sleep["enabled"], "time": clock}
-            for field in ("use_model", "auto_search"):
-                flag = sleep.get(field, old["value"]["sleep"][field])
+            for field in ("use_model", "auto_search", "tuning_enabled"):
+                flag = sleep.get(field, old["value"]["sleep"].get(field, True if field == "tuning_enabled" else False))
                 if type(flag) is not bool:
                     raise WorkspaceError("睡梦授权开关无效", 422)
                 value["sleep"][field] = flag
@@ -352,6 +356,10 @@ class DiscoveryService:
             if type(max_calls) is not int or not 1 <= max_calls <= 32:
                 raise WorkspaceError("睡梦每晚模型调用次数须为 1 至 32 的整数", 422)
             value["sleep"]["max_calls_per_night"] = max_calls
+            tuning_days = sleep.get("tuning_window_days", old["value"]["sleep"].get("tuning_window_days", 7))
+            if type(tuning_days) is not int or tuning_days not in (7, 14):
+                raise WorkspaceError("睡梦调优窗口仅支持 7 天或 14 天", 422)
+            value["sleep"]["tuning_window_days"] = tuning_days
             if value != old["value"]:
                 db.execute(
                     """UPDATE workspace_settings SET value=?,revision_id=?,updated_at=?
@@ -385,6 +393,11 @@ class DiscoveryService:
                                   use_model=stage["use_model"], auto_search=stage["auto_search"])
             if stage["auto_search"]:
                 self.sleep_review.collect_due(day.isoformat())
+            if self.sleep_tuning is not None and stage.get("tuning_enabled", True):
+                try:
+                    self.sleep_tuning.run_if_due(use_model=stage["use_model"])
+                except Exception:
+                    LOGGER.exception("睡梦调优下游执行失败（已隔离，不影响睡梦巩固）")
 
     def collect_now(self) -> dict[str, Any]:
         """手动立即采集：对全部启用信源各跑一轮（忽略到期时间），逐源汇总结果。"""

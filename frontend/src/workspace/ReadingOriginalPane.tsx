@@ -212,7 +212,7 @@ export function ReadingOriginalPane({ ws, view, setView, activePassageId, source
                   </button>
                 )}
                 <button type="button" className="v5-btn" disabled={working} onClick={() => void source.run("browser")}>
-                  <AppWindow size={14} aria-hidden="true" /> 用浏览器打开
+                  <AppWindow size={14} aria-hidden="true" /> 取回网页正文
                 </button>
               </div>
             </>

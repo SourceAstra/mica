@@ -762,7 +762,7 @@ class KnowledgeStore:
         if len(scored) < 5 and terms:
             need = 5 - len(scored)
             covered_sources = {e.get("source_item_id") for _, e in scored if e.get("source_item_id")}
-            fts_terms = [f'"{re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff_-]+", "", t)}"' for t in terms if len(t) >= 3]
+            fts_terms = ['"' + re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff_-]+", "", t) + '"' for t in terms if len(t) >= 3]
             cand_rows: list[Any] = []
             with self.workspace.connection() as db:
                 if fts_terms:

@@ -37,13 +37,15 @@ export function sleepRunLabel(run: SleepLearning) {
 }
 
 export function SleepLearningSummary({
-  run, pendingSources, openTaste, openProfile,
+  run, pendingSources, openTaste, openTuning, openProfile,
 }: {
   run?: SleepLearning | null;
   pendingSources: number;
   openTaste: () => void;
+  openTuning?: () => void;
   openProfile: (suggestion?: DiscoveryQuerySuggestion) => void;
 }) {
+  const [summaryTab, setSummaryTab] = useState<"consolidation" | "tuning">("consolidation");
   const [decisions, setDecisions] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -75,6 +77,24 @@ export function SleepLearningSummary({
         <ChevronDown size={16} aria-hidden="true" />
       </summary>
       <div className="mica-learning-content">
+        <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+          <button type="button" className={`v5-btn${summaryTab === "consolidation" ? " primary" : " soft"}`}
+            onClick={() => setSummaryTab("consolidation")}>睡梦巩固</button>
+          <button type="button" className={`v5-btn${summaryTab === "tuning" ? " primary" : " soft"}`}
+            onClick={() => setSummaryTab("tuning")}>睡梦调优</button>
+        </div>
+        {summaryTab === "tuning" ? (
+          <div>
+            <p className="workspace-note" style={{ marginTop: 0 }}>
+              睡梦调优专管“去噪与源头提纯”：基于近 7/14 天反馈与 L1 拦截统计，给出画像排除词增补、检索型知识源 Query 重写与低价值源一键屏蔽建议。
+            </p>
+            <div className="mica-learning-buttons">
+              <button type="button" className="v5-btn primary" onClick={openTuning || openTaste}>打开睡梦调优面板</button>
+              <a className="v5-btn soft" href={settingsLocation("discovery", "automation")}>睡梦设置</a>
+            </div>
+          </div>
+        ) : (
+        <>
         {run?.error && <p role="status">{run.error}{run.retry_at ? "，将按计划重试。" : ""}</p>}
         {run && <p>
           {run.taste_revision != null && <>画像 {log?.from_revision != null ? `v${log.from_revision} → ` : ""}v{run.taste_revision}{" · "}</>}
@@ -122,11 +142,14 @@ export function SleepLearningSummary({
         {error && <p className="workspace-error" role="alert">{error}</p>}
         <div className="mica-learning-buttons">
           <button type="button" className="v5-btn soft" onClick={openTaste}>认知画像</button>
+          {openTuning && <button type="button" className="v5-btn soft" onClick={openTuning}>睡梦调优</button>}
           <a className="v5-btn soft" href={settingsLocation("discovery", "automation")}>睡梦设置与诊断</a>
           <a className="v5-btn soft" href={settingsLocation("discovery", "sources")}>
             {pendingSources ? `${pendingSources} 个待确认来源` : "知识源"}
           </a>
         </div>
+        </>
+        )}
       </div>
     </details>
   );

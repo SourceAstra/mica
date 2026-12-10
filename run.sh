@@ -1,20 +1,65 @@
 #!/usr/bin/env bash
-# 测试与评测统一入口：
-#   ./run.sh                      全量 pytest 回归（junit 留档 scripts/eval_reports/unit/）
-#   ./run.sh l1                   L1 门禁快跑
-#   ./run.sh eval [stub|full] [DB路径]
-#                                 评测产线（沿袭原 run_eval.sh，默认 full=真模型终审烧 Token；
-#                                 stub=0 Token 快回归，末尾结构金线不达标退出 1）
-#   ./run.sh <pytest 参数原样透传>
+# 测试与评测统一入口，./run.sh help 查看全部功能分组。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 R="$ROOT/scripts/eval_reports"
 mkdir -p "$R/sim" "$R/abc" "$R/data" "$R/unit"
 
+# 统一 pytest 入口：$1 起为 pytest 参数
+PY() { cd "$ROOT/backend" && exec python3 -m pytest "$@"; }
+
 case "${1:-all}" in
-    all) cd "$ROOT/backend" && exec python3 -m pytest tests/ -q --junitxml="$R/unit/pytest_last.xml" ;;
-    l1) cd "$ROOT/backend" && exec python3 -m pytest tests/test_l1_direction_matching.py tests/test_l1_fixed_panel.py -q ;;
+    help|-h|--help)
+        cat <<'EOF'
+用法: ./run.sh [命令] [pytest 参数]
+
+  （无参数/all）             全量 pytest 回归（junit 留档 scripts/eval_reports/unit/）
+  help                       本帮助
+  l1                         筛选 L1 门禁快跑（方向匹配+固定面板）
+  tuning                     睡梦调优全套（单测/验收 8·9-16·17-23/A-C/发布门禁/评审修复/对抗/压测/真数据）
+  sleep                      睡梦巩固与品味闭环（睡梦提示词契约/品味验收/v5.1 闭环/v6/L1 红蓝守卫）
+  reading                    伴读（取文/笔记回链/提示词契约/网页原件抓取）
+  im                         IM 通道与 AI 停止（飞书引擎/AI 操作可停止）
+  sources                    信源与目录（时间窗/目录加载/默认升级）
+  studio                     工坊与智库（审计定稿/专题重命名/研究课题）
+  model                      模型池（应用池策略/模型探针）
+  tsc                        前端 TypeScript 类型检查（tsc --noEmit）
+  eval [stub|full] [DB路径]  评测产线（默认 full=真模型终审烧 Token；stub=0 Token 快回归，
+                             末尾结构金线不达标退出 1）
+  其他                       pytest 参数原样透传，如 ./run.sh tests/test_ai_stop.py -k stop
+
+功能组可追加 pytest 参数，如 ./run.sh tuning -k exclude
+EOF
+        ;;
+    all) PY tests/ -q --junitxml="$R/unit/pytest_last.xml" ;;
+    tuning)
+        shift; PY tests/test_sleep_tuning.py tests/test_sleep_tuning_acceptance_8.py \
+            tests/test_sleep_tuning_acceptance_9_16.py tests/test_sleep_tuning_acceptance_17_23.py \
+            tests/test_sleep_tuning_release_acceptance_A_C.py tests/test_sleep_tuning_release_gates.py \
+            tests/test_sleep_tuning_review_fixes.py tests/test_sleep_tuning_adversarial.py \
+            tests/test_sleep_tuning_stress.py tests/test_sleep_tuning_real_data.py "$@" ;;
+    sleep)
+        shift; PY tests/test_sleep_prompt_contract.py tests/test_taste_sleep_acceptance.py \
+            tests/test_v5_1_taste_sleep_loop.py tests/test_reading_to_sleep_v6.py \
+            tests/test_l1_guards.py "$@" ;;
+    l1)
+        shift; PY tests/test_l1_direction_matching.py tests/test_l1_fixed_panel.py "$@" ;;
+    reading)
+        shift; PY tests/test_reading_prepare.py tests/test_reading_note_backlink.py \
+            tests/test_reader_prompts.py tests/test_web_capture.py "$@" ;;
+    im)
+        shift; PY tests/test_channels_engine.py tests/test_ai_stop.py "$@" ;;
+    sources)
+        shift; PY tests/test_sources_time_window.py tests/test_catalog_loader.py \
+            tests/test_defaults_upgrade.py "$@" ;;
+    studio)
+        shift; PY tests/test_studio_audit.py tests/test_library_topic_rename.py \
+            tests/test_research_topics.py "$@" ;;
+    model)
+        shift; PY tests/test_app_pool_strategy.py tests/test_model_probe.py "$@" ;;
+    tsc)
+        cd "$ROOT/frontend" && exec npx tsc --noEmit ;;
     eval)
         shift
         MODE="${1:-full}"
@@ -42,5 +87,5 @@ case "${1:-all}" in
         python3 "$ROOT/scripts/abc_acceptance_eval.py" --real-llm --source-db "$DB_PATH" --output "$R/abc/abc_real.json"
         python3 "$ROOT/scripts/build_eval_report.py" "$R" --table
         ;;
-    *) cd "$ROOT/backend" && exec python3 -m pytest "$@" ;;
+    *) PY "$@" ;;
 esac

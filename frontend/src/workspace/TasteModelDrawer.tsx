@@ -17,7 +17,8 @@ import {
   X,
 } from "lucide-react";
 import { api, date, message } from "./api";
-import type { EditorialRule, SleepChangeLog, TasteHistoryEntry, TasteModel } from "./types";
+import type { DiscoveryQuerySuggestion, EditorialRule, SleepChangeLog, TasteHistoryEntry, TasteModel } from "./types";
+import { SleepTuningPanel } from "./SleepTuningPanel";
 
 const SIGNAL_TYPE_LABELS: Record<string, string> = {
   breaking_change: "重大变更",
@@ -100,11 +101,16 @@ export function TasteModelDrawer({
   close,
   onUpdated,
   onAcknowledged,
+  openProfile,
+  initialTab = "consolidation",
 }: {
   close: () => void;
   onUpdated: (revision: number) => void;
   onAcknowledged?: () => void;
+  openProfile: (suggestion?: DiscoveryQuerySuggestion) => void;
+  initialTab?: "consolidation" | "tuning";
 }) {
+  const [drawerTab, setDrawerTab] = useState<"consolidation" | "tuning">(initialTab);
   const [taste, setTaste] = useState<TasteModel | null>(null);
   const [rules, setRules] = useState<EditorialRule[]>([]);
   const [sleepSummary, setSleepSummary] = useState<SleepChangeLog | null>(null);
@@ -417,6 +423,7 @@ export function TasteModelDrawer({
         role="dialog"
         aria-modal="true"
         aria-label="AI 对我的认知画像"
+        style={drawerTab === "tuning" ? { width: "min(960px, 92vw)", maxWidth: "min(960px, 92vw)" } : undefined}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="v5-drawer-head">
@@ -428,24 +435,53 @@ export function TasteModelDrawer({
             </p>
           </div>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
-            <button
-              type="button"
-              className={`v5-btn${historyOpen ? " soft" : ""}`}
-              disabled={busy}
-              onClick={toggleHistory}
-              title="查看历史版本并回滚"
-            >
-              <History size={14} aria-hidden="true" /> {historyOpen ? "返回画像" : "历史版本 / 回滚"}
-            </button>
-            <button type="button" className="v5-btn" disabled={busy} onClick={evolveNow}>
-              <RefreshCw size={14} aria-hidden="true" /> 重新提炼
-            </button>
+            {drawerTab !== "tuning" && (
+              <>
+                <button
+                  type="button"
+                  className={`v5-btn${historyOpen ? " soft" : ""}`}
+                  disabled={busy}
+                  onClick={toggleHistory}
+                  title="查看历史版本并回滚"
+                >
+                  <History size={14} aria-hidden="true" /> {historyOpen ? "返回画像" : "历史版本 / 回滚"}
+                </button>
+                <button type="button" className="v5-btn" disabled={busy} onClick={evolveNow}>
+                  <RefreshCw size={14} aria-hidden="true" /> 重新提炼
+                </button>
+              </>
+            )}
             <button type="button" className="v5-btn" onClick={close} aria-label="关闭抽屉">
               <X size={15} aria-hidden="true" />
             </button>
           </div>
         </div>
 
+        <div role="tablist" aria-label="睡梦模式切换" style={{ display: "flex", gap: 8, marginBottom: 4 }}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={drawerTab === "consolidation"}
+            className={`v5-btn${drawerTab === "consolidation" ? " primary" : " soft"}`}
+            onClick={() => setDrawerTab("consolidation")}
+          >
+            睡梦巩固（正向认知画像）
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={drawerTab === "tuning"}
+            className={`v5-btn${drawerTab === "tuning" ? " primary" : " soft"}`}
+            onClick={() => setDrawerTab("tuning")}
+          >
+            睡梦调优（去噪与源头提纯）
+          </button>
+        </div>
+
+        {drawerTab === "tuning" ? (
+          <SleepTuningPanel openProfile={openProfile} onApplied={() => onUpdated(taste?.revision ?? 0)} />
+        ) : (
+        <>
         <div
           style={{
             padding: "9px 12px",
@@ -1199,6 +1235,8 @@ export function TasteModelDrawer({
               </div>
             </div>
           </>
+        )}
+        </>
         )}
       </section>
     </div>

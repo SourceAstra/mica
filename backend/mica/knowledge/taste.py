@@ -2639,9 +2639,9 @@ class TasteModelService:
                                  ev.get("concepts"), fallback_text=f"{ev.get('title', '')} {ev.get('excerpt', '')}", limit=6)})
         return refs[:120]
 
-    def public_prompt_context(self, *, state: dict[str, Any] | None = None) -> dict[str, Any]:
+    def public_prompt_context(self, *, state: dict[str, Any] | None = None, connection: Any = None) -> dict[str, Any]:
         """返回严格脱敏的公开筛选上下文。"""
-        state = state or self.current()
+        state = state or self.current(connection=connection)
         concepts = list((state.get("concept_weights") or {}).items())
         preferred_concepts = [
             k
@@ -2653,7 +2653,7 @@ class TasteModelService:
             for k, v in sorted(concepts, key=lambda kv: float(kv[1].get("score", 0.0)))
             if float(v.get("score", 0.0)) <= -0.18
         ][:10]
-        with self.workspace.connection() as db:
+        with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             branch_rows = (
                 db.execute(
@@ -2718,8 +2718,8 @@ class TasteModelService:
         }
 
 
-    def screening_context(self) -> dict[str, Any]:
-        state = self.current()
+    def screening_context(self, connection: Any = None) -> dict[str, Any]:
+        state = self.current(connection=connection)
         manual_concepts = state["manual_overrides"].get("concepts") or {}
         today = utc_now().date().isoformat()
         sleep_rule_refs = {
@@ -2729,7 +2729,7 @@ class TasteModelService:
         }
         valid_rule_refs = set()
         if sleep_rule_refs:
-            with self.workspace.connection() as db:
+            with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
                 valid_rule_refs = self.usage.valid_public_feedback_ids(db, sleep_rule_refs)
         approved_rules = [
             rule for rule in state.get("editorial_rules", [])
@@ -2740,8 +2740,8 @@ class TasteModelService:
                 and set(rule["feedback_ids"]) <= valid_rule_refs
             )
         ]
-        public = self.public_prompt_context(state={**state, "editorial_rules": approved_rules})
-        feedback_refs = self.feedback_references()
+        public = self.public_prompt_context(state={**state, "editorial_rules": approved_rules}, connection=connection)
+        feedback_refs = self.feedback_references(connection=connection)
         feedback_scopes = {ref["id"]: (ref["domain"], ref["direction_id"]) for ref in feedback_refs}
         learned_terms = set(public["preferred_concepts"]) - manual_concepts.keys()
         learned_concepts: dict[tuple[str, str], set[str]] = defaultdict(set)

@@ -593,6 +593,7 @@ export type DiscoveryPolicy = {
     use_model?: boolean;
     auto_search?: boolean;
     max_calls_per_night?: number;
+    tuning_window_days?: number;
   };
 };
 
@@ -1542,4 +1543,118 @@ export type StructuredDiff = {
     removed: number;
     counts: Record<string, number>;
   };
+};
+
+export type SleepTuningExcludeSample = {
+  id: string;
+  title: string;
+  source_title?: string;
+  at?: string;
+};
+
+export type SleepTuningExcludeStat = {
+  term: string;
+  blocked_count: number;
+  samples: SleepTuningExcludeSample[];
+};
+
+export type SleepTuningExcludeSuggestion = {
+  term: string;
+  reason?: string;
+  evidence_titles?: string[];
+};
+
+export type SleepTuningDomainPlan = {
+  domain: string;
+  current_exclude: string[];
+  current_exclude_stats: SleepTuningExcludeStat[];
+  add_exclude: SleepTuningExcludeSuggestion[];
+  l1_blocked_count?: number;
+  protection_sample_count?: number;
+  verification_status?: string;
+  verification_label?: string;
+};
+
+export type SleepTuningSourceRow = {
+  source_id: string;
+  title: string;
+  domain: string;
+  adapter: string;
+  action: "edit_query" | "mute_source" | "reduce_frequency";
+  profile_query?: boolean;
+  profile_direction_id?: string;
+  locked: boolean;
+  reason: string;
+  current_query?: string;
+  proposed_query?: string;
+  revision_id?: string;
+  filter_rate?: number;
+  judged_count?: number;
+  positive_count?: number;
+  irrelevant_count?: number;
+};
+
+export type SleepTuningBatchItem = {
+  item_key: string;
+  kind: string;
+  target_id: string;
+  delta: Record<string, unknown>;
+  reverted: boolean;
+};
+
+export type SleepTuningBatchSummary = {
+  batch_id: string;
+  created_at?: string;
+  applied_at?: string;
+  item_count?: number;
+  reverted: boolean;
+  summary?: string;
+  items?: SleepTuningBatchItem[];
+};
+
+export type SleepTuningRejectedItem = {
+  stage: string;
+  kind: string;
+  target: string;
+  raw_value: string;
+  reason: string;
+};
+
+export type SleepTuningPlan = {
+  status?: string;
+  mode?: "local" | "model" | string;
+  analysis_badge?: string;
+  model_configured?: boolean;
+  window_days: number;
+  generated_at?: string;
+  from_cache?: boolean;
+  evidence_fingerprint?: string;
+  l1_blocked_count: number;
+  pending_count?: number;
+  partial_retry_pending?: boolean;
+  policy_revision_id: string;
+  baseline_profile_revision?: string;
+  rejected_items?: SleepTuningRejectedItem[];
+  screening: {
+    domains: SleepTuningDomainPlan[];
+  };
+  collection: {
+    rows: SleepTuningSourceRow[];
+  };
+  recent_batches?: SleepTuningBatchSummary[];
+};
+
+export type SleepTuningPreview = {
+  exclude_warnings: Array<{
+    domain: string;
+    term: string;
+    false_kill_count: number;
+    message: string;
+    samples?: Array<{ id?: string; title?: string }>;
+  }>;
+  query_checks: Array<{
+    source_id: string;
+    ok: boolean;
+    error: string;
+  }>;
 };

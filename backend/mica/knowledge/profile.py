@@ -14,6 +14,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from .catalog import KINDS as CATALOG_SOURCE_KINDS, MAX_SOURCE_CANDIDATES, TIERS as CATALOG_SOURCE_TIERS
+from .domain_policy import domain_key
 from .discovery_preferences import MAX_DIRECTIONS, normalize_directions, public_queries
 from .licensed_sources import PROVIDERS
 from .sources import ADAPTERS, public_url
@@ -647,3 +648,45 @@ class ProfileStore:
             snap = self._snapshot(db)
             snap["approved_sources"] = approved_sources
             return snap
+
+    @staticmethod
+    def public_query_direction(profile: dict[str, Any], domain: str, query: str, direction_id: str = "") -> dict[str, Any] | None:
+        matches = [d for d in profile.get("discovery_directions", [])
+                   if d.get("public_search") is True and domain_key(d.get("domain") or "") == domain_key(domain)
+                   and (d.get("query") or "").strip() == query.strip()
+                   and (not direction_id or d.get("id") == direction_id)]
+        return matches[0] if len(matches) == 1 else None
+
+    def update_direction_query(
+        self,
+        domain: str,
+        old_query: str,
+        new_query: str,
+        *,
+        direction_id: str = "",
+        db: Any | None = None,
+    ) -> str | None:
+        """恢复历史调优的正式检索词，继续使用画像的生效校验。"""
+        from .discovery_lineage import record_query_activation
+
+        def _apply(conn: Any) -> str | None:
+            active = self._active(conn) or {}
+            profile = active.get("profile") or {}
+            direction = self.public_query_direction(profile, domain, old_query, direction_id)
+            if direction is None or not new_query.strip():
+                return None
+            next_profile = {**profile, "discovery_directions": [
+                {**d, "query": new_query.strip()} if d is direction else d for d in profile["discovery_directions"]
+            ]}
+            new_rev = _id()
+            record_query_activation(conn, active, next_profile, new_rev)
+            payload = {k: v for k, v in active.items() if k not in ("revision_id", "configured_at")}
+            payload["profile"] = next_profile
+            conn.execute("INSERT INTO profile_configs VALUES (?,?,?)", (new_rev, _now(), _json(payload)))
+            conn.execute("UPDATE profile_active SET revision_id=? WHERE id=1", (new_rev,))
+            return new_rev
+
+        if db is not None:
+            return _apply(db)
+        with self._connection(write=True) as conn:
+            return _apply(conn)
