@@ -17,8 +17,8 @@
 PYTHONPATH=/opt/mica/app/backend /opt/mica/runtime/python/bin/python3.12 scripts/verify-packaged-api.py
 ```
 
-随后润色一份文件：`docs/releases/v0.1.3.md`（GitHub Release 正文），并跑
-`./release_sync.sh v0.1.3` 派生 CHANGELOG 节与关于页更新卡。
+随后润色一份文件：`docs/releases/v0.1.3.md`（GitHub Release 正文），并跑 `./release_sync.sh v0.1.3` 派生 CHANGELOG 节与关于页更新卡。
+自 v0.1.7 起发布说明须含「## 历史版本」节（每版一行、只留最重点，历史只上 Release 正文）；release_sync.sh 只派生该节之前的当前版内容，CHANGELOG 与关于页不含历史。
 
 ### 第 2 步 · 提交
 
