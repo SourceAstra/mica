@@ -112,3 +112,15 @@ docs/screenshots/wx1.jpg
 
 # 修改验收包（license 拍板不入库）
 /docs/Mica_改修验收包/
+
+# ---- 仓库根散落个人文稿/日志/补丁快照（git add -A 兜底；应入库的根 md 已白名单放行） ----
+/*.md
+!/README.md
+!/README.EN.md
+!/CHANGELOG.md
+!/RELEASE.md
+!/AGENTS.md
+!/CLAUDE.md
+/*.txt
+/*.patch
+/mica-sleep-tuning-changes/
