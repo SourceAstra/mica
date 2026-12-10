@@ -136,11 +136,14 @@ def _world(tmp_path: Path, *, today: int = 0, old: int = 0, t0_first: bool = Fal
 def _use(w: SimpleNamespace, plugin: _RecordingPlugin, channel_id: str = "feishu", **cfg: Any) -> None:
     w.hub._plugins = {channel_id: plugin}
     base = {
-        "enabled": True, "allowed_peers": [PEER], "push_daily_briefing": True, "push_t0_signals": True,
+        "enabled": True, "enable_builtin_llm": False, "allowed_peers": [PEER],
+        "push_daily_briefing": True, "push_t0_signals": True,
         "push_inbox_digest": False, "push_weekly_review": False, "briefing_card_limit": 5,
     }
     base.update(cfg)
     w.hub.store.save_config_raw(channel_id, base)
+    if base.get("enable_builtin_llm"):
+        w.hub.engine._has_builtin_model = lambda: True
 
 
 def _drain(hub: ChannelHub) -> None:
@@ -152,13 +155,17 @@ def _drain(hub: ChannelHub) -> None:
 
 
 def _feed(w: SimpleNamespace, plugin: _RecordingPlugin, payload: dict[str, Any]) -> list[Any]:
-    """模拟点击「信息流 / 下 N 条」按钮，返回本次新发出的信号视图。"""
+    """模拟点击「信息流 / 下 N 条」按钮，返回本页展示的信号。"""
     mark = len(plugin.sent)
     w.hub.engine.handle_action(
         InboundAction(channel_id=plugin.manifest.id, peer_id=PEER, action="feed", payload=payload)
     )
     _drain(w.hub)
-    return [view for kind, view, _ in plugin.sent[mark:] if kind == "signal"]
+    page = plugin.sent[mark:]
+    if plugin.manifest.capabilities.interactive_cards:
+        assert [kind for kind, _, _ in page] == ["nav"]
+        return page[0][1].signals
+    return [view for kind, view, _ in page if kind == "signal"]
 
 
 def _buttons(node: Any) -> list[dict[str, Any]]:
@@ -343,7 +350,7 @@ def test_reading_report_is_delivered_in_parts_without_truncation(tmp_path: Path,
     is_feishu = channel_id == "feishu"
     plugin = _RecordingPlugin(FEISHU_MANIFEST if is_feishu else WEIXIN_MANIFEST,
                               feishu_renderer if is_feishu else weixin_renderer, channel_id)
-    _use(w, plugin, channel_id)
+    _use(w, plugin, channel_id, enable_builtin_llm=True)
     w.env.reading_reports.generate = lambda source, **kwargs: {"status": "ready", "markdown": _REPORT_MD}
     cluster_id, candidate_id = _first_candidate(w)
 
@@ -388,7 +395,7 @@ def test_reading_job_waits_for_report_being_generated_elsewhere(tmp_path: Path, 
     monkeypatch.setattr(engine_module, "_READING_POLL_SECONDS", 0.1)
     w = _world(tmp_path, today=1)
     plugin = _RecordingPlugin(FEISHU_MANIFEST, feishu_renderer, "fei")
-    _use(w, plugin)
+    _use(w, plugin, enable_builtin_llm=True)
     cluster_id, candidate_id = _first_candidate(w)
     source = w.hub.engine.state.reading_sources.prepare("candidate", candidate_id, upgrade_excerpt=True)
 
@@ -421,7 +428,7 @@ def test_reading_job_ignores_second_tap_for_same_article(tmp_path: Path) -> None
     """连点「精读」只下发一份报告。"""
     w = _world(tmp_path, today=1)
     plugin = _RecordingPlugin(FEISHU_MANIFEST, feishu_renderer, "fei")
-    _use(w, plugin)
+    _use(w, plugin, enable_builtin_llm=True)
     cluster_id, candidate_id = _first_candidate(w)
     started, release = threading.Event(), threading.Event()
 
@@ -456,7 +463,7 @@ def test_quote_reply_is_answered_as_followup_instead_of_command(tmp_path: Path) 
     """引用回复信号卡时，像指令的短语也按单篇追问处理；编号指令与高危确认仍优先。"""
     w = _world(tmp_path, today=1)
     plugin = _RecordingPlugin(FEISHU_MANIFEST, feishu_renderer, "fei")
-    _use(w, plugin)
+    _use(w, plugin, enable_builtin_llm=True)
     cfg = w.hub.store.get_public_config(FEISHU_MANIFEST)
     _, candidate_id = _first_candidate(w)
     w.hub.store.save_message_context("feishu", message_id="om_card", root_id="om_card", peer_id=PEER,
@@ -495,9 +502,12 @@ def test_push_does_not_deliver_same_signal_twice_in_one_tick(tmp_path: Path) -> 
     _use(w, plugin)
     w.hub.push.run_tick(force=True)
 
-    tally = Counter(view.title for kind, view, _ in plugin.sent if kind == "signal")
+    nav, = [view for kind, view, _ in plugin.sent if kind == "nav"]
+    assert nav.briefing and len(nav.signals) == 5
+    assert all(kind != "briefing" for kind, _, _ in plugin.sent)
+    tally = Counter(view.title for view in nav.signals)
+    tally.update(view.title for kind, view, _ in plugin.sent if kind == "signal")
     assert set(tally.values()) == {1}, tally
-    assert any(kind == "briefing" for kind, _, _ in plugin.sent)
 
 
 def test_daily_briefing_skips_signals_already_pushed_as_t0(tmp_path: Path) -> None:

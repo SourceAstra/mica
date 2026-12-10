@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
 
-from .discovery_limits import read_stage_limits
 from .licensed_sources import PROVIDERS
 from .web_list import normalize_web_list
 from .workspace import WorkspaceError
@@ -554,11 +553,10 @@ def match_catalog_for_domains(
 def match_workspace_catalog(
     db: Any, domains: list[str], *, settings: Any = None
 ) -> dict[str, Any]:
-    source_limit = read_stage_limits(db, "collection")["max_sources"]
     urls = {row[0] for row in db.execute("SELECT url FROM feed_sources")}
     key_status = getattr(settings, "search_key_configured", None) if settings is not None else None
     return match_catalog_for_domains(
-        domains, existing_urls=urls, source_limit=source_limit,
+        domains, existing_urls=urls,
         user_dir=_user_catalog_dir(_db_workspace_root(db)), key_status=key_status)
 
 

@@ -1,8 +1,8 @@
 import { parseApiKey } from "./api";
 import type { ModelPoolEntry, ProviderPreset } from "./types";
 
-export type ModelNumberKey = "max_output_tokens" | "timeout_seconds" | "max_input_tokens" | "context_window";
-export type AppNumberKey = ModelNumberKey | "workers" | "max_item_chars" | "retries";
+export type ModelNumberKey = "max_output_tokens" | "timeout_seconds" | "context_window";
+export type AppNumberKey = ModelNumberKey | "max_input_tokens" | "workers" | "max_item_chars" | "retries";
 export type NumberDraft<K extends string> = Partial<Record<K, string>>;
 export type NumberField<K extends string> = { key: K; label: string; min: number; max: number; inherit?: boolean; hint?: string };
 

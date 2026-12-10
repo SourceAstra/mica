@@ -405,10 +405,6 @@ class ReadingSources:
         """取原文的唯一入口（发现条目、智库条目与 IM 共用）：PDF 下载、网页走 web_capture，取不到退回短摘并登记。"""
         if target_type != "candidate":
             return self._prepare_item(target_type, target_id, strict=strict, visible=visible, refresh=refresh, budget=budget)
-        if not (refresh or visible):
-            cached = self.captured_candidate(target_id)
-            if cached and (not upgrade_excerpt or (cached.coverage == "full_text" and cached.has_original)):
-                return cached
         with self._prepare_lock:
             existing, candidate = self.captured_candidate(target_id), self.candidate(target_id)
             # 只存了全文、没存网页快照的旧版本：按需重取一次把原件补上
@@ -430,9 +426,11 @@ class ReadingSources:
                     if text is None:
                         text = _pdf_text_python(paper.data)
                 else:
-                    page = web_capture.capture_visible() if visible else web_capture.capture(candidate.url, title=candidate.title, budget=budget)
+                    page = self._fetch_verified_page(candidate.url, title=candidate.title, visible=visible, budget=budget)
                     text, original_hash = page.text, self._write_original(page.html)
             except (WorkspaceError, ValueError) as exc:
+                if isinstance(exc, WorkspaceError) and exc.status == 409:
+                    raise
                 if strict:
                     raise WorkspaceError(web_capture.friendly(exc), 422) from exc
                 if not candidate.excerpt:
@@ -443,6 +441,31 @@ class ReadingSources:
                 candidate, text, original_hash=original_hash, force=refresh or legacy_refresh or visible, preserve_external=preserve_external,
             )
 
+    @staticmethod
+    def _verify_captured_page(expected_url: str, page: web_capture.Page) -> None:
+        if not expected_url:
+            return
+        if page.opened_url and not web_capture.same_article_url(expected_url, page.opened_url):
+            raise WorkspaceError("当前浏览器会话打开的不是目标文章，已拒绝写入", 409)
+        actual = web_capture.captured_page_url(page)
+        if not actual or web_capture.same_article_url(expected_url, actual):
+            return
+        if page.opened_url and page.resolved_url and web_capture.same_article_url(page.resolved_url, actual):
+            return
+        raise WorkspaceError("捕获页面地址与目标文章不匹配，已拒绝写入", 409)
+
+    @classmethod
+    def _fetch_verified_page(
+        cls, expected_url: str, *, title: str, visible: bool, budget: float | None
+    ) -> web_capture.Page:
+        if visible:
+            opened = web_capture.visible_opened_url()
+            if opened and expected_url and not web_capture.same_article_url(expected_url, opened):
+                raise WorkspaceError("当前浏览器会话打开的不是目标文章，请重新打开后再保存", 409)
+        page = web_capture.capture_visible() if visible else web_capture.capture(expected_url, title=title, budget=budget)
+        cls._verify_captured_page(expected_url, page)
+        return page
+
     def _write_original(self, html: str) -> str:
         """网页快照作为原件入库；没有快照或超过原件上限时视为无原件。"""
         data = html.encode("utf-8")
@@ -452,13 +475,20 @@ class ReadingSources:
         """人工档入口：用纯净可见窗口打开原文，用户完成验证后回 Mica 点「保存正文」取回。"""
         web_capture.open_visible(self.page_url(target_type, target_id))
 
+    def capture_visible_page(self) -> tuple[web_capture.Page, str]:
+        """人工档共用取回与原件落库：提取可见浏览器页面并将 HTML 快照写入对象库。"""
+        page = web_capture.capture_visible()
+        return page, self._write_original(page.html)
+
     def _origin_item(self, db: sqlite3.Connection, target_type: str, target_id: str) -> tuple[str, dict[str, Any]]:
         item_id = target_id
         if target_type == "knowledge_page":
             item_id = KnowledgeStore._entry(KnowledgeStore._current(db, target_id)).get("source_item_id") or ""
         return item_id, json.loads(WorkspaceStore._item(db, item_id)["metadata"])
 
-    def _attach_full_text(self, item: dict[str, Any], url: str, text: str, original_hash: str) -> ReadingSource:
+    def _attach_full_text(
+        self, item: dict[str, Any], url: str, text: str, original_hash: str, *, force: bool = False
+    ) -> ReadingSource:
         """把已取到的全文登记为原文版本并挂到条目上；无原件时以全文哈希充当标识。"""
         text_hash = self.workspace.write_object(text.encode("utf-8"))
         original_hash = original_hash or text_hash
@@ -466,7 +496,7 @@ class ReadingSources:
                                url, "full_text", text_hash, "public_source", original_hash)
         with self.workspace.object_maintenance(exclusive=False), self.workspace.connection(write=True) as db:
             self._insert(db, source, original_hash)
-            self.link_item(db, item, source)
+            self.link_item(db, item, source, force=force)
         return source
 
     def _prepare_item(self, target_type: str, target_id: str, *, strict: bool, visible: bool, refresh: bool = False, budget: float | None) -> ReadingSource:
@@ -485,17 +515,21 @@ class ReadingSources:
                 return shared
             if source.coverage != "full_text" and strict and has_pdf_attachment(item.get("origin_url") or ""):
                 raise WorkspaceError("这篇是 PDF 论文，全文请在发现页下载原件后伴读", 422)
-            # 已有全文且带原件才算齐；旧全文缺原件时一律重取升级（与发现条目同一语义）
-            settled = source.coverage == "full_text" and source.has_original and not refresh
+            # 已有全文且带原件才算齐；旧全文缺原件或明确重抓/人工保存时重取升级（与发现条目同一语义）
+            settled = source.coverage == "full_text" and source.has_original and not (refresh or visible)
             if settled or source.visibility != "public_source" or not url or has_pdf_attachment(item.get("origin_url") or ""):
                 return self.item_source(target_type, target_id, register=True)
             try:
-                page = web_capture.capture_visible() if visible else web_capture.capture(url, title=item["title"], budget=budget)
+                page = self._fetch_verified_page(url, title=item["title"], visible=visible, budget=budget)
             except WorkspaceError as exc:
+                if exc.status == 409:
+                    raise
                 if strict or visible:
                     raise WorkspaceError(web_capture.friendly(exc), 422) from exc
                 return self.item_source(target_type, target_id, register=True)
-            return self._attach_full_text(item, url, page.text, self._write_original(page.html))
+            return self._attach_full_text(
+                item, url, page.text, self._write_original(page.html), force=refresh or visible
+            )
 
     def html_original(self, target_type: str, target_id: str) -> tuple[str, str]:
         """伴读当前展示的原版本号及其网页快照哈希；PDF 原件或没有快照时哈希为空。"""
@@ -561,15 +595,17 @@ class ReadingSources:
         return source
 
     @staticmethod
-    def link_item(db: sqlite3.Connection, item: dict[str, Any], source: ReadingSource) -> None:
+    def link_item(
+        db: sqlite3.Connection, item: dict[str, Any], source: ReadingSource, *, force: bool = False
+    ) -> None:
         db.execute("""INSERT INTO reading_item_sources(item_id,item_source_hash,source_id) VALUES(?,?,?)
             ON CONFLICT(item_id,item_source_hash) DO UPDATE SET source_id=excluded.source_id
             WHERE (SELECT coverage FROM reading_source_revisions WHERE id=excluded.source_id)='full_text'
-              AND EXISTS (SELECT 1 FROM reading_source_revisions old, reading_source_revisions new
-                          WHERE old.id=reading_item_sources.source_id AND new.id=excluded.source_id
-                            AND (old.coverage='excerpt'
-                                 OR (old.source_hash=old.text_hash AND new.source_hash<>new.text_hash)))""",
-            (item["id"], item["source_sha256"], source.id))
+              AND (? OR EXISTS (SELECT 1 FROM reading_source_revisions old, reading_source_revisions new
+                                WHERE old.id=reading_item_sources.source_id AND new.id=excluded.source_id
+                                  AND (old.coverage='excerpt'
+                                       OR (old.source_hash=old.text_hash AND new.source_hash<>new.text_hash))))""",
+            (item["id"], item["source_sha256"], source.id, int(force)))
 
     def link_kept_item(
         self, target_type: str, target_id: str, item: dict[str, Any], *,

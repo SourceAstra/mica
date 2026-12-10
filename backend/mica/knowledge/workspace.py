@@ -1946,7 +1946,36 @@ class WorkspaceStore:
         return target
 
     def delete_figure(self, output_id: str, name: str) -> dict[str, Any]:
+        from urllib.parse import unquote
+
         target = self.get_figure_path(output_id, name)
+        with self.connection() as db:
+            has_releases = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='studio_releases'"
+            ).fetchone()
+            if has_releases:
+                rows = db.execute(
+                    """SELECT r.body_hash
+                       FROM studio_releases sr
+                       JOIN output_revisions r ON r.revision_id = sr.revision_id
+                       WHERE sr.output_id=?""",
+                    (output_id,),
+                ).fetchall()
+                for (body_hash,) in rows:
+                    try:
+                        body_text = self.read_object(body_hash).decode("utf-8")
+                    except Exception:
+                        continue
+                    for m in re.finditer(
+                        r"!\[[^\]]*\]\(/api/v1/outputs/([^/]+)/figures/([^)\s]+)\)",
+                        body_text,
+                    ):
+                        ref_oid = m.group(1)
+                        ref_name = unquote(m.group(2).split("?", 1)[0])
+                        if ref_oid == output_id and Path(ref_name.replace("\\", "/")).name == target.name:
+                            raise WorkspaceError(
+                                f"配图「{target.name}」已被定稿版本引用，禁止删除", 409
+                            )
         target.unlink()
         return {"deleted": target.name}
 

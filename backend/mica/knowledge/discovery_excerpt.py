@@ -2,7 +2,6 @@
 from datetime import datetime, timedelta
 
 from . import web_capture
-from .budgets import reserve_feed
 from .discovery_limits import JOB_LEASE, backoff_minutes, stage_limits
 from .intelligence import SCREENING_PENDING_SQL
 from .intelligence_feed import candidate_visibility_sql
@@ -53,13 +52,6 @@ class CandidateExcerpts:
                     {"profile_revision": profile_revision, "attempts": stage["excerpt_attempts"],
                      "cutoff": cutoff or now, "now": now, "token": token}).fetchone()
                 if row is None:
-                    break
-                day = now[:10]
-                try:
-                    reserve_feed(db, day)
-                except WorkspaceError as exc:
-                    if exc.status != 429:
-                        raise
                     break
                 attempts = row['attempts'] + 1
                 retry = (datetime.fromisoformat(now) + timedelta(minutes=backoff_minutes(stage, "excerpt", attempts - 1))).isoformat(timespec='microseconds')

@@ -88,12 +88,15 @@ def test_human_audit_records_verdict_and_unlocks_ai_finalize(tmp_path: Path) -> 
     release = studio.finalize(oid, revision_id=rev, audit_id=human["id"], confirm=True)
     assert release["audit_id"] == human["id"]
 
-    # 已定稿的修订再次给出结论：沿用原审计 id，定稿记录的外键不断
+    # 已定稿的修订再次给出结论：追加新审计记录，不改写定稿绑定的历史审计快照
     revised = studio.audit(oid, revision_id=rev, mode="human", verdict="revise")
     assert revised["status"] == "revise"
-    assert revised["id"] == human["id"]
+    assert revised["id"] != human["id"]
     assert [r["audit_id"] for r in studio.list_releases(oid)] == [human["id"]]
-    assert studio.get_audit(oid)["status"] == "revise"
+    bound = studio.get_audit_by_id(human["id"])
+    assert bound is not None and bound["status"] == "pass"
+    latest = studio.get_audit(oid)
+    assert latest is not None and latest["id"] == revised["id"] and latest["status"] == "revise"
 
 
 def test_human_audit_surfaces_objective_blocks(tmp_path: Path) -> None:

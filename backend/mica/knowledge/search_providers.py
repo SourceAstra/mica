@@ -25,20 +25,22 @@ DEFAULTS = {
     "searxng": {"endpoint": "", "api_key_env": ""},
 }
 SEARCH_PARAMETERS = {
-    "default_results": (5, 1, 10, "普通搜索每次结果数"),
-    "source_results": (8, 1, 10, "搜索知识源每次结果数"),
-    "deep_results": (6, 1, 10, "专题深挖每次公开搜索结果数"),
-    "tavily_days": (7, 1, 30, "Tavily 默认检索天数"),
-    "deep_tavily_days": (30, 1, 30, "专题深挖 Tavily 检索天数"),
-    "http_timeout_seconds": (20, 1, 120, "单次搜索请求超时（秒）"),
-    "read_timeout_seconds": (25, 1, 120, "Brave / SearXNG 响应读取时限（秒）"),
+    "default_results": (5, 1, 10, "普通搜索每次结果数"),  # 召回与噪声的权衡
+    "http_timeout_seconds": (20, 1, 120, "单次搜索请求超时（秒）"),  # 取决于用户网络与自建 SearXNG 速度
+}
+# 内部常量：由用途决定，用户无需判断
+INTERNAL_PARAMETERS = {
+    "source_results": 8, "deep_results": 6,  # 知识源搜索与专题深挖的结果数
+    "tavily_days": 7, "deep_tavily_days": 30,  # 常规取新、深挖取广的时间窗
+    "read_timeout_seconds": 25,  # Brave / SearXNG 响应读取时限
 }
 _RESULT_PARAMETERS = {"source": "source_results", "deep": "deep_results"}
 
 
 def _parameter_patch(value):
-    if not isinstance(value, dict) or value.keys() - SEARCH_PARAMETERS.keys():
+    if not isinstance(value, dict) or value.keys() - SEARCH_PARAMETERS.keys() - INTERNAL_PARAMETERS.keys():
         raise WorkspaceError("搜索运行参数格式无效", 422)
+    value = {name: number for name, number in value.items() if name in SEARCH_PARAMETERS}
     for name, number in value.items():
         _, minimum, maximum, label = SEARCH_PARAMETERS[name]
         if type(number) is not int or not minimum <= number <= maximum:
@@ -64,6 +66,7 @@ def normalize(raw):
         providers["tavily"]["api_key_env"] = raw.get("api_key_env") or ""
     parameters = {name: field[0] for name, field in SEARCH_PARAMETERS.items()}
     parameters.update(_parameter_patch(raw.get("parameters", {})))
+    parameters.update(INTERNAL_PARAMETERS)
     return {**raw, "providers": providers, "parameters": parameters}
 
 

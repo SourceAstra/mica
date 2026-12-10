@@ -7,40 +7,36 @@ from .workspace import WorkspaceError
 
 JOB_LEASE = timedelta(minutes=20)
 
-# 字段: (默认值, 最小值, 最大值, 中文名称)
+# 用户可调（部署承载）: (默认值, 最小值, 最大值, 中文名称)
 LIMITS = {
     "collection": {
-        "round_limit": (2, 1, 100, "每轮采集来源数"),
-        "concurrency": (2, 1, 8, "来源采集并发上限"),
-        "max_sources": (100, 1, 1000, "工作区知识源数量上限"),
-        "entries_per_source_run": (100, 1, 100, "单源每次最多保存候选数"),
-        "candidate_retention_limit": (2000, 1, 20000, "单源候选保留上限"),
-        "http_timeout_seconds": (20, 1, 40, "公开 HTTP 单次超时（秒）"),
-        "http_total_timeout_seconds": (55, 1, 300, "含重定向和网页回退的采集时限（秒）"),
+        "round_limit": (2, 1, 100, "每轮采集来源数"),  # 限单轮耗时在作业租约内，保证进度可见、可续跑
+        "concurrency": (2, 1, 8, "来源采集并发上限"),  # 对外礼貌，防被封与占满本机连接
+        "entries_per_source_run": (100, 1, 100, "单源每次最多保存候选数"),  # 防首抓洪水稀释筛选
+        "http_timeout_seconds": (20, 1, 40, "公开 HTTP 单次超时（秒）"),  # 取决于用户网络与代理
         "arxiv_results": (15, 1, 100, "arXiv 默认返回条数"),
-        "source_backoff_hours": (1, 1, 720, "来源失败退避基数（小时）"),
-        "source_backoff_max_hours": (720, 1, 720, "来源失败退避上限（小时）"),
     },
     "screening": {
-        "round_limit": (80, 1, 1000, "每轮预处理条数"),
-        "dedup_days": (14, 1, 365, "标题去重回看天数"),
-        "dedup_reference_limit": (160, 1, 2000, "标题去重参考条数"),
-        "model_batch_size": (8, 1, 100, "每次模型处理条数"),
-        "excerpt_limit": (4, 0, 40, "每轮补摘条数"),
-        "excerpt_attempts": (6, 1, 30, "单条补摘最大尝试次数"),
-        "excerpt_timeout_seconds": (25, 1, 120, "单条补摘超时秒数"),
-        "excerpt_backoff_minutes": (5, 1, 1440, "补摘退避起始分钟数"),
-        "excerpt_backoff_max_minutes": (1440, 1, 10080, "补摘退避最大分钟数"),
+        "round_limit": (80, 1, 1000, "每轮预处理条数"),  # 工作单元：单轮可完成、可中断续跑
+        "excerpt_limit": (4, 0, 40, "每轮补摘条数"),  # 补抓为外网请求，限单轮耗时
     },
 }
-JOB_LIMITS = {
-    "job_attempts": (12, 1, 100, "每日作业连续失败上限"),
-    "job_backoff_minutes": (1, 1, 1440, "作业退避起始分钟数"),
-    "job_backoff_max_minutes": (60, 1, 10080, "作业退避最大分钟数"),
-    "continuation_minutes": (1, 1, 60, "待处理与预算等待重查分钟数"),
+# 内部常量：重试、退避、去重、保留等算法参数，与部署无关，不对外配置
+_JOB = {"job_attempts": 12, "job_backoff_minutes": 1, "job_backoff_max_minutes": 60, "continuation_minutes": 1}
+INTERNAL = {
+    "collection": {
+        "candidate_retention_limit": 2000,  # 单源候选保留
+        "http_total_timeout_seconds": 55,  # 含重定向与网页回退的总时限
+        "source_backoff_hours": 1, "source_backoff_max_hours": 720,  # 来源失败指数退避
+        **_JOB,
+    },
+    "screening": {
+        "dedup_days": 14, "dedup_reference_limit": 160,  # 标题去重回看范围
+        "excerpt_attempts": 6, "excerpt_timeout_seconds": 25,  # 补摘重试与超时
+        "excerpt_backoff_minutes": 5, "excerpt_backoff_max_minutes": 1440,  # 补摘指数退避
+        **_JOB,
+    },
 }
-for fields in LIMITS.values():
-    fields.update(JOB_LIMITS)
 
 
 def limit_fields():
@@ -55,16 +51,11 @@ def stage_limits(name, current=None, patch=None):
     value = {key: spec[0] for key, spec in LIMITS[name].items()}
     value.update(current or {})
     value.update(patch or {})
+    value.pop("model_batch_size", None)  # 已下线：装箱由输入预算动态完成（intelligence._SCREEN_SHARD_QUALITY_CAP）
     for key, (_, low, high, label) in LIMITS[name].items():
         if type(value[key]) is not int or not low <= value[key] <= high:
             raise WorkspaceError(f"{label}须为{low}至{high}的整数", 422)
-    for prefix in ("job", "excerpt"):
-        start, end = f"{prefix}_backoff_minutes", f"{prefix}_backoff_max_minutes"
-        if start in value and value[start] > value[end]:
-            raise WorkspaceError("退避最大等待时间不能小于起始等待时间", 422)
-    if name == "collection" and value["source_backoff_hours"] > value["source_backoff_max_hours"]:
-        raise WorkspaceError("来源退避上限不能小于退避基数", 422)
-    return value
+    return value | INTERNAL[name]
 
 
 def backoff_minutes(stage, prefix, failures):

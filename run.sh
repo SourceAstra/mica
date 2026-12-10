@@ -24,6 +24,7 @@ case "${1:-all}" in
   sources                    信源与目录（时间窗/目录加载/默认升级）
   studio                     工坊与智库（审计定稿/专题重命名/研究课题）
   model                      模型池（应用池策略/模型探针）
+  release                    发布前验收缺口套件（81 项跨端到端回归，离线约 6 秒）
   tsc                        前端 TypeScript 类型检查（tsc --noEmit）
   eval [stub|full] [DB路径]  评测产线（默认 full=真模型终审烧 Token；stub=0 Token 快回归，
                              末尾结构金线不达标退出 1）
@@ -58,6 +59,8 @@ EOF
             tests/test_research_topics.py "$@" ;;
     model)
         shift; PY tests/test_app_pool_strategy.py tests/test_model_probe.py "$@" ;;
+    release)
+        shift; PY tests/test_release_acceptance_gaps.py "$@" ;;
     tsc)
         cd "$ROOT/frontend" && exec npx tsc --noEmit ;;
     eval)

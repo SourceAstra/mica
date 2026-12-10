@@ -28,7 +28,7 @@ _WECHAT_ERR_HINTS = {
 }
 
 
-def _inline_fmt(text: str, *, link_color: str = "#2d6a4f") -> str:
+def _inline_fmt(text: str, *, link_color: str = "#2d6a4f", target_blank: bool = False) -> str:
     escaped = html.escape(text)
     escaped = re.sub(
         r"`([^`]+)`",
@@ -37,9 +37,10 @@ def _inline_fmt(text: str, *, link_color: str = "#2d6a4f") -> str:
     )
     escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
     escaped = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", escaped)
+    link_attrs = ' target="_blank" rel="noopener noreferrer"' if target_blank else ""
     escaped = re.sub(
         r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
-        lambda m: f'<a href="{m.group(2)}" style="color:{link_color};text-decoration:underline;">{m.group(1)}</a>',
+        lambda m: f'<a href="{m.group(2)}"{link_attrs} style="color:{link_color};text-decoration:underline;">{m.group(1)}</a>',
         escaped,
     )
     return escaped
@@ -50,6 +51,7 @@ def _parse_markdown_blocks(
     *,
     mode: str = "wechat",
     image_uploader: Callable[[str], str | None] | None = None,
+    target_blank: bool = False,
 ) -> list[str]:
     lines = (markdown_text or "").replace("\r\n", "\n").split("\n")
     out: list[str] = []
@@ -102,13 +104,13 @@ def _parse_markdown_blocks(
                 table_rows.append(row_cells)
                 i += 1
             th_html = "".join(
-                f'<th style="padding:8px 10px;border:1px solid #d5dfd9;background:#eff4f0;text-align:left;font-weight:600;color:#16231f;">{_inline_fmt(h, link_color=link_color)}</th>'
+                f'<th style="padding:8px 10px;border:1px solid #d5dfd9;background:#eff4f0;text-align:left;font-weight:600;color:#16231f;">{_inline_fmt(h, link_color=link_color, target_blank=target_blank)}</th>'
                 for h in headers
             )
             body_html = ""
             for r in table_rows:
                 tds = "".join(
-                    f'<td style="padding:8px 10px;border:1px solid #dfe6e1;color:#2c3b34;">{_inline_fmt(r[idx] if idx < len(r) else "", link_color=link_color)}</td>'
+                    f'<td style="padding:8px 10px;border:1px solid #dfe6e1;color:#2c3b34;">{_inline_fmt(r[idx] if idx < len(r) else "", link_color=link_color, target_blank=target_blank)}</td>'
                     for idx in range(len(headers))
                 )
                 body_html += f"<tr>{tds}</tr>"
@@ -121,7 +123,7 @@ def _parse_markdown_blocks(
         hm = re.match(r"^(#{1,4})\s+(.+)$", stripped)
         if hm:
             lvl = len(hm.group(1))
-            txt = _inline_fmt(hm.group(2).strip(), link_color=link_color)
+            txt = _inline_fmt(hm.group(2).strip(), link_color=link_color, target_blank=target_blank)
             if lvl == 1:
                 out.append(f'<h1 style="font-size:22px;font-weight:700;color:#16231f;margin:22px 0 12px;line-height:1.35;">{txt}</h1>')
             elif lvl == 2:
@@ -139,7 +141,7 @@ def _parse_markdown_blocks(
             while i < len(lines) and lines[i].strip().startswith(">"):
                 q_lines.append(lines[i].strip().lstrip(">").strip())
                 i += 1
-            q_html = "<br/>".join(_inline_fmt(q, link_color=link_color) for q in q_lines if q)
+            q_html = "<br/>".join(_inline_fmt(q, link_color=link_color, target_blank=target_blank) for q in q_lines if q)
             out.append(
                 f'<blockquote style="margin:14px 0;padding:10px 14px;background:#f4f8f5;border-left:4px solid #2d6a4f;border-radius:0 8px 8px 0;color:#3d5047;font-size:14.5px;line-height:1.75;">{q_html}</blockquote>'
             )
@@ -150,7 +152,7 @@ def _parse_markdown_blocks(
             items: list[str] = []
             while i < len(lines) and re.match(r"^\s*[-*+]\s+", lines[i]):
                 item_txt = re.sub(r"^\s*[-*+]\s+", "", lines[i]).strip()
-                items.append(f'<li style="margin:5px 0;line-height:1.75;">{_inline_fmt(item_txt, link_color=link_color)}</li>')
+                items.append(f'<li style="margin:5px 0;line-height:1.75;">{_inline_fmt(item_txt, link_color=link_color, target_blank=target_blank)}</li>')
                 i += 1
             out.append(f'<ul style="margin:10px 0 14px;padding-left:20px;color:#223029;font-size:15px;">{"".join(items)}</ul>')
             continue
@@ -160,7 +162,7 @@ def _parse_markdown_blocks(
             items = []
             while i < len(lines) and re.match(r"^\s*\d+\.\s+", lines[i]):
                 item_txt = re.sub(r"^\s*\d+\.\s+", "", lines[i]).strip()
-                items.append(f'<li style="margin:5px 0;line-height:1.75;">{_inline_fmt(item_txt, link_color=link_color)}</li>')
+                items.append(f'<li style="margin:5px 0;line-height:1.75;">{_inline_fmt(item_txt, link_color=link_color, target_blank=target_blank)}</li>')
                 i += 1
             out.append(f'<ol style="margin:10px 0 14px;padding-left:20px;color:#223029;font-size:15px;">{"".join(items)}</ol>')
             continue
@@ -184,8 +186,14 @@ def _parse_markdown_blocks(
                 )
                 i += 1
                 continue
-            else:
+            elif src.startswith(("/", "http://", "https://")):
                 src_out = src
+            else:
+                out.append(
+                    f'<p style="margin:10px 0;color:#5a6b63;font-size:13px;">[已拦截不安全图片链接：{html.escape(alt or src)}]</p>'
+                )
+                i += 1
+                continue
             cap = f'<figcaption style="font-size:12px;color:#5a6b63;margin-top:4px;">{html.escape(alt)}</figcaption>' if alt else ""
             out.append(
                 f'<figure style="margin:14px 0;text-align:center;"><img src="{html.escape(src_out)}" alt="{html.escape(alt)}" style="max-width:100%;border-radius:8px;"/>{cap}</figure>'
@@ -203,7 +211,7 @@ def _parse_markdown_blocks(
         ):
             para_lines.append(lines[i].strip())
             i += 1
-        para_html = _inline_fmt(" ".join(para_lines), link_color=link_color)
+        para_html = _inline_fmt(" ".join(para_lines), link_color=link_color, target_blank=target_blank)
         out.append(f'<p style="margin:0 0 15px;font-size:15.5px;line-height:1.85;color:#223029;letter-spacing:0.2px;">{para_html}</p>')
 
     return out

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 一键发布（全开源单仓架构）：推全源码到 GitHub + Gitee 镜像 + 覆盖双仓 Release。
+# 一键发布（本地全量线 + 发布过滤架构）：本地 master 含私有 docs（/.private-paths 清单），
+# 推 GitHub/Gitee 前一律滤除私有路径构造公共快照（父提交取远端公共尖，防本地私有历史混入血统）。
 #
 #   ./publish.sh v0.1.3        # 发布指定版本（推荐）
 #   ./publish.sh               # 版本号自动读当前版本
@@ -12,6 +13,7 @@
 # GitHub 访问走本机代理；Gitee 国内站直连（no_proxy）。
 # GitHub Release 附 win32 + linux 安装包；Gitee Release 仅 win32（国内下载）。
 # Gitee 仓库不含源码（仅文档/前端浏览与下载入口），完整源码以 GitHub 主仓为准。
+# ⚠️ 手动 git push origin/gitee 会被 pre-push hook 拦截——公开推送只准走本脚本。
 
 set -euo pipefail
 
@@ -84,9 +86,12 @@ ensure_release_is_on_master
 
 # --dry-run = 只跑守卫与预演，绝不做任何推送/发布（此前该开关只被赋值从未被读取，--dry-run 实际全量推送过）。
 if [[ "$DRY_RUN" == true ]]; then
-    printf '[dry-run] 守卫通过。将执行：推 master 源码到 GitHub → 打 tag %s（master 直推）→ GitHub Release v%s（4 资产）→ Gitee 快照+Release（win32）→ 更新 latest.json。\n[dry-run] 本次未做任何改动。\n' "$TAG" "$VERSION"
+    printf '[dry-run] 守卫通过。将执行：构造公共快照（本地 master 滤除 /.private-paths）推 GitHub → tag %s 重指公共提交 → GitHub Release v%s（4 资产）→ Gitee 快照（同滤私有，无源码）+Release（win32）→ 更新 latest.json。\n[dry-run] 本次未做任何改动。\n' "$TAG" "$VERSION"
     exit 0
 fi
+
+# 本脚本内的推送都是过滤后的公共内容，放行 pre-push hook。
+export MICA_ALLOW_PUBLIC_PUSH=1
 
 ensure_remotes() {
     git -C "$MICA_ROOT" remote get-url "$GITHUB_REMOTE" >/dev/null 2>&1 || \
@@ -194,10 +199,57 @@ except Exception: print("")' 2>/dev/null)" || release_id=""
     $ok
 }
 
+private_specs() {
+    # 剔除用 pathspec：跳过注释/空行/白名单(!)行，去前导 /
+    grep -vE '^\s*(#|$|!)' "$MICA_ROOT/.private-paths" | sed 's#^/##'
+}
+
+apply_private_filter() {
+    # 用法: apply_private_filter <index文件>——在该临时索引里剔除 .private-paths 全部路径
+    local idx="$1" spec
+    # 逐条剔除并隔离失败：git rm 对整批 pathspec 全有全无，清单里单行失配（已删文件）不得拖垮整批
+    while IFS= read -r spec; do
+        [[ -n "$spec" ]] && GIT_INDEX_FILE="$idx" git -C "$MICA_ROOT" rm -r --cached --quiet -- "$spec" >/dev/null 2>&1 || true
+    done < <(private_specs)
+    # docs/assets 按目录整剔，公开三件（README 引用横幅与构建图标）从 master 树原样补回
+    local f sha
+    for f in docs/assets/mica-banner.png docs/assets/mica-banner-zh-CN.png docs/assets/mica.ico; do
+        sha="$(git -C "$MICA_ROOT" ls-tree "refs/heads/master" -- "$f" | awk '{print $3}')"
+        [[ -n "$sha" ]] && GIT_INDEX_FILE="$idx" git -C "$MICA_ROOT" update-index --add --cacheinfo "100644,$sha,$f"
+    done
+}
+
+assert_no_private_leak() {
+    # 泄漏断言：过滤后的索引不允许再有任何清单内路径（docs/assets 公开三件除外）
+    local idx="$1" leak
+    leak="$(GIT_INDEX_FILE="$idx" git -C "$MICA_ROOT" ls-files -- $(private_specs) \
+        | grep -vxE 'docs/assets/(mica-banner\.png|mica-banner-zh-CN\.png|mica\.ico)' | head -5)"
+    [[ -z "$leak" ]] || { printf '✗ 拒发：公共快照泄漏断言失败，仍含私有路径：\n%s\n' "$leak" >&2; exit 1; }
+}
+
+build_public_snapshot() {
+    # 公共快照 = 本地 master 全树滤除私有路径；父提交强制取远端公共尖（已公开历史），
+    # 杜绝含私有 docs 的本地提交混进公开血统。输出公共提交 SHA。
+    local tmp_index pub_tip new_tree new_commit
+    pub_tip="$(git -C "$MICA_ROOT" ls-remote "$GITHUB_REMOTE" refs/heads/master 2>/dev/null | awk '{print $1}')"
+    [[ -n "$pub_tip" ]] || { printf '✗ 拒发：拿不到远端公共尖（%s），公共快照必须以已公开历史为父\n' "$GITHUB_REMOTE" >&2; exit 1; }
+    tmp_index="$(mktemp "${TMPDIR:-/tmp}/mica-public-index.XXXXXX")"
+    GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" read-tree "refs/heads/master^{tree}"
+    apply_private_filter "$tmp_index"
+    assert_no_private_leak "$tmp_index"
+    new_tree="$(GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" write-tree)"
+    rm -f "$tmp_index"
+    new_commit="$(git -C "$MICA_ROOT" commit-tree "$new_tree" -p "$pub_tip" \
+        -m "public: filtered snapshot of $(git -C "$MICA_ROOT" rev-parse --short refs/heads/master) (private docs excluded)")"
+    printf '%s' "$new_commit"
+}
+
 push_github() {
-    git -C "$MICA_ROOT" rev-parse -q --verify "refs/tags/$TAG" >/dev/null || git -C "$MICA_ROOT" tag -a "$TAG" -m "Mica ${TAG}"
-    git -C "$MICA_ROOT" push --force origin master
-    git -C "$MICA_ROOT" push --force origin "refs/tags/$TAG"
+    local public_commit
+    public_commit="$(build_public_snapshot)"
+    # tag 一律重指公共提交（本地 master 是全量线，绝不能做公开 tag 的目标）
+    git -C "$MICA_ROOT" tag -fa "$TAG" -m "Mica ${TAG}" "$public_commit"
+    git -C "$MICA_ROOT" push --force origin "$public_commit:refs/heads/master" "refs/tags/$TAG"
 }
 
 # Gitee 快照分支：全源码 master 里剔除后端源码（Gitee 不存源码，完整源码以 GitHub 主仓为准），
@@ -220,6 +272,9 @@ EOF
     base_tree="$(git -C "$MICA_ROOT" rev-parse "refs/heads/master^{tree}")"
     readme_blob="$(GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" hash-object -w "$tmp_readme")"
     GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" read-tree "$base_tree"
+    # 本地 master 含私有 docs，Gitee 快照同样必须滤除（防泄漏）
+    apply_private_filter "$tmp_index"
+    assert_no_private_leak "$tmp_index"
     # 剔除后端源码（backend/mica/**.py、backend/tests、构建器），保留 pyproject 与文档。
     GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" rm -r --cached --quiet backend/mica backend/tests >/dev/null 2>&1 || true
     GIT_INDEX_FILE="$tmp_index" git -C "$MICA_ROOT" rm --cached --quiet backend/build_cython.py >/dev/null 2>&1 || true
@@ -248,9 +303,8 @@ ensure_remotes
 # ---- 前置守卫 ----
 if [[ "$REPUSH_ONLY" == true ]]; then
     build_gitee_snapshot
-    printf '==> 重推...\n'
-    git -C "$MICA_ROOT" rev-parse -q --verify "refs/tags/$TAG" >/dev/null || git -C "$MICA_ROOT" tag -a "$TAG" -m "Mica ${TAG}"
-    git -C "$MICA_ROOT" push --force origin master "refs/tags/$TAG"
+    printf '==> 重推（公共快照通道）...\n'
+    push_github
     git -C "$MICA_ROOT" push --force "$GITEE_REMOTE" "gitee-dist:master" "refs/heads/gitee-dist:refs/tags/$TAG"
     printf '重推完成。\n'
     exit 0
@@ -280,16 +334,9 @@ if ! git -C "$MICA_ROOT" diff --cached --quiet; then
     printf '已更新 latest.json（version=%s）\n' "$VERSION"
 fi
 
-# ---- 2. 推全源码到 GitHub（tag 一并推，Release 挂在它上面） ----
-printf '==> 推送全源码到 GitHub...\n'
-# ⚠️ tag 以远端 master 尖为准（refs/heads/master:refs/tags/...），绝不创建/推送本地 HEAD tag——
-# HEAD 可能停在 private-main（含私有资料的分支），推它=把私有资料泄进公开仓。
-git -C "$MICA_ROOT" push origin master
-if git -C "$MICA_ROOT" ls-remote --tags origin "refs/tags/$TAG" | grep -q "refs/tags/$TAG"; then
-    git -C "$MICA_ROOT" push --force origin "refs/heads/master:refs/tags/$TAG"
-else
-    git -C "$MICA_ROOT" push origin "refs/heads/master:refs/tags/$TAG"
-fi
+# ---- 2. 推公共快照到 GitHub（滤私有；tag 一并重指公共提交，Release 挂在它上面） ----
+printf '==> 构造公共快照并推送 GitHub...\n'
+push_github
 
 # ---- 3. GitHub Release ----
 if [[ "$SKIP_RELEASE" != true ]]; then

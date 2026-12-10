@@ -964,6 +964,7 @@ async def import_library_url(request: Request) -> JSONResponse:
             "text/html, application/xhtml+xml, text/markdown, text/plain, application/pdf, application/vnd.openxmlformats-officedocument.wordprocessingml.document, application/octet-stream",
             max_bytes=MAX_SOURCE_BYTES,
             check_dns=True,
+            with_media_type=True,
         )
         response_type = response_type.split(";", 1)[0].strip().lower()
         url_suffix = Path(urlsplit(canonical).path).suffix.lower()

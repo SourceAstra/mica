@@ -284,7 +284,7 @@ def test_review_5_restart_generation_continuity_and_atomic_apply(tmp_path: Path)
         with pytest.raises(IntegrityError, match="injected_batch_failure"):
             tuning.apply({"screening_updates": [{"domain": "AI Systems", "add_exclude": ["PromoBlast"]}]})
         with pytest.raises(IntegrityError, match="injected_batch_failure"):
-            tuning.apply({"source_actions": [{"action": "mute_source", "source_id": "src-rf-1", "revision_id": "rev-rf-1"}]})
+            tuning.apply({"force_override_warnings": True, "source_actions": [{"action": "mute_source", "source_id": "src-rf-1", "revision_id": "rev-rf-1"}]})
         with ws.connection(write=True) as db:
             db.execute("DROP TRIGGER IF EXISTS fail_batch_insert")
             st = db.execute("SELECT status FROM feed_sources WHERE id='src-rf-1'").fetchone()["status"]

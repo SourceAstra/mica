@@ -41,7 +41,7 @@ from mica.knowledge.questions import QuestionStore
 from mica.knowledge.reading_reports import ReadingReports
 from mica.knowledge.reading_sources import ReadingSources
 from mica.knowledge.releases import KnowledgeStore
-from mica.knowledge.settings import SettingsStore
+from mica.knowledge.settings import SettingsStore, input_budget_for
 from mica.knowledge.sleep_review import SleepReview
 from mica.knowledge.sources import DomainBranchStore, SourceStore
 from mica.knowledge.studio import StudioStore
@@ -2223,14 +2223,10 @@ def test_sleep_configurable_budget_batching_and_failover(tmp_path: Path) -> None
     assert r2["articles"] == r1["pending_after"]
     assert r2["pending_after"] == 0
 
-    # 验证备模容量收缩换算逻辑
-    cap_small = SettingsStore._sleep_candidate_input_budget(
-        {"max_input_tokens": 0, "context_window": 4096}, requested_budget=16000, max_output=1024,
-    )
-    cap_large = SettingsStore._sleep_candidate_input_budget(
-        {"max_input_tokens": 64000, "context_window": 128000}, requested_budget=16000, max_output=2200,
-    )
-    assert cap_small < 4096 and cap_large == 16000
+    # 验证容量收缩换算：只跟随声明窗口收紧，输出余量封顶为窗口一半
+    cap_small = input_budget_for({"context_window": 4096}, 16000, 1024)
+    cap_large = input_budget_for({"context_window": 128000}, 16000, 2200)
+    assert cap_small == 3072 and cap_large == 16000
 
 
 def test_sleep_timeout_restart_recovery_and_version_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2565,11 +2561,11 @@ def test_invoke_bounded_review_enforces_deadline_and_backup_repacking(tmp_path: 
             {"uid": "m1", "label": "Primary", "model_id": "m-primary", "provider": "openai",
              "protocol": "openai", "base_url": "https://api.example.com/v1", "api_key_env": "PRIMARY_KEY",
              "is_private_boundary": False, "max_output_tokens": 2048, "timeout_seconds": 120,
-             "max_input_tokens": 16000, "enabled": True},
+             "enabled": True},
             {"uid": "m2", "label": "Backup", "model_id": "m-backup", "provider": "openai",
              "protocol": "openai", "base_url": "https://api.example.com/v1", "api_key_env": "BACKUP_KEY",
              "is_private_boundary": False, "max_output_tokens": 512, "timeout_seconds": 60,
-             "max_input_tokens": 3000, "enabled": True},
+             "context_window": 4096, "enabled": True},
         ],
         "apps": {"sleep": ["m1", "m2"]},
         "app_configs": {"sleep": {"strategy": "primary_backup", "thinking": "default", "reasoning_effort": "default",
@@ -2597,7 +2593,7 @@ def test_invoke_bounded_review_enforces_deadline_and_backup_repacking(tmp_path: 
         assert exc.status == 504
     assert [c["model_id"] for c in chat_calls] == ["m-primary"]
 
-    # 2) 主模快速失败（仅耗 5s），切换备模按更小 max_input_tokens=3000 重装批并继承剩余 25s 截止
+    # 2) 主模快速失败（仅耗 5s），切换备模按其声明窗口收紧预算重装批并继承剩余 25s 截止
     clock[0] = 200.0
     chat_calls.clear()
     repacked_budgets: list[int] = []
@@ -2618,6 +2614,6 @@ def test_invoke_bounded_review_enforces_deadline_and_backup_repacking(tmp_path: 
         system="sys", messages=[{"role": "user", "content": "hi"}],
         max_input_tokens=16000, max_output_tokens=2048, prepare_messages=_prepare,
     )
-    assert repacked_budgets == [16000, 3000]
-    assert out["batch_context"] == {"budget": 3000}
+    assert repacked_budgets == [16000, 2048]  # 4096 窗口，输出余量封顶为窗口一半
+    assert out["batch_context"] == {"budget": 2048}
     assert chat_calls[1]["model_id"] == "m-backup" and chat_calls[1]["timeout"] == 25

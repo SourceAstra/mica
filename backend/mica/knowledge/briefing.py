@@ -150,7 +150,9 @@ def _clean_metrics(
 
 
 def _title_tokens(text: str) -> set[str]:
-    return set(re.findall(r"[a-z0-9]{2,}|[\u4e00-\u9fff]{2,}", (text or "").lower()))
+    from mica.knowledge.discovery import TITLE_TOKEN_RE
+
+    return set(TITLE_TOKEN_RE.findall((text or "").lower()))
 
 
 def _jaccard(a: set[str], b: set[str]) -> float:

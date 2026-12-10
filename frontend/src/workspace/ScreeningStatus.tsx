@@ -69,7 +69,6 @@ export function ScreeningStatus({ status, submitting, unavailable, submissionNot
     !requesting && !running && result?.paused_pending ? `${result.paused_pending} 条所属来源已暂停，启用后可处理` : "",
     !requesting && !running && result?.excerpt_exhausted ? `${result.excerpt_exhausted} 条补摘已达次数上限，可打开原文` : "",
     !requesting && !running && result?.excerpt_blocker === "disabled" ? "当前补摘条数为 0，请在设置中启用补摘" : "",
-    !requesting && !running && result?.excerpt_blocker === "budget" ? "公开来源抓取预算已用尽" : "",
     !requesting && Boolean(counts?.supplemented) ? `已补齐 ${counts?.supplemented} 条短摘` : "",
     !requesting && progress?.excerpt_failed ? `${progress.excerpt_failed} 条补摘失败` : "",
     !requesting && progress?.deferred ? `${progress.deferred} 条输出待重试` : "",

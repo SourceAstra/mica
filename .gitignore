@@ -50,68 +50,14 @@ backend/mica/**/*.so
 # ---- 本地个人资料，不入库 ----
 /*.pptx
 
-# 原始宣传视频源片（仅本机保存，仓库只放压缩 web 版）
-docs/screenshots/mica-promo-zh.mp4
-docs/screenshots/mica-promo-en.mp4
-
-# 本地工作截图（未引用不入库；引用时按需移出并提交）
-docs/screenshots/05-onboarding-persona.png
-docs/screenshots/06-auto-sources.png
-docs/screenshots/07-collection-sources.png
-docs/screenshots/08-signal-triage.png
-docs/screenshots/09-knowledge-vault.png
-docs/screenshots/10-studio-448g-create.png
-docs/screenshots/11-studio-448g-figures.png
-docs/screenshots/12-studio-448g-ppt.png
-docs/screenshots/13-studio-448g-publish.png
-docs/screenshots/14-mcp-and-privacy.png
-docs/screenshots/15-model-routing-budget.png
-docs/screenshots/16-phone-channels.png
-docs/screenshots/17-phone-push-records.png
-docs/screenshots/18-phone-remote-ops.png
-docs/screenshots/fs1.jpg
-docs/screenshots/fs2.jpg
-docs/screenshots/wx1.jpg
-
-# ---- 内部设计/营销文档，永不入库（保留本地） ----
-/docs/Mica_设计文档.md
-/docs/Mica_V4.5_Final_Design.md
-/docs/Mica_V4.5_Final_Illustrated.html
-/docs/UI_Implementation_Guide.md
-/docs/github-launch.md
-/docs/mica_*_design.md
-/docs/modules/
-/docs/engineering/
-/docs/prototype/
-# /docs/assets/ 整体忽略，但 README 引用的横幅与构建用图标例外（目录须用 /* 才能反选）。
-/docs/assets/*
-!/docs/assets/mica-banner.png
-!/docs/assets/mica-banner-zh-CN.png
-!/docs/assets/mica.ico
-/docs/v5/
-/docs/Figure_Gallery.html
-/docs/Figure_Overview.jpg
-/docs/figure_index.json
-/docs/Today_Preview.html
-/docs/Today_Implementation_Preview.png
-/docs/手机.txt
-/20261203204317_66_1.jpg
-/docs/mica_test_report_2026-12-04.md
-
-# 冗余副本：正式横幅在 docs/assets/（已入库），screenshots 下这份是本地工作副本
-/docs/screenshots/mica-banner-zh-CN.png
 /data_bak2/
-/docs/Mica_design.md
-/docs/发起人个人画像.txt
-/.private-paths
 
-# 评测产物与个人使用数据（不入公共仓；评测脚本本体照常入库）
+# 评测产物与个人使用数据（不入任何库；评测脚本本体照常入库）
 /scripts/eval_reports/
 /real_dataset.json
 /mica_loop_latest.txt
 
-# 修改验收包（license 拍板不入库）
-/docs/Mica_改修验收包/
+# ---- 私有文档清单已迁至 /.private-paths（本地 master 跟踪、publish.sh 发布时过滤；此文件不再忽略） ----
 
 # ---- 仓库根散落个人文稿/日志/补丁快照（git add -A 兜底；应入库的根 md 已白名单放行） ----
 /*.md
@@ -124,3 +70,5 @@ docs/screenshots/wx1.jpg
 /*.txt
 /*.patch
 /mica-sleep-tuning-changes/
+/mica-v0.1.7-delta-and-patch/
+/mica_mobile_v02_delta/

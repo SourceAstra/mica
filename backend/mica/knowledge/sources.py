@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, quote, urljoin, urlspli
 
 import httpx
 
-from .budgets import BudgetExhausted, FEED_BUDGET_TABLE, reserve_feed, usage as budget_usage
+from .budgets import BudgetExhausted, usage as budget_usage
 from .discovery_limits import read_stage_limits
 from .discovery_preferences import is_profile_query_source, profile_query_sources, query_sources
 from .discovery_lineage import (
@@ -187,7 +187,8 @@ def _https_get(
     allow_url: Callable[[str], bool] | None = None,
     auth_headers: dict[str, str] | None = None,
     auth_params: dict[str, str] | None = None,
-) -> tuple[bytes, str]:
+    with_media_type: bool = False,
+) -> tuple[bytes, str] | tuple[bytes, str, str]:
     options = _COLLECTION_OPTIONS.get() or {}
     timeout_seconds = options.get("http_timeout_seconds", FETCH_SECONDS)
     deadline = time.monotonic() + deadline_seconds if deadline_seconds is not None else None
@@ -294,6 +295,8 @@ def _https_get(
                             and re.search(rb"<script\b[^>]*\s+src\s*=\s*['\"]/_labrador/pow/slow\.js['\"]", head[1], re.I)
                         ):
                             raise challenge_error
+                    if with_media_type:
+                        return bytes(buf), current, media_type
                     return bytes(buf), current
             except WorkspaceError:
                 raise
@@ -600,7 +603,7 @@ class PublicFeedAdapter:
         return self.parse(body, canonical)
 
     @staticmethod
-    def parse(body: bytes, url: str) -> list[dict[str, str | None]]:
+    def parse(body: bytes, url: str, *, allow_empty: bool = False) -> list[dict[str, str | None]]:
         cleaned_body = body.lstrip(b"\xef\xbb\xbf \t\r\n")
         low_head = cleaned_body[:120].lower()
         if low_head.startswith(b"<!doctype html") or low_head.startswith(b"<html"):
@@ -631,6 +634,9 @@ class PublicFeedAdapter:
                 if name == "link" and child.get("rel", "alternate") == "alternate":
                     link = child.get("href") or (child.text or "").strip()
             title = source_text(fields.get("title"), 500)
+            if allow_empty and "arxiv.org/api/errors" in (fields.get("id") or "").lower():
+                err_detail = fields.get("summary") or title or "查询无效"
+                raise WorkspaceError(f"arXiv 检索语法错误：{err_detail[:200]}", 422)
             if not title or not link:
                 continue
             try:
@@ -658,6 +664,8 @@ class PublicFeedAdapter:
             if len(results) == MAX_ENTRIES * 10:
                 break
         if not results:
+            if allow_empty:
+                return []
             raise WorkspaceError("feed 未提供可保存的公开 HTTPS 条目（需要标题和链接）", 422)
         return results
 
@@ -735,7 +743,7 @@ class ArxivAdapter:
                 query.append(("max_results", str(results)))
             query_url = urlunsplit(parts._replace(query=urlencode(query)))
         body, canonical = _https_get(query_url, "application/atom+xml, application/xml")
-        items = PublicFeedAdapter.parse(body, canonical)
+        items = PublicFeedAdapter.parse(body, canonical, allow_empty=True)
         for item in items:
             m = re.search(r"(\d{4}\.\d{4,5}(?:v\d+)?)", item["url"] or "")
             if m:
@@ -1160,7 +1168,6 @@ class SourceStore:
             )
             db.execute("CREATE INDEX IF NOT EXISTS paper_downloads_item ON paper_downloads(item_id)")
             open_lineage(db)
-            db.execute(FEED_BUDGET_TABLE)
             db.execute(
                 """CREATE TABLE IF NOT EXISTS supplemental_searches (
                     query_id TEXT PRIMARY KEY, query TEXT NOT NULL, domain TEXT NOT NULL,
@@ -1354,9 +1361,6 @@ class SourceStore:
                                (_json(cfg), _id(), existing["id"]))
                     existing = self._row(db, existing["id"])
                 return self._view(db, existing)
-            max_sources = read_stage_limits(db, "collection")["max_sources"]
-            if db.execute("SELECT COUNT(*) FROM feed_sources").fetchone()[0] >= max_sources:
-                raise WorkspaceError(f"知识源数量已达上限（{max_sources} 个）", 422)
             source_id = _id()
             cfg: dict[str, Any] = {"keywords": cleaned_kws} if cleaned_kws else {}
             if rules is not None:
@@ -1750,7 +1754,6 @@ class SourceStore:
                     search_budget = budget_usage(db, ts[:10], "search")
                     if search_budget["used"] >= search_budget["cap"]:
                         raise BudgetExhausted("search", search_budget["cap"])
-                reserve_feed(db, ts[:10])
             except BudgetExhausted as exc:
                 return {**base, "status": "failed", "error": str(exc)}
             db.execute("UPDATE feed_sources SET lease_token=?,lease_until=? WHERE id=?",
@@ -1947,7 +1950,6 @@ class SourceStore:
                 if scheduled:
                     return {"source": self._view(db, row), "imported_count": 0, "skipped": "outbound_revoked", "attempted": False}
                 raise WorkspaceError("外发抓取授权已撤回，已阻止发出新请求", 409)
-            reserve_feed(db, day)
             db.execute(
                 "UPDATE feed_sources SET lease_token=?,lease_until=? WHERE id=?",
                 (token, _later(COLLECTION_LEASE_SECONDS / 3600), source_id),
@@ -2082,10 +2084,13 @@ class SourceStore:
                 if status == "active"
                 else None
             )
+            # 配置修订号与运行态解耦：仅当状态流转或首次试采成功时推进 revision_id，
+            # 正常周期/手动采集不改变配置版本，避免阻断后续调优撤回。
+            next_revision_id = _id() if (status != row["status"] or (sample and failure is None)) else row["revision_id"]
             db.execute(
                 "UPDATE feed_sources SET revision_id=?,status=?,last_error=?,last_run_at=?,next_run_at=?,sampled_at=?,failures=?,lease_token=NULL,lease_until=NULL WHERE id=?",
                 (
-                    _id(),
+                    next_revision_id,
                     status,
                     failure,
                     ts,
@@ -2190,10 +2195,7 @@ class SourceStore:
         for index, source_id in enumerate(ids):
             try:
                 result = self.collect(source_id, scheduled=True, daily_slot=daily_slot)
-            except BudgetExhausted as exc:
-                if exc.kind == "feed":
-                    counts["budget_skipped"] += len(ids) - index
-                    break
+            except BudgetExhausted:
                 counts["budget_skipped"] += 1
             except WorkspaceError:
                 continue

@@ -400,15 +400,6 @@ def _normalize_domain_policy(raw: Any) -> dict[str, Any]:
         pats = []
     dedup_pats = list(dict.fromkeys(pats))[:30]
 
-    raw_w = src.get("audit_weights") if isinstance(src.get("audit_weights"), dict) else {}
-    default_w = DEFAULT_DOMAIN_POLICY["audit_weights"]
-    weights = {
-        k: _clamp_num(raw_w.get(k), 0, 100, default_w[k], as_int=True)
-        for k in ("accuracy", "rigor", "depth", "clarity")
-    }
-    if sum(weights.values()) <= 0:
-        weights = dict(default_w)
-
     default_docs = {d["id"]: dict(d) for d in DEFAULT_DOMAIN_POLICY["doc_types"]}
     raw_docs = src.get("doc_types")
     merged_docs: list[dict[str, str]] = []
@@ -438,7 +429,7 @@ def _normalize_domain_policy(raw: Any) -> dict[str, Any]:
         "broad_source_patterns": dedup_pats,
         "min_relevance": _clamp_num(src.get("min_relevance"), 0.0, 5.0, 3.0),
         "min_depth": _clamp_num(src.get("min_depth"), 1, 4, 2, as_int=True),
-        "dedup_threshold": _clamp_num(src.get("dedup_threshold"), 0.5, 0.98, 0.78),
+        "dedup_threshold": DEFAULT_DOMAIN_POLICY["dedup_threshold"],  # 内部常量，不对外配置
         "drop_routine_signals": (
             src["drop_routine_signals"]
             if isinstance(src.get("drop_routine_signals"), bool)
@@ -446,7 +437,7 @@ def _normalize_domain_policy(raw: Any) -> dict[str, Any]:
         ),
         "academic_engine": acad,
         "audit_pass_score": _clamp_num(src.get("audit_pass_score"), 5.0, 9.8, 8.0),
-        "audit_weights": weights,
+        "audit_weights": dict(DEFAULT_DOMAIN_POLICY["audit_weights"]),  # 内部常量，不对外配置
         "doc_types": merged_docs,
     }
 
@@ -670,6 +661,42 @@ def estimate_text_tokens(text: str) -> int:
     return max(1, int(non_ascii * 1.25 + (len(text) - non_ascii) * 0.3) + 1)
 
 
+def estimate_payload_tokens(payload: dict[str, Any]) -> int:
+    """发送前复验的输入估算：整个请求 payload 序列化后按文本估，另加固定封装开销。"""
+    return estimate_text_tokens(_json(payload)) + 64
+
+
+def input_budget_for(chosen: dict[str, Any], requested_input: int, request_max_tokens: int) -> int:
+    """候选模型声明了上下文窗口时按「窗口−输出余量」收紧预算；输出余量封顶为窗口一半。"""
+    window = int(chosen.get("context_window") or 0)
+    if window <= 0:
+        return requested_input
+    return min(requested_input, window - min(int(request_max_tokens or 0), window // 2))
+
+
+def pack_units(
+    units: list[Any], *, fixed_tokens: int, input_budget: int, output_budget: int,
+    est_out: int, measure: Callable[[Any, list[Any]], int], max_units: int = 0,
+) -> list[list[Any]]:
+    """双预算装箱：输入按逐条实测累加、输出按 est_out 从 64 起算；单条装不下也独立成片。"""
+    shards: list[list[Any]] = []
+    batch: list[Any] = []
+    used_in, used_out = fixed_tokens, 64
+    for unit in units:
+        cost = measure(unit, batch)
+        if batch and (used_in + cost > input_budget or used_out + est_out > output_budget
+                      or (max_units and len(batch) >= max_units)):
+            shards.append(batch)
+            batch, used_in, used_out = [], fixed_tokens, 64
+            cost = measure(unit, batch)  # 换新批后按空批重测：批内开销（如逐域口径）消失
+        batch.append(unit)
+        used_in += cost
+        used_out += est_out
+    if batch:
+        shards.append(batch)
+    return shards
+
+
 class SettingsStore:
     # 应用模型路由：每个应用可绑定一组有序模型池与独立推理/装箱参数；未配置的应用沿用全局默认模型。
     MODEL_APPS = {
@@ -741,28 +768,6 @@ class SettingsStore:
     }
 
     estimate_text_tokens = staticmethod(estimate_text_tokens)
-
-    @classmethod
-    def _estimate_payload_tokens(cls, payload: dict[str, Any]) -> int:
-        total = 24
-        if isinstance(payload.get("system"), str):
-            total += cls.estimate_text_tokens(payload["system"])
-        for msg in payload.get("messages") or []:
-            if isinstance(msg, dict):
-                total += 12 + cls.estimate_text_tokens(str(msg.get("content") or ""))
-        return total
-
-    @staticmethod
-    def _sleep_candidate_input_budget(chosen: dict[str, Any], requested_budget: int, max_output: int) -> int:
-        budget = max(256, int(requested_budget))
-        model_cap = int(chosen.get("max_input_tokens") or 0)
-        if model_cap > 0:
-            budget = min(budget, model_cap)
-        ctx_window = int(chosen.get("context_window") or 0)
-        if ctx_window > 0:
-            headroom = min(max(0, int(max_output)), max(256, ctx_window // 2))
-            budget = min(budget, max(512, ctx_window - headroom))
-        return budget
 
     @classmethod
     def _normalize_app_configs(
@@ -883,7 +888,6 @@ class SettingsStore:
                     PRIMARY KEY (day, kind)
                 )"""
             )
-            db.execute(budgets.FEED_BUDGET_TABLE)
             db.execute(model_usage.SCHEMA)
             model_usage.ensure_app_dimension(db)
             db.execute(
@@ -1313,12 +1317,11 @@ class SettingsStore:
                 "timeout_seconds": max(5, min(int(item.get("timeout_seconds") or 300), 600)),
                 "enabled": bool(item.get("enabled", True)),
             }
-            for opt_key in ("max_input_tokens", "context_window"):
-                if item.get(opt_key) not in (None, "", 0):
-                    try:
-                        entry_dict[opt_key] = max(2000, min(int(item[opt_key]), 2_000_000))
-                    except (TypeError, ValueError):
-                        pass
+            if item.get("context_window") not in (None, "", 0):
+                try:
+                    entry_dict["context_window"] = max(2000, min(int(item["context_window"]), 2_000_000))
+                except (TypeError, ValueError):
+                    pass
             if user_agent:
                 entry_dict["user_agent"] = user_agent
             if custom_pricing is not None:
@@ -2036,6 +2039,27 @@ class SettingsStore:
             eligible = pinned + (self._app_pool(pool, app, others) or others)
         return eligible, policy, app_cfg
 
+    def _fit_candidate(
+        self, chosen: dict[str, Any], key: str, *, system: str, messages: list[dict[str, str]],
+        requested_input: int, prepare_messages: Callable[[int], tuple[list[dict[str, str]], Any]] | None = None,
+    ) -> tuple[list[dict[str, str]], Any, int, int]:
+        """预算层（睡梦与筛选共用）：按候选模型容量定输入预算、按需重装并复验；返回（消息、重装上下文、估算输入、生效预算）。"""
+        effective_input = input_budget_for(chosen, requested_input, chosen["request_max_tokens"])
+        attempt_messages, batch_ctx = messages, None
+        if prepare_messages is not None:
+            attempt_messages, batch_ctx = prepare_messages(effective_input)
+            if not attempt_messages:
+                raise WorkspaceError("当前候选容量不足以装入最小批次", 422)
+        self._prepare_chat_request(
+            base_url=chosen["base_url"], protocol=chosen["protocol"], model_id=chosen["model_id"],
+            api_key=key, system=system, messages=attempt_messages,
+            max_tokens=chosen["request_max_tokens"], reasoning_fields=chosen["reasoning_fields"],
+        )
+        est_in = estimate_payload_tokens({"messages": [{"content": system}, *attempt_messages]})
+        if est_in > effective_input:
+            raise WorkspaceError(f"估算输入 {est_in} Token 超过候选模型预算 {effective_input}", 422)
+        return attempt_messages, batch_ctx, est_in, effective_input
+
     def invoke_bounded_review(
         self,
         *,
@@ -2068,22 +2092,13 @@ class SettingsStore:
                 last_error = WorkspaceError(f"模型 {chosen['uid']} 缺少可用 API Key", 409)
                 continue
             max_tokens = chosen["request_max_tokens"]
-            effective_input = self._sleep_candidate_input_budget(chosen, requested_input, max_tokens)
-            batch_ctx = None
-            attempt_messages = messages
-            if prepare_messages is not None:
-                attempt_messages, batch_ctx = prepare_messages(effective_input)
-                if not attempt_messages:
-                    last_error = WorkspaceError("当前候选容量不足以装入最小复盘批次", 422)
-                    continue
-            _, _, _, payload = self._prepare_chat_request(
-                base_url=chosen["base_url"], protocol=chosen["protocol"],
-                model_id=chosen["model_id"], api_key=key, system=system, messages=attempt_messages,
-                max_tokens=max_tokens, reasoning_fields=chosen["reasoning_fields"],
-            )
-            est_in = self._estimate_payload_tokens(payload)
-            if est_in > effective_input:
-                last_error = WorkspaceError(f"睡梦复盘估算输入 {est_in} Token 超过预算 {effective_input}", 422)
+            try:
+                attempt_messages, batch_ctx, est_in, effective_input = self._fit_candidate(
+                    chosen, key, system=system, messages=messages, requested_input=requested_input,
+                    prepare_messages=prepare_messages,
+                )
+            except WorkspaceError as exc:
+                last_error = exc
                 continue
             if deadline is not None:
                 rem = deadline - time.monotonic()
@@ -2174,6 +2189,7 @@ class SettingsStore:
         strict_model: bool = False,
         validate_reply: Callable[[str], Any] | None = None,
         require_pool: bool = False,
+        max_input_tokens: int = 0,
     ) -> dict[str, Any]:
         candidates, policy, app_cfg = self._resolve_pool_candidates(
             model_uid=model_uid,
@@ -2201,10 +2217,18 @@ class SettingsStore:
                     continue
                 check_cancelled()
                 est_chars = len(system) + sum(len(m.get("content", "")) for m in messages)
+                est_in = estimate_payload_tokens({"system": system, "messages": messages})
+                if max_input_tokens:
+                    # 调用方给了输入预算才复验：超过候选模型容量的请求不发，交给下一候选或调用方拆条重试
+                    try:
+                        _, _, est_in, _ = self._fit_candidate(
+                            chosen, key, system=system, messages=messages, requested_input=max_input_tokens,
+                        )
+                    except WorkspaceError as exc:
+                        last_error = str(exc)
+                        continue
                 try:
-                    self.consume_budget(
-                        "model", 1, model=chosen, estimated_input_tokens=max(1, est_chars // 4),
-                    )
+                    self.consume_budget("model", 1, model=chosen, estimated_input_tokens=est_in)
                 except WorkspaceError as exc:
                     if getattr(exc, "status", 0) == 409 and index < len(candidates) - 1:
                         last_error = str(exc)
@@ -2315,7 +2339,8 @@ class SettingsStore:
                 est_chars = len(system) + sum(len(m.get("content", "")) for m in messages)
                 try:
                     self.consume_budget(
-                        "model", 1, model=chosen, estimated_input_tokens=max(1, est_chars // 4),
+                        "model", 1, model=chosen,
+                        estimated_input_tokens=estimate_payload_tokens({"system": system, "messages": messages}),
                     )
                 except WorkspaceError as exc:
                     if getattr(exc, "status", 0) == 409 and index < len(candidates) - 1:
@@ -2818,6 +2843,15 @@ class SettingsStore:
                 if isinstance(value, str) and value.strip():
                     merged_prompts[key] = value.strip()[:4000]
         overrides = raw.get("overrides")
+        raw_term_revs = raw.get("exclude_term_revisions")
+        term_revs = (
+            {
+                str(dk): {str(tw): str(rv) for tw, rv in rev_map.items() if str(tw).strip() and str(rv).strip()}
+                for dk, rev_map in raw_term_revs.items()
+                if isinstance(rev_map, dict)
+            }
+            if isinstance(raw_term_revs, dict) else {}
+        )
         return {
             "key": "domain_prompts",
             "value": {
@@ -2830,6 +2864,7 @@ class SettingsStore:
                 "policy": _normalize_domain_policy(raw.get("policy")),
             },
             "overrides": overrides if isinstance(overrides, dict) else {},
+            "exclude_term_revisions": term_revs,
             "revision_id": row["revision_id"] if row else "",
             "updated_at": row["updated_at"] if row else _now(),
         }
@@ -2889,25 +2924,48 @@ class SettingsStore:
                 raise WorkspaceError("领域策略已在其他窗口修改，请重新加载", 409)
             shared = record["value"]
             overrides = dict(record["overrides"])
+            term_revs = {dk: dict(rmap) for dk, rmap in (record.get("exclude_term_revisions") or {}).items()}
+            new_rev = _id()
+            now_iso = _now()
+
+            def _sync_term_revs(dk: str, prev_words: list[Any], next_words: list[Any]) -> None:
+                prev_low = {str(w).strip().casefold() for w in (prev_words or []) if str(w).strip()}
+                next_low = {str(w).strip().casefold() for w in (next_words or []) if str(w).strip()}
+                dmap = {w: r for w, r in (term_revs.get(dk) or {}).items() if w in next_low}
+                for w in next_low - prev_low:
+                    dmap[w] = new_rev
+                if dmap:
+                    term_revs[dk] = dmap
+                else:
+                    term_revs.pop(dk, None)
+
             if key:
-                effective = self._patch_domain_prompts(policy_for(record, domain), body, shared)
+                prev_eff = policy_for(record, domain)
+                effective = self._patch_domain_prompts(prev_eff, body, shared)
                 difference = policy_difference(shared, effective)
                 if difference:
                     overrides[key] = difference
                 else:
                     overrides.pop(key, None)
+                _sync_term_revs(key, prev_eff.get("exclude_keywords") or [], effective.get("exclude_keywords") or [])
             else:
+                prev_shared_exc = list(shared.get("exclude_keywords") or [])
+                tracked_domains = set(overrides) | (set(term_revs) - {""})
+                prev_by_dk = {dk: list(policy_for(record, dk).get("exclude_keywords") or []) for dk in tracked_domains}
                 shared = self._patch_domain_prompts(shared, body, DEFAULT_DOMAIN_PROMPTS)
-            new_rev = _id()
-            now_iso = _now()
+                _sync_term_revs("", prev_shared_exc, shared.get("exclude_keywords") or [])
+                next_rec = {"value": shared, "overrides": overrides}
+                for dk in tracked_domains:
+                    _sync_term_revs(dk, prev_by_dk[dk], policy_for(next_rec, dk).get("exclude_keywords") or [])
             conn.execute(
                 "INSERT OR REPLACE INTO workspace_settings VALUES ('domain_prompts',?,?,?)",
-                (_json({**shared, "version": 2, "overrides": overrides}), new_rev, now_iso),
+                (_json({**shared, "version": 2, "overrides": overrides, "exclude_term_revisions": term_revs}), new_rev, now_iso),
             )
             return {
                 "key": "domain_prompts",
                 "value": shared,
                 "overrides": overrides,
+                "exclude_term_revisions": term_revs,
                 "revision_id": new_rev,
                 "updated_at": now_iso,
             }

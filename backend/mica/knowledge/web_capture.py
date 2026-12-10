@@ -16,7 +16,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from . import runlog
 from .cancellation import check_cancelled
@@ -38,11 +38,13 @@ _WIN_KERNELS = (
     ("LOCALAPPDATA", "Google/Chrome/Application/chrome.exe"),
     ("PROGRAMFILES", "Google/Chrome/Application/chrome.exe"),
 )
-_DENIED_DOM = r"""((document.getElementById("cf-error-details") || /cloudflare/i.test(document.title))
-  && /\byou\s+have\s+been\s+blocked\b/i.test(document.querySelector("h1")?.textContent || ""))"""
+_DENIED_DOM = r"""(((document.getElementById("cf-error-details") || /cloudflare/i.test(document.title))
+  && /\byou\s+have\s+been\s+blocked\b/i.test(document.querySelector("h1")?.textContent || ""))
+  || location.href.includes("wappoc_appmsgcaptcha")
+  || (location.hostname === "mp.weixin.qq.com" && /环境异常|去验证/.test(document.body?.innerText || "")))"""
 _PROBE = ("location.href + '|' + document.readyState + '|' + document.getElementsByTagName('*').length + '|' + "
           f"({_DENIED_DOM} ? {json.dumps(_DENIED)} : document.title)")
-_CHALLENGE = re.compile(r"just a moment|attention required|安全验证|人机验证|访问验证", re.I)
+_CHALLENGE = re.compile(r"just a moment|attention required|安全验证|人机验证|访问验证|环境异常|去验证|wappoc_appmsgcaptcha", re.I)
 _READABILITY: str | None = None
 _EXTRACT = r"""(function (module) {
 if (__DENIED_DOM__) return JSON.stringify({accessDenied: true});
@@ -123,6 +125,78 @@ _HEAD = re.compile(r"<head\b[^>]*>", re.I)
 class Page:
     text: str  # 送给 AI 伴读与检索的全文
     html: str = ""  # 原件：渲染后的网页快照；没有快照时为空
+    url: str = ""  # 捕获页最终 URL；用于交接边界核对，防止错存他文
+    opened_url: str = ""  # 本次抓取实际发起的起始 URL
+    resolved_url: str = ""  # 本次抓取经服务端/首次加载跳转实际落地的 URL
+
+
+_VISIBLE_OPENED_URL = ""
+_BASE_HREF_RE = re.compile(r'<base\b[^>]*\bhref=["\'](https?://[^"\']+)["\']', re.I)
+_ARXIV_ID_RE = re.compile(r"^/(?:abs|pdf|html)/([^/?#]+?)(?:\.pdf)?$", re.I)
+_LOCALE_SEG_RE = re.compile(r"^[a-z]{2}(?:-[a-z]{2})?$", re.I)
+
+
+def visible_opened_url() -> str:
+    with _LOCK:
+        return _VISIBLE_OPENED_URL
+
+
+def captured_page_url(page: Page) -> str:
+    if page.url and page.url.strip().startswith(("http://", "https://")):
+        return page.url.strip()
+    if page.html:
+        m = _BASE_HREF_RE.search(page.html[:4096])
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
+def _norm_host(host: str) -> str:
+    h = (host or "").strip().lower().rstrip(".")
+    for prefix in ("www.", "m.", "mobile."):
+        if h.startswith(prefix) and len(h) > len(prefix):
+            h = h[len(prefix):]
+    return h
+
+
+def _norm_path(path: str) -> str:
+    p = unquote(path or "").strip()
+    if p.lower().endswith("/index.html"):
+        p = p[:-11]
+    p = p.rstrip("/")
+    return p.lower()
+
+
+def same_article_url(expected: str, actual: str) -> bool:
+    """核对捕获页最终 URL 是否属于目标文章（允许合法跳转，拒绝跨文章错存）。"""
+    e, a = urlsplit((expected or "").strip()), urlsplit((actual or "").strip())
+    if not e.hostname or not a.hostname:
+        return False
+    eh, ah = _norm_host(e.hostname), _norm_host(a.hostname)
+    ep, ap = _norm_path(e.path), _norm_path(a.path)
+    # arXiv /abs <-> /html <-> /pdf（含 ar5iv）同论文 ID 允许互通
+    if eh in ("arxiv.org", "ar5iv.labs.arxiv.org") and ah in ("arxiv.org", "ar5iv.labs.arxiv.org"):
+        em, am = _ARXIV_ID_RE.match(ep), _ARXIV_ID_RE.match(ap)
+        if em and am:
+            return em.group(1).split("v")[0] == am.group(1).split("v")[0]
+    if eh != ah:
+        return False
+    # 若同路径依赖查询参数区分文章身份（如 ?id= / ?v= / ?mid=），参数值不同则拒绝
+    e_q = {k.lower(): v for k, v in parse_qsl(e.query, keep_blank_values=False)}
+    a_q = {k.lower(): v for k, v in parse_qsl(a.query, keep_blank_values=False)}
+    for id_key in ("id", "v", "p", "mid", "sn", "article_id", "doc_id", "page_id"):
+        if id_key in e_q and id_key in a_q and e_q[id_key] != a_q[id_key]:
+            return False
+    if ep == ap:
+        return True
+    # 允许仅多/少一级语言前缀（如 /en/... 或 /zh-cn/...），其余路径段必须完全一致
+    e_segs = [s for s in ep.split("/") if s]
+    a_segs = [s for s in ap.split("/") if s]
+    if e_segs and _LOCALE_SEG_RE.fullmatch(e_segs[0]) and e_segs[1:] == a_segs:
+        return True
+    if a_segs and _LOCALE_SEG_RE.fullmatch(a_segs[0]) and a_segs[1:] == e_segs:
+        return True
+    return False
 
 
 def _find_kernel() -> str:
@@ -461,9 +535,12 @@ def _snapshot_html(cdp: _Cdp, session: str, deadline: float) -> str:
     return str(result.get("value") or "")
 
 
-def _extract(cdp: _Cdp, session: str, title: str, deadline: float) -> Page:
+def _extract(
+    cdp: _Cdp, session: str, title: str, deadline: float,
+    *, final_url: str = "", opened_url: str = "", resolved_url: str = "",
+) -> Page:
     text = _extract_text(cdp, session, title, deadline)
-    return Page(text, _snapshot_html(cdp, session, deadline))
+    return Page(text, _snapshot_html(cdp, session, deadline), final_url, opened_url, resolved_url)
 
 
 def _http_text(url: str, title: str, deadline: float) -> Page:
@@ -472,7 +549,7 @@ def _http_text(url: str, title: str, deadline: float) -> Page:
         return Page("")
     html = body.decode("utf-8", errors="replace")
     original = _SCRIPT.sub("", _HEAD.sub(lambda match: match[0] + f'<base href="{final_url}">', html, count=1))
-    return Page(candidate_article_text(html, title, url, final_url), original)
+    return Page(candidate_article_text(html, title, url, final_url), original, final_url, url, final_url)
 
 
 def _browser_text(url: str, title: str, deadline: float) -> Page:
@@ -501,7 +578,7 @@ def _browser_text(url: str, title: str, deadline: float) -> Page:
                     raise
                 time.sleep(1)
         cdp.call("Runtime.evaluate", {"expression": _LAZY, "awaitPromise": True}, session=session, timeout=15)  # 滚到底触发懒加载
-        return Page(text, _snapshot_html(cdp, session, deadline))
+        return Page(text, _snapshot_html(cdp, session, deadline), final, url, final)
     finally:
         _HEADLESS.arm()
         if cdp is not None:
@@ -559,8 +636,11 @@ def _page(cdp: _Cdp) -> dict[str, Any]:
 
 def open_visible(url: str) -> None:
     """人工档：以纯净正常窗口打开原文，避免验证期间暴露 CDP 注入；取回时再按需附着。"""
+    global _VISIBLE_OPENED_URL
+    target = public_url(url)
     with _LOCK:
-        _WINDOW.launch(head=False, url=public_url(url))
+        _VISIBLE_OPENED_URL = target
+        _WINDOW.launch(head=False, url=target)
 
 
 def _wait_ready(cdp: _Cdp, session: str, timeout: float) -> None:
@@ -581,28 +661,60 @@ def _wait_ready(cdp: _Cdp, session: str, timeout: float) -> None:
 
 
 def capture_visible() -> Page:
+    global _VISIBLE_OPENED_URL
     with _LOCK:
         browser = _WINDOW
         if not browser.visible or browser.cdp is None or browser.cdp.closed:
+            _VISIBLE_OPENED_URL = ""
             browser.stop()
             raise WorkspaceError("内嵌浏览器窗口已关闭，请重新打开", 409)
-        session = browser.cdp.call("Target.attachToTarget", {"targetId": _page(browser.cdp)["targetId"], "flatten": True})["sessionId"]
+        target_info = _page(browser.cdp)
+        session = browser.cdp.call("Target.attachToTarget", {"targetId": target_info["targetId"], "flatten": True})["sessionId"]
         try:
             _wait_ready(browser.cdp, session, 8)
             if browser.cdp.call("Runtime.evaluate", {"expression": f"Boolean({_DENIED_DOM})", "returnByValue": True},
                                 session=session, timeout=5)["result"].get("value"):
                 browser.cdp.call("Page.reload", {}, session=session)
                 _wait_ready(browser.cdp, session, 8)
-            page = _extract(browser.cdp, session, "", time.monotonic() + 20)
+            live_href = ""
+            try:
+                val = browser.cdp.call("Runtime.evaluate", {"expression": "location.href", "returnByValue": True},
+                                       session=session, timeout=5)["result"].get("value")
+                if isinstance(val, str) and val.startswith(("http://", "https://")):
+                    live_href = val
+            except WorkspaceError:
+                pass
+            if not live_href and isinstance(target_info.get("url"), str) and target_info["url"].startswith(("http://", "https://")):
+                live_href = target_info["url"]
+            resolved_url = ""
+            with suppress(WorkspaceError):
+                hist = browser.cdp.call("Page.getNavigationHistory", {}, session=session, timeout=5)
+                for entry in hist.get("entries") or ():
+                    u = str(entry.get("url") or "").strip()
+                    if u.startswith(("http://", "https://")):
+                        resolved_url = u
+                        break
+            if _VISIBLE_OPENED_URL and live_href and not (
+                same_article_url(_VISIBLE_OPENED_URL, live_href)
+                or (resolved_url and same_article_url(resolved_url, live_href))
+            ):
+                raise WorkspaceError("浏览器当前页面与本次打开的文章地址不匹配，未保存", 409)
+            page = _extract(
+                browser.cdp, session, "", time.monotonic() + 20,
+                final_url=live_href, opened_url=_VISIBLE_OPENED_URL, resolved_url=resolved_url,
+            )
         except Exception as exc:
             runlog.log("WEB_CAPTURE", "visible", "fail", error=str(exc)[:160])
             browser.cdp.forget(session)  # 提取失败保留窗口（可能还停在登录页），按钮可再点一次
             raise
+        _VISIBLE_OPENED_URL = ""
         browser.stop()
     runlog.log("WEB_CAPTURE", "visible", "ok", chars=len(page.text), snapshot=len(page.html))
     return page
 
 
 def shutdown() -> None:
+    global _VISIBLE_OPENED_URL
+    _VISIBLE_OPENED_URL = ""
     _HEADLESS.stop()
     _WINDOW.stop()

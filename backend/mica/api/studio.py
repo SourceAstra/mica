@@ -816,6 +816,14 @@ async def import_draft(request: Request) -> JSONResponse:
         form = await _upload_form(request)
         try:
             upload = form.get("file")
+            raw_rev = form.get("revision_id")
+            expected_rev = (
+                raw_rev.strip()
+                if isinstance(raw_rev, str)
+                else (request.query_params.get("revision_id") or "").strip()
+            )
+            if not expected_rev:
+                raise WorkspaceError("导入草稿须携带当前编辑版本 revision_id", 422)
             if not isinstance(upload, UploadFile) or not upload.filename:
                 raise WorkspaceError("请选择 Markdown 或文本草稿文件", 400)
             suffix = Path(upload.filename.replace("\\", "/")).suffix.lower()
@@ -838,7 +846,7 @@ async def import_draft(request: Request) -> JSONResponse:
         out = doc["output"]
         return _ws(request).update_output(
             output_id,
-            revision_id=out["revision_id"],
+            revision_id=expected_rev,
             title=out["title"],
             body=text,
         )

@@ -68,6 +68,27 @@ class ChannelStore:
                     created_at TEXT NOT NULL
                 )"""
             )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS mobile_inbox_items (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL DEFAULT 'link',
+                    url TEXT NOT NULL DEFAULT '',
+                    raw_url TEXT NOT NULL DEFAULT '',
+                    title_hint TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL DEFAULT '',
+                    channel_id TEXT NOT NULL,
+                    fail_reason TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )"""
+            )
+            cols = {r[1] for r in db.execute("PRAGMA table_info(mobile_inbox_items)").fetchall()}
+            if "original_hash" not in cols:
+                db.execute("ALTER TABLE mobile_inbox_items ADD COLUMN original_hash TEXT NOT NULL DEFAULT ''")
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS mobile_inbox_url_uniq ON mobile_inbox_items(url) WHERE kind='link' AND url<>''"
+            )
         self.migrate_legacy_feishu()
 
     def migrate_legacy_feishu(self) -> None:
@@ -389,3 +410,96 @@ class ChannelStore:
                 (cap,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def upsert_mobile_inbox_link(
+        self,
+        *,
+        url: str,
+        raw_url: str,
+        title_hint: str = "",
+        note: str = "",
+        channel_id: str = "feishu",
+        fail_reason: str = "",
+    ) -> dict[str, Any]:
+        ts = _now()
+        clean_note = note.strip()[:2000]
+        clean_title = title_hint.strip()[:300]
+        with self.workspace.connection(write=True) as db:
+            row = db.execute(
+                "SELECT * FROM mobile_inbox_items WHERE kind='link' AND url=?",
+                (url,),
+            ).fetchone()
+            if row is not None:
+                existing_note = str(row["content"] or "").strip()
+                merged_note = (
+                    existing_note
+                    if not clean_note or clean_note in existing_note
+                    else (f"{existing_note}\n{clean_note}".strip() if existing_note else clean_note)
+                )[:2000]
+                next_title = clean_title or str(row["title_hint"] or "")
+                db.execute(
+                    """UPDATE mobile_inbox_items
+                       SET raw_url=?, title_hint=?, content=?, channel_id=?, fail_reason=?, status='pending', updated_at=?
+                       WHERE id=?""",
+                    (raw_url or row["raw_url"], next_title, merged_note, channel_id, fail_reason or row["fail_reason"], ts, row["id"]),
+                )
+                return dict(db.execute("SELECT * FROM mobile_inbox_items WHERE id=?", (row["id"],)).fetchone())
+            item_id = _id()
+            db.execute(
+                "INSERT INTO mobile_inbox_items(id,kind,url,raw_url,title_hint,content,channel_id,fail_reason,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (item_id, "link", url, raw_url, clean_title, clean_note, channel_id, fail_reason, "pending", ts, ts),
+            )
+            return dict(db.execute("SELECT * FROM mobile_inbox_items WHERE id=?", (item_id,)).fetchone())
+
+    def add_mobile_inbox_text(
+        self,
+        *,
+        content: str,
+        title_hint: str = "",
+        channel_id: str = "feishu",
+    ) -> dict[str, Any]:
+        ts = _now()
+        body = content.strip()[:8000]
+        first_line = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
+        title = (title_hint.strip() or first_line[:60] or "手机随手记")[:300]
+        item_id = _id()
+        with self.workspace.connection(write=True) as db:
+            db.execute(
+                "INSERT INTO mobile_inbox_items(id,kind,url,raw_url,title_hint,content,channel_id,fail_reason,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (item_id, "text", "", "", title, body, channel_id, "plain_text_capture", "pending", ts, ts),
+            )
+            return dict(db.execute("SELECT * FROM mobile_inbox_items WHERE id=?", (item_id,)).fetchone())
+
+    def get_mobile_inbox_item(self, item_id: str) -> dict[str, Any] | None:
+        with self.workspace.connection() as db:
+            row = db.execute("SELECT * FROM mobile_inbox_items WHERE id=?", (item_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def save_mobile_inbox_capture(
+        self, item_id: str, *, title: str, content: str, resolved_url: str = "", original_hash: str = "",
+    ) -> dict[str, Any] | None:
+        clean_body = content.strip()[:12000]
+        with self.workspace.connection(write=True) as db:
+            row = db.execute("SELECT * FROM mobile_inbox_items WHERE id=?", (item_id,)).fetchone()
+            if row is None:
+                return None
+            note = str(row["content"] or "").strip() if row["status"] == "pending" else ""
+            body = f"[手机附言] {note}\n\n{clean_body}"[:12000] if note and not note.startswith("[手机附言]") and note not in clean_body else clean_body
+            db.execute(
+                "UPDATE mobile_inbox_items SET raw_url=?, title_hint=?, content=?, original_hash=?, status='captured', updated_at=? WHERE id=?",
+                (resolved_url.strip() or row["raw_url"] or row["url"], title.strip()[:300] or row["title_hint"], body, original_hash, _now(), item_id),
+            )
+            return dict(db.execute("SELECT * FROM mobile_inbox_items WHERE id=?", (item_id,)).fetchone())
+
+    def update_mobile_inbox_status(self, item_id: str, status: str) -> bool:
+        with self.workspace.connection(write=True) as db:
+            cur = db.execute(
+                "UPDATE mobile_inbox_items SET status=?, updated_at=? WHERE id=?",
+                (status, _now(), item_id),
+            )
+        return cur.rowcount == 1
+
+    def delete_mobile_inbox_item(self, item_id: str) -> bool:
+        with self.workspace.connection(write=True) as db:
+            cur = db.execute("DELETE FROM mobile_inbox_items WHERE id=?", (item_id,))
+        return cur.rowcount == 1

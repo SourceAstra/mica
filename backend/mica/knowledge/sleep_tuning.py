@@ -21,7 +21,7 @@ from mica.knowledge.query_codec import (
     rewrite_query,
     validate_query,
 )
-from mica.knowledge.settings import ReviewAttemptBudget, SettingsStore, estimate_text_tokens
+from mica.knowledge.settings import ReviewAttemptBudget, SettingsStore, estimate_text_tokens, pack_units
 from mica.knowledge.sleep_review import SleepReview
 from mica.knowledge.source_recommendations import parse_json_block
 from mica.knowledge.taste import extract_concepts
@@ -453,12 +453,33 @@ class SleepTuningService:
         work_sources: dict[str, set[str]],
         source_stats: dict[str, dict[str, Any]],
     ) -> dict[str, Any]:
-        public_signals = UsageStore.public_article_signals(db, cutoff, now_iso)
+        # 将「近 7/14 天找新噪声」与「保护仍有效且未改评的高价值文章」拆开：
+        # 负评严格限定在 [cutoff, now_iso] 窗口内，而正向保护集保留全部当前有效（未撤回、未改评）的 high_value/useful 评价。
+        public_signals = UsageStore.public_article_signals(db, "", now_iso)
         pos_by_domain: dict[str, list[dict[str, Any]]] = {}
         irr_by_domain: dict[str, list[dict[str, Any]]] = {}
         shallow_by_domain: dict[str, list[dict[str, Any]]] = {}
         pos_by_source: dict[str, list[dict[str, Any]]] = {}
         neg_by_source: dict[str, list[dict[str, Any]]] = {}
+
+        # 为窗口外仍有效的正向评价补齐历史候选记录（仅查缺失的 target_id）
+        uniq_cids = list(dict.fromkeys(
+            tid for sig in public_signals.values()
+            if canonical_verdict(sig.get("verdict") or sig.get("rating"), sig.get("reason") or "") in ("high_value", "useful")
+            and (tid := str((sig.get("evidence") or {}).get("candidate_id") or sig.get("target_id") or ""))
+            and tid not in cand_by_id
+        ))
+        hist_cand_by_id: dict[str, dict[str, Any]] = {}
+        if uniq_cids:
+            qmarks = ",".join("?" * len(uniq_cids))
+            for r in db.execute(f"SELECT id, source_id, title, url, excerpt FROM feed_candidates WHERE id IN ({qmarks})", uniq_cids).fetchall():
+                sid_c = r["source_id"] or ""
+                hist_cand_by_id[r["id"]] = {
+                    "id": r["id"], "source_id": sid_c, "title": r["title"] or "", "url": r["url"] or "",
+                    "excerpt": (r["excerpt"] or "")[:400],
+                    "domain": (sources_by_id.get(sid_c) or {}).get("domain", ""),
+                    "work_key": _canonical_work_key(r["title"] or "", r["url"] or "", r["id"]),
+                }
 
         gold_total = 0
         seen_domain_works: set[tuple[str, str]] = set()
@@ -476,9 +497,12 @@ class SleepTuningService:
             verdict = canonical_verdict(sig.get("verdict") or sig.get("rating"), sig.get("reason") or "")
             if verdict not in ("high_value", "useful", "irrelevant", "too_shallow"):
                 continue
+            in_window = (not at_val) or (at_val >= cutoff)
+            if verdict in ("irrelevant", "too_shallow") and not in_window:
+                continue
             ev = sig.get("evidence") if isinstance(sig.get("evidence"), dict) else {}
             target_id = str(ev.get("candidate_id") or sig.get("target_id") or "")
-            cand = cand_by_id.get(target_id)
+            cand = cand_by_id.get(target_id) or hist_cand_by_id.get(target_id)
             title = (cand["title"] if cand else "") or str(ev.get("title") or "")
             excerpt = (cand["excerpt"] if cand else "") or str(ev.get("excerpt") or "")[:400]
             dom = (cand["domain"] if cand else "") or str(sig.get("domain") or ev.get("domain") or "")
@@ -519,10 +543,11 @@ class SleepTuningService:
             sample = {
                 "id": str(sig.get("feedback_id") or target_id or akey),
                 "article_key": akey, "work_key": work_key, "domain": dom, "domain_key": dk,
-                "source_id": sid, "verdict": verdict,
+                "source_id": sid, "verdict": verdict, "in_window": in_window,
                 "title": title, "excerpt": excerpt, "visibility": "public_source", "at": at_val,
             }
-            gold_total += 1
+            if in_window:
+                gold_total += 1
             if verdict in ("high_value", "useful"):
                 pos_by_domain.setdefault(dk, []).append(sample)
             else:
@@ -538,7 +563,8 @@ class SleepTuningService:
                 for sid in sorted(work_sources.get(sample["work_key"], ())):
                     if sources_by_id[sid]["domain_key"] == dk:
                         pos_by_source.setdefault(sid, []).append({**sample, "source_id": sid})
-                        source_stats[sid]["pos"] += 1
+                        if sample.get("in_window", True):
+                            source_stats[sid]["pos"] += 1
 
         return {
             "pos_by_domain": pos_by_domain, "irr_by_domain": irr_by_domain,
@@ -867,27 +893,6 @@ class SleepTuningService:
             u[longest] = u[longest][: max(0, len(u[longest]) - max(1, len(u[longest]) // 3))]
         return u
 
-    def _pack_units(
-        self, units: list[dict[str, Any]], *, fixed_in_tokens: int, max_input_tokens: int, max_output_tokens: int, est_out_per_unit: int,
-    ) -> list[list[dict[str, Any]]]:
-        batches: list[list[dict[str, Any]]] = []
-        cur: list[dict[str, Any]] = []
-        cur_in, cur_out = fixed_in_tokens, 64
-        output_budget = max_output_tokens or SettingsStore.DEFAULT_APP_CONFIGS["sleep"]["max_output_tokens"]
-        single_budget = max(120, max_input_tokens - fixed_in_tokens - 16)
-        for raw_u in units:
-            u = self._fit_unit_to_budget(raw_u, single_budget)
-            u_in = _estimate_tokens(_json(u))
-            if cur and (cur_in + u_in > max_input_tokens or cur_out + est_out_per_unit > output_budget):
-                batches.append(cur)
-                cur, cur_in, cur_out = [], fixed_in_tokens, 64
-            cur.append(u)
-            cur_in += u_in
-            cur_out += est_out_per_unit
-        if cur:
-            batches.append(cur)
-        return batches
-
     @staticmethod
     def _parse_json_reply(text: str) -> dict[str, Any]:
         try:
@@ -930,15 +935,27 @@ class SleepTuningService:
 
     def _invoke_tuning_batches(
         self,
-        batches: list[list[dict[str, Any]]],
+        units: list[dict[str, Any]],
         *,
         system: str,
         payload_key: str,
         max_input_tokens: int,
         max_output_tokens: int,
+        est_out_per_unit: int,
         stage_label: str,
         budget_state: dict[str, Any] | None = None,
     ) -> tuple[list[tuple[list[dict[str, Any]], dict[str, Any]]], list[list[dict[str, Any]]]]:
+        fixed_tokens = _estimate_tokens(system) + 64
+
+        def pack(pending: list[dict[str, Any]], input_budget: int) -> list[list[dict[str, Any]]]:
+            limit = max(120, input_budget - fixed_tokens - 16)
+            trimmed = [self._fit_unit_to_budget(u, limit) for u in pending]
+            return pack_units(
+                trimmed, fixed_tokens=fixed_tokens, input_budget=input_budget,
+                output_budget=max_output_tokens or SettingsStore.DEFAULT_APP_CONFIGS["sleep"]["max_output_tokens"],
+                est_out=est_out_per_unit, measure=lambda unit, _batch: _estimate_tokens(_json(unit)),
+            )
+
         results: list[tuple[list[dict[str, Any]], dict[str, Any]]] = []
         failed: list[list[dict[str, Any]]] = []
         day = _now()[:10]
@@ -947,24 +964,36 @@ class SleepTuningService:
             settle=lambda delta: self._settle_nightly_budget(day, delta),
         )
         exhausted = False
-        for idx, batch in enumerate(batches):
+        work = pack(units, max_input_tokens)
+        while work:
             with self.workspace.connection() as db:
                 cur_b = self._read_nightly_budget(db, day)
             if cur_b["requests_used"] >= cur_b["max_requests"] or cur_b["tokens_used"] >= cur_b["max_tokens"]:
                 exhausted = True
-                failed.extend(batches[idx:])
+                failed.extend(work)
                 break
+            batch, spilled = work.pop(0), []
+
+            def repack(effective: int, batch=batch, spilled=spilled) -> tuple[list[dict[str, str]], Any]:
+                # 切到小窗口备模：按其容量重装，只送装得下的首批，余下单元回队
+                refit = pack(batch, effective)
+                spilled[:] = refit[1:]
+                return [{"role": "user", "content": _json({payload_key: refit[0]})}], refit[0]
+
             try:
                 resp = self.settings.invoke_bounded_review(
                     system=system, messages=[{"role": "user", "content": _json({payload_key: batch})}],
                     max_input_tokens=max_input_tokens, max_output_tokens=max_output_tokens,
                     validate_reply=self._parse_json_reply, attempt_budget=attempt_budget,
+                    prepare_messages=repack,
                 )
                 parsed = resp["validated"] if "validated" in resp else self._parse_json_reply(resp["reply"])
-                results.append((batch, parsed))
+                results.append((resp.pop("batch_context", None) or batch, parsed))
+                work.extend(spilled)
             except _NightlyBudgetExceeded:
                 exhausted = True
-                failed.extend(batches[idx:])
+                failed.append(batch)
+                failed.extend(work)
                 break
             except Exception as exc:
                 LOGGER.warning("睡梦调优%s模型批次失败，记录待重试: %s", stage_label, exc)
@@ -1021,13 +1050,9 @@ class SleepTuningService:
         if not units:
             return local_excludes_by_dk, set(skip_domains or ()), set()
 
-        batches = self._pack_units(
-            units, fixed_in_tokens=_estimate_tokens(_STAGE1_SYSTEM) + 64,
-            max_input_tokens=max_input_tokens, max_output_tokens=max_output_tokens, est_out_per_unit=280,
-        )
         succeeded, failed_batches = self._invoke_tuning_batches(
-            batches, system=_STAGE1_SYSTEM, payload_key="domains",
-            max_input_tokens=max_input_tokens, max_output_tokens=max_output_tokens,
+            units, system=_STAGE1_SYSTEM, payload_key="domains",
+            max_input_tokens=max_input_tokens, max_output_tokens=max_output_tokens, est_out_per_unit=280,
             stage_label="阶段 1", budget_state=budget_state,
         )
         merged: dict[str, list[dict[str, Any]]] = {dk: list(v) for dk, v in local_excludes_by_dk.items()}
@@ -1113,13 +1138,9 @@ class SleepTuningService:
         if not units:
             return {}, set(skip_sources or ()), set()
 
-        batches = self._pack_units(
-            units, fixed_in_tokens=_estimate_tokens(_STAGE2_SYSTEM) + 64,
-            max_input_tokens=max_input_tokens, max_output_tokens=max_output_tokens, est_out_per_unit=220,
-        )
         succeeded, failed_batches = self._invoke_tuning_batches(
-            batches, system=_STAGE2_SYSTEM, payload_key="sources",
-            max_input_tokens=max_input_tokens, max_output_tokens=max_output_tokens,
+            units, system=_STAGE2_SYSTEM, payload_key="sources",
+            max_input_tokens=max_input_tokens, max_output_tokens=max_output_tokens, est_out_per_unit=220,
             stage_label="阶段 2", budget_state=budget_state,
         )
         rewrites: dict[str, dict[str, Any]] = {}
@@ -1434,11 +1455,29 @@ class SleepTuningService:
             return "verified", "已验证", [], True
         return "unverified", "未验证", ["来源未返回查询解释，无法确认新检索词是否按预期语义执行，禁止默认替换"], False
 
+    @staticmethod
+    def _trial_receipts(db: Any) -> dict[str, dict[str, Any]]:
+        row = db.execute("SELECT value FROM workspace_settings WHERE key='sleep_tuning_trials'").fetchone()
+        data = json.loads(row["value"]) if row else {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_trial_receipt(self, source_id: str, revision_id: str, query: str, receipt: dict[str, Any]) -> None:
+        with self.workspace.connection(write=True) as db:
+            receipts = self._trial_receipts(db)
+            receipts[f"{source_id}|{revision_id}|{query.strip()}"] = receipt
+            if len(receipts) > 100:
+                receipts = dict(sorted(receipts.items(), key=lambda kv: str((kv[1] or {}).get("recorded_at") or ""), reverse=True)[:100])
+            db.execute(
+                "INSERT OR REPLACE INTO workspace_settings (key, value, revision_id, updated_at) VALUES ('sleep_tuning_trials', ?, ?, ?)",
+                (_json(receipts), _id(), _now()),
+            )
+
     def trial_query(self, source_id: str, new_query: str) -> dict[str, Any]:
         """零副作用试采：不写正式库、不推进游标、不污染去重或简报。"""
         sid, q = str(source_id or "").strip(), str(new_query or "").strip()
         with self.workspace.connection() as db:
             snap = self._collect_snapshot(db, window_days=self._window_days(db))
+            total_cands = int(db.execute("SELECT COUNT(*) FROM feed_candidates WHERE source_id=?", (sid,)).fetchone()[0] or 0)
         src = snap["sources_by_id"].get(sid)
         if not src:
             raise WorkspaceError("知识源不存在", 404)
@@ -1448,7 +1487,15 @@ class SleepTuningService:
         if not chk["ok"]:
             raise WorkspaceError(chk["error"], 422)
         trial_url = rewrite_query(src["adapter"], src["url"], q)
-        raw_res = self.sources.trial_fetch(sid, trial_url)
+        old_captured = max(int((snap["source_stats"].get(sid) or {}).get("captured") or 0), total_cands)
+        try:
+            raw_res = self.sources.trial_fetch(sid, trial_url)
+        except WorkspaceError as exc:
+            self._save_trial_receipt(sid, src["revision_id"], q, {
+                "ok": False, "allow_default_replace": False, "status": "error",
+                "count": 0, "old_captured": old_captured, "error": str(exc), "recorded_at": _now(),
+            })
+            raise
         query_meta: dict[str, Any] = {}
         if isinstance(raw_res, dict):
             entries, query_meta = list(raw_res.get("entries") or []), dict(raw_res.get("query_meta") or {})
@@ -1457,10 +1504,18 @@ class SleepTuningService:
             if entries and isinstance(entries[0], dict) and isinstance(entries[0].get("_query_meta"), dict):
                 query_meta = dict(entries[0]["_query_meta"])
         ver_status, ver_label, ver_warnings, allow_default = self._inspect_trial_semantics(src["adapter"], q, query_meta)
-        old_captured = int((snap["source_stats"].get(sid) or {}).get("captured") or 0)
         if len(entries) == 0 and old_captured > 0:
             ver_status, ver_label, allow_default = "degraded", "新词搜空", False
             ver_warnings.append(f"新检索词试采返回 0 篇，而旧词近窗口已有 {old_captured} 篇结果，已阻止默认替换")
+        self._save_trial_receipt(sid, src["revision_id"], q, {
+            "ok": allow_default,
+            "allow_default_replace": allow_default,
+            "status": ver_status,
+            "count": len(entries),
+            "old_captured": old_captured,
+            "error": ver_warnings[0] if (not allow_default and ver_warnings) else ("" if allow_default else "试采未通过验证，已阻止默认替换"),
+            "recorded_at": _now(),
+        })
         return {
             "source_id": sid, "adapter": src["adapter"], "current_query": src["current_query"],
             "trial_query": q, "trial_url": trial_url, "count": len(entries),
@@ -1506,18 +1561,24 @@ class SleepTuningService:
         out_prev: dict[str, Any] = {"exclude_warnings": exclude_warnings, "query_checks": query_checks}
         if "mute_checks" in payload:
             mute_ids = [str(x).strip() for x in (payload.get("mute_checks") or []) if str(x).strip()]
-            muted_set, work_sources = set(mute_ids), snap.get("work_sources") or {}
+            muted_set = set(mute_ids)
             mute_checks = []
             for sid in mute_ids:
-                pos_list = snap["pos_by_source"].get(sid, [])
-                excl_cnt = sum(1 for p in pos_list if not (work_sources.get(p.get("work_key") or "", {sid}) - muted_set))
+                excl_samples, total_pos = self._compute_mute_exclusive_loss(snap, sid, muted_set)
                 mute_checks.append({
                     "source_id": sid,
-                    "exclusive_positive_loss": excl_cnt,
-                    "covered_by_other_sources": len(pos_list) - excl_cnt,
+                    "exclusive_positive_loss": len(excl_samples),
+                    "covered_by_other_sources": total_pos - len(excl_samples),
                 })
             out_prev["mute_checks"] = mute_checks
         return out_prev
+
+    @staticmethod
+    def _compute_mute_exclusive_loss(snap: dict[str, Any], sid: str, muted_set: set[str]) -> tuple[list[dict[str, Any]], int]:
+        work_sources = snap.get("work_sources") or {}
+        pos_list = snap["pos_by_source"].get(sid, [])
+        excl_samples = [p for p in pos_list if not (work_sources.get(p.get("work_key") or "", {sid}) - muted_set)]
+        return excl_samples, len(pos_list)
 
     @staticmethod
     def _err_status(exc: WorkspaceError) -> str:
@@ -1564,6 +1625,21 @@ class SleepTuningService:
             and (sid := str(a.get("source_id") or "").strip())
             and (src := snap["sources_by_id"].get(sid)) is not None and not src["locked"]
         }
+        if muted_sids and not force_override:
+            for sid in sorted(muted_sids):
+                excl_samples, _ = self._compute_mute_exclusive_loss(snap, sid, muted_sids)
+                if excl_samples:
+                    src_title = snap["sources_by_id"][sid]["title"]
+                    errors.append({
+                        "kind": "mute_source",
+                        "target_id": sid,
+                        "status": "blocked",
+                        "exclusive_positive_loss": len(excl_samples),
+                        "samples": [{"title": p["title"], "verdict": p["verdict"]} for p in excl_samples[:3]],
+                        "error": f"停用「{src_title}」会损失 {len(excl_samples)} 篇其他活跃源未覆盖的独家高价值文章，已默认拦截（建议降频而非停源；如确需停用请明确确认强制覆盖）",
+                    })
+        if errors:
+            return errors
         edited_queries: dict[str, str] = {}
         for a in source_actions:
             if str(a.get("action") or "").strip() != "edit_query":
@@ -1579,6 +1655,16 @@ class SleepTuningService:
                 prefix = "最终提交的检索词未通过语法重验：" if chk["syntax_error"] else ""
                 errors.append({"kind": "edit_query", "target_id": sid, "status": "blocked", "error": f"{prefix}{chk['error']}"})
                 continue
+            if not force_override:
+                trial_rec = self._trial_receipts(db).get(f"{sid}|{src['revision_id']}|{new_q}")
+                if trial_rec is not None and not trial_rec.get("allow_default_replace"):
+                    errors.append({
+                        "kind": "edit_query",
+                        "target_id": sid,
+                        "status": "blocked",
+                        "error": str(trial_rec.get("error") or "该检索词试采失败或返回 0 篇，已保留旧词"),
+                    })
+                    continue
             edited_queries[sid] = new_q
         if errors:
             return errors
@@ -1654,7 +1740,7 @@ class SleepTuningService:
             except WorkspaceError as exc:
                 results.append({"kind": "domain_exclude", "target_id": dom, "status": self._err_status(exc), "error": str(exc)})
                 continue
-            self._record_batch_item(db, batch_id, f"domain:{dk}", "domain_exclude", dom, {"added": actually_added, "removed": actually_removed}, now_iso)
+            self._record_batch_item(db, batch_id, f"domain:{dk}", "domain_exclude", dom, {"added": actually_added, "removed": actually_removed, "applied_revision_id": record["revision_id"]}, now_iso)
             for w in actually_removed:
                 self._add_cooldown(db, _cooldown_key("exclude", dom, w), dom, "user_removed", now_iso)
             applied_any = True
@@ -1771,35 +1857,71 @@ class SleepTuningService:
         for r in rows:
             delta, kind, target_id, ikey = json.loads(r["delta_json"] or "{}"), r["kind"], r["target_id"], r["item_key"]
             if kind == "domain_exclude":
-                record = self.settings.get_domain_prompts()
-                cur_list = [str(w).strip() for w in (policy_for(record, target_id).get("exclude_keywords") or []) if str(w).strip()]
-                added_low = {w.casefold() for w in (delta.get("added") or [])}
-                next_list = [w for w in cur_list if w.casefold() not in added_low]
-                cur_next_low = {w.casefold() for w in next_list}
-                for w in (delta.get("removed") or []):
-                    if w.casefold() not in cur_next_low:
-                        next_list.append(w)
-                        cur_next_low.add(w.casefold())
                 reopened = 0
+                preserved_manual: list[str] = []
+                conflict_msg = ""
                 with self.workspace.connection(write=True) as db:
-                    self.settings.update_domain_prompts({"exclude_keywords": next_list, "revision_id": record["revision_id"]}, domain=target_id, db=db)
-                    db.execute("UPDATE sleep_tuning_batches SET reverted_at=? WHERE batch_id=? AND item_key=?", (now_iso, batch_id, ikey))
-                    reopen_since = (datetime.fromisoformat(now_iso) - timedelta(days=self._window_days(db))).isoformat(timespec="microseconds")
+                    dp_row = db.execute(
+                        "SELECT value, revision_id, updated_at FROM workspace_settings WHERE key='domain_prompts'"
+                    ).fetchone()
+                    record = self.settings._domain_prompt_record(dp_row)
                     dk_target = domain_key(target_id)
+                    cur_list = [str(w).strip() for w in (policy_for(record, target_id).get("exclude_keywords") or []) if str(w).strip()]
+                    cur_low = {w.casefold() for w in cur_list}
+                    dom_revs = (record.get("exclude_term_revisions") or {}).get(dk_target) or {}
+                    applied_rev = str(delta.get("applied_revision_id") or "")
+
+                    removable_low: set[str] = set()
+                    reverted_added: list[str] = []
                     for w in (delta.get("added") or []):
-                        self._add_cooldown(db, _cooldown_key("exclude", target_id, w), target_id, "user_reverted", now_iso)
-                        cur = db.execute(
-                            """DELETE FROM discovery_screenings
-                               WHERE decision = 'filtered' AND reason LIKE ? AND screened_at >= ?
-                                 AND candidate_id IN (
-                                     SELECT c.id FROM feed_candidates c JOIN feed_sources s ON s.id = c.source_id
-                                     WHERE LOWER(TRIM(s.domain)) = ?
-                                 )""",
-                            (f"{L1_EXCLUDE_HIT_PREFIX}{w}」%", reopen_since, dk_target),
-                        )
-                        reopened += max(0, int(cur.rowcount or 0))
+                        wl = w.casefold()
+                        if wl not in cur_low:
+                            continue
+                        if applied_rev and dom_revs.get(wl) != applied_rev:
+                            preserved_manual.append(w)
+                            continue
+                        removable_low.add(wl)
+                        reverted_added.append(w)
+
+                    next_list = [w for w in cur_list if w.casefold() not in removable_low]
+                    cur_next_low = {w.casefold() for w in next_list}
+                    restored_removed: list[str] = []
+                    for w in (delta.get("removed") or []):
+                        if w.casefold() not in cur_next_low:
+                            next_list.append(w)
+                            cur_next_low.add(w.casefold())
+                            restored_removed.append(w)
+
+                    if preserved_manual and not reverted_added and not restored_removed:
+                        conflict_msg = f"排除词「{'、'.join(preserved_manual)}」在应用后已被手动修改，无法安全撤销"
+                    else:
+                        if reverted_added or restored_removed:
+                            self.settings.update_domain_prompts(
+                                {"exclude_keywords": next_list, "revision_id": record["revision_id"]},
+                                domain=target_id, db=db,
+                            )
+                        db.execute("UPDATE sleep_tuning_batches SET reverted_at=? WHERE batch_id=? AND item_key=?", (now_iso, batch_id, ikey))
+                        reopen_since = (datetime.fromisoformat(now_iso) - timedelta(days=self._window_days(db))).isoformat(timespec="microseconds")
+                        for w in reverted_added:
+                            self._add_cooldown(db, _cooldown_key("exclude", target_id, w), target_id, "user_reverted", now_iso)
+                            cur = db.execute(
+                                """DELETE FROM discovery_screenings
+                                   WHERE decision = 'filtered' AND reason LIKE ? AND screened_at >= ?
+                                     AND candidate_id IN (
+                                         SELECT c.id FROM feed_candidates c JOIN feed_sources s ON s.id = c.source_id
+                                         WHERE LOWER(TRIM(s.domain)) = ?
+                                     )""",
+                                (f"{L1_EXCLUDE_HIT_PREFIX}{w}」%", reopen_since, dk_target),
+                            )
+                            reopened += max(0, int(cur.rowcount or 0))
+                if conflict_msg:
+                    results.append({"item_key": ikey, "status": "conflict", "error": conflict_msg, "preserved_manual_terms": preserved_manual})
+                    continue
                 reverted_any = True
-                results.append({"item_key": ikey, "status": "reverted", "reopened_candidates": reopened})
+                res_item: dict[str, Any] = {"item_key": ikey, "status": "reverted", "reopened_candidates": reopened}
+                if preserved_manual:
+                    res_item["preserved_manual_terms"] = preserved_manual
+                results.append(res_item)
 
             elif kind in ("mute_source", "edit_query"):
                 try:

@@ -20,7 +20,7 @@ SCREENING_CRITERIA = {
 }
 EVIDENCE_CONDITIONS = {"comparison_target": "明确对照对象", "evaluation_scope": "明确评估条件或适用边界"}
 _METRIC = re.compile(
-    r"\d+(?:\.\d+)?\s*(?:%|×|倍|(?:个)?百分点|x(?![a-z0-9])|"
+    r"\d+(?:\.\d+)?\s*(?:%|×(?!\s*\d)|倍|(?:个)?百分点|x(?![a-z0-9]|\s*\d)|"
     r"(?:[TGMK]?bps|ms|us|ns|khz|mhz|ghz|gb|tb|mb|mw|kw|db|mg|ml|nm)(?![a-z0-9])|"
     r"(?:times|-?fold|percent(?:age)?(?:\s+points?)?|orders?\s+of\s+magnitude)\b)",
     re.I,
@@ -38,14 +38,25 @@ _PROSPECTIVE = re.compile(
     re.I,
 )
 _NUM_THRESHOLD = (
-    r"(?:[~≈<>≤≥]\s*)?\d+(?:\.\d+)?\s*(?:%|×|倍|(?:个)?百分点|x(?![a-z0-9])|"
+    r"(?:[~≈<>≤≥]\s*)?\d+(?:\.\d+)?\s*(?:%|×(?!\s*\d)|倍|(?:个)?百分点|x(?![a-z0-9]|\s*\d)|"
     r"(?:[TGMK]?bps|ms|us|ns|khz|mhz|ghz|gb|tb|mb|mw|kw|db|mg|ml|nm)(?![a-z0-9])|"
     r"(?:times|fold|percent|orders?\s+of\s+magnitude|percent(?:age)?\s+points?)\b|"
     r"秒|毫秒|微秒|纳秒|次|个|条|项|万|亿)"
 )
+_EN_QTY_UNIT_NOUN = (
+    r"(?:percent(?:age)?(?:\s+points?)?|times|-?fold|orders?\s+of\s+magnitude|"
+    r"hundred|thousand|million|billion|dozen|half|quarter|third|fourth|fifth|tenth|"
+    r"seconds?|milliseconds?|microseconds?|nanoseconds?|minutes?|hours?|days?|weeks?|months?|years?|"
+    r"bytes?|bits?|tokens?|samples?|steps?|epochs?|iterations?|layers?|parameters?|"
+    r"[TGMK]?bps|ms|us|ns|khz|mhz|ghz|gb|tb|mb|kb|mw|kw|db|mg|ml|nm)\b"
+)
+_EN_CARDINAL_WORD = (
+    r"(?:one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|twenty|thirty|forty|fifty|hundred|thousand|million|billion)"
+)
 _EN_WORD_QTY = (
-    r"(?:twice|double|triple|quadruple|half|quarter|zero|one|two|three|four|five|six|seven|eight|nine|ten|"
-    r"eleven|twelve|twenty|thirty|forty|fifty|hundred|thousand|million|billion|[a-z]+fold)\b|"
+    r"(?:twice|double|triple|quadruple|half|quarter|zero|[a-z]+fold)\b|"
+    r"(?:" + _EN_CARDINAL_WORD + r"\b(?=\s*(?:[,.;:!?)]|$|" + _EN_QTY_UNIT_NOUN + r")))|"
     r"(?:a|an)\s+(?:few|couple|dozen|hundred|thousand|million|billion|half|quarter|third|fourth|fifth|tenth|"
     r"second|millisecond|microsecond|nanosecond|minute|hour|day|byte|percent|orders?\s+of\s+magnitude)\b"
 )
@@ -93,7 +104,7 @@ _IMPROVEMENT_PREDICATE = re.compile(
     r"increas(?:e[ds]?|ing)|decreas(?:e[ds]?|ing)|boost(?:s|ed|ing)?|cut(?:s|ting)?|sav(?:e[ds]?|ing|ings)|gain(?:s|ed|ing)?|speedups?|"
     r"outperform(?:s|ed|ing)?|exceed(?:s|ed|ing)?|surpass(?:es|ed|ing)?|beats?|"
     r"higher\s+(?:throughput|bandwidth|performance|speed|accuracy|efficiency|utilization|scalability)|as\s+(?:many|much|fast)\b)|"
-    r"\d+(?:\.\d+)?\s*(?:×|x(?![a-z0-9])|times\b|-?fold\b|倍)|(?:" + _ZH_DOWN_V + r"|" + _ZH_UP_V + r")",
+    r"\d+(?:\.\d+)?\s*(?:×(?!\s*\d)|x(?![a-z0-9]|\s*\d)|times\b|-?fold\b|倍)|(?:" + _ZH_DOWN_V + r"|" + _ZH_UP_V + r")",
     re.I,
 )
 _OVER_NON_TARGET = (
@@ -163,14 +174,14 @@ _TARGET_LEAD_STRIP = re.compile(
 )
 _LEADING_ARTICLE = re.compile(r"^(?:the|an?)\s+", re.I)
 _METRIC_SPAN = re.compile(
-    r"(?:\d+(?:\.\d+)?(?:\s*(?:%|x|×))?(?:\s*,\s*(?:and\s+)?|\s*(?:-|to|and)\s*)){0,4}" + _METRIC.pattern
+    r"(?:\d+(?:\.\d+)?(?:\s*(?:%|x(?![a-z0-9]|\s*\d)|×(?!\s*\d)))?(?:\s*,\s*(?:and\s+)?|\s*(?:-|to|and)\s*)){0,4}" + _METRIC.pattern
     + r"|\b(?:twice|double|triple|quadruple)\b",
     re.I,
 )
 _RESPECTIVELY = re.compile(r"\brespectively\b|分别", re.I)
 _PARALLEL_SPLIT = re.compile(r"\s*(?:,\s*(?:and|or)\s+|,\s*|\s+(?:and|or)\s+|、|和|与)\s*", re.I)
 _TRAIL_UNIT = re.compile(r"\s*(%|×|倍|(?:个)?百分点|x(?![a-z0-9])|(?:times|-?fold|percent(?:age)?(?:\s+points?)?)\b)$", re.I)
-_METRIC_HEAD = r"(?:up\s+to\s+|more\s+than\s+|over\s+|nearly\s+|almost\s+|about\s+)?(?:\d+(?:\.\d+)?\s*(?:%|×|x(?![a-z0-9])|(?:times|-?fold|percent)\b)|(?:twice|double|triple|quadruple)\b)"
+_METRIC_HEAD = r"(?:up\s+to\s+|more\s+than\s+|over\s+|nearly\s+|almost\s+|about\s+)?(?:\d+(?:\.\d+)?\s*(?:%|×(?!\s*\d)|x(?![a-z0-9]|\s*\d)|(?:times|-?fold|percent)\b)|(?:twice|double|triple|quadruple)\b)"
 _CLAUSE_VERB = r"(?:" + _EN_UP_V + r"|" + _EN_DOWN_V + r"|" + _EN_ACT_V + r"|is|are|was|were)\b"
 _CLAUSE_BREAK = re.compile(
     r"[;；]|,\s*(?=(?:and|while|whereas|but)\b)|，\s*(?=(?:且|而|并))|\s+(?=(?:and|while|whereas)\s+" + _CLAUSE_VERB + r")",
@@ -235,6 +246,28 @@ def _is_share_only_clause(text: str) -> bool:
     return bool(_SHARE_PROPORTION.search(text) and not _IMPROVEMENT_PREDICATE.search(text))
 
 
+_THAN_NON_COMP_PREV = re.compile(r"\b(?:rather|other)\s+$", re.I)
+_THAN_COMPARATIVE_CUE = re.compile(
+    r"\b(?:more|less|fewer|better|worse|higher|lower|faster|slower|larger|smaller|shorter|longer|"
+    r"greater|cheaper|stronger|weaker|wider|narrower|deeper|closer|further|farther|earlier|later|"
+    r"older|newer|heavier|lighter|simpler|easier|harder|safer|leaner|tighter|sooner|sharper|cleaner|"
+    r"broader|richer|cooler|quieter|denser|sparser|steeper|smoother|quicker|speedier|superior|inferior|"
+    r"twice|double|triple|quadruple)\b|"
+    r"\d+(?:\.\d+)?\s*(?:×(?!\s*\d)|x(?![a-z0-9]|\s*\d)|times\b|-?fold\b)",
+    re.I,
+)
+_CLAUSE_METRIC_BREAK = re.compile(
+    r"(?:,\s*|\s+)(?=(?:and|while|whereas)\s+(?:by\s+)?" + _METRIC_HEAD + r")",
+    re.I,
+)
+_COMP_PREP_CUE = re.compile(
+    r"\b(?:over|than|vs\.?|compared\s+(?:to|with|against)|relative\s+to|against|"
+    r"outperform(?:s|ed)?|exceed(?:s|ed)?|surpass(?:es|ed)?|beats?)\b|"
+    r"(?:相比|相较|对比|优于|高于|低于|快于|慢于)",
+    re.I,
+)
+
+
 def _match_all_comparison_targets(norm: str) -> list[tuple[int, int, str]]:
     """收集句中全部非重叠对照对象（显式比较介词与分句级 over），线性切段防止目标跨度吞并后继指标。"""
     seg_cuts = [0] + [m.start() for m in _TARGET_SEGMENT_BREAK.finditer(norm)] + [len(norm)]
@@ -250,6 +283,12 @@ def _match_all_comparison_targets(norm: str) -> list[tuple[int, int, str]]:
             abs_start, abs_end = seg_start + match.start(), seg_start + match.end()
             if "baseline" in text.lower() and _NEGATED_BASELINE.search(norm[max(0, abs_start - 24):abs_end]):
                 continue
+            if re.match(r"^than\b", text, re.I):
+                prev_win = norm[max(0, abs_start - 24):abs_start]
+                if _THAN_NON_COMP_PREV.search(prev_win):
+                    continue
+                if not _THAN_COMPARATIVE_CUE.search(norm[seg_start:abs_start]):
+                    continue
             candidates.append((abs_start, abs_end, text, 1 if _EXPLICIT_TARGET_LEAD.match(text) else 0))
         if has_pred:
             for match in _OVER_TARGET_RE.finditer(seg):
@@ -307,17 +346,28 @@ def _extract_respectively_metric_slots(clause_text: str, first_val_pos: int, c_s
 
 def _split_clauses(norm: str, targets: list[tuple[int, int, str]], metrics: list[tuple[int, int, str]], *, split_zh_comma: bool = False) -> list[tuple[int, int]]:
     pat = re.compile(_CLAUSE_BREAK.pattern + (r"|，" if split_zh_comma else ""), re.I)
+    raw_breaks: list[tuple[int, int, bool]] = [(b.start(), b.end(), False) for b in pat.finditer(norm)]
+    for b in _CLAUSE_METRIC_BREAK.finditer(norm):
+        raw_breaks.append((b.start(), b.end(), True))
+    raw_breaks.sort(key=lambda item: (item[0], item[2]))
     cuts = [0]
-    for brk in pat.finditer(norm):
-        pos = brk.start()
+    for pos, end, is_metric_brk in raw_breaks:
+        if pos < cuts[-1]:
+            continue
         if any(ts < pos < te for ts, te, _ in targets):
             continue
-        if _RESPECTIVELY.search(norm[pos:]) and (
+        if is_metric_brk:
+            if _RESPECTIVELY.search(norm[pos:]):
+                continue
+            prev_seg = norm[cuts[-1]:pos]
+            if not (_COMP_PREP_CUE.search(prev_seg) and any(cuts[-1] <= ms < pos for ms, _, _ in metrics)):
+                continue
+        elif _RESPECTIVELY.search(norm[pos:]) and (
             not any(me <= pos for _, me, _ in metrics)
             or (norm[pos] in (",", "，") and not any(ts >= pos for ts, _, _ in targets))
         ):
             continue
-        cuts.append(brk.end())
+        cuts.append(end)
     cuts.append(len(norm))
     return [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1) if norm[cuts[i]:cuts[i + 1]].strip()]
 
@@ -374,8 +424,17 @@ def _extract_comparison_relations(norm: str) -> list[dict[str, object]]:
             bound_m.update(i for i, _ in c_m)
     unbound_t = [t for i, t in enumerate(targets) if i not in bound_t]
     unbound_m = [m for i, m in enumerate(metrics) if i not in bound_m]
-    if unbound_t and unbound_m:
-        rels.extend(_extract_clause_relations(norm.strip(), 0, unbound_m, unbound_t))
+    if not rels and len(unbound_t) == 1 and unbound_m:
+        # 仅允许共享单基线回退：目标分句无独立指标，且指标分句本身含比较/改进谓词、且不自带其他对照介词
+        # （防止将绝对测量值或自带未识别基线的指标借绑到下一分句的基线上）。
+        clauses = _split_clauses(norm, targets, metrics)
+        eligible_m = []
+        for m in unbound_m:
+            m_clause = next((norm[cs:ce].strip(" ,;，；") for cs, ce in clauses if cs <= m[0] < ce), "")
+            if m_clause and _IMPROVEMENT_PREDICATE.search(m_clause) and not _COMP_PREP_CUE.search(m_clause):
+                eligible_m.append(m)
+        if eligible_m:
+            rels.extend(_extract_clause_relations(norm.strip(), 0, eligible_m, unbound_t))
     return rels
 
 

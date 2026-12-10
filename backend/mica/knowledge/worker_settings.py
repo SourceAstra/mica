@@ -11,25 +11,28 @@ def _field(key: str, group: str, label: str, default: int, minimum: int, maximum
 
 
 FIELDS = [
-    _field("scheduler_interval_seconds", "后台任务", "轮询间隔", 60, 1, 86400, "秒", "适用于全部后台任务；保存后重新计算当前等待时间。"),
-    _field("material_batch_size", "后台任务", "本机资料每批整理", 256, 1, 4096, "份"),
     _field("question_batch_size", "后台任务", "问题探针每批刷新", 4, 1, 20, "个", "同时用于定时刷新与知识发布后的刷新。"),
-    _field("delivery_background_batch_size", "推送队列", "后台与即时推送每批处理", 5, 1, 1000, "条"),
-    _field("delivery_manual_batch_size", "推送队列", "手动推送每批处理", 10, 1, 1000, "条"),
-    _field("webhook_timeout_seconds", "推送队列", "Webhook 请求超时", 8, 1, 300, "秒"),
-    _field("smtp_timeout_seconds", "推送队列", "邮件连接超时", 10, 1, 300, "秒"),
-    _field("briefing_window_hours", "知识摘要筛选", "优先筛选窗口", 72, 1, 8760, "小时"),
-    _field("briefing_fallback_days", "知识摘要筛选", "无精选时回溯窗口", 14, 1, 365, "天"),
-    _field("briefing_feedback_days", "知识摘要筛选", "信源反馈统计窗口", 60, 1, 3650, "天"),
-    _field("briefing_candidate_limit", "知识摘要筛选", "优先窗口候选上限", 200, 1, 5000, "条"),
-    _field("briefing_fallback_candidate_limit", "知识摘要筛选", "回溯窗口候选上限", 120, 1, 5000, "条"),
-    _field("briefing_knowledge_page_limit", "知识摘要筛选", "冲突比对知识页上限", 80, 1, 2000, "页"),
     _field("briefing_head_candidate_limit", "知识摘要产出", "头条重排候选上限", 48, 1, 1000, "条"),
     _field("briefing_head_limit", "知识摘要产出", "常规头条上限", 6, 1, 200, "条", "另保留原有的一个跨界探索槽。"),
     _field("briefing_synthesis_candidate_limit", "知识摘要产出", "模型合成输入上限", 5, 1, 200, "条"),
     _field("briefing_idea_limit", "知识摘要产出", "跨信号研判切入点上限", 2, 0, 20, "个"),
 ]
-DEFAULT = {"version": 1, **{field["key"]: field["default"] for field in FIELDS}}
+# 内部常量：与部署能力、费用、偏好无关，用户无法判断，不对外配置
+INTERNAL = {
+    "scheduler_interval_seconds": 60,  # 后台轮询粒度
+    "material_batch_size": 256,  # 本机资料单批整理（纯本地）
+    "delivery_background_batch_size": 5,  # 推送队列后台单批
+    "delivery_manual_batch_size": 10,  # 推送队列手动单批
+    "webhook_timeout_seconds": 8,  # 外发 Webhook 活性超时
+    "smtp_timeout_seconds": 10,  # 外发邮件活性超时
+    "briefing_window_hours": 72,  # 简报优先新鲜窗口
+    "briefing_fallback_days": 14,  # 无精选时回溯窗口
+    "briefing_feedback_days": 60,  # 信源反馈统计窗口
+    "briefing_candidate_limit": 200,  # 优先窗口候选（纯本地选取）
+    "briefing_fallback_candidate_limit": 120,  # 回溯窗口候选（纯本地选取）
+    "briefing_knowledge_page_limit": 80,  # 冲突比对知识页（纯本地选取）
+}
+DEFAULT = {"version": 1, **INTERNAL, **{field["key"]: field["default"] for field in FIELDS}}
 
 
 def _validate(value: Any) -> dict[str, int]:
@@ -39,13 +42,11 @@ def _validate(value: Any) -> dict[str, int]:
         raise WorkspaceError("后台运行设置版本不受支持", 422)
     if value.keys() - DEFAULT.keys():
         raise WorkspaceError("后台运行设置含未知字段", 422)
-    merged = DEFAULT | value
+    merged = DEFAULT | value | INTERNAL
     for field in FIELDS:
         number = merged[field["key"]]
         if type(number) is not int or not field["min"] <= number <= field["max"]:
             raise WorkspaceError(f"{field['label']}须为{field['min']}至{field['max']}的整数", 422)
-    if merged["briefing_fallback_days"] * 24 < merged["briefing_window_hours"]:
-        raise WorkspaceError("回溯窗口不能短于优先筛选窗口", 422)
     return merged
 
 

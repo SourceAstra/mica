@@ -342,19 +342,6 @@ export function DomainPolicySettings({ active, domains, section: promptsTab, onS
                   }
                 />
               </label>
-              <label>
-                送模前标题去重阈值（0.50–0.98）
-                <input
-                  type="number"
-                  step="0.02"
-                  min={0.5}
-                  max={0.98}
-                  value={domainPolicy.dedup_threshold}
-                  onChange={(e) =>
-                    setDomainPolicy({ ...domainPolicy, dedup_threshold: Number(e.target.value) || 0.78 })
-                  }
-                />
-              </label>
             </div>
 
             </div>
@@ -365,7 +352,7 @@ export function DomainPolicySettings({ active, domains, section: promptsTab, onS
           <section className="settings-panel workspace-form v5-policy-section" aria-label="审计与文体">
             <div className="v5-policy-intro">
               <strong>审计口径与文体契约</strong>
-              <span>独立审计的及格线与四维权重；工坊各类文档的用途名称与对应审计口径。</span>
+              <span>独立审计的及格线；工坊各类文档的用途名称与对应审计口径。</span>
             </div>
             <div className="v5-policy-grid">
             <div className="workspace-two" style={{ marginTop: 8 }}>
@@ -382,40 +369,6 @@ export function DomainPolicySettings({ active, domains, section: promptsTab, onS
                   }
                 />
               </label>
-              <div>
-                <small style={{ display: "block", marginBottom: 4 }}>
-                  四维审计权重分配（自动归一化）
-                </small>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 6 }}>
-                  {(
-                    [
-                      ["accuracy", "准确度"],
-                      ["rigor", "严谨度"],
-                      ["depth", "深度"],
-                      ["clarity", "表达"],
-                    ] as const
-                  ).map(([k, lbl]) => (
-                    <label key={k} style={{ fontSize: 12.5 }}>
-                      {lbl}
-                      <input
-                        type="number"
-                        min={0}
-                        max={100}
-                        value={domainPolicy.audit_weights[k]}
-                        onChange={(e) =>
-                          setDomainPolicy({
-                            ...domainPolicy,
-                            audit_weights: {
-                              ...domainPolicy.audit_weights,
-                              [k]: Number(e.target.value) || 0,
-                            },
-                          })
-                        }
-                      />
-                    </label>
-                  ))}
-                </div>
-              </div>
             </div>
 
             </div>

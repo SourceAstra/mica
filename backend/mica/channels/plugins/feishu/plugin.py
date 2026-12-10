@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import logging
 import threading
 from typing import Any
 
+from mica.channels.ingest import extract_urls
 from mica.channels.plugins.feishu import renderer
 from mica.channels.protocol import (
     COMMON_PUSH_DEFAULTS,
@@ -18,6 +20,7 @@ from mica.channels.protocol import (
     ChannelCapabilities,
     ChannelManifest,
     ChannelRuntime,
+    ClipReceiptView,
     FeedNavView,
     FieldSpec,
     HelpView,
@@ -69,6 +72,85 @@ FEISHU_MANIFEST = ChannelManifest(
         **COMMON_PUSH_DEFAULTS,
     },
 )
+
+
+def _extract_feishu_content(msg_type: str, raw_content: str) -> tuple[str, list[str], str]:
+    """解析飞书 text / post / interactive 消息，返回 (文本, URL列表, 标题提示)。"""
+    try:
+        obj = json.loads(raw_content or "{}")
+    except ValueError:
+        return "", [], ""
+    if not isinstance(obj, dict):
+        return "", [], ""
+
+    if msg_type == "text":
+        text = str(obj.get("text") or "").strip()
+        urls, _ = extract_urls(text)
+        return text, urls, ""
+
+    if msg_type == "post":
+        body = obj.get("zh_cn") or obj.get("en_us") or obj
+        if not isinstance(body, dict):
+            return "", [], ""
+        title = str(body.get("title") or "").strip()
+        texts: list[str] = []
+        urls: list[str] = []
+        for para in body.get("content") or []:
+            if not isinstance(para, list):
+                continue
+            line_bits: list[str] = []
+            for elem in para:
+                if not isinstance(elem, dict):
+                    continue
+                tag = str(elem.get("tag") or "")
+                if tag == "a":
+                    href = str(elem.get("href") or "").strip()
+                    if href.startswith(("http://", "https://")) and href not in urls:
+                        urls.append(href)
+                    lbl = str(elem.get("text") or "").strip()
+                    if lbl and lbl != href:
+                        line_bits.append(lbl)
+                elif tag in ("text", "md"):
+                    t = str(elem.get("text") or "").strip()
+                    if t:
+                        line_bits.append(t)
+            if line_bits:
+                texts.append(" ".join(line_bits))
+        joined = "\n".join(texts).strip()
+        inline_urls, _ = extract_urls(joined)
+        for u in inline_urls:
+            if u not in urls:
+                urls.append(u)
+        return joined or title, urls, title
+
+    if msg_type == "interactive":
+        title = str(obj.get("title") or "").strip()
+        urls: list[str] = []
+        texts: list[str] = []
+
+        def _walk(node: Any) -> None:
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    if k in ("href", "url", "default_url") and isinstance(v, str) and v.startswith(("http://", "https://")):
+                        if v not in urls:
+                            urls.append(v)
+                    elif k in ("text", "content") and isinstance(v, str) and v.strip():
+                        texts.append(v.strip())
+                    else:
+                        _walk(v)
+            elif isinstance(node, list):
+                for item in node:
+                    _walk(item)
+
+        _walk(obj)
+        joined = "\n".join(texts).strip()
+        inline_urls, _ = extract_urls(joined)
+        for u in inline_urls:
+            if u not in urls:
+                urls.append(u)
+        return joined or title, urls, title
+
+    return "", [], ""
 
 
 def _require_lark() -> tuple[Any, Any]:
@@ -216,15 +298,18 @@ class FeishuPlugin:
         message_id = str(getattr(msg, "message_id", "") or "")
         msg_type = str(getattr(msg, "message_type", "") or "text")
 
-        text = ""
-        if msg_type == "text":
-            try:
-                content_obj = json.loads(getattr(msg, "content", "") or "{}")
-                text = str(content_obj.get("text") or "").strip()
-            except ValueError:
-                text = ""
-            if not text:
+        text, urls, title_hint, file_key, file_name = "", [], "", "", ""
+        raw_content = str(getattr(msg, "content", "") or "")
+        if msg_type in ("text", "post", "interactive"):
+            text, urls, title_hint = _extract_feishu_content(msg_type, raw_content)
+            if not text and not urls:
                 return
+        elif msg_type == "file":
+            try:
+                fobj = json.loads(raw_content or "{}")
+            except ValueError:
+                fobj = {}
+            file_key, file_name = str(fobj.get("file_key") or "").strip(), str(fobj.get("file_name") or "").strip()
 
         self._rt().on_message(
             InboundMessage(
@@ -237,6 +322,10 @@ class FeishuPlugin:
                 root_id=str(getattr(msg, "root_id", "") or ""),
                 msg_type=msg_type,
                 text=text,
+                urls=urls,
+                title_hint=title_hint,
+                file_key=file_key,
+                file_name=file_name,
                 raw=data,
             )
         )
@@ -414,6 +503,41 @@ class FeishuPlugin:
 
     def render_and_send_help(self, peer_id: str, view: HelpView, *, reply_to: str = "") -> str:
         return self._send(peer_id, "interactive", renderer.render_help(view), reply_to=reply_to)
+
+    def render_and_send_clip_receipt(self, peer_id: str, view: ClipReceiptView, *, reply_to: str = "") -> str:
+        return self._send(peer_id, "interactive", renderer.render_clip_receipt(view), reply_to=reply_to)
+
+    def download_file(self, message_id: str, file_key: str) -> bytes:
+        from lark_oapi.api.im.v1 import GetMessageResourceRequest
+
+        req = GetMessageResourceRequest.builder().message_id(message_id).file_key(file_key).type("file").build()
+        resp = self._get_rest_client().im.v1.message_resource.get(req)
+        if not resp.success() or not getattr(resp, "file", None):
+            raise WorkspaceError(f"飞书下载文件失败 ({resp.code}): {resp.msg}", 502)
+        return resp.file.read()
+
+    def send_file(self, peer_id: str, filename: str, data: bytes, *, reply_to: str = "") -> str:
+        from lark_oapi.api.im.v1 import CreateFileRequest, CreateFileRequestBody
+
+        client = self._get_rest_client()
+        req = (
+            CreateFileRequest.builder()
+            .request_body(
+                CreateFileRequestBody.builder()
+                .file_type("pdf")
+                .file_name(filename or "paper.pdf")
+                .file(io.BytesIO(data))
+                .build()
+            )
+            .build()
+        )
+        resp = client.im.v1.file.create(req)
+        if not resp.success():
+            raise WorkspaceError(f"飞书上传文件失败 ({resp.code}): {resp.msg}", 502)
+        file_key = str(getattr(resp.data, "file_key", "") or "")
+        if not file_key:
+            raise WorkspaceError("飞书上传文件未返回 file_key", 502)
+        return self._send(peer_id, "file", {"file_key": file_key}, reply_to=reply_to)
 
 
 def create_plugin() -> FeishuPlugin:

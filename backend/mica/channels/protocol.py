@@ -78,6 +78,13 @@ class ChannelManifest:
 
 
 COMMON_PUSH_SCHEMA: tuple[FieldSpec, ...] = (
+    FieldSpec(
+        "enable_builtin_llm",
+        "启用内置大模型能力（现场生成伴读 / 追问问答 / 自然语言改配置）",
+        "boolean",
+        default=False,
+        help="关闭时 0-Token 运行：电脑端已有伴读直接下发、非指令纯文本直接进待办收件箱、远程运维走零 Token 规则。",
+    ),
     FieldSpec("push_daily_briefing", "主动推送：每日简报", "boolean", default=True),
     FieldSpec("push_t0_signals", "主动推送：T0 高优即时信号", "boolean", default=True),
     FieldSpec("push_inbox_digest", "主动推送：待审收件箱提醒", "boolean", default=False),
@@ -86,6 +93,7 @@ COMMON_PUSH_SCHEMA: tuple[FieldSpec, ...] = (
 )
 
 COMMON_PUSH_DEFAULTS: dict[str, Any] = {
+    "enable_builtin_llm": False,
     "push_daily_briefing": True,
     "push_t0_signals": True,
     "push_inbox_digest": False,
@@ -105,6 +113,10 @@ class InboundMessage:
     root_id: str = ""
     msg_type: str = "text"
     text: str = ""
+    urls: list[str] = field(default_factory=list)
+    title_hint: str = ""
+    file_key: str = ""
+    file_name: str = ""
     context_token: str = ""
     raw: Any = None
 
@@ -128,6 +140,7 @@ class BriefingHeaderView:
     noise_filtered_pct: int
     distilled_count: int
     today_signal_count: int
+    sleep_note: str = ""
 
 
 @dataclass(slots=True)
@@ -156,6 +169,9 @@ class SignalCardView:
     user_verdict: str
     kept: bool
     slot: int | None = None
+    has_pdf: bool = False
+    can_read: bool = False
+    llm_enabled: bool = False
 
 
 @dataclass(slots=True)
@@ -167,6 +183,8 @@ class FeedNavView:
     shown: int
     total: int
     domains: list[str]
+    signals: list[SignalCardView] | None = None
+    briefing: BriefingHeaderView | None = None
 
 
 @dataclass(slots=True)
@@ -179,6 +197,7 @@ class ReadingReportView:
     slot: int | None = None
     part: int = 0  # 分段下发时的序号，从 1 起；parts_total 为 0 表示整篇一条
     parts_total: int = 0
+    llm_enabled: bool = False
 
 
 @dataclass(slots=True)
@@ -199,6 +218,20 @@ class HelpView:
     channel_name: str
     peer_label: str
     interactive_cards: bool
+    llm_enabled: bool = False
+
+
+@dataclass(slots=True)
+class ClipReceiptView:
+    kind: str  # "feed" | "pdf" | "inbox_link" | "inbox_text"
+    title: str
+    detail: str
+    url: str = ""
+    note: str = ""
+    clip_id: str = ""
+    candidate_id: str = ""
+    has_pdf: bool = False
+    can_read: bool = False
 
 
 @dataclass(slots=True)

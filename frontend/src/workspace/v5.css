@@ -5342,3 +5342,27 @@ form.workspace-stack > .v5-policy-savebar {
 .v5-update-pill-go { font-weight: 600; }
 .v5-update-pill-close { padding: 0 6px; opacity: 0.6; }
 .v5-update-pill-close:hover { opacity: 1; }
+
+/* 认知画像抽屉紧凑布局 */
+.v5-drawer.v5-taste-drawer { width: min(740px, 95vw); max-width: min(740px, 95vw); padding: 0; gap: 0; overflow: hidden; transition: width 160ms ease, max-width 160ms ease; }
+.v5-drawer.v5-taste-drawer.is-tuning { width: min(960px, 95vw); max-width: min(960px, 95vw); }
+.v5-taste-sticky { flex: none; background: var(--v5-surface); border-bottom: 1px solid var(--v5-line); padding: 12px 20px 0; }
+.v5-taste-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-bottom: 8px; }
+.v5-taste-title { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.v5-taste-title h2 { margin: 0; font-size: 17px; line-height: 1.25; white-space: nowrap; }
+.v5-taste-actions { display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: nowrap; }
+.v5-taste-actions .v5-btn { padding: 4px 9px; font-size: 12px; white-space: nowrap; }
+.v5-taste-tabs-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.v5-taste-tabs { display: flex; gap: 18px; }
+.v5-taste-tab { display: inline-flex; align-items: center; gap: 6px; padding: 6px 2px 8px; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--v5-muted); font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; }
+.v5-taste-tab[aria-selected="true"] { color: var(--v5-mica-strong); font-weight: 650; border-bottom-color: var(--v5-mica); }
+.v5-taste-tab small { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: var(--v5-subtle); color: var(--v5-muted); }
+.v5-taste-tab[aria-selected="true"] small { background: var(--v5-mica-soft); color: var(--v5-mica-strong); }
+.v5-taste-body { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 20px 20px; display: flex; flex-direction: column; gap: 11px; }
+.v5-taste-drawer .v5-sleep-card { padding: 8px 12px; border-radius: 10px; gap: 7px; }
+.v5-taste-drawer .v5-progress-track { height: 5px; }
+.v5-taste-fold { border: 1px solid var(--v5-line); border-radius: 10px; background: var(--v5-surface); }
+.v5-taste-fold > summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; font-size: 13px; font-weight: 600; cursor: pointer; list-style: none; }
+.v5-taste-fold > summary::-webkit-details-marker { display: none; }
+.v5-taste-fold > summary small { font-size: 11.5px; font-weight: 400; color: var(--v5-muted); }
+.v5-taste-fold-body { padding: 0 12px 10px; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }

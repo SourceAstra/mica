@@ -1,7 +1,8 @@
 # Mica 发版流程
 
-> 仓库拓扑：`origin` = SourceAstra/mica（**GitHub 主仓，100% 开源，全源码**）｜`gitee` = chris_huo/mica（国内镜像：不含后端源码，仅 win32 安装包下载）｜`mica-dev` = 私有备份仓（历史存档）
-> 工具：`build.sh`（构建+版本钩子）、`release_bump.sh`（版本信息统一升级）、`release_sync.sh`（发布说明派生）、`publish.sh`（一键发布）
+> 仓库拓扑（2026-12-10 起「本地全量 + 发布过滤」）：**本地 master = 代码 + 私有 docs（`/.private-paths` 清单）**；`origin` = SourceAstra/mica（GitHub 公共主仓，publish.sh 推送前滤除私有路径构造公共快照，tag 重指公共提交）｜`gitee` = chris_huo/mica（国内镜像：不含后端源码与私有文档，仅 win32 安装包下载）｜`mica-dev` = 私有备份仓（历史存档）
+> 工具：`build.sh`（构建+版本钩子）、`release_bump.sh`（版本信息统一升级）、`release_sync.sh`（发布说明派生）、`publish.sh`（一键发布=唯一公开推送通道；手动 `git push origin/gitee` 被 pre-push hook 拦截）
+> ⚠️ 远端 master/tag 是过滤后的公共提交，SHA 与本地 master 不同属正常；本地 `git ls-remote` 对位校验只比 tag 位置。
 
 ## 标准发版顺序（以 v0.1.3 为例）
 
@@ -9,6 +10,12 @@
 
 ```bash
 ./build.sh v0.1.3           # 首参=版本号 → 自动升级版本信息（6 处）+ 生成 docs/releases/v0.1.3.md 草稿 + 本机出全平台安装包
+```
+
+发版前回归（81 项验收缺口：路径/发现/采集/筛选/智库/伴读/端到端，离线约 6 秒）：
+
+```bash
+./run.sh release
 ```
 
 打包冒烟（deb 安装后建议跑一次；包内运行时直起 ASGI 应用验 health+4 端点，脚本自建临时数据目录、不占端口不碰真实数据）：

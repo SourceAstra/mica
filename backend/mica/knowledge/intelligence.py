@@ -6,7 +6,7 @@ import concurrent.futures
 import re
 import time
 from dataclasses import asdict, dataclass
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from urllib.parse import unquote, urlsplit
 
 from .budgets import BudgetExhausted
@@ -14,6 +14,8 @@ from .cancellation import copy_token_context
 from .discovery_preferences import PROFILE_EXCLUDED_REASON, assess_candidate
 from .domain_policy import domain_key, policy_for
 from . import runlog
+from .output_language import instruction as language_instruction
+from .settings import estimate_text_tokens, pack_units
 from .source_excerpt import (
     source_ranking_quotes,
     specific_excerpt,
@@ -427,8 +429,9 @@ def _screen_shard(
     label: str = "",
     *,
     require_pool: bool = False,
+    max_input_tokens: int = 0,
 ) -> tuple[list[Any], str]:
-    """对一个分片执行模型筛选，在切换候选前校验逐条情报。"""
+    """对一个分片执行模型筛选，在切换候选前校验逐条情报；多条的分片在发送前按输入预算复验。"""
     def validate_reply(raw: str) -> list[Any]:
         try:
             parsed = parse_json_block(raw)
@@ -451,6 +454,8 @@ def _screen_shard(
         return parsed
 
     t0 = time.monotonic()
+    # 单条无从再拆：不复验，交给模型侧裁决，避免保守估算把长摘永久挡在门外
+    verify_budget = max_input_tokens if len(shard) > 1 else 0
     try:
         reply = models.invoke_pool_model(
             app="screening",
@@ -460,6 +465,7 @@ def _screen_shard(
             messages=[{"role": "user", "content": _json(list(shard.values()))}],
             validate_reply=validate_reply,
             require_pool=require_pool,
+            max_input_tokens=verify_budget,
         )
         if reply.get("output_language", language) != language:
             raise WorkspaceError("输出语言已变更，待按新语言重新处理", 409)
@@ -668,6 +674,40 @@ def evaluate_l2_gate(
     return None
 
 
+# 单条全部保留时的输出 Token 估值：实测 184 条保留简报最大 1076，留出理由字段与更长回复的余量
+_SCREEN_OUT_TOKENS_PER_ITEM = 1500
+_SHARD_LEAD = "\n按每条记录的 domain 读取对应口径与本域活跃专题。\n"
+
+
+def _output_budget(screening_cfg: dict[str, Any]) -> int:
+    try:
+        return int(screening_cfg.get("max_output_tokens") or 0) or 8192
+    except (TypeError, ValueError):
+        return 8192
+
+
+def _pool_workers(pool_cfg: dict[str, Any], screening_cfg: dict[str, Any], model_uid: str) -> int:
+    """筛选池并发数；固定单模型或非池策略时串行。"""
+    if model_uid or not (pool_cfg.get("apps") or {}).get("screening") or screening_cfg.get("strategy", "pool") != "pool":
+        return 1
+    try:
+        workers = int(screening_cfg.get("workers") or (pool_cfg.get("app_workers") or {}).get("screening") or 1)
+    except (TypeError, ValueError):
+        workers = 1
+    return max(1, min(workers, 8))
+
+
+def screening_wave_size(models: Any, model_uid: str = "") -> int:
+    """一波并发处理的条数上限 = 并发数 × 单片条数容量；萃取按波切片，保持逐波检查反馈与配置。"""
+    try:
+        pool_cfg = models.get_model_pool() or {}
+    except (WorkspaceError, TypeError, ValueError, AttributeError):
+        pool_cfg = {}
+    screening_cfg = (pool_cfg.get("app_configs") or {}).get("screening") or {}
+    capacity = max(1, (_output_budget(screening_cfg) - 64) // _SCREEN_OUT_TOKENS_PER_ITEM)
+    return _pool_workers(pool_cfg, screening_cfg, model_uid) * capacity
+
+
 def preprocess_batch(
     models: DiscoveryModels,
     rows: list[Any],
@@ -680,6 +720,7 @@ def preprocess_batch(
     policy_record: dict[str, Any] | None = None,
     domain_anchors: dict[str, list[str]] | None = None,
     l1_admitted_ids: set[str] | None = None,
+    renew_lease: Callable[[], bool] | None = None,
 ) -> list[PreprocessedEntry]:
     taste_context = taste_context or {}
     record = policy_record or {"value": prompt}
@@ -840,46 +881,30 @@ def preprocess_batch(
         }
 
     guidance = {name: _domain_guidance(name, config) for name, config in policies.items()}
-    guidance_chars = {name: len(_json({name: config})) for name, config in guidance.items()}
+    guidance_tokens = {name: estimate_text_tokens(_json({name: config})) for name, config in guidance.items()}
 
     def shard_system(shard: dict[int, dict[str, Any]]) -> str:
         scopes = {name: guidance[name] for name in dict.fromkeys(row["domain"] for row in shard.values())}
-        return system + "\n按每条记录的 domain 读取对应口径与本域活跃专题。\n" + _json(scopes)
+        return system + _SHARD_LEAD + _json(scopes)
 
-    # 多 Worker 并发 + 装箱边界：按配置 workers 并发，同时受单批输入字符预算约束，防止超长摘要挤爆上下文。
-    try:
-        workers = int(
-            screening_cfg.get("workers")
-            or (pool_cfg.get("app_workers") or {}).get("screening")
-            or 1
-        )
-    except (TypeError, ValueError):
-        workers = 1
-    if model_uid or not pooled_screening or screening_cfg.get("strategy", "pool") != "pool":
-        workers = 1
-    workers = max(1, min(workers, 8, len(material)))
+    workers = min(_pool_workers(pool_cfg, screening_cfg, model_uid), len(material))
     items = sorted(material.items(), key=lambda kv: (kv[1]["domain"], kv[0]))
-    target_size = max(1, -(-len(items) // workers))
-    char_budget = max(4000, max_input_tokens * 2)
-    shards: list[dict[int, dict[str, Any]]] = []
-    cur_shard: dict[int, dict[str, Any]] = {}
-    cur_domains: set[str] = set()
-    cur_chars = 0
-    for idx, item in items:
-        domain = item["domain"]
-        item_chars = len(_json(item)) + 1
-        scope_chars = 0 if domain in cur_domains else guidance_chars[domain]
-        if cur_shard and (len(cur_shard) >= target_size or cur_chars + item_chars + scope_chars > char_budget):
-            shards.append(cur_shard)
-            cur_shard = {}
-            cur_domains.clear()
-            cur_chars = 0
-            scope_chars = guidance_chars[domain]
-        cur_shard[idx] = item
-        cur_domains.add(domain)
-        cur_chars += item_chars + scope_chars
-    if cur_shard:
-        shards.append(cur_shard)
+    # 固定开销 = 系统提示词 + 逐域口径引语 + 输出语言指令，须与发送前复验计入的内容一致
+    fixed_tokens = estimate_text_tokens(system + _SHARD_LEAD + "\n\n" + language_instruction(language)) + 64
+    output_budget = _output_budget(screening_cfg)
+
+    def unit_tokens(unit: tuple[int, dict[str, Any]], cur: list[tuple[int, dict[str, Any]]]) -> int:
+        # 同片内每个领域的口径只随系统提示词送一次，新领域入片时才计入口径开销
+        item = unit[1]
+        return estimate_text_tokens(_json(item)) + (
+            0 if any(i["domain"] == item["domain"] for _, i in cur) else guidance_tokens[item["domain"]])
+
+    # 双预算装箱：输出按「整片全部保留」保守估；并发数只用来把分片切薄，让一波吃得满
+    capacity = max(1, (output_budget - 64) // _SCREEN_OUT_TOKENS_PER_ITEM)
+    shards = [dict(units) for units in pack_units(
+        items, fixed_tokens=fixed_tokens, input_budget=max_input_tokens, output_budget=output_budget,
+        est_out=_SCREEN_OUT_TOKENS_PER_ITEM, measure=unit_tokens, max_units=min(capacity, -(-len(items) // workers)),
+    )]
 
     batch_t0 = time.monotonic()
     runlog.log("SCREEN", "BATCH", "started", rows=len(rows), to_model=len(material),
@@ -887,17 +912,24 @@ def preprocess_batch(
     shard_results: list[tuple[dict[int, dict[str, Any]], list[Any], str]] = []
     batch_error: WorkspaceError | None = None
     failures: list[tuple[dict[int, dict[str, Any]], WorkspaceError]] = []
+
+    def _keep_alive() -> None:
+        # 分片落地即续作业租约：长批（模型重试/回退链）不再被 20 分钟租约误判中断
+        if renew_lease is not None:
+            renew_lease()
+
     if len(shards) > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(shards))) as executor:
             # 线程池不继承上下文：每个分片各复制一份带进去，「停止萃取」才能在分片里被模型网关看到。
             futures = {
                 executor.submit(copy_token_context().run, _screen_shard, models, model_uid, shard,
                                 shard_system(shard), language, f"{i + 1}/{len(shards)}",
-                                require_pool=workers > 1): shard
+                                require_pool=workers > 1, max_input_tokens=max_input_tokens): shard
                 for i, shard in enumerate(shards)
             }
             for future in concurrent.futures.as_completed(futures):
                 shard = futures[future]
+                _keep_alive()
                 try:
                     parsed, used_uid = future.result()
                     shard_results.append((shard, parsed, used_uid))
@@ -907,8 +939,10 @@ def preprocess_batch(
                     failures.append((shard, exc))
     else:
         try:
-            parsed, used_uid = _screen_shard(models, model_uid, shards[0], shard_system(shards[0]), language, "1/1")
+            parsed, used_uid = _screen_shard(models, model_uid, shards[0], shard_system(shards[0]), language, "1/1",
+                                            max_input_tokens=max_input_tokens)
             shard_results.append((shards[0], parsed, used_uid))
+            _keep_alive()
         except BudgetExhausted as exc:
             batch_error = exc
         except WorkspaceError as exc:
@@ -927,8 +961,10 @@ def preprocess_batch(
             item_exc: WorkspaceError | None = last_exc
             for _ in range(retries):
                 try:
-                    parsed, used_uid = _screen_shard(models, model_uid, single_shard, shard_system(single_shard), language, "retry")
+                    parsed, used_uid = _screen_shard(models, model_uid, single_shard, shard_system(single_shard), language, "retry",
+                                                    max_input_tokens=max_input_tokens)
                     shard_results.append((single_shard, parsed, used_uid))
+                    _keep_alive()
                     item_exc = None
                     break
                 except BudgetExhausted as exc:

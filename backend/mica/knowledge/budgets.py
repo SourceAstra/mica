@@ -13,17 +13,15 @@ from .model_pricing import resolve_pricing
 from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
 
-DAILY_DEFAULTS = {"model": 100, "search": 100, "feed": 200}
+DAILY_DEFAULTS = {"model": 100, "search": 100}
 DEFAULT_DAILY_COST_CAP_CNY = 0.0
 _MAX_COST_CAP_CNY = 100_000.0
 _FIELDS = {
     "model": ("model", "daily_requests_cap"),
     "search": ("search", "daily_search_cap"),
-    "feed": ("feed_budget", "daily_requests_cap"),
 }
-_LABELS = {"model": "模型调用", "search": "搜索", "feed": "公开来源抓取"}
+_LABELS = {"model": "模型调用", "search": "搜索"}
 _MAX_SAFE_INTEGER = 2**53 - 1
-FEED_BUDGET_TABLE = "CREATE TABLE IF NOT EXISTS feed_daily_budget (day TEXT PRIMARY KEY, attempts INTEGER NOT NULL)"
 
 
 class BudgetExhausted(WorkspaceError):
@@ -83,10 +81,7 @@ def read_cost_limit(db: sqlite3.Connection) -> float:
 
 
 def usage(db: sqlite3.Connection, day: str, kind: str) -> dict[str, int]:
-    if kind == "feed":
-        row = db.execute("SELECT attempts FROM feed_daily_budget WHERE day=?", (day,)).fetchone()
-    else:
-        row = db.execute("SELECT used FROM budget_ledger WHERE day=? AND kind=?", (day, kind)).fetchone()
+    row = db.execute("SELECT used FROM budget_ledger WHERE day=? AND kind=?", (day, kind)).fetchone()
     return {"used": row[0] if row else 0, "cap": read_limit(db, kind)}
 
 
@@ -97,18 +92,6 @@ def _charge(kind: str, current: dict[str, int], amount: int) -> int:
     if used > current["cap"]:
         raise BudgetExhausted(kind, current["cap"])
     return used
-
-
-def reserve_feed(db: sqlite3.Connection, day: str, amount: int = 1) -> dict[str, int]:
-    """与来源或补摘租约在同一个写事务中扣减。"""
-    current = usage(db, day, "feed")
-    used = _charge("feed", current, amount)
-    db.execute("DELETE FROM feed_daily_budget WHERE day<?", (day,))
-    db.execute(
-        "INSERT INTO feed_daily_budget VALUES (?,?) ON CONFLICT(day) DO UPDATE SET attempts=excluded.attempts",
-        (day, used),
-    )
-    return {"used": used, "cap": current["cap"]}
 
 
 def reserve(
@@ -125,8 +108,6 @@ def reserve(
     if kind not in _FIELDS:
         raise WorkspaceError("预算类别无效", 422)
     day = _now()[:10]
-    if kind == "feed":
-        return {"day": day, "kind": kind, **reserve_feed(db, day, amount)}
     if kind == "model":
         cost_cap = read_cost_limit(db)
         if cost_cap > 0:

@@ -574,11 +574,11 @@ export type SourceSuggestion = Pick<
 
 export type DiscoveryStage = {
   enabled: boolean; time: string; model_uid: string; use_default_model?: boolean; auto_recommend?: boolean;
-  max_sources?: number; entries_per_source_run?: number; candidate_retention_limit?: number;
+  entries_per_source_run?: number; candidate_retention_limit?: number;
   http_timeout_seconds?: number; http_total_timeout_seconds?: number; arxiv_results?: number;
   source_backoff_hours?: number; source_backoff_max_hours?: number;
   dedup_days?: number; dedup_reference_limit?: number; continuation_minutes?: number;
-  round_limit?: number; concurrency?: number; model_batch_size?: number;
+  round_limit?: number; concurrency?: number;
   excerpt_limit?: number; excerpt_attempts?: number; excerpt_timeout_seconds?: number;
   excerpt_backoff_minutes?: number; excerpt_backoff_max_minutes?: number;
   job_attempts?: number; job_backoff_minutes?: number; job_backoff_max_minutes?: number;
@@ -625,7 +625,7 @@ export type DiscoveryProcessingResult = {
   deferred_only?: boolean;
   auto_resume?: boolean; retry_limit_reached?: boolean;
   paused_pending?: number; excerpt_exhausted?: number;
-  excerpt_blocker?: "disabled" | "budget" | null;
+  excerpt_blocker?: "disabled" | null;
   /** 用户主动停止了本轮萃取（区别于租约丢失等被动中断）。 */
   cancelled?: boolean;
   pending?: number; has_more?: boolean; manual?: boolean; progress?: DiscoveryScreeningProgress;
@@ -816,6 +816,13 @@ export type InboxEntry = {
   route_hint: string;
   target_id: string;
   created_at: string;
+  mobile_kind?: "link" | "text";
+  mobile_status?: "pending" | "captured" | string;
+  captured_char_count?: number;
+  url?: string;
+  content?: string;
+  channel_id?: string;
+  fail_reason?: string;
 };
 
 export type StudioIdea = {
@@ -928,7 +935,6 @@ export type ModelPoolEntry = {
   is_private_boundary: boolean;
   max_output_tokens: number;
   timeout_seconds: number;
-  max_input_tokens?: number;
   context_window?: number;
   enabled: boolean;
   pricing?: Omit<ModelPricing, "source" | "matched_rule"> | null;
@@ -1041,16 +1047,9 @@ export type DomainPolicyConfig = {
   broad_source_patterns: string[];
   min_relevance: number;
   min_depth: number;
-  dedup_threshold: number;
   drop_routine_signals: boolean;
   academic_engine: "auto" | "pubmed" | "arxiv" | "both" | "none";
   audit_pass_score: number;
-  audit_weights: {
-    accuracy: number;
-    rigor: number;
-    depth: number;
-    clarity: number;
-  };
   doc_types: DomainDocTypeConfig[];
 };
 

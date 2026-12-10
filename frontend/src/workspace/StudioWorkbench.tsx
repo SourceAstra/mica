@@ -1120,8 +1120,13 @@ export function StudioWorkbench({
 
 
   const handleImportMarkdown = async (file: File) => {
+    if (!record?.revision_id) {
+      setError("请等待稿件加载完成后再导入");
+      return;
+    }
     const fd = new FormData();
     fd.append("file", file);
+    fd.append("revision_id", record.revision_id);
     setBusy(true);
     setError("");
     try {

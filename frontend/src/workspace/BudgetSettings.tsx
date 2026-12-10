@@ -10,16 +10,14 @@ type BudgetRecord = {
     day: string;
     model: { used: number; cap: number };
     search: { used: number; cap: number };
-    feed: { used: number; cap: number };
     cost: { used: number; cap: number; saved: number; currency: string };
   };
 };
-type Limits = { model: string; search: string; feed: string };
+type Limits = { model: string; search: string };
 type BudgetKey = keyof Limits;
 const keys = [
   ["model", "模型调用"],
   ["search", "搜索"],
-  ["feed", "公开来源抓取"],
 ] as const;
 
 const costPresets = [
@@ -34,7 +32,7 @@ const costPresets = [
 
 export function BudgetSettings({ onSaved }: { onSaved: () => void }) {
   const [saved, setSaved] = useState<BudgetRecord | null>(null);
-  const [limits, setLimits] = useState<Limits>({ model: "", search: "", feed: "" });
+  const [limits, setLimits] = useState<Limits>({ model: "", search: "" });
   const [costCap, setCostCap] = useState("0");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -46,7 +44,6 @@ export function BudgetSettings({ onSaved }: { onSaved: () => void }) {
     setLimits({
       model: String(record.budget.model.cap),
       search: String(record.budget.search.cap),
-      feed: String(record.budget.feed.cap),
     });
     setCostCap(String(record.budget.cost?.cap ?? 0));
   };

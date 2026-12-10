@@ -758,7 +758,15 @@ function TechnicalReadingWorkbench({
       }
     } finally {
       if (reportAbortRef.current === op) {
-        if (previous && !receivedReport) applyReport(previous);
+        if (!receivedReport) {
+          if (previous) {
+            applyReport(previous);
+          } else {
+            setMarkdown("");
+            setReportModel("");
+            setReportCreatedAt("");
+          }
+        }
         reportAbortRef.current = null;
         setStreaming(false);
       }

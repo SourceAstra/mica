@@ -291,7 +291,7 @@ class ChannelPushScheduler:
                                 continue
                             # 没有交互卡片的通道（微信）靠编号操作，即时推送的信号也要占一个编号
                             slot = self.engine.allocate_push_slot(plugin, peer)
-                            view = self.engine._to_signal_view(sig, slot=slot)
+                            view = self.engine._to_signal_view(sig, slot=slot, llm_enabled=self.engine._llm_enabled(cfg))
                             try:
                                 msg_id = plugin.render_and_send_signal(peer, view)
                                 target_type = "candidate" if view.candidate_id else "signal_cluster"

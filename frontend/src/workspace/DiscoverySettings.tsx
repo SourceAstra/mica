@@ -31,6 +31,8 @@ const DIRECTION_STATUS = {
 };
 
 type DiscoveryWork = "collection" | "screening";
+type StageTab = DiscoveryWork | "sleep";
+const stageTabs = [{ id: "collection", label: "主动采集" }, { id: "screening", label: "AI 筛选与提炼" }, { id: "sleep", label: "每日睡梦" }] as const;
 
 function withRuntime(saved: DiscoveryOverview, next: DiscoveryOverview): DiscoveryOverview {
   return {
@@ -120,6 +122,7 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
+  const [stageTab, setStageTab] = useState<StageTab>("collection");
   const [sleepLogOpen, setSleepLogOpen] = useState(false);
   const [sleepModelDraft, setSleepModelDraft] = useState<NumberDraft<AppNumberKey> | null>(null);
   const saveEpoch = useRef(0);
@@ -301,7 +304,8 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
             </datalist>
           </label>
         </header>
-        <ScheduleStage title="主动采集" icon={<Radio size={17} aria-hidden="true" />} description="从已启用的知识源获取新线索。">
+        <Tabs id="discovery-stage" className="workspace-tabs-line settings-section-tabs" label="自动化阶段" active={stageTab} items={stageTabs} onChange={setStageTab} />
+        {stageTab === "collection" && <ScheduleStage title="主动采集" icon={<Radio size={17} aria-hidden="true" />} description="从已启用的知识源获取新线索。">
           <div className="settings-fields">
             <label>采集安排
               <select value={dailyCollection ? "daily" : "manual"} onChange={(event) => {
@@ -350,9 +354,9 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
               </div>
             </details>
           )}
-        </ScheduleStage>
+        </ScheduleStage>}
 
-        <ScheduleStage title="AI 筛选与提炼" icon={<Filter size={17} aria-hidden="true" />} enabled={draft.screening.enabled}
+        {stageTab === "screening" && <ScheduleStage title="AI 筛选与提炼" icon={<Filter size={17} aria-hidden="true" />} enabled={draft.screening.enabled}
           description="筛选已采集的线索，并用 AI 提炼摘要。"
           onToggle={(enabled) => patch("screening", { enabled })}
         >
@@ -381,9 +385,9 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
             <button type="button" className="workspace-text" onClick={openPrompts}>编辑筛选规则 <ArrowUpRight size={14} aria-hidden="true" /></button>
           </div>
           <ScreeningStatus {...screening} />
-        </ScheduleStage>
+        </ScheduleStage>}
 
-      {sleep && (
+      {stageTab === "sleep" && sleep && (
         <ScheduleStage title="每日睡梦" icon={<Moon size={17} aria-hidden="true" />} enabled={sleep.enabled}
           description="复盘伴读与收藏反馈，改进后续发现。"
           onToggle={(enabled) => patchDraft((value) => ({ ...value, sleep: { ...sleep, enabled } }))}
@@ -698,11 +702,11 @@ const stageFieldCopy: Record<DiscoveryWork, Partial<Record<DiscoveryLimitField["
     round_limit: { label: "定时每轮来源上限", hint: "手动采集按 4 倍计算，最多 100 个来源。" },
     concurrency: { label: "同时采集来源数" },
     entries_per_source_run: { label: "每个来源收录上限" },
+    http_timeout_seconds: { label: "单次请求超时（秒）" },
     arxiv_results: { label: "arXiv 论文数", hint: "来源链接指定数量时，以链接为准。" },
   },
   screening: {
     round_limit: { label: "每轮筛选条数" },
-    model_batch_size: { label: "每批交给 AI 的条数" },
     excerpt_limit: { label: "每轮补抓正文数", hint: "设为 0 可关闭补抓。" },
   },
 };
@@ -715,22 +719,13 @@ function StageLimits({ kind, stage, fields, onChange }: {
 }) {
   if (!fields?.length) return null;
   const copy = stageFieldCopy[kind];
-  const common = fields.filter(({ key }) => copy[key]);
-  const advanced = fields.filter(({ key }) => !copy[key]);
-  const renderField = ({ key, label, default: fallback, min, max }: DiscoveryLimitField) => {
+  return <div className="settings-fields discovery-quantity-fields">{fields.map(({ key, label, default: fallback, min, max }) => {
     const value = stage[key] ?? fallback;
-    const hint = copy[key]?.hint ?? (key === "candidate_retention_limit" ? "只影响发现候选的保留数量。" : undefined);
+    const hint = copy[key]?.hint;
     return <label key={key}>{copy[key]?.label ?? label}
       <input type="number" inputMode="numeric" required min={min} max={max} step={1} value={Number.isFinite(value) ? value : ""}
         onChange={(event) => onChange({ [key]: event.target.valueAsNumber })} />
       {hint && <small>{hint}</small>}
     </label>;
-  };
-  return <>
-    <div className="settings-fields discovery-quantity-fields">{common.map(renderField)}</div>
-    {advanced.length > 0 && <details className="settings-disclosure" onInvalid={(event) => { event.currentTarget.open = true; }}>
-      <summary>高级运行参数 <ChevronDown size={16} aria-hidden="true" /></summary>
-      <div className="settings-fields">{advanced.map(renderField)}</div>
-    </details>}
-  </>;
+  })}</div>;
 }

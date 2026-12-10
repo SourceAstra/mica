@@ -123,6 +123,8 @@ export function TasteModelDrawer({
 
   const [topicsExpanded, setTopicsExpanded] = useState(false);
   const [showHiddenTopics, setShowHiddenTopics] = useState(false);
+  const [privacyOpen, setPrivacyOpen] = useState(false);
+  const [conceptsExpanded, setConceptsExpanded] = useState(false);
 
   const [conceptPolarity, setConceptPolarity] = useState<"prefer" | "suppress">("prefer");
   const [conceptTerm, setConceptTerm] = useState("");
@@ -416,90 +418,81 @@ export function TasteModelDrawer({
   const provenHosts = taste?.source_signals?.proven_hosts || [];
   const noisyHosts = taste?.source_signals?.noisy_hosts || [];
 
+  const shownPreferred = conceptsExpanded ? preferredConcepts : preferredConcepts.slice(0, 8);
+  const shownSuppressed = conceptsExpanded ? suppressedConcepts : suppressedConcepts.slice(0, 8);
+  const hiddenConceptCount = (preferredConcepts.length - shownPreferred.length) + (suppressedConcepts.length - shownSuppressed.length);
+  const anchorCount = taste?.active_anchors?.length ?? 0;
+  const deltaList = (taste?.recent_deltas || []).slice(0, 8);
+
   return (
     <div className="v5-backdrop" onClick={close}>
       <section
-        className="v5-drawer"
+        className={`v5-drawer v5-taste-drawer${drawerTab === "tuning" ? " is-tuning" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-label="AI 对我的认知画像"
-        style={drawerTab === "tuning" ? { width: "min(960px, 92vw)", maxWidth: "min(960px, 92vw)" } : undefined}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="v5-drawer-head">
-          <div>
-            <div className="v5-eyebrow">LIVING TASTE MODEL · REV.{taste?.revision ?? "-"}</div>
-            <h2 style={{ margin: "0 0 4px", fontSize: 21 }}>AI 对我的认知画像</h2>
-            <p style={{ margin: 0, fontSize: 12.5, color: "var(--v5-muted)" }}>
-              基于近 30 天 {taste?.signal_count_30d ?? 0} 次行为信号自动演化 · 仅本机计算
-            </p>
+        <div className="v5-taste-sticky">
+          <div className="v5-taste-head">
+            <div className="v5-taste-title">
+              <h2>AI 对我的认知画像</h2>
+              <span className="v5-badge mica v5-tabular">REV.{taste?.revision ?? "-"}</span>
+              <span style={{ fontSize: 12, color: "var(--v5-muted)", whiteSpace: "nowrap" }}>
+                近 30 天 {taste?.signal_count_30d ?? 0} 次信号 · 仅本机计算
+              </span>
+            </div>
+            <div className="v5-taste-actions">
+              {drawerTab !== "tuning" && (
+                <>
+                  <button type="button" className={`v5-btn${historyOpen ? " soft" : ""}`} disabled={busy} onClick={toggleHistory} title="查看历史版本并回滚">
+                    <History size={13} aria-hidden="true" /> {historyOpen ? "返回画像" : "历史版本"}
+                  </button>
+                  <button type="button" className="v5-btn" disabled={busy} onClick={evolveNow}>
+                    <RefreshCw size={13} aria-hidden="true" /> 重新提炼
+                  </button>
+                </>
+              )}
+              <button type="button" className="v5-btn" onClick={close} aria-label="关闭抽屉" style={{ padding: "4px 6px" }}>
+                <X size={15} aria-hidden="true" />
+              </button>
+            </div>
           </div>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+
+          <div className="v5-taste-tabs-bar">
+            <div role="tablist" aria-label="睡梦模式切换" className="v5-taste-tabs">
+              <button type="button" role="tab" aria-selected={drawerTab === "consolidation"} className="v5-taste-tab" onClick={() => setDrawerTab("consolidation")}>
+                睡梦巩固 <small>正向画像</small>
+              </button>
+              <button type="button" role="tab" aria-selected={drawerTab === "tuning"} className="v5-taste-tab" onClick={() => setDrawerTab("tuning")}>
+                睡梦调优 <small>去噪提纯</small>
+              </button>
+            </div>
             {drawerTab !== "tuning" && (
-              <>
-                <button
-                  type="button"
-                  className={`v5-btn${historyOpen ? " soft" : ""}`}
-                  disabled={busy}
-                  onClick={toggleHistory}
-                  title="查看历史版本并回滚"
-                >
-                  <History size={14} aria-hidden="true" /> {historyOpen ? "返回画像" : "历史版本 / 回滚"}
-                </button>
-                <button type="button" className="v5-btn" disabled={busy} onClick={evolveNow}>
-                  <RefreshCw size={14} aria-hidden="true" /> 重新提炼
-                </button>
-              </>
+              <button
+                type="button"
+                className="v5-badge mica"
+                style={{ cursor: "pointer", marginBottom: 4 }}
+                aria-expanded={privacyOpen}
+                title="隐私守恒（P01）：所有 local_only 文档与私有约束仅留在本地"
+                onClick={() => setPrivacyOpen((v) => !v)}
+              >
+                <ShieldCheck size={12} aria-hidden="true" /> local_only 仅留本地
+              </button>
             )}
-            <button type="button" className="v5-btn" onClick={close} aria-label="关闭抽屉">
-              <X size={15} aria-hidden="true" />
-            </button>
           </div>
         </div>
 
-        <div role="tablist" aria-label="睡梦模式切换" style={{ display: "flex", gap: 8, marginBottom: 4 }}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={drawerTab === "consolidation"}
-            className={`v5-btn${drawerTab === "consolidation" ? " primary" : " soft"}`}
-            onClick={() => setDrawerTab("consolidation")}
-          >
-            睡梦巩固（正向认知画像）
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={drawerTab === "tuning"}
-            className={`v5-btn${drawerTab === "tuning" ? " primary" : " soft"}`}
-            onClick={() => setDrawerTab("tuning")}
-          >
-            睡梦调优（去噪与源头提纯）
-          </button>
-        </div>
-
+        <div className="v5-taste-body">
         {drawerTab === "tuning" ? (
           <SleepTuningPanel openProfile={openProfile} onApplied={() => onUpdated(taste?.revision ?? 0)} />
         ) : (
         <>
-        <div
-          style={{
-            padding: "9px 12px",
-            borderRadius: 9,
-            background: "var(--v5-mica-soft)",
-            border: "1px solid var(--v5-mica-border)",
-            fontSize: 12.5,
-            color: "var(--v5-mica-strong)",
-            display: "flex",
-            gap: 8,
-            alignItems: "center",
-          }}
-        >
-          <ShieldCheck size={16} style={{ flex: "none" }} />
-          <span>
+        {privacyOpen && (
+          <p className="workspace-banner" style={{ margin: 0, fontSize: 12 }}>
             <strong>隐私守恒（P01）</strong>：所有 <code>local_only</code> 文档与私有约束仅留在本地。外发给筛选模型的仅为下方的脱敏公开主题权重与偏好条款。
-          </span>
-        </div>
+          </p>
+        )}
 
         {error && <p className="workspace-error" role="alert">{error}</p>}
         {notice && <p className="workspace-banner" role="status">{notice}</p>}
@@ -508,25 +501,13 @@ export function TasteModelDrawer({
           <div className="v5-sleep-card">
             <div className="v5-sleep-card-head">
               <div className="v5-sleep-card-title">
-                <span>
-                  🌙 昨夜睡梦巩固明细（rev.{sleepSummary.from_revision ?? "?"} → rev.{sleepSummary.to_revision ?? taste?.revision ?? "?"}）
-                </span>
-                {sleepSummary.sleep_day && (
-                  <span style={{ fontSize: 11, color: "var(--v5-muted)", fontWeight: 500 }}>
-                    {sleepSummary.sleep_day}
-                  </span>
-                )}
+                <span>🌙 昨夜巩固 rev.{sleepSummary.from_revision ?? "?"} → rev.{sleepSummary.to_revision ?? taste?.revision ?? "?"}</span>
+                {sleepSummary.sleep_day && <span style={{ fontSize: 11, color: "var(--v5-muted)", fontWeight: 500 }}>· {sleepSummary.sleep_day}</span>}
               </div>
               <div className="v5-sleep-card-actions">
                 {sleepSummary.from_revision != null && (
-                  <button
-                    type="button"
-                    className="v5-btn"
-                    style={{ padding: "3px 8px", fontSize: 11 }}
-                    disabled={busy}
-                    onClick={() => void rollbackTo(sleepSummary.from_revision!)}
-                  >
-                    <RotateCcw size={12} aria-hidden="true" /> 一键回滚到 v{sleepSummary.from_revision}
+                  <button type="button" className="v5-btn" style={{ padding: "3px 8px", fontSize: 11 }} disabled={busy} onClick={() => void rollbackTo(sleepSummary.from_revision!)}>
+                    <RotateCcw size={12} aria-hidden="true" /> 回滚 v{sleepSummary.from_revision}
                   </button>
                 )}
                 <button
@@ -781,7 +762,7 @@ export function TasteModelDrawer({
                   </div>
                 </div>
               </div>
-              <div className="workspace-card" style={{ padding: "12px 14px", display: "flex", flexDirection: "column", gap: 11 }}>
+              <div className="workspace-card" style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: 8 }}>
                 {shownTopics.map((t) => {
                   const pct = Math.round(t.affinity * 100);
                   const arrow = t.trend === "up" ? "↑" : t.trend === "down" ? "↓" : "";
@@ -914,7 +895,7 @@ export function TasteModelDrawer({
               <div className="workspace-cardhead" style={{ marginBottom: 6 }}>
                 <h3 style={{ margin: 0, fontSize: 14 }}>2. 细粒度概念与信息形态偏好</h3>
               </div>
-              <div className="workspace-card" style={{ padding: "12px 14px", display: "flex", flexDirection: "column", gap: 10 }}>
+              <div className="workspace-card" style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: 8 }}>
                 {!preferredConcepts.length && !suppressedConcepts.length && !typeEntries.length && (
                   <p className="workspace-note" style={{ margin: 0 }}>
                     采纳和价值评价积累概念与内容形态偏好。「已知」用于减少重复内容推荐。你也可以手动添加关注概念。
@@ -923,7 +904,7 @@ export function TasteModelDrawer({
                 {preferredConcepts.length > 0 && (
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                     <span style={{ fontSize: 12.5, color: "var(--v5-muted)" }}>偏好概念：</span>
-                    {preferredConcepts.map(([term, val]) => (
+                    {shownPreferred.map(([term, val]) => (
                       <span key={term} className="v5-badge mica v5-tabular">
                         {term} +{Math.round(val.score * 100)}%
                         <button
@@ -953,7 +934,7 @@ export function TasteModelDrawer({
                 {suppressedConcepts.length > 0 && (
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                     <span style={{ fontSize: 12.5, color: "var(--v5-muted)" }}>自动降噪：</span>
-                    {suppressedConcepts.map(([term, val]) => (
+                    {shownSuppressed.map(([term, val]) => (
                       <span key={term} className="v5-badge danger v5-tabular">
                         {term} {Math.round(val.score * 100)}%
                         <button
@@ -979,6 +960,11 @@ export function TasteModelDrawer({
                       </span>
                     ))}
                   </div>
+                )}
+                {(hiddenConceptCount > 0 || conceptsExpanded) && (
+                  <button type="button" className="v5-btn" style={{ alignSelf: "flex-start", padding: "2px 8px", fontSize: 11.5 }} onClick={() => setConceptsExpanded((v) => !v)}>
+                    {conceptsExpanded ? "收起概念" : `展开其余 ${hiddenConceptCount} 个概念`}
+                  </button>
                 )}
                 {typeEntries.length > 0 && (
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
@@ -1178,16 +1164,15 @@ export function TasteModelDrawer({
               </div>
             </div>
 
-            <div>
-              <h3 style={{ margin: "0 0 6px", fontSize: 14 }}>4. 当前追踪锚点（active_anchors）</h3>
-              <div className="workspace-card" style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: 8, fontSize: 12.5 }}>
-                {taste?.active_anchors?.length ? (
+            <details className="v5-taste-fold">
+              <summary>
+                <span>4. 追踪锚点与信源域名</span>
+                <small>{anchorCount} 锚点 · {provenHosts.length} 高信噪{noisyHosts.length ? ` · ${noisyHosts.length} 降噪` : ""} ▾</small>
+              </summary>
+              <div className="v5-taste-fold-body">
+                {anchorCount > 0 ? (
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {taste.active_anchors.map((anchor, idx) => (
-                      <span key={`${anchor}-${idx}`} className="v5-badge info">
-                        {anchor}
-                      </span>
-                    ))}
+                    {taste!.active_anchors.map((anchor, idx) => <span key={`${anchor}-${idx}`} className="v5-badge info">{anchor}</span>)}
                   </div>
                 ) : (
                   <span className="workspace-note">暂无活跃追踪锚点。</span>
@@ -1197,47 +1182,43 @@ export function TasteModelDrawer({
                     {provenHosts.length > 0 && (
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                         <span style={{ fontSize: 12, color: "var(--v5-muted)" }}>高信噪域名：</span>
-                        {provenHosts.map((host) => (
-                          <span key={`ph-${host}`} className="v5-badge mica">{host}</span>
-                        ))}
+                        {provenHosts.map((host) => <span key={`ph-${host}`} className="v5-badge mica">{host}</span>)}
                       </div>
                     )}
                     {noisyHosts.length > 0 && (
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                         <span style={{ fontSize: 12, color: "var(--v5-muted)" }}>降噪域名：</span>
-                        {noisyHosts.map((host) => (
-                          <span key={`nh-${host}`} className="v5-badge danger">{host}</span>
-                        ))}
+                        {noisyHosts.map((host) => <span key={`nh-${host}`} className="v5-badge danger">{host}</span>)}
                       </div>
                     )}
                   </div>
                 )}
               </div>
-            </div>
+            </details>
 
-            <div>
-              <h3 style={{ margin: "0 0 6px", fontSize: 14 }}>5. 最近行为与睡梦演变记录</h3>
-              <div className="workspace-card" style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5 }}>
-                {(taste?.recent_deltas || []).slice(0, 8).map((d, idx) => (
+            <details className="v5-taste-fold">
+              <summary>
+                <span>5. 最近行为与睡梦演变记录</span>
+                <small>{deltaList.length} 条记录 ▾</small>
+              </summary>
+              <div className="v5-taste-fold-body">
+                {deltaList.map((d, idx) => (
                   <div key={`${d.at}-${idx}`} style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "baseline" }}>
                     <div style={{ minWidth: 0 }}>
                       <span className="v5-badge info" style={{ marginRight: 6 }}>{d.action}</span>
                       <span>《{d.target}》→ {d.effect}</span>
                     </div>
-                    {d.at && (
-                      <span style={{ fontSize: 11, color: "var(--v5-muted)", whiteSpace: "nowrap" }}>
-                        {date(d.at)}
-                      </span>
-                    )}
+                    {d.at && <span style={{ fontSize: 11, color: "var(--v5-muted)", whiteSpace: "nowrap" }}>{date(d.at)}</span>}
                   </div>
                 ))}
-                {!taste?.recent_deltas?.length && <span className="workspace-note">暂无近期变更记录。</span>}
+                {!deltaList.length && <span className="workspace-note">暂无近期变更记录。</span>}
               </div>
-            </div>
+            </details>
           </>
         )}
         </>
         )}
+        </div>
       </section>
     </div>
   );

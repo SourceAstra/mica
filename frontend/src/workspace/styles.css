@@ -812,7 +812,16 @@ body.mica-workspace-body.theme-light {
 }
 .workspace-inboxdl dd {
   margin: 0;
+  min-width: 0;
 }
+.workspace-inbox-url { word-break: break-all; color: var(--muted); font-size: 12px; }
+.workspace-inbox-preview {
+  margin-top: 8px; padding: 8px 10px; border-radius: 8px;
+  border: 1px solid var(--line); background: rgba(23, 89, 74, 0.04); font-size: 12.5px; line-height: 1.5;
+}
+.workspace-inbox-preview p { margin: 0; color: var(--muted); white-space: pre-wrap; word-break: break-word; }
+.workspace-inbox-preview p:first-child { margin-bottom: 4px; font-weight: 600; color: var(--accent, #17594a); }
+.workspace-inbox-time { margin-left: auto; }
 .workspace-wechatpreview {
   border: 1px solid var(--line);
   border-radius: 14px;

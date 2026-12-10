@@ -70,8 +70,7 @@ const modelSummaryPriceText = (model: ModelPoolEntry) => {
 const modelNumbers: NumberField<ModelNumberKey>[] = [
   { key: "max_output_tokens", label: "默认输出上限（Token）", min: 256, max: 65536 },
   { key: "timeout_seconds", label: "默认请求超时（秒）", min: 5, max: 600 },
-  { key: "max_input_tokens", label: "输入上限（Token）", min: 2000, max: 2000000, inherit: true, hint: "可选，用于主备切换时重装睡梦批次。" },
-  { key: "context_window", label: "上下文窗口（Token）", min: 2000, max: 2000000, inherit: true, hint: "可选，留空按应用预算估算。" },
+  { key: "context_window", label: "上下文窗口（Token）", min: 2000, max: 2000000, inherit: true, hint: "可选，输入预算按窗口扣除输出余量推导；本地小模型请按实际填写。" },
 ];
 const screeningNumbers = new Set<AppNumberKey>(["workers", "max_input_tokens", "max_item_chars"]);
 const routeLimit = 16;
@@ -168,7 +167,7 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
   const [usageKey, setUsageKey] = useState(0);
   const [focusModelKey, setFocusModelKey] = useState("");
   const [currencyByUid, setCurrencyByUid] = useState<Record<string, PricingCurrency>>({});
-  const [budget, setBudget] = useState<Record<"model" | "search" | "feed", { used: number; cap: number }> | null>(null);
+  const [budget, setBudget] = useState<Record<"model" | "search", { used: number; cap: number }> | null>(null);
   const testOp = useRef<AiOperation | null>(null);
   const editsModels = tab === "pool" || tab === "routes" || tab === "add";
   const loaded = editor !== null;
@@ -364,7 +363,7 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
         {tab === "usage" && <>
           {budget && (
             <dl className="settings-budget" aria-label="今日使用量">
-              {([["model", "模型调用"], ["search", "搜索"], ["feed", "公开来源抓取"]] as const).map(([key, label]) => (
+              {([["model", "模型调用"], ["search", "搜索"]] as const).map(([key, label]) => (
                 <div key={key}>
                   <dt>{label}</dt>
                   <dd>{budget[key].used} <small> / {budget[key].cap}</small></dd>

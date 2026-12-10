@@ -7,6 +7,7 @@ from typing import Any
 from mica.channels.engine import VERDICT_LABELS
 from mica.channels.protocol import (
     BriefingHeaderView,
+    ClipReceiptView,
     FeedNavView,
     HelpView,
     InboxItemView,
@@ -78,8 +79,8 @@ def _btn_url(
     }
 
 
-def _button_row(
-    buttons: list[dict[str, Any]],
+def _column_row(
+    components: list[dict[str, Any]],
     *,
     weights: list[int] | None = None,
 ) -> dict[str, Any]:
@@ -89,9 +90,9 @@ def _button_row(
             "width": "weighted",
             "weight": weights[idx] if weights and idx < len(weights) else 1,
             "vertical_align": "center",
-            "elements": [btn],
+            "elements": [component],
         }
-        for idx, btn in enumerate(buttons[:4])
+        for idx, component in enumerate(components[:4])
     ]
     return {
         "tag": "column_set",
@@ -99,33 +100,6 @@ def _button_row(
         "horizontal_spacing": "6px",
         "columns": cols,
     }
-
-
-def _select_rating(cluster_id: str, verdict: str) -> dict[str, Any]:
-    options: list[dict[str, Any]] = [
-        {"text": {"tag": "plain_text", "content": "🔥 高价值"}, "value": "high_value"},
-        {"text": {"tag": "plain_text", "content": "👌 有用"}, "value": "useful"},
-        {"text": {"tag": "plain_text", "content": "✓ 已知"}, "value": "known"},
-        {"text": {"tag": "plain_text", "content": "📉 太浅"}, "value": "too_shallow"},
-        {"text": {"tag": "plain_text", "content": "✕ 过滤"}, "value": "irrelevant"},
-    ]
-    if verdict:
-        options.append({"text": {"tag": "plain_text", "content": "↩ 撤销评价"}, "value": "__restore__"})
-    comp: dict[str, Any] = {
-        "tag": "select_static",
-        "placeholder": {"tag": "plain_text", "content": "评价"},
-        "width": "fill",
-        "options": options,
-        "behaviors": [
-            {
-                "type": "callback",
-                "value": {"action": "rate", "cluster_id": cluster_id},
-            }
-        ],
-    }
-    if verdict:
-        comp["initial_option"] = verdict
-    return comp
 
 
 def _notation(text: str) -> dict[str, Any]:
@@ -168,6 +142,8 @@ def render_briefing_header(view: BriefingHeaderView) -> dict[str, Any]:
     blocks = [synthesis]
     if domain_summary:
         blocks.append(f"\n**领域分布**：{domain_summary}")
+    if view.sleep_note:
+        blocks.append(f"\n🌙 {_clip(view.sleep_note, 180)}")
 
     elements: list[dict[str, Any]] = [
         {"tag": "markdown", "content": "\n".join(blocks)},
@@ -182,7 +158,7 @@ def render_briefing_header(view: BriefingHeaderView) -> dict[str, Any]:
         ),
         _btn_callback("收件箱", {"action": "cmd", "cmd": "inbox"}),
     ]
-    elements.append(_button_row(btns))
+    elements.append(_column_row(btns))
 
     subtitle = (
         f"扫描 {view.scanned_sources} 源 · "
@@ -196,7 +172,7 @@ def render_briefing_header(view: BriefingHeaderView) -> dict[str, Any]:
         template="wathet",
         subtitle=subtitle,
         tags=tags,
-        footer_note="以下将下发精选信号卡，可直接点击评价、入库或触发 AI 精读。",
+        footer_note="以下将下发精选信号卡，可直接筛选高价值、入库或获取公开 PDF。",
     )
 
 
@@ -245,30 +221,54 @@ def render_signal(view: SignalCardView) -> dict[str, Any]:
         md_lines.append(f"**命中探针**：{', '.join(view.matched_probes[:3])}")
     if view.conflict_summary:
         md_lines.append(f"**⚠️ 智库冲突**：{_clip(view.conflict_summary, 160)}")
+    if view.source_url.startswith(("http://", "https://")):
+        md_lines.append(f"🔗 [查看原文]({view.source_url})")
 
     cid = view.cluster_id
     verdict = view.user_verdict
+    is_high = verdict == "high_value"
+    is_filtered = verdict == "irrelevant"
     controls: list[dict[str, Any]] = [
-        _select_rating(cid, verdict),
+        _btn_callback(
+            "✓ 高价值" if is_high else "高价值",
+            {"action": "restore" if is_high else "feedback", "cluster_id": cid, "verdict": "high_value"},
+            btn_type="primary" if is_high else "default",
+        ),
+    ]
+    if not view.has_pdf:
+        controls.append(
+            _btn_callback(
+                "↩ 已过滤" if is_filtered else "过滤",
+                {"action": "restore" if is_filtered else "feedback", "cluster_id": cid, "verdict": "irrelevant"},
+            )
+        )
+    controls.append(
         _btn_callback(
             "已入库" if view.kept else "入库",
             {"action": "keep", "cluster_id": cid},
-            btn_type="default" if view.kept else "primary_filled",
-        ),
-        _btn_callback(
-            "精读",
-            {"action": "read", "cluster_id": cid, "candidate_id": view.candidate_id},
-        ),
-    ]
-    weights = [3, 2, 2]
-    if view.source_url.startswith(("http://", "https://")):
-        controls.append(_btn_url("原文", view.source_url))
-        weights.append(2)
+            btn_type="default" if (view.kept or view.has_pdf) else "primary_filled",
+        )
+    )
+    if view.has_pdf:
+        controls.append(
+            _btn_callback(
+                "发 PDF",
+                {"action": "send_pdf", "cluster_id": cid, "candidate_id": view.candidate_id},
+                btn_type="primary_filled",
+            )
+        )
+    if view.can_read:
+        controls.append(
+            _btn_callback(
+                "精读",
+                {"action": "read", "cluster_id": cid, "candidate_id": view.candidate_id},
+            )
+        )
 
     elements: list[dict[str, Any]] = [
         {"tag": "markdown", "content": "\n\n".join(md_lines) or "（暂无摘要）"},
         {"tag": "hr"},
-        _button_row(controls, weights=weights),
+        _column_row(controls),
     ]
 
     template = (
@@ -283,7 +283,19 @@ def render_signal(view: SignalCardView) -> dict[str, Any]:
         template=template,
         subtitle=" · ".join(subtitle_parts),
         tags=tags,
-        footer_note="长按引用本卡片直接回复即可向 AI 追问",
+        footer_note="长按引用本卡片直接回复即可向 AI 追问" if view.llm_enabled else "",
+    )
+
+
+def _feed_signal_row(view: SignalCardView) -> dict[str, Any]:
+    title = f"[{view.slot}] {_clip(view.title, 120)}"
+    meta = f"{view.score:.1f} 分 · {_clip(view.domain, 30)}"
+    return _column_row(
+        [
+            {"tag": "div", "text": {"tag": "plain_text", "content": f"{title}\n{meta}"}},
+            _btn_callback("详情", {"action": "signal_detail", "cluster_id": view.cluster_id}),
+        ],
+        weights=[4, 1],
     )
 
 
@@ -298,6 +310,13 @@ def render_feed_nav(view: FeedNavView) -> dict[str, Any]:
         f"**{scope_label}** · 当前展示第 **{start}–{end}** 条（共 **{view.total}** 条）\n"
         f"筛选条件：{' · '.join(filter_bits)}"
     )
+    if view.signals is not None:
+        content = (
+            f"本页 **{len(view.signals)}** 条，共 {view.total} 条 · {' · '.join(filter_bits)}"
+            if view.signals else "当前筛选条件下暂无可查看的信号。"
+        )
+        if view.briefing and view.scope == "radar":
+            content = f"今日暂无精选，已切换到近期信号。\n\n{content}"
 
     row1: list[dict[str, Any]] = []
     if has_next:
@@ -326,13 +345,19 @@ def render_feed_nav(view: FeedNavView) -> dict[str, Any]:
             },
         )
     )
-    row1.append(_btn_callback("今日简报", {"action": "cmd", "cmd": "today"}))
+    if view.briefing:
+        row1.append(_btn_callback("收件箱", {"action": "cmd", "cmd": "inbox"}))
+    else:
+        row1.append(_btn_callback("今日简报", {"action": "cmd", "cmd": "today"}))
 
-    elements: list[dict[str, Any]] = [
-        {"tag": "markdown", "content": content},
-        {"tag": "hr"},
-        _button_row(row1),
-    ]
+    elements: list[dict[str, Any]] = [{"tag": "markdown", "content": content}]
+    elements.extend(_feed_signal_row(signal) for signal in view.signals or ())
+    if view.briefing:
+        elements.extend(
+            _notation(_clip(note, 180))
+            for note in (view.briefing.synthesis, view.briefing.sleep_note) if note
+        )
+    elements.extend([{"tag": "hr"}, _column_row(row1)])
 
     domain_btns: list[dict[str, Any]] = []
     for d in view.domains[:2]:
@@ -364,9 +389,14 @@ def render_feed_nav(view: FeedNavView) -> dict[str, Any]:
             )
         )
     if domain_btns:
-        elements.append(_button_row(domain_btns))
+        elements.append(_column_row(domain_btns))
 
-    return _card_2("信息流导航", elements, template="indigo")
+    return _card_2(
+        "今日简报 · 信息流导航" if view.briefing else "信息流导航",
+        elements,
+        template="indigo",
+        subtitle=view.briefing.day if view.briefing else "",
+    )
 
 
 def render_reading_report(view: ReadingReportView) -> dict[str, Any]:
@@ -380,7 +410,7 @@ def render_reading_report(view: ReadingReportView) -> dict[str, Any]:
 
     if is_last and view.source_url.startswith(("http://", "https://")):
         elements.append({"tag": "hr"})
-        elements.append(_button_row([_btn_url("🔗 查看原文", view.source_url, btn_type="primary_filled")]))
+        elements.append(_column_row([_btn_url("🔗 查看原文", view.source_url, btn_type="primary_filled")]))
 
     title = f"📖 AI 精读 · {view.title}"
     if multi:
@@ -392,7 +422,7 @@ def render_reading_report(view: ReadingReportView) -> dict[str, Any]:
         template="green",
         subtitle=view.domain or "公开信息流",
         footer_note=(
-            "长按引用本精读卡片直接回复问题，可继续基于原文单篇追问。"
+            ("长按引用本精读卡片直接回复问题，可继续基于原文单篇追问。" if view.llm_enabled else "")
             if is_last
             else "内容未完，接下一条消息。"
         ),
@@ -424,24 +454,69 @@ def render_inbox(view: InboxItemView) -> dict[str, Any]:
     elements: list[dict[str, Any]] = [{"tag": "markdown", "content": content}]
     if btns:
         elements.append({"tag": "hr"})
-        elements.append(_button_row(btns))
+        elements.append(_column_row(btns))
 
     return _card_2("Mica 待审收件箱", elements, template=tpl)
 
 
+def render_clip_receipt(view: ClipReceiptView) -> dict[str, Any]:
+    lines = [view.detail]
+    if view.url:
+        lines.append(f"🔗 {_clip(view.url, 180)}")
+    if view.note:
+        lines.append(f"> {_clip(view.note, 220)}")
+
+    btns: list[dict[str, Any]] = []
+    if view.has_pdf and view.candidate_id:
+        btns.append(
+            _btn_callback(
+                "把 PDF 发我手机",
+                {"action": "send_pdf", "cluster_id": "", "candidate_id": view.candidate_id},
+                btn_type="primary_filled",
+            )
+        )
+    if view.can_read and view.candidate_id:
+        btns.append(
+            _btn_callback(
+                "精读",
+                {"action": "read", "cluster_id": "", "candidate_id": view.candidate_id},
+            )
+        )
+    if view.clip_id or view.candidate_id:
+        btns.append(
+            _btn_callback(
+                "撤回",
+                {"action": "undo_clip", "clip_id": view.clip_id, "candidate_id": view.candidate_id},
+            )
+        )
+
+    elements: list[dict[str, Any]] = [{"tag": "markdown", "content": "\n\n".join(lines)}]
+    if btns:
+        elements.append({"tag": "hr"})
+        elements.append(_column_row(btns))
+
+    tpl = "green" if view.kind in ("feed", "pdf") else "blue"
+    return _card_2(f"手机投喂 · {_clip(view.title, 48)}", elements, template=tpl)
+
+
 def render_help(view: HelpView) -> dict[str, Any]:
-    text = "\n".join(
-        [
-            "**私聊指令与自然语言**：",
-            "- `今日简报` / `今天有什么信息` — 下发综述 + 精选信号卡",
-            "- `信息流` / `看未审的` / `交换芯片信息流` — 分页浏览并筛选",
-            "- `待审` / `收件箱` — 查看待决策事项（P01 脱敏）",
-            "- `查看配置` / `每日简报改到 09:00` — 对话配置 Mica 运行参数",
-            "- `体检` / `查看模型` / `切换模型` / `重启电脑`（60秒验证码确认）— 手机轻运维",
-            "- **引用卡片回复** — 对信号卡或精读卡直接追问单篇细节",
-            "- **直接提问** — 基于公开智库有据问答",
-        ]
-    )
+    lines = [
+        "**高频动作（0-Token 直达）**：",
+        "- `今日简报` / `信息流` / `仅未审` — 浏览并筛选高价值信号",
+        "- **直接发链接** — 开放网页与公开 PDF 自动入采集队列；公众号/受限页自动入电脑「待办」收件箱",
+        "- `待审` / `收件箱` — 查看待决策事项（P01 脱敏）",
+        "- `体检` / `查看模型` / `切换模型` / `重启电脑`（60秒确认）— 零 Token 远程运维",
+    ]
+    if view.llm_enabled:
+        lines.extend(
+            [
+                "- **引用卡片回复** — 对信号卡或精读卡直接追问单篇细节",
+                "- **直接提问** — 基于公开智库有据问答",
+            ]
+        )
+    else:
+        lines.append("- **直接发纯文本 / 转发文字** — 零前缀直接收入电脑「待办」收件箱")
+    text = "\n".join(lines)
     btns = [
         _btn_callback("今日简报", {"action": "cmd", "cmd": "today"}, btn_type="primary_filled"),
         _btn_callback("未审信号", {"action": "feed", "scope": "radar", "domain": "", "unrated_only": True, "offset": 0}),
@@ -451,7 +526,7 @@ def render_help(view: HelpView) -> dict[str, Any]:
         [
             {"tag": "markdown", "content": text},
             {"tag": "hr"},
-            _button_row(btns),
+            _column_row(btns),
         ],
         template="wathet",
     )

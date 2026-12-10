@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .budgets import BudgetExhausted, usage as budget_usage
+from .budgets import BudgetExhausted
 from .cancellation import (
     CancelToken, OperationCancelled, bind_token, check_cancelled, current_token,
 )
@@ -24,7 +24,7 @@ from .intelligence import (
     SCREENING_INCOMPLETE_SQL, SCREENING_PENDING_SQL, TASTE_SUPPRESSION_REASON,
     IntelligenceBrief, PartialScreeningFailure, PreprocessedEntry, _fallback_cluster_key,
     empirical_l1_admission_score, evaluate_l1_noise, evaluate_l2_gate, l1_can_reopen, preprocess_batch, release_noise_reason,
-    screening_score, select_l1_empirical_admissions,
+    screening_score, screening_wave_size, select_l1_empirical_admissions,
 )
 from .discovery_preferences import PROFILE_EXCLUDED_REASON
 from .discovery_lineage import set_source_decision, source_decision_allows, version_of
@@ -53,18 +53,32 @@ def _pending_screen_count(db: Any, profile_revision: str | None, scope_json: str
         {"profile_revision": profile_revision, "scope": scope_json, "cutoff": cutoff}).fetchone()[0]
 
 
+_VERSION_PAT = r"\bv?\d+(?:\.\d+)+(?:-[a-z0-9]+(?:\.[a-z0-9]+)*)?\b"
+_VERSION_TOKEN_RE = re.compile(_VERSION_PAT, re.I)
+TITLE_TOKEN_RE = re.compile(rf"{_VERSION_PAT}|[a-z0-9]{{2,}}|[\u4e00-\u9fff]{{2,}}")
+
+
+def _extract_version_tokens(text: str) -> set[str]:
+    return {m.group(0).lstrip("vV").lower() for m in _VERSION_TOKEN_RE.finditer(text or "")}
+
+
 def _norm_title_tokens(text: str) -> set[str]:
-    return {
-        t
-        for t in re.findall(r"[a-z0-9]{2,}|[\u4e00-\u9fff]{2,}", (text or "").lower())
-        if t not in _DEDUP_STOP
-    }
+    return {t for t in TITLE_TOKEN_RE.findall((text or "").lower()) if t not in _DEDUP_STOP}
+
+
+def _title_sig(text: str) -> tuple[set[str], set[str]] | None:
+    toks = _norm_title_tokens(text)
+    return (toks, _extract_version_tokens(text)) if len(toks) >= 3 else None
 
 
 def _title_jaccard(a: set[str], b: set[str]) -> float:
-    if not a or not b:
-        return 0.0
-    return len(a & b) / len(a | b)
+    return len(a & b) / len(a | b) if a and b else 0.0
+
+
+def _is_duplicate_title(
+    toks_a: set[str], vers_a: set[str], toks_b: set[str], vers_b: set[str], threshold: float
+) -> bool:
+    return not (vers_a and vers_b and vers_a != vers_b) and _title_jaccard(toks_a, toks_b) >= threshold
 
 
 DEFAULT_SLEEP = {"enabled": True, "time": "00:30", "use_model": False, "auto_search": True, "max_calls_per_night": 4, "tuning_window_days": 7, "tuning_enabled": True}
@@ -838,11 +852,21 @@ class DiscoveryService:
     def _screen_progress(db: Any, token: str, phase: str, progress: dict[str, Any]) -> None:
         """Persist the progress snapshot in the transaction that writes screening decisions."""
         snapshot = {**progress, "phase": phase, "updated_at": _now()}
+        lease_until = (datetime.fromisoformat(_now()) + JOB_LEASE).isoformat(timespec="microseconds")
         db.execute(
-            """UPDATE discovery_jobs SET result_json=json_set(result_json,'$.progress',json(?))
+            """UPDATE discovery_jobs SET lease_until=?,result_json=json_set(result_json,'$.progress',json(?))
                WHERE stage='screening' AND token=? AND finished_at IS NULL""",
-            (_json(snapshot), token),
+            (lease_until, _json(snapshot), token),
         )
+
+    def _renew_job_lease(self, token: str) -> bool:
+        """批内续租；返回 False 表示租约已失效或被接管，调用方应中断本轮。"""
+        now = _now()
+        with self.workspace.connection(write=True) as db:
+            return db.execute(
+                "UPDATE discovery_jobs SET lease_until=? WHERE stage='screening' AND token=? AND lease_until>?",
+                ((datetime.fromisoformat(now) + JOB_LEASE).isoformat(timespec="microseconds"), token, now),
+            ).rowcount == 1
 
     def _screening_route(self, specified_uid: str, *, job: str = "") -> tuple[str, bool]:
         """解析筛选路由：(模型 uid, 是否走应用池路由)。uid 为空且非池路由即仅规则模式。"""
@@ -1115,15 +1139,9 @@ class DiscoveryService:
                  "profile_revision": active.get("revision_id"), "scope": scope_json}).fetchone()
             exhausted = missing - retryable
             retryable = retryable if candidate_scope is None and stage["excerpt_limit"] else 0
-            budget = budget_usage(db, now[:10], "feed")
-            feed_budget_blocked = bool(retryable and budget["used"] >= budget["cap"])
-            if feed_budget_blocked:
-                reset = (datetime.fromisoformat(now).replace(hour=0, minute=0, second=0, microsecond=0)
-                         + timedelta(days=1)).isoformat(timespec="microseconds")
-                material_retry = max(material_retry, reset)
         actionable = pending and (use_model or (not wants_model and progress["evaluated"] >= stage["round_limit"]))
         excerpt_blocker = ("disabled" if missing and candidate_scope is None and not stage["excerpt_limit"]
-                           else "budget" if feed_budget_blocked else None)
+                           else None)
         empty_queue = not (pending or progress["processed"] or outcome.get("error")
                            or outcome.get("interrupted") or outcome.get("budget_exhausted"))
         return {**outcome, "missing_excerpt": missing, "pending": pending, "rescored": rescored,
@@ -1215,7 +1233,7 @@ class DiscoveryService:
                         filtered += int(decision == "filtered")
                         generated += int(decision == "selected")
                 checkpoint(db)
-                existing_selected_tokens: list[set[str]] = []
+                existing_selected_tokens: list[tuple[set[str], set[str]]] = []
                 if rows:
                     recent_cutoff = (datetime.fromisoformat(now) - timedelta(days=stage["dedup_days"])).isoformat(timespec="microseconds")
                     row_ids = {row["id"] for row in rows if not row["brief_ready"]}
@@ -1229,9 +1247,8 @@ class DiscoveryService:
                     ).fetchall():
                         if sel_row["id"] in row_ids:
                             continue
-                        toks = _norm_title_tokens(sel_row["title"])
-                        if len(toks) >= 3:
-                            existing_selected_tokens.append(toks)
+                        if (sig := _title_sig(sel_row["title"])) is not None:
+                            existing_selected_tokens.append(sig)
             if not rows:
                 break
 
@@ -1239,27 +1256,27 @@ class DiscoveryService:
             survivors: list[Any] = []
             pre_rejected: list[tuple[Any, str, str | None]] = []
             l1_blocked: list[tuple[int, Any, str]] = []
-            intra_batch_tokens: list[set[str]] = []
+            intra_batch_tokens: list[tuple[set[str], set[str]]] = []
             chunk_protected_ids: set[str] = set()
             l1_admitted_ids: set[str] = set()
             for idx, row in enumerate(rows):
                 if row["brief_ready"]:
                     continue
                 is_prot = row["id"] in protected_ids or (row["url"] and canonical_article_key(url=row["url"]) in protected_urls)
-                toks = _norm_title_tokens(row["title"])
+                sig = _title_sig(row["title"])
                 if is_prot:
                     chunk_protected_ids.add(row["id"])
-                    if len(toks) >= 3:
-                        intra_batch_tokens.append(toks)
+                    if sig is not None:
+                        intra_batch_tokens.append(sig)
                     survivors.append(row)
                     continue
                 cfg = policy_for(policy_record, row["domain"])
                 policy = cfg.get("policy") or {}
                 dedup_threshold = float(policy.get("dedup_threshold", 0.78))
-                if len(toks) >= 3 and any(_title_jaccard(toks, prev_toks) >= dedup_threshold for prev_toks in existing_selected_tokens):
+                if sig is not None and any(_is_duplicate_title(*sig, *prev, dedup_threshold) for prev in existing_selected_tokens):
                     pre_rejected.append((row, "与近期已入选线索高度重复（送模前去重）", None))
                     continue
-                if len(toks) >= 3 and any(_title_jaccard(toks, prev_toks) >= dedup_threshold for prev_toks in intra_batch_tokens):
+                if sig is not None and any(_is_duplicate_title(*sig, *prev, dedup_threshold) for prev in intra_batch_tokens):
                     pre_rejected.append((row, "与同批另一候选高度重复（送模前去重）", None))
                     continue
                 l1_reason, _ = evaluate_l1_noise(
@@ -1276,17 +1293,16 @@ class DiscoveryService:
                             (row, l1_reason, profile_revision if l1_reason in (PROFILE_EXCLUDED_REASON, L1_UNMATCHED_TOPIC_REASON) else None)
                         )
                     continue
-                if len(toks) >= 3:
-                    intra_batch_tokens.append(toks)
+                if sig is not None:
+                    intra_batch_tokens.append(sig)
                 survivors.append(row)
             if l1_blocked:
                 admitted_idx = select_l1_empirical_admissions(l1_blocked, total_count=len(rows))
                 for idx, row, l1_reason in l1_blocked:
                     if idx in admitted_idx:
                         l1_admitted_ids.add(row["id"])
-                        toks = _norm_title_tokens(row["title"])
-                        if len(toks) >= 3:
-                            intra_batch_tokens.append(toks)
+                        if (sig := _title_sig(row["title"])) is not None:
+                            intra_batch_tokens.append(sig)
                         survivors.append(row)
                     else:
                         pre_rejected.append((row, l1_reason, profile_revision))
@@ -1334,25 +1350,21 @@ class DiscoveryService:
                 cursor = (rows[-1]["previous_attempt"], rows[-1]["seen_at"], rows[-1]["id"])
                 continue
 
-            # Stage 2：将通过 L1 闸门的幸存条目按 model_batch_size 满载装批送模
-            chunk_size = max(1, stage["model_batch_size"]) if use_model else len(survivors)
+            # Stage 2：幸存条目按一波并发容量切片送模（片内由 preprocess_batch 双预算装箱），每波之间重读语言、配置与反馈
+            chunk_size = screening_wave_size(self.models, model_uid) if use_model else len(survivors)
             for offset in range(0, len(survivors), chunk_size):
                 chunk = survivors[offset : offset + chunk_size]
                 with self.workspace.connection(write=True) as db:
-                    chunk_now = _now()
                     if read_output_language(db)["language"] != language or self._read(db)["value"]["screening"] != stage:
                         interrupted = True
                         break
                     if not self._screening_preferences_current(db, profile_revision, taste_revision, policy_revision):
                         interrupted = True
                         break
-                    changed = db.execute(
-                        "UPDATE discovery_jobs SET lease_until=? WHERE stage='screening' AND token=? AND lease_until>?",
-                        ((datetime.fromisoformat(chunk_now) + JOB_LEASE).isoformat(timespec="microseconds"), token, chunk_now),
-                    ).rowcount
-                    if not changed:
-                        interrupted = True
-                        break
+                # 续租须在写连接外执行：嵌套开第二写连接会同线程锁死
+                if not self._renew_job_lease(token):
+                    interrupted = True
+                    break
                 batch_error = None
                 try:
                     decisions = preprocess_batch(
@@ -1367,6 +1379,7 @@ class DiscoveryService:
                         policy_record=policy_record,
                         domain_anchors=domain_anchors,
                         l1_admitted_ids=l1_admitted_ids,
+                        renew_lease=lambda: self._renew_job_lease(token),
                     )
                 except PartialScreeningFailure as exc:
                     decisions = exc.entries

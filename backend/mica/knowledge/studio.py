@@ -71,8 +71,10 @@ class StudioStore:
                 """CREATE TABLE IF NOT EXISTS studio_audits (
                     id TEXT PRIMARY KEY, output_id TEXT NOT NULL REFERENCES outputs(id),
                     revision_id TEXT NOT NULL REFERENCES output_revisions(revision_id),
-                    baseline_hash TEXT NOT NULL, object_hash TEXT NOT NULL,
-                    UNIQUE(output_id,revision_id,baseline_hash))"""
+                    baseline_hash TEXT NOT NULL, object_hash TEXT NOT NULL)"""
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_studio_audits_lookup ON studio_audits(output_id, revision_id, baseline_hash)"
             )
             db.execute(
                 """CREATE TABLE IF NOT EXISTS studio_releases (
@@ -402,6 +404,23 @@ class StudioStore:
                 (_json(existing), output_id),
             )
 
+    @staticmethod
+    def _extract_local_figures(output_id: str, body: str) -> list[tuple[str, str]]:
+        from urllib.parse import unquote
+
+        refs: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for m in re.finditer(r"!\[[^\]]*\]\((/api/v1/outputs/([^/]+)/figures/([^)\s]+))\)", body):
+            raw_url, ref_oid, raw_name = m.group(1), m.group(2), m.group(3)
+            if ref_oid != output_id:
+                continue
+            fig_name = unquote(raw_name.split("?", 1)[0])
+            if fig_name in seen:
+                continue
+            seen.add(fig_name)
+            refs.append((raw_url, fig_name))
+        return refs
+
     def _inspect(
         self, snapshot: dict[str, Any], *, output_id: str = ""
     ) -> tuple[str, list[dict[str, str]], dict[str, Any] | None]:
@@ -419,13 +438,11 @@ class StudioStore:
         ):
             block("正文存在明确的待补充、配图占位或未知标记，请完成后重新审计")
         if output_id:
-            for m in re.finditer(r"!\[[^\]]*\]\(/api/v1/outputs/([^/]+)/figures/([^)\s]+)\)", body):
-                ref_oid, fig_name = m.group(1), m.group(2)
-                if ref_oid == output_id:
-                    try:
-                        self.workspace.get_figure_path(output_id, fig_name)
-                    except WorkspaceError:
-                        block(f"正文引用的本地插图缺失：{fig_name}")
+            for raw_url, fig_name in self._extract_local_figures(output_id, body):
+                try:
+                    self.workspace.get_figure_path(output_id, fig_name)
+                except WorkspaceError:
+                    block(f"正文引用的本地插图缺失：{fig_name}")
 
         source = snapshot["source"]
         evidence = None
@@ -497,29 +514,27 @@ class StudioStore:
             db.execute("BEGIN")
             snapshot = self._snapshot(db, output_id)
             row = db.execute(
-                "SELECT object_hash FROM studio_audits WHERE output_id=? AND revision_id=? AND baseline_hash=?",
+                "SELECT object_hash FROM studio_audits WHERE output_id=? AND revision_id=? AND baseline_hash=? ORDER BY rowid DESC LIMIT 1",
                 (output_id, snapshot["current_revision_id"], self._baseline(snapshot)),
             ).fetchone()
         return json.loads(self.workspace.read_object(row[0])) if row else None
 
-    def _store_audit(self, output_id: str, revision_id: str, baseline: str, audit: dict[str, Any]) -> None:
+    def get_audit_by_id(self, audit_id: str) -> dict[str, Any] | None:
         with self.workspace.connection() as db:
-            existing = db.execute(
-                "SELECT id FROM studio_audits WHERE output_id=? AND revision_id=? AND baseline_hash=?",
-                (output_id, revision_id, baseline),
+            row = db.execute(
+                "SELECT object_hash FROM studio_audits WHERE id=?",
+                (audit_id,),
             ).fetchone()
-        if existing:
-            # 同一修订重新审计时沿用原 id，否则引用它的定稿记录会因外键失效而写入失败
-            audit["id"] = existing["id"]
+        return json.loads(self.workspace.read_object(row[0])) if row else None
+
+    def _store_audit(self, output_id: str, revision_id: str, baseline: str, audit: dict[str, Any]) -> None:
         digest = self.workspace.write_object(_json(audit).encode())
         with self.workspace.connection(write=True) as db:
             latest = self._snapshot(db, output_id)
             if latest["current_revision_id"] != revision_id or self._baseline(latest) != baseline:
                 raise WorkspaceError("稿件或证据版本已变更，请重新审计", 409)
             db.execute(
-                """INSERT INTO studio_audits VALUES (?,?,?,?,?)
-                   ON CONFLICT(output_id,revision_id,baseline_hash) DO UPDATE SET
-                   id=excluded.id, object_hash=excluded.object_hash""",
+                "INSERT INTO studio_audits VALUES (?,?,?,?,?)",
                 (audit["id"], output_id, revision_id, baseline, digest),
             )
 
@@ -817,6 +832,9 @@ class StudioStore:
             metadata = meta_check
             baseline = self._baseline(snapshot)
             body_hash = snapshot["revision"]["body_hash"]
+            _, findings_skip, _ = self._inspect(snapshot, output_id=output_id)
+            if any(f["severity"] == "block" for f in findings_skip):
+                raise WorkspaceError("证据或本地配图检查阻断定稿", 409)
             manual_audit = {
                 "id": _id(),
                 "status": "pass",
@@ -1080,9 +1098,10 @@ class StudioStore:
                 raise WorkspaceError("内部定稿不存在", 404)
             snapshot = self._snapshot(db, output_id, row["revision_id"])
         release = json.loads(self.workspace.read_object(row["object_hash"]))
-        body, findings, evidence = self._inspect(snapshot)
-        if any(f["severity"] == "block" for f in findings):
-            raise WorkspaceError("绑定证据当前不可核验或已撤权，禁止导出", 409)
+        body, findings, evidence = self._inspect(snapshot, output_id=output_id)
+        block_msgs = [f["message"] for f in findings if f["severity"] == "block"]
+        if block_msgs:
+            raise WorkspaceError(f"绑定证据或本地配图不可核验，禁止导出（{'；'.join(block_msgs)}）", 409)
         appendix = (
             "\n\n---\n\n## 内部证据附录\n\n仅供内部使用；未执行事实语义或公开范围审查。\n\n"
             + "\n".join(
@@ -2240,15 +2259,26 @@ class StudioStore:
             if not body.strip():
                 issues.append("派生稿正文为空")
             passed = len(issues) == 0
+            content_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
             preflight = {
                 "passed": passed,
                 "issues": issues,
                 "checked_at": _now(),
-                "content_hash": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                "content_hash": content_hash,
             }
-            new_status = row["status"] if row["status"] in ("pushed_to_draft", "published_manually") else (
-                "preflight_passed" if passed else "variant_draft"
-            )
+            approval = json.loads(row["approval_json"] or "{}")
+            if row["status"] in ("pushed_to_draft", "published_manually"):
+                new_status = row["status"]
+            elif row["status"] == "approved" and passed:
+                same_content = bool(approval.get("content_hash")) and approval.get("content_hash") == content_hash
+                same_account = True
+                if row["channel"] == "wechat_official_account" and self.settings is not None:
+                    current_app_id = str(self.settings.get_wechat_mp().get("app_id") or "").strip()
+                    approved_app_id = str(approval.get("wechat_app_id") or "").strip()
+                    same_account = current_app_id == approved_app_id
+                new_status = "approved" if (same_content and same_account) else "preflight_passed"
+            else:
+                new_status = "preflight_passed" if passed else "variant_draft"
             db.execute(
                 "UPDATE channel_variants SET status=?, preflight_json=?, updated_at=? WHERE id=?",
                 (new_status, _json(preflight), _now(), variant_id),
@@ -2259,23 +2289,20 @@ class StudioStore:
         return self._variant_view(row)
 
     def render_variant_html(self, variant_id: str) -> dict[str, Any]:
+        from mica.knowledge.wechat_mp import _parse_markdown_blocks
+
         with self.workspace.connection() as db:
             row = db.execute(
                 "SELECT * FROM channel_variants WHERE id=?", (variant_id,)
             ).fetchone()
             if row is None:
                 raise WorkspaceError("渠道派生稿不存在", 404)
-        paragraphs = "".join(
-            f"<p style='margin:0 0 14px;line-height:1.8;color:#192522'>{html.escape(p)}</p>"
-            if not p.startswith("#")
-            else f"<h2 style='margin:22px 0 10px;font-size:18px;color:#24563E'>{html.escape(p.lstrip('# '))}</h2>"
-            for p in row["body"].splitlines()
-            if p.strip()
-        )
+        render_mode = "wechat" if row["channel"] == "wechat_official_account" else "share"
+        rendered_blocks = "".join(_parse_markdown_blocks(row["body"], mode=render_mode, target_blank=True))
         safe_html = (
             f"<section style='max-width:677px;margin:0 auto;padding:18px;background:#ffffff;font-family:-apple-system,BlinkMacSystemFont,sans-serif'>"
             f"<h1 style='font-size:22px;color:#192522;margin:0 0 16px'>{html.escape(row['title'])}</h1>"
-            f"{paragraphs}"
+            f"{rendered_blocks}"
             f"<hr style='border:0;border-top:1px solid #e1e7e3;margin:20px 0'/>"
             f"<p style='font-size:12px;color:#61716A'>由 Mica Studio 生成 · 母稿定稿 {html.escape(row['release_id'])}</p>"
             f"</section>"

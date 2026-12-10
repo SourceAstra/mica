@@ -486,6 +486,12 @@ class SleepReview:
                 if not day or not isinstance(run_res, dict):
                     skipped_ambiguous += 1
                     continue
+                if (
+                    (isinstance(run_res.get("review_schema"), int) and run_res["review_schema"] >= 2)
+                    or run_res.get("use_model") is False
+                ):
+                    skipped_ineligible += 1
+                    continue
                 req_val = run_res.get("requests")
                 if type(req_val) is not int or req_val < 0:
                     skipped_ambiguous += 1
@@ -1630,6 +1636,8 @@ class SleepReview:
             contributions = [entry for batch in completed_batches for entry in batch["contributions"]]
             rejected_rules = [*[r for batch in completed_batches for r in (batch.get("rejected_rules") or ())], *failed_rejected]
             result: dict[str, Any] = {
+                "review_schema": 2,
+                "use_model": bool(use_model),
                 "status": terminal_status,
                 "ingested": ingested,
                 "changed": ingested,
