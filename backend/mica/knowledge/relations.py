@@ -594,6 +594,8 @@ def unified_library(
         eval_map = usage.evaluation_map_for_keys(doc_keys)
         for d, akey in zip(sliced, doc_keys):
             d["evaluation"] = eval_map.get(akey)
+        with workspace.connection() as db:
+            _attach_reading_and_covers(db, sliced, item_urls)
     next_offset = offset + len(sliced) if offset + len(sliced) < len(filtered) else None
     return {
         "documents": sliced,
@@ -601,6 +603,109 @@ def unified_library(
         "next_offset": next_offset,
         "counts": counts,
     }
+
+
+_ONELINER_RE = re.compile(r"(?:^|\n)\s*[-*]\s*一句话定位[：:]\s*(.+)")
+_CLAIM_BULLET_RE = re.compile(r"(?:^|\n)\s*[-*]\s+(.+)")
+
+
+def _extract_reading_brief(markdown: str) -> tuple[str, list[str]]:
+    """从已缓存伴读报告中 0-Token 提取一句话定位与前 3 条核心论点。"""
+    if not markdown:
+        return "", []
+    clean = lambda s: re.sub(r"\*\*(.+?)\*\*", r"\1", s).strip()
+    m = _ONELINER_RE.search(markdown)
+    oneliner = clean(m.group(1)) if m else ""
+    sec1 = re.split(r"(?:^|\n)##\s+2\.", markdown, maxsplit=1)[0]
+    sec1_body = re.split(r"(?:^|\n)##\s+1\.", sec1, maxsplit=1)
+    claims: list[str] = []
+    if len(sec1_body) > 1:
+        for bm in _CLAIM_BULLET_RE.finditer(sec1_body[1]):
+            line = clean(bm.group(1))
+            if line and not line.startswith("|"):
+                claims.append(line)
+                if len(claims) >= 3:
+                    break
+    return oneliner, claims
+
+
+def _attach_reading_and_covers(db: Any, docs: list[dict[str, Any]], item_urls: dict[str, str]) -> None:
+    """为当前页智库文档批量挂载 reading_oneliner / reading_claims / cover_hash（0 Token）。"""
+    item_ids = sorted({str(d.get("source_item_id") or "") for d in docs if d.get("source_item_id")})
+    urls = sorted({
+        (d.get("origin_url") or item_urls.get(str(d.get("source_item_id") or ""), "")).strip()
+        for d in docs
+        if (d.get("origin_url") or item_urls.get(str(d.get("source_item_id") or ""), "")).strip()
+    })
+    brief_by_item: dict[str, tuple[str, list[str]]] = {}
+    if item_ids:
+        ph = ",".join("?" for _ in item_ids)
+        try:
+            for row in db.execute(
+                f"""SELECT ris.item_id, rr.report_json
+                    FROM reading_item_sources ris
+                    JOIN reading_reports rr ON rr.source_id = ris.source_id
+                    WHERE ris.item_id IN ({ph}) AND rr.status = 'ready' AND rr.report_json IS NOT NULL
+                    ORDER BY rr.created_at DESC""",
+                item_ids,
+            ).fetchall():
+                iid = str(row["item_id"])
+                if iid in brief_by_item:
+                    continue
+                try:
+                    md = str(json.loads(row["report_json"]).get("markdown") or "")
+                except Exception:
+                    md = ""
+                brief = _extract_reading_brief(md)
+                if brief[0] or brief[1]:
+                    brief_by_item[iid] = brief
+        except Exception:
+            pass
+        missing_ext = [iid for iid in item_ids if iid not in brief_by_item]
+        if missing_ext:
+            ph2 = ",".join("?" for _ in missing_ext)
+            try:
+                for row in db.execute(
+                    f"""SELECT rir.item_id, er.markdown
+                        FROM reading_item_external_revisions rir
+                        JOIN external_reading_reports er ON er.revision = rir.external_revision
+                        WHERE rir.item_id IN ({ph2})
+                        ORDER BY er.updated_at DESC""",
+                    missing_ext,
+                ).fetchall():
+                    iid = str(row["item_id"])
+                    if iid in brief_by_item:
+                        continue
+                    brief = _extract_reading_brief(str(row["markdown"] or ""))
+                    if brief[0] or brief[1]:
+                        brief_by_item[iid] = brief
+            except Exception:
+                pass
+    cover_by_url: dict[str, tuple[str, str]] = {}
+    if urls:
+        ph_u = ",".join("?" for _ in urls)
+        try:
+            for row in db.execute(
+                f"""SELECT url, cover_hash, cover_kind FROM feed_candidates
+                    WHERE url IN ({ph_u}) AND cover_hash != ''
+                    ORDER BY id DESC""",
+                urls,
+            ).fetchall():
+                u = str(row["url"] or "").strip()
+                if u and u not in cover_by_url:
+                    cover_by_url[u] = (str(row["cover_hash"] or ""), str(row["cover_kind"] or ""))
+        except Exception:
+            pass
+    for d in docs:
+        iid = str(d.get("source_item_id") or "")
+        oneliner, claims = brief_by_item.get(iid, ("", []))
+        if oneliner:
+            d["reading_oneliner"] = oneliner
+        if claims:
+            d["reading_claims"] = claims
+        u = (d.get("origin_url") or item_urls.get(iid, "")).strip()
+        if u in cover_by_url:
+            d["cover_hash"], d["cover_kind"] = cover_by_url[u]
 
 
 def _norm_title_key(title: str) -> str:

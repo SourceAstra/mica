@@ -164,21 +164,25 @@ def _candidate_web_image_urls(html: str, page_url: str) -> list[str]:
         m = re.match(r"^\s*(\d+)", str(val))
         return not m or int(m.group(1)) >= minimum
 
+    # 优先社交分享头图（GitHub / 博客 / Substack 通常质量显著高于正文首张杂图）
+    for attr, key in (("property", "og:image"), ("name", "twitter:image"), ("property", "twitter:image")):
+        tag = soup.find("meta", attrs={attr: re.compile(f"^{re.escape(key)}$", re.I)})
+        if tag and tag.get("content"):
+            _add(str(tag["content"]))
+
     containers = soup.select("#js_content, article, main") or [soup]
     for box in containers:
         for img in box.find_all("img", limit=24):
             if not (_dim_ok(img.get("width"), 240) and _dim_ok(img.get("height"), 120)):
                 continue
-            _add(str(img.get("data-src") or img.get("src") or ""))
+            raw_src = img.get("data-src") or img.get("data-original") or img.get("src") or ""
+            if not raw_src and img.get("srcset"):
+                raw_src = str(img.get("srcset")).split(",")[0].strip().split(" ")[0]
+            _add(str(raw_src))
             if len(urls) >= 6:
                 break
         if len(urls) >= 6:
             break
-
-    for attr, key in (("property", "og:image"), ("name", "twitter:image"), ("property", "twitter:image")):
-        tag = soup.find("meta", attrs={attr: re.compile(f"^{re.escape(key)}$", re.I)})
-        if tag and tag.get("content"):
-            _add(str(tag["content"]))
     return urls
 
 

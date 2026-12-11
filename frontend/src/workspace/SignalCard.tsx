@@ -6,7 +6,6 @@ import {
   Bookmark,
   Check,
   ChevronDown,
-  Target,
   Trash2,
 } from "lucide-react";
 import { api, message } from "./api";
@@ -232,7 +231,7 @@ export function SignalCard({
         className={`v5-signal v5-swipe-card${conflictId ? " conflict" : ""}${isMutedFeedback ? " is-muted-feedback" : ""}${isHighValue ? " is-high-value" : ""}${dragging ? " dragging" : ""}`}
         style={dragX ? { transform: `translateX(${dragX}px)` } : undefined}
       >
-        <header className={`v5-signal-head${coverHash ? " has-cover" : ""}`}>
+        <header className="v5-signal-head">
           <h2>{cardTitle}</h2>
           <div className="v5-signal-score-wrap">
             {hasBreakdown ? (
@@ -274,15 +273,6 @@ export function SignalCard({
               </a>
             ))}
           </div>
-          {coverHash && (
-            <img
-              className={`v5-signal-cover${signal.cover_kind === "pdf_figure" ? " is-figure" : ""}`}
-              src={`/api/v1/discovery/covers/${encodeURIComponent(coverHash)}`}
-              alt=""
-              loading="lazy"
-              onError={() => setImgFailed(true)}
-            />
-          )}
         </header>
 
         {hasBreakdown && breakdown && (
@@ -301,15 +291,23 @@ export function SignalCard({
           </div>
         )}
 
-        <ReadingClaimSummary claim={readingClaim} fallback={signal.core_claim || summary} result={signal.core_result} />
-
-        {Boolean(signal.why_you) && (
-          <div className="v5-signal-insights">
-            {signal.why_you && (
-              <p className="v5-signal-fit"><Target size={14} aria-hidden="true" /> {signal.why_you}</p>
-            )}
-          </div>
-        )}
+        <div className={`v5-signal-content${coverHash ? " has-cover" : ""}`}>
+          <ReadingClaimSummary
+            claim={readingClaim}
+            fallback={signal.core_claim || summary}
+            result={signal.core_result}
+            whyYou={signal.why_you}
+          />
+          {coverHash && (
+            <img
+              className={`v5-signal-cover${signal.cover_kind === "pdf_figure" ? " is-figure" : ""}`}
+              src={`/api/v1/discovery/covers/${encodeURIComponent(coverHash)}`}
+              alt=""
+              loading="lazy"
+              onError={() => setImgFailed(true)}
+            />
+          )}
+        </div>
 
         {signal.conflict_summary && (
           <div className="v5-conflict-box">

@@ -122,7 +122,7 @@ const actionText: Record<OriginalAction, string> = {
   recapture: "正在重新抓取网页…",
 };
 
-export function ReadingOriginalPane({ ws, view, setView, activePassageId, sourceUrl, source, locked, paneRef }: {
+export function ReadingOriginalPane({ ws, view, setView, activePassageId, sourceUrl, source, locked, paneRef, hideSubbar = false }: {
   ws: ReadingWorkspaceResponse;
   view: OriginalView;
   setView: (view: OriginalView) => void;
@@ -131,6 +131,7 @@ export function ReadingOriginalPane({ ws, view, setView, activePassageId, source
   source: OriginalState;
   locked: boolean;
   paneRef: Ref<HTMLElement>;
+  hideSubbar?: boolean;
 }) {
   const [frameLoading, setFrameLoading] = useState(false);
   const pdfUrl = ws.attachment.pdf_url;
@@ -155,7 +156,7 @@ export function ReadingOriginalPane({ ws, view, setView, activePassageId, source
 
   return (
     <section ref={paneRef} tabIndex={-1} className="tr-pane tr-source-pane" aria-label="原文对照">
-      <div className="tr-pane-subbar tr-source-subbar">
+      {!hideSubbar && <div className="tr-pane-subbar tr-source-subbar">
         {originalUrl ? (
           <div className="tr-seg" role="group" aria-label="原文视图切换">
             <button type="button" className={view === "original" ? "active" : ""} aria-pressed={view === "original"}
@@ -184,7 +185,7 @@ export function ReadingOriginalPane({ ws, view, setView, activePassageId, source
             </button>
           )}
         </div>
-      </div>
+      </div>}
 
       {(source.needsDownload || source.needsWeb || source.panelOpen || source.error) && (
         <div className="tr-source-prepare">
