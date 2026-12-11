@@ -5398,11 +5398,12 @@ form.workspace-stack > .v5-policy-savebar {
 }
 
 /* 顶栏更新胶囊与更新速览浮层 */
-.v5-update-wrap { position: relative; display: inline-flex; align-items: center; }
+.v5-update-wrap { position: relative; display: inline-flex; align-items: center; gap: 3px; }
 .v5-update-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--v5-accent, #1e7a56) 36%, var(--v5-line, #dfe6e1)); background: color-mix(in srgb, var(--v5-accent, #1e7a56) 9%, var(--v5-surface, #ffffff)); color: var(--v5-text, #16231f); font-size: 12px; cursor: pointer; transition: background 140ms ease, border-color 140ms ease; }
 .v5-update-pill:hover, .v5-update-pill.is-open { background: color-mix(in srgb, var(--v5-accent, #1e7a56) 15%, var(--v5-surface, #ffffff)); border-color: color-mix(in srgb, var(--v5-accent, #1e7a56) 55%, var(--v5-line, #dfe6e1)); }
 .v5-update-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--v5-accent, #1e7a56); box-shadow: 0 0 0 3px color-mix(in srgb, var(--v5-accent, #1e7a56) 22%, transparent); flex: none; }
 .v5-update-pill-go { font-weight: 600; white-space: nowrap; }
+.v5-update-quick { padding-inline: 4px; }
 .v5-update-popover { position: absolute; top: calc(100% + 8px); right: 0; width: min(350px, 90vw); padding: 14px 16px; border-radius: 12px; border: 1px solid var(--v5-line, #dfe6e1); background: var(--v5-surface, #ffffff); color: var(--v5-text, #16231f); box-shadow: 0 12px 32px rgba(15, 23, 20, 0.14); z-index: 60; display: grid; gap: 10px; text-align: left; }
 .v5-update-popover-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .v5-update-kicker { display: inline-block; font-size: 11px; font-weight: 600; color: var(--v5-accent, #1e7a56); margin-bottom: 2px; }

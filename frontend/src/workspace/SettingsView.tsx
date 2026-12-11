@@ -180,6 +180,7 @@ export function SettingsView({
   discoveryTab,
   modelTab,
   modelApp,
+  sourceId,
   settingsVersion,
   onTabChange,
   backHref,
@@ -193,6 +194,7 @@ export function SettingsView({
   discoveryTab: DiscoverySettingsTab;
   modelTab: ModelSettingsTab;
   modelApp?: string;
+  sourceId?: string;
   settingsVersion: number;
   onTabChange: (tab: SettingsTab, subtab?: SettingsSubtab, app?: string) => void;
   backHref?: string;
@@ -388,6 +390,7 @@ export function SettingsView({
         <DiscoverySettings
           active={tab === "discovery"}
           tab={discoveryTab}
+          sourceId={sourceId}
           settingsVersion={settingsVersion}
           onTabChange={(value) => selectTab("discovery", value)}
           domains={domains}

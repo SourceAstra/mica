@@ -13,7 +13,7 @@ export function LearningEvidence({ references }: { references: LearningReference
           <span>{ref.url?.startsWith("https://")
             ? <a href={ref.url} target="_blank" rel="noreferrer">{ref.title}</a>
             : ref.title}{option ? ` · ${option.icon} ${option.label}` : verdict ? ` · ${UNIFIED_VERDICT_LABELS[verdict]}` : ""}{ref.reason ? ` · ${ref.reason}` : ""}</span>
-          {ref.candidate_id && <TechnicalReadingAction targetType="candidate" targetId={ref.candidate_id} label="查看材料与评价" />}
+          {ref.candidate_id && <TechnicalReadingAction targetType="candidate" targetId={ref.candidate_id} label="查看材料" />}
         </li>;
       })}
     </ul>

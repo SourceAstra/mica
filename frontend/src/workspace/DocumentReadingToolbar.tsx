@@ -1,6 +1,5 @@
 import { PanelRightClose, PanelRightOpen } from "lucide-react";
 import { TechnicalReadingAction } from "./TechnicalReading";
-import type { ReadingEvaluation } from "./types";
 import "./pages.css";
 
 export type DocumentSidePanel = "related" | "details";
@@ -16,7 +15,6 @@ export function DocumentReadingToolbar({
   onPanelChange,
   onToggleSidebar,
   onSavedNote,
-  onEvaluated,
 }: {
   targetType: "item" | "knowledge_page";
   targetId: string;
@@ -28,7 +26,6 @@ export function DocumentReadingToolbar({
   onPanelChange: (panel: DocumentSidePanel) => void;
   onToggleSidebar: () => void;
   onSavedNote: () => void;
-  onEvaluated: (evaluation: ReadingEvaluation) => void;
 }) {
   const choosePanel = (next: DocumentSidePanel) => {
     onPanelChange(next);
@@ -43,9 +40,6 @@ export function DocumentReadingToolbar({
         targetType={targetType}
         targetId={targetId}
         onSavedNote={onSavedNote}
-        onEvaluated={({ evaluation }) => {
-          if (evaluation) onEvaluated(evaluation);
-        }}
       />
       {!collapsed && (
         <div className="workspace-document-views" role="group" aria-label="资料辅助视图">

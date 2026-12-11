@@ -1012,7 +1012,6 @@ export function ColumnWorkbench({
             }
           }}
           onSavedNote={onChanged}
-          onEvaluated={(res) => updateEntryEvaluation(readingTarget.entryType, readingTarget.id, res)}
           onOpenDoc={(t, id) => setReadingTarget((cur) => ({ entryType: t, id, layout: cur?.layout || "source", rightPanel: "ai" }))}
           onLaunchSynthesis={(payload) => { setReadingTarget(null); onSynthesizeWithTheme(payload); }}
           onClose={() => setReadingTarget(null)}

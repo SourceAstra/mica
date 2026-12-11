@@ -71,6 +71,7 @@ function hasSleepChangeLog(log?: SleepChangeLog | null): log is SleepChangeLog {
 export function DiscoverySettings({
   active,
   tab,
+  sourceId,
   settingsVersion,
   onTabChange,
   domains,
@@ -82,6 +83,7 @@ export function DiscoverySettings({
 }: {
   active: boolean;
   tab: DiscoverySettingsTab;
+  sourceId?: string;
   settingsVersion: number;
   onTabChange: (tab: DiscoverySettingsTab) => void;
   domains: string[];
@@ -98,7 +100,7 @@ export function DiscoverySettings({
       <div id="discovery-settings-panel" role="tabpanel" aria-labelledby={active ? `discovery-settings-${tab}` : undefined} hidden={!active}>
         <DiscoverySchedule active={active && tab === "automation"} settingsVersion={settingsVersion} onChanged={onChanged} openModels={openModels}
           openPrompts={openPrompts} openProfile={openProfile} openTaste={openTaste} />
-        {active && tab === "sources" && <DiscoverySourceSettings domains={domains} onChanged={onChanged} />}
+        {active && tab === "sources" && <DiscoverySourceSettings key={sourceId} sourceId={sourceId} domains={domains} onChanged={onChanged} />}
         {active && tab === "connections" && <DiscoveryConnections domains={domains} onChanged={onChanged} />}
         {active && tab === "packs" && <DiscoveryPacks domains={domains} onChanged={onChanged} />}
       </div>

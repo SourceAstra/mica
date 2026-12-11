@@ -49,7 +49,7 @@ export type WorkspaceLocation =
   | { page: "help"; section?: string }
   | { page: "library"; tab: LibraryTab; id?: string }
   | { page: "outputs"; id?: string }
-  | { page: "settings"; tab: SettingsTab; discoveryTab: DiscoverySettingsTab; modelTab: ModelSettingsTab; modelApp?: string };
+  | { page: "settings"; tab: SettingsTab; discoveryTab: DiscoverySettingsTab; modelTab: ModelSettingsTab; modelApp?: string; sourceId?: string };
 export type WorkspaceRoute = WorkspaceLocation["page"];
 
 const resourceId = (value?: string) => value && /^[a-zA-Z0-9_-]{1,128}$/.test(value) ? value : undefined;
@@ -82,6 +82,7 @@ export function readWorkspaceLocation(): WorkspaceLocation {
         discoveryTab: discoverySettingsTabs.find((entry) => entry.id === detail)?.id ?? "automation",
         modelTab,
         modelApp: view === "models" && modelTab === "routes" ? appKey(selection) : undefined,
+        sourceId: view === "discovery" && detail === "sources" ? resourceId(selection) : undefined,
       };
     }
     case "discover":
@@ -108,12 +109,15 @@ export function libraryTopicsTitle(topics?: string[]): string | undefined {
   return topics && topics.length > 1 ? topics.join("、") : undefined;
 }
 
-export function settingsLocation(tab: SettingsTab, subtab?: SettingsSubtab, app?: string): string {
+export function settingsLocation(tab: SettingsTab, subtab?: SettingsSubtab, selection?: string): string {
   const path = `#settings/${tab}`;
   if (tab === "models" && subtab) {
-    return `${path}/${subtab}${subtab === "routes" && app ? `/${encodeURIComponent(app)}` : ""}`;
+    return `${path}/${subtab}${subtab === "routes" && selection ? `/${encodeURIComponent(selection)}` : ""}`;
   }
-  return tab === "discovery" && subtab ? `${path}/${subtab}` : path;
+  if (tab === "discovery" && subtab) {
+    return `${path}/${subtab}${subtab === "sources" && selection ? `/${encodeURIComponent(selection)}` : ""}`;
+  }
+  return path;
 }
 
 export function outputLocation(id: string): string {

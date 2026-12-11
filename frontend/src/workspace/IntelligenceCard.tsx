@@ -7,7 +7,6 @@ import {
   submitUnifiedFeedback,
   UNIFIED_VERDICT_LABELS,
 } from "./EvaluationBadge";
-import type { EvaluateResponse } from "./EvaluationBadge";
 import { LearningEvidence } from "./LearningEvidence";
 import { ReadingClaimSummary, TechnicalReadingAction } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
@@ -120,17 +119,6 @@ export function IntelligenceCard({
       setLocalError(message(e));
     } finally {
       setFbBusy(false);
-    }
-  };
-
-  const handleEvaluated = (res: EvaluateResponse) => {
-    setEvalState(res.evaluation ?? null);
-    const nextVerdict = normalizeUnifiedVerdict(res.verdict, res.evaluation);
-    setVerdict(nextVerdict);
-    if (res.dismissed && onDismissed) {
-      onDismissed(entry, res.effect, res.taste_revision ?? undefined);
-    } else if (nextVerdict && onFeedback) {
-      onFeedback(UNIFIED_VERDICT_LABELS[nextVerdict], res.effect, res.taste_revision ?? undefined);
     }
   };
 
@@ -277,7 +265,6 @@ export function IntelligenceCard({
           <TechnicalReadingAction
             targetType="candidate"
             targetId={entry.id}
-            onEvaluated={handleEvaluated}
             onClaimChanged={setReadingClaim}
             onSummaryChanged={(nextSummary, nextTitle) => {
               if (nextSummary) setExcerpt(nextSummary);

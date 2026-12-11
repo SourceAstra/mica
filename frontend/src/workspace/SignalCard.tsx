@@ -15,7 +15,6 @@ import {
   SignalFeedbackBar,
   UNIFIED_VERDICT_LABELS,
 } from "./EvaluationBadge";
-import type { EvaluateResponse } from "./EvaluationBadge";
 import { LearningEvidence } from "./LearningEvidence";
 import { CardVisualCover, hasCardVisualCover } from "./MetricCover";
 import { ReadingClaimSummary, TechnicalReadingAction, readingClaimLabel } from "./TechnicalReading";
@@ -186,23 +185,6 @@ export function SignalCard({
   const published = formatPublishedDate(publicationMember?.published_at);
   const publishedLabel = publicationDateLabel(publicationMember?.adapter, publicationMember?.publication_date_source);
 
-  const handleEvaluated = (res: EvaluateResponse) => {
-    setEvalState(res.evaluation ?? null);
-    const nextVerdict = normalizeUnifiedVerdict(res.verdict, res.evaluation);
-    setVerdict(nextVerdict);
-    if (res.dismissed && onDismissed) {
-      onDismissed(signal, res.effect, res.taste_revision ?? undefined);
-    } else if (nextVerdict) {
-      onFeedback(
-        UNIFIED_VERDICT_LABELS[nextVerdict],
-        res.effect,
-        res.taste_revision ?? undefined,
-        nextVerdict,
-        res.evaluation ?? null,
-      );
-    }
-  };
-
   return (
     <div
       className="v5-swipe-wrap"
@@ -344,7 +326,6 @@ export function SignalCard({
                   id: member.candidate_id,
                   title: member.title,
                 }))}
-                onEvaluated={handleEvaluated}
                 onClaimChanged={setReadingClaim}
                 onSummaryChanged={(nextSummary, nextTitle) => {
                   if (nextSummary) setSummary(nextSummary);

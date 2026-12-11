@@ -1485,7 +1485,6 @@ export function KnowledgeDetailView({
                 targetType="knowledge_page"
                 targetId={pageId}
                 onSavedNote={onChanged}
-                onEvaluated={({ evaluation }) => { if (evaluation) onEvaluated(evaluation); }}
               />
               {data.entry.status !== "active" && (
                 <StatusPill tone={data.entry.status === "retracted" ? "danger" : "warn"}>

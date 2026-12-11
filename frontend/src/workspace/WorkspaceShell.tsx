@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
+  ChevronDown,
   CircleHelp,
   Compass,
   Home,
@@ -162,6 +163,11 @@ export function WorkspaceShell({
     setDrawerOpen(false);
     action();
   };
+  const showAboutUpdates = () => {
+    setUpdateOpen(false);
+    openAboutUpdates?.();
+  };
+  const openSettingsEntry = updateAvailable && openAboutUpdates ? showAboutUpdates : openSettings;
   const sidebarLabel = collapsed ? "展开侧栏" : "收起侧栏";
   const themeLabel = light ? "切换深色主题" : "切换浅色主题";
   const searchKey = /Mac/i.test(navigator.platform) ? "⌘K" : "Ctrl K";
@@ -237,7 +243,7 @@ export function WorkspaceShell({
             <span className="workspace-side-label">待办</span>
             {inboxCount > 0 && <span className="workspace-side-count" aria-hidden="true">{inboxCount > 99 ? "99+" : inboxCount}</span>}
           </a>
-          <button type="button" className="workspace-side-item" onClick={() => launch(openSettings)}
+          <button type="button" className="workspace-side-item" onClick={() => launch(openSettingsEntry)}
             aria-label={updateAvailable ? `设置 · 新版本 v${updateAvailable} 可更新` : "设置"}
             title={updateAvailable ? `设置 · 新版本 v${updateAvailable} 可更新` : "设置"}
             aria-current={route === "settings" ? "page" : undefined}>
@@ -326,15 +332,20 @@ export function WorkspaceShell({
               </a>
               {updateInfo && (
                 <div className="v5-update-wrap" ref={updateWrapRef}>
+                  <button type="button" className="v5-update-pill" onClick={showAboutUpdates}>
+                    <span className="v5-update-dot" aria-hidden="true" />
+                    <span className="v5-update-pill-go">新版本 v{updateInfo.latest}</span>
+                  </button>
                   <button
                     type="button"
-                    className={`v5-update-pill${updateOpen ? " is-open" : ""}`}
+                    className={`v5-update-pill v5-update-quick${updateOpen ? " is-open" : ""}`}
+                    aria-label="更新速览"
+                    title="更新速览"
                     aria-expanded={updateOpen}
                     aria-haspopup="dialog"
                     onClick={() => setUpdateOpen((v) => !v)}
                   >
-                    <span className="v5-update-dot" aria-hidden="true" />
-                    <span className="v5-update-pill-go">新版本 v{updateInfo.latest}</span>
+                    <ChevronDown size={12} aria-hidden="true" />
                   </button>
                   {updateOpen && (
                     <div className="v5-update-popover" role="dialog" aria-label={`发现新版本 v${updateInfo.latest}`}>
@@ -385,10 +396,7 @@ export function WorkspaceShell({
                         <button
                           type="button"
                           className="v5-update-link"
-                          onClick={() => {
-                            setUpdateOpen(false);
-                            openAboutUpdates?.();
-                          }}
+                          onClick={showAboutUpdates}
                         >
                           前往关于与更新
                         </button>
@@ -422,7 +430,7 @@ export function WorkspaceShell({
               <button
                 type="button"
                 className="v5-topbar-icon"
-                onClick={openSettings}
+                onClick={openSettingsEntry}
                 aria-current={route === "settings" ? "page" : undefined}
                 aria-label={updateAvailable ? `设置 · 新版本 v${updateAvailable} 可更新` : "设置"}
                 title={updateAvailable ? `设置 · 新版本 v${updateAvailable} 可更新` : "设置"}

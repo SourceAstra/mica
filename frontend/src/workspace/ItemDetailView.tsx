@@ -345,7 +345,6 @@ export function ItemDetailView({
             onPanelChange={setSideTab}
             onToggleSidebar={() => setSideCollapsed((current) => !current)}
             onSavedNote={updated}
-            onEvaluated={onEvaluated}
           />
           <article className={fullscreen ? "workspace-reading-panel workspace-fullscreen" : "workspace-reading-panel"}>
             <div className="workspace-toolbar workspace-reading-tools">

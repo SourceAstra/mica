@@ -7,7 +7,6 @@ import {
   ChevronRight,
   Download,
   Layers,
-  AlertCircle,
   ArrowLeft,
   ArrowUp,
   ArrowUpRight,
@@ -25,15 +24,7 @@ import { LocalBadge } from "./ui";
 import { newAiOperation, stopAiOperation } from "./aiOperation";
 import type { AiOperation } from "./aiOperation";
 import { StopGlyph } from "./AiStopButton";
-import {
-  EVALUATION_OPTIONS,
-  EvaluationBadge,
-  LOCAL_ONLY_EVAL_NOTE,
-  normalizeUnifiedVerdict,
-  submitUnifiedFeedback,
-  UNIFIED_VERDICT_LABELS,
-} from "./EvaluationBadge";
-import type { EvaluateResponse } from "./EvaluationBadge";
+import { EvaluationBadge, normalizeUnifiedVerdict } from "./EvaluationBadge";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
 import { GeminiReading } from "./GeminiReading";
 import type { ExternalReadingReport } from "./GeminiReading";
@@ -45,7 +36,7 @@ import { RelatedDocsPanel, type ThemeSynthesisPayload } from "./RelatedDocsPanel
 import { ReadingReportEditor } from "./ReadingReportEditor";
 import { settingsLocation } from "./routes";
 import { KeepTopicsModal } from "./TopicTagsModal";
-import type { DiscoveryPaper, ReaderChatMessage, ReadingCardClaim, ReadingEvaluation, UnifiedFeedbackVerdict } from "./types";
+import type { ReaderChatMessage, ReadingCardClaim, ReadingEvaluation } from "./types";
 import { useReaderChat } from "./useReaderChat";
 import "./technicalReading.css";
 
@@ -99,245 +90,46 @@ export type ReadingWorkspaceResponse = {
   source_id?: string | null;
 };
 
-const POSITIVE_REASON_LABELS = [
-  ["useful_method", "方法可复用"], ["primary_evidence", "有一手证据"], ["credible_comparison", "有可信对照"],
-];
-const REASON_LABELS: Partial<Record<UnifiedFeedbackVerdict, string[][]>> = {
-  high_value: POSITIVE_REASON_LABELS, useful: POSITIVE_REASON_LABELS,
-  too_shallow: [["missing_metrics", "缺实测"], ["missing_tradeoffs", "缺权衡"], ["missing_boundaries", "缺适用边界"]],
-  irrelevant: [["off_topic", "方向不相关"]],
-};
-
-export function ReadingEvaluationBar({
-  targetType,
-  targetId,
-  visibility,
-  evaluation,
-  readingClaimId,
-  title,
-  domain,
-  keptItemId,
-  sourceId,
-  paper,
-  variant = "ribbon",
-  highlightRequired = false,
-  requiredHint = "",
-  onEvaluated,
-  onEvaluateError,
-  onForceClose,
-  onKept,
-}: {
-  targetType: TargetType;
-  targetId: string;
-  visibility: "public_source" | "local_only";
-  evaluation: ReadingEvaluation | null;
-  readingClaimId?: string;
-  title: string;
-  domain?: string;
-  keptItemId?: string | null;
-  sourceId?: string | null;
-  paper?: DiscoveryPaper;
-  variant?: "ribbon" | "card";
-  highlightRequired?: boolean;
-  requiredHint?: string;
-  onEvaluated: (res: EvaluateResponse) => void;
-  onEvaluateError?: () => void;
-  onForceClose?: () => void;
-  onKept?: (itemId: string) => void;
-}) {
-  const sameReading = readingClaimId === undefined || readingClaimId === (evaluation?.reading_claim_id ?? "");
-  const savedReason = sameReading ? evaluation?.reason || "" : "";
-  const savedReasonCode = sameReading ? evaluation?.reason_code || "" : "";
-  const [reason, setReason] = useState(savedReason);
-  const [reasonCode, setReasonCode] = useState(savedReasonCode);
-  const [busy, setBusy] = useState(false);
+function ReadingCollectionActions({ ws, onKept }: { ws: ReadingWorkspaceResponse; onKept: (id: string) => void }) {
   const [pickingTopics, setPickingTopics] = useState(false);
-  const [localKeptId, setLocalKeptId] = useState<string | null>(keptItemId ?? null);
-  const [effectMsg, setEffectMsg] = useState("");
-  const [error, setError] = useState("");
+  if (ws.target_type !== "candidate") return null;
 
-  useEffect(() => {
-    setEffectMsg("");
-    setError("");
-  }, [targetType, targetId]);
-
-  useEffect(() => {
-    setReason(savedReason);
-    setReasonCode(savedReasonCode);
-  }, [targetId, readingClaimId, savedReason, savedReasonCode]);
-
-  useEffect(() => {
-    setLocalKeptId(keptItemId ?? null);
-  }, [keptItemId, targetId]);
-
-  const effectiveKeptId = keptItemId || localKeptId;
-  const currentVerdict = normalizeUnifiedVerdict(null, evaluation);
-  const reasonOptions = visibility === "public_source" && currentVerdict ? REASON_LABELS[currentVerdict] ?? [] : [];
-  const reasonDirty = Boolean(currentVerdict) && (reason.trim() !== savedReason.trim() || reasonCode !== savedReasonCode);
-
-  const handleRate = async (verdict: UnifiedFeedbackVerdict) => {
-    if (busy || (verdict === currentVerdict && sameReading && !reasonDirty)) return;
-    setBusy(true);
-    setError("");
-    try {
-      const res = await submitUnifiedFeedback(targetType, targetId, verdict, reason, verdict === currentVerdict ? reasonCode : "", readingClaimId);
-      setEffectMsg(res.effect || "");
-      onEvaluated(res);
-    } catch (e) {
-      setError(message(e));
-      onEvaluateError?.();
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleReasonSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    if (!currentVerdict) return;
-    void handleRate(currentVerdict);
-  };
+  const paper = ws.attachment.kind === "pdf";
+  const showPaper = paper && ws.attachment.downloaded;
+  const showWeb = !paper && normalizeUnifiedVerdict(null, ws.evaluation) === "high_value" && (ws.kept_item_id || ws.source_id);
+  if (!showPaper && !showWeb) return null;
 
   const handleKeep = async (topics: string[]) => {
-    if (!sourceId) return;
+    if (!ws.source_id) return;
     const res = await api<{ item: { id: string } }>(
-      `/sources/${encodeURIComponent(sourceId)}/candidates/${encodeURIComponent(targetId)}/keep`, {
+      `/sources/${encodeURIComponent(ws.source_id)}/candidates/${encodeURIComponent(ws.target_id)}/keep`, {
         method: "POST",
         body: JSON.stringify({ mode: "anchored", scope: "article", topics }),
       },
     );
-    setLocalKeptId(res.item.id);
     setPickingTopics(false);
-    onKept?.(res.item.id);
+    onKept(res.item.id);
   };
 
-  const showKeepAction = targetType === "candidate" && !paper && currentVerdict === "high_value";
-  const showNoValueHint = targetType === "candidate" && currentVerdict === "irrelevant";
-
-  const currentOption = currentVerdict
-    ? EVALUATION_OPTIONS.find((item) => item.verdict === currentVerdict)
-    : undefined;
-  const rootClass =
-    variant === "ribbon"
-      ? `tr-eval-ribbon${highlightRequired ? " required" : ""}`
-      : `tr-eval-bar${highlightRequired ? " required" : ""}`;
-
   return (
-    <section className={rootClass} aria-label="伴读价值评价">
-      <div className="tr-eval-ribbon-main">
-        <div className="tr-eval-head">
-          {highlightRequired && requiredHint ? (
-            <span className="tr-eval-required-msg" role="alert">
-              <AlertCircle size={14} aria-hidden="true" />
-              {requiredHint}
-            </span>
-          ) : (
-            <span className="tr-eval-title">价值评价</span>
-          )}
-          {currentVerdict ? (
-            <span className="tr-eval-status">
-              已评：{currentOption ? `${currentOption.icon} ${currentOption.label}` : UNIFIED_VERDICT_LABELS[currentVerdict]}
-            </span>
-          ) : (
-            !highlightRequired && <span className="tr-eval-pending">待评价（必评）</span>
-          )}
-          {visibility === "local_only" && (
-            <span className="tr-eval-privacy">{LOCAL_ONLY_EVAL_NOTE}</span>
-          )}
-        </div>
-
-        <div className="tr-eval-controls">
-          <div className="tr-eval-actions">
-            {EVALUATION_OPTIONS.map((opt) => (
-              <button
-                key={opt.verdict}
-                type="button"
-                className={`tr-eval-btn ${opt.tone}${currentVerdict === opt.verdict ? " active" : ""}`}
-                aria-pressed={currentVerdict === opt.verdict}
-                disabled={busy}
-                title={opt.title}
-                onClick={() => void handleRate(opt.verdict)}
-              >
-                <span className="ev-icon" aria-hidden="true">{opt.icon}</span>
-                <span>{opt.label}</span>
-              </button>
-            ))}
-          </div>
-
-          <form className="tr-eval-reason-row" onSubmit={handleReasonSubmit}>
-            {reasonOptions.length > 0 && (
-              <select className="tr-eval-reason-input tr-eval-reason-tag" aria-label="睡梦公开理由标签"
-                value={reasonCode} disabled={busy} onChange={(event) => setReasonCode(event.currentTarget.value)}>
-                <option value="">公开理由标签（可选）</option>
-                {reasonOptions.map(([code, label]) => <option key={code} value={code}>{label}</option>)}
-              </select>
-            )}
-            <input
-              type="text"
-              className="tr-eval-reason-input"
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              placeholder="本地备注（可选）"
-              disabled={busy}
-              aria-label="评价理由"
-            />
-            {reasonDirty && (
-              <button type="submit" className="v5-btn soft" disabled={busy}>
-                {busy ? "保存中…" : "保存理由"}
-              </button>
-            )}
-          </form>
-        </div>
+    <section className="tr-eval-ribbon-wrap" aria-label="智库收藏">
+      <div className="tr-eval-feedback">
+        {showPaper ? (
+          <DiscoveryPaperActions
+            paper={{ candidate_id: ws.target_id, downloaded: true, item_id: ws.attachment.item_id ?? null }}
+            title={ws.title} suggestedTopic={ws.domain} showOriginalActions={false} onSaved={onKept}
+          />
+        ) : ws.kept_item_id ? (
+          <span className="v5-badge mica"><Check size={12} aria-hidden="true" /> 已收入智库</span>
+        ) : (
+          <button type="button" className="v5-btn primary" onClick={() => setPickingTopics(true)}>
+            <BookmarkPlus size={14} aria-hidden="true" /> 收入智库
+          </button>
+        )}
       </div>
-
-      {(effectMsg || paper?.downloaded || showKeepAction || showNoValueHint || error) && (
-        <div className="tr-eval-feedback">
-          {effectMsg && (
-            <span className="tr-eval-effect" role="status">
-              {effectMsg}
-            </span>
-          )}
-          {paper?.downloaded && (
-            <DiscoveryPaperActions paper={paper} title={title} suggestedTopic={domain} showOriginalActions={false}
-              onSaved={(itemId) => onKept?.(itemId)} />
-          )}
-          {showKeepAction && (
-            effectiveKeptId ? (
-              <span className="v5-badge mica">
-                <Check size={12} aria-hidden="true" /> 已收入智库
-              </span>
-            ) : sourceId ? (
-              <button
-                type="button"
-                className="v5-btn primary"
-                onClick={() => setPickingTopics(true)}
-              >
-                <BookmarkPlus size={14} aria-hidden="true" />
-                收入智库
-              </button>
-            ) : null
-          )}
-          {showNoValueHint && (
-            <span className="tr-eval-hint">已标记为没用</span>
-          )}
-          {error && (
-            <div className="tr-eval-error-row">
-              <span className="workspace-error" role="alert" style={{ margin: 0 }}>{error}</span>
-              {onForceClose && (
-                <button type="button" className="v5-btn" onClick={onForceClose}>
-                  评价提交失败 · 强制关闭
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      )}
       {pickingTopics && (
-        <KeepTopicsModal
-          title={title}
-          suggestedTopic={domain}
-          onClose={() => setPickingTopics(false)}
-          onConfirm={handleKeep}
-        />
+        <KeepTopicsModal title={ws.title} suggestedTopic={ws.domain}
+          onClose={() => setPickingTopics(false)} onConfirm={handleKeep} />
       )}
     </section>
   );
@@ -376,7 +168,6 @@ type Target = {
   targetId: string;
   modelUid?: string;
   onSavedNote?: () => void;
-  onEvaluated?: (res: EvaluateResponse) => void;
   onClaimChanged?: (claim: ReadingCardClaim | null) => void;
   onSummaryChanged?: (summary: string, title?: string) => void;
 };
@@ -478,7 +269,6 @@ export function TechnicalReadingWorkbench({
   articles,
   onArticleChange,
   onSavedNote,
-  onEvaluated,
   onClaimChanged,
   onSummaryChanged,
   onKept,
@@ -495,7 +285,6 @@ export function TechnicalReadingWorkbench({
   articles?: ReadingArticle[];
   onArticleChange?: (id: string) => void;
   onSavedNote?: () => void;
-  onEvaluated?: (res: EvaluateResponse) => void;
   onClaimChanged?: Target["onClaimChanged"];
   onSummaryChanged?: Target["onSummaryChanged"];
   onKept?: (itemId: string, kind: "snapshot" | "paper") => void;
@@ -526,13 +315,9 @@ export function TechnicalReadingWorkbench({
   const [savedNotes, setSavedNotes] = useState({ gemini: false, internal: false });
   const [savedFollowups, setSavedFollowups] = useState<Record<string, boolean>>({});
   const [noteBusy, setNoteBusy] = useState(false);
-  const [pendingCloseForEval, setPendingCloseForEval] = useState(false);
-  const [evalApiFailed, setEvalApiFailed] = useState(false);
-  const evalRibbonRef = useRef<HTMLDivElement | null>(null);
   const articlePickerRef = useRef<HTMLSelectElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const sourcePaneRef = useRef<HTMLElement | null>(null);
-  const readingModeOpened = useRef(false);
   const hadOriginalRef = useRef(false);
   const editedExternalRevision = useRef<string | null>(null);
 
@@ -557,7 +342,8 @@ export function TechnicalReadingWorkbench({
   const reportAbortRef = useRef<AiOperation | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const aiScrollRef = useRef<HTMLDivElement | null>(null);
-  const requestCloseRef = useRef<() => void>(() => {});
+  const requestCloseRef = useRef(onClose);
+  requestCloseRef.current = onClose;
 
   const base = `/reader/${encodeURIComponent(targetType)}/${encodeURIComponent(targetId)}`;
 
@@ -634,7 +420,6 @@ export function TechnicalReadingWorkbench({
     !loading && mode === "internal" && ws?.report.status === "not_generated" && !savedMode(ws));
 
   const chooseMode = useCallback((next: "gemini" | "internal", current: ReadingWorkspaceResponse) => {
-    readingModeOpened.current = true;
     setMode(next);
     setError("");
     setNotice("");
@@ -836,14 +621,6 @@ export function TechnicalReadingWorkbench({
   const sourceUrl = originalLink(ws);
   const badge = coverageLabel(ws);
   const title = ws?.title || articles?.find((article) => article.id === targetId)?.title || "AI 伴读";
-  const normalizedVisibility: "public_source" | "local_only" =
-    ws?.visibility === "local_only" ? "local_only" : "public_source";
-  const showEvaluation = Boolean(ws && !loading && layoutMode !== "source" && (targetType === "candidate" || readingModeOpened.current));
-  const claim = ws?.reading_claim;
-  const visibleReportKey = mode === "gemini" ? ws?.external_report?.updated_at : mode === "internal" ? ws?.report.report?.id : null;
-  const observedClaim = claim?.coverage === "short" || (visibleReportKey && claim?.report_key === visibleReportKey) ? claim : null;
-  const mustEvaluateBeforeClose = showEvaluation && ws?.evaluation == null;
-
   const showSource = () => {
     setLayoutMode("split");
     setMobileTab("source");
@@ -884,20 +661,9 @@ export function TechnicalReadingWorkbench({
       }} />
   );
 
-  const requestClose = useCallback(() => {
-    if (mustEvaluateBeforeClose && !evalApiFailed) {
-      setPendingCloseForEval(true);
-      evalRibbonRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      return;
-    }
-    onClose();
-  }, [evalApiFailed, mustEvaluateBeforeClose, onClose]);
-
-  requestCloseRef.current = requestClose;
-
   function back() {
     if (mode === "choose" || hasSavedReading) {
-      requestClose();
+      onClose();
       return;
     }
     stopAiOperation(reportAbortRef.current);
@@ -906,19 +672,6 @@ export function TechnicalReadingWorkbench({
     setError("");
     setNotice("");
   }
-
-  const handleEvaluationSaved = useCallback(
-    (res: EvaluateResponse) => {
-      setWs((current) => current && { ...current, evaluation: res.evaluation });
-      setEvalApiFailed(false);
-      onEvaluated?.(res);
-      if (pendingCloseForEval) {
-        setPendingCloseForEval(false);
-        onClose();
-      }
-    },
-    [onClose, onEvaluated, pendingCloseForEval],
-  );
 
   const renderGeminiContent = () =>
     ws ? (
@@ -958,7 +711,7 @@ export function TechnicalReadingWorkbench({
     ) : null;
 
   return (
-    <div className="tr-overlay" role="dialog" aria-modal="true" aria-label="AI 伴读工作台" onClick={requestClose}>
+    <div className="tr-overlay" role="dialog" aria-modal="true" aria-label="AI 伴读工作台" onClick={onClose}>
       <div className="tr-shell" onClick={(e) => e.stopPropagation()}>
         <header className={`tr-topbar${layoutMode === "source" ? " is-source" : ""}`}>
           <div className="tr-topbar-left">
@@ -1093,37 +846,15 @@ export function TechnicalReadingWorkbench({
           </label>
         )}
 
-        {ws && showEvaluation && (
-          <div ref={evalRibbonRef} className="tr-eval-ribbon-wrap">
-            <ReadingEvaluationBar
-              variant="ribbon"
-              targetType={targetType}
-              targetId={targetId}
-              visibility={normalizedVisibility}
-              evaluation={ws.evaluation ?? null}
-              readingClaimId={observedClaim?.id ?? (targetType === "candidate" ? "" : undefined)}
-              title={ws.title}
-              domain={ws.domain}
-              keptItemId={ws.kept_item_id}
-              sourceId={ws.source_id}
-              paper={targetType === "candidate" && ws.attachment.kind === "pdf" ? {
-                candidate_id: targetId, downloaded: ws.attachment.downloaded, item_id: ws.attachment.item_id ?? null,
-              } : undefined}
-              highlightRequired={pendingCloseForEval && ws.evaluation == null}
-              requiredHint="请先评价后再关闭（质量差可直接点「👎 没用」，无需填写伴读结果）"
-              onEvaluated={handleEvaluationSaved}
-              onEvaluateError={() => setEvalApiFailed(true)}
-              onForceClose={evalApiFailed ? onClose : undefined}
-              onKept={(itemId) => {
-                const isPaper = ws.attachment.kind === "pdf";
-                setWs((current) => current && {
-                  ...current, kept_item_id: itemId,
-                  attachment: isPaper ? { ...current.attachment, item_id: itemId } : current.attachment,
-                });
-                onKept?.(itemId, isPaper ? "paper" : "snapshot");
-              }}
-            />
-          </div>
+        {ws && !loading && layoutMode !== "source" && (
+          <ReadingCollectionActions ws={ws} onKept={(itemId) => {
+            const isPaper = ws.attachment.kind === "pdf";
+            setWs((current) => current && {
+              ...current, kept_item_id: itemId,
+              attachment: isPaper ? { ...current.attachment, item_id: itemId } : current.attachment,
+            });
+            onKept?.(itemId, isPaper ? "paper" : "snapshot");
+          }} />
         )}
 
         {ws && (
@@ -1440,7 +1171,7 @@ export function TechnicalReadingWorkbench({
 }
 
 export function TechnicalReadingAction({
-  targetType, targetId, modelUid, onSavedNote, onEvaluated, onClaimChanged, onSummaryChanged, articles, onKept, className = "v5-btn soft", label = "AI 伴读",
+  targetType, targetId, modelUid, onSavedNote, onClaimChanged, onSummaryChanged, articles, onKept, className = "v5-btn soft", label = "AI 伴读",
 }: Target & {
   articles?: ReadingArticle[];
   onKept?: (itemId: string, kind: "snapshot" | "paper") => void;
@@ -1473,7 +1204,6 @@ export function TechnicalReadingAction({
             articles={articles}
             onArticleChange={setActiveId}
             onSavedNote={onSavedNote}
-            onEvaluated={activeId === targetId ? onEvaluated : undefined}
             onClaimChanged={activeId === targetId ? onClaimChanged : undefined}
             onSummaryChanged={activeId === targetId ? onSummaryChanged : undefined}
             onKept={onKept}

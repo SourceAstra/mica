@@ -214,9 +214,11 @@ def _https_get(
         **(extra_headers or {}),
         **(auth_headers or {}),
     }
+    tls_context = httpx.create_ssl_context(trust_env=False)
+    tls_context.load_default_certs()
     client = httpx.Client(
         proxy=proxy,
-        verify=ssl.create_default_context(),
+        verify=tls_context,
         trust_env=False,
         timeout=float(timeout_seconds),
         follow_redirects=False,

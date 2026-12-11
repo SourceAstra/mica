@@ -416,7 +416,7 @@ export function WorkspaceApp({
             onDirtyChange={updateEditorDirty} settingsVersion={settingsVersion} />
         </div>}
         {screen.page === "settings" && <SettingsView tab={screen.tab} discoveryTab={screen.discoveryTab}
-          modelTab={screen.modelTab} modelApp={screen.modelApp} settingsVersion={settingsVersion}
+          modelTab={screen.modelTab} modelApp={screen.modelApp} sourceId={screen.sourceId} settingsVersion={settingsVersion}
           onTabChange={openSettings} backHref={settingsBackId ? outputLocation(settingsBackId) : undefined}
           domains={domains} profileDomains={profile.domains} onChanged={() => { refresh(); setSettingsVersion((value) => value + 1); }}
           openProfile={openProfile}
@@ -424,7 +424,9 @@ export function WorkspaceApp({
         {route === "inbox" && <InboxView navigate={(target, entry) => {
           if (entry.category === "pending_review_item") navigate(libraryLocation("materials", entry.target_id));
           else if (entry.category === "disputed_knowledge") openKnowledge(entry.target_id);
-          else go(target);
+          else if (entry.category === "source_ready" || entry.category === "locked_source_failed") {
+            navigate(settingsLocation("discovery", "sources", entry.target_id));
+          } else go(target);
         }} />}
         {route === "search" && (
           <SearchChatView

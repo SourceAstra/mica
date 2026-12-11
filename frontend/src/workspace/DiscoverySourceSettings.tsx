@@ -32,7 +32,7 @@ const newSource = (domains: string[]): SourceDraft => ({
   max_age_days: 90,
 });
 
-export function DiscoverySourceSettings({ domains, onChanged }: { domains: string[]; onChanged: () => void }) {
+export function DiscoverySourceSettings({ domains, sourceId, onChanged }: { domains: string[]; sourceId?: string; onChanged: () => void }) {
   const [sources, setSources] = useState<FeedSource[]>([]);
   const [sourceHealth, setSourceHealth] = useState<SourceHealthItem[]>([]);
   const [selectedSourceIds, setSelectedSourceIds] = useState<string[]>([]);
@@ -57,6 +57,7 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const editor = useRef<HTMLInputElement>(null);
+  const targetSource = useRef<HTMLElement>(null);
   const aiOp = useRef<AiOperation | null>(null);
   const editorOpen = Boolean(draft);
   const draftDomains = draft ? [...new Set([...domains, draft.domain])] : domains;
@@ -64,6 +65,12 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
   useEffect(() => {
     if (editorOpen) editor.current?.focus();
   }, [editorOpen, editing?.id]);
+
+  useEffect(() => {
+    if (!loaded || !sourceId) return;
+    targetSource.current?.scrollIntoView({ block: "center" });
+    targetSource.current?.focus({ preventScroll: true });
+  }, [loaded, sourceId]);
 
   const load = async (signal?: AbortSignal) => {
     const [result, health, databaseOptions] = await Promise.all([
@@ -853,10 +860,16 @@ export function DiscoverySourceSettings({ domains, onChanged }: { domains: strin
           </li>)}</ul>
         </details>}
         {!loaded && !error && <p className="workspace-note" role="status">正在加载知识源…</p>}
+        {loaded && sourceId && !sources.some((source) => source.id === sourceId) && (
+          <p className="workspace-note" role="status">该待办对应的知识源已不存在。</p>
+        )}
         {loaded && sources.length === 0 && <Empty>尚无知识源。可手动添加，也可从推荐中登记。</Empty>}
         {loaded && sources.length > 0 && visibleSources.length === 0 && <Empty>没有符合当前搜索和筛选条件的知识源。</Empty>}
         {visibleSources.map((source) => (
-          <article key={source.id} className="discovery-source discovery-source-manage">
+          <article key={source.id} className="discovery-source discovery-source-manage"
+            ref={source.id === sourceId ? targetSource : undefined}
+            tabIndex={source.id === sourceId ? -1 : undefined}
+            aria-label={source.id === sourceId ? source.title : undefined}>
             <div>
               <label className="discovery-source-select">
                 <input type="checkbox" checked={selectedSourceIds.includes(source.id)} disabled={Boolean(busy)}
