@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import sqlite3
 from typing import Any
@@ -84,12 +85,24 @@ class ChannelStore:
                 )"""
             )
             cols = {r[1] for r in db.execute("PRAGMA table_info(mobile_inbox_items)").fetchall()}
-            if "original_hash" not in cols:
-                db.execute("ALTER TABLE mobile_inbox_items ADD COLUMN original_hash TEXT NOT NULL DEFAULT ''")
+            for col, ddl in (
+                ("original_hash", "TEXT NOT NULL DEFAULT ''"),
+                ("is_private", "INTEGER NOT NULL DEFAULT 0"),
+                ("media_type", "TEXT NOT NULL DEFAULT ''"),
+                ("file_name", "TEXT NOT NULL DEFAULT ''"),
+                ("note", "TEXT NOT NULL DEFAULT ''"),
+                ("result_json", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col not in cols:
+                    db.execute(f"ALTER TABLE mobile_inbox_items ADD COLUMN {col} {ddl}")
             db.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS mobile_inbox_url_uniq ON mobile_inbox_items(url) WHERE kind='link' AND url<>''"
             )
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS mobile_inbox_file_hash_uniq ON mobile_inbox_items(original_hash) WHERE kind='file' AND original_hash<>''"
+            )
         self.migrate_legacy_feishu()
+        self.recover_stale_mobile_inbox_imports(stale_seconds=0)
 
     def migrate_legacy_feishu(self) -> None:
         """从旧版 `feishu_bot` / `feishu_message_contexts` 无损一次性迁移到 `channel:feishu` 与 `im_*` 表。"""
@@ -418,55 +431,79 @@ class ChannelStore:
         raw_url: str,
         title_hint: str = "",
         note: str = "",
+        content: str = "",
         channel_id: str = "feishu",
         fail_reason: str = "",
+        original_hash: str = "",
+        media_type: str = "",
+        status: str = "pending",
+        is_private: bool = False,
     ) -> dict[str, Any]:
         ts = _now()
-        clean_note = note.strip()[:2000]
-        clean_title = title_hint.strip()[:300]
+        clean_note, clean_body, clean_title = note.strip()[:2000], content.strip()[:12000], title_hint.strip()[:300]
+        next_status = "captured" if status == "captured" else "pending"
         with self.workspace.connection(write=True) as db:
-            row = db.execute(
-                "SELECT * FROM mobile_inbox_items WHERE kind='link' AND url=?",
-                (url,),
-            ).fetchone()
+            row = db.execute("SELECT * FROM mobile_inbox_items WHERE kind='link' AND url=?", (url,)).fetchone()
             if row is not None:
-                existing_note = str(row["content"] or "").strip()
-                merged_note = (
-                    existing_note
-                    if not clean_note or clean_note in existing_note
-                    else (f"{existing_note}\n{clean_note}".strip() if existing_note else clean_note)
-                )[:2000]
-                next_title = clean_title or str(row["title_hint"] or "")
+                prev_note = str(row["note"] or "").strip()
+                merged_note = prev_note if not clean_note or clean_note in prev_note else f"{prev_note}\n{clean_note}".strip()[:2000]
+                next_body = clean_body if len(clean_body) >= len(str(row["content"] or "")) else str(row["content"] or "")
+                final_status = "captured" if (next_status == "captured" or (row["status"] == "captured" and next_body)) else "pending"
                 db.execute(
                     """UPDATE mobile_inbox_items
-                       SET raw_url=?, title_hint=?, content=?, channel_id=?, fail_reason=?, status='pending', updated_at=?
+                       SET raw_url=?, title_hint=?, content=?, note=?, original_hash=?, media_type=?,
+                           channel_id=?, fail_reason=?, status=?, is_private=?, updated_at=?
                        WHERE id=?""",
-                    (raw_url or row["raw_url"], next_title, merged_note, channel_id, fail_reason or row["fail_reason"], ts, row["id"]),
+                    (
+                        raw_url or row["raw_url"], clean_title or str(row["title_hint"] or ""), next_body, merged_note,
+                        original_hash or str(row["original_hash"] or ""), media_type or str(row["media_type"] or ""),
+                        channel_id, fail_reason, final_status, int(is_private), ts, row["id"],
+                    ),
                 )
                 return dict(db.execute("SELECT * FROM mobile_inbox_items WHERE id=?", (row["id"],)).fetchone())
             item_id = _id()
             db.execute(
-                "INSERT INTO mobile_inbox_items(id,kind,url,raw_url,title_hint,content,channel_id,fail_reason,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (item_id, "link", url, raw_url, clean_title, clean_note, channel_id, fail_reason, "pending", ts, ts),
+                """INSERT INTO mobile_inbox_items
+                   (id,kind,url,raw_url,title_hint,content,note,original_hash,media_type,file_name,is_private,channel_id,fail_reason,status,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (item_id, "link", url, raw_url, clean_title, clean_body, clean_note,
+                 original_hash, media_type, "", int(is_private), channel_id, fail_reason, next_status, ts, ts),
             )
             return dict(db.execute("SELECT * FROM mobile_inbox_items WHERE id=?", (item_id,)).fetchone())
 
-    def add_mobile_inbox_text(
+    def upsert_mobile_inbox_file(
         self,
         *,
-        content: str,
-        title_hint: str = "",
+        file_name: str,
+        title_hint: str,
+        media_type: str,
+        original_hash: str,
+        content: str = "",
+        note: str = "",
         channel_id: str = "feishu",
+        is_private: bool = True,
     ) -> dict[str, Any]:
         ts = _now()
-        body = content.strip()[:8000]
-        first_line = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
-        title = (title_hint.strip() or first_line[:60] or "手机随手记")[:300]
-        item_id = _id()
+        clean_title, clean_body, clean_note = (title_hint or file_name).strip()[:300], content.strip()[:12000], note.strip()[:2000]
         with self.workspace.connection(write=True) as db:
+            row = db.execute("SELECT * FROM mobile_inbox_items WHERE kind='file' AND original_hash=?", (original_hash,)).fetchone()
+            if row is not None:
+                db.execute(
+                    """UPDATE mobile_inbox_items
+                       SET file_name=?, title_hint=?, content=?, note=?, media_type=?,
+                           channel_id=?, status='captured', is_private=?, updated_at=?
+                       WHERE id=?""",
+                    (file_name, clean_title, clean_body or row["content"], clean_note or row["note"],
+                     media_type, channel_id, int(is_private), ts, row["id"]),
+                )
+                return dict(db.execute("SELECT * FROM mobile_inbox_items WHERE id=?", (row["id"],)).fetchone())
+            item_id = _id()
             db.execute(
-                "INSERT INTO mobile_inbox_items(id,kind,url,raw_url,title_hint,content,channel_id,fail_reason,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (item_id, "text", "", "", title, body, channel_id, "plain_text_capture", "pending", ts, ts),
+                """INSERT INTO mobile_inbox_items
+                   (id,kind,url,raw_url,title_hint,content,note,original_hash,media_type,file_name,is_private,channel_id,fail_reason,status,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (item_id, "file", "", "", clean_title, clean_body, clean_note,
+                 original_hash, media_type, file_name, int(is_private), channel_id, "", "captured", ts, ts),
             )
             return dict(db.execute("SELECT * FROM mobile_inbox_items WHERE id=?", (item_id,)).fetchone())
 
@@ -475,29 +512,214 @@ class ChannelStore:
             row = db.execute("SELECT * FROM mobile_inbox_items WHERE id=?", (item_id,)).fetchone()
         return dict(row) if row is not None else None
 
-    def save_mobile_inbox_capture(
-        self, item_id: str, *, title: str, content: str, resolved_url: str = "", original_hash: str = "",
-    ) -> dict[str, Any] | None:
-        clean_body = content.strip()[:12000]
+    def update_mobile_inbox_status(self, item_id: str, status: str, *, result: dict[str, Any] | None = None) -> bool:
+        with self.workspace.connection(write=True) as db:
+            if result is not None:
+                cur = db.execute(
+                    "UPDATE mobile_inbox_items SET status=?, result_json=?, updated_at=? WHERE id=?",
+                    (status, json.dumps(result, ensure_ascii=False), _now(), item_id),
+                )
+            elif status in ("pending", "captured"):
+                cur = db.execute(
+                    "UPDATE mobile_inbox_items SET status=?, result_json='', updated_at=? WHERE id=?",
+                    (status, _now(), item_id),
+                )
+            else:
+                cur = db.execute(
+                    "UPDATE mobile_inbox_items SET status=?, updated_at=? WHERE id=?",
+                    (status, _now(), item_id),
+                )
+        return cur.rowcount == 1
+
+    @staticmethod
+    def _is_stale_claim(updated_at: str, stale_seconds: int) -> bool:
+        if stale_seconds <= 0:
+            return True
+        try:
+            ts = datetime.fromisoformat(updated_at)
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            return (datetime.now(timezone.utc) - ts).total_seconds() >= stale_seconds
+        except ValueError:
+            return True
+
+    def _recover_importing_row(
+        self, db: sqlite3.Connection, item: dict[str, Any], *, stale_seconds: int
+    ) -> dict[str, Any]:
+        """回收中断/过期的 importing 占用：已写成功的补齐回执，未完成的退回待处理。"""
+        if str(item.get("status") or "") != "importing":
+            return item
+        if not self._is_stale_claim(str(item.get("updated_at") or ""), stale_seconds):
+            return item
+        try:
+            meta = json.loads(str(item.get("result_json") or "") or "{}")
+        except ValueError:
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        prev_status = str(meta.get("prev_status") or "")
+        if prev_status not in ("pending", "captured"):
+            prev_status = "captured" if (item.get("original_hash") or item.get("content")) else "pending"
+        dest = str(meta.get("destination") or "")
+        if dest not in ("library", "discovery"):
+            dest = "library" if item.get("is_private") else "discovery"
+
+        clip_id = str(item["id"])
+        claimed_at = str(meta.get("claimed_at") or "").strip()
+        orig_hash = str(item.get("original_hash") or "").strip()
+        url_str = str(item.get("raw_url") or item.get("url") or "").strip()
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        receipt: dict[str, Any] | None = None
+
+        claimed_item_ids: set[str] = set()
+        for prev_row in db.execute(
+            "SELECT result_json FROM mobile_inbox_items WHERE id<>? AND status='imported' AND result_json<>''",
+            (clip_id,),
+        ).fetchall():
+            try:
+                pr = json.loads(str(prev_row["result_json"] or "") or "{}")
+            except ValueError:
+                continue
+            if isinstance(pr, dict) and pr.get("item_id"):
+                claimed_item_ids.add(str(pr["item_id"]))
+
+        if dest == "library" and {"items", "item_revisions"} <= tables:
+            hit = None
+            if orig_hash:
+                rows_h = db.execute(
+                    "SELECT id, updated_at FROM items WHERE source_hash=? AND domain='未分类' ORDER BY updated_at DESC",
+                    (orig_hash,),
+                ).fetchall()
+                hit = next(
+                    (r for r in rows_h if str(r["id"]) not in claimed_item_ids and (not claimed_at or str(r["updated_at"] or "") >= claimed_at)),
+                    None,
+                )
+            elif url_str:
+                rows_u = db.execute(
+                    """SELECT i.id, i.updated_at FROM items i JOIN item_revisions ir ON ir.revision_id=i.revision_id
+                       WHERE i.domain='未分类'
+                         AND json_extract(ir.metadata,'$.visibility')='local_only'
+                         AND json_extract(ir.metadata,'$.origin_url')=?
+                       ORDER BY i.updated_at DESC""",
+                    (url_str,),
+                ).fetchall()
+                hit = next(
+                    (r for r in rows_u if str(r["id"]) not in claimed_item_ids and (not claimed_at or str(r["updated_at"] or "") >= claimed_at)),
+                    None,
+                )
+            if hit is not None:
+                receipt = {"ok": True, "clip_id": clip_id, "destination": "library", "item_id": str(hit["id"]), "status": "imported"}
+        elif dest == "discovery" and {"feed_candidates", "signal_cluster_members", "signal_clusters"} <= tables:
+            from mica.channels.ingest import MOBILE_SUBMIT_SOURCE_ID, normalize_url
+
+            norm = normalize_url(str(item.get("url") or item.get("raw_url") or "").strip())
+            if norm:
+                cand_urls = (norm,)
+            else:
+                key = orig_hash or clip_id
+                mtype = str(item.get("media_type") or "").strip()
+                ext = {
+                    "application/pdf": ".pdf",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+                    "text/html": ".html",
+                    "text/markdown": ".md",
+                    "text/plain": ".txt",
+                }.get(mtype, "")
+                cand_urls = tuple(dict.fromkeys((
+                    f"https://mica.local/mobile-file/{key}{ext}",
+                    f"https://mica.local/mobile-file/{key}.pdf",
+                )))
+            placeholders = ",".join("?" for _ in cand_urls)
+            hit = db.execute(
+                f"""SELECT c.id AS cand_id, sc.id AS cluster_id
+                    FROM feed_candidates c
+                    JOIN signal_cluster_members m ON m.candidate_id=c.id
+                    JOIN signal_clusters sc ON sc.id=m.cluster_id
+                    WHERE c.source_id=? AND c.url IN ({placeholders})
+                    ORDER BY sc.dismissed ASC, sc.day DESC LIMIT 1""",
+                (MOBILE_SUBMIT_SOURCE_ID, *cand_urls),
+            ).fetchone()
+            if hit is not None:
+                receipt = {
+                    "ok": True, "clip_id": clip_id, "destination": "discovery",
+                    "candidate_id": str(hit["cand_id"]), "cluster_id": str(hit["cluster_id"]), "status": "imported",
+                }
+
+        now = _now()
+        if receipt is not None:
+            rjson = json.dumps(receipt, ensure_ascii=False)
+            db.execute(
+                "UPDATE mobile_inbox_items SET status='imported', result_json=?, updated_at=? WHERE id=? AND status='importing'",
+                (rjson, now, clip_id),
+            )
+            return {**item, "status": "imported", "result_json": rjson}
+        db.execute(
+            "UPDATE mobile_inbox_items SET status=?, result_json='', updated_at=? WHERE id=? AND status='importing'",
+            (prev_status, now, clip_id),
+        )
+        return {**item, "status": prev_status, "result_json": ""}
+
+    def recover_stale_mobile_inbox_imports(self, *, stale_seconds: int = 0) -> int:
+        """启动或定时回收卡在 importing 的手机待办条目。"""
+        recovered = 0
+        with self.workspace.connection(write=True) as db:
+            rows = db.execute("SELECT * FROM mobile_inbox_items WHERE status='importing'").fetchall()
+            for row in rows:
+                updated = self._recover_importing_row(db, dict(row), stale_seconds=stale_seconds)
+                if updated.get("status") != "importing":
+                    recovered += 1
+        return recovered
+
+    def claim_mobile_inbox_accept(
+        self, item_id: str, *, destination: str, stale_seconds: int = 120
+    ) -> tuple[str, dict[str, Any]]:
+        """原子校验并占用待办条目：同去向重试返回原结果，已丢弃或状态冲突直接抛 409。"""
         with self.workspace.connection(write=True) as db:
             row = db.execute("SELECT * FROM mobile_inbox_items WHERE id=?", (item_id,)).fetchone()
             if row is None:
-                return None
-            note = str(row["content"] or "").strip() if row["status"] == "pending" else ""
-            body = f"[手机附言] {note}\n\n{clean_body}"[:12000] if note and not note.startswith("[手机附言]") and note not in clean_body else clean_body
-            db.execute(
-                "UPDATE mobile_inbox_items SET raw_url=?, title_hint=?, content=?, original_hash=?, status='captured', updated_at=? WHERE id=?",
-                (resolved_url.strip() or row["raw_url"] or row["url"], title.strip()[:300] or row["title_hint"], body, original_hash, _now(), item_id),
-            )
-            return dict(db.execute("SELECT * FROM mobile_inbox_items WHERE id=?", (item_id,)).fetchone())
-
-    def update_mobile_inbox_status(self, item_id: str, status: str) -> bool:
-        with self.workspace.connection(write=True) as db:
+                raise WorkspaceError("该手机待办条目已不存在", 404)
+            item = self._recover_importing_row(db, dict(row), stale_seconds=stale_seconds)
+            st = str(item.get("status") or "")
+            if st == "dismissed":
+                raise WorkspaceError("该待办条目已丢弃，请刷新收件箱", 409)
+            if st == "imported":
+                try:
+                    prev = json.loads(str(item.get("result_json") or "") or "{}")
+                except ValueError:
+                    prev = {}
+                if isinstance(prev, dict) and prev.get("ok") and prev.get("destination") == destination:
+                    return "replay", prev
+                raise WorkspaceError("该待办条目已处理入库，请刷新收件箱", 409)
+            if st not in ("pending", "captured"):
+                raise WorkspaceError("该待办条目正在处理中，请刷新收件箱", 409)
+            claim_ts = _now()
+            inflight = json.dumps({"_inflight": True, "prev_status": st, "destination": destination, "claimed_at": claim_ts}, ensure_ascii=False)
             cur = db.execute(
-                "UPDATE mobile_inbox_items SET status=?, updated_at=? WHERE id=?",
-                (status, _now(), item_id),
+                "UPDATE mobile_inbox_items SET status='importing', result_json=?, updated_at=? WHERE id=? AND status IN ('pending','captured')",
+                (inflight, claim_ts, item_id),
             )
-        return cur.rowcount == 1
+            if cur.rowcount != 1:
+                raise WorkspaceError("该待办条目状态已变化，请刷新收件箱", 409)
+            return st, item
+
+    def dismiss_mobile_inbox_item(self, item_id: str, *, stale_seconds: int = 120) -> None:
+        """原子丢弃待办条目；已入库则拒绝并提示刷新。"""
+        with self.workspace.connection(write=True) as db:
+            row = db.execute("SELECT * FROM mobile_inbox_items WHERE id=?", (item_id,)).fetchone()
+            if row is None:
+                raise WorkspaceError("该手机待办条目已不存在", 404)
+            item = self._recover_importing_row(db, dict(row), stale_seconds=stale_seconds)
+            st = str(item.get("status") or "")
+            if st == "dismissed":
+                return
+            if st == "importing":
+                raise WorkspaceError("该待办条目正在处理中，请稍后刷新收件箱", 409)
+            if st not in ("pending", "captured"):
+                raise WorkspaceError("该待办条目已处理入库，无法丢弃，请刷新收件箱", 409)
+            db.execute(
+                "UPDATE mobile_inbox_items SET status='dismissed', updated_at=? WHERE id=? AND status IN ('pending','captured')",
+                (_now(), item_id),
+            )
 
     def delete_mobile_inbox_item(self, item_id: str) -> bool:
         with self.workspace.connection(write=True) as db:

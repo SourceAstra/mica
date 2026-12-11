@@ -25,10 +25,17 @@ import { WorkspaceShell } from "./WorkspaceShell";
 import "./styles.css";
 import "./v5.css";
 
-type UpdateCheckBadge = {
-  latest?: string;
-  has_update?: boolean;
+export type UpdateBannerInfo = {
+  current?: string;
+  latest: string;
+  source?: string;
+  release_url?: string;
+  gitee_url?: string;
+  github_url?: string;
+  published_at?: string;
+  highlights?: string[];
 };
+type UpdateCheckBadge = Partial<UpdateBannerInfo> & { has_update?: boolean };
 
 const UPDATE_SEEN_KEY = "mica-update-seen-version";
 
@@ -207,9 +214,8 @@ export function WorkspaceApp({
     window.scrollTo(0, 0);
   }, [screen]);
 
-  // 新版本徽标：挂载时做一次最佳努力检查（服务端有 1h 缓存，失败静默）。
-  // 「✕」/打开设置即标记已读（localStorage 记版本号），同版本不再提示。
-  const [updateLatest, setUpdateLatest] = useState<string | null>(null);
+  // 新版本徽标：启动时检查一次（服务端有 1h 缓存，离线/失败静默）。
+  const [updateInfo, setUpdateInfo] = useState<UpdateBannerInfo | null>(null);
   useEffect(() => {
     let alive = true;
     api<UpdateCheckBadge>("/updates/check")
@@ -221,21 +227,36 @@ export function WorkspaceApp({
         } catch {
           // 浏览器限制存储时按未读处理
         }
-        if (seen !== data.latest) setUpdateLatest(data.latest);
+        if (seen !== data.latest) {
+          setUpdateInfo({
+            current: data.current,
+            latest: data.latest,
+            source: data.source,
+            release_url: data.release_url,
+            gitee_url: data.gitee_url,
+            github_url: data.github_url,
+            published_at: data.published_at,
+            highlights: Array.isArray(data.highlights) ? data.highlights : [],
+          });
+        }
       })
       .catch(() => { /* 离线/清单不可达时不打扰 */ });
     return () => { alive = false; };
   }, []);
 
+  const snoozeUpdate = useCallback(() => {
+    setUpdateInfo(null);
+  }, []);
+
   const dismissUpdate = useCallback(() => {
-    if (!updateLatest) return;
+    if (!updateInfo) return;
     try {
-      localStorage.setItem(UPDATE_SEEN_KEY, updateLatest);
+      localStorage.setItem(UPDATE_SEEN_KEY, updateInfo.latest);
     } catch {
       // 浏览器限制存储时，本次会话内也已读
     }
-    setUpdateLatest(null);
-  }, [updateLatest]);
+    setUpdateInfo(null);
+  }, [updateInfo]);
 
   const detailId = screen.page === "library" || screen.page === "outputs" ? screen.id : undefined;
   useEffect(() => {
@@ -252,8 +273,10 @@ export function WorkspaceApp({
         inboxCount={inboxCount}
         tasteRevision={tasteRevision}
         unseenSleepUpdate={unseenSleepUpdate}
-        updateAvailable={updateLatest}
+        updateInfo={updateInfo}
+        snoozeUpdate={snoozeUpdate}
         dismissUpdate={dismissUpdate}
+        openAboutUpdates={() => openSettings("about")}
         openSearch={() => {
           go("search");
           window.setTimeout(() => {
@@ -262,7 +285,6 @@ export function WorkspaceApp({
         }}
         openTaste={() => { setTasteInitialTab("consolidation"); setTasteOpen(true); }}
         openSettings={() => {
-          dismissUpdate();
           if (route !== "settings") openSettings(route === "discover" ? "discovery" : "models");
         }}
         toggleTheme={toggleTheme}

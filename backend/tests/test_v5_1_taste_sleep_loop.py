@@ -2614,6 +2614,6 @@ def test_invoke_bounded_review_enforces_deadline_and_backup_repacking(tmp_path: 
         system="sys", messages=[{"role": "user", "content": "hi"}],
         max_input_tokens=16000, max_output_tokens=2048, prepare_messages=_prepare,
     )
-    assert repacked_budgets == [16000, 2048]  # 4096 窗口，输出余量封顶为窗口一半
-    assert out["batch_context"] == {"budget": 2048}
+    assert repacked_budgets == [16000, 3584]  # 4096 窗口 − 备模声明输出上限 512 = 3584
+    assert out["batch_context"] == {"budget": 3584}
     assert chat_calls[1]["model_id"] == "m-backup" and chat_calls[1]["timeout"] == 25

@@ -98,6 +98,101 @@ def _ts(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat(timespec="seconds")
 
 
+def _validate_figure_bytes(ext: str, data: bytes) -> None:
+    """零外部依赖校验配图完整性（SVG/PNG/JPEG/GIF/WEBP），损坏或截断直接 422。"""
+    import struct
+    import zlib
+    import xml.etree.ElementTree as ET
+
+    if ext == ".svg":
+        try:
+            root = ET.fromstring(data.decode("utf-8"))
+            if not root.tag.lower().endswith("svg"):
+                raise ValueError("not svg")
+        except Exception as exc:
+            raise WorkspaceError("SVG 图片内容无效或已损坏", 422) from exc
+        return
+    try:
+        if ext == ".png":
+            if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
+                raise ValueError("bad png sig")
+            pos, seen_ihdr, seen_iend, idats = 8, False, False, []
+            while pos + 12 <= len(data):
+                length, ctype = struct.unpack(">I4s", data[pos:pos + 8])
+                end = pos + 12 + length
+                if end > len(data):
+                    raise ValueError("truncated png chunk")
+                payload = data[pos + 8:pos + 8 + length]
+                crc, = struct.unpack(">I", data[pos + 8 + length:end])
+                if (zlib.crc32(ctype + payload) & 0xFFFFFFFF) != crc:
+                    raise ValueError("bad png crc")
+                if ctype == b"IHDR":
+                    if length != 13 or pos != 8:
+                        raise ValueError("bad ihdr")
+                    w, h = struct.unpack(">II", payload[:8])
+                    if w <= 0 or h <= 0:
+                        raise ValueError("bad png dims")
+                    seen_ihdr = True
+                elif ctype == b"IDAT":
+                    idats.append(payload)
+                elif ctype == b"IEND":
+                    seen_iend = True
+                    break
+                pos = end
+            if not (seen_ihdr and seen_iend and idats):
+                raise ValueError("incomplete png")
+            zlib.decompress(b"".join(idats))
+        elif ext in (".jpg", ".jpeg"):
+            if len(data) < 4 or data[:2] != b"\xff\xd8":
+                raise ValueError("bad jpeg soi")
+            pos, has_sof, has_eoi = 2, False, False
+            sof_markers = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+            while pos + 1 < len(data):
+                if data[pos] != 0xFF:
+                    raise ValueError("bad jpeg marker")
+                while pos < len(data) and data[pos] == 0xFF:
+                    pos += 1
+                if pos >= len(data):
+                    break
+                marker = data[pos]
+                pos += 1
+                if marker == 0xD9:
+                    has_eoi = True
+                    break
+                if marker == 0xDA:
+                    if b"\xff\xd9" in data[pos:]:
+                        has_eoi = True
+                    break
+                if marker in (0x01, *range(0xD0, 0xD9)):
+                    continue
+                if pos + 2 > len(data):
+                    raise ValueError("truncated jpeg seg")
+                seg_len, = struct.unpack(">H", data[pos:pos + 2])
+                if seg_len < 2 or pos + seg_len > len(data):
+                    raise ValueError("bad jpeg seg len")
+                if marker in sof_markers and seg_len >= 7:
+                    h, w = struct.unpack(">HH", data[pos + 3:pos + 7])
+                    if w > 0 and h > 0:
+                        has_sof = True
+                pos += seg_len
+            if not (has_sof and has_eoi):
+                raise ValueError("incomplete jpeg")
+        elif ext == ".gif":
+            if len(data) < 14 or data[:6] not in (b"GIF87a", b"GIF89a"):
+                raise ValueError("bad gif header")
+            w, h = struct.unpack("<HH", data[6:10])
+            if w <= 0 or h <= 0 or not data.rstrip(b"\x00").endswith(b";"):
+                raise ValueError("incomplete gif")
+        elif ext == ".webp":
+            if len(data) < 20 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+                raise ValueError("bad webp header")
+            riff_sz, = struct.unpack("<I", data[4:8])
+            if riff_sz + 8 > len(data) or data[12:16] not in (b"VP8 ", b"VP8L", b"VP8X"):
+                raise ValueError("incomplete webp")
+    except Exception as exc:
+        raise WorkspaceError("图片文件已损坏或无法解码", 422) from exc
+
+
 class WorkspaceStore:
     """每次操作独立连接；CAS 先持久化，SQLite 短事务只提交引用。"""
 
@@ -1917,6 +2012,7 @@ class WorkspaceStore:
         ext = Path(raw_name).suffix.lower()
         if ext not in FIGURE_EXTENSIONS:
             raise WorkspaceError("仅支持 png/jpg/webp/svg/gif 图片格式", 422)
+        _validate_figure_bytes(ext, data)
         stem = Path(raw_name).stem
         if not stem or stem.lower() in ("image", "blob", "pasted", "screenshot", "clipboard"):
             fname = f"paste_{_now()[:19].replace(':', '').replace('-', '').replace('T', '_')}_{_id()[:4]}{ext}"

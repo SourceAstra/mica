@@ -192,3 +192,12 @@ export function formatPublishedDate(
   }
   return { label: dayStr, iso: stamp.toISOString(), raw };
 }
+
+const PLACEHOLDER_TITLES = new Set([
+  "手机投喂", "微信公众号文章", "微信公众平台", "飞书投喂", "微信投喂", "无标题", "原文未提供", "未提供",
+]);
+
+export function isPlaceholderTitle(title: string): boolean {
+  const t = (title || "").trim();
+  return !t || /^https?:\/\//i.test(t) || PLACEHOLDER_TITLES.has(t);
+}

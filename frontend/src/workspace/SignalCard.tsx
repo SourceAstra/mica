@@ -21,7 +21,7 @@ import { LearningEvidence } from "./LearningEvidence";
 import { ReadingClaimSummary, TechnicalReadingAction } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
 import { KeepTopicsModal } from "./TopicTagsModal";
-import { formatPublishedDate, formatShortDayChip, publicationDateLabel } from "./discoveryDisplay";
+import { formatPublishedDate, formatShortDayChip, publicationDateLabel, isPlaceholderTitle } from "./discoveryDisplay";
 import { libraryLocation, libraryTopicLabel, libraryTopicsTitle } from "./routes";
 import type { SignalCluster, UnifiedFeedbackVerdict } from "./types";
 
@@ -55,6 +55,13 @@ export function SignalCard({
   const [evalState, setEvalState] = useState(signal.evaluation ?? null);
   const [readingClaim, setReadingClaim] = useState(signal.reading_claim ?? null);
   useEffect(() => setReadingClaim(signal.reading_claim ?? null), [signal.reading_claim]);
+  const [summary, setSummary] = useState(signal.summary);
+  useEffect(() => setSummary(signal.summary), [signal.summary]);
+  const [cardTitle, setCardTitle] = useState(signal.title);
+  useEffect(() => setCardTitle(signal.title), [signal.title]);
+  const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => setImgFailed(false), [signal.cover_hash, signal.id]);
+  const coverHash = imgFailed ? "" : signal.cover_hash;
   const [kept, setKept] = useState<{ itemId: string; pageId?: string } | null>(null);
   const [pickingTopics, setPickingTopics] = useState(false);
   const [localError, setLocalError] = useState("");
@@ -225,8 +232,8 @@ export function SignalCard({
         className={`v5-signal v5-swipe-card${conflictId ? " conflict" : ""}${isMutedFeedback ? " is-muted-feedback" : ""}${isHighValue ? " is-high-value" : ""}${dragging ? " dragging" : ""}`}
         style={dragX ? { transform: `translateX(${dragX}px)` } : undefined}
       >
-        <header className="v5-signal-head">
-          <h2>{signal.title}</h2>
+        <header className={`v5-signal-head${coverHash ? " has-cover" : ""}`}>
+          <h2>{cardTitle}</h2>
           <div className="v5-signal-score-wrap">
             {hasBreakdown ? (
               <button
@@ -267,6 +274,15 @@ export function SignalCard({
               </a>
             ))}
           </div>
+          {coverHash && (
+            <img
+              className={`v5-signal-cover${signal.cover_kind === "pdf_figure" ? " is-figure" : ""}`}
+              src={`/api/v1/discovery/covers/${encodeURIComponent(coverHash)}`}
+              alt=""
+              loading="lazy"
+              onError={() => setImgFailed(true)}
+            />
+          )}
         </header>
 
         {hasBreakdown && breakdown && (
@@ -285,7 +301,7 @@ export function SignalCard({
           </div>
         )}
 
-        <ReadingClaimSummary claim={readingClaim} fallback={signal.core_claim || signal.summary} result={signal.core_result} />
+        <ReadingClaimSummary claim={readingClaim} fallback={signal.core_claim || summary} result={signal.core_result} />
 
         {Boolean(signal.why_you) && (
           <div className="v5-signal-insights">
@@ -316,6 +332,12 @@ export function SignalCard({
                 }))}
                 onEvaluated={handleEvaluated}
                 onClaimChanged={setReadingClaim}
+                onSummaryChanged={(nextSummary, nextTitle) => {
+                  if (nextSummary) setSummary(nextSummary);
+                  if (nextTitle && !isPlaceholderTitle(nextTitle)) {
+                    setCardTitle(nextTitle);
+                  }
+                }}
                 onKept={(_itemId, kind) => onKept(kind)}
               />
             )}
@@ -354,7 +376,7 @@ export function SignalCard({
       </article>
       {pickingTopics && (
         <KeepTopicsModal
-          title={signal.title}
+          title={cardTitle}
           suggestedTopic={signal.domain}
           onClose={() => setPickingTopics(false)}
           onConfirm={handleKeep}

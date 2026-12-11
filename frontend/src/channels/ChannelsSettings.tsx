@@ -456,7 +456,11 @@ function ChannelPanel({
   );
 }
 
-export function ChannelsSettings() {
+export function ChannelsSettings({
+  onConfiguredCountChange,
+}: {
+  onConfiguredCountChange?: (count: number) => void;
+} = {}) {
   const [channels, setChannels] = useState<ChannelDetail[]>([]);
   const [activeId, setActiveId] = useState("");
   const [error, setError] = useState("");
@@ -477,6 +481,12 @@ export function ChannelsSettings() {
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (!onConfiguredCountChange) return;
+    const count = channels.filter((c) => c.status.enabled && (c.status.configured || c.status.connected)).length;
+    onConfiguredCountChange(count);
+  }, [channels, onConfiguredCountChange]);
 
   function handleUpdated(next: ChannelDetail) {
     setChannels((prev) => prev.map((c) => (c.manifest.id === next.manifest.id ? next : c)));

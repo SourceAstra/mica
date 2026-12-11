@@ -1,13 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowRight, Clock, Download, ExternalLink, RefreshCw, X } from "lucide-react";
+import { ArrowRight, Check, Clock, Lock, X } from "lucide-react";
 import { api, date, message } from "./api";
 import type { InboxEntry } from "./types";
 import { Empty, StatusPill, Tabs, WorkspacePageHeader } from "./ui";
 
 type InboxTab = "all" | "feishu" | "weixin" | "other";
-const EVAL_BTNS = [
-  ["high_value", "高价值"], ["useful", "有用"], ["too_shallow", "太浅"], ["known", "已知"], ["irrelevant", "没兴趣"],
-] as const;
 const tabOf = (e: InboxEntry): Exclude<InboxTab, "all"> =>
   e.category === "mobile_clip" && (e.channel_id === "feishu" || e.channel_id === "weixin") ? e.channel_id : "other";
 
@@ -20,7 +17,7 @@ export function InboxView({
   const [total, setTotal] = useState(0);
   const [snoozedCount, setSnoozedCount] = useState(0);
   const [tab, setTab] = useState<InboxTab>("all");
-  const [openedIds, setOpenedIds] = useState<Record<string, boolean>>({});
+  const [privateMap, setPrivateMap] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [busyRef, setBusyRef] = useState("");
   const [notice, setNotice] = useState("");
@@ -29,11 +26,7 @@ export function InboxView({
   const load = () => {
     setLoading(true);
     setError("");
-    api<{
-      items: InboxEntry[];
-      total: number;
-      snoozed_count: number;
-    }>("/inbox?all=1")
+    api<{ items: InboxEntry[]; total: number; snoozed_count: number }>("/inbox?all=1")
       .then((d) => {
         setItems(d.items);
         setTotal(d.total);
@@ -66,35 +59,21 @@ export function InboxView({
     }
   };
 
-  const runMobileAction = async (
-    entry: InboxEntry,
-    action: "open" | "capture" | "retry" | "dismiss",
-  ) => {
+  const isPrivateOf = (entry: InboxEntry) =>
+    entry.target_id in privateMap ? privateMap[entry.target_id] : Boolean(entry.is_private);
+
+  const acceptMobile = async (entry: InboxEntry) => {
+    const isPrivate = isPrivateOf(entry);
     setBusyRef(entry.item_ref);
     setError("");
     setNotice("");
     try {
-      const res = await api<{ ok?: boolean; char_count?: number; track?: string }>(
-        `/inbox/mobile/${encodeURIComponent(entry.target_id)}/${action}`,
-        { method: "POST" },
+      const res = await api<{ destination?: string }>(
+        `/inbox/mobile/${encodeURIComponent(entry.target_id)}/accept`,
+        { method: "POST", body: JSON.stringify({ is_private: isPrivate }) },
       );
-      if (action === "open") {
-        setOpenedIds((p) => ({ ...p, [entry.target_id]: true }));
-        setNotice("已在本机浏览器打开原文，完成验证后点击「取回正文」。");
-      } else if (action === "capture") {
-        setNotice(`已取回正文（${res.char_count ?? 0} 字），请直接评价跳过筛选入精选信号。`);
-        load();
-      } else if (action === "retry") {
-        setNotice(
-          res.ok
-            ? "重试抓取成功，已送入发现采集队列。"
-            : "该链接仍无法自动抓取，建议点击「浏览器打开取回」。",
-        );
-        if (res.ok) load();
-      } else {
-        setNotice("已忽略该条手机待办。");
-        load();
-      }
+      setNotice(res.destination === "library" ? "已仅存本机智库（私密，不外发）。" : "已送入「发现」精选信号。");
+      load();
     } catch (e) {
       setError(message(e));
     } finally {
@@ -102,16 +81,13 @@ export function InboxView({
     }
   };
 
-  const evaluateMobile = async (entry: InboxEntry, verdict: string) => {
+  const dismissMobile = async (entry: InboxEntry) => {
     setBusyRef(entry.item_ref);
     setError("");
     setNotice("");
     try {
-      const res = await api<{ promoted?: boolean }>(`/inbox/mobile/${encodeURIComponent(entry.target_id)}/evaluate`, {
-        method: "POST",
-        body: JSON.stringify({ verdict }),
-      });
-      setNotice(res.promoted ? "已评价并跳过筛选，直接进入「发现」精选信号。" : "已标记没兴趣并清理。");
+      await api(`/inbox/mobile/${encodeURIComponent(entry.target_id)}/dismiss`, { method: "POST" });
+      setNotice("已丢弃该条手机待办。");
       load();
     } catch (e) {
       setError(message(e));
@@ -163,23 +139,20 @@ export function InboxView({
         {visibleItems.map((entry) => {
           const isMobile = entry.category === "mobile_clip";
           const isCaptured = isMobile && entry.mobile_status === "captured";
-          const isOpened = Boolean(openedIds[entry.target_id]);
+          const isPrivate = isMobile && isPrivateOf(entry);
           const busy = busyRef === entry.item_ref;
+          const chLabel = entry.channel_id === "weixin" ? "微信" : entry.channel_id === "feishu" ? "飞书" : "其他";
           return (
             <article key={entry.item_ref} className="workspace-noteitem">
               <div className="workspace-cardhead">
                 <strong>{entry.title}</strong>
                 <StatusPill
                   tone={
-                    isCaptured ? "ok" : entry.risk === "high"
-                      ? "danger"
-                      : entry.risk === "medium"
-                        ? "warn"
-                        : "neutral"
+                    isPrivate ? "warn" : isCaptured ? "ok" : entry.risk === "high" ? "danger" : entry.risk === "medium" ? "warn" : "neutral"
                   }
                 >
                   {isMobile
-                    ? `${entry.channel_id === "weixin" ? "微信" : "飞书"}${isCaptured ? " · 已取回" : "投喂"}`
+                    ? `${chLabel}${entry.mobile_kind === "file" ? " · 文件" : isCaptured ? " · 已预抓" : " · 待取回"}`
                     : `风险：${entry.risk}`}
                 </StatusPill>
               </div>
@@ -190,22 +163,28 @@ export function InboxView({
                     <dd className="workspace-inbox-url">{entry.url}</dd>
                   </div>
                 )}
-                {isMobile && !isCaptured && entry.content && (
+                {isMobile && entry.file_name && (
+                  <div>
+                    <dt>文件附件</dt>
+                    <dd>{entry.file_name}</dd>
+                  </div>
+                )}
+                {isMobile && entry.note && (
                   <div>
                     <dt>手机附言</dt>
-                    <dd>{entry.content}</dd>
+                    <dd>{entry.note}</dd>
                   </div>
                 )}
                 <div>
-                  <dt>要决定什么</dt>
-                  <dd>{entry.what_to_decide}</dd>
-                </div>
-                <div>
-                  <dt>为什么需要你</dt>
+                  <dt>来源与说明</dt>
                   <dd>{entry.why_you}</dd>
                 </div>
                 {!isMobile && (
                   <>
+                    <div>
+                      <dt>要决定什么</dt>
+                      <dd>{entry.what_to_decide}</dd>
+                    </div>
                     <div>
                       <dt>不处理的后果</dt>
                       <dd>{entry.consequence_if_ignored}</dd>
@@ -217,51 +196,30 @@ export function InboxView({
                   </>
                 )}
               </dl>
-              {isCaptured && entry.content && (
+              {isMobile && entry.content && (
                 <div className="workspace-inbox-preview">
-                  <p>正文已取回（{entry.captured_char_count ?? entry.content.length} 字）· 评价后跳过筛选直入「发现」精选信号</p>
+                  <p>正文预览（{entry.captured_char_count ?? entry.content.length} 字）</p>
                   <p>{entry.content}{(entry.captured_char_count ?? 0) > entry.content.length ? "…" : ""}</p>
                 </div>
               )}
-              <div className="workspace-actions" style={{ margin: "10px 0 0" }}>
+              <div className="workspace-actions" style={{ margin: "10px 0 0", alignItems: "center" }}>
                 {isMobile ? (
                   <>
-                    {isCaptured ? (
-                      <>
-                        {EVAL_BTNS.map(([verdict, label], i) => (
-                          <button
-                            key={verdict}
-                            className={i === 0 ? "workspace-primary" : "workspace-btn"}
-                            disabled={busy}
-                            onClick={() => evaluateMobile(entry, verdict)}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                        <button className="workspace-btn" disabled={busy} onClick={() => runMobileAction(entry, "capture")}>
-                          <Download size={15} /> 重新取回
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <button className={isOpened ? "workspace-btn" : "workspace-primary"} disabled={busy} onClick={() => runMobileAction(entry, "open")}>
-                          <ExternalLink size={15} /> 浏览器打开
-                        </button>
-                        <button className={isOpened ? "workspace-primary" : "workspace-btn"} disabled={busy} onClick={() => runMobileAction(entry, "capture")}>
-                          <Download size={15} /> 取回正文
-                        </button>
-                        {entry.fail_reason !== "wechat_mp_restricted" && (
-                          <button className="workspace-btn" disabled={busy} onClick={() => runMobileAction(entry, "retry")}>
-                            <RefreshCw size={15} /> 重试抓取
-                          </button>
-                        )}
-                      </>
-                    )}
-                    {!isCaptured && (
-                      <button className="workspace-btn" disabled={busy} onClick={() => runMobileAction(entry, "dismiss")}>
-                        <X size={15} /> 忽略
-                      </button>
-                    )}
+                    <label className="workspace-note" style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", marginRight: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={isPrivate}
+                        disabled={busy}
+                        onChange={(ev) => setPrivateMap((p) => ({ ...p, [entry.target_id]: ev.target.checked }))}
+                      />
+                      <Lock size={13} /> 私密（仅留本地）
+                    </label>
+                    <button className="workspace-primary" disabled={busy} onClick={() => acceptMobile(entry)}>
+                      <Check size={15} /> {isPrivate ? "仅入本机智库" : "送入发现精选"}
+                    </button>
+                    <button className="workspace-btn" disabled={busy} onClick={() => dismissMobile(entry)}>
+                      <X size={15} /> 丢弃
+                    </button>
                   </>
                 ) : (
                   <>
@@ -279,10 +237,7 @@ export function InboxView({
                     >
                       前往处理 <ArrowRight size={15} />
                     </button>
-                    <button
-                      className="workspace-btn"
-                      onClick={() => snooze(entry.item_ref)}
-                    >
+                    <button className="workspace-btn" onClick={() => snooze(entry.item_ref)}>
                       <Clock size={15} /> 延后 24 小时
                     </button>
                   </>
@@ -293,7 +248,6 @@ export function InboxView({
           );
         })}
       </div>
-
     </section>
   );
 }

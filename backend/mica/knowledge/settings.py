@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -662,16 +663,32 @@ def estimate_text_tokens(text: str) -> int:
 
 
 def estimate_payload_tokens(payload: dict[str, Any]) -> int:
-    """发送前复验的输入估算：整个请求 payload 序列化后按文本估，另加固定封装开销。"""
-    return estimate_text_tokens(_json(payload)) + 64
+    """发送前复验的输入估算：按消息正文逐段估算，避免嵌套 JSON 二次转义高估 Token。"""
+    total = 64
+    has_structured = False
+    if isinstance(payload.get("system"), str):
+        total += estimate_text_tokens(payload["system"])
+        has_structured = True
+    msgs = payload.get("messages")
+    if isinstance(msgs, list):
+        has_structured = True
+        for m in msgs:
+            if isinstance(m, dict):
+                total += estimate_text_tokens(str(m.get("content") or "")) + 8
+            else:
+                total += estimate_text_tokens(str(m))
+    if not has_structured:
+        total += estimate_text_tokens(_json(payload))
+    return total
 
 
 def input_budget_for(chosen: dict[str, Any], requested_input: int, request_max_tokens: int) -> int:
-    """候选模型声明了上下文窗口时按「窗口−输出余量」收紧预算；输出余量封顶为窗口一半。"""
+    """候选模型声明了上下文窗口时按「窗口−输出余量」收紧预算，保证输入+输出不超过窗口。"""
     window = int(chosen.get("context_window") or 0)
     if window <= 0:
         return requested_input
-    return min(requested_input, window - min(int(request_max_tokens or 0), window // 2))
+    out_reserve = min(int(request_max_tokens or 0), window // 2)
+    return max(256, min(requested_input, window - out_reserve))
 
 
 def pack_units(
@@ -1414,6 +1431,7 @@ class SettingsStore:
                     "model": chosen["model_id"],
                     "is_private_boundary": chosen["is_private_boundary"],
                     "daily_requests_cap": budgets.read_limit(db, "model"),
+                    "daily_cost_cap_cny": budgets.read_cost_limit(db),
                 }
                 db.execute(
                     "INSERT OR REPLACE INTO workspace_settings VALUES ('model',?,?,?)",
@@ -2012,7 +2030,13 @@ class SettingsStore:
             if not model.get("api_key_configured", True):
                 rejected.append(f"{model_name}（缺少可用 API Key）")
                 continue
-            max_tokens = max_tokens_override or int(app_cfg.get("max_output_tokens") or model["max_output_tokens"])
+            model_max_out = int(model.get("max_output_tokens") or 0)
+            max_tokens = max_tokens_override or int(app_cfg.get("max_output_tokens") or model_max_out or 4096)
+            if model_max_out > 0:
+                max_tokens = min(max_tokens, model_max_out)
+            model_window = int(model.get("context_window") or 0)
+            if model_window > 0:
+                max_tokens = min(max_tokens, max(256, model_window // 2))
             if max_tokens_cap > 0:
                 max_tokens = min(max_tokens, max_tokens_cap)
             url = _normalize_base_url(model["base_url"])
@@ -2047,7 +2071,11 @@ class SettingsStore:
         effective_input = input_budget_for(chosen, requested_input, chosen["request_max_tokens"])
         attempt_messages, batch_ctx = messages, None
         if prepare_messages is not None:
-            attempt_messages, batch_ctx = prepare_messages(effective_input)
+            n_params = len(inspect.signature(prepare_messages).parameters)
+            if n_params >= 2:
+                attempt_messages, batch_ctx = prepare_messages(effective_input, chosen["request_max_tokens"])  # type: ignore[call-arg]
+            else:
+                attempt_messages, batch_ctx = prepare_messages(effective_input)
             if not attempt_messages:
                 raise WorkspaceError("当前候选容量不足以装入最小批次", 422)
         self._prepare_chat_request(
@@ -2058,6 +2086,9 @@ class SettingsStore:
         est_in = estimate_payload_tokens({"messages": [{"content": system}, *attempt_messages]})
         if est_in > effective_input:
             raise WorkspaceError(f"估算输入 {est_in} Token 超过候选模型预算 {effective_input}", 422)
+        window = int(chosen.get("context_window") or 0)
+        if window > 0 and est_in + chosen["request_max_tokens"] > window:
+            chosen = {**chosen, "request_max_tokens": max(1, window - est_in)}
         return attempt_messages, batch_ctx, est_in, effective_input
 
     def invoke_bounded_review(
@@ -2100,6 +2131,9 @@ class SettingsStore:
             except WorkspaceError as exc:
                 last_error = exc
                 continue
+            window = int(chosen.get("context_window") or 0)
+            if window > 0:
+                max_tokens = min(max_tokens, max(1, window - est_in))
             if deadline is not None:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
@@ -2236,6 +2270,9 @@ class SettingsStore:
                     raise
                 t0 = time.monotonic()
                 max_tokens = chosen["request_max_tokens"]
+                window = int(chosen.get("context_window") or 0)
+                if window > 0:
+                    max_tokens = min(max_tokens, max(1, window - est_in))
                 timeout = int(app_cfg.get("timeout_seconds") or 0) or chosen["timeout_seconds"]
                 runlog.log("LLM", app or "default", "→", model=chosen["uid"],
                            chars=est_chars, max_out=max_tokens, timeout=f"{timeout}s",
@@ -2349,6 +2386,9 @@ class SettingsStore:
                     raise
                 t0 = time.monotonic()
                 max_tokens = chosen["request_max_tokens"]
+                window = int(chosen.get("context_window") or 0)
+                if window > 0:
+                    max_tokens = min(max_tokens, max(1, window - est_in))
                 timeout = int(app_cfg.get("timeout_seconds") or 0) or chosen["timeout_seconds"]
                 runlog.log("LLM", f"{app or 'default'}~stream", "→", model=chosen["uid"],
                            chars=est_chars, max_out=max_tokens, timeout=f"{timeout}s",
@@ -2460,6 +2500,7 @@ class SettingsStore:
             self._write_secret("model_api_key", "")
         with self.workspace.connection(write=True) as db:
             payload["daily_requests_cap"] = budgets.read_limit(db, "model") if cap is None else cap
+            payload["daily_cost_cap_cny"] = budgets.read_cost_limit(db)
             db.execute(
                 "INSERT OR REPLACE INTO workspace_settings VALUES ('model',?,?,?)",
                 (_json(payload), _id(), _now()),

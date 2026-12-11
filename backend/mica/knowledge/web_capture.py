@@ -12,7 +12,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -28,6 +28,7 @@ PROFILE_DIR: Path | None = None  # main.py 指到工作区数据目录；未配�
 IDLE_SECONDS = 900.0  # 无头实例闲置多久后退出：暖着等下一次伴读，省掉浏览器冷启动
 _LOCK = threading.RLock()  # 浏览器实例与可见窗口会话全程独占
 _NO_KERNEL = "未检测到可用的浏览器内核（需要 Chrome、Edge 或 Chromium）"
+_KERNEL_LAUNCH_HINT = "未能启动本地浏览器内核，请将 Edge 或 Chrome 升级到最新版本后重试（也可直接粘贴网页正文继续伴读）。"
 _DENIED = "站点拒绝当前浏览器访问"
 _DENIED_HINT = f"{_DENIED}。可点「用浏览器打开」完成验证后取回正文，也可基于已有摘要伴读。"
 _VERDICTS = (_DENIED, "人机验证", "标题与候选文章不匹配", "没有足够的对应文章正文")
@@ -37,6 +38,7 @@ _WIN_KERNELS = (
     ("PROGRAMFILES(X86)", "Microsoft/Edge/Application/msedge.exe"),
     ("LOCALAPPDATA", "Google/Chrome/Application/chrome.exe"),
     ("PROGRAMFILES", "Google/Chrome/Application/chrome.exe"),
+    ("PROGRAMFILES(X86)", "Google/Chrome/Application/chrome.exe"),
 )
 _DENIED_DOM = r"""(((document.getElementById("cf-error-details") || /cloudflare/i.test(document.title))
   && /\byou\s+have\s+been\s+blocked\b/i.test(document.querySelector("h1")?.textContent || ""))
@@ -204,13 +206,59 @@ def _find_kernel() -> str:
     if (custom := os.environ.get("MICA_BROWSER_PATH")) and Path(custom).is_file():
         return custom
     if sys.platform == "win32":
-        return next((str(Path(root) / tail) for var, tail in _WIN_KERNELS
-                     if (root := os.environ.get(var)) and (Path(root) / tail).is_file()), "")
+        for var, tail in _WIN_KERNELS:
+            if (root := os.environ.get(var)) and (cand := Path(root) / tail).is_file():
+                return str(cand)
+        return next((found for name in ("msedge", "chrome", "chromium") if (found := shutil.which(name))), "")
     return next((found for name in _LINUX_KERNELS if (found := shutil.which(name))), "")
+
+
+def _find_kernels() -> list[str]:
+    """按优先级列出所有可用浏览器内核；主内核启动失败时自动回退到下一个已安装内核。"""
+    primary = _find_kernel()
+    if not primary:
+        return []
+    candidates: list[str] = [primary]
+    if Path(primary).is_file():
+        if sys.platform == "win32":
+            for var, tail in _WIN_KERNELS:
+                if (root := os.environ.get(var)) and (cand := Path(root) / tail).is_file():
+                    candidates.append(str(cand))
+            for name in ("msedge", "chrome", "chromium"):
+                if found := shutil.which(name):
+                    candidates.append(found)
+        else:
+            for name in _LINUX_KERNELS:
+                if found := shutil.which(name):
+                    candidates.append(found)
+    seen: set[str] = set()
+    unique: list[str] = []
+    for item in candidates:
+        key = os.path.normcase(str(Path(item).resolve())) if Path(item).is_file() else item
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique
 
 
 def _stop_orphaned_browser(profile: Path) -> None:
     if sys.platform == "win32":
+        ps = shutil.which("powershell") or shutil.which("pwsh")
+        if not ps:
+            return
+        prof_lit = str(profile).replace("'", "''")
+        script = (
+            f"$p='--user-data-dir={prof_lit}'; "
+            "Get-CimInstance Win32_Process | Where-Object { "
+            "$_.CommandLine -and $_.CommandLine.Contains($p) -and $_.CommandLine.Contains('--remote-debugging-port=0') "
+            "} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+        )
+        with suppress(Exception):
+            subprocess.run(
+                [ps, "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True, text=True, timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
         return
     pkill, pgrep = shutil.which("pkill"), shutil.which("pgrep")
     if not pkill or not pgrep:
@@ -340,6 +388,13 @@ class _Cdp:
         self._events.put(None)
 
 
+def _read_port_file(port_file: Path) -> str:
+    try:
+        return port_file.read_text(encoding="ascii", errors="replace") if port_file.exists() else ""
+    except OSError:
+        return ""  # Windows 上浏览器写入 DevToolsActivePort 瞬间可能触发共享锁 [WinError 32]，下轮重试
+
+
 class _Browser:
     def __init__(self, name: str) -> None:
         self.name = name  # 自动取文与人工窗口各用独立实例和 profile，互不抢占、互不关闭
@@ -347,6 +402,7 @@ class _Browser:
         self.cdp: _Cdp | None = None
         self.visible = False  # True：可见窗口已打开，等用户取回
         self._idle: threading.Timer | None = None
+        self._profile: Path | None = None
 
     def launch(self, *, head: bool, url: str = "") -> None:
         try:
@@ -355,56 +411,120 @@ class _Browser:
             with suppress(OSError):
                 self.stop()
             runlog.log("WEB_CAPTURE", self.name, "launch_failed", error=str(exc)[:160])
-            raise WorkspaceError(f"浏览器内核启动失败：{exc.strerror or exc}", 502) from exc
+            raise WorkspaceError(_KERNEL_LAUNCH_HINT, 502) from exc
 
-    def _launch(self, *, head: bool, url: str) -> None:
-        kernel = _find_kernel()
-        if not kernel:
-            raise WorkspaceError(_NO_KERNEL, 422)
+    def _launch_once(self, kernel: str, profile: Path, *, head: bool, url: str, headless_flag: str = "--headless=new") -> tuple[int | None, str]:
+        """单次尝试启动指定内核；成功返回 (None, '')，失败返回 (退出码, 诊断摘要)。"""
         self.stop()
-        profile = (PROFILE_DIR or Path(tempfile.gettempdir()) / "mica-browser") / self.name
+        profile = profile.resolve()
         profile.mkdir(parents=True, exist_ok=True)
+        self._profile = profile
         _stop_orphaned_browser(profile)
         port_file = profile / "DevToolsActivePort"
-        previous_address = port_file.read_text(encoding="ascii", errors="replace") if port_file.exists() else ""
-        self.proc = subprocess.Popen([
-            kernel, f"--user-data-dir={profile}", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
+        with suppress(OSError):
+            port_file.unlink()
+        previous_address = _read_port_file(port_file)
+        args = [
+            kernel, f"--user-data-dir={profile}", "--remote-debugging-port=0", "--remote-allow-origins=*",
+            "--no-first-run", "--no-default-browser-check",
             "--disable-extensions", "--disable-sync", "--disable-component-update", "--disable-background-networking",
-            "--disable-breakpad", "--password-store=basic", "--disable-features=Translate,TranslateUI",
-            "--disable-blink-features=AutomationControlled",
-            "--headless=new" if head else url,
-        ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        endpoint, deadline = "", time.monotonic() + 15
-        while not endpoint:
-            address = port_file.read_text(encoding="ascii", errors="replace") if port_file.exists() else ""
-            port, _, path = address.partition("\n")
-            if address != previous_address and port.strip() and path.strip():
-                endpoint = f"ws://127.0.0.1:{port.strip()}{path.strip()}"
-                break
-            returncode = self.proc.poll()
-            # Windows Edge may exit its launcher before the browser publishes the CDP port.
-            if returncode is not None and (sys.platform != "win32" or returncode != 0):
-                self.stop()
-                raise WorkspaceError("浏览器内核启动失败", 502)
-            if time.monotonic() > deadline:
-                self.stop()
-                raise WorkspaceError("浏览器内核启动失败", 502)
-            time.sleep(0.1)
+            "--disable-background-mode", "--disable-breakpad", "--password-store=basic",
+            "--disable-features=Translate,TranslateUI", "--disable-blink-features=AutomationControlled",
+        ]
+        if head:
+            args.append(headless_flag)
+            if sys.platform == "win32":
+                args.append("--disable-gpu")
+        else:
+            args.append(url)
+        popen_kw: dict[str, Any] = {}
+        if sys.platform == "win32" and head:
+            popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        stderr_file = tempfile.TemporaryFile()
         try:
-            self.cdp = _Cdp(endpoint)
-        except ModuleNotFoundError as exc:
+            self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr_file, **popen_kw)
+            port, path, deadline = "", "", time.monotonic() + (20 if sys.platform == "win32" else 15)
+            returncode: int | None = None
+            while not (port and path):
+                address = _read_port_file(port_file)
+                cand_port, _, cand_path = address.partition("\n")
+                if address != previous_address and cand_port.strip() and cand_path.strip():
+                    port, path = cand_port.strip(), cand_path.strip()
+                    break
+                returncode = self.proc.poll()
+                # Windows Edge may exit its launcher before the browser publishes the CDP port.
+                if returncode is not None and (sys.platform != "win32" or returncode != 0):
+                    detail = self._stderr_tail(stderr_file)
+                    self.stop()
+                    return returncode, detail or f"exit={returncode}"
+                if time.monotonic() > deadline:
+                    detail = self._stderr_tail(stderr_file)
+                    self.stop()
+                    return returncode, detail or "等待调试端口超时"
+                time.sleep(0.1)
+            last_err: Exception | None = None
+            for host in ("127.0.0.1", "[::1]"):
+                try:
+                    self.cdp = _Cdp(f"ws://{host}:{port}{path}")
+                    self.visible = not head
+                    return None, ""
+                except ModuleNotFoundError as exc:
+                    self.stop()
+                    raise WorkspaceError("缺少 websockets 依赖，内嵌浏览器不可用", 502) from exc
+                except Exception as exc:
+                    last_err = exc
+            detail = self._stderr_tail(stderr_file)
             self.stop()
-            raise WorkspaceError("缺少 websockets 依赖，内嵌浏览器不可用", 502) from exc
-        except Exception as exc:
-            self.stop()
-            raise WorkspaceError("浏览器内核启动失败", 502) from exc
-        self.visible = not head
+            return returncode, detail or str(last_err or "CDP 连接失败")[:160]
+        finally:
+            with suppress(OSError):
+                stderr_file.close()
+
+    @staticmethod
+    def _stderr_tail(handle: Any) -> str:
+        try:
+            handle.seek(0)
+            raw = handle.read(4096).decode("utf-8", errors="replace").strip()
+            if not raw:
+                return ""
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+            return lines[-1][:180] if lines else ""
+        except Exception:
+            return ""
+
+    def _launch(self, *, head: bool, url: str) -> None:
+        kernels = _find_kernels()
+        if not kernels:
+            raise WorkspaceError(_NO_KERNEL, 422)
+        base_profile = (PROFILE_DIR or Path(tempfile.gettempdir()) / "mica-browser") / self.name
+        errors: list[str] = []
+        for idx, kernel in enumerate(kernels):
+            stem = re.sub(r"[^a-z0-9_-]+", "", Path(kernel).stem.lower()) or f"k{idx}"
+            profile = base_profile if idx == 0 else base_profile.with_name(f"{self.name}-{stem}")
+            flags = ("--headless=new", "--headless") if head else ("",)
+            for flag in flags:
+                try:
+                    rc, detail = self._launch_once(kernel, profile, head=head, url=url, headless_flag=flag)
+                except OSError as exc:
+                    rc, detail = -1, str(exc.strerror or exc)[:160]
+                    self.stop()
+                if rc is None and not detail:
+                    return
+                errors.append(f"{Path(kernel).name}({flag or 'window'}): {detail}")
+                runlog.log("WEB_CAPTURE", self.name, "launch_retry", kernel=Path(kernel).name, flag=flag or "window", error=detail[:160])
+                if head and flag == "--headless=new" and rc not in (None, 0):
+                    continue  # 旧版 Chromium (<112) 不支持 --headless=new，自动回退 --headless
+                break
+        runlog.log("WEB_CAPTURE", self.name, "launch_failed", error=" | ".join(errors)[:240])
+        raise WorkspaceError(_KERNEL_LAUNCH_HINT, 502)
 
     def stop(self) -> None:
         if self._idle is not None:
             self._idle.cancel()
             self._idle = None
-        cdp, proc, self.cdp, self.proc, self.visible = self.cdp, self.proc, None, None, False
+        cdp, proc, profile = self.cdp, self.proc, self._profile
+        self.cdp, self.proc, self.visible, self._profile = None, None, False, None
+        cdp_alive = cdp is not None and not cdp.closed
         if cdp is not None:
             with suppress(WorkspaceError):
                 cdp.send("Browser.close")
@@ -418,6 +538,9 @@ class _Browser:
                 proc.wait(3)
             except subprocess.TimeoutExpired:
                 proc.kill()
+        elif sys.platform == "win32" and profile is not None and (proc is not None or cdp is not None) and not cdp_alive:
+            # Windows 上 Edge 启动器会先以 0 退出，若 CDP 未连上或已断开，需按 profile 清理残留子进程
+            _stop_orphaned_browser(profile)
 
     def arm(self) -> None:
         if self._idle is not None:
@@ -588,6 +711,8 @@ def _browser_text(url: str, title: str, deadline: float) -> Page:
 
 
 def friendly(exc: Exception) -> str:
+    if _KERNEL_LAUNCH_HINT in str(exc):
+        return _KERNEL_LAUNCH_HINT
     if _DENIED in str(exc):
         return _DENIED_HINT
     if any(token in str(exc) for token in (*_VERDICTS, "HTTP 403", "HTTP 429")):
@@ -595,14 +720,14 @@ def friendly(exc: Exception) -> str:
     return f"未能拉取网页原文：{exc}"
 
 
-def capture(url: str, *, title: str = "", budget: float | None = None) -> Page:
-    """取网页：有内核走无头浏览器，无内核或内核失败时退回直连；取不到抛 WorkspaceError。"""
+def capture(url: str, *, title: str = "", budget: float | None = None, http_only: bool = False) -> Page:
+    """默认优先无头浏览器，再尝试 HTTPS。http_only 直接使用 HTTPS。"""
     url = public_url(url)
     host, started = urlsplit(url).hostname or "", time.monotonic()
     deadline = started + (20.0 if budget is None else budget)
-    with _LOCK:
+    with (nullcontext() if http_only else _LOCK):
         method, failure = "browser", None
-        if _find_kernel():
+        if not http_only and _find_kernel():
             try:
                 page = _browser_text(url, title, deadline)
             except WorkspaceError as exc:

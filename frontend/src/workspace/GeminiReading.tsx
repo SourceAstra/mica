@@ -32,7 +32,7 @@ export function GeminiReading({
   onOpenSource: () => void;
   privateSource: boolean;
   prompt: string;
-  onReportChange: (report: ExternalReadingReport | null, revision: string, claim?: ReadingCardClaim | null) => void;
+  onReportChange: (report: ExternalReadingReport | null, revision: string, claim?: ReadingCardClaim | null, title?: string) => void;
   onEdit: () => void;
   editor: ReactNode;
   onSaveNote: () => void;
@@ -67,11 +67,11 @@ export function GeminiReading({
   }
 
   async function importReport(markdown: string, revision: string) {
-    const result = await api<{ external_report: ExternalReadingReport | null; reading_claim?: ReadingCardClaim | null }>(`${apiBase}/external-report`, {
+    const result = await api<{ external_report: ExternalReadingReport | null; reading_claim?: ReadingCardClaim | null; title?: string }>(`${apiBase}/external-report`, {
       method: "PUT",
       body: JSON.stringify({ revision, markdown }),
     });
-    onReportChange(result.external_report, revision, result.reading_claim);
+    onReportChange(result.external_report, revision, result.reading_claim, result.title);
   }
 
   const copyAction = (

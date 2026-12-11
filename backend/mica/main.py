@@ -188,7 +188,7 @@ class LocalWorkspaceAccess(BaseHTTPMiddleware):
         response.headers["X-Frame-Options"] = "SAMEORIGIN"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
-        if is_api:
+        if is_api and "cache-control" not in response.headers:
             response.headers["Cache-Control"] = "no-store"
         # 前端入口 HTML 不许强缓存：index.html 引用的是带内容 hash 的 JS/CSS，
         # 浏览器若启发式缓存了旧 HTML，部署后刷新仍会加载旧 bundle。资源本身带 hash 可长缓存。
@@ -399,6 +399,7 @@ def create_app() -> Starlette:
                 ("AI筛选与提炼", lambda _: discovery.screen_due()),
                 ("每日睡梦", lambda _: discovery.sleep_due()),
                 ("跨源聚簇与合成每日简报", lambda _: briefing.build_due()),
+                ("网页封面", lambda _: reading_sources.backfill_web_covers()),
                 ("整理本机资料", lambda _: materials.process_pending()),
                 ("刷新问题探针", lambda _: questions.refresh_due()),
                 ("处理送达队列", lambda _: delivery.process_outbox(get_worker_settings(store)["value"]["delivery_background_batch_size"])),

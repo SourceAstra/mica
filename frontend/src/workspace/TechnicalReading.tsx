@@ -77,6 +77,7 @@ export type ReadingWorkspaceResponse = {
   target_id: string;
   material_revision?: number;
   title: string;
+  summary?: string;
   domain: string;
   url: string;
   visibility: string;
@@ -448,6 +449,7 @@ type Target = {
   onSavedNote?: () => void;
   onEvaluated?: (res: EvaluateResponse) => void;
   onClaimChanged?: (claim: ReadingCardClaim | null) => void;
+  onSummaryChanged?: (summary: string, title?: string) => void;
 };
 
 type ReadingArticle = { id: string; title: string };
@@ -474,6 +476,7 @@ function savedMode(ws: ReadingWorkspaceResponse | null): "internal" | "gemini" |
 }
 
 const modelSetupUrl = settingsLocation("models", "add");
+const PDF_DOWNLOAD_REQUIRED = "PDF 原件尚未下载。请先下载再开始伴读。";
 
 function ReadingModeChooser({ ws, needsDownload, modelStatus, hasModel, onChoose, onSource }: {
   ws: ReadingWorkspaceResponse;
@@ -493,7 +496,7 @@ function ReadingModeChooser({ ws, needsDownload, modelStatus, hasModel, onChoose
       <h3>选择伴读方式</h3>
       {needsDownload && (
         <div className="tr-pdf-reminder">
-          <p>先下载 PDF 原件，再选择伴读方式。</p>
+          <p className="workspace-error" role="alert">{PDF_DOWNLOAD_REQUIRED}</p>
           <button className="v5-btn" type="button" onClick={onSource}>查看下载入口</button>
         </div>
       )}
@@ -545,6 +548,7 @@ function TechnicalReadingWorkbench({
   onSavedNote,
   onEvaluated,
   onClaimChanged,
+  onSummaryChanged,
   onKept,
   onClose,
 }: {
@@ -556,6 +560,7 @@ function TechnicalReadingWorkbench({
   onSavedNote?: () => void;
   onEvaluated?: (res: EvaluateResponse) => void;
   onClaimChanged?: Target["onClaimChanged"];
+  onSummaryChanged?: Target["onSummaryChanged"];
   onKept?: (itemId: string, kind: "snapshot" | "paper") => void;
   onClose: () => void;
 }) {
@@ -643,6 +648,15 @@ function TechnicalReadingWorkbench({
     setReportCreatedAt(ready ? report.report?.created_at || "" : "");
   }, []);
 
+  const onClaimChangedRef = useRef(onClaimChanged);
+  const onSummaryChangedRef = useRef(onSummaryChanged);
+  const lastClaimKeyRef = useRef<string>("__unset__");
+  const lastSummaryKeyRef = useRef<string>("");
+  useEffect(() => {
+    onClaimChangedRef.current = onClaimChanged;
+    onSummaryChangedRef.current = onSummaryChanged;
+  }, [onClaimChanged, onSummaryChanged]);
+
   const applyWorkspace = useCallback((next: ReadingWorkspaceResponse) => {
     setWs((current) => !current ? next : {
       ...next,
@@ -660,8 +674,21 @@ function TechnicalReadingWorkbench({
     }
     hadOriginalRef.current = hasOriginal;
     applyReport(next.report);
-    onClaimChanged?.(next.reading_claim ?? null);
-  }, [applyReport, onClaimChanged]);
+    const nextClaim = next.reading_claim ?? null;
+    const claimKey = nextClaim ? JSON.stringify(nextClaim) : "null";
+    if (claimKey !== lastClaimKeyRef.current) {
+      lastClaimKeyRef.current = claimKey;
+      onClaimChangedRef.current?.(nextClaim);
+    }
+    const effectiveTitle = next.title || "";
+    if (next.summary || effectiveTitle) {
+      const summaryKey = `${effectiveTitle}\0${next.summary ?? ""}`;
+      if (summaryKey !== lastSummaryKeyRef.current) {
+        lastSummaryKeyRef.current = summaryKey;
+        onSummaryChangedRef.current?.(next.summary ?? "", effectiveTitle);
+      }
+    }
+  }, [applyReport]);
 
   const source = useReadingOriginal(base, ws, applyWorkspace,
     !loading && mode === "internal" && ws?.report.status === "not_generated" && !savedMode(ws));
@@ -968,9 +995,14 @@ function TechnicalReadingWorkbench({
           prompt={ws.handoff_prompt}
           onEdit={() => beginReportEdit("external")}
           editor={editor}
-          onReportChange={(external_report, revision, reading_claim) => {
+          onReportChange={(external_report, revision, reading_claim, title) => {
             editedExternalRevision.current = revision;
-            setWs((current) => current && current.external_revision === revision ? { ...current, external_report, reading_claim } : current);
+            setWs((current) => {
+              if (!current || current.external_revision !== revision) return current;
+              const nextTitle = title || current.title;
+              if (nextTitle !== current.title) onSummaryChangedRef.current?.("", nextTitle);
+              return { ...current, external_report, reading_claim, title: nextTitle };
+            });
             onClaimChanged?.(reading_claim ?? null);
             setSavedNotes((current) => ({ ...current, gemini: false }));
             setError("");
@@ -1195,7 +1227,7 @@ function TechnicalReadingWorkbench({
                     <div className="tr-empty-ai">
                       {source.needsDownload ? (
                         <>
-                          <p>下载 PDF 原件后即可开始伴读。</p>
+                          <p className="workspace-error" role="alert">{PDF_DOWNLOAD_REQUIRED}</p>
                           <button type="button" className="v5-btn" onClick={showSource}>查看下载入口</button>
                         </>
                       ) : models.length ? (
@@ -1360,7 +1392,7 @@ function TechnicalReadingWorkbench({
 }
 
 export function TechnicalReadingAction({
-  targetType, targetId, modelUid, onSavedNote, onEvaluated, onClaimChanged, articles, onKept, className = "v5-btn soft", label = "AI 伴读",
+  targetType, targetId, modelUid, onSavedNote, onEvaluated, onClaimChanged, onSummaryChanged, articles, onKept, className = "v5-btn soft", label = "AI 伴读",
 }: Target & {
   articles?: ReadingArticle[];
   onKept?: (itemId: string, kind: "snapshot" | "paper") => void;
@@ -1395,6 +1427,7 @@ export function TechnicalReadingAction({
             onSavedNote={onSavedNote}
             onEvaluated={activeId === targetId ? onEvaluated : undefined}
             onClaimChanged={activeId === targetId ? onClaimChanged : undefined}
+            onSummaryChanged={activeId === targetId ? onSummaryChanged : undefined}
             onKept={onKept}
             onClose={close}
           />,

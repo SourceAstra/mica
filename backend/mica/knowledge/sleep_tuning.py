@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from functools import lru_cache
 import json
 import logging
 import re
@@ -43,7 +44,10 @@ _SILVER_EXCLUDE_RE = re.compile(r"重复|超龄|过期|抓取失败|超时|缺�
 _EN_PHRASE_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9._+-]{2,}(?:\s+[a-zA-Z][a-zA-Z0-9._+-]{2,}){0,2}")
 _ZH_SEG_RE = re.compile(r"[\u4e00-\u9fff]{2,6}")
 _NEG_TERM_RE = re.compile(r"(?:^|\s)-([^\s]+)|ANDNOT\s+(?:\w+:)?([^\s)]+)", re.IGNORECASE)
-_ARXIV_ID_RE = re.compile(r"\b(\d{2}(?:0[1-9]|1[0-2])\.\d{4,5})(?:v\d+)?\b", re.IGNORECASE)
+_ARXIV_ID_RE = re.compile(
+    r"\b((?:\d{2}(?:0[1-9]|1[0-2])\.\d{4,5}|(?:hep-(?:th|ph|ex|lat)|cond-mat|astro-ph|gr-qc|quant-ph|nucl-(?:th|ex)|math|cs|physics|nlin|q-bio|q-fin|stat)(?:\.[a-z]{2})?/\d{7}))(?:v\d+)?\b",
+    re.IGNORECASE,
+)
 _DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:a-z0-9]+)", re.IGNORECASE)
 _TITLE_PREFIX_RE = re.compile(r"^(?:\[(?:arxiv|preprint|reprint|转载|译文|paper|pdf)\]\s*)+", re.IGNORECASE)
 _TITLE_SUFFIX_RE = re.compile(r"(?:\s*[\(\[]?(?:arxiv[:\s]*\d{4}\.\d{4,5}(?:v\d+)?|reprint|preprint|转载)[\)\]]?\s*)+$", re.IGNORECASE)
@@ -106,6 +110,7 @@ def _extract_candidate_phrases(text: str) -> set[str]:
     return found
 
 
+@lru_cache(maxsize=16384)
 def _canonical_work_key(title: str, url: str = "", article_key: str = "") -> str:
     """将预印本、出版社版本与转载归一化为同一作品指纹，防同一论文重复计票或误判独家损失。"""
     blob = f"{url or ''} {title or ''} {article_key or ''}"
@@ -386,9 +391,14 @@ class SleepTuningService:
         l1_unique_saved: set[str] = set()
         dup_works: set[str] = set()
         seen_works: set[str] = set()
+        dk_cache: dict[str, str] = {}
+        ex_kw_cache: dict[str, list[str]] = {}
 
         for r in rows:
-            sid, dk = r["source_id"], domain_key(r["domain"])
+            sid, dom_raw = r["source_id"], r["domain"]
+            dk = dk_cache.get(dom_raw)
+            if dk is None:
+                dk = dk_cache[dom_raw] = domain_key(dom_raw)
             wk = _canonical_work_key(r["title"] or "", r["url"] or "", r["candidate_id"])
             if (src_meta := sources_by_id.get(sid)) and src_meta["status"] == "active":
                 work_sources.setdefault(wk, set()).add(sid)
@@ -410,8 +420,14 @@ class SleepTuningService:
                     if hit := extract_l1_excluded_term(reason):
                         head_l1 = f"{item['title']} {item['excerpt']}".casefold()
                         matched_terms = {hit.casefold()}
-                        for kw in (policy_for(policy_record, item["domain"]).get("exclude_keywords") or []):
-                            if (kw_s := str(kw or "").strip().casefold()) and _match_term(kw_s, head_l1):
+                        ex_kws = ex_kw_cache.get(dom_raw)
+                        if ex_kws is None:
+                            ex_kws = ex_kw_cache[dom_raw] = [
+                                s for kw in (policy_for(policy_record, dom_raw).get("exclude_keywords") or [])
+                                if (s := str(kw or "").strip().casefold())
+                            ]
+                        for kw_s in ex_kws:
+                            if _match_term(kw_s, head_l1):
                                 matched_terms.add(kw_s)
                         sample_l1 = {"id": item["id"], "title": item["title"], "url": item["url"], "seen_at": item["seen_at"]}
                         for term_hit in matched_terms:
@@ -587,11 +603,18 @@ class SleepTuningService:
         )
 
         silver_total = sum(len(v) for v in screen["silver_by_domain"].values())
+        cand_hasher = hashlib.sha256()
+        for cid in sorted(screen["cand_by_id"]):
+            c = screen["cand_by_id"][cid]
+            cand_hasher.update(
+                f"{cid}\x1f{c['source_id']}\x1f{c['domain_key']}\x1f{c['title']}\x1f{c['excerpt']}\x1f"
+                f"{c['url']}\x1f{c['work_key']}\x1f{c['seen_at']}\x1f{c['decision']}\x1f{c['reason']}\x1e".encode("utf-8")
+            )
         fp_src = {
             "window_days": window_days, "policy_rev": policy_record.get("revision_id") or "",
             "profile_rev": active.get("revision_id", ""),
             "feedback": {k: fb[k] for k in ("pos_by_domain", "irr_by_domain", "shallow_by_domain")},
-            "candidates": screen["cand_by_id"],
+            "candidates_sha256": cand_hasher.hexdigest(),
             "source_stats": screen["source_stats"],
             "source_revs": sorted(f"{s['id']}:{s['revision_id']}:{s['status']}" for s in sources_by_id.values()),
             "protected": sorted(protected), "cooldowns": sorted(cooldowns),
@@ -945,14 +968,19 @@ class SleepTuningService:
         stage_label: str,
         budget_state: dict[str, Any] | None = None,
     ) -> tuple[list[tuple[list[dict[str, Any]], dict[str, Any]]], list[list[dict[str, Any]]]]:
-        fixed_tokens = _estimate_tokens(system) + 64
+        fixed_tokens = _estimate_tokens(system) + 88
 
-        def pack(pending: list[dict[str, Any]], input_budget: int) -> list[list[dict[str, Any]]]:
+        def pack(
+            pending: list[dict[str, Any]],
+            input_budget: int,
+            output_budget: int | None = None,
+        ) -> list[list[dict[str, Any]]]:
             limit = max(120, input_budget - fixed_tokens - 16)
             trimmed = [self._fit_unit_to_budget(u, limit) for u in pending]
+            eff_out = output_budget or max_output_tokens or SettingsStore.DEFAULT_APP_CONFIGS["sleep"]["max_output_tokens"]
             return pack_units(
                 trimmed, fixed_tokens=fixed_tokens, input_budget=input_budget,
-                output_budget=max_output_tokens or SettingsStore.DEFAULT_APP_CONFIGS["sleep"]["max_output_tokens"],
+                output_budget=eff_out,
                 est_out=est_out_per_unit, measure=lambda unit, _batch: _estimate_tokens(_json(unit)),
             )
 
@@ -974,9 +1002,14 @@ class SleepTuningService:
                 break
             batch, spilled = work.pop(0), []
 
-            def repack(effective: int, batch=batch, spilled=spilled) -> tuple[list[dict[str, str]], Any]:
-                # 切到小窗口备模：按其容量重装，只送装得下的首批，余下单元回队
-                refit = pack(batch, effective)
+            def repack(
+                effective: int,
+                effective_output: int = 0,
+                batch=batch,
+                spilled=spilled,
+            ) -> tuple[list[dict[str, str]], Any]:
+                # 切到小窗口或小输出备模：按其实际输入/输出容量重装，只送装得下的首批，余下单元回队
+                refit = pack(batch, effective, effective_output or max_output_tokens)
                 spilled[:] = refit[1:]
                 return [{"role": "user", "content": _json({payload_key: refit[0]})}], refit[0]
 
@@ -1342,14 +1375,17 @@ class SleepTuningService:
             max_in, max_out = sleep_cfg["max_input_tokens"], sleep_cfg["max_output_tokens"]
             existing_row = db.execute("SELECT value FROM workspace_settings WHERE key=?", (DRAFT_SETTINGS_KEY,)).fetchone()
             snap = self._collect_snapshot(db, window_days=days)
+            target_mode = "model" if model_allowed else "local"
             if not force and existing_row and existing_row["value"]:
                 try:
                     prev = json.loads(existing_row["value"])
                     if prev.get("evidence_fingerprint") == snap["fingerprint"] and prev.get("window_days") == days:
+                        prev_mode = str(prev.get("requested_mode") or prev.get("mode") or "local")
                         rs = prev.get("retry_state") or {}
-                        if not (rs.get("stage1_failed") or rs.get("stage2_failed")) or not model_allowed:
-                            return {"status": "unchanged", "plan": self._hydrate_plan(prev, snap)}
-                        prev_same_fp = prev
+                        if prev_mode == target_mode:
+                            if not (rs.get("stage1_failed") or rs.get("stage2_failed")) or not model_allowed:
+                                return {"status": "unchanged", "plan": self._hydrate_plan(prev, snap)}
+                            prev_same_fp = prev
                 except ValueError:
                     pass
 
@@ -1406,6 +1442,7 @@ class SleepTuningService:
             "stage2_done": sorted(s2_done), "stage2_failed": sorted(s2_failed),
         }
         plan["partial_retry_pending"] = bool(s1_failed or s2_failed)
+        plan["requested_mode"] = target_mode
         plan["draft_generation"] = my_gen
 
         with self._refresh_lock, self.workspace.connection(write=True) as db:

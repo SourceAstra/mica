@@ -354,13 +354,24 @@ class ConnectorStore:
         imported = 0
         if conn["adapter"] in ("markdown", "obsidian"):
             root = self._safe_dir(conn["scope_ref"])
+            staged: list[tuple[Any, Any, bytes]] = []
+            read_errors: list[dict[str, str]] = []
             for d in docs:
                 if d["trust_state"] == "revoked":
                     continue
                 target = root / d["external_id"]
                 if not target.is_file() or target.is_symlink():
                     continue
-                raw = target.read_bytes()
+                try:
+                    raw = target.read_bytes()
+                except OSError as exc:
+                    read_errors.append({"file": str(d["external_id"]), "error": str(exc)})
+                    continue
+                staged.append((d, target, raw))
+            if read_errors:
+                detail = "; ".join(f"{e['file']}: {e['error']}" for e in read_errors[:5])
+                raise WorkspaceError(f"导入中止，以下文件不可读取（未写入任何资料）：{detail}", 422)
+            for d, target, raw in staged:
                 text = raw.decode("utf-8", errors="replace")
                 self.workspace.import_item(
                     filename=target.name,

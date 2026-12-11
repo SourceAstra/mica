@@ -322,6 +322,28 @@
   margin-block-end: 10px;
 }
 
+.v5-signal-head.has-cover {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-rows: min-content 1fr;
+  grid-template-areas: "title score cover" "meta meta cover";
+}
+
+.v5-signal-cover {
+  grid-area: cover;
+  display: block;
+  width: clamp(64px, 11vw, 108px);
+  aspect-ratio: 3 / 2;
+  object-fit: cover;
+  border: 1px solid var(--v5-line);
+  border-radius: 7px;
+  background: var(--v5-surface);
+}
+
+.v5-signal-cover.is-figure {
+  background: #fff;
+  object-fit: contain;
+}
+
 .v5-signal-meta {
   grid-area: meta;
   display: flex;
@@ -659,6 +681,10 @@
 @media (max-width: 600px) {
   .v5-signal-head {
     grid-template-areas: "title title" "meta score";
+  }
+
+  .v5-signal-head.has-cover {
+    grid-template-areas: "title title cover" "meta score cover";
   }
 }
 
@@ -5336,12 +5362,27 @@ form.workspace-stack > .v5-policy-savebar {
   .v5-colwb { min-height: 0; }
 }
 
-/* 顶栏更新胶囊：未读新版本常驻显示，点文本进设置看下载、✕ 点掉（记已读）。 */
-.v5-update-pill { display: inline-flex; align-items: center; gap: 2px; padding: 3px 4px 3px 10px; border-radius: 999px; border: 1px solid var(--v5-line, #dfe6e1); background: var(--v5-surface, #ffffff); color: var(--v5-text, #16231f); font-size: 12px; }
-.v5-update-pill button { border: 0; background: none; padding: 0; font: inherit; color: inherit; cursor: pointer; }
-.v5-update-pill-go { font-weight: 600; }
-.v5-update-pill-close { padding: 0 6px; opacity: 0.6; }
-.v5-update-pill-close:hover { opacity: 1; }
+/* 顶栏更新胶囊与更新速览浮层 */
+.v5-update-wrap { position: relative; display: inline-flex; align-items: center; }
+.v5-update-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--v5-accent, #1e7a56) 36%, var(--v5-line, #dfe6e1)); background: color-mix(in srgb, var(--v5-accent, #1e7a56) 9%, var(--v5-surface, #ffffff)); color: var(--v5-text, #16231f); font-size: 12px; cursor: pointer; transition: background 140ms ease, border-color 140ms ease; }
+.v5-update-pill:hover, .v5-update-pill.is-open { background: color-mix(in srgb, var(--v5-accent, #1e7a56) 15%, var(--v5-surface, #ffffff)); border-color: color-mix(in srgb, var(--v5-accent, #1e7a56) 55%, var(--v5-line, #dfe6e1)); }
+.v5-update-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--v5-accent, #1e7a56); box-shadow: 0 0 0 3px color-mix(in srgb, var(--v5-accent, #1e7a56) 22%, transparent); flex: none; }
+.v5-update-pill-go { font-weight: 600; white-space: nowrap; }
+.v5-update-popover { position: absolute; top: calc(100% + 8px); right: 0; width: min(350px, 90vw); padding: 14px 16px; border-radius: 12px; border: 1px solid var(--v5-line, #dfe6e1); background: var(--v5-surface, #ffffff); color: var(--v5-text, #16231f); box-shadow: 0 12px 32px rgba(15, 23, 20, 0.14); z-index: 60; display: grid; gap: 10px; text-align: left; }
+.v5-update-popover-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.v5-update-kicker { display: inline-block; font-size: 11px; font-weight: 600; color: var(--v5-accent, #1e7a56); margin-bottom: 2px; }
+.v5-update-popover-head strong { display: block; font-size: 15px; line-height: 1.3; }
+.v5-update-popover-x { border: 0; background: none; color: var(--v5-muted, #607069); cursor: pointer; padding: 2px; border-radius: 6px; }
+.v5-update-popover-x:hover { color: var(--v5-text, #16231f); background: var(--v5-surface-2, rgba(0, 0, 0, 0.05)); }
+.v5-update-meta { margin: -4px 0 0; font-size: 12px; color: var(--v5-muted, #607069); }
+.v5-update-desc { margin: 0; font-size: 13px; line-height: 1.5; color: var(--v5-muted, #607069); }
+.v5-update-highlights { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 12.5px; line-height: 1.5; color: var(--v5-text, #16231f); }
+.v5-update-downloads { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 2px; }
+.v5-update-downloads .v5-btn { text-decoration: none; font-size: 12.5px; padding: 6px 11px; }
+.v5-update-popover-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 8px; border-top: 1px solid var(--v5-line, #dfe6e1); }
+.v5-update-foot-right { display: flex; align-items: center; gap: 10px; }
+.v5-update-link { border: 0; background: none; padding: 0; font-size: 12px; color: var(--v5-muted, #607069); cursor: pointer; }
+.v5-update-link:hover { color: var(--v5-text, #16231f); text-decoration: underline; }
 
 /* 认知画像抽屉紧凑布局 */
 .v5-drawer.v5-taste-drawer { width: min(740px, 95vw); max-width: min(740px, 95vw); padding: 0; gap: 0; overflow: hidden; transition: width 160ms ease, max-width 160ms ease; }

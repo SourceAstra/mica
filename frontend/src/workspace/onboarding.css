@@ -1479,3 +1479,23 @@ body.theme-light .onb-schedule-time input[type="time"] {
   border-color: var(--onb-green);
   color: var(--onb-green);
 }
+
+/* Step 5: 连接手机（飞书 / 微信，可选） */
+.onb-channels { display: grid; gap: 18px; }
+.onb-channels-intro { display: grid; gap: 14px; }
+.onb-channels-uses { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.onb-channels-uses article { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--onb-line, #e2e8e4); background: var(--onb-surface-2, rgba(0, 0, 0, 0.02)); }
+.onb-channels-uses strong { display: block; font-size: 13.5px; margin-bottom: 4px; }
+.onb-channels-uses p { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--onb-muted, #5c6b64); }
+.onb-channels-compare { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.onb-channel-card { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--onb-line, #e2e8e4); background: var(--onb-surface, #ffffff); display: grid; gap: 8px; align-content: start; }
+.onb-channel-card.is-recommended { border-color: color-mix(in srgb, var(--onb-accent, #1e7a56) 42%, var(--onb-line, #e2e8e4)); background: color-mix(in srgb, var(--onb-accent, #1e7a56) 4%, var(--onb-surface, #ffffff)); }
+.onb-channel-card header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.onb-channel-card header strong { font-size: 14.5px; }
+.onb-channel-badge { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--onb-accent, #1e7a56) 14%, transparent); color: var(--onb-accent, #1e7a56); }
+.onb-channel-badge.is-muted { background: var(--onb-surface-2, rgba(0, 0, 0, 0.05)); color: var(--onb-muted, #5c6b64); }
+.onb-channel-card ul { margin: 0; padding-left: 18px; display: grid; gap: 5px; font-size: 12.5px; line-height: 1.5; color: var(--onb-muted, #5c6b64); }
+.onb-channels-actions { justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+@media (max-width: 760px) {
+  .onb-channels-uses, .onb-channels-compare { grid-template-columns: 1fr; }
+}

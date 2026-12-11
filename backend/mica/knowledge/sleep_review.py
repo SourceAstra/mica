@@ -1310,8 +1310,9 @@ class SleepReview:
         }
 
     @classmethod
-    def _pack_batch(cls, groups: list[dict[str, Any]], *, input_budget: int) -> dict[str, Any]:
+    def _pack_batch(cls, groups: list[dict[str, Any]], *, input_budget: int, output_budget: int = 0) -> dict[str, Any]:
         base_tokens = estimate_text_tokens(_PROMPT) + 80
+        max_samples = max(1, (output_budget - 64) // 180) if output_budget > 0 else 0
         scopes, articles, rows, samples = [], [], {}, {}
         content = ""
         minimum_input = None
@@ -1319,6 +1320,14 @@ class SleepReview:
         chunk_sent_hashes: dict[str, list[str]] = {}
         deferred_groups: list[dict[str, Any]] = []
         for group in groups:
+            if max_samples and samples and len(samples) >= max_samples:
+                deferred_groups.append({
+                    "scope": group["public"].get("name", ""),
+                    "reason": "output_budget_exceeded",
+                    "minimum_input": 0,
+                    "keys": [row["article_key"] for row in group["rows"] if row["id"] in group["current_ids"]],
+                })
+                continue
             fitted = cls._fit_group_to_budget(
                 group, scopes=scopes, articles=articles,
                 base_tokens=base_tokens, input_budget=input_budget,
@@ -1369,9 +1378,12 @@ class SleepReview:
                                 outgoing=outgoing, profile_revision=profile_revision):
             return {"status": "model_authorization_revoked", "keys": initial["keys"], "requests": 0}
 
-        def prepare_messages(effective_budget: int) -> tuple[list[dict[str, str]], Any]:
+        def prepare_messages(effective_budget: int, effective_output: int = 0) -> tuple[list[dict[str, str]], Any]:
             nonlocal state
-            state = initial if effective_budget >= budget else self._pack_batch(groups, input_budget=effective_budget)
+            if effective_budget >= budget and (not effective_output or effective_output >= sleep_cfg["max_output_tokens"]):
+                state = initial
+            else:
+                state = self._pack_batch(groups, input_budget=effective_budget, output_budget=effective_output)
             return ([{"role": "user", "content": state["content"]}], state) if state["samples"] else ([], None)
 
         rejected: list[dict[str, Any]] = []

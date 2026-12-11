@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import re
 import sqlite3
 import threading
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from typing import Any
 
 from .discovery_papers import DiscoveryPapers, arxiv_id, has_pdf_attachment
 from . import runlog, web_capture
+from .cover_extract import save_candidate_cover
 from .output_language import read_value
-from .reading_reports import CLAIM_VERIFICATION_VERSION, ReadingReports, ReadingSource, report_card_thesis, report_review_quotes
+from .reading_reports import CLAIM_VERIFICATION_VERSION, ReadingReports, ReadingSource, is_placeholder_title, report_card_thesis, report_card_title, report_review_quotes
 from .releases import KnowledgeStore
 from .sources import public_url
-from .workspace import MAX_SOURCE_BYTES, MAX_TEXT_BYTES, WorkspaceError, WorkspaceStore, _json, _now
+from .workspace import MAX_SOURCE_BYTES, MAX_TEXT_BYTES, WorkspaceError, WorkspaceStore, _json, _now, utc_now
 
 _EMPTY_TEXT = hashlib.sha256(b"").hexdigest()
 
@@ -168,6 +171,8 @@ class ReadingSources:
         version = hashlib.sha256(_json([candidate.id, candidate.material_revision, revision,
                                         source.id if source else None, report]).encode()).hexdigest()
         projection = {"id": version, "text": claim, "coverage": coverage, "report_key": report_key}
+        if rep_title := report_card_title(report):
+            projection["title"] = rep_title
         if not observed_id:
             projection["markdown"] = report_card_thesis(report, formatted=True)
         if observed_id == version and coverage != "external":
@@ -317,6 +322,10 @@ class ReadingSources:
                     ON CONFLICT(revision) DO NOTHING""", (revision, report["markdown"], report["updated_at"]))
                 if not saved.rowcount:
                     raise WorkspaceError("伴读结果已导入，请重新打开后编辑", 409)
+                if target_type == "candidate":
+                    self._backfill_candidate_summary(
+                        db, target_id, page_title=report_card_title(report["markdown"]), title_origin="reading_inferred",
+                    )
         return {"external_report": report}
 
     def edit_report(self, target_type: str, target_id: str, *, kind: str, revision: str, version: str, markdown: str) -> None:
@@ -328,9 +337,16 @@ class ReadingSources:
         if not revision or not version:
             raise WorkspaceError("缺少原文或伴读版本", 422)
         with self.workspace.connection(write=True) as db:
+            prev_report_title = ""
             if kind == "external":
                 if self._external_revision(db, target_type, target_id) != revision:
                     raise WorkspaceError("原文版本已变化，请重新打开后编辑", 409)
+                prev_row = db.execute(
+                    "SELECT markdown FROM external_reading_reports WHERE revision=? AND updated_at=?",
+                    (revision, version),
+                ).fetchone()
+                if prev_row and prev_row["markdown"]:
+                    prev_report_title = report_card_title(prev_row["markdown"])
                 saved = db.execute(
                     """UPDATE external_reading_reports
                        SET original_markdown=COALESCE(original_markdown,markdown),markdown=?,updated_at=?
@@ -346,7 +362,15 @@ class ReadingSources:
                 )
                 if source is None or source.id != revision:
                     raise WorkspaceError("原文版本已变化，请重新打开后编辑", 409)
+                prev_row = ReadingReports.cached_row(db, source, read_value(db)["language"], saved_fallback=True)
+                if prev_row and prev_row["report_json"]:
+                    prev_report_title = report_card_title(json.loads(prev_row["report_json"]))
                 ReadingReports.edit_cached(db, source, version, markdown)
+            if target_type == "candidate":
+                self._backfill_candidate_summary(
+                    db, target_id, page_title=report_card_title(markdown),
+                    title_origin="reading_inferred", replaceable_title=prev_report_title,
+                )
 
     @staticmethod
     def _captured_by_origin(db: sqlite3.Connection, origin: str, excerpt_hash: str, *,
@@ -411,7 +435,7 @@ class ReadingSources:
             legacy_refresh = bool(upgrade_excerpt and existing and existing.coverage == "full_text" and not existing.has_original and not has_pdf_attachment(candidate.url))
             if existing and not (refresh or legacy_refresh or visible) and (existing.coverage == "full_text" or not upgrade_excerpt):
                 return existing
-            text = original_hash = ""
+            text = original_hash = page_title = page_html = ""
             try:
                 if has_pdf_attachment(candidate.url):
                     if preserve_external:
@@ -427,7 +451,8 @@ class ReadingSources:
                         text = _pdf_text_python(paper.data)
                 else:
                     page = self._fetch_verified_page(candidate.url, title=candidate.title, visible=visible, budget=budget)
-                    text, original_hash = page.text, self._write_original(page.html)
+                    page_html = page.html or ""
+                    text, original_hash, page_title = page.text, self._write_original(page_html), self._html_title(page_html)
             except (WorkspaceError, ValueError) as exc:
                 if isinstance(exc, WorkspaceError) and exc.status == 409:
                     raise
@@ -437,9 +462,13 @@ class ReadingSources:
                     raise WorkspaceError(f"未取得可精读的原文：{exc}", 422) from exc
             if strict and not text.strip():
                 raise WorkspaceError("未能从目标网页提取到足够的正文内容", 422)
-            return self.capture(
-                candidate, text, original_hash=original_hash, force=refresh or legacy_refresh or visible, preserve_external=preserve_external,
+            captured = self.capture(
+                candidate, text, original_hash=original_hash, force=refresh or legacy_refresh or visible,
+                preserve_external=preserve_external, page_title=page_title,
             )
+            if page_html:
+                save_candidate_cover(self.workspace, candidate.id, html=page_html, page_url=candidate.url)
+            return captured
 
     @staticmethod
     def _verify_captured_page(expected_url: str, page: web_capture.Page) -> None:
@@ -492,8 +521,9 @@ class ReadingSources:
         """把已取到的全文登记为原文版本并挂到条目上；无原件时以全文哈希充当标识。"""
         text_hash = self.workspace.write_object(text.encode("utf-8"))
         original_hash = original_hash or text_hash
+        visibility = str(item.get("visibility") or "public_source")
         source = ReadingSource(self._identity(original_hash, text_hash, "full_text", url), item["title"],
-                               url, "full_text", text_hash, "public_source", original_hash)
+                               url, "full_text", text_hash, visibility, original_hash)
         with self.workspace.object_maintenance(exclusive=False), self.workspace.connection(write=True) as db:
             self._insert(db, source, original_hash)
             self.link_item(db, item, source, force=force)
@@ -506,7 +536,8 @@ class ReadingSources:
                 item_id, item = self._origin_item(db, target_type, target_id)
                 source, _ = self._item_source(db, target_type, target_id)
                 url = _public_origin(item.get("origin_url") or "")
-                shared = self._captured_by_origin(db, url, "") if url and source.coverage != "full_text" else None
+                shared = (self._captured_by_origin(db, url, "")
+                          if url and source.visibility == "public_source" and source.coverage != "full_text" else None)
             if shared and not shared.has_original:
                 shared = None  # 复用的是旧壳全文（无原件）：不照搬，走重取升级
             if shared:  # 发现页已取到的全文直接复用，不重复抓
@@ -517,7 +548,8 @@ class ReadingSources:
                 raise WorkspaceError("这篇是 PDF 论文，全文请在发现页下载原件后伴读", 422)
             # 已有全文且带原件才算齐；旧全文缺原件或明确重抓/人工保存时重取升级（与发现条目同一语义）
             settled = source.coverage == "full_text" and source.has_original and not (refresh or visible)
-            if settled or source.visibility != "public_source" or not url or has_pdf_attachment(item.get("origin_url") or ""):
+            can_fetch_local = source.visibility == "local_only" and item.get("origin") in ("signal_snapshot", "feed_metadata")
+            if settled or (source.visibility != "public_source" and not can_fetch_local) or not url or has_pdf_attachment(item.get("origin_url") or ""):
                 return self.item_source(target_type, target_id, register=True)
             try:
                 page = self._fetch_verified_page(url, title=item["title"], visible=visible, budget=budget)
@@ -540,6 +572,44 @@ class ReadingSources:
             return "", ""
         return "source:" + source.id, source.source_hash if self._is_html(source.source_hash) else ""
 
+    def backfill_web_covers(self) -> None:
+        now = utc_now()
+        cutoff = (now - timedelta(days=1)).isoformat(timespec="microseconds")
+        with self.workspace.connection(write=True) as db:
+            rows = db.execute(
+                """SELECT c.id, c.url, c.title, c.material_revision FROM feed_candidates c
+                   WHERE c.cover_hash='' AND c.url LIKE 'https://%'
+                     AND (c.cover_checked_at IS NULL OR c.cover_checked_at<?)
+                     AND NOT EXISTS (SELECT 1 FROM paper_downloads WHERE candidate_id=c.id)
+                     AND EXISTS (
+                         SELECT 1 FROM signal_cluster_members m JOIN signal_clusters sc ON sc.id=m.cluster_id
+                         WHERE m.candidate_id=c.id AND m.is_primary=1 AND sc.dismissed=0
+                     )
+                   ORDER BY c.cover_checked_at, c.seen_at DESC, c.id LIMIT 3""",
+                (cutoff,),
+            ).fetchall()
+            db.executemany(
+                "UPDATE feed_candidates SET cover_checked_at=? WHERE id=?",
+                ((now.isoformat(timespec="microseconds"), row["id"]) for row in rows),
+            )
+        for row in rows:
+            url = row["url"]
+            if has_pdf_attachment(url):
+                continue
+            try:
+                _, digest = self.html_original("candidate", row["id"])
+                if digest:
+                    source_html = self.workspace.read_object(digest).decode("utf-8", errors="replace")
+                else:
+                    page = web_capture.capture(url, title=row["title"], budget=4, http_only=True)
+                    self._verify_captured_page(url, page)
+                    source_html, url = page.html, page.url
+            except (OSError, WorkspaceError):
+                continue
+            save_candidate_cover(
+                self.workspace, row["id"], html=source_html, page_url=url, material_revision=row["material_revision"],
+            )
+
     def read_html_original(self, target_type: str, target_id: str, *, revision: str) -> bytes:
         current, digest = self.html_original(target_type, target_id)
         if revision and current != revision:  # 带版本号才做守卫；不带（如智库详情页）直接取当前原件
@@ -553,10 +623,120 @@ class ReadingSources:
             head = handle.read(2048).lower()
         return b"%pdf" not in head and (b"<html" in head or b"<body" in head)
 
+    @staticmethod
+    def _html_title(raw_html: str) -> str:
+        m = re.search(r"<title[^>]*>(.*?)</title>", raw_html or "", re.I | re.S)
+        return " ".join(html.unescape(m.group(1)).split())[:300] if m else ""
+
+    @staticmethod
+    def _merge_summary(cur: str, snippet: str, title: str, url: str, is_mobile: bool) -> str:
+        s = (cur or "").strip()
+        is_ph = (
+            not s
+            or s.endswith("（待打开伴读取回原文）")
+            or s in ("来自飞书投喂", "来自微信投喂", "来自其他来源", title.strip(), url.strip())
+            or s.startswith(("http://", "https://"))
+        )
+        if is_ph:
+            return snippet
+        if is_mobile and snippet[:40] not in s and len(s) < 120:
+            return f"{s}｜{snippet}"[:260]
+        return cur
+
+    @staticmethod
+    def _upgrade_title(
+        cur: str, page_title: str, *, cur_origin: str = "", replaceable_title: str = "",
+    ) -> str:
+        pt = " ".join((page_title or "").split())[:300]
+        if not pt or is_placeholder_title(pt):
+            return cur
+        if (
+            is_placeholder_title(cur)
+            or cur_origin == "reading_inferred"
+            or (bool(replaceable_title) and (cur or "").strip() == replaceable_title.strip())
+        ):
+            return pt
+        return cur
+
+    def backfill_candidate_title(self, candidate_id: str, markdown: str) -> str:
+        """内置伴读完成时，从伴读结果提取标题并回填候选与发现信号（不覆盖原文权威标题）。"""
+        title = report_card_title(markdown)
+        if not title:
+            return ""
+        with self.workspace.connection(write=True) as db:
+            return self._backfill_candidate_summary(db, candidate_id, page_title=title, title_origin="reading_inferred")
+
+    def _backfill_candidate_summary(
+        self, db: sqlite3.Connection, candidate_id: str, text: str = "", *,
+        page_title: str = "", title_origin: str = "source_page", replaceable_title: str = "",
+    ) -> str:
+        """伴读取回全文或产出/编辑伴读报告后，同步回填候选标题/短摘、发现精选与筛选简报。"""
+        snippet = " ".join((text or "").strip().split())[:260]
+        clean_title = " ".join((page_title or "").split())[:300]
+        if not snippet and (not clean_title or is_placeholder_title(clean_title)):
+            return ""
+        cols = {r[1] for r in db.execute("PRAGMA table_info(feed_candidates)")}
+        has_origin = "title_origin" in cols
+        row = db.execute(
+            f"SELECT title, url, excerpt, excerpt_kind{', title_origin' if has_origin else ''} FROM feed_candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if row is None:
+            return ""
+        url, old_title, old_ex = str(row["url"] or ""), str(row["title"] or ""), str(row["excerpt"] or "")
+        cur_origin = str(row["title_origin"] or "") if has_origin else ""
+        if not cur_origin and not replaceable_title and title_origin == "source_page" and clean_title and not is_placeholder_title(clean_title):
+            # 兼容旧库升级：若当前标题与已有伴读报告标题完全一致，视为可被原网页权威标题纠正的伴读推断标题
+            existing_claim = self.card_claim(db, candidate_id)
+            if existing_claim and (existing_claim.get("title") or "").strip() == old_title.strip():
+                replaceable_title = old_title
+        is_mob = str(row["excerpt_kind"] or "") == "mobile_submit"
+        new_title = self._upgrade_title(old_title, clean_title, cur_origin=cur_origin, replaceable_title=replaceable_title)
+        new_origin = title_origin if (new_title != old_title or (cur_origin == "reading_inferred" and title_origin == "source_page" and clean_title and not is_placeholder_title(clean_title))) else cur_origin
+        new_ex = self._merge_summary(old_ex, snippet, old_title, url, is_mob) if snippet else old_ex
+        if new_title != old_title or new_ex != old_ex or new_origin != cur_origin:
+            if has_origin:
+                db.execute(
+                    "UPDATE feed_candidates SET title=?, excerpt=?, title_origin=? WHERE id=?",
+                    (new_title, new_ex, new_origin, candidate_id),
+                )
+            else:
+                db.execute("UPDATE feed_candidates SET title=?, excerpt=? WHERE id=?", (new_title, new_ex, candidate_id))
+
+        sync_origin = "reading_inferred" if (cur_origin == "reading_inferred" or new_title != old_title) else ""
+        sync_replace = replaceable_title or (old_title if new_title != old_title else "")
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if {"signal_clusters", "signal_cluster_members"} <= tables:
+            now = _now()
+            for cl in db.execute(
+                "SELECT sc.id, sc.title, sc.summary FROM signal_clusters sc JOIN signal_cluster_members m ON m.cluster_id=sc.id WHERE m.candidate_id=?",
+                (candidate_id,),
+            ).fetchall():
+                nt = self._upgrade_title(cl["title"], new_title or clean_title, cur_origin=sync_origin, replaceable_title=sync_replace)
+                ns = self._merge_summary(cl["summary"], snippet, cl["title"], url, is_mob) if snippet else cl["summary"]
+                if nt != cl["title"] or ns != cl["summary"]:
+                    db.execute("UPDATE signal_clusters SET title=?, summary=?, updated_at=? WHERE id=?", (nt, ns, now, cl["id"]))
+
+        if "discovery_screenings" in tables:
+            scr = db.execute("SELECT brief_json FROM discovery_screenings WHERE candidate_id=?", (candidate_id,)).fetchone()
+            if scr and scr["brief_json"]:
+                try:
+                    brief = json.loads(scr["brief_json"])
+                except Exception:
+                    brief = None
+                if isinstance(brief, dict):
+                    nt = self._upgrade_title(str(brief.get("title") or ""), new_title or clean_title, cur_origin=sync_origin, replaceable_title=sync_replace)
+                    ns = self._merge_summary(str(brief.get("summary") or ""), snippet, nt or old_title, url, is_mob) if snippet else str(brief.get("summary") or "")
+                    if nt != brief.get("title") or ns != brief.get("summary"):
+                        brief["title"], brief["summary"] = nt, ns
+                        db.execute("UPDATE discovery_screenings SET brief_json=? WHERE candidate_id=?", (json.dumps(brief, ensure_ascii=False), candidate_id))
+        return new_title
+
     def capture(
         self, candidate: ReadingCandidate, text: str, *, original_hash: str = "", force: bool = False,
         preserve_external: bool = False,
         material_revision: int | None = None,
+        page_title: str = "",
     ) -> ReadingSource:
         # 保留 PDF 中的分页符和精确原文行，以便报告可定位。
         coverage = "full_text" if text.strip() else "excerpt"
@@ -585,8 +765,9 @@ class ReadingSources:
             text_hash = self.workspace.write_object(encoded)
             source_hash = original_hash or text_hash
             url = _public_origin(candidate.origin)
+            title = self._backfill_candidate_summary(db, candidate.id, text, page_title=page_title) if coverage == "full_text" else ""
             source = ReadingSource(self._identity(source_hash, text_hash, coverage, candidate.origin),
-                                   candidate.title, url, coverage, text_hash, "public_source", source_hash)
+                                   title or candidate.title, url, coverage, text_hash, "public_source", source_hash)
             self._insert(db, source, source_hash)
             excerpt_hash = current.capture_key if current.feed_content_revision or coverage == "excerpt" else ""
             db.execute("""INSERT INTO reading_source_captures(origin,excerpt_hash,source_id) VALUES(?,?,?)
@@ -662,9 +843,19 @@ class ReadingSources:
 
     @staticmethod
     def _pdf_source(db: sqlite3.Connection, candidate: ReadingCandidate, source_hash: str) -> ReadingSource | None:
-        row = db.execute("""SELECT * FROM reading_source_revisions WHERE source_hash=? AND url=?
-            ORDER BY (coverage='full_text') DESC,created_at DESC LIMIT 1""",
-            (source_hash, candidate.origin)).fetchone()
+        row = db.execute(
+            """SELECT r.* FROM reading_source_captures c
+               JOIN reading_source_revisions r ON r.id=c.source_id
+               WHERE c.origin=? AND r.source_hash=?
+               ORDER BY (r.coverage='full_text') DESC, r.created_at DESC LIMIT 1""",
+            (candidate.origin, source_hash),
+        ).fetchone()
+        if row is None and (pub := _public_origin(candidate.origin)):
+            row = db.execute(
+                """SELECT * FROM reading_source_revisions WHERE source_hash=? AND url=?
+                   ORDER BY (coverage='full_text') DESC, created_at DESC LIMIT 1""",
+                (source_hash, pub),
+            ).fetchone()
         return ReadingSources._source_from_row(row, "public_source") if row else None
 
     def _item_source(self, db: sqlite3.Connection, target_type: str, target_id: str) -> tuple[ReadingSource, str]:

@@ -4,6 +4,7 @@ import { ArrowRight, CheckCircle2, Clock3, Cpu, Rss } from "lucide-react";
 import { StopGlyph } from "./AiStopButton";
 import type { DiscoveryDirection } from "./DiscoveryProfileEditor";
 import { HelpView } from "./HelpView";
+import { OnboardingChannels } from "./OnboardingChannels";
 import { OnboardingIdentity } from "./OnboardingIdentity";
 import { OnboardingSourceProgress } from "./OnboardingSourceProgress";
 import type { SourceStartup } from "./OnboardingSourceProgress";
@@ -118,6 +119,7 @@ const steps = [
   { id: "identity", label: "身份与关注主题", title: "你想持续了解什么？", detail: "从角色范例开始，或直接选择主题。所选主题决定下一步的来源推荐。" },
   { id: "sources", label: "精选知识源", title: "选择要接收的来源", detail: "可先用探针预览样本。勾选来源后，在下一步确认正式试采。" },
   { id: "receive", label: "开始接收", title: "开始接收知识更新", detail: "核对关注主题与来源。确认后，来源将先试采，通过后才能启用。" },
+  { id: "channels", label: "连接手机（可选）", title: "连接飞书或微信（可选）", detail: "把 Mica 接到手机上收早报、随手投喂文章回电脑；不需要可直接跳过。" },
 ] as const;
 type Step = typeof steps[number]["id"];
 const statuses: Record<string, string> = itemStatusLabels;
@@ -157,6 +159,7 @@ export function WorkspaceEntry({
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [helpOpen, setHelpOpen] = useState(() => window.location.hash.startsWith("#help"));
   const [editing, setEditing] = useState(false);
+  const [firstSetupFlow, setFirstSetupFlow] = useState(false);
   const [querySuggestion, setQuerySuggestion] = useState<DiscoveryQuerySuggestion>();
   const [step, setStep] = useState<Step>("model");
   const [profile, setProfile] = useState<Persona>(blank);
@@ -561,25 +564,31 @@ export function WorkspaceEntry({
       }));
     },
     receive: async () => {
+      const wasActive = Boolean(snapshot?.active);
       const activated = await api<Snapshot>("/onboarding/activate", {
         method: "POST",
         body: JSON.stringify({
           revision_id: revision,
           start_sources: selectedSources.length > 0,
-          ...(keywordOverride !== null || (!snapshot?.active && selectedKeywords.length) ? { high_keywords: selectedKeywords } : {}),
-          ...(!snapshot?.active && sourcePlan?.exclude_keywords.length ? { exclude_keywords: sourcePlan.exclude_keywords } : {}),
-          ...(!snapshot?.active ? { local_collection_time: canSchedule && automaticCollection ? collectionTime : "" } : {}),
-          ...(!snapshot?.active ? { enable_auto_screening: Boolean(activeModel && autoScreening) } : {}),
+          ...(keywordOverride !== null || (!wasActive && selectedKeywords.length) ? { high_keywords: selectedKeywords } : {}),
+          ...(!wasActive && sourcePlan?.exclude_keywords.length ? { exclude_keywords: sourcePlan.exclude_keywords } : {}),
+          ...(!wasActive ? { local_collection_time: canSchedule && automaticCollection ? collectionTime : "" } : {}),
+          ...(!wasActive ? { enable_auto_screening: Boolean(activeModel && autoScreening) } : {}),
         }),
       });
       adopt(activated, { keepStep: true });
+      if (!wasActive) setFirstSetupFlow(true);
       if (activated.source_startups?.length || activated.skipped_sources?.length) {
         setEditing(true);
-      } else if (!snapshot?.active) {
-        openCollected();
+      } else if (!wasActive) {
+        setEditing(true);
+        goToStep("channels");
       } else {
         setEditing(false);
       }
+    },
+    channels: async () => {
+      openCollected();
     },
   };
 
@@ -640,12 +649,13 @@ export function WorkspaceEntry({
 
   const currentStep = steps.findIndex(({ id }) => id === step);
   const skipped = snapshot?.skipped_sources ?? [];
-  const activatedWithSources = Boolean(snapshot?.active && (snapshot.source_startups?.length || skipped.length));
+  const activatedWithSources = step !== "channels" && Boolean(snapshot?.active && (snapshot.source_startups?.length || skipped.length));
   const submitLabel: Record<Step, string> = {
     model: modelEdited || !activeModel ? "保存模型并继续" : "继续填写画像",
     identity: "查看精选知识源",
     sources: "确认所选来源",
     receive: selectedSources.length ? "确认并试采所选来源" : "保存关注主题",
+    channels: "进入工作台",
   };
 
   return (
@@ -665,7 +675,7 @@ export function WorkspaceEntry({
           </button>
         </div>
       </header>
-      <main className={(step === "identity" || step === "sources") && !activatedWithSources ? "onb-main onb-main-topics" : "onb-main"}>
+      <main className={(step === "identity" || step === "sources" || step === "channels") && !activatedWithSources ? "onb-main onb-main-topics" : "onb-main"}>
         <div className="onb-intro">
           <h1>{activatedWithSources ? "关注主题已保存" : steps[currentStep].title}</h1>
           <p>{activatedWithSources ? "查看已确认来源的试采与启用进度。" : steps[currentStep].detail}</p>
@@ -708,7 +718,10 @@ export function WorkspaceEntry({
                 window.location.hash = settingsLocation("discovery", "sources");
                 setEditing(false);
               }}
+              onConnectMobile={firstSetupFlow ? () => goToStep("channels") : undefined}
               onDiscover={openCollected} />
+          ) : step === "channels" ? (
+            <OnboardingChannels onEnterWorkspace={openCollected} />
           ) : !snapshot ? (
             <div className="onb-loading" role="status">
               {busy ? "正在读取本机配置…" : "尚未读取到配置，请重新载入。"}

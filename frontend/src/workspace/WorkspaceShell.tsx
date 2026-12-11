@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import type { WorkspaceRoute } from "./routes";
+import type { UpdateBannerInfo } from "./App";
 import type { SleepChangeLog } from "./types";
 import { MicaLogoMark } from "./ui";
 import "./shell.css";
@@ -50,8 +51,10 @@ export function WorkspaceShell({
   inboxCount,
   tasteRevision,
   unseenSleepUpdate,
-  updateAvailable,
+  updateInfo,
+  snoozeUpdate,
   dismissUpdate,
+  openAboutUpdates,
   openSearch,
   openTaste,
   openSettings,
@@ -63,8 +66,10 @@ export function WorkspaceShell({
   inboxCount: number;
   tasteRevision?: number;
   unseenSleepUpdate?: SleepChangeLog | null;
-  updateAvailable?: string | null;
+  updateInfo?: UpdateBannerInfo | null;
+  snoozeUpdate?: () => void;
   dismissUpdate?: () => void;
+  openAboutUpdates?: () => void;
   openSearch: () => void;
   openTaste: () => void;
   openSettings: () => void;
@@ -74,11 +79,30 @@ export function WorkspaceShell({
   const [preference, setPreference] = useState(readSidebarPreference);
   const [tablet, setTablet] = useState(() => window.matchMedia(TABLET).matches);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [updateOpen, setUpdateOpen] = useState(false);
+  const updateWrapRef = useRef<HTMLDivElement>(null);
   const sidebar = useRef<HTMLElement>(null);
   const drawerTrigger = useRef<HTMLButtonElement>(null);
   const drawerClose = useRef<HTMLButtonElement>(null);
   const main = useRef<HTMLElement>(null);
   const collapsed = preference ?? tablet;
+  const updateAvailable = updateInfo?.latest ?? null;
+
+  useEffect(() => {
+    if (!updateOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (updateWrapRef.current && !updateWrapRef.current.contains(e.target as Node)) setUpdateOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setUpdateOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [updateOpen]);
 
   useEffect(() => {
     const width = window.matchMedia(TABLET);
@@ -300,15 +324,100 @@ export function WorkspaceShell({
                   </span>
                 )}
               </a>
-              {updateAvailable && (
-                <span className="v5-update-pill">
-                  <button type="button" className="v5-update-pill-go" onClick={openSettings}>
-                    新版本 v{updateAvailable}
+              {updateInfo && (
+                <div className="v5-update-wrap" ref={updateWrapRef}>
+                  <button
+                    type="button"
+                    className={`v5-update-pill${updateOpen ? " is-open" : ""}`}
+                    aria-expanded={updateOpen}
+                    aria-haspopup="dialog"
+                    onClick={() => setUpdateOpen((v) => !v)}
+                  >
+                    <span className="v5-update-dot" aria-hidden="true" />
+                    <span className="v5-update-pill-go">新版本 v{updateInfo.latest}</span>
                   </button>
-                  <button type="button" className="v5-update-pill-close" onClick={() => dismissUpdate?.()} aria-label="忽略该版本更新">
-                    ✕
-                  </button>
-                </span>
+                  {updateOpen && (
+                    <div className="v5-update-popover" role="dialog" aria-label={`发现新版本 v${updateInfo.latest}`}>
+                      <div className="v5-update-popover-head">
+                        <div>
+                          <span className="v5-update-kicker">发现新版本</span>
+                          <strong>
+                            {updateInfo.current ? `v${updateInfo.current} → ` : ""}v{updateInfo.latest}
+                          </strong>
+                        </div>
+                        <button
+                          type="button"
+                          className="v5-update-popover-x"
+                          aria-label="关闭更新速览"
+                          onClick={() => setUpdateOpen(false)}
+                        >
+                          <X size={14} aria-hidden="true" />
+                        </button>
+                      </div>
+                      {(updateInfo.published_at || updateInfo.source) && (
+                        <p className="v5-update-meta">
+                          {[updateInfo.published_at, updateInfo.source === "gitee" ? "Gitee 镜像" : "GitHub Release"].filter(Boolean).join(" · ")}
+                        </p>
+                      )}
+                      {updateInfo.highlights && updateInfo.highlights.length > 0 ? (
+                        <ul className="v5-update-highlights">
+                          {updateInfo.highlights.map((item, idx) => <li key={idx}>{item}</li>)}
+                        </ul>
+                      ) : (
+                        <p className="v5-update-desc">新版本已发布，可前往发布页查看完整更新说明并下载安装。</p>
+                      )}
+                      <div className="v5-update-downloads">
+                        {updateInfo.gitee_url && (
+                          <a className="v5-btn is-primary" href={updateInfo.gitee_url} target="_blank" rel="noreferrer">
+                            国内下载（Gitee）
+                          </a>
+                        )}
+                        <a
+                          className="v5-btn"
+                          href={updateInfo.github_url || updateInfo.release_url || "https://github.com/SourceAstra/mica/releases/latest"}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          GitHub Releases
+                        </a>
+                      </div>
+                      <div className="v5-update-popover-foot">
+                        <button
+                          type="button"
+                          className="v5-update-link"
+                          onClick={() => {
+                            setUpdateOpen(false);
+                            openAboutUpdates?.();
+                          }}
+                        >
+                          前往关于与更新
+                        </button>
+                        <div className="v5-update-foot-right">
+                          <button
+                            type="button"
+                            className="v5-update-link"
+                            onClick={() => {
+                              setUpdateOpen(false);
+                              snoozeUpdate?.();
+                            }}
+                          >
+                            稍后提醒
+                          </button>
+                          <button
+                            type="button"
+                            className="v5-update-link"
+                            onClick={() => {
+                              setUpdateOpen(false);
+                              dismissUpdate?.();
+                            }}
+                          >
+                            忽略此版本
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
               <button
                 type="button"

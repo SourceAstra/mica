@@ -19,7 +19,7 @@ from mica.knowledge.discovery_papers import has_pdf_attachment
 from mica.knowledge.output_language import instruction as language_instruction
 from mica.knowledge.reader_prompts import render_markdown_prompt
 from mica.knowledge.reading_reports import ReadingSource, all_passages
-from mica.knowledge.reading_sources import ExternalReadingBound, reading_doc_kind
+from mica.knowledge.reading_sources import ExternalReadingBound, ReadingSources, reading_doc_kind
 from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.workspace import MAX_TEXT_BYTES, WorkspaceError, WorkspaceStore
 
@@ -41,7 +41,13 @@ def attach_card_claims(state: Any, cards: Iterable[dict[str, Any]]) -> None:
                     if exc.status != 404:
                         raise
                     cached[candidate_id] = None
-            card["reading_claim"] = cached.get(candidate_id)
+            claim = cached.get(candidate_id)
+            card["reading_claim"] = claim
+            rep_title = (claim or {}).get("title") or ""
+            if rep_title:
+                card["title"] = ReadingSources._upgrade_title(str(card.get("title") or ""), rep_title)
+                if isinstance(card.get("brief"), dict):
+                    card["brief"]["title"] = ReadingSources._upgrade_title(str(card["brief"].get("title") or ""), rep_title)
 
 
 async def _prepare(request: Request, target_type: str, target_id: str, **options: Any) -> ReadingSource:
@@ -87,6 +93,8 @@ async def reading_report(request: Request) -> JSONResponse:
     source = await _prepare(request, target_type, target_id)
     result = await run_in_threadpool(state.reading_reports.generate, source, model_uid=model_uid)
     if result.get("status") == "ready" and result.get("markdown"):
+        if target_type == "candidate":
+            await run_in_threadpool(state.reading_sources.backfill_candidate_title, target_id, result["markdown"])
         if target_type == "candidate" and candidate_revision is not None:
             await run_in_threadpool(
                 state.usage.record_reading_completed,
@@ -147,7 +155,7 @@ def _workspace_state(state: Any, target_type: str, target_id: str) -> tuple[dict
             cluster_row = None
             if {"signal_cluster_members", "signal_clusters"} <= tables:
                 cluster_row = db.execute(
-                    """SELECT sc.id AS cluster_id
+                    """SELECT sc.id AS cluster_id, sc.summary AS cluster_summary
                        FROM signal_cluster_members m
                        JOIN signal_clusters sc ON sc.id=m.cluster_id
                        WHERE m.candidate_id=?
@@ -161,8 +169,9 @@ def _workspace_state(state: Any, target_type: str, target_id: str) -> tuple[dict
         source_hash = row["source_hash"] if row else None
         item_id = row["item_id"] if row else None
         cluster_id = cluster_row["cluster_id"] if cluster_row else None
+        cluster_summary = str(cluster_row["cluster_summary"] or "").strip() if cluster_row else ""
         kept_item_id = item_id or anchored_id
-        doc_kind = reading_doc_kind(candidate_url=cand.url)
+        doc_kind = reading_doc_kind(candidate_url=cand.url, external_revision=f"original:{source_hash}" if source_hash else "")
         is_pdf = doc_kind == "paper"
         downloaded = bool(source_hash)
         external = state.reading_sources.external_report(target_type, target_id)
@@ -189,7 +198,7 @@ def _workspace_state(state: Any, target_type: str, target_id: str) -> tuple[dict
             }
             source_info = {
                 "id": "",
-                "title": cand.title,
+                "title": ReadingSources._upgrade_title(cand.title, (reading_claim or {}).get("title") or ""),
                 "url": cand.url,
                 "coverage": "excerpt" if cand.excerpt else "none",
             }
@@ -202,6 +211,7 @@ def _workspace_state(state: Any, target_type: str, target_id: str) -> tuple[dict
             "cluster_id": cluster_id,
             "kept_item_id": kept_item_id,
             "title": cand.title,
+            "summary": cluster_summary or cand.excerpt,
             "domain": domain,
             "url": cand.url,
             "visibility": "public_source",
@@ -249,6 +259,7 @@ def _workspace_state(state: Any, target_type: str, target_id: str) -> tuple[dict
         "target_type": target_type,
         "target_id": target_id,
         "title": source.title,
+        "summary": str(item_meta.get("summary") or ""),
         "domain": domain,
         "url": source.url,
         "visibility": source.visibility,
@@ -292,7 +303,7 @@ def _sse_format(event: str, data: dict[str, Any]) -> bytes:
 def _sse_stream(
     sync_iter_factory: Callable[[], Iterator[dict[str, Any]]],
     *,
-    on_read: Callable[[], Any] | None = None,
+    on_read: Callable[[str], Any] | None = None,
     task: str = "READ",
 ) -> StreamingResponse:
     # 取消令牌要在这里同步取出并显式带进工作线程：线程不继承上下文，流式阶段也已不在请求的上下文里。
@@ -335,7 +346,7 @@ def _sse_stream(
                 if ev_type == "eof":
                     break
                 if on_read is not None and ev_type in {"cached", "done"} and payload.get("markdown"):
-                    await run_in_threadpool(on_read)
+                    await run_in_threadpool(on_read, payload["markdown"])
                 yield _sse_format(ev_type, payload)
         finally:
             stop_event.set()
@@ -405,10 +416,10 @@ async def reading_external_report(request: Request) -> JSONResponse:
                 meta={"external_report": True},
             )
     if target_type == "candidate":
-        def card_claim():
+        def card_state():
             with state.workspace.connection() as db:
-                return state.reading_sources.card_claim(db, target_id)
-        result["reading_claim"] = await run_in_threadpool(card_claim)
+                return state.reading_sources.card_claim(db, target_id), state.reading_sources._candidate(db, target_id).title
+        result["reading_claim"], result["title"] = await run_in_threadpool(card_state)
     return JSONResponse(result)
 
 
@@ -573,12 +584,15 @@ async def reading_stream(request: Request) -> StreamingResponse:
     if target_type == "candidate":
         candidate = await run_in_threadpool(state.reading_sources.candidate, target_id)
         source = await _prepare(request, target_type, target_id)
-        on_read = lambda: state.usage.record_reading_completed(
-            "candidate", target_id, visibility="public_source", release_id=str(candidate.material_revision)
-        )
+        def _on_candidate_read(md: str) -> None:
+            state.reading_sources.backfill_candidate_title(target_id, md)
+            state.usage.record_reading_completed(
+                "candidate", target_id, visibility="public_source", release_id=str(candidate.material_revision)
+            )
+        on_read = _on_candidate_read
     else:
         source = await _prepare(request, target_type, target_id)
-        on_read = lambda: state.usage.record_reading_completed(
+        on_read = lambda _md: state.usage.record_reading_completed(
             target_type, target_id, visibility=source.visibility, release_id=str(source.id)
         )
     return _sse_stream(

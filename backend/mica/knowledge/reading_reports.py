@@ -10,6 +10,7 @@ from typing import Any, Iterator
 from .output_language import read_value
 from . import runlog
 from .reader_prompts import DOC_KINDS, prompts_for, render_markdown_prompt
+from .source_excerpt import check_text_relations_against_quote
 from .source_recommendations import parse_model_object
 from .taste import extract_concepts, normalize_concept
 from .workspace import WorkspaceError, _id, _json, _now
@@ -32,6 +33,19 @@ _PRIORITY = re.compile(r"method|result|limitation|evaluation|experiment|discussi
 CLAIM_VERIFICATION_VERSION = 6
 
 _MARKDOWN_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+([^\r\n]+)\r?$", re.M)
+_REPORT_TITLE_LINE = re.compile(
+    r"^[ \t]*(?:[-+*•][ \t]+)?(?:\*{1,2}|__)?(?:标题|標題|原文标题|文章标题|论文标题|title)"
+    r"(?:[（(][^）)\n]{0,40}[）)])?(?:\*{1,2}|__)?[ \t]*[：:](?:\*{1,2}|__)?[ \t]*(.+)$",
+    re.M | re.I,
+)
+_GENERIC_REPORT_HEADINGS = frozenset({
+    "文档元信息头", "文档元信息", "元信息", "技术伴读报告", "深度伴读", "伴读报告", "核心论点",
+    "document metadata", "metadata", "reading report",
+})
+_MISSING_REPORT_TITLES = frozenset({
+    "原文未提供", "未提供", "未知", "无", "无标题", "n/a", "none", "unknown",
+    "手机投喂", "微信公众号文章", "微信公众平台", "飞书投喂", "微信投喂",
+})
 _PASSAGE_REFS = re.compile(r"\[(p\d+(?:\s*[,，]\s*p\d+)*)\]", re.I)
 _INLINE_QUOTE = re.compile(r'“([^”]+)”|"([^"]+)"|「([^」]+)」')
 _PREFERRED_THESIS_HEADINGS = {"核心论点", "核心論點", "core thesis"}
@@ -79,6 +93,39 @@ def _report_thesis(report: dict[str, Any]) -> str:
         if not section and (markdown.startswith(("**导语：**", "**导语**")) or not _MARKDOWN_HEADING.search(markdown)):
             section = markdown.split("\n\n", 1)[0]
     return section
+
+
+def is_placeholder_title(title: str) -> bool:
+    t = (title or "").strip()
+    return not t or t.lower().startswith(("http://", "https://")) or t.casefold() in _MISSING_REPORT_TITLES
+
+
+def report_card_title(report: dict[str, Any] | str) -> str:
+    """从伴读报告（文档元信息头或顶部一级标题）中提取有效文章标题。"""
+    markdown = report if isinstance(report, str) else (report.get("edited_markdown") or report.get("markdown") or "")
+    if not markdown:
+        return ""
+    # 仅在首个二级标题（##）之前的头部区域查找，避免误抓正文小节内容。
+    h2 = re.search(r"^ {0,3}##[ \t]+", markdown, re.M)
+    header = markdown[:h2.start()] if h2 else markdown[:1200]
+
+    def _clean(raw: str) -> str:
+        t = _PASSAGE_REFS.sub("", raw)
+        t = re.sub(r"\*\*|__|\x60", "", t)
+        t = " ".join(t.split()).strip(" -—:：")[:300]
+        if is_placeholder_title(t):
+            return ""
+        return t
+
+    if m := _REPORT_TITLE_LINE.search(header):
+        if title := _clean(m.group(1)):
+            return title
+    for h in _MARKDOWN_HEADING.finditer(header):
+        if h.group(1) == "#":
+            cand = _clean(h.group(2))
+            if cand and cand.casefold() not in _GENERIC_REPORT_HEADINGS:
+                return cand
+    return ""
 
 
 def report_card_thesis(report: dict[str, Any], *, formatted: bool = False) -> str:
@@ -175,22 +222,33 @@ def _verify_markdown_evidence(
     markdown: str, passages: list[dict[str, str]], *, doc_kind: str, had_verified: bool,
 ) -> list[dict[str, str]]:
     by_id = {p["id"]: " ".join(p["quote"].split()) for p in passages}
-    for section in report_review_sections({"markdown": markdown, "format": "markdown"}, doc_kind=doc_kind):
+    for section in (_level_two_sections(markdown) or list(report_review_sections({"markdown": markdown, "format": "markdown"}, doc_kind=doc_kind))):
+        prev_claim = ""
         for line in section.splitlines():
             ids = [ref.casefold() for group in _PASSAGE_REFS.findall(line) for ref in re.findall(r"p\d+", group, re.I)]
+            body = _PASSAGE_REFS.sub("", line).strip()
+            clean = re.sub(r"^(?:\s*(?:>+|#{1,6}|[-+*]|\*{0,2}\d+(?:\.\d+)*[.)、]?\*{0,2})\s+)+", "", body)
             if not ids:
+                if clean and not body.startswith(">") and not body.startswith("#"):
+                    prev_claim = clean
                 continue
             if any(ident not in by_id for ident in ids):
                 raise WorkspaceError("伴读报告引用了不存在的原文段落，结果未保存", 502)
             cited = [by_id[ident] for ident in ids]
-            body = _PASSAGE_REFS.sub("", line).strip()
+            cited_text = "\n".join(cited)
             if body.startswith(">"):
                 quote = " ".join(body.lstrip(" >").strip(" *\"“”「」").split())
                 if not quote or not any(quote in orig for orig in cited):
                     raise WorkspaceError("伴读引文与所指原文段落不一致，结果未保存", 502)
-            clean = re.sub(r"^(?:\s*(?:>+|#{1,6}|[-+*]|\*{0,2}\d+(?:\.\d+)*[.)、]?\*{0,2})\s+)+", "", body)
-            if (nums := _norm_nums(clean, _CLAIM_NUMBERS)) and not (nums <= _norm_nums("\n".join(cited))):
-                raise WorkspaceError("伴读核心结论或结果中的数值与对应原文不一致，结果未保存", 502)
+                if prev_claim and check_text_relations_against_quote(prev_claim, cited_text) == "contradiction":
+                    raise WorkspaceError("伴读论点与对应引文的数值、条件或基线关系不符，结果未保存", 502)
+                prev_claim = ""
+            else:
+                if (nums := _norm_nums(clean, _CLAIM_NUMBERS)) and not (nums <= _norm_nums(cited_text)):
+                    raise WorkspaceError("伴读核心结论或结果中的数值与对应原文不一致，结果未保存", 502)
+                if clean and check_text_relations_against_quote(clean, cited_text) == "contradiction":
+                    raise WorkspaceError("伴读论点与对应引文的数值、条件或基线关系不符，结果未保存", 502)
+                prev_claim = clean
     evidence = _markdown_review_evidence(markdown, passages, doc_kind=doc_kind)
     if had_verified and not evidence:
         raise WorkspaceError("重生成的伴读缺少可核验原文证据，已保留原报告", 502)
@@ -343,6 +401,8 @@ def _validate(payload: Any, passages: list[dict[str, str]], language: str) -> di
         supporting = "\n".join(verified[ref]["quote"] for ref in refs)
         if set(_NUMBERS.findall(claim["text"])) - set(_NUMBERS.findall(supporting)) or set(_METRICS.findall(claim["text"])) - set(_METRICS.findall(supporting)):
             raise WorkspaceError("精读指标不在对应引文中，未保存结果", 502)
+        if check_text_relations_against_quote(claim["text"], supporting) == "contradiction":
+            raise WorkspaceError("精读论点与对应引文的数值、条件或基线关系不符，未保存结果", 502)
         claim_keys = set(claim)
         for key in claim_keys - {"text", "evidence"}:
             del claim[key]

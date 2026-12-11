@@ -89,6 +89,7 @@ class StorageService:
         for table, col in (
             ("items", "source_hash"),
             ("paper_downloads", "source_hash"),
+            ("feed_candidates", "cover_hash"),
             ("reading_source_revisions", "source_hash"),
             ("reading_source_revisions", "text_hash"),
             ("item_revisions", "text_hash"),
@@ -98,6 +99,10 @@ class StorageService:
             ("studio_releases", "object_hash"),
         ):
             if table not in tables:
+                continue
+            if table == "feed_candidates" and not any(
+                row[1] == col for row in db.execute("PRAGMA table_info(feed_candidates)")
+            ):
                 continue
             rows = db.execute(f'SELECT "{col}" FROM "{table}"').fetchall()
             table_counts[table] = len(rows)
@@ -141,9 +146,9 @@ class StorageService:
             "desc": "CAS 中不被任何表引用的文件（编辑/删除后遗留的旧版本正文、原件等）。",
         },
         "dangling_downloads": {
-            "label": "已删文档的论文原件残留",
+            "label": "无归属的论文下载残留",
             "tier": "safe",
-            "desc": "文档已从智库删除，但当初下载的 PDF 原件仍留在内容仓库。",
+            "desc": "发现候选和关联的智库条目均已不存在的下载记录，以及无其他引用的 PDF 原件。",
         },
         "db_bloat": {
             "label": "全文索引碎片 + 数据库空闲页",
@@ -656,10 +661,12 @@ class StorageService:
         return out
 
     def _scan_dangling_downloads(self, db: sqlite3.Connection) -> list[dict[str, Any]]:
-        """智库已删除文档残留：paper_downloads 指向的 item 已不存在，但 PDF 原件仍在 CAS。"""
+        """候选和智库条目均不存在的论文下载残留。"""
         rows = db.execute(
             "SELECT pd.candidate_id, pd.source_hash FROM paper_downloads pd "
-            "LEFT JOIN items i ON i.id = pd.item_id WHERE i.id IS NULL"
+            "LEFT JOIN feed_candidates c ON c.id = pd.candidate_id "
+            "LEFT JOIN items i ON i.id = pd.item_id "
+            "WHERE c.id IS NULL AND i.id IS NULL"
         ).fetchall()
         out = []
         inv = self._cas_inventory()

@@ -74,12 +74,10 @@ def render_signal(view: SignalCardView) -> str:
         lines.append(f"来源：{view.source_title}{cluster_note}")
     if view.core_claim:
         lines.append(f"结论：{_clip(view.core_claim, 280)}")
-    if view.summary and view.summary != view.core_claim:
+    elif view.summary:
         lines.append(f"摘要：{_clip(view.summary, 240)}")
-    if view.metrics:
-        lines.append(f"数据：{' | '.join(view.metrics[:4])}")
-    if view.core_result:
-        lines.append(f"实证：{_clip(view.core_result, 200)}")
+    else:
+        lines.append("摘要：暂无摘要或核心观点")
     if view.conflict_summary:
         lines.append(f"⚠ 冲突：{_clip(view.conflict_summary, 140)}")
     if view.source_url.startswith(("http://", "https://")):
@@ -160,7 +158,7 @@ def render_help(view: HelpView) -> str:
         f"👋 {view.channel_name} · Mica 个人知识助手",
         "",
         "常用操作（0-Token 直达）：",
-        "• 直接发链接 — 开放网页自动入采集队列；公众号/受限页自动入电脑「待办」收件箱",
+        "• 直接发网页 / PDF / 公众号链接 — 0 Token 存入电脑「待办」收件箱（暂不支持原生文件附件）",
         "• 「今日简报」/「信息流」/「未审」/「下一批」— 浏览与筛选信号",
         "• 「1 高价值」「1 过滤」「1 入库」「1 原文」— 按编号快速处理对应信号",
         "• 「待审」— 查看收件箱待决策事项（严格执行 P01 隐私脱敏）",
@@ -173,5 +171,5 @@ def render_help(view: HelpView) -> str:
             ]
         )
     else:
-        lines.append("• 直接转发群聊文字或发纯文本 — 零前缀直接收入电脑「待办」收件箱")
+        lines.append("• 直接发关键词 — 0 Token 检索本地公开库（开启内置大模型后可自由问答）")
     return "\n".join(lines)

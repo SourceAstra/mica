@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from mica.channels.control import ChannelController
-from mica.channels.ingest import MOBILE_SUBMIT_SOURCE_ID, extract_urls, ingest_mobile_url
+from mica.channels.ingest import MOBILE_SUBMIT_SOURCE_ID, extract_urls, ingest_mobile_file, ingest_mobile_url
 from mica.channels.intent import classify_intent
 from mica.channels.protocol import (
     ActionResult,
@@ -277,6 +277,21 @@ class ChannelEngine:
             last_id = plugin.send_text(peer_id, chunk, reply_to=reply_to if idx == 0 else "")
         return last_id
 
+    def _reading_claim_text(self, candidate_id: str) -> str:
+        """若该候选已有 AI 伴读结果，优先提取伴读核心观点（reading_claim.text）。"""
+        if not candidate_id:
+            return ""
+        rs = getattr(self.state, "reading_sources", None)
+        ws = getattr(self.state, "workspace", None)
+        if rs is None or ws is None or not hasattr(rs, "card_claim"):
+            return ""
+        try:
+            with ws.connection() as db:
+                claim = rs.card_claim(db, candidate_id)
+            return str(claim.get("text") or "").strip() if isinstance(claim, dict) else ""
+        except Exception:
+            return ""
+
     def _to_signal_view(
         self,
         sig: dict[str, Any],
@@ -298,9 +313,16 @@ class ChannelEngine:
         src_url = str(primary.get("url") or "").strip()
         has_pdf = has_pdf_attachment(src_url)
         can_read = llm_enabled or self._has_existing_reading_report(cand_id)
+        reading_claim_obj = sig.get("reading_claim")
+        reading_claim_text = (
+            str(reading_claim_obj.get("text") or "").strip()
+            if isinstance(reading_claim_obj, dict)
+            else self._reading_claim_text(cand_id)
+        )
+        effective_claim = reading_claim_text or str(sig.get("core_claim") or "").strip()
         return SignalCardView(
             cluster_id=str(sig.get("id") or ""),
-            candidate_id=str(primary.get("candidate_id") or ""),
+            candidate_id=cand_id,
             title=str(sig.get("title") or sig.get("id") or ""),
             domain=str(sig.get("domain") or "未分类"),
             topic_branch=str(sig.get("topic_branch") or "").strip(),
@@ -311,9 +333,9 @@ class ChannelEngine:
             is_exploration=bool(sig.get("is_exploration")),
             evidence_level=str(sig.get("evidence_level") or ""),
             source_title=str(primary.get("source_title") or "").strip(),
-            source_url=str(primary.get("url") or "").strip(),
+            source_url=src_url,
             member_count=len(members),
-            core_claim=str(sig.get("core_claim") or "").strip(),
+            core_claim=effective_claim,
             summary=str(sig.get("summary") or "").strip(),
             metrics=[str(m).strip() for m in (sig.get("metrics") or []) if str(m).strip()],
             core_result=str(sig.get("core_result") or "").strip(),
@@ -336,7 +358,7 @@ class ChannelEngine:
         snoozed: bool = False,
     ) -> InboxItemView:
         category = str(item.get("category") or "")
-        restricted = category in _P01_RESTRICTED_INBOX_CATEGORIES
+        restricted = bool(item.get("restricted")) or category in _P01_RESTRICTED_INBOX_CATEGORIES
         return InboxItemView(
             item_ref=str(item.get("item_ref") or ""),
             category=category,
@@ -913,91 +935,113 @@ class ChannelEngine:
             plugin.send_text(peer_id, f"PDF 下发失败：{type(exc).__name__}")
 
     def _ingest_mobile_file(self, plugin: ChannelPlugin, msg: InboundMessage) -> None:
-        from pathlib import Path
-        from mica.api.workspace import MEDIA_TYPES, _docx_text, _pdf_text_python
-
-        fname = (msg.file_name or "mobile_file").replace("\\", "/").rsplit("/", 1)[-1].strip()
-        ext = Path(fname).suffix.lower()
-        if ext not in (".pdf", ".docx", ".md", ".txt"):
-            plugin.send_text(msg.peer_id, f"暂仅支持将 PDF / DOCX / MD / TXT 文件直接收入本机智库（收到：{fname}）。", reply_to=msg.message_id)
-            return
         downloader = getattr(plugin, "download_file", None)
         if downloader is None:
             plugin.send_text(msg.peer_id, "当前通道暂不支持下载文件附件。", reply_to=msg.message_id)
             return
         try:
             data = downloader(msg.message_id, msg.file_key)
-            if not data or len(data) > 50 * 1024 * 1024:
-                raise WorkspaceError("文件为空或超过 50MB 限制", 422)
-            text = _pdf_text_python(data) if ext == ".pdf" else (_docx_text(data) if ext == ".docx" else data.decode("utf-8", errors="ignore"))
-            title = Path(fname).stem[:120] or fname
-            self.state.workspace.import_item(
-                filename=fname, title=title, domain="未分类",
-                media_type=MEDIA_TYPES.get(ext, "application/octet-stream"),
-                data=data, text=text, visibility="local_only",
+            res = ingest_mobile_file(
+                self.state, self.store,
+                file_name=msg.file_name or "mobile_file",
+                data=data, channel_id=plugin.manifest.id, note=msg.text,
             )
-            plugin.send_text(msg.peer_id, f"📚 已直接存入本机智库（仅本地，不进入筛选队列）：《{title}》", reply_to=msg.message_id)
+            plugin.send_text(
+                msg.peer_id,
+                f"📥 已存入电脑收件箱（默认私密，仅留本地）：《{res['title']}》",
+                reply_to=msg.message_id,
+            )
         except Exception as exc:
-            plugin.send_text(msg.peer_id, f"文件收入智库失败：{exc}", reply_to=msg.message_id)
+            plugin.send_text(msg.peer_id, f"文件存入收件箱失败：{exc}", reply_to=msg.message_id)
+
+    def _local_public_search_reply(self, raw_query: str, *, limit: int = 5, supports_files: bool = True) -> str:
+        """0-Token 本地公开库关键词检索（严守 P01，仅返回 public_source 条目与公开候选）。"""
+        query = raw_query.strip()
+        hits: list[tuple[str, str, str]] = []
+        seen_titles: set[str] = set()
+        if query:
+            try:
+                res = self.state.workspace.list_items(query=query[:120], domain="", offset=0)
+                for it in res.get("items") or []:
+                    if it.get("visibility") != "public_source":
+                        continue
+                    title = str(it.get("title") or it.get("filename") or "").strip()
+                    if not title or title in seen_titles:
+                        continue
+                    seen_titles.add(title)
+                    meta = " · ".join(p for p in (str(it.get("domain") or ""), "公开智库") if p)
+                    hits.append((title, meta, str(it.get("url") or "")))
+                    if len(hits) >= limit:
+                        break
+            except Exception:
+                pass
+            if len(hits) < limit:
+                terms = [t for t in query.split()[:4] if t]
+                if terms:
+                    try:
+                        with self.state.workspace.connection() as db:
+                            clauses = " AND ".join(["(title LIKE ? OR excerpt LIKE ?)"] * len(terms))
+                            args: list[str] = []
+                            for t in terms:
+                                pat = f"%{t}%"
+                                args.extend([pat, pat])
+                            rows = db.execute(
+                                f"SELECT title, url, excerpt FROM feed_candidates WHERE {clauses} ORDER BY seen_at DESC LIMIT ?",
+                                (*args, limit - len(hits)),
+                            ).fetchall()
+                        for r in rows:
+                            title = str(r["title"] or "").strip()
+                            if not title or title in seen_titles:
+                                continue
+                            seen_titles.add(title)
+                            excerpt = str(r["excerpt"] or "").strip().replace("\n", " ")[:70]
+                            hits.append((title, excerpt or "公开采集", str(r["url"] or "")))
+                    except Exception:
+                        pass
+        ingest_hint = "发送网页链接或文件将自动存入电脑收件箱" if supports_files else "发送网页链接或 PDF 链接将自动存入电脑收件箱"
+        if hits:
+            lines = [f"🔍 本地公开库检索「{query[:30]}」（0 Token，命中 {len(hits)} 条）："]
+            for idx, (title, meta, url) in enumerate(hits, start=1):
+                line = f"{idx}. {title}"
+                if meta:
+                    line += f"（{meta}）"
+                if url:
+                    line += f"\n   {url}"
+                lines.append(line)
+            lines.append(f"\n提示：当前未开启内置大模型对话；{ingest_hint}。")
+            return "\n".join(lines)
+        return (
+            f"本地公开库未找到与「{query[:30]}」相关的条目（当前未开启内置大模型对话）。\n"
+            f"{ingest_hint}，或发「帮助」查看可用指令。"
+        )
 
     def _handle_mobile_urls(
-        self,
-        plugin: ChannelPlugin,
-        msg: InboundMessage,
-        urls: list[str],
-        note: str,
-        cfg: dict[str, Any],
+        self, plugin: ChannelPlugin, msg: InboundMessage, urls: list[str], note: str, cfg: dict[str, Any],
     ) -> None:
-        llm_on = self._llm_enabled(cfg)
         for raw_url in urls[:5]:
             res = ingest_mobile_url(
-                self.state,
-                self.store,
-                raw_url=raw_url,
-                title_hint=msg.title_hint,
-                note=note,
-                channel_id=plugin.manifest.id,
+                self.state, self.store,
+                raw_url=raw_url, title_hint=msg.title_hint, note=note, channel_id=plugin.manifest.id,
             )
-            track = res.get("track")
-            if track == "rejected":
+            if res.get("track") == "rejected":
                 plugin.send_text(msg.peer_id, f"链接未接收：{res.get('error') or '非法地址'}", reply_to=msg.message_id)
-            elif track == "pdf":
-                cand_id = str(res.get("candidate_id") or "")
-                view = ClipReceiptView(
-                    kind="pdf",
-                    title=str(res.get("title") or raw_url),
-                    url=str(res.get("url") or raw_url),
-                    note=note,
-                    candidate_id=cand_id,
-                    has_pdf=True,
-                    can_read=llm_on or self._has_existing_reading_report(cand_id),
-                    detail=f"📄 公开 PDF 已下载入采集队列：{res.get('title') or raw_url}",
-                )
-                self._send_clip_receipt(plugin, msg.peer_id, view, reply_to=msg.message_id)
-            elif track == "feed":
-                cand_id = str(res.get("candidate_id") or "")
-                view = ClipReceiptView(
-                    kind="feed",
-                    title=str(res.get("title") or raw_url),
-                    url=str(res.get("url") or raw_url),
-                    note=note,
-                    candidate_id=cand_id,
-                    has_pdf=False,
-                    can_read=llm_on or self._has_existing_reading_report(cand_id),
-                    detail=f"✅ 已提炼并送入采集队列：{res.get('title') or raw_url}",
-                )
-                self._send_clip_receipt(plugin, msg.peer_id, view, reply_to=msg.message_id)
-            else:
-                clip_id = str(res.get("clip_id") or "")
-                view = ClipReceiptView(
-                    kind="inbox_link",
-                    title=str(res.get("title") or raw_url),
-                    url=str(res.get("url") or raw_url),
-                    note=note,
-                    clip_id=clip_id,
-                    detail="📥 公众号/受限页面无法自动解析，已放入电脑「待办」收件箱" + ("（附言已保留）" if note else ""),
-                )
-                self._send_clip_receipt(plugin, msg.peer_id, view, reply_to=msg.message_id)
+                continue
+            status_tip = "已自动取回正文" if res.get("status") == "captured" else "待电脑伴读取回原文"
+            note_tip = "，附言已保留" if note else ""
+            view = ClipReceiptView(
+                kind="inbox_link",
+                title=str(res.get("title") or raw_url),
+                url=str(res.get("url") or raw_url),
+                note=note,
+                clip_id=str(res.get("clip_id") or ""),
+                detail=f"📥 已存入电脑收件箱（{status_tip}{note_tip}）：{res.get('title') or raw_url}",
+            )
+            self._send_clip_receipt(plugin, msg.peer_id, view, reply_to=msg.message_id)
+        skipped = urls[5:]
+        if skipped:
+            lines = [f"单条消息最多处理 5 条链接，以下 {len(skipped)} 条未处理，请另发消息投喂："]
+            lines.extend(f"- {u}" for u in skipped)
+            plugin.send_text(msg.peer_id, "\n".join(lines), reply_to=msg.message_id)
 
     def handle_message(self, msg: InboundMessage) -> None:
         plugin = self.hub.get_plugin(msg.channel_id)
@@ -1026,7 +1070,10 @@ class ChannelEngine:
             )
             return
 
-        if not msg.text.strip() and not msg.urls:
+        if msg.msg_type == "file":
+            if not msg.file_key:
+                return
+        elif not msg.text.strip() and not msg.urls:
             return
 
         self.hub.submit(self._process_message_safe, plugin, msg, cfg)
@@ -1227,13 +1274,10 @@ class ChannelEngine:
                     self._toggle_typing(plugin, msg.peer_id, False)
                 return
 
-        # 未开启内置大模型时：纯文本对话不进入收件箱，仅提示支持直接发网页链接或指令
+        # 未开启内置大模型时：纯文本不进收件箱，直接做 0-Token 本地公开库检索（严守 P01，不查私有资料）
         if not llm_on:
-            plugin.send_text(
-                msg.peer_id,
-                "当前未开启内置大模型问答，直接发送网页链接即可投喂采集，或发「帮助」查看可用指令。",
-                reply_to=msg.message_id,
-            )
+            reply = self._local_public_search_reply(msg.text, supports_files=getattr(plugin, "download_file", None) is not None)
+            self._send_text_split(plugin, msg.peer_id, reply, reply_to=msg.message_id)
             return
 
         # 自然语言配置调度兜底（受 enable_builtin_llm 门控）
@@ -1359,10 +1403,22 @@ class ChannelEngine:
             if act.action == "undo_clip":
                 clip_id = str(payload.get("clip_id") or "")
                 cand_id = str(payload.get("candidate_id") or "")
-                removed = False
                 if clip_id:
+                    item = self.store.get_mobile_inbox_item(clip_id)
+                    if item is None:
+                        return ActionResult("warning", "该条目不存在或已撤回")
+                    st = str(item.get("status") or "")
+                    if st not in ("pending", "captured"):
+                        if st == "dismissed":
+                            return ActionResult("info", "该条目已在电脑端丢弃，无需撤回")
+                        return ActionResult(
+                            "warning",
+                            "该条目已在电脑端入库，请前往电脑端「发现」或「智库」管理，不再从手机撤回",
+                        )
                     removed = self.store.delete_mobile_inbox_item(clip_id)
-                elif cand_id:
+                    return ActionResult("info" if removed else "warning", "已撤回该条手机投喂" if removed else "该条目不存在或已撤回")
+                removed = False
+                if cand_id:
                     with self.state.workspace.connection(write=True) as db:
                         cur = db.execute(
                             "DELETE FROM feed_candidates WHERE id=? AND source_id=?",

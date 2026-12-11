@@ -209,12 +209,8 @@ def render_signal(view: SignalCardView) -> dict[str, Any]:
 
     if view.core_claim:
         md_lines.append(f"**核心结论**：{_clip(view.core_claim, 360)}")
-    if view.summary and view.summary != view.core_claim:
+    elif view.summary:
         md_lines.append(f"> {_clip(view.summary, 360)}")
-    if view.metrics:
-        md_lines.append(f"**关键数据**：{' ｜ '.join(view.metrics[:4])}")
-    if view.core_result:
-        md_lines.append(f"**实证结果**：{_clip(view.core_result, 240)}")
     if view.why_you:
         md_lines.append(f"**推给你原因**：{_clip(view.why_you, 200)}")
     if view.matched_probes:
@@ -503,7 +499,7 @@ def render_help(view: HelpView) -> dict[str, Any]:
     lines = [
         "**高频动作（0-Token 直达）**：",
         "- `今日简报` / `信息流` / `仅未审` — 浏览并筛选高价值信号",
-        "- **直接发链接** — 开放网页与公开 PDF 自动入采集队列；公众号/受限页自动入电脑「待办」收件箱",
+        "- **直接发链接或文件** — 网页、公开 PDF、公众号与文档附件均 0 Token 存入电脑「待办」收件箱（文件默认仅留本地）",
         "- `待审` / `收件箱` — 查看待决策事项（P01 脱敏）",
         "- `体检` / `查看模型` / `切换模型` / `重启电脑`（60秒确认）— 零 Token 远程运维",
     ]
@@ -515,7 +511,7 @@ def render_help(view: HelpView) -> dict[str, Any]:
             ]
         )
     else:
-        lines.append("- **直接发纯文本 / 转发文字** — 零前缀直接收入电脑「待办」收件箱")
+        lines.append("- **直接发关键词** — 0 Token 检索本地公开库（开启内置大模型后可自由问答）")
     text = "\n".join(lines)
     btns = [
         _btn_callback("今日简报", {"action": "cmd", "cmd": "today"}, btn_type="primary_filled"),

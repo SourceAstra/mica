@@ -269,3 +269,89 @@ def test_real_kernel_extracts_article(tmp_path: Path, monkeypatch: pytest.Monkey
         "def step(batch):\n    return [run(x) for x in batch]",
         "Across three production traces the tail latency dropped by a third while throughput stayed flat.",
     ])
+
+
+def test_win32_port_file_permission_error_is_tolerated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Windows 写入 DevToolsActivePort 瞬间触发共享锁 PermissionError 时应重试而非直接失败。"""
+    port_file = tmp_path / "DevToolsActivePort"
+    port_file.write_text("9222\n/devtools/browser/abc\n", encoding="ascii")
+    calls = {"n": 0}
+    real_read_text = Path.read_text
+
+    def flaky_read(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == port_file:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read)
+    assert web_capture._read_port_file(port_file) == ""
+    assert "9222" in web_capture._read_port_file(port_file)
+
+
+def test_win32_headless_new_falls_back_to_legacy_headless_and_next_kernel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """主内核不支持 --headless=new 时自动回退 --headless；主内核全部失败时切到下一个已安装内核并隔离 profile。"""
+    edge = tmp_path / "msedge.exe"
+    chrome = tmp_path / "chrome.exe"
+    edge.write_text("", encoding="utf-8")
+    chrome.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(web_capture, "_find_kernels", lambda: [str(edge), str(chrome)])
+    monkeypatch.setattr(web_capture, "PROFILE_DIR", tmp_path / "profiles")
+
+    attempts: list[tuple[str, str, str]] = []
+
+    def fake_launch_once(
+        self: web_capture._Browser, kernel: str, profile: Path, *, head: bool, url: str, headless_flag: str = "--headless=new"
+    ) -> tuple[int | None, str]:
+        attempts.append((Path(kernel).name, profile.name, headless_flag))
+        if Path(kernel).name == "msedge.exe":
+            return 1, "unknown flag --headless=new" if headless_flag == "--headless=new" else "policy blocked"
+        self.cdp = object()  # type: ignore[assignment]
+        return None, ""
+
+    monkeypatch.setattr(web_capture._Browser, "_launch_once", fake_launch_once)
+    browser = web_capture._Browser("headless")
+    browser.launch(head=True)
+    assert attempts == [
+        ("msedge.exe", "headless", "--headless=new"),
+        ("msedge.exe", "headless", "--headless"),
+        ("chrome.exe", "headless-chrome", "--headless=new"),
+    ]
+    assert browser.cdp is not None
+
+
+def test_win32_orphan_cleanup_is_scoped_and_graceful(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Windows 残留进程清理仅匹配本 profile 与 --remote-debugging-port=0，且 PowerShell 失败时不阻塞启动。"""
+    monkeypatch.setattr(web_capture.sys, "platform", "win32")
+    monkeypatch.setattr(web_capture.shutil, "which", lambda name: "C:\\Windows\\powershell.exe" if name == "powershell" else None)
+    seen_cmd: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> Any:
+        seen_cmd.append(cmd)
+        raise OSError("powershell blocked by policy")
+
+    monkeypatch.setattr(web_capture.subprocess, "run", fake_run)
+    prof = tmp_path / "headless"
+    web_capture._stop_orphaned_browser(prof)  # 不应抛异常
+    assert len(seen_cmd) == 1
+    assert "--remote-debugging-port=0" in seen_cmd[0][-1]
+    assert str(prof) in seen_cmd[0][-1]
+
+
+def test_all_kernels_failed_prompts_browser_upgrade(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """所有浏览器内核均启动失败时，向用户展示升级 Edge/Chrome 的友好提示，不暴露生硬报错。"""
+    edge = tmp_path / "msedge.exe"
+    edge.write_text("", encoding="utf-8")
+    monkeypatch.setattr(web_capture, "_find_kernels", lambda: [str(edge)])
+    monkeypatch.setattr(web_capture, "PROFILE_DIR", tmp_path / "profiles")
+    monkeypatch.setattr(web_capture._Browser, "_launch_once", lambda *a, **kw: (1, "unsupported version"))
+    browser = web_capture._Browser("headless")
+    with pytest.raises(WorkspaceError) as exc:
+        browser.launch(head=True)
+    msg = web_capture.friendly(exc.value)
+    assert "升级到最新版本" in msg and "Edge" in msg and "Chrome" in msg
+    assert "unsupported version" not in msg

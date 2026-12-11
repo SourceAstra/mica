@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from mica.knowledge.cover_extract import save_candidate_cover
 from mica.knowledge.discovery_papers import arxiv_id, paper_state
 from mica.knowledge.discovery_preferences import assess_candidate, evaluate_sleep_evidence, evidence_ranking_direction, prepare_ranking_scopes
 from mica.knowledge.domain_policy import policy_for
@@ -149,10 +150,17 @@ def _clean_metrics(
     return out[:3]
 
 
+_TITLE_SITE_SUFFIX_RE = re.compile(r"\s+(?:—|–|\||::|-)\s+[^—–|]{2,80}$")
+
+
 def _title_tokens(text: str) -> set[str]:
     from mica.knowledge.discovery import TITLE_TOKEN_RE
 
-    return set(TITLE_TOKEN_RE.findall((text or "").lower()))
+    raw = (text or "").strip()
+    stripped = _TITLE_SITE_SUFFIX_RE.sub("", raw).strip()
+    if len(stripped) >= 6:
+        raw = stripped
+    return set(TITLE_TOKEN_RE.findall(raw.lower()))
 
 
 def _jaccard(a: set[str], b: set[str]) -> float:
@@ -400,6 +408,7 @@ class BriefingService:
             )
         )
         now_utc = utc_now()
+        is_historical_day = target_day != self._local_day()
         primary_cutoff = (now_utc - timedelta(hours=config["briefing_window_hours"])).isoformat(timespec="microseconds")
         fallback_cutoff = (now_utc - timedelta(days=config["briefing_fallback_days"])).isoformat(timespec="microseconds")
         feedback_cutoff = (now_utc - timedelta(days=config["briefing_feedback_days"])).isoformat(timespec="microseconds")
@@ -407,6 +416,8 @@ class BriefingService:
         with self.workspace.connection() as db:
             ranking_scopes = prepare_ranking_scopes(_resolve_ranking_examples(db, prof), learning_refs)
             lang = read_output_language(db)["language"]
+            zone = self.discovery._read(db)["value"].get("timezone", "Asia/Shanghai")
+            day_start, day_end = collection_bounds(zone, day=target_day, now=now_utc)
             scanned_sources = db.execute(
                 "SELECT COUNT(*) FROM feed_sources WHERE status='active'"
             ).fetchone()[0]
@@ -416,26 +427,47 @@ class BriefingService:
                    FROM feed_candidates c
                    JOIN feed_sources s ON s.id=c.source_id
                    JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
-                   WHERE f.decision='selected' AND c.seen_at>=? AND s.status<>'paused'
+                   WHERE f.decision='selected' AND c.seen_at>=? AND (?='' OR c.seen_at<?) AND s.status<>'paused'
                    ORDER BY c.seen_at DESC, c.id DESC LIMIT ?"""
-            rows = db.execute(candidate_sql, (primary_cutoff, config["briefing_candidate_limit"])).fetchall()
-            effective_cutoff = primary_cutoff
-            # 优先窗口无精选时回溯已整理线索，漏斗统计同步切到回溯窗口
-            if not rows:
-                effective_cutoff = fallback_cutoff
+            if is_historical_day:
+                effective_cutoff = day_start
+                effective_end = day_end
                 rows = db.execute(
-                    candidate_sql, (fallback_cutoff, config["briefing_fallback_candidate_limit"]),
+                    candidate_sql, (day_start, day_end, day_end, config["briefing_candidate_limit"]),
                 ).fetchall()
+            else:
+                effective_cutoff = primary_cutoff
+                effective_end = ""
+                rows = db.execute(
+                    candidate_sql, (primary_cutoff, "", "", config["briefing_candidate_limit"]),
+                ).fetchall()
+                # 优先窗口无精选时回溯已整理线索，漏斗统计同步切到回溯窗口
+                if not rows:
+                    effective_cutoff = fallback_cutoff
+                    rows = db.execute(
+                        candidate_sql, (fallback_cutoff, "", "", config["briefing_fallback_candidate_limit"]),
+                    ).fetchall()
+
+            dedup_rows = db.execute(
+                """SELECT c.id, c.source_id, c.title AS raw_title, c.url, c.seen_at, s.domain
+                   FROM feed_candidates c
+                   JOIN feed_sources s ON s.id=c.source_id
+                   JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
+                   WHERE f.decision='filtered' AND f.reason LIKE '%高度重复（送模前去重）%'
+                     AND c.seen_at>=? AND (?='' OR c.seen_at<?) AND s.status<>'paused'
+                   ORDER BY c.seen_at DESC LIMIT 200""",
+                (effective_cutoff, effective_end, effective_end),
+            ).fetchall()
 
             raw_candidates = db.execute(
-                "SELECT COUNT(*) FROM feed_candidates WHERE seen_at>=?",
-                (effective_cutoff,),
+                "SELECT COUNT(*) FROM feed_candidates WHERE seen_at>=? AND (?='' OR seen_at<?)",
+                (effective_cutoff, effective_end, effective_end),
             ).fetchone()[0]
             filtered_count = db.execute(
                 f"""SELECT COUNT(*) FROM feed_candidates c
                    JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
-                   WHERE c.seen_at>=? AND {SCREENING_FILTERED_SQL}""",
-                (effective_cutoff,),
+                   WHERE c.seen_at>=? AND (?='' OR c.seen_at<?) AND {SCREENING_FILTERED_SQL}""",
+                (effective_cutoff, effective_end, effective_end),
             ).fetchone()[0]
 
             # 加载已有活跃知识页用于本地冲突探测与智库延伸/去重评估
@@ -732,14 +764,37 @@ class BriefingService:
 
         ts = _now()
         built_clusters: list[dict[str, Any]] = []
+        from .discovery import _is_duplicate_title, _title_sig
+
+        dedup_indexed = [
+            (dr, _title_sig(dr["raw_title"]))
+            for dr in dedup_rows
+            if _title_sig(dr["raw_title"]) is not None
+        ]
         for grp in groups:
             members = [member for member in grp["members"] if not member["dismissed"]] or grp["members"]
             primary = max(members, key=lambda m: (m["direction_fit"].weight, m["depth"], len(m["metrics"]), len(m["excerpt"]), m["relevance"]))
             members = [primary, *(member for member in members if member is not primary)]
+            p_sig = _title_sig(primary.get("title") or "")
+            existing_cids = {m["candidate_id"] for m in members}
+            existing_urls = {m["url"] for m in members}
+            attached_dups: list[dict[str, Any]] = []
+            if p_sig is not None and dedup_indexed:
+                for dr, d_sig in dedup_indexed:
+                    if dr["domain"] != primary["domain"] or dr["id"] in existing_cids or dr["url"] in existing_urls:
+                        continue
+                    if _is_duplicate_title(*d_sig, *p_sig, 0.78):
+                        attached_dups.append({
+                            "candidate_id": dr["id"],
+                            "source_id": dr["source_id"],
+                            "url": dr["url"],
+                        })
+                        existing_cids.add(dr["id"])
+                        existing_urls.add(dr["url"])
             fit = primary["direction_fit"]
             confirmed_direction_id = fit.confirmed_direction_id
             domain = primary["domain"]
-            unique_sources = {m["source_id"] for m in members}
+            unique_sources = {m["source_id"] for m in members} | {d["source_id"] for d in attached_dups}
             avg_snr = sum(
                 float((health_map.get(sid) or {}).get("snr_pct") or 65)
                 for sid in unique_sources
@@ -974,6 +1029,7 @@ class BriefingService:
                     "kept_item_id": kept_item_id,
                     "dismissed": int(primary["dismissed"]),
                     "members": members,
+                    "extra_members": attached_dups,
                     "created_at": prev["created_at"] if prev else ts,
                     "updated_at": ts,
                 }
@@ -1100,7 +1156,7 @@ class BriefingService:
                     ),
                 )
                 db.execute("DELETE FROM signal_cluster_members WHERE cluster_id=?", (c["id"],))
-                for idx, m in enumerate(c["members"]):
+                for idx, m in enumerate([*c["members"], *c.get("extra_members", [])]):
                     db.execute(
                         "INSERT OR IGNORE INTO signal_cluster_members(cluster_id,candidate_id,is_primary) VALUES (?,?,?)",
                         (c["id"], m["candidate_id"], 1 if idx == 0 else 0),
@@ -1230,7 +1286,8 @@ class BriefingService:
         member_rows = db.execute(
             f"""SELECT m.cluster_id, m.is_primary, c.id AS candidate_id, c.source_id, c.title,
                        c.url, COALESCE(c.publication_date,c.published_at) AS published_at,
-                       c.publication_date_source, c.seen_at, c.excerpt, c.feed_content_revision, s.title AS source_title, s.adapter,
+                       c.publication_date_source, c.seen_at, c.excerpt, c.feed_content_revision,
+                       c.cover_hash, c.cover_kind, c.cover_meta, s.title AS source_title, s.adapter,
                        p.source_hash AS paper_hash, p.item_id AS paper_item_id, f.brief_json AS primary_brief_json
                 FROM signal_cluster_members m
                 JOIN feed_candidates c ON c.id=m.candidate_id
@@ -1245,6 +1302,7 @@ class BriefingService:
         primary_material: dict[str, tuple[str | None, int | None]] = {}
         paper_by_cluster: dict[str, dict[str, Any]] = {}
         core_by_cluster: dict[str, dict[str, str]] = {}
+        cover_attempts = 0
         for m in member_rows:
             member = dict(m)
             revision = member.pop("feed_content_revision")
@@ -1257,6 +1315,11 @@ class BriefingService:
                 }
             paper_hash = member.pop("paper_hash")
             paper_item_id = member.pop("paper_item_id")
+            if m["is_primary"] and paper_hash and not member["cover_hash"] and cover_attempts < 6:
+                cover_attempts += 1
+                cover = save_candidate_cover(self.workspace, m["candidate_id"], pdf_hash=paper_hash)
+                if cover[0]:
+                    member["cover_hash"], member["cover_kind"], member["cover_meta"] = cover
             if m["is_primary"] and arxiv_id(m["url"]):
                 paper_by_cluster[m["cluster_id"]] = paper_state(m["candidate_id"], paper_hash, paper_item_id)
             members_by_cluster[m["cluster_id"]].append(member)
@@ -1278,6 +1341,7 @@ class BriefingService:
             evaluation = _cluster_evaluation(candidate_id, revision, eval_map.get(key_by_cluster[r["id"]]))
             bd = json.loads(r["score_breakdown_json"] or "{}") if "score_breakdown_json" in r.keys() else {}
             members = members_by_cluster.get(r["id"], [])
+            primary_m = members[0] if members else None
             latest_seen_at = max((m["seen_at"] for m in members if m.get("seen_at")), default="") or r["created_at"]
             try:
                 latest_seen_day = datetime.fromisoformat(latest_seen_at).astimezone(zone_info).date().isoformat()
@@ -1313,6 +1377,9 @@ class BriefingService:
                     "conflict_summary": r["conflict_summary"],
                     "kept_item_id": r["kept_item_id"],
                     "kept_topics": kept_topics.get(r["kept_item_id"] or "", []),
+                    "cover_hash": (primary_m or {}).get("cover_hash") or "",
+                    "cover_kind": (primary_m or {}).get("cover_kind") or "",
+                    "cover_meta": (primary_m or {}).get("cover_meta") or "",
                     "paper": paper_by_cluster.get(r["id"]),
                     "user_verdict": evaluation.get("verdict") if evaluation else None,
                     "evaluation": evaluation,
@@ -1354,7 +1421,7 @@ class BriefingService:
 
         with self.workspace.connection() as db:
             zone = self.discovery._read(db)["value"].get("timezone", "Asia/Shanghai")
-            today_start, today_end = collection_bounds(zone, date_range="today", now=utc_now())
+            today_start, today_end = collection_bounds(zone, day=target_day, now=utc_now())
             review_service = self.discovery.sleep_review
             learning = review_service.overview(db) if review_service else None
             pending_sources = len(self.discovery.pending_recommendations(db))

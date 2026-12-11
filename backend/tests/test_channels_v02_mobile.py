@@ -335,13 +335,20 @@ class MobileV02Tests(unittest.TestCase):
         self.assertEqual(r2["clip_id"], r1["clip_id"])
         clips = [x for x in self.inbox.list_items(show_all=True)["items"] if x["category"] == "mobile_clip"]
         self.assertEqual(len(clips), 1)
-        self.assertIn("448G 光互连分析", clips[0]["content"])
-        self.assertIn("周末细读", clips[0]["content"])
+        self.assertIn("448G 光互连分析", clips[0]["note"])
+        self.assertIn("周末细读", clips[0]["note"])
+        self.assertFalse(clips[0]["is_private"])
+        self.assertEqual(clips[0]["mobile_status"], "pending")
 
     def test_open_web_url_ingests_into_virtual_source(self) -> None:
-        fake_page = SimpleNamespace(title="DeepSeek MLA Note", text="Detailed engineering breakdown " * 15)
+        url = "https://example.org/blog/mla"
+        real_page = web_capture.Page(
+            text="Detailed engineering breakdown of MLA attention caching. " * 8,
+            html="<html><head><title>DeepSeek MLA Note</title></head><body><article>MLA</article></body></html>",
+            url=url, opened_url=url, resolved_url=url,
+        )
         with patch("mica.channels.ingest.public_url", side_effect=lambda u: u), patch(
-            "mica.channels.ingest.web_capture.capture", return_value=fake_page
+            "mica.channels.ingest.web_capture.capture", return_value=real_page
         ):
             res = ingest_mobile_url(
                 self.app, self.hub.store,
@@ -349,12 +356,12 @@ class MobileV02Tests(unittest.TestCase):
                 note="值得入库",
                 channel_id="feishu",
             )
-        self.assertEqual(res["track"], "feed")
-        with self.workspace.connection() as db:
-            row = db.execute("SELECT * FROM feed_candidates WHERE id=?", (res["candidate_id"],)).fetchone()
-        self.assertIsNotNone(row)
-        self.assertEqual(row["source_id"], MOBILE_SUBMIT_SOURCE_ID)
-        self.assertIn("[手机附言] 值得入库", row["excerpt"])
+        self.assertEqual((res["track"], res["status"], res["title"]), ("inbox", "captured", "DeepSeek MLA Note"))
+        item = self.hub.store.get_mobile_inbox_item(res["clip_id"])
+        self.assertIsNotNone(item)
+        self.assertTrue(item["original_hash"])
+        self.assertEqual(item["note"], "值得入库")
+        self.assertIn("Detailed engineering breakdown", item["content"])
 
     def test_open_web_short_body_and_captcha_fallback_to_track_c(self) -> None:
         short_page = SimpleNamespace(title="Stub", text="too short")
@@ -373,8 +380,14 @@ class MobileV02Tests(unittest.TestCase):
         self.assertEqual(r_cap["fail_reason"], "captcha_required")
 
     def test_pdf_track_b_success_and_download_failure_fallback(self) -> None:
+        seen_urls: list[str] = []
+
+        def _fake_pdf_get(url: str, *a: Any, **kw: Any) -> tuple[bytes, str]:
+            seen_urls.append(url)
+            return b"%PDF-1.4\n%test\n%%EOF", url
+
         with patch("mica.channels.ingest.public_url", side_effect=lambda u: u), patch(
-            "mica.channels.ingest.DiscoveryPapers.download", return_value={"downloaded": True}
+            "mica.channels.ingest._https_get", side_effect=_fake_pdf_get
         ):
             ok = ingest_mobile_url(
                 self.app, self.hub.store,
@@ -382,35 +395,44 @@ class MobileV02Tests(unittest.TestCase):
                 title_hint="Optical Interconnect Scaling",
                 channel_id="feishu",
             )
-        self.assertEqual(ok["track"], "pdf")
+        self.assertEqual(seen_urls, ["https://arxiv.org/pdf/2501.00001.pdf"])
+        self.assertEqual((ok["track"], ok["status"]), ("inbox", "captured"))
         self.assertTrue(ok["has_pdf"])
-        self.assertTrue(ok["candidate_id"])
+        self.assertTrue(self.hub.store.get_mobile_inbox_item(ok["clip_id"])["original_hash"])
 
         with patch("mica.channels.ingest.public_url", side_effect=lambda u: u), patch(
-            "mica.channels.ingest.DiscoveryPapers.download", side_effect=RuntimeError("403 forbidden")
+            "mica.channels.ingest._https_get", side_effect=RuntimeError("403 forbidden")
         ):
             fail = ingest_mobile_url(
                 self.app, self.hub.store,
                 raw_url="https://arxiv.org/abs/2501.99999",
                 channel_id="feishu",
             )
-        self.assertEqual(fail["track"], "inbox")
-        self.assertEqual(fail["fail_reason"], "access_denied")
+        self.assertEqual((fail["track"], fail["status"], fail["fail_reason"]), ("inbox", "pending", "access_denied"))
 
     def test_multi_url_message_routes_all_three_tracks(self) -> None:
         cfg = self.hub.store.get_public_config(FEISHU_MANIFEST)
-        fake_page = SimpleNamespace(title="Open Blog", text="Long enough technical article content. " * 10)
+        open_url = "https://example.org/blog/open"
+        real_page = web_capture.Page(
+            text="Long enough technical article content. " * 10,
+            html="<html><head><title>Open Blog</title></head><body>body</body></html>",
+            url=open_url, opened_url=open_url, resolved_url=open_url,
+        )
         msg = InboundMessage(
             channel_id="feishu", event_id="e-multi", peer_id=PEER, chat_type="dm", message_id="om_multi",
             text="三篇：https://arxiv.org/abs/2501.11111 https://mp.weixin.qq.com/s/wx123 https://example.org/blog/open",
         )
         with patch("mica.channels.ingest.public_url", side_effect=lambda u: u), patch(
-            "mica.channels.ingest.web_capture.capture", return_value=fake_page
-        ), patch("mica.channels.ingest.DiscoveryPapers.download", return_value={"downloaded": True}):
+            "mica.channels.ingest.web_capture.capture", return_value=real_page
+        ), patch("mica.channels.ingest._https_get", return_value=(b"%PDF-1.4\n%%EOF", "https://arxiv.org/pdf/2501.11111.pdf")):
             self.hub.engine._dispatch_message(self.plugin, msg, cfg)
 
-        kinds = [v.kind for k, v, _ in self.plugin.sent if k == "clip"]
-        self.assertEqual(kinds, ["pdf", "inbox_link", "feed"])
+        clips = [x for x in self.inbox.list_items(show_all=True)["items"] if x["category"] == "mobile_clip"]
+        self.assertEqual(len(clips), 3)
+        by_url = {c["url"]: c["mobile_status"] for c in clips}
+        self.assertEqual(by_url["https://arxiv.org/pdf/2501.11111.pdf"], "captured")
+        self.assertEqual(by_url["https://mp.weixin.qq.com/s/wx123"], "pending")
+        self.assertEqual(by_url[open_url], "captured")
 
     # ------------------------------------------------------------------
     # 4. 纯文本 0-Token 直收与撤销边界保护
@@ -628,53 +650,33 @@ class MobileV02Tests(unittest.TestCase):
             channel_id="feishu",
         )
         link_id = link_res["clip_id"]
-        text_item = self.hub.store.add_mobile_inbox_text(content="纯文本备忘：周会讨论 CPO 功耗", channel_id="feishu")
-        text_id = text_item["id"]
-
         client = self._make_api_client()
 
-        # GET /inbox?all=1 含两条 mobile_clip
         r_list = client.get("/api/v1/inbox?all=1")
         self.assertEqual(r_list.status_code, 200)
         clips = [x for x in r_list.json()["items"] if x["category"] == "mobile_clip"]
-        self.assertEqual(len(clips), 1)  # 仅展示明确网页链接，不展示纯文本随手记
+        self.assertEqual(len(clips), 1)
+        self.assertEqual(clips[0]["note"], "架构演进笔记")
 
-        # POST /open: 链接 200、纯文本 422、不存在 404
-        with patch("mica.api.inbox.web_capture.open_visible") as mock_open:
-            r_open = client.post(f"/api/v1/inbox/mobile/{link_id}/open")
-            self.assertEqual(r_open.status_code, 200)
-            mock_open.assert_called_once_with("https://mp.weixin.qq.com/s/api_test_1")
-        self.assertEqual(client.post(f"/api/v1/inbox/mobile/{text_id}/open").status_code, 422)
-        self.assertEqual(client.post("/api/v1/inbox/mobile/missing_id/open").status_code, 404)
+        # 不存在的 clip_id 返回 404
+        self.assertEqual(client.post("/api/v1/inbox/mobile/missing_id/accept", json={}).status_code, 404)
+        self.assertEqual(client.post("/api/v1/inbox/mobile/missing_id/dismiss").status_code, 404)
 
-        # POST /retry: 公众号仍降级为 inbox (ok=False)，状态保持 pending
-        r_retry_fail = client.post(f"/api/v1/inbox/mobile/{link_id}/retry")
-        self.assertEqual(r_retry_fail.status_code, 200)
-        self.assertFalse(r_retry_fail.json()["ok"])
-        self.assertEqual(self.hub.store.get_mobile_inbox_item(link_id)["status"], "pending")
+        # POST /accept (is_private=True) -> 仅入本机智库 (local_only)
+        r_priv = client.post(f"/api/v1/inbox/mobile/{link_id}/accept", json={"is_private": True})
+        self.assertEqual(r_priv.status_code, 200)
+        self.assertEqual(r_priv.json()["destination"], "library")
+        self.assertEqual(self.hub.store.get_mobile_inbox_item(link_id)["status"], "imported")
 
-        # POST /retry: 若抓取成功 -> ok=True 且状态更新为 sent_to_feed
-        with patch("mica.api.inbox.ingest_mobile_url", return_value={"track": "feed", "candidate_id": "c_ok"}):
-            r_retry_ok = client.post(f"/api/v1/inbox/mobile/{link_id}/retry")
-        self.assertEqual(r_retry_ok.status_code, 200)
-        self.assertTrue(r_retry_ok.json()["ok"])
-        self.assertEqual(self.hub.store.get_mobile_inbox_item(link_id)["status"], "sent_to_feed")
-
-        # POST /to-note: 纯文本一键转存 user_notes 且状态变 imported
-        r_note = client.post(f"/api/v1/inbox/mobile/{text_id}/to-note")
-        self.assertEqual(r_note.status_code, 200)
-        self.assertTrue(r_note.json()["ok"])
-        self.assertEqual(self.hub.store.get_mobile_inbox_item(text_id)["status"], "imported")
-        with self.workspace.connection() as db:
-            note_row = db.execute("SELECT body FROM user_notes WHERE id=?", (r_note.json()["note"]["id"],)).fetchone()
-        self.assertIsNotNone(note_row)
-        self.assertIn("CPO 功耗", note_row["body"])
-
-        # POST /dismiss: 忽略后从待办消失
-        t2 = self.hub.store.add_mobile_inbox_text(content="临时提醒", channel_id="feishu")["id"]
-        r_dis = client.post(f"/api/v1/inbox/mobile/{t2}/dismiss")
+        # POST /dismiss: 丢弃后从待办消失
+        link2 = ingest_mobile_url(
+            self.app, self.hub.store,
+            raw_url="https://mp.weixin.qq.com/s/api_test_2",
+            channel_id="weixin",
+        )["clip_id"]
+        r_dis = client.post(f"/api/v1/inbox/mobile/{link2}/dismiss")
         self.assertEqual(r_dis.status_code, 200)
-        self.assertEqual(self.hub.store.get_mobile_inbox_item(t2)["status"], "dismissed")
+        self.assertEqual(self.hub.store.get_mobile_inbox_item(link2)["status"], "dismissed")
         remaining = [x for x in client.get("/api/v1/inbox?all=1").json()["items"] if x["category"] == "mobile_clip"]
         self.assertEqual(remaining, [])
 
@@ -758,40 +760,58 @@ class MobileV02Tests(unittest.TestCase):
         app.state.workspace, app.state.inbox, app.state.briefing, app.state.reading_sources = env.workspace, inbox, env.briefing, env.reading_sources
         app.state.channel_hub = SimpleNamespace(store=store)
 
+        # 1. 待取回微信链接（无正文无附言）-> 送入发现精选后显示来源占位，伴读抓回原文后自动回填摘要
         wx = store.upsert_mobile_inbox_link(
-            url="https://mp.weixin.qq.com/s/DKmrH3I_WCJxUnUle5R9_w", raw_url="https://mp.weixin.qq.com/s/DKmrH3I_WCJxUnUle5R9_w",
-            note="看交付体系", channel_id="weixin", fail_reason="wechat_mp_restricted",
+            url="https://mp.weixin.qq.com/s/DKmrH3I_WCJxUnUle5R9_w",
+            raw_url="https://mp.weixin.qq.com/s/DKmrH3I_WCJxUnUle5R9_w",
+            title_hint="AI Coding 交付演进", channel_id="weixin", fail_reason="wechat_mp_restricted",
         )
+        # 2. 已抓正文公开链接 -> 0-Token 首段摘录直入发现精选并绑定原件快照
+        html_hash = env.workspace.write_object(b"<html><body><article>MLA cache</article></body></html>")
+        open_clip = store.upsert_mobile_inbox_link(
+            url="https://example.org/mla", raw_url="https://example.org/mla",
+            title_hint="MLA Engineering", note="看 KV 压缩",
+            content="Multi-head Latent Attention reduces KV cache footprint dramatically across long contexts." * 3,
+            original_hash=html_hash, media_type="text/html", channel_id="feishu", status="captured",
+        )
+        # 3. 丢弃条目
         fs = store.upsert_mobile_inbox_link(
             url="https://mp.weixin.qq.com/s/FeishuArt", raw_url="https://mp.weixin.qq.com/s/FeishuArt",
             channel_id="feishu", fail_reason="wechat_mp_restricted",
         )
+
         with TestClient(app) as client:
             items = {e["target_id"]: e for e in client.get("/api/v1/inbox?all=1").json()["items"] if e["category"] == "mobile_clip"}
-            self.assertEqual((items[wx["id"]]["channel_id"], items[wx["id"]]["mobile_status"], items[fs["id"]]["channel_id"]), ("weixin", "pending", "feishu"))
-            self.assertEqual(client.post(f"/api/v1/inbox/mobile/{wx['id']}/evaluate", json={"verdict": "high_value"}).status_code, 422)
+            self.assertEqual((items[wx["id"]]["channel_id"], items[wx["id"]]["mobile_status"], items[open_clip["id"]]["mobile_status"]), ("weixin", "pending", "captured"))
 
-            with patch("mica.knowledge.reading_sources.web_capture.capture_visible", side_effect=WorkspaceError("窗口已关闭", 409)):
-                self.assertEqual(client.post(f"/api/v1/inbox/mobile/{wx['id']}/capture").status_code, 409)
-
-            page = SimpleNamespace(title="AI Coding的下一关，不是写代码，而是交付", text="AI Coding 进入企业研发核心流程，联调测试审批发布必须协同重构以真正提速交付。" * 2, html="<html><body><article>AI Coding 交付</article></body></html>", url=wx["url"])
-            with patch("mica.knowledge.reading_sources.web_capture.capture_visible", return_value=page):
-                cap = client.post(f"/api/v1/inbox/mobile/{wx['id']}/capture")
-            self.assertEqual((cap.status_code, cap.json()["status"]), (200, "captured"))
-            self.assertIn("[手机附言] 看交付体系", cap.json()["preview"])
-
-            ev = client.post(f"/api/v1/inbox/mobile/{wx['id']}/evaluate", json={"verdict": "high_value"}).json()
-            self.assertTrue(ev["promoted"] and ev["status"] == "imported")
-            with env.workspace.connection() as db:
-                self.assertEqual(db.execute("SELECT decision FROM discovery_screenings WHERE candidate_id=?", (ev["candidate_id"],)).fetchone()["decision"], "selected")
-                self.assertEqual(db.execute("SELECT dismissed FROM signal_clusters WHERE id=?", (ev["cluster_id"],)).fetchone()["dismissed"], 0)
-                self.assertEqual(db.execute("SELECT verdict FROM feedback_records WHERE target_type='signal_cluster' AND target_id=? AND revoked_at IS NULL", (ev["cluster_id"],)).fetchone()["verdict"], "high_value")
-            rs_saved = env.reading_sources.captured_candidate(ev["candidate_id"])
+            # 送入发现精选（已抓正文）
+            acc_open = client.post(f"/api/v1/inbox/mobile/{open_clip['id']}/accept", json={"is_private": False}).json()
+            self.assertEqual((acc_open["destination"], acc_open["status"]), ("discovery", "imported"))
+            rs_saved = env.reading_sources.captured_candidate(acc_open["candidate_id"])
             self.assertIsNotNone(rs_saved)
             self.assertTrue(rs_saved.coverage == "full_text" and rs_saved.has_original)
 
-            irr = client.post(f"/api/v1/inbox/mobile/{fs['id']}/evaluate", json={"verdict": "irrelevant"}).json()
-            self.assertEqual((irr["promoted"], irr["status"]), (False, "dismissed"))
+            # 送入发现精选（待取回微信链接，无正文无附言 -> 直接标明来自微信投喂）
+            acc_wx = client.post(f"/api/v1/inbox/mobile/{wx['id']}/accept", json={"is_private": False}).json()
+            self.assertEqual((acc_wx["destination"], acc_wx["status"]), ("discovery", "imported"))
+            with env.workspace.connection() as db:
+                cl = db.execute("SELECT summary, dismissed FROM signal_clusters WHERE id=?", (acc_wx["cluster_id"],)).fetchone()
+            self.assertEqual(cl["dismissed"], 0)
+            self.assertEqual(cl["summary"], "来自微信投喂（待打开伴读取回原文）")
+
+            # 伴读页取回原文后，自动回填 signal_clusters.summary
+            env.reading_sources.capture(
+                env.reading_sources.candidate(acc_wx["candidate_id"]),
+                "AI Coding 进入企业研发核心流程，联调测试审批发布必须协同重构以真正提速交付。" * 2,
+                force=True,
+            )
+            with env.workspace.connection() as db:
+                cl_after = db.execute("SELECT summary FROM signal_clusters WHERE id=?", (acc_wx["cluster_id"],)).fetchone()
+            self.assertIn("AI Coding 进入企业研发核心流程", cl_after["summary"])
+
+            # 丢弃不入库
+            dis = client.post(f"/api/v1/inbox/mobile/{fs['id']}/dismiss").json()
+            self.assertEqual(dis["status"], "dismissed")
             with env.workspace.connection() as db:
                 self.assertIsNone(db.execute("SELECT 1 FROM feed_candidates WHERE url=?", (fs["url"],)).fetchone())
 
@@ -803,15 +823,27 @@ class MobileV02Tests(unittest.TestCase):
             st = db.execute("SELECT status, next_run_at FROM feed_sources WHERE id=?", (MOBILE_SUBMIT_SOURCE_ID,)).fetchone()
         self.assertEqual((st["status"], st["next_run_at"]), ("collected", None))
 
+        # 走真实 handle_message 入口（text=""，仅带 file_key），验证不再被空文本拦截误吞
         self.plugin.download_file = lambda _mid, _fk: b"# Spec\n\n448G SerDes channel budget 40dB."
-        cfg = self.hub.store.get_public_config(FEISHU_MANIFEST)
-        self.hub.engine._dispatch_message(
-            self.plugin,
-            InboundMessage(channel_id="feishu", event_id="e-file", peer_id=PEER, chat_type="dm",
-                           message_id="om_f1", msg_type="file", file_key="fk_1", file_name="serdes_spec.md"),
-            cfg,
-        )
-        self.assertIn("已直接存入本机智库", self.plugin.sent[-1][1])
+        with patch.object(self.hub, "submit", side_effect=lambda fn, *a, **kw: fn(*a, **kw)):
+            self.hub.engine.handle_message(
+                InboundMessage(
+                    channel_id="feishu", event_id="e-file", peer_id=PEER, chat_type="dm",
+                    message_id="om_f1", msg_type="file", file_key="fk_1", file_name="serdes_spec.md", text="",
+                )
+            )
+        self.assertIn("电脑收件箱", self.plugin.sent[-1][1])
+        clips = [x for x in self.inbox.list_items(show_all=True)["items"] if x["category"] == "mobile_clip"]
+        self.assertEqual(len(clips), 1)
+        self.assertTrue(clips[0]["is_private"])
+        self.assertTrue(clips[0]["restricted"])
+        self.assertEqual(clips[0]["file_name"], "serdes_spec.md")
+
+        # 收件箱确认「仅入本机智库」-> 写入 workspace (local_only)
+        client = self._make_api_client()
+        acc = client.post(f"/api/v1/inbox/mobile/{clips[0]['target_id']}/accept", json={})
+        self.assertEqual(acc.status_code, 200)
+        self.assertEqual(acc.json()["destination"], "library")
         self.assertTrue(any(i["filename"] == "serdes_spec.md" and i["visibility"] == "local_only" for i in self.workspace.list_items(query="", domain="", offset=0)["items"]))
 
 if __name__ == "__main__":

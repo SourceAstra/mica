@@ -580,6 +580,41 @@ async def watch_item(request: Request) -> JSONResponse:
     return JSONResponse({"watch": watch})
 
 
+async def discovery_cover(request: Request) -> Response:
+    """只读返回发现页信号封面图：校验 64 位 hex、feed_candidates 归属与图片魔数，带长期不可变缓存头。"""
+    from mica.knowledge.cover_extract import detect_cover_mime, is_valid_cover_hash
+
+    cover_hash = str(request.path_params.get("cover_hash") or "").strip().lower()
+    if not is_valid_cover_hash(cover_hash):
+        return JSONResponse({"error": "invalid cover hash"}, status_code=400)
+
+    def _load() -> tuple[bytes, str] | None:
+        ws = request.app.state.workspace
+        with ws.connection() as db:
+            hit = db.execute("SELECT 1 FROM feed_candidates WHERE cover_hash=? LIMIT 1", (cover_hash,)).fetchone()
+        if hit is None:
+            return None
+        try:
+            data = ws.read_object(cover_hash)
+        except WorkspaceError:
+            return None
+        mime = detect_cover_mime(data)
+        return (data, mime) if mime else None
+
+    loaded = await run_in_threadpool(_load)
+    if loaded is None:
+        return JSONResponse({"error": "cover not found"}, status_code=404)
+    data, mime = loaded
+    return Response(
+        data,
+        media_type=mime,
+        headers={
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 def source_routes() -> list[Route]:
     prefix = "/api/v1/sources"
     routes = [
@@ -635,6 +670,7 @@ def source_routes() -> list[Route]:
             ),
             Route("/api/v1/watch-targets", watch_targets, methods=["GET", "POST"]),
             Route("/api/v1/watch-targets/{watch_id}", watch_item, methods=["PATCH"]),
+            Route("/api/v1/discovery/covers/{cover_hash}", discovery_cover, methods=["GET"]),
         )
     )
     return routes

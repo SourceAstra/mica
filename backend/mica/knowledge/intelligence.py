@@ -15,7 +15,7 @@ from .discovery_preferences import PROFILE_EXCLUDED_REASON, assess_candidate
 from .domain_policy import domain_key, policy_for
 from . import runlog
 from .output_language import instruction as language_instruction
-from .settings import estimate_text_tokens, pack_units
+from .settings import estimate_text_tokens, input_budget_for, pack_units
 from .source_excerpt import (
     source_ranking_quotes,
     specific_excerpt,
@@ -317,13 +317,18 @@ def _editorial_brief(result: dict[str, Any], material: dict[str, Any], language:
     topic = _field(result.get("topic"), 60)
     supplied_numbers = set(_NUMBER.findall(material["title"] + "\n" + excerpt))
     extra = set(_NUMBER.findall(title + "\n" + summary)) - supplied_numbers
+    rel_conflict = check_text_relations_against_quote(f"{title}\n{summary}", excerpt) == "contradiction"
     language_mode = "model"
-    if extra and (original := _source_brief(material["title"], excerpt, "source", domain=material["domain"])):
-        runlog.log("SCREEN", "BRIEF", "source_fallback", why="number", extra=sorted(extra)[:8],
-                   title_head=title[:60])
+    if (extra or rel_conflict) and (original := _source_brief(material["title"], excerpt, "source", domain=material["domain"])):
+        runlog.log("SCREEN", "BRIEF", "source_fallback", why=("number" if extra else "relation"),
+                   extra=sorted(extra)[:8], title_head=title[:60])
         title, summary = original.title, original.summary
         language, language_mode = original.language, original.language_mode
         extra.clear()
+        rel_conflict = False
+    if rel_conflict:
+        runlog.log("SCREEN", "BRIEF", "✗", why="relation", title_head=title[:60])
+        return None
     if set(_NUMBER.findall(topic)) - supplied_numbers:
         topic = material["domain"]
     if not title or not specific_excerpt(summary, title) or extra:
@@ -350,7 +355,7 @@ def _editorial_brief(result: dict[str, Any], material: dict[str, Any], language:
     metrics: list[str] = []
     for raw_m in raw_metrics if isinstance(raw_metrics, list) else []:
         m = _field(raw_m, 40)
-        if m and not (set(_NUMBER.findall(m)) - supplied_numbers):
+        if m and not (set(_NUMBER.findall(m)) - supplied_numbers) and check_text_relations_against_quote(m, excerpt) != "contradiction":
             metrics.append(m)
         if len(metrics) == 4:
             break
@@ -686,6 +691,31 @@ def _output_budget(screening_cfg: dict[str, Any]) -> int:
         return 8192
 
 
+def _effective_screening_budgets(
+    pool_cfg: dict[str, Any],
+    model_uid: str,
+    max_input_tokens: int,
+    output_budget: int,
+) -> tuple[int, int]:
+    """按实际参与筛选的候选模型声明窗口与输出上限预收紧预算，避免整片被网关 422 拒发。"""
+    models_by_uid = {
+        str(m.get("uid") or ""): m
+        for m in (pool_cfg.get("models") or [])
+        if isinstance(m, dict) and m.get("uid")
+    }
+    target_uids = [model_uid] if model_uid else list((pool_cfg.get("apps") or {}).get("screening") or [])
+    matched = [models_by_uid[u] for u in target_uids if u in models_by_uid]
+    if not matched:
+        return max_input_tokens, output_budget
+    eff_out = output_budget
+    declared_outs = [int(m.get("max_output_tokens") or 0) for m in matched if int(m.get("max_output_tokens") or 0) > 0]
+    declared_wins = [max(256, int(m.get("context_window") or 0) // 2) for m in matched if int(m.get("context_window") or 0) > 0]
+    if declared_outs or declared_wins:
+        eff_out = min(eff_out, *(declared_outs + declared_wins))
+    eff_in = min(input_budget_for(m, max_input_tokens, eff_out) for m in matched)
+    return max(256, eff_in), max(256, eff_out)
+
+
 def _pool_workers(pool_cfg: dict[str, Any], screening_cfg: dict[str, Any], model_uid: str) -> int:
     """筛选池并发数；固定单模型或非池策略时串行。"""
     if model_uid or not (pool_cfg.get("apps") or {}).get("screening") or screening_cfg.get("strategy", "pool") != "pool":
@@ -890,8 +920,10 @@ def preprocess_batch(
     workers = min(_pool_workers(pool_cfg, screening_cfg, model_uid), len(material))
     items = sorted(material.items(), key=lambda kv: (kv[1]["domain"], kv[0]))
     # 固定开销 = 系统提示词 + 逐域口径引语 + 输出语言指令，须与发送前复验计入的内容一致
-    fixed_tokens = estimate_text_tokens(system + _SHARD_LEAD + "\n\n" + language_instruction(language)) + 64
-    output_budget = _output_budget(screening_cfg)
+    fixed_tokens = estimate_text_tokens(system + _SHARD_LEAD + "\n\n" + language_instruction(language)) + 80
+    max_input_tokens, output_budget = _effective_screening_budgets(
+        pool_cfg, model_uid, max_input_tokens, _output_budget(screening_cfg),
+    )
 
     def unit_tokens(unit: tuple[int, dict[str, Any]], cur: list[tuple[int, dict[str, Any]]]) -> int:
         # 同片内每个领域的口径只随系统提示词送一次，新领域入片时才计入口径开销

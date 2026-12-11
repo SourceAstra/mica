@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import ssl
 import socket
 import threading
 import time
@@ -187,6 +188,7 @@ def _https_get(
     allow_url: Callable[[str], bool] | None = None,
     auth_headers: dict[str, str] | None = None,
     auth_params: dict[str, str] | None = None,
+    extra_headers: dict[str, str] | None = None,
     with_media_type: bool = False,
 ) -> tuple[bytes, str] | tuple[bytes, str, str]:
     options = _COLLECTION_OPTIONS.get() or {}
@@ -209,6 +211,7 @@ def _https_get(
         "Accept": accept,
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         "Accept-Encoding": "gzip, identity",
+        **(extra_headers or {}),
         **(auth_headers or {}),
     }
     client = httpx.Client(
@@ -303,8 +306,12 @@ def _https_get(
             except httpx.TimeoutException as exc:
                 raise WorkspaceError("来源读取超时", 422) from exc
             except httpx.HTTPError as exc:
+                if _has_tls_error_cause(exc):
+                    raise WorkspaceError(
+                        f"公开来源 TLS 证书校验或握手失败 ({type(exc).__name__})", 422
+                    ) from exc
                 raise WorkspaceError(
-                    f"公开来源连接或 TLS 读取失败 ({type(exc).__name__})", 422
+                    f"公开来源连接失败 ({type(exc).__name__})", 422
                 ) from exc
     finally:
         _AUTHENTICATED_FEED_REQUEST.reset(auth_log_token)
@@ -453,67 +460,95 @@ def _discover_feed_urls(html_text: str, base_url: str, *, probe_common: bool = T
     return candidates
 
 
+_VOID_HTML_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"})
 _NAV_SKIP_TAGS = frozenset({"script", "style", "noscript", "nav", "header", "footer", "aside"})
+_NAV_SKIP_ROLES = frozenset({"navigation", "banner", "contentinfo", "complementary", "search", "menubar", "menu"})
+_NAV_SKIP_ATTR_RE = re.compile(
+    r"(?:^|[\s_-])(nav|navbar|navigation|sidebar|toc|breadcrumb|breadcrumbs|menu|menubar|footer|header|masthead|toolbar|pagination|pager|skip)(?:$|[\s_-])",
+    re.I,
+)
 _ARTICLE_HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4"})
 _NOISE_PATH_TOKENS = (
-    "/tag/", "/tags/", "/category/", "/categories/", "/author/",
-    "/login", "/register", "/signin", "/about", "/contact", "/search",
-    "/privacy", "/terms", "#", "javascript:", "mailto:",
+    "/tag/", "/tags/", "/category/", "/categories/", "/author/", "/topic/", "/topics/",
+    "/api/", "/genindex", "/py-modindex", "/help", "/faq", "/careers", "/jobs", "/pricing",
+    "/download", "/login", "/register", "/signin", "/about", "/contact", "/search",
+    "/privacy", "/terms", "/index.html", "/numerical", ".rss", ".atom", ".xml",
+    "/feed", "/feeds", "/license", "/copyright", "/contributing", "/changelog", "/sitemap",
+    "/topic/", "/topics/", "/api/", "/pep-0000", "#", "javascript:", "mailto:",
 )
 
 
 class _ArticleListParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.skip_depth = 0
+        self.skip_stack: list[str] = []
         self.article_depth = 0
         self.heading_depth = 0
+        self.td_depth = 0
+        self.li_depth = 0
         self.current_href: str | None = None
         self.current_text: list[str] = []
-        self.current_in_article = False
-        self.current_in_heading = False
-        self.links: list[tuple[str, str, bool]] = []
+        self.current_tier = 3
+        self.links: list[tuple[str, str, int]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
-        if t in _NAV_SKIP_TAGS:
-            self.skip_depth += 1
+        if self.skip_stack:
+            if t == self.skip_stack[-1]:
+                self.skip_stack.append(t)
             return
-        if self.skip_depth > 0:
+        attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
+        if t not in _VOID_HTML_TAGS and (
+            t in _NAV_SKIP_TAGS
+            or attr_map.get("role", "").lower() in _NAV_SKIP_ROLES
+            or _NAV_SKIP_ATTR_RE.search(f"{attr_map.get('class', '')} {attr_map.get('id', '')}")
+        ):
+            self.skip_stack.append(t)
             return
         if t == "article":
             self.article_depth += 1
         elif t in _ARTICLE_HEADING_TAGS:
             self.heading_depth += 1
+        elif t == "td":
+            self.td_depth += 1
+        elif t == "li":
+            self.li_depth += 1
         elif t == "a":
-            attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
             href = attr_map.get("href", "")
             if href:
                 self.current_href = href
                 self.current_text = []
-                self.current_in_article = self.article_depth > 0
-                self.current_in_heading = self.heading_depth > 0
+                if self.article_depth > 0 or self.heading_depth > 0:
+                    self.current_tier = 0
+                elif self.td_depth > 0:
+                    self.current_tier = 1
+                elif self.li_depth > 0:
+                    self.current_tier = 2
+                else:
+                    self.current_tier = 3
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if t in _NAV_SKIP_TAGS and self.skip_depth > 0:
-            self.skip_depth -= 1
-            return
-        if self.skip_depth > 0:
+        if self.skip_stack:
+            if t == self.skip_stack[-1]:
+                self.skip_stack.pop()
             return
         if t == "article" and self.article_depth > 0:
             self.article_depth -= 1
         elif t in _ARTICLE_HEADING_TAGS and self.heading_depth > 0:
             self.heading_depth -= 1
+        elif t == "td" and self.td_depth > 0:
+            self.td_depth -= 1
+        elif t == "li" and self.li_depth > 0:
+            self.li_depth -= 1
         elif t == "a" and self.current_href is not None:
             txt = re.sub(r"\s+", " ", "".join(self.current_text)).strip()
-            priority = self.current_in_article or self.current_in_heading
-            self.links.append((self.current_href, txt, priority))
+            self.links.append((self.current_href, txt, self.current_tier))
             self.current_href = None
             self.current_text = []
 
     def handle_data(self, data: str) -> None:
-        if self.skip_depth == 0 and self.current_href is not None:
+        if not self.skip_stack and self.current_href is not None:
             self.current_text.append(data)
 
 
@@ -535,8 +570,9 @@ def _extract_web_articles(html_text: str, base_url: str) -> list[dict[str, str |
     base_host = (urlsplit(base_url).hostname or "").lower()
     seen_urls: set[str] = {base_url}
     out: list[dict[str, str | None]] = []
-    # 先收高优先级（article / heading 内链接），再收普通正文长链接
-    ordered = sorted(parser.links, key=lambda x: not x[2])
+    # 优先采集结构化正文区域：article/标题(0) > 批量数据表行(1, >=5条时生效) > 列表项(2) > 段落内链(3)
+    td_count = sum(1 for _h, t_txt, tier in parser.links if tier == 1 and _looks_like_article_title(source_text(t_txt, 300)))
+    ordered = sorted(parser.links, key=lambda x: (2 if x[2] == 1 and td_count < 5 else x[2]))
     for raw_href, title, _prio in ordered:
         low_href = raw_href.lower()
         if any(tok in low_href for tok in _NOISE_PATH_TOKENS):
@@ -616,9 +652,11 @@ class PublicFeedAdapter:
         if local(root.tag) not in ("rss", "RDF", "feed"):
             raise WorkspaceError("来源格式不受支持，仅支持 RSS/Atom", 422)
         results = []
+        raw_entry_count = 0
         for entry in root.iter():
             if local(entry.tag) not in ("item", "entry"):
                 continue
+            raw_entry_count += 1
             fields: dict[str, str] = {}
             link = ""
             for child in entry:
@@ -664,7 +702,7 @@ class PublicFeedAdapter:
             if len(results) == MAX_ENTRIES * 10:
                 break
         if not results:
-            if allow_empty:
+            if allow_empty or raw_entry_count == 0:
                 return []
             raise WorkspaceError("feed 未提供可保存的公开 HTTPS 条目（需要标题和链接）", 422)
         return results
@@ -1022,16 +1060,44 @@ class TavilySearchAdapter:
         return out
 
 
+def _iter_exc_chain(exc: BaseException | None) -> list[BaseException]:
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = cur.__cause__ or cur.__context__
+    return chain
+
+
+def _has_tls_error_cause(exc: BaseException | None) -> bool:
+    for err in _iter_exc_chain(exc):
+        if isinstance(err, ssl.SSLError):
+            return True
+        msg = str(err).casefold()
+        if any(k in msg for k in ("certificate_verify_failed", "ssl:", "sslerror", "tls", "证书校验", "证书验证")):
+            return True
+    return False
+
+
 def _classify_collect_outcome(failure: str | None, exc: BaseException | None, entries_count: int) -> str:
-    """将单次采集结果精确归类：ok / zero_results / timeout / rate_limited / syntax_error / error。"""
-    if failure is None:
+    """将单次采集结果精确归类：ok / zero_results / timeout / rate_limited / tls_error / syntax_error / error。"""
+    if failure is None or (entries_count == 0 and exc is None and "未取得" in failure):
         return "zero_results" if entries_count == 0 else "ok"
     low = failure.casefold()
     status = getattr(exc, "status", None) if exc is not None else None
-    if isinstance(exc, TimeoutError) or status in (408, 504) or any(k in low for k in ("超时", "timeout", "timed out")):
+    chain = _iter_exc_chain(exc)
+    if isinstance(exc, TimeoutError) or any(isinstance(e, (TimeoutError, httpx.TimeoutException)) for e in chain) or status in (408, 504) or any(k in low for k in ("超时", "timeout", "timed out")):
         return "timeout"
     if status == 429 or any(k in low for k in ("429", "限流", "rate limit", "too many requests")):
         return "rate_limited"
+    if _has_tls_error_cause(exc) or any(k in low for k in ("tls", "ssl", "certificate", "证书")):
+        return "tls_error"
+    if any(isinstance(e, (httpx.ConnectError, httpx.NetworkError, httpx.ProtocolError, OSError)) for e in chain) or any(k in low for k in ("连接失败", "dns", "connection", "connecterror", "network")):
+        return "error"
+    if "来源返回 http " in low and "http 400" not in low:
+        return "error"
     if status in (400, 422) or any(k in low for k in ("语法", "syntax", "bad request", "invalid query", "400", "解析失败")):
         return "syntax_error"
     return "error"
@@ -1139,6 +1205,11 @@ class SourceStore:
                 ("feed_content_revision", "INTEGER NOT NULL DEFAULT 0"),
                 ("publication_date", "TEXT"),
                 ("publication_date_source", "TEXT"),
+                ("title_origin", "TEXT NOT NULL DEFAULT ''"),
+                ("cover_hash", "TEXT NOT NULL DEFAULT ''"),
+                ("cover_kind", "TEXT NOT NULL DEFAULT ''"),
+                ("cover_meta", "TEXT NOT NULL DEFAULT ''"),
+                ("cover_checked_at", "TEXT"),
             ):
                 if name not in candidate_cols:
                     db.execute(f"ALTER TABLE feed_candidates ADD COLUMN {name} {definition}")

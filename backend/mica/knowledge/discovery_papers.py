@@ -10,7 +10,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from . import runlog
-from .sources import _https_get
+from .sources import _https_get, public_url
 from .workspace import MAX_SOURCE_BYTES, WorkspaceError, WorkspaceStore
 
 _ARXIV_HOSTS = ("arxiv.org", "www.arxiv.org", "export.arxiv.org")
@@ -34,6 +34,14 @@ def arxiv_id(url: str) -> str | None:
     identifier = match[1]
     archive, separator, number = identifier.partition("/")
     return f"{archive.split('.')[0]}/{number}" if separator else identifier
+
+
+
+def _is_public_url(url: str) -> bool:
+    try:
+        return bool(public_url(url))
+    except WorkspaceError:
+        return False
 
 
 def has_pdf_attachment(url: str) -> bool:
@@ -130,6 +138,8 @@ class DiscoveryPapers:
                     "INSERT INTO paper_downloads(candidate_id,source_hash) VALUES (?,?)",
                     (candidate_id, digest),
                 )
+        from .cover_extract import save_candidate_cover
+        save_candidate_cover(self.workspace, candidate_id, pdf_bytes=data)
         return paper_state(candidate_id, digest, row["item_id"])
 
     def read_download(self, candidate_id: str) -> DownloadedPaper:
@@ -138,11 +148,14 @@ class DiscoveryPapers:
         if not row["source_hash"]:
             raise WorkspaceError("请先下载论文 PDF", 409)
         arxiv = arxiv_id(row["url"])
+        title_stem = re.sub(r'[\\/:*?"<>|\s]+', "_", (row["title"] or "").strip()).strip("._")[:80]
+        filename = (f"arxiv-{arxiv.replace('/', '-')}.pdf" if arxiv
+                    else f"{title_stem}.pdf" if (not _is_public_url(row["url"]) and title_stem) else "original.pdf")
         return DownloadedPaper(
             candidate_id=candidate_id,
             source_hash=row["source_hash"],
             item_id=row["item_id"],
-            filename=f"arxiv-{arxiv.replace('/', '-')}.pdf" if arxiv else "original.pdf",
+            filename=filename,
             title=row["title"],
             domain=row["domain"],
             origin_url=row["url"],
@@ -164,6 +177,7 @@ class DiscoveryPapers:
             if on_imported is not None:
                 on_imported(db, item)
 
+        is_public = _is_public_url(paper.origin_url)
         with self.workspace.object_maintenance(exclusive=False):
             item = self.workspace.import_item(
                 filename=paper.filename,
@@ -172,9 +186,9 @@ class DiscoveryPapers:
                 media_type="application/pdf",
                 data=paper.data,
                 text=text,
-                origin="external_readonly",
-                origin_url=paper.origin_url,
-                visibility="public_source",
+                origin="external_readonly" if is_public else "user_provided",
+                origin_url=paper.origin_url if is_public else None,
+                visibility="public_source" if is_public else "local_only",
                 topics=topics,
                 on_imported=link_item,
             )

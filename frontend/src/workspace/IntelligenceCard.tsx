@@ -11,7 +11,7 @@ import type { EvaluateResponse } from "./EvaluationBadge";
 import { LearningEvidence } from "./LearningEvidence";
 import { ReadingClaimSummary, TechnicalReadingAction } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
-import { adapterLabels, discoveryDate, formatPublishedDate, publicationDateLabel } from "./discoveryDisplay";
+import { adapterLabels, discoveryDate, formatPublishedDate, publicationDateLabel, isPlaceholderTitle } from "./discoveryDisplay";
 import { libraryLocation, libraryTopicLabel, libraryTopicsTitle } from "./routes";
 import type { DiscoveryCandidate, UnifiedFeedbackVerdict } from "./types";
 
@@ -82,6 +82,10 @@ export function IntelligenceCard({
   const [evalState, setEvalState] = useState(entry.evaluation ?? null);
   const [readingClaim, setReadingClaim] = useState(entry.reading_claim ?? null);
   useEffect(() => setReadingClaim(entry.reading_claim ?? null), [entry.reading_claim]);
+  const [cardTitle, setCardTitle] = useState(title);
+  useEffect(() => setCardTitle(title), [title]);
+  const [excerpt, setExcerpt] = useState(entry.excerpt);
+  useEffect(() => setExcerpt(entry.excerpt), [entry.excerpt]);
   const [verdict, setVerdict] = useState(entry.user_verdict ?? null);
   const [fbBusy, setFbBusy] = useState(false);
   const [localError, setLocalError] = useState("");
@@ -135,7 +139,7 @@ export function IntelligenceCard({
       className={`v5-signal intelligence-article stage-${stage}${isMutedFeedback ? " is-muted-feedback" : ""}${isHighValue ? " is-high-value" : ""}`}
     >
       <header className="v5-signal-head">
-        <h2 lang={language}>{title}</h2>
+        <h2 lang={language}>{cardTitle}</h2>
         <div className="v5-signal-score-wrap">
           {stage === "unprocessed" && (
             <span className="stage-badge pending">
@@ -201,8 +205,8 @@ export function IntelligenceCard({
 
       {stage === "unprocessed" && !readingClaim?.text && (
         <>
-          {entry.excerpt ? (
-            <p className="v5-signal-body">{entry.excerpt}</p>
+          {excerpt ? (
+            <p className="v5-signal-body">{excerpt}</p>
           ) : (
             <p className="workspace-note">
               {substage === "needs_excerpt"
@@ -214,7 +218,15 @@ export function IntelligenceCard({
       )}
 
       {(readingClaim?.text || (stage === "passed" && brief)) && (
-        <ReadingClaimSummary claim={readingClaim} fallback={brief?.core_claim || brief?.summary || ""} result={brief?.core_result} language={language} />
+        <ReadingClaimSummary
+          claim={readingClaim}
+          fallback={
+            brief?.core_claim
+            || (brief?.summary && !brief.summary.endsWith("（待打开伴读取回原文）") ? brief.summary : excerpt || brief?.summary || "")
+          }
+          result={brief?.core_result}
+          language={language}
+        />
       )}
       {stage === "passed" && whyYou && (
         <div className="v5-signal-insights">
@@ -228,8 +240,8 @@ export function IntelligenceCard({
             <strong>过滤依据</strong>
             <span>{entry.reason || "未达到当前关注标准或规则阈值"}</span>
           </div>
-          {entry.excerpt && !readingClaim?.text && (
-            <p className="v5-signal-body">{entry.excerpt}</p>
+          {excerpt && !readingClaim?.text && (
+            <p className="v5-signal-body">{excerpt}</p>
           )}
         </>
       )}
@@ -267,6 +279,12 @@ export function IntelligenceCard({
             targetId={entry.id}
             onEvaluated={handleEvaluated}
             onClaimChanged={setReadingClaim}
+            onSummaryChanged={(nextSummary, nextTitle) => {
+              if (nextSummary) setExcerpt(nextSummary);
+              if (nextTitle && !isPlaceholderTitle(nextTitle)) {
+                setCardTitle(nextTitle);
+              }
+            }}
             onKept={onReadingKept}
           />
           {entry.paper ? (

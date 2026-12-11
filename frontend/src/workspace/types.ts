@@ -816,8 +816,13 @@ export type InboxEntry = {
   route_hint: string;
   target_id: string;
   created_at: string;
-  mobile_kind?: "link" | "text";
+  mobile_kind?: "link" | "file";
   mobile_status?: "pending" | "captured" | string;
+  is_private?: boolean;
+  restricted?: boolean;
+  file_name?: string;
+  media_type?: string;
+  note?: string;
   captured_char_count?: number;
   url?: string;
   content?: string;
@@ -1129,6 +1134,7 @@ export type ScoreBreakdown = {
 export type ReadingCardClaim = {
   id: string;
   text: string;
+  title?: string;
   markdown?: string;
   coverage: "short" | "excerpt" | "sampled" | "full_text" | "unknown" | "external";
   report_key: string | null;
@@ -1165,6 +1171,9 @@ export type SignalCluster = {
   conflict_summary: string;
   kept_item_id: string | null;
   kept_topics?: string[];
+  cover_hash?: string;
+  cover_kind?: "web_image" | "pdf_figure" | "pdf_page1" | "";
+  cover_meta?: string;
   paper?: DiscoveryPaper | null;
   evaluation?: EvaluationSummary | null;
   user_verdict:

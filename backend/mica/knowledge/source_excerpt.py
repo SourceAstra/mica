@@ -467,7 +467,16 @@ def _clean_target_core(text: str) -> str:
 
 def _target_matches_rel(n_base: str, rel_target: str) -> bool:
     nb, rt = _clean_target_core(n_base), _clean_target_core(rel_target)
-    return len(nb) >= 2 and len(rt) >= 2 and (nb == rt or nb in rt or rt in nb)
+    if len(nb) < 2 or len(rt) < 2:
+        return False
+    if nb == rt or nb in rt or rt in nb:
+        return True
+    if re.search(r"[\u4e00-\u9fff]", nb) or re.search(r"[\u4e00-\u9fff]", rt):
+        nb_en = [t for t in re.findall(r"[a-z][a-z0-9._-]{1,}", nb) if t not in _METRIC_STOPWORDS]
+        rt_en = [t for t in re.findall(r"[a-z][a-z0-9._-]{1,}", rt) if t not in _METRIC_STOPWORDS]
+        if nb_en and rt_en and all(_token_in_ctx(t, rt) for t in nb_en):
+            return True
+    return False
 
 
 def _token_in_ctx(token: str, ctx_low: str) -> bool:
@@ -654,6 +663,23 @@ def check_text_relations_against_quote(text: str, quote: str) -> str:
         mt = {i for i, qr in enumerate(quote_rels) if _clean_target_core(str(qr["target"])) in t_low}
         if mv and mt and not (mv & mt):
             return "contradiction"
+    # 1b. 显式对照基线实体接地校验（覆盖 BLEU 等非 %/x 指标，防凭空替换/编造未出现基线）
+    if not text_rels:
+        _generic_base_words = frozenset({
+            "baseline", "baselines", "existing", "previous", "previously", "reported", "best",
+            "prior", "other", "state", "art", "sota", "model", "models", "method", "methods",
+            "system", "systems", "result", "results", "ensemble", "ensembles", "literature",
+            "current", "standard", "traditional", "conventional", "published", "strong", "single",
+        })
+        q_low = n_quote.casefold()
+        for _, _, raw_t in _match_all_comparison_targets(n_text):
+            t_head = re.split(r"\s+(?:by|on|in|for|with|at|of)\b|[，,。；;]", _clean_target_core(raw_t), maxsplit=1)[0]
+            t_ids = [
+                tok for tok in re.findall(r"[a-z][a-z0-9_-]{1,}", t_head)
+                if tok not in _METRIC_STOPWORDS and tok not in _generic_base_words
+            ]
+            if t_ids and not all(_token_in_ctx(tok, q_low) for tok in t_ids):
+                return "contradiction"
 
     # 2. 数值—指标—方向—量词（最高/平均/中位数）绑定校验
     t_vcs, q_vcs = _extract_value_clauses(n_text), _extract_value_clauses(n_quote)
@@ -682,6 +708,131 @@ def check_text_relations_against_quote(text: str, quote: str) -> str:
                 for qc in matched_qcs
             ):
                 return "contradiction"
+
+    # 3. 通用数值—实体/任务条件子句归属校验（防跨句互换数值或张冠李戴任务条件，覆盖无单位纯数值与 BLEU 等指标）
+    _sent_split = re.compile(r"\.(?!\d)|[。!！?？;；\n]+")
+    _clause_split = re.compile(r"\.(?!\d)|[;。；\n/／、|]+|,\s+(?=(?:and|while|whereas|but|for|on)\b)|\s+and\s+(?=[a-z0-9])|，", re.I)
+    _q_clause_split = re.compile(r"\.(?!\d)|[;。；\n/／、|]+|,\s+(?=(?:and|while|whereas|but|for|on)\b)|\s+and\s+(?=\d)|，", re.I)
+    _num_re = re.compile(r"(?<![a-z0-9])\d+(?:,\d{3})*(?:\.\d+)?(?![a-z0-9])", re.I)
+    _bilingual_hints = (
+        ("英德", "german"), ("德英", "german"), ("德语", "german"), ("德文", "german"),
+        ("英法", "french"), ("法英", "french"), ("法语", "french"), ("法文", "french"),
+        ("中英", "chinese"), ("英中", "chinese"), ("中文", "chinese"), ("汉语", "chinese"),
+        ("日英", "japanese"), ("英日", "japanese"), ("日语", "japanese"), ("日文", "japanese"),
+    )
+    _lang_code_hints = (
+        (re.compile(r"\b(?:en[-–—→>]de|de[-–—→>]en)\b", re.I), "german"),
+        (re.compile(r"\b(?:en[-–—→>]fr|fr[-–—→>]en)\b", re.I), "french"),
+        (re.compile(r"\b(?:en[-–—→>]zh|zh[-–—→>]en)\b", re.I), "chinese"),
+        (re.compile(r"\b(?:en[-–—→>]ja|ja[-–—→>]en)\b", re.I), "japanese"),
+    )
+
+    def _sig_nums(s: str) -> set[str]:
+        out_n: set[str] = set()
+        for m in _num_re.finditer(s):
+            raw = m.group().replace(",", "")
+            try:
+                val = float(raw)
+            except ValueError:
+                continue
+            if "." not in raw and (val < 10 or 1900 <= val <= 2099):
+                continue
+            out_n.add(raw)
+        return out_n
+
+    _generic_clause_words = frozenset({
+        "use", "uses", "used", "using", "achieve", "achieves", "achieved", "score", "scores", "scored",
+        "model", "models", "method", "methods", "system", "systems", "result", "results",
+        "value", "values", "data", "dataset", "datasets", "task", "tasks", "number", "total",
+        "about", "around", "into", "over", "under", "than", "with", "from", "that", "this",
+        "our", "its", "their", "new", "best", "also", "more", "after", "before", "during",
+        "while", "where", "when", "both", "each", "same", "other", "first", "second", "well",
+        "high", "higher", "low", "lower", "large", "small", "big", "single", "outperforms",
+        "outperform", "establishes", "establish", "establishing", "reaches", "reach",
+        "attains", "attain", "obtains", "obtain", "reports", "report", "reported", "shows",
+        "show", "improves", "improve", "beats", "beat", "trained", "training", "previously",
+        "including", "fraction", "costs", "literature", "days", "hours", "state", "art",
+    })
+    _anaphora_self_ref = re.compile(
+        r"\b(?:our|this|the\s+proposed|the\s+same)\s+(?:model|method|system|approach|architecture|framework|network)\b",
+        re.I,
+    )
+    _subject_near_noun = re.compile(
+        r"(?:([a-z][a-z0-9_-]{2,})\s+){1,3}(?:model|method|system|approach|architecture|framework|network)\b"
+        r"|\b(?:model|method|system|approach|architecture|framework|network)\s*\(([a-z][a-z0-9_-]{2,})",
+        re.I,
+    )
+
+    _glued_suffixes = frozenset({
+        "s", "es", "ed", "ing", "to", "of", "in", "on", "for", "by", "and", "or", "vs", "from", "with",
+    })
+
+    def _ent_in_scope(tok: str, scope: set[str]) -> bool:
+        if tok in scope:
+            return True
+        if len(tok) < 4:
+            return False
+        return any(
+            (q.startswith(tok) and q[len(tok):] in _glued_suffixes)
+            or (len(q) >= 4 and tok.startswith(q) and tok[len(q):] in _glued_suffixes)
+            for q in scope
+        )
+
+    def _clause_entities(s: str) -> set[str]:
+        # 归一 PDF 软连字符与各类 Unicode 破折号，避免断行粘连（如 Englishto-German）干扰实体匹配。
+        low = re.sub(r"[\u2010-\u2015\u2212]", "-", s.replace("\u00ad", "")).casefold()
+        toks = {
+            t for t in re.findall(r"[a-z]{3,}", low)
+            if t not in _METRIC_STOPWORDS and t not in _generic_clause_words and not _COMPARISON_PREDICATE.fullmatch(t)
+        }
+        for zh_k, en_v in _bilingual_hints:
+            if zh_k in s:
+                toks.add(en_v)
+        for pat, en_v in _lang_code_hints:
+            if pat.search(low):
+                toks.add(en_v)
+        return toks
+
+    t_nums, q_nums = _sig_nums(n_text), _sig_nums(n_quote)
+    shared_nums = t_nums & q_nums
+    if shared_nums:
+        q_sents = [s.strip() for s in _sent_split.split(n_quote) if s.strip()]
+        if len(q_sents) < 2 and "respectively" in n_quote.casefold():
+            q_units = []
+        else:
+            q_units = q_sents if len(q_sents) >= 2 else [c.strip() for c in _q_clause_split.split(n_quote) if c.strip()]
+        t_clauses = [c.strip() for c in _clause_split.split(n_text) if c.strip()]
+        if len(q_units) >= 2:
+            sent_ents = [_clause_entities(s) for s in q_units]
+            sent_nums = [_sig_nums(s) for s in q_units]
+            q_all_ents = set().union(*sent_ents)
+            num_t_clauses = [tc for tc in t_clauses if _sig_nums(tc) & shared_nums]
+            shared_subj_ents = (
+                set.intersection(*(_clause_entities(tc) for tc in num_t_clauses))
+                if len(num_t_clauses) >= 2 else set()
+            )
+            for num in shared_nums:
+                q_scope_ents: set[str] = set()
+                for idx_s, s_nums in enumerate(sent_nums):
+                    if num in s_nums:
+                        q_scope_ents |= sent_ents[idx_s]
+                        if idx_s > 0:
+                            if not sent_nums[idx_s - 1]:
+                                q_scope_ents |= sent_ents[idx_s - 1]
+                            if _anaphora_self_ref.search(q_units[idx_s]):
+                                # 回指代称（如 Our model）可能与主体词相隔多句：无数值背景句可继承全词，有数值句仅继承主体名词修饰词
+                                for prev_i in range(idx_s):
+                                    if not sent_nums[prev_i]:
+                                        q_scope_ents |= sent_ents[prev_i]
+                                    else:
+                                        for sm in _subject_near_noun.finditer(q_units[prev_i]):
+                                            q_scope_ents |= _clause_entities(sm.group(0))
+                for tc in num_t_clauses:
+                    if num not in _sig_nums(tc):
+                        continue
+                    tc_ents = (_clause_entities(tc) - shared_subj_ents) & q_all_ents
+                    if any(not _ent_in_scope(tok, q_scope_ents) for tok in tc_ents):
+                        return "contradiction"
     return "unverifiable_cross_lang" if unverifiable else "ok"
 
 

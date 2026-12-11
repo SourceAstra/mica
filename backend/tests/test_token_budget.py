@@ -227,3 +227,40 @@ def test_tuning_keeps_single_batch_when_backup_is_not_smaller(tmp_path: Path):
         max_output_tokens=2048, est_out_per_unit=100, stage_label="测试",
     )
     assert sent == [[u["id"] for u in units]] and failed == []
+
+
+def test_estimate_payload_tokens_avoids_nested_json_double_escape_inflation():
+    from mica.knowledge.settings import estimate_text_tokens
+
+    nested = json.dumps([{"title": f"Item \"{i}\"", "desc": "a" * 20} for i in range(40)], ensure_ascii=False)
+    est = estimate_payload_tokens({"messages": [{"content": "系统提示"}, {"role": "user", "content": nested}]})
+    direct = 64 + estimate_text_tokens("系统提示") + 8 + estimate_text_tokens(nested) + 8
+    assert est == direct
+
+
+def test_screening_tightens_budgets_to_declared_model_window_and_output():
+    rec = _Recorder({"max_output_tokens": 16000, "max_input_tokens": 64000})
+    rec.pool["models"] = [{"uid": "fixture", "context_window": 12000, "max_output_tokens": 4096}]
+    _screen(rec, 12, cjk_chars=300)
+    # 4096 输出预算下每片最多 (4096-64)//1500 = 2 条，输入预算收紧为 12000 - 4096 = 7904
+    assert max(rec.shards) <= 2
+    assert all(b == 7904 for b in rec.budgets if b > 0)
+
+
+def test_fit_candidate_passes_effective_output_to_two_arg_prepare(tmp_path: Path):
+    os.environ["MICA_DATA_DIR"] = str(tmp_path)
+    app = create_app()
+    with TestClient(app):
+        settings = app.state.settings
+        seen: list[tuple[int, int]] = []
+
+        def prepare_2(eff_in: int, eff_out: int) -> tuple[list[dict[str, str]], Any]:
+            seen.append((eff_in, eff_out))
+            return [{"role": "user", "content": "ok"}], {"in": eff_in, "out": eff_out}
+
+        _, ctx, _, _ = settings._fit_candidate(
+            _candidate(context_window=8192, request_max_tokens=2048),
+            "k", system="系统", messages=[], requested_input=16_000, prepare_messages=prepare_2,
+        )
+        assert seen == [(6144, 2048)]
+        assert ctx == {"in": 6144, "out": 2048}

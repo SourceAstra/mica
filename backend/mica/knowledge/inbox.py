@@ -196,52 +196,58 @@ class InboxService:
                         }
                     )
 
-            # 6. 手机待整理条目（封闭链接兜底 + 关闭内置模型时的零前缀纯文本）
+            # 6. 手机待整理条目（网页链接 + 文件附件统一进收件箱）
             if not high_only and "mobile_inbox_items" in tables:
                 channel_names = {"feishu": "飞书", "weixin": "微信"}
                 reason_labels = {
-                    "wechat_mp_restricted": "微信公众号页面需本机浏览器验证",
-                    "captcha_required": "目标站点触发人机验证",
-                    "timeout": "自动抓取超时",
-                    "access_denied": "目标站点拒绝自动访问",
-                    "plain_text_capture": "手机端无前缀纯文本直收",
+                    "wechat_mp_restricted": "公众号页面，送发现后在伴读打开取回正文",
+                    "captcha_required": "目标站点需验证，送发现后在伴读打开取回",
+                    "timeout": "自动预抓超时，送发现后在伴读打开取回",
+                    "access_denied": "目标站点拒绝自动访问，送发现后在伴读取回",
                 }
                 for r in db.execute(
-                    "SELECT * FROM mobile_inbox_items WHERE kind='link' AND status IN ('pending', 'captured') ORDER BY updated_at DESC LIMIT 50"
+                    "SELECT * FROM mobile_inbox_items WHERE kind IN ('link', 'file') AND status IN ('pending', 'captured') ORDER BY updated_at DESC LIMIT 50"
                 ).fetchall():
                     kind = str(r["kind"] or "link")
-                    ch_name = channel_names.get(str(r["channel_id"] or ""), str(r["channel_id"] or "手机"))
-                    reason_text = reason_labels.get(str(r["fail_reason"] or ""), "需在电脑端处理")
-                    is_text = kind == "text"
+                    is_file = kind == "file"
+                    is_private = bool(r["is_private"]) if "is_private" in r.keys() else is_file
+                    ch_name = channel_names.get(str(r["channel_id"] or ""), "其他来源")
                     m_status = str(r["status"] or "pending")
-                    is_captured = (not is_text) and m_status == "captured"
+                    is_captured = m_status == "captured"
                     raw_content = str(r["content"] or "")
-                    title_raw = str(r["title_hint"] or "").strip() or (
-                        str(r["content"] or "").strip()[:50] if is_text else str(r["url"] or "")
+                    note_text = str(r["note"] or "") if "note" in r.keys() else ""
+                    file_name = str(r["file_name"] or "") if "file_name" in r.keys() else ""
+                    media_type = str(r["media_type"] or "") if "media_type" in r.keys() else ""
+                    title_raw = str(r["title_hint"] or "").strip() or file_name or str(r["url"] or "")
+                    reason_text = (
+                        "文件附件（默认私密，仅留本地）"
+                        if is_file
+                        else ("已自动预抓正文与原件" if is_captured else reason_labels.get(str(r["fail_reason"] or ""), "待打开伴读取回原文"))
                     )
                     entries.append(
                         {
                             "item_ref": f"mobile_clip:{r['id']}",
                             "category": "mobile_clip",
-                            "title": f"{'手机随手记' if is_text else ('待评价原文' if is_captured else '手机待补抓链接')}：{title_raw[:90]}",
+                            "title": title_raw[:90],
                             "risk": "low",
                             "impact_score": RISK_WEIGHT["low"] * 1.15,
-                            "what_to_decide": (
-                                "确认是否转存为 Mica 笔记，或直接忽略清理。"
-                                if is_text
-                                else "用本机浏览器打开完成验证取回正文，或重试抓取 / 忽略。"
-                            ),
+                            "what_to_decide": "勾选私密则仅入本机智库，否则直接送入发现精选或丢弃。",
                             "why_you": f"来自{ch_name}（{reason_text}）。",
-                            "consequence_if_ignored": "仅保留在待办列表中，不会自动写入资料库或触发网络抓取。",
+                            "consequence_if_ignored": "仅暂存在收件箱，不入智库也不进入发现页。",
                             "default_action_and_deadline": "无自动动作，按需清理。",
                             "route_hint": "inbox",
                             "target_id": str(r["id"]),
                             "created_at": str(r["updated_at"] or r["created_at"] or now),
                             "mobile_kind": kind,
                             "mobile_status": m_status,
+                            "is_private": is_private,
+                            "restricted": is_private,
+                            "file_name": file_name,
+                            "media_type": media_type,
+                            "note": note_text,
                             "url": str(r["raw_url"] or r["url"] or ""),
-                            "content": raw_content[:260] if is_captured else raw_content,
-                            "captured_char_count": len(raw_content) if is_captured else 0,
+                            "content": raw_content[:260],
+                            "captured_char_count": len(raw_content),
                             "channel_id": str(r["channel_id"] or ""),
                             "fail_reason": str(r["fail_reason"] or ""),
                         }

@@ -367,7 +367,10 @@ export function DiscoveryFocus({
                                   ? "数据更新"
                                   : "新证据"}
                           </StatusPill>
-                          <small>{f.target_title} · {f.source}</small>
+                          <small>
+                            {f.target_title} · {f.source}
+                            {f.published_at ? ` · 发布 ${f.published_at.slice(0, 10)}` : ""}
+                          </small>
                           {f.key_params && <small>参数：{f.key_params}</small>}
                         </div>
                         <a href={f.url} target="_blank" rel="noreferrer">

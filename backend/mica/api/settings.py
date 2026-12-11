@@ -43,15 +43,17 @@ ABOUT_META = {
 
 # 关于页「更新说明」：与 CHANGELOG.md 的当期小节保持一致（发新版本时同步改这两处）。
 RELEASE_NOTES = {
-    "version": "0.1.8",
-    "date": "2026-12-10",
+    "version": "0.1.9",
+    "date": "2026-12-11",
     "sections": [
         {
             "title": "更新内容",
             "items": [
-                "**手机连接 v0.2**：新增「内置大模型能力」开关——关闭后公众号文章、链接与纯文本 0 Token 直进收件箱；伴读已有结果直接返回；飞书/微信卡片更精简，公开 PDF 支持双向直传",
-                "**筛选长跑更稳**：大批萃取不再中途误停；每片条数随输出预算自动放宽（不再固定上限），发送前复验防超预算",
-                "**18 项修复一轮**：筛选去重保留不同版本不再误合并，科学计数法与数字修饰不再误判基线；「取回正文」拒绝错版网页、放行官方重定向；工坊定稿配图防误删、导入冲突即时提示；IM 预览支持链接与表格",
+                "**收件箱极简收口**：手机投喂的待整理条目一键三选——送入发现精选、仅入本机智库、丢弃",
+                "**发现页封面**：信号自动提取网页/PDF 封面图（压缩归一化入库，接口带长期不可变缓存）",
+                "**论证接地更严**：伴读与睡梦的对照基线、数值归属逐字核验，编造基线、跨句张冠李戴一律拦截",
+                "**5 项修复**：飞书文件消息不再静默丢失；>5 条链接回执列明跳过项；关闭内置模型时纯文本走 0-Token 本地公开库检索；调优模式切换后自动重算；采集错误按 TLS/连接/语法三分归因",
+                "**检查更新升级**：更新提示带版本亮点、双仓链接与发布日期；筛选按参与模型声明的窗口与输出上限预收紧预算，避免整片被网关拒发",
             ],
         },
     ],
@@ -68,6 +70,30 @@ _UPDATE_TTL_SECONDS = 3600.0
 def _version_tuple(text: str) -> tuple[int, ...]:
     match = re.fullmatch(r"[vV]?(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})", text)
     return tuple(map(int, match.groups())) if match else ()
+
+
+def _extract_release_highlights(raw: object, *, limit: int = 5) -> list[str]:
+    """从 release body 或 notes 列表中提取最多 limit 条简洁更新亮点。"""
+    if isinstance(raw, list):
+        return [str(x).strip()[:160] for x in raw if str(x).strip()][:limit]
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    out: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or s.startswith("<!--"):
+            continue
+        if re.match(r"^[-*•]\s+", s):
+            s = re.sub(r"^[-*•]\s+", "", s).strip()
+        elif out:
+            continue
+        s = re.sub(r"\*\*(.+?)\*\*", r"\1", s)
+        if s:
+            out.append(s[:160])
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _check_github_release() -> dict[str, object]:
@@ -90,6 +116,10 @@ def _check_github_release() -> dict[str, object]:
                     "latest": latest,
                     "has_update": True,
                     "release_url": GITEE_RELEASES_PAGE,
+                    "gitee_url": GITEE_RELEASES_PAGE,
+                    "github_url": RELEASES_PAGE,
+                    "published_at": str(data.get("date") or data.get("published_at") or "").strip()[:10],
+                    "highlights": _extract_release_highlights(data.get("highlights") or data.get("notes") or data.get("summary")),
                     "source": "gitee",
                 }
             err_gitee = f"镜像版本 {tag} 未发现更新" if version else "镜像清单版本无效"
@@ -106,7 +136,8 @@ def _check_github_release() -> dict[str, object]:
                 "state": "unavailable",
                 "reason": f"GitHub 返回 {resp.status_code}（Gitee：{err_gitee}）",
             }
-        tag = str(resp.json().get("tag_name") or "").strip()
+        rel = resp.json()
+        tag = str(rel.get("tag_name") or "").strip()
         if not _version_tuple(tag):
             return {"state": "unavailable", "reason": f"GitHub 发行版本无效（Gitee：{err_gitee}）"}
     except Exception as exc:  # 网络超时/代理失败：如实报告两条链路的失败原因
@@ -122,6 +153,10 @@ def _check_github_release() -> dict[str, object]:
         "latest": latest,
         "has_update": has_update,
         "release_url": RELEASES_PAGE,
+        "gitee_url": GITEE_RELEASES_PAGE,
+        "github_url": RELEASES_PAGE,
+        "published_at": str(rel.get("published_at") or "").strip()[:10],
+        "highlights": _extract_release_highlights(rel.get("body")),
         "source": "github",
     }
 
