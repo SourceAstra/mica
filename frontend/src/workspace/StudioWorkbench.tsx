@@ -62,7 +62,7 @@ import { StudioActions } from "./StudioActions";
 import { StudioPptPreview } from "./StudioPptPreview";
 import type { PresentationStatus } from "./StudioPptPreview";
 import { VersionCompareView } from "./VersionCompareView";
-import { Empty, FullscreenButton, LocalBadge, Modal, StatusPill, useFullscreen, withLocalConfirm } from "./ui";
+import { Empty, FullscreenButton, LocalBadge, Modal, StatusPill, WorkspaceDetail, useFullscreen, withLocalConfirm } from "./ui";
 
 type CanvasView =
   | "read"
@@ -181,7 +181,14 @@ export function StudioWorkbench({
   const [record, setRecord] = useState<Output>(output);
   const [title, setTitle] = useState(output.title);
   const [body, setBody] = useState("");
-  const [dirty, setDirty] = useState(false);
+  const [draftReady, setDraftReady] = useState(false);
+  const [dirty, setDraftDirty] = useState(false);
+  const draftEdit = useRef({ dirty: false, version: 0 });
+  const bundleRequest = useRef(0);
+  const setDirty = useCallback((value: boolean) => {
+    draftEdit.current = { dirty: value, version: draftEdit.current.version + 1 };
+    setDraftDirty(value);
+  }, []);
   const [savedAt, setSavedAt] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -395,13 +402,28 @@ export function StudioWorkbench({
   }, []);
 
   const loadOutputBundle = useCallback(async () => {
+    const request = ++bundleRequest.current;
+    const draftVersion = draftEdit.current.version;
     setError("");
     try {
+      const draft = api<{ output: Output; body: string; bound_references?: OutputReference[] }>(
+        `/outputs/${encodeURIComponent(outputId)}`,
+      ).then((doc) => {
+        const boundRefs = doc.bound_references ?? doc.output.references ?? [];
+        if (request === bundleRequest.current) {
+          if (!draftEdit.current.dirty && draftEdit.current.version === draftVersion) {
+            setRecord(doc.output);
+            setTitle(doc.output.title);
+            setBody(doc.body);
+          }
+          setBoundRefs(boundRefs);
+          setDraftReady(true);
+        }
+        return { output: doc.output, boundRefs };
+      });
       const [doc, revRes, relRes, figRes, chatRes, auditRes, poolRes, briefRes, deepRes, varRes] =
         await Promise.all([
-          api<{ output: Output; body: string; bound_references?: OutputReference[] }>(
-            `/outputs/${encodeURIComponent(outputId)}`,
-          ),
+          draft,
           api<{ revisions: RevisionRow[] }>(
             `/outputs/${encodeURIComponent(outputId)}/revisions`,
           ),
@@ -422,12 +444,7 @@ export function StudioWorkbench({
           api<{ findings: DeepIntelFinding[] }>(`/deep-intel?target_type=output&target_id=${encodeURIComponent(outputId)}`).catch(() => ({ findings: [] })),
           api<{ variants: ChannelVariant[] }>("/studio/variants").catch(() => ({ variants: [] })),
         ]);
-      setRecord(doc.output);
-      setTitle(doc.output.title);
-      setBody(doc.body);
-      setDirty(false);
-      const nextBoundRefs = doc.bound_references ?? doc.output.references ?? [];
-      setBoundRefs(nextBoundRefs);
+      if (request !== bundleRequest.current) return null;
       if (briefRes.brief) setBrief(briefRes.brief);
       if (briefRes.brief?.doc_types?.length) {
         setDocTypes(briefRes.brief.doc_types);
@@ -456,11 +473,11 @@ export function StudioWorkbench({
       return {
         output: doc.output,
         brief: briefRes.brief,
-        boundRefs: nextBoundRefs,
+        boundRefs: doc.boundRefs,
         modelUid: chosenModel,
       };
     } catch (e) {
-      setError(message(e));
+      if (request === bundleRequest.current) setError(message(e));
       return null;
     }
   }, [outputId, selectedModelUid]);
@@ -641,15 +658,15 @@ export function StudioWorkbench({
         if (pipelineOp.current === op) pipelineOp.current = null;
       }
     },
-    [loadOutputBundle, outputId, runAuditAndFinalizePipeline, updated],
+    [loadOutputBundle, outputId, runAuditAndFinalizePipeline, setDirty, updated],
   );
 
-  useEffect(() => {
-    setAnchorEndLine(null);
-    setSelectedExcerpt("");
+  const loadInitialOutput = () => {
+    const draftVersion = draftEdit.current.version;
     void loadOutputBundle().then((loaded) => {
       if (
         loaded &&
+        draftEdit.current.version === draftVersion &&
         (loaded.output.author_mode || "manual") === "ai" &&
         loaded.output.ai_draft_state === "pending" &&
         aiAutoStartedRef.current !== loaded.output.id
@@ -662,7 +679,14 @@ export function StudioWorkbench({
         );
       }
     });
+  };
+
+  useEffect(() => {
+    setAnchorEndLine(null);
+    setSelectedExcerpt("");
+    loadInitialOutput();
     return () => {
+      bundleRequest.current += 1;
       // 离开工坊时连服务端一起停：在途的撰稿/审计不再烧 Token。
       stopAiOperation(pipelineOp.current);
     };
@@ -834,11 +858,12 @@ export function StudioWorkbench({
   }, [dirty, onDirtyChange, outputId]);
 
   const saveDraft = useCallback(async (): Promise<boolean> => {
-    if (!title.trim() || busy) return false;
+    if (!draftReady || !title.trim() || busy) return false;
     if (new TextEncoder().encode(body).byteLength > 2 * 1024 * 1024) {
       setError("正文超过 2 MiB，请精简后保存");
       return false;
     }
+    const draftVersion = draftEdit.current.version;
     setBusy(true);
     setError("");
     try {
@@ -854,11 +879,14 @@ export function StudioWorkbench({
         },
       );
       setRecord(d.output);
-      setTitle(d.output.title);
-      setBody(d.body);
-      setDirty(false);
+      const editedDuringSave = draftEdit.current.version !== draftVersion;
+      if (!editedDuringSave) {
+        setTitle(d.output.title);
+        setBody(d.body);
+        setDirty(false);
+      }
       setSavedAt(new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
-      setNotice("草稿已保存为新版本。");
+      setNotice(editedDuringSave ? "已保存提交时的版本，后续修改待保存。" : "草稿已保存为新版本。");
       const revRes = await api<{ revisions: RevisionRow[] }>(
         `/outputs/${encodeURIComponent(outputId)}/revisions`,
       );
@@ -876,11 +904,11 @@ export function StudioWorkbench({
     } finally {
       setBusy(false);
     }
-  }, [body, busy, outputId, record.id, record.revision_id, title, updated]);
+  }, [body, busy, draftReady, outputId, record.id, record.revision_id, setDirty, title, updated]);
 
   // 人工模式切入 AI 撰稿前先保存未落盘正文为历史版本，直接复用原流式生成流水线。
   const startAiDraft = async () => {
-    if (dirty && title.trim() && !(await saveDraft())) return;
+    if (dirty && (!title.trim() || !(await saveDraft()) || draftEdit.current.dirty)) return;
     void runAiStreamingPipeline(brief, boundRefs, selectedModelUid);
   };
 
@@ -925,7 +953,7 @@ export function StudioWorkbench({
         setDirty(true);
       }
     },
-    [body, canvasView],
+    [body, canvasView, setDirty],
   );
 
   const insertFiguresAtLine = useCallback(
@@ -939,7 +967,7 @@ export function StudioWorkbench({
       setDirty(true);
       setNotice(tip || `已插入配图 ${figs[0].name}（记得点击右上角保存生成新版本）`);
     },
-    [body],
+    [body, setDirty],
   );
 
 
@@ -993,7 +1021,7 @@ export function StudioWorkbench({
 
   useEffect(() => {
     const onDocPaste = async (e: globalThis.ClipboardEvent) => {
-      if (!active) return;
+      if (!active || !draftReady) return;
       if (mobilePane === "dock" && dockMode !== "figures" && window.innerWidth <= 780) return;
       const activeEl = document.activeElement as HTMLElement | null;
       if (
@@ -1034,6 +1062,7 @@ export function StudioWorkbench({
     body,
     canvasView,
     dockMode,
+    draftReady,
     insertFiguresAtLine,
     mobilePane,
     uploadFigureFile,
@@ -1464,6 +1493,19 @@ export function StudioWorkbench({
   const dismiss = () => {
     if (!busy && !isAiBusy) close();
   };
+
+  if (!draftReady) {
+    return (
+      <WorkspaceDetail title="创作台" backHref="#outputs" backLabel="返回产出">
+        {error ? (
+          <>
+            <p className="workspace-error" role="alert">{error}</p>
+            <button type="button" className="workspace-btn" onClick={loadInitialOutput}>重试</button>
+          </>
+        ) : <p role="status">正在读取文稿…</p>}
+      </WorkspaceDetail>
+    );
+  }
 
   return (
     <section className={fullscreen ? "studio-page workspace-fullscreen" : "studio-page"} aria-label="创作台工作区">

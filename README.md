@@ -12,8 +12,7 @@
   <a href="#为什么不用-rss--obsidian--chatgpt">痛点对比</a> ·
   <a href="#四大核心能力把输入变成你的核心资产">四大能力</a> ·
   <a href="#3-步本地跑起来">3 步跑起来</a> ·
-  <a href="#接入-cursor--claudemcp">MCP 接入</a> ·
-  <a href="#演示视频">演示视频</a>
+  <a href="#接入-cursor--claudemcp">MCP 接入</a>
 </p>
 
 <h3 align="center">脉格（Mica）—— 装在你电脑上的个人 AI 智库</h3>
@@ -31,21 +30,9 @@
 `RSS 订阅降噪` · `AI 资讯筛选` · `论文阅读` · `技术文档伴读精读` · `个人知识库` · `知识管理` · `本地优先` · `自托管` · `MCP 接入` · `手机推送` · `一键创作输出`
 
 <p align="center">
-  <img src="docs/screenshots/mica-hero-15s.gif" alt="Mica 15 秒无声实机演示：今日简报 → 认知画像 → 伴读 → 创作工坊" width="100%" />
+  <img src="docs/screenshots/mica-hero-zh.gif" alt="脉格（Mica）全链路实机速览：主动降噪 → 双栏伴读 → 智库沉淀 → 睡梦增益 → 手机相连" width="100%" />
   <br />
-  <sub>▲ <b>15 秒无声实机速览</b> · 完整 60 秒有声演示见下方「<a href="#演示视频">演示视频</a>」</sub>
-</p>
-
----
-
-## 演示视频
-
-<p align="center">
-  <a href="https://cdn.jsdelivr.net/gh/SourceAstra/mica@master/docs/screenshots/mica-promo-zh-web.mp4">
-    <img src="docs/screenshots/promo-zh-poster.jpg" alt="▶ 播放：Mica 实机演示" width="880" />
-  </a>
-  <br />
-  <sub>▶ <b>点击海报播放</b> · 实机演示（有声） · <a href="https://cdn.jsdelivr.net/gh/SourceAstra/mica@master/docs/screenshots/mica-promo-zh-web.mp4">下载 mp4</a></sub>
+  <sub>▲ <b>全链路实机速览</b> · 阅读有反馈 · 睡梦有增益 · 越用越好用 · 手机电脑无缝相连</sub>
 </p>
 
 ---

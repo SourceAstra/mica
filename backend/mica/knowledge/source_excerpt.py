@@ -151,6 +151,11 @@ _LATEX_TIMES = re.compile(r"\$?\s*\\(?:times|cdot)\s*\$?")
 _LATEX_UNIT = re.compile(r"\\(?:text|mathrm|operatorname|mathit|mathbf)\s*\{\s*([x×%])\s*\}", re.I)
 _LATEX_INLINE_NUM = re.compile(r"\$\s*([0-9][^$]{0,32}?)\s*\$")
 _NUM_RANGE_DASH = re.compile(r"(?<=[\d%x×])\s*(?:--|[–—−])\s*(?=\d)")
+_THOUSANDS_GROUPS = re.compile(r"(?<!\d)(?<!\d[.,])[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?(?!\d|[.,]\d)")
+
+
+def normalize_grouped_numbers(text: str) -> str:
+    return _THOUSANDS_GROUPS.sub(lambda match: match[0].replace(",", ""), text)
 
 
 def _normalize_for_match(quote: str) -> str:
@@ -757,6 +762,10 @@ def check_text_relations_against_quote(text: str, quote: str) -> str:
         r"\b(?:our|this|the\s+proposed|the\s+same)\s+(?:model|method|system|approach|architecture|framework|network)\b",
         re.I,
     )
+    _continuing_subject = re.compile(
+        r"^(?:[Tt]he\s+)?([A-Za-z]{4,})\s+(?:is|are|was|were)\b"
+        r"(?!.*\b(?:for|on|under|against|whereas|instead|[A-Z][A-Za-z0-9-]*)\b)"
+    )
     _subject_near_noun = re.compile(
         r"(?:([a-z][a-z0-9_-]{2,})\s+){1,3}(?:model|method|system|approach|architecture|framework|network)\b"
         r"|\b(?:model|method|system|approach|architecture|framework|network)\s*\(([a-z][a-z0-9_-]{2,})",
@@ -817,7 +826,12 @@ def check_text_relations_against_quote(text: str, quote: str) -> str:
                     if num in s_nums:
                         q_scope_ents |= sent_ents[idx_s]
                         if idx_s > 0:
-                            if not sent_nums[idx_s - 1]:
+                            lead = _continuing_subject.match(q_units[idx_s]) if len(q_sents) > 1 else None
+                            if not sent_nums[idx_s - 1] or (
+                                lead
+                                and not _q_clause_split.search(q_units[idx_s - 1])
+                                and _ent_in_scope(lead[1].casefold(), sent_ents[idx_s - 1])
+                            ):
                                 q_scope_ents |= sent_ents[idx_s - 1]
                             if _anaphora_self_ref.search(q_units[idx_s]):
                                 # 回指代称（如 Our model）可能与主体词相隔多句：无数值背景句可继承全词，有数值句仅继承主体名词修饰词

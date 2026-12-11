@@ -35,7 +35,7 @@ from mica.knowledge.material_catalog import load_item_topics_map
 from mica.knowledge.output_language import read_value as read_output_language
 from mica.knowledge.questions import QuestionStore
 from mica.knowledge.releases import KnowledgeStore
-from mica.knowledge.source_excerpt import is_complete_quote, source_ranking_quotes, verify_structured_claims
+from mica.knowledge.source_excerpt import is_complete_quote, normalize_grouped_numbers, source_ranking_quotes, verify_structured_claims
 from mica.knowledge.source_recommendations import parse_model_object
 from mica.knowledge.sources import SourceStore
 from mica.knowledge.taste import (
@@ -51,6 +51,7 @@ from mica.knowledge.worker_settings import get_settings as get_worker_settings
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now, utc_now
 
 LOGGER = logging.getLogger(__name__)
+_RANKING_VERSION = 1
 
 
 def _evidence_text(value: Any) -> str:
@@ -132,8 +133,9 @@ def _clean_metrics(
         cleaned = re.sub(r"\s+", " ", _strip_latex(str(cand or ""))).strip(" ,.;:。；，")
         if not cleaned or len(cleaned) > 28:
             return
-        m = _METRIC_VALID_RE.search(cleaned)
-        if not m or not re.search(r"[a-zA-Z\u3400-\u9fff]", cleaned[:m.start()] + cleaned[m.end():]):
+        metric_text = normalize_grouped_numbers(cleaned)
+        m = _METRIC_VALID_RE.search(metric_text)
+        if not m or not re.search(r"[a-zA-Z\u3400-\u9fff]", metric_text[:m.start()] + metric_text[m.end():]):
             return
         num_sig = re.sub(r"\s+", "", m.group(0)).casefold()
         key = cleaned.casefold()
@@ -295,8 +297,11 @@ class BriefingService:
                     generated_at TEXT NOT NULL
                 )"""
             )
-            if "profile_revision_id" not in {r[1] for r in db.execute("PRAGMA table_info(daily_briefings)")}:
+            cols = {r[1] for r in db.execute("PRAGMA table_info(daily_briefings)")}
+            if "profile_revision_id" not in cols:
                 db.execute("ALTER TABLE daily_briefings ADD COLUMN profile_revision_id TEXT")
+            if "ranking_version" not in cols:
+                db.execute("ALTER TABLE daily_briefings ADD COLUMN ranking_version INTEGER NOT NULL DEFAULT 0")
             self._sync_cluster_states(db)
 
     @staticmethod
@@ -375,7 +380,9 @@ class BriefingService:
         return utc_now().astimezone(ZoneInfo(zone_name)).date().isoformat()
 
     def build_due(self, *, force: bool = False, day: str | None = None, synthesize: bool = True) -> dict[str, Any]:
-        target_day = day or self._local_day()
+        local_day = self._local_day()
+        target_day = day or local_day
+        is_historical_day = target_day != local_day
         active_profile = self.taste.profiles.current() or {}
         profile_revision = active_profile.get("revision_id")
         prof = active_profile.get("profile") or {}
@@ -384,7 +391,8 @@ class BriefingService:
             existing = db.execute("SELECT * FROM daily_briefings WHERE day=?", (target_day,)).fetchone()
             existing_row = dict(existing) if existing else None
             if (existing_row and not force and existing_row["profile_revision_id"] == profile_revision
-                and existing_row["taste_revision"] == taste_state["revision"]):
+                and existing_row["taste_revision"] == taste_state["revision"]
+                and (is_historical_day or existing_row["ranking_version"] == _RANKING_VERSION)):
                 return {"day": target_day, "cached": True}
 
         config = get_worker_settings(self.workspace)["value"]
@@ -408,7 +416,6 @@ class BriefingService:
             )
         )
         now_utc = utc_now()
-        is_historical_day = target_day != self._local_day()
         primary_cutoff = (now_utc - timedelta(hours=config["briefing_window_hours"])).isoformat(timespec="microseconds")
         fallback_cutoff = (now_utc - timedelta(days=config["briefing_fallback_days"])).isoformat(timespec="microseconds")
         feedback_cutoff = (now_utc - timedelta(days=config["briefing_feedback_days"])).isoformat(timespec="microseconds")
@@ -788,6 +795,7 @@ class BriefingService:
                             "candidate_id": dr["id"],
                             "source_id": dr["source_id"],
                             "url": dr["url"],
+                            "seen_at": dr["seen_at"],
                         })
                         existing_cids.add(dr["id"])
                         existing_urls.add(dr["url"])
@@ -1001,11 +1009,13 @@ class BriefingService:
                 (hist_kept_by_ident[ident] for ident in member_idents if ident in hist_kept_by_ident),
                 None,
             )
+            latest_seen_at = max(m["seen_at"] for m in (*members, *attached_dups))
             built_clusters.append(
                 {
                     "id": cluster_id,
                     "cluster_key": cluster_key,
                     "day": target_day,
+                    "is_today_new": not is_historical_day and day_start <= latest_seen_at < day_end,
                     "domain": primary["domain"],
                     "title": primary["title"],
                     "summary": primary["summary"],
@@ -1037,12 +1047,12 @@ class BriefingService:
 
         # MMR 多样性重排与跨界探索槽（防同质化与信息茧房）
         active_pool = [c for c in built_clusters if not c["dismissed"]]
-        active_pool.sort(key=lambda c: (c["reviewed"], -c["score"], -len(c["members"])))
+        active_pool.sort(key=lambda c: (not c["is_today_new"], c["reviewed"], -c["score"], -len(c["members"])))
         for c in active_pool:
             if c["tier"] == "T2":
                 pass
         def _mmr_val(cand: dict[str, Any]) -> float:
-            max_sim = max(_jaccard(cand["tokens"], s["tokens"]) for s in selected_head)
+            max_sim = max((_jaccard(cand["tokens"], s["tokens"]) for s in selected_head), default=0.0)
             same_dom = sum(1 for s in selected_head if s["domain"] == cand["domain"])
             same_src = sum(1 for s in selected_head if s["members"][0]["source_id"] == cand["members"][0]["source_id"])
             dom_penalty = 0.25 * max(0, same_dom - 4)
@@ -1053,7 +1063,7 @@ class BriefingService:
         selected_head: list[dict[str, Any]] = []
         remaining = list(eligible_head)
         while remaining and len(selected_head) < config["briefing_head_limit"]:
-            pick = max(remaining, key=lambda c: (not c["reviewed"], _mmr_val(c))) if selected_head else remaining[0]
+            pick = max(remaining, key=lambda c: (c["is_today_new"], not c["reviewed"], _mmr_val(c)))
             remaining.remove(pick)
             if pick["tier"] not in ("T0", "T1"):
                 pick["tier"] = "T1"
@@ -1089,14 +1099,10 @@ class BriefingService:
 
         top_clusters = sorted(
             [c for c in built_clusters if c["id"] in selected_ids],
-            key=lambda c: (c["reviewed"], -c["score"]),
+            key=lambda c: (not c["is_today_new"], c["reviewed"], -c["score"]),
         )[:config["briefing_head_limit"] + exp_count]
         top_cluster_ids = _json([c["id"] for c in top_clusters])
-        zone_name = self.discovery._policy()["value"].get("timezone", "Asia/Shanghai")
-        today_start, _ = collection_bounds(zone_name, date_range="today", now=now_utc)
-        today_new_count = sum(
-            1 for c in top_clusters if any((m.get("seen_at") or "") >= today_start for m in c["members"])
-        )
+        today_new_count = sum(c["is_today_new"] for c in top_clusters)
         if (not synthesize and existing_row and existing_row.get("model_uid")
                 and existing_row.get("synthesis_text") and top_clusters
                 and existing_row["top_cluster_ids_json"] == top_cluster_ids):
@@ -1122,8 +1128,9 @@ class BriefingService:
                               (taste_state["revision"],)).fetchone():
                 return {"day": target_day, "interrupted": True}
             if not force and db.execute(
-                "SELECT 1 FROM daily_briefings WHERE day=? AND taste_revision=? AND profile_revision_id IS ?",
-                (target_day, taste_state["revision"], profile_revision),
+                "SELECT 1 FROM daily_briefings WHERE day=? AND taste_revision=? AND profile_revision_id IS ?"
+                " AND (? OR ranking_version=?)",
+                (target_day, taste_state["revision"], profile_revision, is_historical_day, _RANKING_VERSION),
             ).fetchone():
                 return {"day": target_day, "cached": True}
             db.execute(
@@ -1164,14 +1171,15 @@ class BriefingService:
             db.execute(
                 """INSERT INTO daily_briefings
                    (day,scanned_sources,raw_candidates,filtered_count,top_cluster_ids_json,
-                    synthesis_text,ideas_json,taste_revision,model_uid,generated_at,profile_revision_id)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                    synthesis_text,ideas_json,taste_revision,model_uid,generated_at,profile_revision_id,ranking_version)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(day) DO UPDATE SET
                     scanned_sources=excluded.scanned_sources,raw_candidates=excluded.raw_candidates,
                     filtered_count=excluded.filtered_count,top_cluster_ids_json=excluded.top_cluster_ids_json,
                     synthesis_text=excluded.synthesis_text,ideas_json=excluded.ideas_json,
                     taste_revision=excluded.taste_revision,model_uid=excluded.model_uid,generated_at=excluded.generated_at,
-                    profile_revision_id=excluded.profile_revision_id""",
+                    profile_revision_id=excluded.profile_revision_id,
+                    ranking_version=excluded.ranking_version""",
                 (
                     target_day,
                     scanned_sources,
@@ -1184,6 +1192,7 @@ class BriefingService:
                     used_model,
                     ts,
                     profile_revision,
+                    _RANKING_VERSION,
                 ),
             )
         return {"day": target_day, "clusters": len(built_clusters), "top": len(top_clusters)}
@@ -1405,7 +1414,9 @@ class BriefingService:
             profile = db.execute("SELECT revision_id FROM profile_active WHERE id=1").fetchone()
             should_rebuild = briefing is None or (
                 current is not None and briefing["taste_revision"] != current[0]
-            ) or (briefing["profile_revision_id"] != (profile[0] if profile else None))
+            ) or (briefing["profile_revision_id"] != (profile[0] if profile else None)) or (
+                briefing["ranking_version"] != _RANKING_VERSION and target_day == self._local_day()
+            )
             rebuild_empty = False
             if create and not should_rebuild and briefing["top_cluster_ids_json"] == "[]":
                 rebuild_empty = db.execute(

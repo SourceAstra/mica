@@ -223,12 +223,13 @@
     padding: max(10px, env(safe-area-inset-top)) 10px max(10px, env(safe-area-inset-bottom));
     transform: translateX(-100%);
     visibility: hidden;
-    transition: transform .16s ease, visibility .16s;
+    transition: transform .16s ease, visibility 0s .16s;
   }
 
   .workspace-shell[data-drawer-open="true"] .workspace-sidebar {
     visibility: visible;
     transform: translateX(0);
+    transition-delay: 0s;
   }
 
   .workspace-sidebar .workspace-sidebar-toggle,

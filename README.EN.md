@@ -21,9 +21,9 @@
 **Built for: R&D engineers · architects · independent researchers · knowledge creators** — anyone who follows a technical field and needs every judgment backed by retrievable evidence.
 
 <p align="center">
-  <img src="docs/screenshots/mica-hero-15s.gif" alt="Mica 15-second silent demo: Daily Briefing → Taste Model → Reading Companion → Studio" width="100%" />
+  <img src="docs/screenshots/mica-hero-en.gif" alt="Mica Quick Product Tour: Filter Noise → Grounded Read → AI Vault → Sleep Gains → Mobile Sync" width="100%" />
   <br />
-  <sub>▲ <b>15-second silent quick tour</b> · Full 60s narrated demo in the section below</sub>
+  <sub>▲ <b>Quick Product Tour</b> · Feedback while reading · Overnight sleep gains · Smarter daily · Seamless mobile sync</sub>
 </p>
 
 ---

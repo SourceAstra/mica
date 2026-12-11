@@ -6,7 +6,7 @@ import concurrent.futures
 import re
 import time
 from dataclasses import asdict, dataclass
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Iterable, Literal
 from urllib.parse import unquote, urlsplit
 
 from .budgets import BudgetExhausted
@@ -17,6 +17,7 @@ from . import runlog
 from .output_language import instruction as language_instruction
 from .settings import estimate_text_tokens, input_budget_for, pack_units
 from .source_excerpt import (
+    normalize_grouped_numbers,
     source_ranking_quotes,
     specific_excerpt,
     verify_structured_claims,
@@ -286,6 +287,10 @@ def _clamp_score(value: Any, low: float, high: float, default: float) -> float:
     return default
 
 
+def _unsupported_quantities(values: Iterable[str], evidence: set[str]) -> set[str]:
+    return {value for value in values if value not in evidence and normalize_grouped_numbers(value) not in evidence}
+
+
 def _grounded_core(result: dict[str, Any], field: str, excerpt: str, limit: int) -> tuple[str, str]:
     """只投影绑定逐字来源的结论；数字及紧邻单位必须同源，禁止跨片段拼数。"""
     text = _field(result.get(field), limit)
@@ -300,7 +305,7 @@ def _grounded_core(result: dict[str, Any], field: str, excerpt: str, limit: int)
         return {re.sub(r"\s+", "", m.group()) for m in re.finditer(
             r"\d+(?:[.,]\d+)*(?:\s*(?:%|x|ms|us|ns|gb|tb|mb|s|tokens?)(?![a-z]))?", value,
         )}
-    if quantities(text) - quantities(quote):
+    if _unsupported_quantities(quantities(text), quantities(quote)):
         return "", ""
     rel_status = check_text_relations_against_quote(text, quote)
     if rel_status == "contradiction":
@@ -316,7 +321,7 @@ def _editorial_brief(result: dict[str, Any], material: dict[str, Any], language:
     summary = _field(result.get("summary"))
     topic = _field(result.get("topic"), 60)
     supplied_numbers = set(_NUMBER.findall(material["title"] + "\n" + excerpt))
-    extra = set(_NUMBER.findall(title + "\n" + summary)) - supplied_numbers
+    extra = _unsupported_quantities(_NUMBER.findall(title + "\n" + summary), supplied_numbers)
     rel_conflict = check_text_relations_against_quote(f"{title}\n{summary}", excerpt) == "contradiction"
     language_mode = "model"
     if (extra or rel_conflict) and (original := _source_brief(material["title"], excerpt, "source", domain=material["domain"])):
@@ -329,7 +334,7 @@ def _editorial_brief(result: dict[str, Any], material: dict[str, Any], language:
     if rel_conflict:
         runlog.log("SCREEN", "BRIEF", "✗", why="relation", title_head=title[:60])
         return None
-    if set(_NUMBER.findall(topic)) - supplied_numbers:
+    if _unsupported_quantities(_NUMBER.findall(topic), supplied_numbers):
         topic = material["domain"]
     if not title or not specific_excerpt(summary, title) or extra:
         raw_title = " ".join(str(result.get("title")).split()) if result.get("title") is not None else ""
@@ -355,7 +360,7 @@ def _editorial_brief(result: dict[str, Any], material: dict[str, Any], language:
     metrics: list[str] = []
     for raw_m in raw_metrics if isinstance(raw_metrics, list) else []:
         m = _field(raw_m, 40)
-        if m and not (set(_NUMBER.findall(m)) - supplied_numbers) and check_text_relations_against_quote(m, excerpt) != "contradiction":
+        if m and not _unsupported_quantities(_NUMBER.findall(m), supplied_numbers) and check_text_relations_against_quote(m, excerpt) != "contradiction":
             metrics.append(m)
         if len(metrics) == 4:
             break

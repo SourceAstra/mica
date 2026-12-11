@@ -216,6 +216,7 @@ def _https_get(
     }
     client = httpx.Client(
         proxy=proxy,
+        verify=ssl.create_default_context(),
         trust_env=False,
         timeout=float(timeout_seconds),
         follow_redirects=False,
