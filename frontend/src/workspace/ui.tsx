@@ -309,3 +309,31 @@ export function Modal({
     </div>
   );
 }
+
+export function LayoutDensityToggle<T extends string>({
+  value,
+  onChange,
+  options,
+  ariaLabel = "排版密度",
+}: {
+  value: T;
+  onChange: (next: T) => void;
+  options: ReadonlyArray<{ value: T; label: string }>;
+  ariaLabel?: string;
+}) {
+  return (
+    <div className="v5-col-seg" role="group" aria-label={ariaLabel}>
+      {options.map((opt) => (
+        <button
+          key={opt.value}
+          type="button"
+          className={value === opt.value ? "active" : ""}
+          aria-pressed={value === opt.value}
+          onClick={() => onChange(opt.value)}
+        >
+          {opt.label}
+        </button>
+      ))}
+    </div>
+  );
+}

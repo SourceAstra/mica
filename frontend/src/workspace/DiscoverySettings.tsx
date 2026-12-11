@@ -293,16 +293,7 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openModels, ope
       <fieldset className="discovery-schedule-fields" disabled={busy} aria-label="采集与预处理">
         <header className="settings-panel settings-block-heading">
           <h2>采集与预处理</h2>
-          <label>调度时区
-            <input required list="discovery-timezones" value={draft.timezone}
-              onChange={(event) => { const timezone = event.target.value; patchDraft((value) => ({ ...value, timezone })); }} />
-            <datalist id="discovery-timezones">
-              <option value="Asia/Shanghai" />
-              <option value="UTC" />
-              <option value="America/New_York" />
-              <option value="Europe/London" />
-            </datalist>
-          </label>
+          <span className="workspace-note">当前时区：{saved.value.timezone}（可在「通用与显示」修改）</span>
         </header>
         <Tabs id="discovery-stage" className="workspace-tabs-line settings-section-tabs" label="自动化阶段" active={stageTab} items={stageTabs} onChange={setStageTab} />
         {stageTab === "collection" && <ScheduleStage title="主动采集" icon={<Radio size={17} aria-hidden="true" />} description="从已启用的知识源获取新线索。">

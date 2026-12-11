@@ -1,12 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, Plus, Search, Sparkles, X } from "lucide-react";
+import { ChevronDown, Plus, RefreshCw, Search, Sparkles, X } from "lucide-react";
 import { AiStopButton } from "./AiStopButton";
 import { api, message } from "./api";
 import { DiscoveryFeed } from "./DiscoveryFeed";
 import { DiscoveryFocus } from "./DiscoveryFocus";
-import { UnratedFilter } from "./EvaluationBadge";
 import { adapterLabels, discoveryDate, formatRelativeDay, SourceStatus, SourceValueBadge } from "./discoveryDisplay";
-import { RadarCollection, RadarHeartbeat, RadarTimeControls } from "./RadarCollection";
+import { RadarCollection, RadarHeartbeat } from "./RadarCollection";
 import type { RadarPipelineStage } from "./RadarCollection";
 import { ScreeningStatus } from "./ScreeningStatus";
 import { SignalCard } from "./SignalCard";
@@ -21,7 +20,7 @@ import type {
   SignalCluster,
   SourceHealthItem,
 } from "./types";
-import { Card, Empty, Tabs, WorkspacePageHeader } from "./ui";
+import { Card, Empty, LayoutDensityToggle } from "./ui";
 import { useScreeningStatus } from "./useScreeningStatus";
 import "./discovery.css";
 
@@ -31,6 +30,24 @@ type RadarRead = {
   key: string;
   result: RadarClustersResponse | null;
   error: string;
+};
+
+export function invalidateDiscoverCache() {
+  _discoverCache.radarByKey = {};
+}
+
+const _discoverCache: {
+  sources: FeedSource[];
+  health: SourceHealthItem[];
+  overview: DiscoveryOverview | null;
+  funnelByRange: Record<string, DiscoveryFunnel>;
+  radarByKey: Record<string, RadarClustersResponse>;
+} = {
+  sources: [],
+  health: [],
+  overview: null,
+  funnelByRange: {},
+  radarByKey: {},
 };
 
 const recLabels: Record<SourceHealthItem["recommendation"], { label: string; tone: "mica" | "info" | "warn" | "danger" }> = {
@@ -73,18 +90,31 @@ export function DiscoverView({
   const [stage, setStage] = useState<RadarPipelineStage>(collected ? "raw_all" : "signals");
   const [dateRange, setDateRange] = useState<DiscoveryDateRange>("7d");
   const [sourceId, setSourceId] = useState("");
-  const [sources, setSources] = useState<FeedSource[]>([]);
-  const [health, setHealth] = useState<SourceHealthItem[]>([]);
-  const [funnel, setFunnel] = useState<DiscoveryFunnel | null>(null);
-  const [radarRead, setRadarRead] = useState<RadarRead | null>(null);
+  const [sources, setSources] = useState<FeedSource[]>(() => _discoverCache.sources);
+  const [health, setHealth] = useState<SourceHealthItem[]>(() => _discoverCache.health);
+  const [funnel, setFunnel] = useState<DiscoveryFunnel | null>(() => _discoverCache.funnelByRange["7d"] ?? null);
+  const [radarRead, setRadarRead] = useState<RadarRead | null>(() => {
+    const initKey = new URLSearchParams({
+      scope: "all",
+      domain: "",
+      range: "7d",
+      source_id: "",
+      q: "",
+      unrated_only: "0",
+    }).toString();
+    const cached = _discoverCache.radarByKey[initKey];
+    return cached ? { key: initKey, result: cached, error: "" } : null;
+  });
+  const [renderLimit, setRenderLimit] = useState(10);
   const [domainFilter, setDomainFilter] = useState("");
   const [moreOpen, setMoreOpen] = useState(false);
   const [unratedOnly, setUnratedOnly] = useState(false);
+  const [layoutCols, setLayoutCols] = useState<"1" | "2">("1");
   const [pipelineOpen, setPipelineOpen] = useState(false);
   const [radarQueryDraft, setRadarQueryDraft] = useState("");
   const [radarQuery, setRadarQuery] = useState("");
-  const [overview, setOverview] = useState<DiscoveryOverview | null>(null);
-  const [overviewLoading, setOverviewLoading] = useState(true);
+  const [overview, setOverview] = useState<DiscoveryOverview | null>(() => _discoverCache.overview);
+  const [overviewLoading, setOverviewLoading] = useState(() => !_discoverCache.overview);
   const [readError, setReadError] = useState("");
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
@@ -123,8 +153,32 @@ export function DiscoverView({
     q: radarQuery,
     unrated_only: unratedOnly ? "1" : "0",
   }).toString();
-  const visibleRadar = radarRead?.key === radarQueryString ? radarRead : null;
+  const cachedRadarResult = _discoverCache.radarByKey[radarQueryString];
+  const visibleRadar =
+    radarRead?.key === radarQueryString
+      ? radarRead
+      : cachedRadarResult
+        ? { key: radarQueryString, result: cachedRadarResult, error: "" }
+        : null;
   const clusters = visibleRadar?.result?.clusters ?? [];
+
+  useEffect(() => {
+    setRenderLimit(10);
+  }, [radarQueryString]);
+
+  useEffect(() => {
+    if (tab !== "stream" || stage !== "signals" || renderLimit >= clusters.length) return;
+    let rafId = 0;
+    const timer = window.setTimeout(() => {
+      rafId = window.requestAnimationFrame(() => {
+        setRenderLimit((cur) => Math.min(clusters.length, cur + 16));
+      });
+    }, 24);
+    return () => {
+      window.clearTimeout(timer);
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [tab, stage, renderLimit, clusters.length]);
 
   const selectDateRange = (range: DiscoveryDateRange) => {
     setDateRange(range);
@@ -133,21 +187,28 @@ export function DiscoverView({
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
+    const needHealth = tab === "sources";
     void Promise.all([
       api<{ sources: FeedSource[] }>("/sources", { signal }),
-      api<{ sources: SourceHealthItem[] }>("/sources/health", { signal }).catch(() => null),
+      needHealth
+        ? api<{ sources: SourceHealthItem[] }>("/sources/health", { signal }).catch(() => null)
+        : Promise.resolve(null),
     ])
       .then(([srcRes, healthRes]) => {
         if (signal.aborted) return;
+        _discoverCache.sources = srcRes.sources;
         setSources(srcRes.sources);
         setReadError("");
-        if (healthRes) setHealth(healthRes.sources);
+        if (healthRes) {
+          _discoverCache.health = healthRes.sources;
+          setHealth(healthRes.sources);
+        }
       })
       .catch((e) => {
         if (!signal.aborted) setReadError(message(e));
       });
     return () => controller.abort();
-  }, [version, pollTick]);
+  }, [version, pollTick, tab]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -160,8 +221,14 @@ export function DiscoverView({
     ])
       .then(([overviewData, funnelData]) => {
         if (signal.aborted) return;
-        if (overviewData) setOverview(overviewData);
-        if (funnelData) setFunnel(funnelData);
+        if (overviewData) {
+          _discoverCache.overview = overviewData;
+          setOverview(overviewData);
+        }
+        if (funnelData) {
+          _discoverCache.funnelByRange[dateRange] = funnelData;
+          setFunnel(funnelData);
+        }
       })
       .finally(() => {
         if (!signal.aborted) setOverviewLoading(false);
@@ -202,7 +269,10 @@ export function DiscoverView({
     const { signal } = controller;
     void api<RadarClustersResponse>(`/radar/clusters?${radarQueryString}`, { signal })
       .then((result) => {
-        if (!signal.aborted) setRadarRead({ key: radarQueryString, result, error: "" });
+        if (!signal.aborted) {
+          _discoverCache.radarByKey[radarQueryString] = result;
+          setRadarRead({ key: radarQueryString, result, error: "" });
+        }
       })
       .catch((e) => {
         if (!signal.aborted) setRadarRead((current) => current?.key === radarQueryString && current.result
@@ -323,15 +393,32 @@ export function DiscoverView({
   const healthById = new Map(health.map((h) => [h.source_id, h]));
   const allDomains = [...new Set([...domains, ...sources.map((s) => s.domain)])];
   const domainCounts = new Map<string, number>();
-  for (const c of clusters) domainCounts.set(c.domain, (domainCounts.get(c.domain) ?? 0) + c.members.length);
+  for (const c of clusters) domainCounts.set(c.domain, (domainCounts.get(c.domain) ?? 0) + 1);
   const radarDomainChoices = [...new Set([...allDomains, ...clusters.map((c) => c.domain), ...(domainFilter ? [domainFilter] : [])])]
     .sort((a, b) => (domainCounts.get(b) ?? 0) - (domainCounts.get(a) ?? 0));
-  const shownDomains = [...new Set([...(domainFilter ? [domainFilter] : []), ...radarDomainChoices.slice(0, 3)])];
+  const activeDomains = radarDomainChoices.filter((d) => (domainCounts.get(d) ?? 0) > 0 || d === domainFilter);
+  const shownDomains = activeDomains.length > 0 ? activeDomains.slice(0, 8) : radarDomainChoices.slice(0, 6);
   const moreDomains = radarDomainChoices.filter((d) => !shownDomains.includes(d));
+  const dateRangeOptions: { id: DiscoveryDateRange; label: string }[] = [
+    { id: "today", label: "今天" },
+    { id: "3d", label: "近 3 天" },
+    { id: "7d", label: "近 7 天" },
+    { id: "30d", label: "近 30 天" },
+    { id: "all", label: "全部" },
+  ];
   const todayIso = funnel?.today || overview?.collection_today.day;
 
+  const prioritizedClusters = [...clusters].sort((a, b) => {
+    const dayA = a.latest_seen_day || a.day || "";
+    const dayB = b.latest_seen_day || b.day || "";
+    if (dayA !== dayB) return dayB.localeCompare(dayA);
+    const ratedA = a.evaluation || a.user_verdict ? 1 : 0;
+    const ratedB = b.evaluation || b.user_verdict ? 1 : 0;
+    return ratedA - ratedB;
+  });
   const groupedClusters = new Map<string, SignalCluster[]>();
-  for (const sig of clusters) {
+  const visibleClusters = prioritizedClusters.slice(0, renderLimit);
+  for (const sig of visibleClusters) {
     const key = sig.latest_seen_day || sig.day || "未知日期";
     const group = groupedClusters.get(key);
     if (group) group.push(sig);
@@ -340,9 +427,9 @@ export function DiscoverView({
   const sortedDayGroups = [...groupedClusters.entries()].sort(([dayA], [dayB]) => dayB.localeCompare(dayA));
 
   const tabs: { id: DiscoverTab; label: string; count?: number }[] = [
-    { id: "stream", label: "信息流", count: funnel?.signal_clusters },
-    { id: "sources", label: "信源与信噪比" },
-    { id: "domains", label: "领域与关注" },
+    { id: "stream", label: "信号流", count: funnel?.signal_clusters },
+    { id: "sources", label: "信源与信噪比", count: sources.length || undefined },
+    { id: "domains", label: "关注领域", count: domains.length || undefined },
     { id: "probes", label: "问题探针" },
   ];
 
@@ -350,49 +437,249 @@ export function DiscoverView({
 
   return (
     <section className="discovery">
-      <WorkspacePageHeader
-        compact
-        title="发现"
-        navigation={<Tabs id="discovery" className="workspace-tabs-line" label="发现视图" active={tab} onChange={setTab} items={tabs} />}
-        actions={
-          <div className="discovery-header-actions">
-            {tab === "stream" && (
-              <RadarTimeControls
-                dateRange={dateRange}
-                onSelectRange={selectDateRange}
-              />
-            )}
-            {tab === "stream" && (
-              <RadarHeartbeat
-                today={overview?.collection_today}
-                loading={overviewLoading && !overview}
-                automatic={overview ? Boolean(overview.value.collection.enabled && overview.value.collection.time) : undefined}
-                onOpenSources={() => setTab("sources")}
-              />
-            )}
-            {tab === "stream" && (
+      <div className="v5-wb-frame">
+        <aside className="v5-wb-rail" aria-label="发现雷达与筛选工具台">
+          <div className="v5-wb-rail-title">
+            <h2>发现雷达</h2>
+            <RadarHeartbeat
+              today={overview?.collection_today}
+              loading={overviewLoading && !overview}
+              automatic={overview ? Boolean(overview.value.collection.enabled && overview.value.collection.time) : undefined}
+              onOpenSources={() => setTab("sources")}
+            />
+          </div>
+
+          <div className="v5-wb-rail-sep" />
+
+          <div className="v5-wb-rail-sec">
+            <div className="v5-wb-rail-head"><span>雷达视图</span></div>
+            {tabs.map((item) => (
               <button
                 type="button"
-                className={`v5-btn${pipelineOpen || stage !== "signals" ? " soft" : ""}`}
-                aria-expanded={pipelineOpen || stage !== "signals"}
-                title="展开或收起采集与 AI 萃取流水线"
-                onClick={() => setPipelineOpen((open) => !open)}
+                key={item.id}
+                className={`v5-wb-rail-item${tab === item.id ? " active" : ""}`}
+                onClick={() => setTab(item.id)}
               >
-                <span className="v5-tabular">
-                  待筛 {funnel ? funnel.unprocessed : "–"} / 精选 {funnel ? funnel.signal_clusters : "–"}
-                </span>
-                <ChevronDown size={13} aria-hidden="true" style={pipelineOpen || stage !== "signals" ? { transform: "rotate(180deg)" } : undefined} />
+                <span className="v5-wb-rail-label">{item.label}</span>
+                {item.count !== undefined && (
+                  <span className="v5-wb-rail-count v5-tabular">{item.count}</span>
+                )}
               </button>
-            )}
-            {tab === "sources" && (
-              <button type="button" className="workspace-primary" onClick={() => openSettings("sources")}>
-                <Plus size={15} aria-hidden="true" /> 新增信源
-              </button>
-            )}
+            ))}
           </div>
-        }
-      />
 
+          {tab === "stream" && (
+            <>
+              <div className="v5-wb-rail-sep" />
+
+              <div className="v5-wb-rail-sec">
+                <div className="v5-wb-rail-head">
+                  <span>按领域筛选</span>
+                  {domainFilter && (
+                    <button type="button" className="v5-wb-rail-act" onClick={() => setDomainFilter("")}>重置</button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className={`v5-wb-rail-item${!domainFilter ? " active" : ""}`}
+                  onClick={() => { setDomainFilter(""); setMoreOpen(false); }}
+                >
+                  <span className="v5-wb-rail-label">全部领域</span>
+                  {funnel && <span className="v5-wb-rail-count v5-tabular">{funnel.signal_clusters}</span>}
+                </button>
+                {shownDomains.map((d) => {
+                  const cnt = domainCounts.get(d);
+                  return (
+                    <button
+                      type="button"
+                      key={d}
+                      className={`v5-wb-rail-item${domainFilter === d ? " active" : ""}`}
+                      onClick={() => { setDomainFilter(d); setMoreOpen(false); }}
+                    >
+                      <span className="v5-wb-rail-label">{d}</span>
+                      {cnt ? <span className="v5-wb-rail-count v5-tabular">{cnt}</span> : null}
+                    </button>
+                  );
+                })}
+                {moreDomains.length > 0 && (
+                  <>
+                    {moreOpen && moreDomains.map((d) => (
+                      <button
+                        type="button"
+                        key={d}
+                        className={`v5-wb-rail-item${domainFilter === d ? " active" : ""}`}
+                        onClick={() => setDomainFilter(d)}
+                      >
+                        <span className="v5-wb-rail-label">{d}</span>
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      className="v5-wb-rail-act"
+                      style={{ alignSelf: "flex-start", marginTop: 2 }}
+                      aria-expanded={moreOpen}
+                      onClick={() => setMoreOpen((v) => !v)}
+                    >
+                      {moreOpen ? "收起更多领域 ▴" : `展开其余 ${moreDomains.length} 个领域 ▾`}
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <div className="v5-wb-rail-sep" />
+
+              <div className="v5-wb-rail-sec">
+                <div className="v5-wb-rail-head"><span>时间范围</span></div>
+                {dateRangeOptions.map((opt) => (
+                  <button
+                    type="button"
+                    key={opt.id}
+                    className={`v5-wb-rail-item${dateRange === opt.id ? " active" : ""}`}
+                    onClick={() => selectDateRange(opt.id)}
+                  >
+                    <span className="v5-wb-rail-label">{opt.label}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="v5-wb-rail-sep" />
+
+              <div className="v5-wb-rail-sec">
+                <div className="v5-wb-rail-head"><span>按信源筛选</span></div>
+                <select
+                  className="radar-source-select"
+                  style={{ width: "100%", maxWidth: "none" }}
+                  aria-label="按知识源筛选信号"
+                  value={sourceId}
+                  onChange={(e) => setSourceId(e.target.value)}
+                >
+                  <option value="">全部信源</option>
+                  {sources.map((s) => (
+                    <option key={s.id} value={s.id}>{s.title}</option>
+                  ))}
+                </select>
+              </div>
+
+
+
+
+            </>
+          )}
+
+          {tab === "sources" && (
+            <>
+              <div className="v5-wb-rail-sep" />
+              <button type="button" className="v5-btn primary" style={{ width: "100%", justifyContent: "center" }} onClick={() => openSettings("sources")}>
+                <Plus size={14} aria-hidden="true" /> 新增信源
+              </button>
+            </>
+          )}
+        </aside>
+
+        <div className="v5-wb-main">
+          {tab === "stream" && (
+            <div className="v5-wb-toolbar">
+              <div className="v5-wb-toolbar-left">
+                <button
+                  type="button"
+                  className={`v5-btn${pipelineOpen || stage !== "signals" ? " soft" : ""}`}
+                  aria-expanded={pipelineOpen || stage !== "signals"}
+                  title="展开或收起采集与 AI 萃取流水线"
+                  onClick={() => setPipelineOpen((open) => !open)}
+                >
+                  <span className="v5-tabular">
+                    采集与萃取漏斗 · 待筛 {funnel ? funnel.unprocessed : "–"} / 精选 {funnel ? funnel.signal_clusters : "–"}
+                  </span>
+                  <ChevronDown size={13} aria-hidden="true" style={pipelineOpen || stage !== "signals" ? { transform: "rotate(180deg)" } : undefined} />
+                </button>
+                {stage === "signals" && hasRadarFilter && (
+                  <button
+                    type="button"
+                    className="v5-chip"
+                    onClick={() => {
+                      setDomainFilter("");
+                      setSourceId("");
+                      setUnratedOnly(false);
+                      setRadarQueryDraft("");
+                      setRadarQuery("");
+                    }}
+                  >
+                    清除筛选
+                  </button>
+                )}
+              </div>
+
+              <div className="v5-wb-toolbar-right">
+                {stage === "signals" && (
+                  <>
+                    <form
+                      className="radar-stream-search"
+                      role="search"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        setRadarQuery(radarQueryDraft.trim());
+                      }}
+                    >
+                      <input
+                        value={radarQueryDraft}
+                        maxLength={120}
+                        onChange={(e) => setRadarQueryDraft(e.target.value)}
+                        placeholder="筛选当前信号流…"
+                        aria-label="筛选 AI 精选信号"
+                      />
+                      {(radarQueryDraft || radarQuery) && (
+                        <button
+                          type="button"
+                          aria-label="清除搜索"
+                          onClick={() => {
+                            setRadarQueryDraft("");
+                            setRadarQuery("");
+                          }}
+                        >
+                          <X size={14} />
+                        </button>
+                      )}
+                      <button type="submit" aria-label="应用筛选">
+                        <Search size={14} />
+                      </button>
+                    </form>
+                    <LayoutDensityToggle
+                      ariaLabel="卡片列数"
+                      value={layoutCols}
+                      onChange={setLayoutCols}
+                      options={[
+                        { value: "1", label: "单列沉浸" },
+                        { value: "2", label: "双列并排" },
+                      ]}
+                    />
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="v5-btn"
+                  disabled={collectAllBusy}
+                  onClick={() => void collectAllNow()}
+                >
+                  <RefreshCw size={13} className={collectAllBusy ? "radar-spin" : undefined} aria-hidden="true" />
+                  {collectAllBusy ? "采集中…" : "采集"}
+                </button>
+                <AiStopButton
+                  className={`v5-btn${(funnel?.unprocessed ?? 0) > 0 || screening.busy || canContinueScreening ? " primary" : ""}`}
+                  busy={screening.busy}
+                  busyLabel="AI 萃取中…"
+                  onStop={() => void screening.stop()}
+                  onClick={() => void runAnalyzeNow()}
+                  icon={<Sparkles size={13} aria-hidden="true" />}
+                >
+                  {canContinueScreening
+                    ? "继续萃取"
+                    : (funnel?.unprocessed ?? 0) > 0
+                      ? `AI 萃取 (${funnel?.unprocessed})`
+                      : "AI 萃取"}
+                </AiStopButton>
+              </div>
+            </div>
+          )}
       {tab === "stream" && stage === "raw_all" && (startupPending || startupNeedsAttention || (collected && startupSources.length > 0)) && (
         <Card title="信源首次试采">
           {(() => {
@@ -502,83 +789,7 @@ export function DiscoverView({
       {notice && <p className="workspace-banner" role="status">{notice}</p>}
 
       {tab === "stream" && stage === "signals" && (
-        <div className="workspace-stack">
-          <div className="radar-stream-toolbar">
-            <div className="v5-domain-filter">
-              <div className="v5-channel-scroll">
-                <button type="button" className={`v5-chip${!domainFilter ? " active" : ""}`} onClick={() => { setDomainFilter(""); setMoreOpen(false); }}>
-                  全部领域
-                </button>
-                {shownDomains.map((d) => (
-                  <button type="button" key={d} className={`v5-chip${domainFilter === d ? " active" : ""}`} onClick={() => { setDomainFilter(d); setMoreOpen(false); }}>
-                    {d}
-                  </button>
-                ))}
-                {moreDomains.length > 0 && (
-                  <button type="button" className="v5-chip" aria-expanded={moreOpen} onClick={() => setMoreOpen((v) => !v)}>
-                    {moreOpen ? "收起" : `更多(${moreDomains.length})`}
-                  </button>
-                )}
-              </div>
-              {moreOpen && (
-                <div className="v5-domain-pop">
-                  {moreDomains.map((d) => (
-                    <button type="button" key={d} className={`v5-chip${domainFilter === d ? " active" : ""}`} onClick={() => { setDomainFilter(d); setMoreOpen(false); }}>
-                      {d}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="radar-stream-controls">
-              <UnratedFilter active={unratedOnly} onChange={setUnratedOnly} />
-              <form
-                className="radar-stream-search"
-                role="search"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  setRadarQuery(radarQueryDraft.trim());
-                }}
-              >
-                <input
-                  value={radarQueryDraft}
-                  maxLength={120}
-                  onChange={(e) => setRadarQueryDraft(e.target.value)}
-                  placeholder="搜索信号标题或理由"
-                  aria-label="搜索 AI 精选信号"
-                />
-                {(radarQueryDraft || radarQuery) && (
-                  <button
-                    type="button"
-                    aria-label="清除搜索"
-                    onClick={() => {
-                      setRadarQueryDraft("");
-                      setRadarQuery("");
-                    }}
-                  >
-                    <X size={14} />
-                  </button>
-                )}
-                <button type="submit" aria-label="应用搜索">
-                  <Search size={15} />
-                </button>
-              </form>
-
-              <select
-                className="radar-source-select"
-                aria-label="按知识源筛选信号"
-                value={sourceId}
-                onChange={(e) => setSourceId(e.target.value)}
-              >
-                <option value="">全部信源</option>
-                {sources.map((s) => (
-                  <option key={s.id} value={s.id}>{s.title}</option>
-                ))}
-              </select>
-            </div>
-          </div>
-
+        <>
           {!visibleRadar && <p className="workspace-note" role="status">正在读取 AI 精选信号…</p>}
           {visibleRadar?.error && <p className="workspace-error" role="alert">{visibleRadar.error}</p>}
           {visibleRadar?.result && (clusters.length ? (
@@ -590,7 +801,7 @@ export function DiscoverView({
                     <span className="radar-day-divider-line" aria-hidden="true" />
                     <span className="radar-day-divider-count v5-tabular">{group.length} 条</span>
                   </header>
-                  <div className="radar-signal-grid">
+                  <div className={`radar-signal-grid${layoutCols === "2" ? " is-two-col" : ""}`}>
                     {group.map((sig) => (
                       <SignalCard
                         key={sig.id}
@@ -601,6 +812,7 @@ export function DiscoverView({
                         }}
                         onDismissed={handleDismissed}
                         onFeedback={(_v, effect, tasteRevision) => {
+                          invalidateDiscoverCache();
                           if (tasteRevision) onTasteRevision?.(tasteRevision);
                           setRankingRefresh((value) => value + 1);
                           setNotice(effect);
@@ -653,7 +865,7 @@ export function DiscoverView({
               </div>
             </Card>
           ))}
-        </div>
+        </>
       )}
 
       {tab === "stream" && stage !== "signals" && (
@@ -819,6 +1031,9 @@ export function DiscoverView({
       {(tab === "domains" || tab === "probes") && (
         <DiscoveryFocus tab={tab} domains={domains} items={items} refreshKey={version} onChanged={onChanged} />
       )}
+
+        </div>
+      </div>
 
       {undoItem && (
         <div className="v5-undo-toast" role="status">

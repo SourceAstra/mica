@@ -10,7 +10,6 @@ import {
   PenLine,
   Plus,
   Search,
-  ShieldCheck,
   Tag,
   AppWindow,
   BookOpen,
@@ -76,7 +75,6 @@ export function LibraryView({
   const [domain, setDomain] = useState(initialDomain);
   const [query, setQuery] = useState("");
   const [columnFilter, setColumnFilter] = useState<ColumnFilter>("all");
-  const [verifyingId, setVerifyingId] = useState("");
 
   // 跨专栏即时检索结果
   const [vaultDocs, setVaultDocs] = useState<UnifiedVaultDoc[]>([]);
@@ -306,28 +304,6 @@ export function LibraryView({
     );
   };
 
-  const verifyToL3 = async (doc: UnifiedVaultDoc) => {
-    if (!doc.revision_id) return;
-    setVerifyingId(doc.id);
-    setKError("");
-    try {
-      await api(`/knowledge/${encodeURIComponent(doc.id)}/verify`, {
-        method: "POST",
-        body: JSON.stringify({ revision_id: doc.revision_id }),
-      });
-      setVaultDocs((prev) =>
-        prev.map((d) =>
-          d.id === doc.id ? { ...d, trust_tier: "human_verified" } : d,
-        ),
-      );
-      onChanged();
-    } catch (e) {
-      setKError(message(e));
-    } finally {
-      setVerifyingId("");
-    }
-  };
-
   const selectedPageIds = selectedIds
     .filter((k) => k.startsWith("knowledge_page:"))
     .map((k) => k.slice("knowledge_page:".length));
@@ -519,8 +495,6 @@ export function LibraryView({
             refreshKey={refreshKey}
             onBack={() => selectColumn("")}
             onImport={importFile}
-            onOpenKnowledge={openKnowledge}
-            onOpenItemId={openItemId}
             onSynthesizeSubtopic={openColumnSynthesis}
             onSynthesizeWithTheme={({
               pageIds,
@@ -692,7 +666,7 @@ export function LibraryView({
               items={[
                 { id: "all", label: "全部专栏", count: coreClusters.length },
                 { id: "active", label: "近期活跃", count: activeCount },
-                { id: "anchored", label: "已有 L2/L3", count: anchoredCount },
+                { id: "anchored", label: "已有精选", count: anchoredCount },
                 { id: "archive", label: "历史归档", count: archiveClusters.length },
               ]}
             />
@@ -719,7 +693,7 @@ export function LibraryView({
                   : isRecent
                     ? { label: `近7天 +${cl.recent_count}`, tone: "neutral" }
                     : hasAnchored
-                      ? { label: `L2/L3 ${cl.anchored_count}`, tone: "info" }
+                      ? { label: `精选 ${cl.anchored_count}`, tone: "info" }
                       : { label: "专业专栏", tone: "neutral" };
                 const focusLine =
                   leadSub?.title ||
@@ -747,7 +721,7 @@ export function LibraryView({
                     <div className="v5-column-stats v5-tabular">
                       <span>资料 {cl.count}</span>
                       <span>·</span>
-                      <span>L2/L3 {cl.anchored_count ?? 0}</span>
+                      <span>精选 {cl.anchored_count ?? 0}</span>
                       <span>·</span>
                       <span>聚合选题 {subs.length}</span>
                     </div>
@@ -874,7 +848,7 @@ export function LibraryView({
                             }
                           />
                           <span className={`v5-badge ${isL3 ? "solid-mica" : isL2 ? "mica" : "neutral"}`}>
-                            {isL3 ? "L3 权威核验" : isL2 ? "L2 自动锚定" : "智库沉淀"}
+                            {isL3 || isL2 ? "精选文章" : "智库资料"}
                           </span>
                           {doc.visibility === "local_only" && <LocalBadge />}
                           {doc.status === "disputed" && (
@@ -886,30 +860,18 @@ export function LibraryView({
                           <span className="v5-badge neutral">MCP {doc.usage?.mcp_count ?? 0}</span>
                         </div>
                         <div style={{ textAlign: "right" }}>
-                          {isL2 && doc.status !== "retracted" ? (
-                            <button
-                              type="button"
-                              className="v5-btn soft"
-                              style={{ padding: "4px 10px", fontSize: 12.5 }}
-                              disabled={verifyingId === doc.id}
-                              onClick={() => void verifyToL3(doc)}
-                            >
-                              {verifyingId === doc.id ? "核验中…" : "升格 L3 权威"}
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="v5-btn"
-                              style={{ padding: "4px 10px", fontSize: 12.5 }}
-                              onClick={() =>
-                                doc.target_type === "knowledge_page"
-                                  ? openKnowledge(doc.id)
-                                  : openItemId(doc.id)
-                              }
-                            >
-                              查看详情
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            className="v5-btn"
+                            style={{ padding: "4px 10px", fontSize: 12.5 }}
+                            onClick={() =>
+                              doc.target_type === "knowledge_page"
+                                ? openKnowledge(doc.id)
+                                : openItemId(doc.id)
+                            }
+                          >
+                            查看详情
+                          </button>
                         </div>
                       </div>
                     );
@@ -1445,24 +1407,6 @@ export function KnowledgeDetailView({
     }
   };
 
-  const verifyKnowledgeToL3 = async () => {
-    if (!data || busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      await api(`/knowledge/${encodeURIComponent(pageId)}/verify`, {
-        method: "POST",
-        body: JSON.stringify({ revision_id: data.entry.revision_id }),
-      });
-      onChanged();
-      load();
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const verification = data?.verification;
   const needsAttention = verification?.checks.filter((check) => check.status !== "PASS" && check.status !== "NOT_APPLICABLE") ?? [];
   const otherChecks = verification?.checks.filter((check) => check.status === "PASS" || check.status === "NOT_APPLICABLE") ?? [];
@@ -1515,19 +1459,6 @@ export function KnowledgeDetailView({
               initialEvaluation={data.evaluation ?? null}
               onEvaluated={onEvaluated}
             />
-            {data.entry.visibility === "public_source" &&
-              data.evaluation?.rating === "high_value" &&
-              data.entry.trust_tier !== "human_verified" &&
-              data.entry.status !== "retracted" && (
-                <button
-                  type="button"
-                  className="v5-btn soft"
-                  disabled={busy}
-                  onClick={() => void verifyKnowledgeToL3()}
-                >
-                  <ShieldCheck size={15} aria-hidden="true" /> 升格 L3 权威
-                </button>
-              )}
             {onSynthesizeWithTheme && (
               <button type="button" className="workspace-primary" onClick={startCreation}>
                 <PenLine size={15} aria-hidden="true" /> 去创作台

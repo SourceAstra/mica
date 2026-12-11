@@ -8,12 +8,10 @@ import {
   HelpCircle,
   Layers,
   PenLine,
-  Sparkles,
 } from "lucide-react";
-import { AiStopButton } from "./AiStopButton";
 import { api, date, kinds, message } from "./api";
 import { formatPublishedDate, formatRelativeDay, publicationDateLabel } from "./discoveryDisplay";
-import { UnratedFilter } from "./EvaluationBadge";
+import { invalidateDiscoverCache } from "./DiscoverView";
 import { SignalCard } from "./SignalCard";
 import { SleepLearningSummary } from "./SleepLearningSummary";
 import type {
@@ -65,8 +63,6 @@ export function TodayView({
 }) {
   const [briefing, setBriefing] = useState<DailyBriefingResponse | null>(null);
   const [signals, setSignals] = useState<SignalCluster[]>([]);
-  const [unratedOnly, setUnratedOnly] = useState(false);
-  const [evaluationRevision, setEvaluationRevision] = useState(0);
   const [columnClusters, setColumnClusters] = useState<VaultTopicCluster[]>([]);
   const [recentOutputs, setRecentOutputs] = useState<Output[]>([]);
   const [loading, setLoading] = useState(true);
@@ -81,7 +77,7 @@ export function TodayView({
   const loadBriefing = (signal?: AbortSignal) => {
     setLoading(true);
     setError("");
-    const qs = new URLSearchParams({ domain, unrated_only: unratedOnly ? "1" : "0" });
+    const qs = new URLSearchParams({ domain, unrated_only: "0" });
     Promise.all([
       api<DailyBriefingResponse>(`/briefing/today?${qs}`, { signal }),
       api<{ clusters: VaultTopicCluster[] }>("/library/clusters?limit=16&include_archive=0", { signal }).catch(
@@ -111,7 +107,7 @@ export function TodayView({
     const controller = new AbortController();
     loadBriefing(controller.signal);
     return () => controller.abort();
-  }, [domain, unratedOnly, evaluationRevision, refreshKey, screening.completion]);
+  }, [domain, refreshKey, screening.completion]);
 
   useEffect(() => {
     return () => {
@@ -119,16 +115,9 @@ export function TodayView({
     };
   }, []);
 
-  const extractSignals = () => {
-    setError("");
-    setToast("");
-    void screening.start();
-  };
-
   const handleDismissed = (cluster: SignalCluster, effect: string, rev?: number) => {
     if (rev) onTasteRevision(rev);
     setSignals((prev) => prev.filter((s) => s.id !== cluster.id));
-    if (unratedOnly) setEvaluationRevision((value) => value + 1);
     setUndoItem({ cluster, effect });
     if (undoTimer.current) window.clearTimeout(undoTimer.current);
     undoTimer.current = window.setTimeout(() => setUndoItem(null), 4500);
@@ -167,7 +156,7 @@ export function TodayView({
       "",
       `> 扫描 ${briefing.funnel.scanned_sources} 源 · ${briefing.funnel.raw_candidates} 动态 → 过滤 ${briefing.funnel.noise_filtered_pct}% 噪音 → 提纯 ${signals.length} 条一手高价值信息`,
       "",
-      ...(!unratedOnly ? ["## 今日态势综述", briefing.synthesis, ""] : []),
+      "## 今日态势综述", briefing.synthesis, "",
       "## 高价值信息",
       ...signals.flatMap((s, idx) => {
         const primary = s.members.find((m) => m.is_primary === 1) || s.members[0];
@@ -195,9 +184,14 @@ export function TodayView({
   };
 
   const todayStats = briefing?.today_stats;
-  const visibleSignals = unratedOnly ? signals.filter((s) => !s.evaluation && !s.user_verdict) : signals;
-  const todaySignals = visibleSignals.filter((s) => s.is_today_new !== false);
-  const recentSignals = visibleSignals.filter((s) => s.is_today_new === false);
+  const sortUnratedFirst = (items: SignalCluster[]) =>
+    [...items].sort((a, b) => {
+      const aRated = a.evaluation || a.user_verdict ? 1 : 0;
+      const bRated = b.evaluation || b.user_verdict ? 1 : 0;
+      return aRated - bRated;
+    });
+  const todaySignals = sortUnratedFirst(signals.filter((s) => s.is_today_new !== false));
+  const recentSignals = signals.filter((s) => s.is_today_new === false);
   const recentGroups = new Map<string, SignalCluster[]>();
   for (const sig of recentSignals) {
     const dayKey = sig.latest_seen_day || sig.day;
@@ -205,7 +199,9 @@ export function TodayView({
     if (grp) grp.push(sig);
     else recentGroups.set(dayKey, [sig]);
   }
-  const sortedRecentGroups = [...recentGroups.entries()].sort(([a], [b]) => b.localeCompare(a));
+  const sortedRecentGroups = [...recentGroups.entries()]
+    .sort(([a], [b]) => b.localeCompare(a))
+    .map(([dayKey, group]) => [dayKey, sortUnratedFirst(group)] as const);
 
   const renderSignalCard = (signal: SignalCluster) => (
     <SignalCard
@@ -216,9 +212,12 @@ export function TodayView({
         refresh();
       }}
       onDismissed={handleDismissed}
-      onFeedback={(verdict, effect, rev) => {
+      onFeedback={(verdict, effect, rev, rawVerdict, evaluation) => {
+        invalidateDiscoverCache();
+        if (rawVerdict) {
+          setSignals((prev) => prev.map((s) => s.id === signal.id ? { ...s, user_verdict: rawVerdict, evaluation: evaluation ?? s.evaluation } : s));
+        }
         if (rev) onTasteRevision(rev);
-        if (unratedOnly) setEvaluationRevision((value) => value + 1);
         setToast(`已记录「${verdict}」：${effect}`);
       }}
       onOpenKnowledge={openKnowledge}
@@ -279,7 +278,6 @@ export function TodayView({
           ))}
         </div>
         <div style={{ display: "flex", gap: 6, flex: "none" }}>
-          <UnratedFilter active={unratedOnly} onChange={setUnratedOnly} />
           {briefing && (
             <button
               type="button"
@@ -311,7 +309,7 @@ export function TodayView({
         <div className="v5-stack">
           {todaySignals.length > 0 ? (
             <>
-              {!unratedOnly && briefing?.synthesis && (
+              {briefing?.synthesis && (
                 <section className="v5-synthesis">
                   <div className="v5-synthesis-head">
                     <span className="v5-synthesis-label">今日跨源态势综述</span>
@@ -333,9 +331,7 @@ export function TodayView({
           ) : (
             (!loading || briefing) && (
               <>
-                {unratedOnly ? (
-                  <Empty>{loading ? "正在读取未评价信号…" : "今日暂无未评价的新增信号。"}</Empty>
-                ) : <section className="v5-today-status-card" aria-label="今日新增状态">
+                <section className="v5-today-status-card" aria-label="今日新增状态">
                   <div className="v5-today-status-head">
                     <span className="v5-badge neutral">今日 · {briefing?.day || "当前"}</span>
                     <h3>今日暂无新增高价值信号</h3>
@@ -346,7 +342,7 @@ export function TodayView({
                         ? screening.status?.model_ready === false
                           ? `今日收到 ${todayStats!.raw_count} 条订阅更新（${todayStats!.pending_count} 条待筛选：尚未配置可用模型），可直接阅读原文，或配置模型后执行 AI 萃取。`
                           : screening.status?.model_ready === true && !screening.status.automatic_enabled
-                            ? `今日收到 ${todayStats!.raw_count} 条订阅更新（${todayStats!.pending_count} 条待筛选：自动 AI 筛选默认未开启），可点下方「AI 萃取」或前往发现设置开启定时筛选。`
+                            ? `今日收到 ${todayStats!.raw_count} 条订阅更新（${todayStats!.pending_count} 条待筛选：自动 AI 筛选默认未开启），可前往「发现」执行 AI 萃取或开启定时筛选。`
                             : `今日收到 ${todayStats!.raw_count} 条订阅更新，可直接阅读原文。`
                         : `今日收到 ${todayStats!.raw_count} 条订阅更新，可直接阅读原文。`
                       : "今日暂无订阅更新。"}
@@ -355,20 +351,8 @@ export function TodayView({
                     <a className="v5-btn primary" href="#discover/collected">
                       <Compass size={15} aria-hidden="true" /> {(todayStats?.raw_count ?? 0) > 0 ? "查看原文动态" : "查看采集进度"}
                     </a>
-                    {((todayStats?.pending_count ?? 0) > 0 || screening.busy) && (
-                      <AiStopButton
-                        className="v5-btn"
-                        busy={screening.busy}
-                        busyLabel="AI 萃取中…"
-                        onStop={() => void screening.stop()}
-                        onClick={extractSignals}
-                        icon={<Sparkles size={14} aria-hidden="true" />}
-                      >
-                        AI 萃取
-                      </AiStopButton>
-                    )}
                   </div>
-                </section>}
+                </section>
               </>
             )
           )}

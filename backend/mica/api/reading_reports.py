@@ -472,10 +472,28 @@ _POSITIVE_SIGNAL_VERDICTS = frozenset({
 
 
 def _maybe_promote(state: Any, target_type: str, target_id: str, result: dict[str, Any]) -> dict[str, Any]:
-    briefing = getattr(state, "briefing", None)
-    if briefing is not None and target_type == "candidate" and result.get("verdict") in _POSITIVE_SIGNAL_VERDICTS:
-        if pid := briefing.promote_candidate_to_signal(target_id):
-            result["promoted_cluster_id"] = pid
+    verdict = result.get("verdict")
+    if verdict in _POSITIVE_SIGNAL_VERDICTS:
+        briefing = getattr(state, "briefing", None)
+        if briefing is not None and target_type == "candidate":
+            if pid := briefing.promote_candidate_to_signal(target_id):
+                result["promoted_cluster_id"] = pid
+        elif target_type == "knowledge_page":
+            releases = getattr(state, "releases", None)
+            if releases is not None:
+                try:
+                    releases.verify_knowledge_page(target_id)
+                except Exception:
+                    pass
+        elif target_type == "item":
+            try:
+                with state.workspace.connection(write=True) as db:
+                    db.execute(
+                        "UPDATE items SET trust_tier='human_verified' WHERE id=? AND trust_tier!='human_verified'",
+                        (target_id,),
+                    )
+            except Exception:
+                pass
     return result
 
 

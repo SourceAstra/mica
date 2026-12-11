@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import math
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 import struct
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -12,8 +15,12 @@ from bs4 import BeautifulSoup
 from .sources import _https_get, public_url
 
 MAX_COVER_BYTES = 2 * 1024 * 1024
-MAX_COVER_WIDTH = 720
-_SKIP_IMG_RE = re.compile(r"(?:avatar|logo|icon|qrcode|emoji|spacer)", re.I)
+MAX_COVER_WIDTH = 880
+_SKIP_IMG_RE = re.compile(
+    r"(?:avatar|logo|icon|favicon|qrcode|emoji|spacer|badge|pixel|tracker|blank|placeholder|spinner|gravatar|default-og|doubleclick)",
+    re.I,
+)
+_ARXIV_ABS_RE = re.compile(r"^https?://(?:www\.)?arxiv\.org/abs/([0-9]{4}\.[0-9]{4,5}(?:v\d+)?)", re.I)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -164,31 +171,83 @@ def _candidate_web_image_urls(html: str, page_url: str) -> list[str]:
         m = re.match(r"^\s*(\d+)", str(val))
         return not m or int(m.group(1)) >= minimum
 
-    containers = soup.select("#js_content, article, main") or [soup]
-    for box in containers:
-        for img in box.find_all("img", limit=24):
-            if not (_dim_ok(img.get("width"), 240) and _dim_ok(img.get("height"), 120)):
-                continue
-            _add(str(img.get("data-src") or img.get("src") or ""))
-            if len(urls) >= 6:
-                break
-        if len(urls) >= 6:
-            break
-
+    # 优先社交分享头图（GitHub / 博客 / Substack 通常质量显著高于正文首张杂图）
     for attr, key in (("property", "og:image"), ("name", "twitter:image"), ("property", "twitter:image")):
         tag = soup.find("meta", attrs={attr: re.compile(f"^{re.escape(key)}$", re.I)})
         if tag and tag.get("content"):
             _add(str(tag["content"]))
+
+    def _best_srcset(srcset_val: Any) -> str:
+        best_url, best_w = "", -1
+        for part in str(srcset_val or "").split(","):
+            tokens = part.strip().split()
+            if not tokens:
+                continue
+            cand_u = tokens[0]
+            w = 0
+            if len(tokens) >= 2:
+                mw = re.match(r"^(\d+)(?:w|x)$", tokens[1], re.I)
+                if mw:
+                    w = int(mw.group(1))
+            if w >= best_w:
+                best_w, best_url = w, cand_u
+        return best_url
+
+    containers = soup.select("#js_content, article, main, figure") or [soup]
+    for box in containers:
+        for src_tag in box.find_all("source", limit=12):
+            if src_tag.get("srcset"):
+                _add(_best_srcset(src_tag.get("srcset")))
+                if len(urls) >= 6:
+                    break
+        for img in box.find_all("img", limit=24):
+            if not (_dim_ok(img.get("width"), 240) and _dim_ok(img.get("height"), 120)):
+                continue
+            raw_src = (
+                img.get("data-src")
+                or img.get("data-original")
+                or _best_srcset(img.get("srcset"))
+                or img.get("src")
+                or ""
+            )
+            _add(str(raw_src))
+            if len(urls) >= 6:
+                break
+        if len(urls) >= 6:
+            break
     return urls
 
 
 def extract_web_cover(workspace: Any, html: str, page_url: str) -> tuple[str, str, str]:
-    """从网页 HTML 提取首张合格大图或 og:image，SSRF 校验+防盗链拉取并写入对象库。"""
+    """从网页 HTML 提取首张合格大图或 og:image（arXiv /abs/ 自动尝试 /html/ 首图），SSRF 校验+防盗链拉取并写入对象库。"""
     try:
         candidates = _candidate_web_image_urls(html, page_url)
+        effective_url = page_url
+        is_arxiv_fig = False
+        if not candidates:
+            m_arxiv = _ARXIV_ABS_RE.match((page_url or "").strip())
+            if m_arxiv:
+                arxiv_html_url = f"https://arxiv.org/html/{m_arxiv.group(1)}"
+                try:
+                    raw_html, _ = _https_get(
+                        public_url(arxiv_html_url),
+                        "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
+                        deadline_seconds=4.5,
+                        check_dns=True,
+                        max_bytes=512 * 1024,
+                    )
+                    candidates = _candidate_web_image_urls(
+                        raw_html.decode("utf-8", errors="ignore"),
+                        arxiv_html_url + "/",
+                    )
+                    if candidates:
+                        effective_url = arxiv_html_url + "/"
+                        is_arxiv_fig = True
+                except Exception:
+                    pass
         if not candidates:
             return "", "", ""
-        parsed = urlsplit(page_url)
+        parsed = urlsplit(effective_url)
         referer = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else ""
         extra = {"Referer": referer} if referer else None
         for img_url in candidates[:6]:
@@ -197,7 +256,7 @@ def extract_web_cover(workspace: Any, html: str, page_url: str) -> tuple[str, st
                 raw, _ = _https_get(
                     safe_url,
                     "image/webp,image/jpeg,image/png,image/*;q=0.8,*/*;q=0.5",
-                    deadline_seconds=3.0,
+                    deadline_seconds=6.0,
                     check_dns=True,
                     max_bytes=MAX_COVER_BYTES,
                     extra_headers=extra,
@@ -207,7 +266,7 @@ def extract_web_cover(workspace: Any, html: str, page_url: str) -> tuple[str, st
             encoded = _compress_image_bytes(raw, min_w=240, min_h=120, min_ratio=0.35, max_ratio=3.5)
             if encoded:
                 digest = workspace.write_object(encoded)
-                return digest, "web_image", ""
+                return digest, ("pdf_figure" if is_arxiv_fig else "web_image"), ""
     except Exception:
         return "", "", ""
     return "", "", ""
@@ -231,16 +290,23 @@ def extract_pdf_cover(workspace: Any, pdf_bytes: bytes) -> tuple[str, str, str]:
             return "", "", ""
         meta = str(page_count)
         seen_xrefs: set[int] = set()
-        for page_idx in range(min(3, page_count)):
-            for info in doc[page_idx].get_images(full=True):
+        for page_idx in range(min(4, page_count)):
+            page = doc[page_idx]
+            for info in page.get_images(full=True):
                 xref, smask, w, h = info[0], info[1], info[2], info[3]
-                if smask or xref in seen_xrefs or w < 300 or h < 180 or not (0.4 <= (w / float(h)) <= 3.0):
+                if xref in seen_xrefs or w < 260 or h < 150 or not (0.38 <= (w / float(h)) <= 3.2):
                     continue
                 seen_xrefs.add(xref)
                 try:
-                    pix = fitz.Pixmap(doc, xref)
-                    if pix.alpha or pix.n > 3 or pix.colorspace != fitz.csRGB:
-                        pix = fitz.Pixmap(fitz.csRGB, pix)
+                    if smask:
+                        rects = page.get_image_rects(xref)
+                        if not rects:
+                            continue
+                        pix = page.get_pixmap(clip=rects[0], dpi=150, alpha=False)
+                    else:
+                        pix = fitz.Pixmap(doc, xref)
+                        if pix.alpha or pix.n > 3 or pix.colorspace != fitz.csRGB:
+                            pix = fitz.Pixmap(fitz.csRGB, pix)
                     if _is_low_variance_rgb(pix.samples, pix.n):
                         continue
                     encoded = _encode_pixmap(pix)
@@ -306,3 +372,81 @@ def save_candidate_cover(
 
 def is_valid_cover_hash(cover_hash: str) -> bool:
     return bool(_HEX64_RE.fullmatch(cover_hash or ""))
+
+
+_WEB_COVER_COOLDOWN_SEC = 6 * 3600
+_WEB_COVER_LOCK = threading.Lock()
+_WEB_COVER_ATTEMPTS: dict[str, float] = {}
+_WEB_COVER_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _cover_executor() -> ThreadPoolExecutor:
+    global _WEB_COVER_EXECUTOR
+    if _WEB_COVER_EXECUTOR is None:
+        _WEB_COVER_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="mica-cover")
+    return _WEB_COVER_EXECUTOR
+
+
+def fetch_web_cover_for_url(workspace: Any, candidate_id: str, page_url: str) -> tuple[str, str, str]:
+    """为仅有链接/短摘的网页候选补抓页面 HTML 并提取封面图（含 SSRF 校验，绝不抛异常）。"""
+    clean_url = str(page_url or "").strip()
+    if not candidate_id or not clean_url.startswith(("http://", "https://")):
+        return "", "", ""
+    try:
+        with workspace.connection() as db:
+            cols = {r[1] for r in db.execute("PRAGMA table_info(feed_candidates)")}
+            if "cover_hash" not in cols:
+                return "", "", ""
+            row = db.execute("SELECT cover_hash FROM feed_candidates WHERE id=?", (candidate_id,)).fetchone()
+            if row is None or str(row["cover_hash"] or "").strip():
+                return "", "", ""
+        fetched = _https_get(
+            clean_url,
+            accept="text/html,application/xhtml+xml,*/*;q=0.8",
+            timeout=5.0,
+            max_bytes=1_500_000,
+        )
+        if not fetched:
+            return "", "", ""
+        raw_html, final_url = fetched
+        html_text = raw_html.decode("utf-8", errors="ignore")
+        if not html_text.strip():
+            return "", "", ""
+        return save_candidate_cover(workspace, candidate_id, html=html_text, page_url=final_url or clean_url)
+    except Exception:
+        return "", "", ""
+
+
+def schedule_web_cover_backfill(
+    workspace: Any,
+    items: list[tuple[str, str]],
+    *,
+    max_items: int = 8,
+) -> int:
+    """后台异步为缺封面的网页信号补抓封面图，带 6 小时冷却去重，不阻塞列表接口。"""
+    now = time.monotonic()
+    picked: list[tuple[str, str]] = []
+    with _WEB_COVER_LOCK:
+        if len(_WEB_COVER_ATTEMPTS) > 2048:
+            cutoff = now - _WEB_COVER_COOLDOWN_SEC
+            for k in [k for k, ts in _WEB_COVER_ATTEMPTS.items() if ts < cutoff]:
+                _WEB_COVER_ATTEMPTS.pop(k, None)
+        for cid, url in items:
+            if len(picked) >= max_items:
+                break
+            if not cid or not str(url or "").startswith(("http://", "https://")):
+                continue
+            last = _WEB_COVER_ATTEMPTS.get(cid)
+            if last is not None and (now - last) < _WEB_COVER_COOLDOWN_SEC:
+                continue
+            _WEB_COVER_ATTEMPTS[cid] = now
+            picked.append((cid, url))
+    if not picked:
+        return 0
+    ex = _cover_executor()
+    for cid, url in picked:
+        try:
+            ex.submit(fetch_web_cover_for_url, workspace, cid, url)
+        except RuntimeError:
+            break
+    return len(picked)

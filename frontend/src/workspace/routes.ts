@@ -11,7 +11,7 @@ export const settingsTabs = [
   { id: "discovery", label: "发现", group: "日常设置" },
   { id: "models", label: "模型与预算", group: "日常设置" },
   { id: "studio", label: "创作台", group: "日常设置" },
-  { id: "language", label: "输出语言", group: "日常设置" },
+  { id: "language", label: "通用与显示", group: "日常设置" },
   { id: "prompts", label: "领域策略", group: "规则与连接" },
   { id: "delivery", label: "手机", group: "规则与连接" },
   { id: "autonomy", label: "自治", group: "规则与连接" },
@@ -78,7 +78,7 @@ export function readWorkspaceLocation(): WorkspaceLocation {
       const modelTab = detail === "add" ? detail : modelSettingsTabs.find((entry) => entry.id === detail)?.id ?? "pool";
       return {
         page,
-        tab: settingsTabs.find((entry) => entry.id === view)?.id ?? "models",
+        tab: view === "display" ? "language" : (settingsTabs.find((entry) => entry.id === view)?.id ?? "models"),
         discoveryTab: discoverySettingsTabs.find((entry) => entry.id === detail)?.id ?? "automation",
         modelTab,
         modelApp: view === "models" && modelTab === "routes" ? appKey(selection) : undefined,

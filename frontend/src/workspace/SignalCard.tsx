@@ -6,7 +6,6 @@ import {
   Bookmark,
   Check,
   ChevronDown,
-  Target,
   Trash2,
 } from "lucide-react";
 import { api, message } from "./api";
@@ -18,7 +17,8 @@ import {
 } from "./EvaluationBadge";
 import type { EvaluateResponse } from "./EvaluationBadge";
 import { LearningEvidence } from "./LearningEvidence";
-import { ReadingClaimSummary, TechnicalReadingAction } from "./TechnicalReading";
+import { CardVisualCover, hasCardVisualCover } from "./MetricCover";
+import { ReadingClaimSummary, TechnicalReadingAction, readingClaimLabel } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
 import { KeepTopicsModal } from "./TopicTagsModal";
 import { formatPublishedDate, formatShortDayChip, publicationDateLabel, isPlaceholderTitle } from "./discoveryDisplay";
@@ -46,7 +46,7 @@ export function SignalCard({
   signal: SignalCluster;
   onKept: (kind: "snapshot" | "paper") => void;
   onDismissed?: (signal: SignalCluster, effect: string, tasteRevision?: number) => void;
-  onFeedback: (verdict: string, effect: string, tasteRevision?: number) => void;
+  onFeedback: (verdict: string, effect: string, tasteRevision?: number, rawVerdict?: UnifiedFeedbackVerdict | null, evaluation?: SignalCluster["evaluation"]) => void;
   onOpenKnowledge?: (pageId: string) => void;
 }) {
   const [breakdownOpen, setBreakdownOpen] = useState(false);
@@ -59,9 +59,6 @@ export function SignalCard({
   useEffect(() => setSummary(signal.summary), [signal.summary]);
   const [cardTitle, setCardTitle] = useState(signal.title);
   useEffect(() => setCardTitle(signal.title), [signal.title]);
-  const [imgFailed, setImgFailed] = useState(false);
-  useEffect(() => setImgFailed(false), [signal.cover_hash, signal.id]);
-  const coverHash = imgFailed ? "" : signal.cover_hash;
   const [kept, setKept] = useState<{ itemId: string; pageId?: string } | null>(null);
   const [pickingTopics, setPickingTopics] = useState(false);
   const [localError, setLocalError] = useState("");
@@ -116,18 +113,22 @@ export function SignalCard({
   const handleFeedback = async (next: UnifiedFeedbackVerdict) => {
     const claimId = readingClaim?.id ?? "";
     if (busy || (next === activeVerdict && claimId === (evalState?.reading_claim_id ?? ""))) return;
+    const prevVerdict = verdict;
     setBusy("fb");
     setLocalError("");
+    if (next !== "irrelevant") setVerdict(next);
     try {
       const res = await submitUnifiedFeedback("signal_cluster", signal.id, next, undefined, undefined, claimId);
-      setVerdict(normalizeUnifiedVerdict(res.verdict, res.evaluation));
+      const resolved = normalizeUnifiedVerdict(res.verdict, res.evaluation) ?? next;
+      setVerdict(resolved);
       setEvalState(res.evaluation ?? null);
       if (next === "irrelevant" && onDismissed) {
         onDismissed(signal, res.effect, res.taste_revision ?? undefined);
       } else {
-        onFeedback(UNIFIED_VERDICT_LABELS[next], res.effect, res.taste_revision ?? undefined);
+        onFeedback(UNIFIED_VERDICT_LABELS[next], res.effect, res.taste_revision ?? undefined, resolved, res.evaluation ?? null);
       }
     } catch (e) {
+      setVerdict(prevVerdict);
       setLocalError(message(e));
     } finally {
       setBusy("");
@@ -196,6 +197,8 @@ export function SignalCard({
         UNIFIED_VERDICT_LABELS[nextVerdict],
         res.effect,
         res.taste_revision ?? undefined,
+        nextVerdict,
+        res.evaluation ?? null,
       );
     }
   };
@@ -232,9 +235,14 @@ export function SignalCard({
         className={`v5-signal v5-swipe-card${conflictId ? " conflict" : ""}${isMutedFeedback ? " is-muted-feedback" : ""}${isHighValue ? " is-high-value" : ""}${dragging ? " dragging" : ""}`}
         style={dragX ? { transform: `translateX(${dragX}px)` } : undefined}
       >
-        <header className={`v5-signal-head${coverHash ? " has-cover" : ""}`}>
+        <header className="v5-signal-head">
           <h2>{cardTitle}</h2>
           <div className="v5-signal-score-wrap">
+            {readingClaim && (
+              <span className="v5-reading-status-badge" title="已完成技术伴读">
+                {readingClaimLabel(readingClaim)}
+              </span>
+            )}
             {hasBreakdown ? (
               <button
                 type="button"
@@ -274,15 +282,6 @@ export function SignalCard({
               </a>
             ))}
           </div>
-          {coverHash && (
-            <img
-              className={`v5-signal-cover${signal.cover_kind === "pdf_figure" ? " is-figure" : ""}`}
-              src={`/api/v1/discovery/covers/${encodeURIComponent(coverHash)}`}
-              alt=""
-              loading="lazy"
-              onError={() => setImgFailed(true)}
-            />
-          )}
         </header>
 
         {hasBreakdown && breakdown && (
@@ -301,15 +300,30 @@ export function SignalCard({
           </div>
         )}
 
-        <ReadingClaimSummary claim={readingClaim} fallback={signal.core_claim || summary} result={signal.core_result} />
-
-        {Boolean(signal.why_you) && (
-          <div className="v5-signal-insights">
-            {signal.why_you && (
-              <p className="v5-signal-fit"><Target size={14} aria-hidden="true" /> {signal.why_you}</p>
-            )}
-          </div>
-        )}
+        {(() => {
+          const metricText = signal.core_result || readingClaim?.text || summary;
+          const hasCover = hasCardVisualCover(signal.cover_hash, cardTitle, metricText, signal.domain);
+          return (
+            <div className={`v5-signal-content${hasCover ? " has-cover" : ""}`}>
+              <ReadingClaimSummary
+                claim={readingClaim}
+                fallback={signal.core_claim || summary}
+                result={signal.core_result}
+                whyYou={signal.why_you}
+                hideBadge
+              />
+              {hasCover && (
+                <CardVisualCover
+                  coverHash={signal.cover_hash}
+                  coverKind={signal.cover_kind}
+                  title={cardTitle}
+                  text={metricText}
+                  domain={signal.domain}
+                />
+              )}
+            </div>
+          );
+        })()}
 
         {signal.conflict_summary && (
           <div className="v5-conflict-box">

@@ -39,11 +39,17 @@ import { RemoteOpsSettings } from "../channels/RemoteOpsSettings";
 import { DomainPolicySettings, type DomainPolicySection } from "./DomainPolicySettings";
 import { ModelSettings } from "./ModelSettings";
 import { OutputLanguageSettings } from "./OutputLanguageSettings";
+import {
+  applyTextScalePct,
+  loadTextScalePct,
+  TEXT_SCALE_DEFAULT,
+  TEXT_SCALE_PRESETS,
+} from "./textScale";
 import { settingsTabs } from "./routes";
 import { SettingsNavigation } from "./SettingsLayout";
 import { WorkerSettings } from "./WorkerSettings";
 import type { DiscoverySettingsTab, ModelSettingsTab, SettingsSubtab, SettingsTab } from "./routes";
-import type { DiscoveryQuerySuggestion } from "./types";
+import type { DiscoveryOverview, DiscoveryQuerySuggestion } from "./types";
 import { Empty, StatusPill, Tabs, WorkspacePageHeader } from "./ui";
 import "./pages.css";
 import "./settings.css";
@@ -78,6 +84,96 @@ const mcpTools = [
   { id: "get_domain_brief", label: "读取领域摘要", field: "domain", input: "领域名称" },
   { id: "verify_statement", label: "核对陈述", field: "statement", input: "待核对的陈述" },
 ] as const;
+
+
+function TimezoneSettings({ onChanged }: { onChanged: () => void }) {
+  const [saved, setSaved] = useState<DiscoveryOverview | null>(null);
+  const [timezone, setTimezone] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void api<DiscoveryOverview>("/settings/discovery", { signal: controller.signal })
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        setSaved(data);
+        setTimezone(data.value.timezone);
+      })
+      .catch((e) => { if (!controller.signal.aborted) setError(message(e)); });
+    return () => controller.abort();
+  }, []);
+
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    const tz = timezone.trim();
+    if (!saved || !tz || busy) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const next = await api<DiscoveryOverview>("/settings/discovery", {
+        method: "PUT",
+        body: JSON.stringify({ ...saved.value, timezone: tz, revision_id: saved.revision_id }),
+      });
+      setSaved(next);
+      setTimezone(next.value.timezone);
+      setNotice("时区已保存。");
+      onChanged();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!saved) {
+    return (
+      <section className="settings-panel">
+        <h2>时区</h2>
+        {error ? (
+          error.includes("人物画像")
+            ? <p className="workspace-note">完成初始化并启用人物画像后，可在此调整工作区时区。</p>
+            : <p className="workspace-error" role="alert">{error}</p>
+        ) : (
+          <p role="status">正在读取时区设置…</p>
+        )}
+      </section>
+    );
+  }
+
+  const dirty = saved.value.timezone !== timezone.trim();
+  return (
+    <form className="settings-panel workspace-form" onSubmit={save}>
+      <h2>时区</h2>
+      <p className="workspace-note">用于每日定时采集、信号时间显示与后台任务调度。</p>
+      <div className="workspace-two">
+        <label>工作区时区
+          <input
+            required
+            list="workspace-timezones"
+            value={timezone}
+            onChange={(e) => setTimezone(e.target.value)}
+          />
+          <datalist id="workspace-timezones">
+            <option value="Asia/Shanghai" />
+            <option value="Asia/Tokyo" />
+            <option value="UTC" />
+            <option value="America/Los_Angeles" />
+            <option value="America/New_York" />
+            <option value="Europe/London" />
+          </datalist>
+        </label>
+      </div>
+      {error && <p className="workspace-error" role="alert">{error}</p>}
+      {notice && <p className="workspace-banner" role="status">{notice}</p>}
+      <div className="workspace-actions">
+        <button className="workspace-primary" disabled={busy || !dirty}>{busy ? "保存中…" : "保存时区"}</button>
+      </div>
+    </form>
+  );
+}
 
 export function SettingsView({
   tab,
@@ -128,6 +224,10 @@ export function SettingsView({
   const [mcpQuery, setMcpQuery] = useState("verify_statement");
   const [mcpArg, setMcpArg] = useState("");
   const [mcpResult, setMcpResult] = useState("");
+  const [textScalePct, setTextScalePct] = useState<number>(() => loadTextScalePct());
+  const updateTextScale = (pct: number) => {
+    setTextScalePct(applyTextScalePct(pct));
+  };
 
   // 存储与 GC
   const [storage, setStorage] = useState<{
@@ -686,10 +786,35 @@ export function SettingsView({
       )}
 
       {tab === "language" && (
-        <OutputLanguageSettings
-          onChanged={onChanged}
-          openModels={() => selectTab("models", "pool")}
-        />
+        <div className="workspace-stack">
+          <section className="settings-panel">
+            <div className="settings-head">
+              <div>
+                <h2>界面显示 · 文字放大比例</h2>
+                <p className="workspace-note" style={{ margin: "4px 0 0" }}>
+                  默认 100% 已按新闻资讯阅读尺度优化；点选下方比例即时全局生效，仅保存在本机浏览器。
+                </p>
+              </div>
+            </div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
+              {TEXT_SCALE_PRESETS.map((pct) => (
+                <button
+                  key={pct}
+                  type="button"
+                  className={`v5-chip v5-tabular${textScalePct === pct ? " active" : ""}`}
+                  onClick={() => updateTextScale(pct)}
+                >
+                  {pct}%{pct === TEXT_SCALE_DEFAULT ? "（默认）" : ""}
+                </button>
+              ))}
+            </div>
+          </section>
+          <OutputLanguageSettings
+            onChanged={onChanged}
+            openModels={() => selectTab("models", "pool")}
+          />
+          <TimezoneSettings onChanged={onChanged} />
+        </div>
       )}
       {tab === "workers" && <WorkerSettings onChanged={onChanged} />}
 

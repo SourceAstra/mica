@@ -1391,6 +1391,11 @@ export type UnifiedVaultDoc = {
   updated_at: string;
   curation?: ItemCuration;
   evaluation?: EvaluationSummary | null;
+  reading_oneliner?: string;
+  reading_claims?: string[];
+  cover_hash?: string;
+  cover_kind?: string;
+  from_mobile?: boolean;
 };
 
 export type RelatedDoc = {
@@ -1406,6 +1411,7 @@ export type RelatedDoc = {
   score: number;
   shared_concepts: string[];
   reason: string;
+  origin_url?: string;
   updated_at: string;
 };
 

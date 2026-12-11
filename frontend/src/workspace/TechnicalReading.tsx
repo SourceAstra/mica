@@ -2,6 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import {
+  AppWindow,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Layers,
   AlertCircle,
   ArrowLeft,
   ArrowUp,
@@ -13,9 +18,7 @@ import {
   Cpu,
   PanelRight,
   RefreshCw,
-  ShieldCheck,
   Trash2,
-  X,
 } from "lucide-react";
 import { api, message, streamSse } from "./api";
 import { LocalBadge } from "./ui";
@@ -38,10 +41,11 @@ import { MarkdownView } from "./MarkdownView";
 import { modelChoiceLabel } from "./modelPool";
 import { ReadingOriginalPane, useReadingOriginal } from "./ReadingOriginalPane";
 import type { OriginalView } from "./ReadingOriginalPane";
+import { RelatedDocsPanel, type ThemeSynthesisPayload } from "./RelatedDocsPanel";
 import { ReadingReportEditor } from "./ReadingReportEditor";
 import { settingsLocation } from "./routes";
 import { KeepTopicsModal } from "./TopicTagsModal";
-import type { DiscoveryPaper, KnowledgeEntry, ReaderChatMessage, ReadingCardClaim, ReadingEvaluation, UnifiedFeedbackVerdict } from "./types";
+import type { DiscoveryPaper, ReaderChatMessage, ReadingCardClaim, ReadingEvaluation, UnifiedFeedbackVerdict } from "./types";
 import { useReaderChat } from "./useReaderChat";
 import "./technicalReading.css";
 
@@ -148,16 +152,13 @@ export function ReadingEvaluationBar({
   const [reasonCode, setReasonCode] = useState(savedReasonCode);
   const [busy, setBusy] = useState(false);
   const [pickingTopics, setPickingTopics] = useState(false);
-  const [verifyBusy, setVerifyBusy] = useState(false);
   const [localKeptId, setLocalKeptId] = useState<string | null>(keptItemId ?? null);
-  const [knowledgeMeta, setKnowledgeMeta] = useState<{ revisionId: string; isL3: boolean } | null>(null);
   const [effectMsg, setEffectMsg] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
     setEffectMsg("");
     setError("");
-    setKnowledgeMeta(null);
   }, [targetType, targetId]);
 
   useEffect(() => {
@@ -168,31 +169,6 @@ export function ReadingEvaluationBar({
   useEffect(() => {
     setLocalKeptId(keptItemId ?? null);
   }, [keptItemId, targetId]);
-
-  useEffect(() => {
-    if (
-      targetType !== "knowledge_page" ||
-      visibility !== "public_source" ||
-      evaluation?.rating !== "high_value" ||
-      knowledgeMeta !== null
-    ) {
-      return;
-    }
-    const controller = new AbortController();
-    api<{ entry: KnowledgeEntry }>(`/knowledge/${encodeURIComponent(targetId)}`, {
-      signal: controller.signal,
-    })
-      .then((res) => {
-        if (!controller.signal.aborted) {
-          setKnowledgeMeta({
-            revisionId: res.entry.revision_id,
-            isL3: res.entry.trust_tier === "human_verified",
-          });
-        }
-      })
-      .catch(() => undefined);
-    return () => controller.abort();
-  }, [targetType, targetId, visibility, evaluation?.rating, knowledgeMeta]);
 
   const effectiveKeptId = keptItemId || localKeptId;
   const currentVerdict = normalizeUnifiedVerdict(null, evaluation);
@@ -234,38 +210,8 @@ export function ReadingEvaluationBar({
     onKept?.(res.item.id);
   };
 
-  const handleVerifyL3 = async () => {
-    if (verifyBusy || knowledgeMeta?.isL3) return;
-    setVerifyBusy(true);
-    setError("");
-    try {
-      let revId = knowledgeMeta?.revisionId || "";
-      if (!revId) {
-        const detail = await api<{ entry: KnowledgeEntry }>(`/knowledge/${encodeURIComponent(targetId)}`);
-        revId = detail.entry.revision_id;
-        if (detail.entry.trust_tier === "human_verified") {
-          setKnowledgeMeta({ revisionId: revId, isL3: true });
-          return;
-        }
-      }
-      await api(`/knowledge/${encodeURIComponent(targetId)}/verify`, {
-        method: "POST",
-        body: JSON.stringify({ revision_id: revId }),
-      });
-      setKnowledgeMeta({ revisionId: revId, isL3: true });
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setVerifyBusy(false);
-    }
-  };
-
   const showKeepAction = targetType === "candidate" && !paper && currentVerdict === "high_value";
   const showNoValueHint = targetType === "candidate" && currentVerdict === "irrelevant";
-  const showVerifyAction =
-    targetType === "knowledge_page" &&
-    visibility === "public_source" &&
-    currentVerdict === "high_value";
 
   const currentOption = currentVerdict
     ? EVALUATION_OPTIONS.find((item) => item.verdict === currentVerdict)
@@ -343,7 +289,7 @@ export function ReadingEvaluationBar({
         </div>
       </div>
 
-      {(effectMsg || paper?.downloaded || showKeepAction || showNoValueHint || showVerifyAction || error) && (
+      {(effectMsg || paper?.downloaded || showKeepAction || showNoValueHint || error) && (
         <div className="tr-eval-feedback">
           {effectMsg && (
             <span className="tr-eval-effect" role="status">
@@ -372,23 +318,6 @@ export function ReadingEvaluationBar({
           )}
           {showNoValueHint && (
             <span className="tr-eval-hint">已标记为没用</span>
-          )}
-          {showVerifyAction && (
-            knowledgeMeta?.isL3 ? (
-              <span className="v5-badge solid-mica">
-                <Check size={12} aria-hidden="true" /> 已为 L3 权威
-              </span>
-            ) : (
-              <button
-                type="button"
-                className="v5-btn soft"
-                disabled={verifyBusy}
-                onClick={() => void handleVerifyL3()}
-              >
-                <ShieldCheck size={14} aria-hidden="true" />
-                {verifyBusy ? "核验中…" : "升格 L3 权威"}
-              </button>
-            )
           )}
           {error && (
             <div className="tr-eval-error-row">
@@ -539,10 +468,13 @@ function coverageLabel(ws: ReadingWorkspaceResponse | null): { text: string; ton
   return { text: "待准备", tone: "neutral" };
 }
 
-function TechnicalReadingWorkbench({
+export function TechnicalReadingWorkbench({
   targetType,
   targetId,
   initialModelUid = "",
+  initialLayout = "split",
+  initialRightPanel = "ai",
+  backLabel = "返回",
   articles,
   onArticleChange,
   onSavedNote,
@@ -550,11 +482,16 @@ function TechnicalReadingWorkbench({
   onClaimChanged,
   onSummaryChanged,
   onKept,
+  onOpenDoc,
+  onLaunchSynthesis,
   onClose,
 }: {
   targetType: TargetType;
   targetId: string;
   initialModelUid?: string;
+  initialLayout?: "source" | "split" | "focus";
+  initialRightPanel?: "ai" | "related";
+  backLabel?: string;
   articles?: ReadingArticle[];
   onArticleChange?: (id: string) => void;
   onSavedNote?: () => void;
@@ -562,6 +499,8 @@ function TechnicalReadingWorkbench({
   onClaimChanged?: Target["onClaimChanged"];
   onSummaryChanged?: Target["onSummaryChanged"];
   onKept?: (itemId: string, kind: "snapshot" | "paper") => void;
+  onOpenDoc?: (targetType: "knowledge_page" | "item", targetId: string) => void;
+  onLaunchSynthesis?: (payload: ThemeSynthesisPayload) => void;
   onClose: () => void;
 }) {
   const [mode, setMode] = useState<ReadingMode>("choose");
@@ -577,7 +516,8 @@ function TechnicalReadingWorkbench({
   const [editingReport, setEditingReport] = useState<EditableReport | null>(null);
   const [streaming, setStreaming] = useState(false);
 
-  const [layoutMode, setLayoutMode] = useState<"split" | "focus">("split");
+  const [layoutMode, setLayoutMode] = useState<"source" | "split" | "focus">(initialLayout);
+  const [rightPanel, setRightPanel] = useState<"ai" | "related">(initialRightPanel);
   const [leftMode, setLeftMode] = useState<OriginalView>("text");
   const [mobileTab, setMobileTab] = useState<"ai" | "source">("ai");
   const [activePassageId, setActivePassageId] = useState("");
@@ -898,7 +838,7 @@ function TechnicalReadingWorkbench({
   const title = ws?.title || articles?.find((article) => article.id === targetId)?.title || "AI 伴读";
   const normalizedVisibility: "public_source" | "local_only" =
     ws?.visibility === "local_only" ? "local_only" : "public_source";
-  const showEvaluation = Boolean(ws && !loading && (targetType === "candidate" || readingModeOpened.current));
+  const showEvaluation = Boolean(ws && !loading && layoutMode !== "source" && (targetType === "candidate" || readingModeOpened.current));
   const claim = ws?.reading_claim;
   const visibleReportKey = mode === "gemini" ? ws?.external_report?.updated_at : mode === "internal" ? ws?.report.report?.id : null;
   const observedClaim = claim?.coverage === "short" || (visibleReportKey && claim?.report_key === visibleReportKey) ? claim : null;
@@ -1020,37 +960,107 @@ function TechnicalReadingWorkbench({
   return (
     <div className="tr-overlay" role="dialog" aria-modal="true" aria-label="AI 伴读工作台" onClick={requestClose}>
       <div className="tr-shell" onClick={(e) => e.stopPropagation()}>
-        <header className="tr-topbar">
+        <header className={`tr-topbar${layoutMode === "source" ? " is-source" : ""}`}>
           <div className="tr-topbar-left">
-            <button type="button" className="tr-icon-btn" onClick={back} aria-label={mode === "choose" || hasSavedReading ? "返回" : "返回伴读方式"}>
-              <ArrowLeft size={16} aria-hidden="true" />
+            <button ref={closeButtonRef} type="button" className="v5-btn tr-back-btn" onClick={back} aria-label={backLabel} title={`${backLabel} (Esc)`}>
+              <ArrowLeft size={15} aria-hidden="true" />
+              <span>{mode !== "choose" && !hasSavedReading && layoutMode !== "source" ? "伴读方式" : backLabel}</span>
             </button>
             <div className="tr-title-wrap">
               <h2 title={title}>{title}</h2>
-              <div className="tr-title-meta">
-                <span className={`v5-badge ${badge.tone}`}>{badge.text}</span>
-                {ws?.visibility === "local_only" && <LocalBadge label="仅本地 · 不外发" />}
-                {ws?.domain && <span className="tr-meta-chip">{ws.domain}</span>}
-                {sourceUrl && (
-                  <a href={sourceUrl} target="_blank" rel="noreferrer" className="tr-ext-link">
-                    原文链接 <ArrowUpRight size={12} aria-hidden="true" />
-                  </a>
-                )}
-              </div>
+              {layoutMode !== "source" && (
+                <div className="tr-title-meta">
+                  <span className={`v5-badge ${badge.tone}`}>{badge.text}</span>
+                  {ws?.visibility === "local_only" && <LocalBadge label="仅本地 · 不外发" />}
+                  {ws?.domain && <span className="tr-meta-chip">{ws.domain}</span>}
+                  {sourceUrl && (
+                    <a href={sourceUrl} target="_blank" rel="noreferrer" className="tr-ext-link">
+                      原文链接 <ArrowUpRight size={12} aria-hidden="true" />
+                    </a>
+                  )}
+                </div>
+              )}
             </div>
+            {layoutMode === "source" && sourceUrl && (
+              <a href={sourceUrl} target="_blank" rel="noreferrer" className="tr-ext-link">
+                原文 <ArrowUpRight size={12} aria-hidden="true" />
+              </a>
+            )}
           </div>
 
+          {layoutMode === "source" && ws && (
+            <div className="tr-topbar-center">
+              {ws.attachment.pdf_url || ws.attachment.html_url ? (
+                <div className="tr-seg" role="group" aria-label="原文视图切换">
+                  <button type="button" className={leftMode === "original" ? "active" : ""} onClick={() => setLeftMode("original")}>
+                    {ws.attachment.pdf_url ? "PDF 原件" : "网页原件"}
+                  </button>
+                  <button type="button" className={leftMode === "text" ? "active" : ""} onClick={() => setLeftMode("text")}>
+                    分段文本
+                  </button>
+                </div>
+              ) : source.needsDownload ? (
+                <button type="button" className="v5-btn primary" disabled={Boolean(source.busy)} onClick={() => void source.run("pdf")}>
+                  <Download size={13} aria-hidden="true" /> 下载 PDF
+                </button>
+              ) : source.needsWeb ? (
+                <button type="button" className="v5-btn soft" disabled={Boolean(source.busy)} onClick={() => void source.run(source.waiting ? "browser_save" : "browser")}>
+                  <AppWindow size={13} aria-hidden="true" /> {source.waiting ? "取回正文" : "取回网页正文"}
+                </button>
+              ) : null}
+            </div>
+          )}
+
           <div className="tr-topbar-right">
-            {ws && (
-              <button type="button" className="v5-btn tr-desktop-only"
-                onClick={() => setLayoutMode((current) => current === "split" ? "focus" : "split")}
-                title={layoutMode === "split" ? "切换单栏专注阅读" : "恢复左右双栏对照"}>
-                {layoutMode === "split" ? <PanelRight size={14} /> : <Columns2 size={14} />}
-                <span>{layoutMode === "split" ? "单栏专注" : "双栏对照"}</span>
-              </button>
+            {articles && articles.length > 1 && onArticleChange && (() => {
+              const idx = articles.findIndex((a) => a.id === targetId);
+              return (
+                <div className="tr-nav-group">
+                  <button type="button" className="tr-icon-btn" disabled={idx <= 0 || streaming || chatStreaming}
+                    title="上一篇" aria-label="上一篇" onClick={() => idx > 0 && onArticleChange(articles[idx - 1].id)}>
+                    <ChevronLeft size={15} aria-hidden="true" />
+                  </button>
+                  <button type="button" className="tr-icon-btn" disabled={idx < 0 || idx >= articles.length - 1 || streaming || chatStreaming}
+                    title="下一篇" aria-label="下一篇" onClick={() => idx >= 0 && idx < articles.length - 1 && onArticleChange(articles[idx + 1].id)}>
+                    <ChevronRight size={15} aria-hidden="true" />
+                  </button>
+                </div>
+              );
+            })()}
+
+            {ws && layoutMode === "source" ? (
+              <>
+                <button type="button" className="v5-btn" onClick={() => { setRightPanel("ai"); setLayoutMode("split"); }}>
+                  <Columns2 size={14} aria-hidden="true" /> <span>展开伴读</span>
+                </button>
+                {targetType !== "candidate" && onLaunchSynthesis && (
+                  <button type="button" className="v5-btn soft" onClick={() => { setRightPanel("related"); setLayoutMode("split"); }}>
+                    <Layers size={14} aria-hidden="true" /> <span>关联文章</span>
+                  </button>
+                )}
+              </>
+            ) : ws && (
+              <>
+                <button type="button" className="v5-btn tr-desktop-only"
+                  onClick={() => setLayoutMode("source")} title="收起伴读，专注阅读原文">
+                  <BookOpen size={14} aria-hidden="true" /> <span>纯阅读</span>
+                </button>
+                <button type="button" className="v5-btn tr-desktop-only"
+                  onClick={() => setLayoutMode((current) => current === "split" ? "focus" : "split")}
+                  title={layoutMode === "split" ? "仅看伴读面板" : "恢复左右双栏对照"}>
+                  {layoutMode === "split" ? <PanelRight size={14} /> : <Columns2 size={14} />}
+                  <span>{layoutMode === "split" ? "单栏伴读" : "双栏对照"}</span>
+                </button>
+                {targetType !== "candidate" && onLaunchSynthesis && (
+                  <button type="button" className={`v5-btn${rightPanel === "related" ? " primary" : " soft"}`}
+                    onClick={() => setRightPanel((p) => p === "related" ? "ai" : "related")}>
+                    <Layers size={14} aria-hidden="true" /> <span>{rightPanel === "related" ? "收起关联" : "关联文章"}</span>
+                  </button>
+                )}
+              </>
             )}
 
-            {showInternal && ws && (
+            {showInternal && layoutMode !== "source" && rightPanel === "ai" && ws && (
               <button
                 type="button"
                 className="v5-btn soft"
@@ -1062,14 +1072,10 @@ function TechnicalReadingWorkbench({
                 <span>{savedNotes.internal ? "已存笔记" : "存为笔记"}</span>
               </button>
             )}
-
-            <button ref={closeButtonRef} type="button" className="tr-icon-btn" onClick={requestClose} aria-label="关闭工作台" title="关闭 (Esc)">
-              <X size={17} aria-hidden="true" />
-            </button>
           </div>
         </header>
 
-        {articles && articles.length > 1 && (
+        {articles && articles.length > 1 && layoutMode !== "source" && targetType === "candidate" && (
           <label className="tr-article-picker">
             <span>选择来源 · {articles.length} 篇</span>
             <select
@@ -1162,7 +1168,7 @@ function TechnicalReadingWorkbench({
         ) : (
           <div className={`tr-body ${layoutMode} mobile-${mobileTab}`}>
             <ReadingOriginalPane ws={ws} source={source} sourceUrl={sourceUrl} view={leftMode} setView={setLeftMode}
-              activePassageId={activePassageId} locked={streaming || chatStreaming || Boolean(editingReport)} paneRef={sourcePaneRef} />
+              activePassageId={activePassageId} locked={streaming || chatStreaming || Boolean(editingReport)} paneRef={sourcePaneRef} hideSubbar={layoutMode === "source"} />
             {!showGemini && !showInternal ? (
               <section className="tr-pane tr-ai-pane" aria-label="AI 伴读">
                 <div className="tr-ai-scroll">
@@ -1386,6 +1392,48 @@ function TechnicalReadingWorkbench({
             )}
           </div>
         )}
+        {rightPanel === "related" && targetType !== "candidate" && onLaunchSynthesis && (
+          <div
+            className="tr-related-backdrop"
+            role="presentation"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setRightPanel("ai");
+            }}
+          >
+            <aside className="tr-related-drawer" aria-label="关联文章与主题共创">
+              <div className="tr-related-drawer-head">
+                <span className="tr-related-drawer-title">
+                  <Layers size={14} aria-hidden="true" /> 关联文章
+                </span>
+                <button
+                  type="button"
+                  className="v5-btn"
+                  style={{ minHeight: 28, padding: "0 10px", fontSize: 12 }}
+                  onClick={() => setRightPanel("ai")}
+                >
+                  关闭
+                </button>
+              </div>
+              <div className="tr-related-drawer-body">
+                <RelatedDocsPanel
+                  targetType={targetType}
+                  targetId={targetId}
+                  docTitle={title}
+                  openItemId={(id) => {
+                    setRightPanel("ai");
+                    onOpenDoc?.("item", id);
+                  }}
+                  openKnowledge={(id) => {
+                    setRightPanel("ai");
+                    onOpenDoc?.("knowledge_page", id);
+                  }}
+                  onChanged={onSavedNote}
+                  onSynthesizeWithTheme={onLaunchSynthesis}
+                />
+              </div>
+            </aside>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -1446,30 +1494,73 @@ const CLAIM_COVERAGE: Record<ReadingCardClaim["coverage"], string> = {
   external: "外部伴读",
 };
 
-export function ReadingClaimSummary({ claim, fallback, result, language }: {
+export function stripInlineMd(text: string): string {
+  return text
+    .replace(/^\s*#{1,6}\s+/gm, "")
+    .replace(/^\s*>\s?/gm, "")
+    .replace(/^\s*[-*]\s+/gm, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function readingClaimLabel(claim?: ReadingCardClaim | null): string {
+  return claim ? (CLAIM_COVERAGE[claim.coverage] || "已伴读") : "";
+}
+
+export function ReadingClaimSummary({ claim, fallback, result, whyYou, language, hideBadge }: {
   claim?: ReadingCardClaim | null;
   fallback: string;
   result?: string;
+  whyYou?: string;
   language?: string;
+  hideBadge?: boolean;
 }) {
-  if (claim?.text) return (
-    <div className="v5-signal-body">
-      <div className="tr-card-claim-header">
-        <strong>核心观点</strong>
-        <span className="v5-badge neutral">{CLAIM_COVERAGE[claim.coverage]}</span>
-      </div>
-      <MarkdownView content={claim.markdown || claim.text} compact allowRemoteImages={false} />
-    </div>
-  );
+  const [expanded, setExpanded] = useState(false);
+  const rawMd = (claim?.markdown || "").trim();
+  const plainFallback = stripInlineMd(claim?.text || fallback || "");
+  const hasTable = /\n\s*\|[^\n]+\|\s*\n\s*\|[\s:-]+\|/.test(rawMd);
+  const isLong = rawMd ? (rawMd.length > 180 || hasTable || rawMd.split("\n").filter((l) => l.trim()).length > 4) : plainFallback.length > 150;
+  const hasExtra = Boolean((result && result !== fallback) || whyYou);
+  const canToggle = isLong || hasExtra;
+
   return (
-    <>
-      <p className="v5-signal-body">
-        <span className="v5-badge neutral">{claim ? CLAIM_COVERAGE[claim.coverage] : "基于来源短摘"}</span>{" "}
-        <span lang={language}>{fallback}</span>
-      </p>
-      {result && result !== fallback && (
+    <div className="v5-signal-body">
+      {!hideBadge && (
+        <div className="tr-claim-badge-row">
+          <span className="v5-badge neutral">{claim ? CLAIM_COVERAGE[claim.coverage] : "核心论点"}</span>
+        </div>
+      )}
+      {rawMd ? (
+        <div
+          className={`tr-claim-md-wrap${!expanded && isLong ? " is-clamped" : ""}`}
+          lang={language}
+          onClick={(e) => { if (expanded) e.stopPropagation(); }}
+        >
+          <MarkdownView content={rawMd} compact allowRemoteImages={false} />
+        </div>
+      ) : (
+        <p className={`tr-claim-lead${!expanded && isLong ? " is-clamped" : ""}`} lang={language}>
+          {plainFallback}
+        </p>
+      )}
+      {expanded && result && result !== fallback && (
         <p className="technical-reading-card-result" lang={language}><strong>核心结果</strong>{result}</p>
       )}
-    </>
+      {(expanded || !isLong) && whyYou && (
+        <p className="tr-claim-why"><strong>关注关联</strong> {whyYou}</p>
+      )}
+      {canToggle && (
+        <button
+          type="button"
+          className="tr-claim-toggle"
+          aria-expanded={expanded}
+          onClick={(e) => { e.stopPropagation(); setExpanded((v) => !v); }}
+        >
+          {expanded ? "收起 ▴" : hasTable ? "展开完整论点与数据表 ▾" : "展开全部论点 ▾"}
+        </button>
+      )}
+    </div>
   );
 }

@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from mica.knowledge.cover_extract import save_candidate_cover
+from mica.knowledge.cover_extract import save_candidate_cover, schedule_web_cover_backfill
 from mica.knowledge.discovery_papers import arxiv_id, paper_state
 from mica.knowledge.discovery_preferences import assess_candidate, evaluate_sleep_evidence, evidence_ranking_direction, prepare_ranking_scopes
 from mica.knowledge.domain_policy import policy_for
@@ -1303,6 +1303,7 @@ class BriefingService:
         paper_by_cluster: dict[str, dict[str, Any]] = {}
         core_by_cluster: dict[str, dict[str, str]] = {}
         cover_attempts = 0
+        web_cover_missing: list[tuple[str, str]] = []
         for m in member_rows:
             member = dict(m)
             revision = member.pop("feed_content_revision")
@@ -1320,9 +1321,13 @@ class BriefingService:
                 cover = save_candidate_cover(self.workspace, m["candidate_id"], pdf_hash=paper_hash)
                 if cover[0]:
                     member["cover_hash"], member["cover_kind"], member["cover_meta"] = cover
+            elif m["is_primary"] and not member["cover_hash"] and str(m["url"] or "").startswith(("http://", "https://")):
+                web_cover_missing.append((m["candidate_id"], str(m["url"])))
             if m["is_primary"] and arxiv_id(m["url"]):
                 paper_by_cluster[m["cluster_id"]] = paper_state(m["candidate_id"], paper_hash, paper_item_id)
             members_by_cluster[m["cluster_id"]].append(member)
+        if web_cover_missing:
+            schedule_web_cover_backfill(self.workspace, web_cover_missing)
 
         key_by_cluster: dict[str, str] = {}
         for r in rows:

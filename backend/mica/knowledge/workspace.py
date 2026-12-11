@@ -258,7 +258,8 @@ class WorkspaceStore:
                         DEFERRABLE INITIALLY DEFERRED
                 )""",
                 """CREATE TABLE IF NOT EXISTS item_groups (
-                    id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, domain TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+                    UNIQUE(domain, name)
                 )""",
                 """CREATE TABLE IF NOT EXISTS item_revisions (
                     revision_id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES items(id),
@@ -305,6 +306,27 @@ class WorkspaceStore:
                 item_cols = {r[1] for r in db.execute("PRAGMA table_info(items)")}
                 if "group_id" not in item_cols:
                     db.execute("ALTER TABLE items ADD COLUMN group_id TEXT NOT NULL DEFAULT ''")
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_groups'").fetchone():
+                grp_cols = {r[1] for r in db.execute("PRAGMA table_info(item_groups)")}
+                if "domain" not in grp_cols:
+                    db.execute(
+                        """CREATE TABLE item_groups_v2 (
+                            id TEXT PRIMARY KEY, name TEXT NOT NULL, domain TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+                            UNIQUE(domain, name)
+                        )"""
+                    )
+                    for grow in db.execute("SELECT id, name, created_at FROM item_groups").fetchall():
+                        dom_row = db.execute(
+                            "SELECT domain FROM items WHERE group_id=? AND domain<>'' GROUP BY domain ORDER BY COUNT(*) DESC LIMIT 1",
+                            (grow[0],),
+                        ).fetchone()
+                        inferred_domain = str(dom_row[0]) if dom_row else ""
+                        db.execute(
+                            "INSERT OR IGNORE INTO item_groups_v2 (id, name, domain, created_at) VALUES (?,?,?,?)",
+                            (grow[0], grow[1], inferred_domain, grow[2]),
+                        )
+                    db.execute("DROP TABLE item_groups")
+                    db.execute("ALTER TABLE item_groups_v2 RENAME TO item_groups")
             try:
                 db.execute(
                     "CREATE VIRTUAL TABLE IF NOT EXISTS item_search USING fts5(item_id UNINDEXED, content, tokenize='trigram')"
@@ -948,36 +970,66 @@ class WorkspaceStore:
             items.setdefault(row["url"], row["id"])
         return items
 
-    # ---- 智库资料分组与改名（专栏资料目录管理）----
-    def list_item_groups(self) -> list[dict[str, Any]]:
+    # ---- 智库资料分组与改名（按专栏隔离）----
+    def list_item_groups(self, domain: str = "") -> list[dict[str, Any]]:
+        dom = (domain or "").strip()
         with self.connection() as db:
-            rows = db.execute("SELECT * FROM item_groups ORDER BY created_at,name").fetchall()
-            counts = {
-                r[0]: r[1]
-                for r in db.execute(
-                    "SELECT group_id, COUNT(*) FROM items WHERE group_id<>'' GROUP BY group_id"
+            if dom:
+                rows = db.execute(
+                    "SELECT * FROM item_groups WHERE domain=? ORDER BY created_at,name",
+                    (dom,),
                 ).fetchall()
-            }
-        return [{"id": r["id"], "name": r["name"], "count": counts.get(r["id"], 0)} for r in rows]
+                counts = {
+                    r[0]: r[1]
+                    for r in db.execute(
+                        "SELECT group_id, COUNT(*) FROM items WHERE group_id<>'' AND domain=? GROUP BY group_id",
+                        (dom,),
+                    ).fetchall()
+                }
+            else:
+                rows = db.execute("SELECT * FROM item_groups ORDER BY created_at,name").fetchall()
+                counts = {
+                    r[0]: r[1]
+                    for r in db.execute(
+                        "SELECT group_id, COUNT(*) FROM items WHERE group_id<>'' GROUP BY group_id"
+                    ).fetchall()
+                }
+        return [
+            {"id": r["id"], "name": r["name"], "domain": r["domain"], "count": counts.get(r["id"], 0)}
+            for r in rows
+        ]
 
-    def create_item_group(self, name: str) -> dict[str, Any]:
+    def create_item_group(self, name: str, domain: str = "") -> dict[str, Any]:
         name = name.strip()
+        dom = (domain or "").strip()
         if not name or len(name) > 60:
             raise WorkspaceError("分组名须为1至60字符", 422)
         gid = _id()
         with self.connection(write=True) as db:
-            if db.execute("SELECT 1 FROM item_groups WHERE name=?", (name,)).fetchone():
-                raise WorkspaceError("同名分组已存在", 409)
-            db.execute("INSERT INTO item_groups VALUES (?,?,?)", (gid, name, _now()))
-        return {"id": gid, "name": name, "count": 0}
+            if db.execute(
+                "SELECT 1 FROM item_groups WHERE domain=? AND name=?",
+                (dom, name),
+            ).fetchone():
+                raise WorkspaceError("当前专栏下同名分组已存在", 409)
+            db.execute(
+                "INSERT INTO item_groups (id, name, domain, created_at) VALUES (?,?,?,?)",
+                (gid, name, dom, _now()),
+            )
+        return {"id": gid, "name": name, "domain": dom, "count": 0}
 
     def rename_item_group(self, group_id: str, name: str) -> dict[str, Any]:
         name = name.strip()
         if not name or len(name) > 60:
             raise WorkspaceError("分组名须为1至60字符", 422)
         with self.connection(write=True) as db:
-            if not db.execute("SELECT 1 FROM item_groups WHERE id=?", (group_id,)).fetchone():
+            row = db.execute("SELECT domain FROM item_groups WHERE id=?", (group_id,)).fetchone()
+            if not row:
                 raise WorkspaceError("分组不存在", 404)
+            if db.execute(
+                "SELECT 1 FROM item_groups WHERE domain=? AND name=? AND id<>?",
+                (row["domain"], name, group_id),
+            ).fetchone():
+                raise WorkspaceError("当前专栏下同名分组已存在", 409)
             db.execute("UPDATE item_groups SET name=? WHERE id=?", (name, group_id))
         return {"id": group_id, "name": name}
 

@@ -27,7 +27,7 @@ import type {
   StudioIdea,
   VaultTopicCluster,
 } from "./types";
-import { Card, Empty, LocalBadge, Modal, StatusPill, Tabs, WorkspacePageHeader } from "./ui";
+import { Card, Empty, LayoutDensityToggle, LocalBadge, Modal, StatusPill } from "./ui";
 
 const CHANNEL_LABELS: Record<string, string> = {
   wechat_official_account: "微信公众号",
@@ -91,8 +91,11 @@ export function StudioView({
   onDeletedOutput?: (id: string) => void;
   onChanged: () => void;
 }) {
-  const [tab, setTab] = useState<StudioTab>("opportunities");
+  const [tab, setTab] = useState<StudioTab>("studio");
   const [outputStage, setOutputStage] = useState<OutputStageFilter>("all");
+  const [studioQuery, setStudioQuery] = useState("");
+  const [studioLayout, setStudioLayout] = useState<"two" | "one">("two");
+  const [featuredDomain, setFeaturedDomain] = useState("");
   const [manualIdeaOpen, setManualIdeaOpen] = useState(false);
   const [variantWxBusy, setVariantWxBusy] = useState("");
   const [variantWxRetry, setVariantWxRetry] = useState<{ id: string; token: string } | null>(null);
@@ -306,9 +309,15 @@ export function StudioView({
     },
     { draft: 0, released: 0, published: 0 },
   );
-  const filteredOutputs = outputs.filter(
-    (o) => outputStage === "all" || getOutputStage(o) === outputStage,
-  );
+  const normStudioQ = studioQuery.trim().toLowerCase();
+  const filteredOutputs = outputs.filter((o) => {
+    if (outputStage !== "all" && getOutputStage(o) !== outputStage) return false;
+    if (!normStudioQ) return true;
+    return (
+      (o.title || "").toLowerCase().includes(normStudioQ) ||
+      (kinds[o.kind] || "").toLowerCase().includes(normStudioQ)
+    );
+  });
   const shortDraftCount = outputs.filter(
     (o) => getOutputStage(o) === "draft" && o.char_count !== undefined && o.char_count < 80,
   ).length;
@@ -361,21 +370,63 @@ export function StudioView({
     return out.sort((a, b) => b.score - a.score);
   })();
 
+  const featuredSourceCounts = {
+    all: allFeaturedEntries.length,
+    ai: allFeaturedEntries.filter((e) => e.sourceTag === "ai").length,
+    column: allFeaturedEntries.filter((e) => e.sourceTag === "column").length,
+    saved: allFeaturedEntries.filter((e) => e.kind === "idea" && e.idea.saved).length,
+  };
+  const featuredDomainCounts = new Map<string, number>();
+  for (const entry of allFeaturedEntries) {
+    const dom = entry.kind === "idea" ? entry.idea.domain : entry.cluster.domain;
+    if (dom) featuredDomainCounts.set(dom, (featuredDomainCounts.get(dom) || 0) + 1);
+  }
+  const featuredDomains = Array.from(featuredDomainCounts.entries()).sort(
+    (a, b) => b[1] - a[1],
+  );
+  const studioGridClass = `v5-studio-opgrid${studioLayout === "one" ? " is-single-col" : ""}`;
+
   const visibleFeaturedEntries = allFeaturedEntries.filter((entry) => {
-    if (featuredFilter === "all") return true;
-    if (featuredFilter === "saved") return entry.kind === "idea" && entry.idea.saved;
-    return entry.sourceTag === featuredFilter;
+    if (featuredFilter === "saved") {
+      if (!(entry.kind === "idea" && entry.idea.saved)) return false;
+    } else if (featuredFilter !== "all" && entry.sourceTag !== featuredFilter) {
+      return false;
+    }
+    if (featuredDomain) {
+      const dom = entry.kind === "idea" ? entry.idea.domain : entry.cluster.domain;
+      if (dom !== featuredDomain) return false;
+    }
+    if (!normStudioQ) return true;
+    if (entry.kind === "idea") {
+      return (
+        entry.idea.title.toLowerCase().includes(normStudioQ) ||
+        (entry.idea.angle || entry.idea.reason || "").toLowerCase().includes(normStudioQ) ||
+        (entry.idea.domain || "").toLowerCase().includes(normStudioQ) ||
+        (entry.idea.knowledge_refs || []).some((r) => (r.title || "").toLowerCase().includes(normStudioQ))
+      );
+    }
+    return (
+      entry.sub.title.toLowerCase().includes(normStudioQ) ||
+      (entry.sub.angle || "").toLowerCase().includes(normStudioQ) ||
+      entry.cluster.domain.toLowerCase().includes(normStudioQ) ||
+      entry.sub.docs.some((d) => (d.title || "").toLowerCase().includes(normStudioQ))
+    );
   });
 
   const visibleSignalIdeas = signalIdeas.filter((idea) => {
-    if (signalFilter === "all") return true;
     if (signalFilter === "high_signal") {
-      return idea.origin === "high_signal" || idea.origin === "signal";
+      if (!(idea.origin === "high_signal" || idea.origin === "signal")) return false;
+    } else if (signalFilter === "user_manual") {
+      if (!(idea.origin === "user_manual" || idea.origin === "user")) return false;
+    } else if (signalFilter !== "all" && idea.origin !== signalFilter) {
+      return false;
     }
-    if (signalFilter === "user_manual") {
-      return idea.origin === "user_manual" || idea.origin === "user";
-    }
-    return idea.origin === signalFilter;
+    if (!normStudioQ) return true;
+    return (
+      idea.title.toLowerCase().includes(normStudioQ) ||
+      (idea.angle || idea.reason || "").toLowerCase().includes(normStudioQ) ||
+      (idea.domain || "").toLowerCase().includes(normStudioQ)
+    );
   });
 
   const effectiveColumn =
@@ -454,11 +505,9 @@ export function StudioView({
             {refs.slice(0, 3).map((r, idx) => (
               <li key={`${r.id || r.page_id || idx}`} title={r.title}>
                 <span className="v5-cluster-doc-tier">
-                  {r.trust_tier === "human_verified"
-                    ? "L3"
-                    : r.trust_tier === "ai_anchored" || r.page_id
-                      ? "L2"
-                      : "库"}
+                  {r.trust_tier === "human_verified" || r.trust_tier === "ai_anchored" || r.page_id
+                    ? "精读"
+                    : "库"}
                 </span>
                 <span>{r.title}</span>
               </li>
@@ -468,7 +517,7 @@ export function StudioView({
         <div className="v5-studio-opfoot">
           <button
             type="button"
-            className="v5-btn"
+            className="v5-btn primary"
             onClick={() =>
               openSynthesizeModal({
                 refs: creationRefs,
@@ -479,7 +528,7 @@ export function StudioView({
             }
           >
             <Layers size={13} aria-hidden="true" />{" "}
-            {refCount > 0 ? `带 ${refCount} 篇证据进入创作工作台` : "进入创作工作台"}
+            {refCount > 0 ? `带 ${refCount} 篇证据开写` : "进入创作"}
           </button>
           {!isAi && (
             <button
@@ -563,11 +612,9 @@ export function StudioView({
           {sub.docs.slice(0, 3).map((d) => (
             <li key={d.id} title={d.title}>
               <span className="v5-cluster-doc-tier">
-                {d.trust_tier === "human_verified"
-                  ? "L3"
-                  : d.trust_tier === "ai_anchored"
-                    ? "L2"
-                    : "库"}
+                {d.trust_tier === "human_verified" || d.trust_tier === "ai_anchored"
+                  ? "精读"
+                  : "库"}
               </span>
               <span>{d.title}</span>
             </li>
@@ -576,7 +623,7 @@ export function StudioView({
         <div className="v5-studio-opfoot">
           <button
             type="button"
-            className="v5-btn"
+            className="v5-btn primary"
             onClick={() =>
               openSynthesizeModal({
                 refs: creationRefs,
@@ -586,7 +633,7 @@ export function StudioView({
               })
             }
           >
-            <Layers size={13} aria-hidden="true" /> 带 {sub.docs.length} 篇证据融合开写
+            <Layers size={13} aria-hidden="true" /> 带 {sub.docs.length} 篇证据开写
           </button>
           {showJumpColumn && (
             <button
@@ -597,7 +644,7 @@ export function StudioView({
                 setOppCategory("columns");
               }}
             >
-              该专栏全部选题
+              该专栏全部
             </button>
           )}
         </div>
@@ -607,40 +654,253 @@ export function StudioView({
 
   return (
     <>
-      <WorkspacePageHeader
-        compact
-        title="工坊"
-        navigation={
-          <Tabs
-            className="workspace-tabs-line"
-            label="工坊工作面"
-            active={tab}
-            onChange={setTab}
-            items={[
-              { id: "opportunities", label: "创作机会", count: opportunityCount },
-              { id: "studio", label: "创作区" },
-              { id: "outputs", label: "我的产出", count: outputs.length },
-            ]}
-          />
-        }
-        actions={
-          <>
-            {openImpacts.length > 0 && tab !== "opportunities" && (
+      <div className="v5-wb-frame">
+        <aside className="v5-wb-rail" aria-label="工坊工作面与筛选">
+          <div className="v5-wb-rail-title">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <h2 style={{ margin: 0 }}>工坊</h2>
               <button
                 type="button"
-                className="workspace-btn"
-                onClick={() => setTab("opportunities")}
-                title="查看受新证据影响的定稿成果"
+                className="v5-btn primary"
+                style={{ minHeight: 28, padding: "0 10px", fontSize: 12, whiteSpace: "nowrap" }}
+                onClick={openCreate}
               >
-                <Bell size={14} aria-hidden="true" /> {openImpacts.length} 篇待核修
+                <Plus size={13} aria-hidden="true" /> 新建
               </button>
-            )}
-            <button type="button" className="workspace-btn" onClick={openCreate}>
-              <Plus size={15} aria-hidden="true" /> 空白新建
+            </div>
+            <span className="v5-wb-rail-meta v5-tabular">
+              {stageCounts.draft} 篇在研 · {opportunityCount} 个机会 · {outputs.length} 份产出
+              {openImpacts.length > 0 ? ` · ${openImpacts.length} 待核修` : ""}
+            </span>
+          </div>
+
+          <div className="v5-wb-rail-sep" />
+
+          <div className="v5-wb-rail-sec">
+            <div className="v5-wb-rail-head"><span>工作面</span></div>
+            <button
+              type="button"
+              className={`v5-wb-rail-item${tab === "studio" ? " active" : ""}`}
+              onClick={() => setTab("studio")}
+            >
+              <span className="v5-wb-rail-label">创作区</span>
+              <span className="v5-wb-rail-count v5-tabular">{stageCounts.draft}</span>
             </button>
-          </>
-        }
-      />
+            <button
+              type="button"
+              className={`v5-wb-rail-item${tab === "opportunities" ? " active" : ""}`}
+              onClick={() => setTab("opportunities")}
+            >
+              <span className="v5-wb-rail-label">创作机会</span>
+              <span className="v5-wb-rail-count v5-tabular">{opportunityCount}</span>
+            </button>
+            <button
+              type="button"
+              className={`v5-wb-rail-item${tab === "outputs" ? " active" : ""}`}
+              onClick={() => setTab("outputs")}
+            >
+              <span className="v5-wb-rail-label">我的产出</span>
+              <span className="v5-wb-rail-count v5-tabular">{outputs.length}</span>
+            </button>
+          </div>
+
+          {tab === "opportunities" && (
+            <>
+              <div className="v5-wb-rail-sep" />
+              <div className="v5-wb-rail-sec">
+                <div className="v5-wb-rail-head"><span>选题视角</span></div>
+                <button
+                  type="button"
+                  className={`v5-wb-rail-item${oppCategory === "featured" ? " active" : ""}`}
+                  onClick={() => setOppCategory("featured")}
+                >
+                  <span className="v5-wb-rail-label">高价值选题</span>
+                  <span className="v5-wb-rail-count">{allFeaturedEntries.length}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`v5-wb-rail-item${oppCategory === "signals" ? " active" : ""}`}
+                  onClick={() => setOppCategory("signals")}
+                >
+                  <span className="v5-wb-rail-label">今日信号与事件</span>
+                  <span className="v5-wb-rail-count">{signalIdeas.length}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`v5-wb-rail-item${oppCategory === "columns" ? " active" : ""}`}
+                  onClick={() => setOppCategory("columns")}
+                >
+                  <span className="v5-wb-rail-label">专栏选题</span>
+                  <span className="v5-wb-rail-count">{vaultClusters.length}</span>
+                </button>
+              </div>
+
+              {oppCategory === "featured" && (
+                <>
+                  <div className="v5-wb-rail-sep" />
+                  <div className="v5-wb-rail-sec">
+                  <div className="v5-wb-rail-head"><span>精选来源</span></div>
+                  {(
+                    [
+                      { id: "all", label: "全部精选", count: featuredSourceCounts.all },
+                      { id: "ai", label: "AI 精炼", count: featuredSourceCounts.ai },
+                      { id: "column", label: "专栏聚合", count: featuredSourceCounts.column },
+                      { id: "saved", label: "已收藏", count: featuredSourceCounts.saved },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`v5-wb-rail-item${featuredFilter === item.id ? " active" : ""}`}
+                      onClick={() => setFeaturedFilter(item.id)}
+                    >
+                      <span className="v5-wb-rail-label">{item.label}</span>
+                      <span className="v5-wb-rail-count">{item.count}</span>
+                    </button>
+                  ))}
+                  </div>
+                </>
+              )}
+
+              {oppCategory === "featured" && featuredDomains.length > 0 && (
+                <>
+                  <div className="v5-wb-rail-sep" />
+                  <div className="v5-wb-rail-sec">
+                  <div className="v5-wb-rail-head"><span>按专栏筛选</span></div>
+                  <button
+                    type="button"
+                    className={`v5-wb-rail-item${!featuredDomain ? " active" : ""}`}
+                    onClick={() => setFeaturedDomain("")}
+                  >
+                    <span className="v5-wb-rail-label">全部专栏</span>
+                    <span className="v5-wb-rail-count">{allFeaturedEntries.length}</span>
+                  </button>
+                  {featuredDomains.slice(0, 8).map(([dom, cnt]) => (
+                    <button
+                      key={dom}
+                      type="button"
+                      className={`v5-wb-rail-item${featuredDomain === dom ? " active" : ""}`}
+                      onClick={() => setFeaturedDomain((cur) => (cur === dom ? "" : dom))}
+                      title={dom}
+                    >
+                      <span className="v5-wb-rail-label">{dom}</span>
+                      <span className="v5-wb-rail-count">{cnt}</span>
+                    </button>
+                  ))}
+                  </div>
+                </>
+              )}
+            </>
+          )}
+
+          {tab === "outputs" && (
+            <>
+              <div className="v5-wb-rail-sep" />
+              <div className="v5-wb-rail-sec">
+              <div className="v5-wb-rail-head"><span>产出状态</span></div>
+              {(
+                [
+                  { id: "all", label: "全部产出", count: outputs.length },
+                  { id: "draft", label: "草稿中", count: stageCounts.draft },
+                  { id: "released", label: "已定稿", count: stageCounts.released },
+                  { id: "published", label: "已分发", count: stageCounts.published },
+                ] as const
+              ).map((st) => (
+                <button
+                  key={st.id}
+                  type="button"
+                  className={`v5-wb-rail-item${outputStage === st.id ? " active" : ""}`}
+                  onClick={() => setOutputStage(st.id)}
+                >
+                  <span className="v5-wb-rail-label">{st.label}</span>
+                  <span className="v5-wb-rail-count">{st.count}</span>
+                </button>
+              ))}
+              </div>
+            </>
+          )}
+        </aside>
+
+        <div className="v5-wb-main">
+          <div className="v5-wb-toolbar">
+            <label className="v5-colwb-search" style={{ flex: "1 1 220px", maxWidth: 380 }}>
+              <Search size={14} aria-hidden="true" />
+              <input
+                value={studioQuery}
+                onChange={(e) => setStudioQuery(e.target.value)}
+                placeholder={
+                  tab === "outputs"
+                    ? "筛选产出标题或类型…"
+                    : tab === "studio"
+                      ? "筛选进行中的创作草稿…"
+                      : "筛选选题、论点或核心证据…"
+                }
+              />
+              {studioQuery && (
+                <button
+                  type="button"
+                  style={{ border: 0, background: "transparent", padding: 0, display: "inline-flex", color: "var(--v5-muted)", cursor: "pointer" }}
+                  onClick={() => setStudioQuery("")}
+                  aria-label="清空筛选"
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              )}
+            </label>
+            <div className="v5-wb-toolbar-right">
+              {openImpacts.length > 0 && tab !== "opportunities" && (
+                <button
+                  type="button"
+                  className="v5-btn"
+                  onClick={() => setTab("opportunities")}
+                  title="查看受新证据影响的定稿成果"
+                >
+                  <Bell size={13} aria-hidden="true" /> {openImpacts.length} 篇待核修
+                </button>
+              )}
+              {tab === "opportunities" && oppCategory === "signals" && (
+                <>
+                  <button
+                    type="button"
+                    className="v5-btn"
+                    onClick={() => setManualIdeaOpen((v) => !v)}
+                  >
+                    <Lightbulb size={13} aria-hidden="true" />{" "}
+                    {manualIdeaOpen ? "收起记选题" : "手动记选题"}
+                  </button>
+                  <button
+                    type="button"
+                    className="v5-btn soft"
+                    disabled={busy}
+                    onClick={refreshTodayIdeas}
+                  >
+                    <RefreshCw size={13} aria-hidden="true" />{" "}
+                    {busy ? "生成中…" : "基于高分信号刷新"}
+                  </button>
+                </>
+              )}
+              {tab === "opportunities" && (
+                <LayoutDensityToggle
+                  ariaLabel="卡片密度"
+                  value={studioLayout}
+                  onChange={setStudioLayout}
+                  options={[
+                    { value: "two", label: "双列舒适" },
+                    { value: "one", label: "单列宽卡" },
+                  ]}
+                />
+              )}
+              {tab === "outputs" && (shortDraftCount > 0 || releases.length > 0 || variants.length > 0) && (
+                <span className="v5-library-count v5-tabular">
+                  {shortDraftCount > 0 ? `极短草稿 ${shortDraftCount}` : ""}
+                  {shortDraftCount > 0 && (releases.length > 0 || variants.length > 0) ? " · " : ""}
+                  {releases.length > 0 || variants.length > 0
+                    ? `已定稿 ${releases.length} · 渠道稿 ${variants.length}`
+                    : ""}
+                </span>
+              )}
+            </div>
+          </div>
 
       {error && (
         <div className="workspace-error" role="alert">
@@ -757,62 +1017,7 @@ export function StudioView({
             </section>
           )}
 
-          {/* 创作机会三类导航栏 */}
-          <div className="v5-studio-opbar">
-            <Tabs
-              className="v5-segmented"
-              label="选题分类"
-              active={oppCategory}
-              onChange={setOppCategory}
-              items={[
-                { id: "featured", label: "高价值选题", count: allFeaturedEntries.length },
-                { id: "signals", label: "今日信号与事件选题", count: signalIdeas.length },
-                { id: "columns", label: "专栏选题", count: vaultClusters.length },
-              ]}
-            />
 
-            {oppCategory === "featured" && (
-              <div className="v5-library-subbar-right">
-                {(
-                  [
-                    { id: "all", label: "全部精选" },
-                    { id: "ai", label: "AI 精炼" },
-                    { id: "column", label: "专栏聚合" },
-                    { id: "saved", label: "已收藏" },
-                  ] as const
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={`v5-chip${featuredFilter === item.id ? " active" : ""}`}
-                    onClick={() => setFeaturedFilter(item.id)}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {oppCategory === "signals" && (
-              <div className="v5-library-subbar-right">
-                <button
-                  type="button"
-                  className="v5-btn"
-                  onClick={() => setManualIdeaOpen((v) => !v)}
-                >
-                  <Lightbulb size={14} aria-hidden="true" /> {manualIdeaOpen ? "收起记选题" : "手动记选题"}
-                </button>
-                <button
-                  type="button"
-                  className="v5-btn soft"
-                  disabled={busy}
-                  onClick={refreshTodayIdeas}
-                >
-                  <RefreshCw size={14} aria-hidden="true" /> {busy ? "生成中…" : "基于高分信号刷新"}
-                </button>
-              </div>
-            )}
-          </div>
 
           {/* 1. 高价值选题（跨全库 Top 精选） */}
           {oppCategory === "featured" && (
@@ -826,7 +1031,7 @@ export function StudioView({
                 </div>
               </div>
               {visibleFeaturedEntries.length > 0 ? (
-                <div className="v5-studio-opgrid">
+                <div className={studioGridClass}>
                   {visibleFeaturedEntries.map((entry) =>
                     entry.kind === "idea"
                       ? renderIdeaCard(
@@ -924,7 +1129,7 @@ export function StudioView({
               )}
 
               {visibleSignalIdeas.length > 0 ? (
-                <div className="v5-studio-opgrid">
+                <div className={studioGridClass}>
                   {visibleSignalIdeas.map((idea) => renderIdeaCard(idea))}
                 </div>
               ) : (
@@ -1045,7 +1250,7 @@ export function StudioView({
                         <div style={{ minWidth: 0, flex: "1 1 240px" }}>
                           <strong style={{ fontSize: 14 }}>{activeCluster.domain}</strong>
                           <div className="workspace-note v5-tabular" style={{ margin: "3px 0 6px", fontSize: 12.5 }}>
-                            共 {activeCluster.count} 篇资料 · L2/L3 锚定 {activeCluster.anchored_count ?? 0} 篇 · 近 7 天新增 {activeCluster.recent_count ?? 0} 篇
+                            共 {activeCluster.count} 篇资料 · 精选文章 {activeCluster.anchored_count ?? 0} 篇 · 近 7 天新增 {activeCluster.recent_count ?? 0} 篇
                           </div>
                           {activeCluster.top_concepts.length > 0 && (
                             <div className="v5-cluster-tags">
@@ -1082,7 +1287,7 @@ export function StudioView({
                     )}
 
                     {columnPanelAiIdeas.length + columnPanelSubtopics.length + columnPanelSignals.length > 0 ? (
-                      <div className="v5-studio-opgrid">
+                      <div className={studioGridClass}>
                         {columnPanelAiIdeas.map((idea) => renderIdeaCard(idea))}
                         {activeCluster &&
                           columnPanelSubtopics.map((sub) =>
@@ -1118,11 +1323,11 @@ export function StudioView({
               <Plus size={15} aria-hidden="true" /> 新建空白草稿
             </button>
           </div>
-          {outputs.length === 0 ? (
-            <Empty>还没有创作草稿。可从「创作机会」选题进入创作，或点击右上角新建空白草稿。</Empty>
+          {filteredOutputs.length === 0 ? (
+            <Empty>当前筛选下暂无创作草稿。可从「创作机会」选题进入创作，或点击左侧「新建」。</Empty>
           ) : (
             <div className="workspace-list">
-              {outputs.slice(0, 6).map((o) => (
+              {filteredOutputs.slice(0, 8).map((o) => (
                 <div key={o.id} className="workspace-row">
                   <span className="workspace-fill">
                     <b>{o.title || "（未命名草稿）"}</b>
@@ -1142,33 +1347,6 @@ export function StudioView({
 
       {tab === "outputs" && (
         <div className="workspace-stack" style={{ gap: 16 }}>
-          <div className="v5-library-subbar" style={{ marginBottom: 0 }}>
-            <div className="v5-library-subbar-left">
-              <Tabs
-                className="v5-segmented"
-                label="产物生命周期筛选"
-                active={outputStage}
-                onChange={setOutputStage}
-                items={[
-                  { id: "all", label: "全部", count: outputs.length },
-                  { id: "draft", label: "草稿中", count: stageCounts.draft },
-                  { id: "released", label: "已定稿", count: stageCounts.released },
-                  { id: "published", label: "已分发", count: stageCounts.published },
-                ]}
-              />
-            </div>
-            <div className="v5-library-subbar-right v5-tabular">
-              {shortDraftCount > 0 && (
-                <span className="v5-library-count">含 {shortDraftCount} 份极短草稿</span>
-              )}
-              {(releases.length > 0 || variants.length > 0) && (
-                <span className="v5-library-count">
-                  已定稿 {releases.length} · 渠道稿 {variants.length}
-                </span>
-              )}
-            </div>
-          </div>
-
           <div className="workspace-librarygrid">
             {filteredOutputs.map((o) => {
               const stage = getOutputStage(o);
@@ -1468,7 +1646,8 @@ export function StudioView({
           </Card>
         </div>
       )}
-
+        </div>
+      </div>
 
       {createPreset && (
         <CreateOutputModal

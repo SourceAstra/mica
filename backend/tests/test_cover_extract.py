@@ -57,8 +57,8 @@ def test_web_cover_filters_noise_falls_back_og_and_blocks_ssrf(tmp_path: Path):
         h, kind, meta = cover_extract.extract_web_cover(ws, html_main, "https://mp.weixin.qq.com/s/demo")
     assert h and cover_extract.is_valid_cover_hash(h)
     assert kind == "web_image" and meta == ""
-    assert fetched[0][0] == "https://cdn.example.com/hero_arch.png"
-    assert fetched[0][1] == {"Referer": "https://mp.weixin.qq.com/"}
+    assert [u for u, _ in fetched[:2]] == ["https://cdn.example.com/og.png", "https://cdn.example.com/hero_arch.png"]
+    assert fetched[1][1] == {"Referer": "https://mp.weixin.qq.com/"}
 
     # 2. 正文无合格图时回退 og:image
     html_og = """
@@ -194,3 +194,68 @@ def test_discovery_cover_api_validation_isolation_and_cache_headers(tmp_path: Pa
             hydrated = briefing._hydrate_clusters(db, [row])
         assert hydrated[0]["cover_hash"] == h
         assert hydrated[0]["cover_kind"] == "web_image"
+
+
+def test_web_cover_srcset_largest_and_arxiv_html_fallback(tmp_path: Path):
+    ws = WorkspaceStore(tmp_path / "ws")
+    good_png = _make_png(640, 400)
+
+    # 1. srcset 优先选择最大宽度图，而非最小缩略图
+    html_srcset = """
+    <html><body><article>
+      <img srcset="https://cdn.example.com/fig-200.png 200w, https://cdn.example.com/fig-1200.png 1200w, https://cdn.example.com/fig-600.png 600w" />
+    </article></body></html>
+    """
+    seen: list[str] = []
+
+    def fake_get_srcset(url, accept, **kwargs):
+        seen.append(url)
+        return good_png, url
+
+    with patch.object(cover_extract, "_https_get", side_effect=fake_get_srcset):
+        h, kind, _ = cover_extract.extract_web_cover(ws, html_srcset, "https://blog.example.com/post")
+    assert h and kind == "web_image"
+    assert seen[0] == "https://cdn.example.com/fig-1200.png"
+
+    # 2. arXiv /abs/<id> 无正文图时自动探测 /html/<id> 提取论文原图并标记 pdf_figure
+    arxiv_abs_html = "<html><body><div id='abs'><h1>RFold</h1></div></body></html>"
+    arxiv_html_ver = '<html><body><figure><img src="extracted/fig1.png" /></figure></body></html>'
+
+    def fake_get_arxiv(url, accept, **kwargs):
+        if url == "https://arxiv.org/html/2501.12345v1":
+            return arxiv_html_ver.encode("utf-8"), url
+        if url.endswith("extracted/fig1.png"):
+            return good_png, url
+        return None
+
+    with patch.object(cover_extract, "_https_get", side_effect=fake_get_arxiv):
+        h2, kind2, _ = cover_extract.extract_web_cover(ws, arxiv_abs_html, "https://arxiv.org/abs/2501.12345v1")
+    assert h2 and kind2 == "pdf_figure"
+
+
+def test_fetch_web_cover_for_url_backfills_tavily_or_web_candidate(tmp_path: Path):
+    from mica.channels.ingest import _upsert_feed_candidate
+    from mica.main import create_app
+
+    good_png = _make_png(640, 400)
+    page_html = '<html><head><meta property="og:image" content="https://cdn.example.com/harness-hero.png" /></head><body><p>hi</p></body></html>'
+
+    def fake_get(url, accept, **kwargs):
+        if url == "https://blog.example.com/agent-harness":
+            return page_html.encode("utf-8"), url
+        if url == "https://cdn.example.com/harness-hero.png":
+            return good_png, url
+        return None
+
+    with patch.dict(os.environ, {"MICA_DATA_DIR": str(tmp_path / "ws")}), TestClient(
+        create_app(), base_url="http://127.0.0.1", client=("127.0.0.1", 50000), headers={"Origin": "http://127.0.0.1"}
+    ) as client:
+        ws = client.app.state.workspace
+        cid, _ = _upsert_feed_candidate(ws, url="https://blog.example.com/agent-harness", title="Anthropic Harness", excerpt="short excerpt")
+        with patch.object(cover_extract, "_https_get", side_effect=fake_get):
+            h, kind, _ = cover_extract.fetch_web_cover_for_url(ws, cid, "https://blog.example.com/agent-harness")
+        assert h and cover_extract.is_valid_cover_hash(h)
+        assert kind == "web_image"
+        with ws.connection() as db:
+            row = db.execute("SELECT cover_hash, cover_kind FROM feed_candidates WHERE id=?", (cid,)).fetchone()
+        assert row["cover_hash"] == h and row["cover_kind"] == "web_image"

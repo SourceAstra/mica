@@ -156,9 +156,13 @@
 
 .radar-day-divider { display: flex; align-items: center; gap: 10px; padding-top: 2px; }
 
-.radar-signal-grid { display: flex; flex-direction: column; gap: 13px; }
+.radar-signal-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: stretch; }
+.radar-signal-grid.is-two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 
-.radar-signal-grid > .v5-swipe-wrap { display: flex; flex-direction: column; }
+.radar-signal-grid > .v5-swipe-wrap { display: flex; flex-direction: column; height: 100%; }
+.radar-signal-grid > .v5-swipe-wrap > .v5-signal { height: 100%; display: flex; flex-direction: column; }
+.radar-signal-grid > .v5-swipe-wrap > .v5-signal > .v5-signal-content { flex: 1; }
+@media (max-width: 960px) { .radar-signal-grid.is-two-col { grid-template-columns: minmax(0, 1fr); } }
 
 .radar-day-divider-label { font-size: 12.5px; font-weight: 600; color: var(--v5-mica-strong); letter-spacing: 0.2px; white-space: nowrap; }
 

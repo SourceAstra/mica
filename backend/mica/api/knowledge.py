@@ -315,10 +315,11 @@ async def chat_session_messages(request: Request) -> JSONResponse:
 async def item_groups_endpoint(request: Request) -> JSONResponse:
     store = request.app.state.workspace
     if request.method == "GET":
-        return JSONResponse({"groups": await run_in_threadpool(store.list_item_groups)})
+        domain = request.query_params.get("domain", "").strip()
+        return JSONResponse({"groups": await run_in_threadpool(store.list_item_groups, domain)})
     body = await _object_body(request)
     return JSONResponse(
-        await run_in_threadpool(store.create_item_group, _field(body, "name"))
+        await run_in_threadpool(store.create_item_group, _field(body, "name"), _field(body, "domain"))
     )
 
 
