@@ -1,5 +1,3 @@
-import { createPortal } from "react-dom";
-import { TechnicalReadingWorkbench } from "./TechnicalReading";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ClipboardEvent as ReactClipboardEvent, DragEvent } from "react";
 import {
@@ -233,7 +231,6 @@ export function StudioWorkbench({
   const [dockSignals, setDockSignals] = useState<SignalCluster[]>([]);
   const [dockRelated, setDockRelated] = useState<RelatedDoc[]>([]);
   const [dockSearch, setDockSearch] = useState("");
-  const [readingRef, setReadingRef] = useState<{ type: "knowledge_page" | "item"; id: string } | null>(null);
   const [dockSearching, setDockSearching] = useState(false);
   const [pinnedRefs, setPinnedRefs] = useState<RelatedDoc[]>([]);
 
@@ -2437,6 +2434,10 @@ export function StudioWorkbench({
                         (p) => p.target_type === ref.type && p.id === ref.id,
                       );
                       const pdfUrl = ref.type === "item" && ref.media_type === "application/pdf" ? libraryPdfUrl(ref.id) : "";
+                      const viewHref =
+                        ref.type === "knowledge_page"
+                          ? `#library/knowledge/${encodeURIComponent(ref.id)}`
+                          : `#library/materials/${encodeURIComponent(ref.id)}`;
                       return (
                         <div key={`${ref.type}:${ref.id}`} className="studio-refcard">
                           <div className="studio-refcard-meta">
@@ -2475,18 +2476,16 @@ export function StudioWorkbench({
                             >
                               ＋ 插入引用
                             </button>
-                            <button
-                              type="button"
+                            <a
+                              href={pdfUrl || viewHref}
+                              target={pdfUrl ? "_blank" : undefined}
+                              rel={pdfUrl ? "noreferrer" : undefined}
                               className="v5-btn soft"
                               style={{ padding: "3px 8px", fontSize: 11 }}
-                              title="原地全屏阅读原文（不离开当前草稿）"
-                              onClick={() => setReadingRef({
-                                type: ref.type === "knowledge_page" ? "knowledge_page" : "item",
-                                id: ref.id,
-                              })}
+                              title={pdfUrl ? "在新标签页打开 PDF 原件" : "跳转到智库查看原文"}
                             >
                               <ExternalLink size={11} aria-hidden="true" /> {pdfUrl ? "阅读 PDF 原件" : "原文"}
-                            </button>
+                            </a>
                           </div>
                         </div>
                       );
@@ -3197,17 +3196,6 @@ export function StudioWorkbench({
             </div>
           </div>
         </Modal>
-      )}
-      {readingRef && createPortal(
-        <TechnicalReadingWorkbench
-          key={`studio-read:${readingRef.type}:${readingRef.id}`}
-          targetType={readingRef.type}
-          targetId={readingRef.id}
-          initialLayout="source"
-          backLabel="返回工坊"
-          onClose={() => setReadingRef(null)}
-        />,
-        document.querySelector(".workspace-app") || document.body,
       )}
     </section>
   );
