@@ -5,7 +5,9 @@ import { StopGlyph } from "./AiStopButton";
 import type { DiscoveryDirection } from "./DiscoveryProfileEditor";
 import { HelpView } from "./HelpView";
 import { OnboardingChannels } from "./OnboardingChannels";
+import { OnboardingWelcome } from "./OnboardingWelcome";
 import { OnboardingIdentity } from "./OnboardingIdentity";
+import type { RoleTemplate } from "./onboardingRoles";
 import { OnboardingSourceProgress } from "./OnboardingSourceProgress";
 import type { SourceStartup } from "./OnboardingSourceProgress";
 import { OnboardingSources } from "./OnboardingSources";
@@ -157,11 +159,48 @@ export function WorkspaceEntry({
   children: (entry: WorkspaceEntryState) => ReactNode;
 }) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const WELCOME_STAGE_VERSION = "v0.2-crystal";
+  const WELCOME_VER_KEY = "mica_welcome_stage_ver";
   const [helpOpen, setHelpOpen] = useState(() => window.location.hash.startsWith("#help"));
+  const [welcomeHashOpen, setWelcomeHashOpen] = useState(() => window.location.hash === "#welcome");
   const [editing, setEditing] = useState(false);
   const [firstSetupFlow, setFirstSetupFlow] = useState(false);
   const [querySuggestion, setQuerySuggestion] = useState<DiscoveryQuerySuggestion>();
   const [step, setStep] = useState<Step>("model");
+  // 全新初始化（无 active 且无 draft）仅由当前会话状态控制，删除 .data 后自动重现；
+  // 老用户升级到新视觉里程碑时，自动展示一次「进入工作台」版欢迎序幕，之后不再打扰。
+  const [welcomeDismissed, setWelcomeDismissed] = useState(false);
+  const [upgradeWelcomeSeen, setUpgradeWelcomeSeen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(WELCOME_VER_KEY) === WELCOME_STAGE_VERSION;
+    } catch {
+      return true;
+    }
+  });
+  const markWelcomeStageSeen = () => {
+    try {
+      window.localStorage.setItem(WELCOME_VER_KEY, WELCOME_STAGE_VERSION);
+    } catch {
+      // ignore storage quota / privacy mode errors
+    }
+    setUpgradeWelcomeSeen(true);
+  };
+  const dismissWelcome = () => {
+    markWelcomeStageSeen();
+    setWelcomeDismissed(true);
+  };
+  const closeWelcomeHash = () => {
+    markWelcomeStageSeen();
+    setWelcomeDismissed(true);
+    setWelcomeHashOpen(false);
+    if (window.location.hash === "#welcome") {
+      if (window.history.length > 1) {
+        window.history.back();
+      } else {
+        window.location.hash = snapshot?.active ? "#discover/collected" : "";
+      }
+    }
+  };
   const [profile, setProfile] = useState<Persona>(blank);
   const [candidateSources, setCandidateSources] = useState<CandidateSource[]>([]);
   const [busy, setBusy] = useState(false);
@@ -183,7 +222,10 @@ export function WorkspaceEntry({
   // 「使用指南」在同窗口切换到 #help：门禁必须响应 hashchange，
   // 否则点击后组件不重渲染，用户会被留在引导页（App 的监听在这里没挂载）。
   useEffect(() => {
-    const onHash = () => setHelpOpen(window.location.hash.startsWith("#help"));
+    const onHash = () => {
+      setHelpOpen(window.location.hash.startsWith("#help"));
+      setWelcomeHashOpen(window.location.hash === "#welcome");
+    };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
@@ -208,6 +250,7 @@ export function WorkspaceEntry({
 
   // 关注主题和待确认来源
   const [catalogDomains, setCatalogDomains] = useState<CatalogDomain[]>([]);
+  const [catalogRoles, setCatalogRoles] = useState<RoleTemplate[]>([]);
   const [workspaceKeywords, setWorkspaceKeywords] = useState<string[]>([]);
   const [keywordOverride, setKeywordOverride] = useState<string[] | null>(null);
   const [suggestBusy, setSuggestBusy] = useState(false);
@@ -260,14 +303,17 @@ export function WorkspaceEntry({
     try {
       const [pool, catalog] = await Promise.allSettled([
         api<ModelPoolResponse>("/models/pool"),
-        api<{ domains: CatalogDomain[] }>("/catalog/domains"),
+        api<{ domains: CatalogDomain[]; roles?: RoleTemplate[] }>("/catalog/domains"),
       ]);
       if (pool.status === "fulfilled") {
         setModelPool(pool.value);
         setPoolModels(pool.value.models);
         setActiveModelUid(pool.value.active_model_uid);
       }
-      if (catalog.status === "fulfilled") setCatalogDomains(catalog.value.domains);
+      if (catalog.status === "fulfilled") {
+        setCatalogDomains(catalog.value.domains);
+        if (Array.isArray(catalog.value.roles)) setCatalogRoles(catalog.value.roles);
+      }
       if (pool.status === "rejected") setError(message(pool.reason));
       else if (catalog.status === "rejected") setError(message(catalog.reason));
     } catch (err) {
@@ -627,7 +673,20 @@ export function WorkspaceEntry({
   // 「使用指南」在同窗口打开（/#help）。未激活画像时整个工作区被本组件的门禁挡住，
   // 这里放行 #help，直接渲染无 shell 的帮助页（零 API 调用）；返回引导由帮助页跳回 / 完成。
   // 已激活画像的用户（含在 #help 上刷新）不受影响：走下方 children，由 App 渲染壳内帮助页。
+  if (welcomeHashOpen) {
+    return (
+      <OnboardingWelcome
+        mode={snapshot?.active ? "preview" : "setup"}
+        onStart={closeWelcomeHash}
+      />
+    );
+  }
+
   if (helpOpen && !snapshot?.active) return <HelpView standalone />;
+
+  if (snapshot?.active && !editing && !upgradeWelcomeSeen && !helpOpen) {
+    return <OnboardingWelcome mode="upgrade" onStart={markWelcomeStageSeen} />;
+  }
 
   if (snapshot?.active && !editing)
     return (
@@ -658,6 +717,11 @@ export function WorkspaceEntry({
     channels: "进入工作台",
   };
 
+  const showWelcome = Boolean(snapshot && !snapshot.active && !snapshot.draft && !welcomeDismissed);
+  if (showWelcome) {
+    return <OnboardingWelcome onStart={dismissWelcome} />;
+  }
+
   return (
     <div className="mica-onboarding">
       <header className="onb-header">
@@ -675,10 +739,16 @@ export function WorkspaceEntry({
           </button>
         </div>
       </header>
-      <main className={(step === "identity" || step === "sources" || step === "channels") && !activatedWithSources ? "onb-main onb-main-topics" : "onb-main"}>
+      <main className="onb-main">
         <div className="onb-intro">
-          <h1>{activatedWithSources ? "关注主题已保存" : steps[currentStep].title}</h1>
-          <p>{activatedWithSources ? "查看已确认来源的试采与启用进度。" : steps[currentStep].detail}</p>
+          <div className="onb-intro-main">
+            <h1>{activatedWithSources ? "关注主题已保存" : steps[currentStep].title}</h1>
+            <p>{activatedWithSources ? "查看已确认来源的试采与启用进度。" : steps[currentStep].detail}</p>
+          </div>
+          <div className="onb-intro-brand" aria-hidden="true">
+            <strong>让知识主动到来，让知识创造价值。</strong>
+            <span>阅读即反馈 · 睡梦有增益 · 越用越好用</span>
+          </div>
         </div>
         <ol className="onb-steps" aria-label="配置进度">
           {steps.map(({ id, label }, index) => {
@@ -762,189 +832,190 @@ export function WorkspaceEntry({
               <form onSubmit={submit} className="onb-fields">
                 <fieldset disabled={busy || suggestBusy}>
                   {step === "model" && (
-                    <>
-                      <div className="onb-model-modes">
-                        <article>
-                          <Cpu size={21} aria-hidden="true" />
-                          <div><h2>连接大模型</h2><p>按需使用 AI 整理画像、探针寻源和 Mica 内置伴读。</p></div>
-                        </article>
-                        <article>
-                          <Rss size={21} aria-hidden="true" />
-                          <div><h2>公开订阅 · 0 模型 Token</h2><p>手动选择主题与来源，直接接收公开更新。</p></div>
-                        </article>
-                      </div>
-                      {activeModel && (
-                        <div className="onb-model-connected" role="status">
-                          <CheckCircle2 size={18} aria-hidden="true" />
-                          <strong>
-                            已接入 {enabledModels.length} 个模型 · {" "}
-                            {modelChoiceLabel(activeModel, enabledModels)}
-                          </strong>
+                    <div className="onb-step1-workbench">
+                      <div className="onb-step1-main">
+                        <div className="onb-model-modes">
+                          <article>
+                            <Cpu size={20} aria-hidden="true" />
+                            <div><h2>连接大模型</h2><p>按需使用 AI 整理画像、探针寻源和 Mica 内置伴读。</p></div>
+                          </article>
+                          <article>
+                            <Rss size={20} aria-hidden="true" />
+                            <div><h2>公开订阅 · 0 模型 Token</h2><p>手动选择主题与来源，直接接收公开更新。</p></div>
+                          </article>
                         </div>
-                      )}
 
-                      <details className="onb-optional" open={activeModel ? undefined : true}>
-                        <summary>{activeModel ? "调整模型连接" : "设置模型连接"}</summary>
-                        <div className="onb-optional-content">
-                          {presets.some((p) => p.base_url) && (
-                            <div className="onb-chiprow">
-                              <span className="onb-muted">厂商预设</span>
-                              {presets.filter((p) => p.base_url).map((p) => (
-                                <button
-                                  key={p.id}
-                                  type="button"
-                                  disabled={discBusy}
-                                  className={discBaseUrl === p.base_url ? "onb-chip active" : "onb-chip"}
-                                  onClick={() => {
-                                    if (discProvider !== p.provider || discBaseUrl !== p.base_url) setDiscKeyInput("");
-                                    setDiscProvider(p.provider);
-                                    setDiscProtocol(p.protocol);
-                                    setDiscBaseUrl(p.base_url);
-                                    setManualModelId(p.default_model_id ?? "");
-                                    setDiscUserAgent(p.default_user_agent ?? "");
-                                    setDiscAutoUserAgent("");
-                                    setDiscModelFilter("free");
-                                    setDiscovered([]);
-                                  }}
-                                >
-                                  {p.name}{p.offer_label ? ` · ${p.offer_label}` : ""}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-
-                          {connectionPreset?.offer_url && <p className="onb-muted">
-                            填写 API Key 后可直接加入模型。额度与有效期见 <a href={connectionPreset.offer_url} target="_blank" rel="noreferrer">官方套餐</a>。
-                          </p>}
-
-                          <div className="onb-grid">
-                            <label>
-                              模型服务 Base URL
-                              <input
-                                value={discBaseUrl}
-                                  disabled={discBusy}
-                                onChange={(e) => {
-                                  setDiscBaseUrl(e.target.value);
-                                  setDiscProvider("custom");
-                                  setDiscProtocol("");
-                                  setDiscUserAgent("");
-                                  setDiscAutoUserAgent("");
-                                  setDiscovered([]);
-                                }}
-                                placeholder="https://open.bigmodel.cn/api/anthropic 或 http://127.0.0.1:11434"
-                              />
-                            </label>
-                            <label>
-                              API Key
-                              <input
-                                type="password"
-                                value={discKeyInput}
-                                  disabled={discBusy}
-                                onChange={(e) => setDiscKeyInput(e.target.value)}
-                                placeholder="输入 API Key 或 $环境变量名"
-                              />
-                            </label>
-                          </div>
-
-                          <details className="onb-optional" style={{ marginBottom: 12 }}>
-                            <summary>高级连接（协议 / 客户端标识）</summary>
-                            <div className="onb-optional-content">
-                              <div className="onb-grid">
-                                <label>
-                                  协议
-                                  <select
-                                    value={discProtocol}
+                        <details className="onb-optional onb-step1-setup" open={activeModel ? undefined : true}>
+                          <summary>{activeModel ? "调整模型连接" : "设置模型连接"}</summary>
+                          <div className="onb-optional-content">
+                            {presets.some((p) => p.base_url) && (
+                              <div className="onb-chiprow">
+                                <span className="onb-muted">厂商预设</span>
+                                {presets.filter((p) => p.base_url).map((p) => (
+                                  <button
+                                    key={p.id}
+                                    type="button"
                                     disabled={discBusy}
-                                    onChange={(e) => {
-                                      setDiscProtocol(e.target.value as typeof discProtocol);
+                                    className={discBaseUrl === p.base_url ? "onb-chip active" : "onb-chip"}
+                                    onClick={() => {
+                                      if (discProvider !== p.provider || discBaseUrl !== p.base_url) setDiscKeyInput("");
+                                      setDiscProvider(p.provider);
+                                      setDiscProtocol(p.protocol);
+                                      setDiscBaseUrl(p.base_url);
+                                      setManualModelId(p.default_model_id ?? "");
+                                      setDiscUserAgent(p.default_user_agent ?? "");
+                                      setDiscAutoUserAgent("");
+                                      setDiscModelFilter("free");
                                       setDiscovered([]);
                                     }}
                                   >
-                                    <option value="">自动识别</option>
-                                    <option value="openai">OpenAI 兼容</option>
-                                    <option value="anthropic">Anthropic</option>
-                                    <option value="ollama">本地 Ollama</option>
-                                  </select>
-                                </label>
+                                    {p.name}{p.offer_label ? ` · ${p.offer_label}` : ""}
+                                  </button>
+                                ))}
                               </div>
-                            </div>
-                          </details>
+                            )}
 
-                          <div className="onb-grid">
-                            {openRouter && <label>发现范围
-                              <select value={discModelFilter} disabled={discBusy} onChange={(event) => {
-                                setDiscModelFilter(event.target.value as OpenRouterModelFilter);
-                                setDiscovered([]);
-                                setNotice("");
-                              }}>
-                                {OPENROUTER_MODEL_FILTERS.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
-                              </select>
-                            </label>}
-                            <label>模型关键词
-                              <input value={discKeyword} disabled={discBusy} placeholder="例如 nvidia"
-                                onChange={(event) => { setDiscKeyword(event.target.value); setDiscovered([]); setNotice(""); }} />
-                            </label>
-                          </div>
+                            {connectionPreset?.offer_url && <p className="onb-muted">
+                              填写 API Key 后可直接加入模型。额度与有效期见 <a href={connectionPreset.offer_url} target="_blank" rel="noreferrer">官方套餐</a>。
+                            </p>}
 
-                          <div className="onb-inlinebtns" style={{ marginBottom: 16 }}>
-                            <button
-                              type="button"
-                              className="onb-primary"
-                              disabled={discBusy}
-                              onClick={() => void discoverModels()}
-                            >
-                              {discBusy ? "正在发现模型…" : freeDiscovery ? "发现免费模型" : "发现可用模型"}
-                            </button>
-                            <input
-                              style={{ flex: 1, minWidth: 160 }}
-                              value={manualModelId}
-                              onChange={(e) => setManualModelId(e.target.value)}
-                              placeholder="或直接输入模型 ID（如 glm-4-plus）"
-                            />
-                            <button
-                              type="button"
-                              disabled={addingPresetModel && !connection.api_key && !connection.api_key_env && connection.protocol !== "ollama"}
-                              onClick={() => {
-                                if (!manualModelId.trim()) return;
-                                addModelToPool(manualModelId);
-                                setManualModelId("");
-                              }}
-                            >
-                              加入模型池
-                            </button>
-                          </div>
-
-                          {discovered.length > 0 && (
-                            <>
-                              <label>在结果中筛选
-                                <input value={discResultFilter} placeholder="例如 ultra free"
-                                  onChange={(event) => setDiscResultFilter(event.target.value)} />
+                            <div className="onb-step1-conn-row">
+                              <label>
+                                模型服务 Base URL
+                                <input
+                                  value={discBaseUrl}
+                                  disabled={discBusy}
+                                  onChange={(e) => {
+                                    setDiscBaseUrl(e.target.value);
+                                    setDiscProvider("custom");
+                                    setDiscProtocol("");
+                                    setDiscUserAgent("");
+                                    setDiscAutoUserAgent("");
+                                    setDiscovered([]);
+                                  }}
+                                  placeholder="https://open.bigmodel.cn/api/anthropic 或 http://127.0.0.1:11434"
+                                />
                               </label>
-                              <p className="onb-muted" role="status">显示 {visibleDiscovered.length} / {discovered.length} 个模型</p>
-                              {visibleDiscovered.length > 0 ? (
-                                <div className="onb-chiprow" style={{ maxHeight: "min(40vh, 24rem)", overflowY: "auto", alignContent: "flex-start" }}>
-                                  {visibleDiscovered.map((id) => {
-                                    const picked = Boolean(findPoolModel(poolModels, connection, id));
-                                    return (
-                                      <button
-                                        key={id}
-                                        type="button"
-                                        className={picked ? "onb-chip active" : "onb-chip"}
-                                        style={{ maxWidth: "100%", overflowWrap: "anywhere" }}
-                                        onClick={() => addModelToPool(id)}
-                                      >
-                                        {picked ? "✓ " : "+ "}
-                                        {id}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              ) : <p className="onb-muted">没有符合二次筛选条件的模型。</p>}
-                            </>
-                          )}
+                              <label>
+                                API Key
+                                <input
+                                  type="password"
+                                  value={discKeyInput}
+                                  disabled={discBusy}
+                                  onChange={(e) => setDiscKeyInput(e.target.value)}
+                                  placeholder="输入 API Key 或 $环境变量名"
+                                />
+                              </label>
+                              <label>
+                                协议
+                                <select
+                                  value={discProtocol}
+                                  disabled={discBusy}
+                                  onChange={(e) => {
+                                    setDiscProtocol(e.target.value as typeof discProtocol);
+                                    setDiscovered([]);
+                                  }}
+                                >
+                                  <option value="">自动识别</option>
+                                  <option value="openai">OpenAI 兼容</option>
+                                  <option value="anthropic">Anthropic</option>
+                                  <option value="ollama">本地 Ollama</option>
+                                </select>
+                              </label>
+                            </div>
 
-                          {poolModels.length > 0 && (
-                            <div className="onb-sourcelist" style={{ marginBottom: 16 }}>
+                            <div className="onb-grid">
+                              {openRouter && <label>发现范围
+                                <select value={discModelFilter} disabled={discBusy} onChange={(event) => {
+                                  setDiscModelFilter(event.target.value as OpenRouterModelFilter);
+                                  setDiscovered([]);
+                                  setNotice("");
+                                }}>
+                                  {OPENROUTER_MODEL_FILTERS.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+                                </select>
+                              </label>}
+                              <label>模型关键词
+                                <input value={discKeyword} disabled={discBusy} placeholder="例如 nvidia"
+                                  onChange={(event) => { setDiscKeyword(event.target.value); setDiscovered([]); setNotice(""); }} />
+                              </label>
+                            </div>
+
+                            <div className="onb-inlinebtns" style={{ marginBottom: 14 }}>
+                              <button
+                                type="button"
+                                className="onb-primary"
+                                disabled={discBusy}
+                                onClick={() => void discoverModels()}
+                              >
+                                {discBusy ? "正在发现模型…" : freeDiscovery ? "发现免费模型" : "发现可用模型"}
+                              </button>
+                              <input
+                                style={{ flex: 1, minWidth: 180 }}
+                                value={manualModelId}
+                                onChange={(e) => setManualModelId(e.target.value)}
+                                placeholder="或直接输入模型 ID（如 glm-4-plus）"
+                              />
+                              <button
+                                type="button"
+                                disabled={addingPresetModel && !connection.api_key && !connection.api_key_env && connection.protocol !== "ollama"}
+                                onClick={() => {
+                                  if (!manualModelId.trim()) return;
+                                  addModelToPool(manualModelId);
+                                  setManualModelId("");
+                                }}
+                              >
+                                加入模型池
+                              </button>
+                            </div>
+
+                            {discovered.length > 0 && (
+                              <>
+                                <label>在结果中筛选
+                                  <input value={discResultFilter} placeholder="例如 ultra free"
+                                    onChange={(event) => setDiscResultFilter(event.target.value)} />
+                                </label>
+                                <p className="onb-muted" role="status">显示 {visibleDiscovered.length} / {discovered.length} 个模型</p>
+                                {visibleDiscovered.length > 0 ? (
+                                  <div className="onb-chiprow" style={{ maxHeight: "min(36vh, 20rem)", overflowY: "auto", alignContent: "flex-start" }}>
+                                    {visibleDiscovered.map((id) => {
+                                      const picked = Boolean(findPoolModel(poolModels, connection, id));
+                                      return (
+                                        <button
+                                          key={id}
+                                          type="button"
+                                          className={picked ? "onb-chip active" : "onb-chip"}
+                                          style={{ maxWidth: "100%", overflowWrap: "anywhere" }}
+                                          onClick={() => addModelToPool(id)}
+                                        >
+                                          {picked ? "✓ " : "+ "}
+                                          {id}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                ) : <p className="onb-muted">没有符合二次筛选条件的模型。</p>}
+                              </>
+                            )}
+                          </div>
+                        </details>
+                      </div>
+
+                      <aside className="onb-step1-rail" aria-label="已接入模型池">
+                        <div className="onb-step1-pool-card">
+                          <div className="onb-step1-pool-head">
+                            <h3><Cpu size={16} aria-hidden="true" /> 已接入模型池</h3>
+                            <span>{poolModels.length} 个模型</span>
+                          </div>
+                          {activeModel && (
+                            <div className="onb-model-connected" role="status">
+                              <CheckCircle2 size={16} aria-hidden="true" />
+                              <strong>
+                                默认：{modelChoiceLabel(activeModel, enabledModels)}
+                              </strong>
+                            </div>
+                          )}
+                          {poolModels.length > 0 ? (
+                            <div className="onb-sourcelist onb-step1-pool-list">
                               {poolModels.map((m, idx) => (
                                 <div key={m.uid} className="onb-sourceitem checked">
                                   <label className="onb-sourcecheck">
@@ -975,104 +1046,115 @@ export function WorkspaceEntry({
                                 </div>
                               ))}
                             </div>
+                          ) : (
+                            <p className="onb-muted onb-step1-pool-empty">
+                              尚未加入模型。在左侧选择厂商预设并填写 API Key，或直接点击「暂不配置，直接选主题」以 0 Token 运行公开订阅。
+                            </p>
                           )}
-
                           {modelTestMsg && <p className="onb-notice">{modelTestMsg}</p>}
                         </div>
-                      </details>
-                    </>
+                      </aside>
+                    </div>
                   )}
 
                   {step === "identity" && (
-                    <OnboardingIdentity profile={profile} onChange={setProfile} catalog={catalogDomains}
+                    <OnboardingIdentity profile={profile} onChange={setProfile} catalog={catalogDomains} roles={catalogRoles}
                       hasModel={Boolean(activeModel)} onConnectModel={() => goToStep("model")}
                       onExtract={() => void run(interpretProfile)} active={snapshot.active} querySuggestion={querySuggestion} />
                   )}
 
                   {step === "receive" && (
-                    <>
-                      <dl className="onb-summary">
-                        <div>
-                          <dt>关注主题</dt>
-                          <dd>{profile.domains.join("、")}</dd>
-                        </div>
-                        <div>
-                          <dt>订阅来源</dt>
-                          <dd>{selectedSources.length ? (
-                            <ul className="onb-confirm-sources">
-                              {selectedSources.map((source) => <li key={source.url}>{source.title}</li>)}
-                            </ul>
-                          ) : "暂未选择新来源，可在发现页添加。"}</dd>
-                        </div>
-                      </dl>
-                      {canSchedule && (
-                        <div className="onb-schedule">
-                          <Clock3 size={20} aria-hidden="true" />
+                    <div className="onb-step4-workbench">
+                      <div className="onb-step4-main">
+                        <dl className="onb-summary">
                           <div>
-                            <label className="onb-schedule-option">
-                              <input type="checkbox" checked={automaticCollection}
-                                onChange={(event) => setAutomaticCollection(event.target.checked)} />
-                              <strong>自动接收公开更新</strong>
-                            </label>
-                            {automaticCollection ? (
-                              <>
-                                <label className="onb-schedule-time">
-                                  每日采集时间
-                                  <input type="time" required value={collectionTime}
-                                    onChange={(event) => setCollectionTime(event.target.value)} />
-                                  <small>{collectionTimezone || "工作区时区"}</small>
-                                </label>
-                                <p>每天从设定时间开始采集到期的已启用来源。</p>
-                              </>
-                            ) : <p>首次试采仍会运行。来源启用后可在发现中手动采集。</p>}
-                            {activeModel ? (
-                              <label className="onb-schedule-option">
-                                <input type="checkbox" checked={autoScreening}
-                                  onChange={(event) => setAutoScreening(event.target.checked)} />
-                                <span>同时开启每日自动 AI 筛选（03:30，消耗已配置模型额度）</span>
-                              </label>
-                            ) : (
-                              <p className="onb-muted">当前未配置可用模型：首次试采以 0 Token 运行，采集到的原文将在「今日 / 发现」等待配置模型后筛选。</p>
-                            )}
+                            <dt>关注主题（{profile.domains.length}）</dt>
+                            <dd>{profile.domains.join("、")}</dd>
                           </div>
-                        </div>
-                      )}
-                      {!canSchedule && !snapshot?.active && !activeModel && (
-                        <p className="onb-muted">当前未配置可用模型：首次试采以 0 Token 运行，采集到的原文将在「今日 / 发现」等待配置模型后筛选。</p>
-                      )}
-                      {selectedSources.length > 0 && (
-                        <p className="onb-muted">确认后在后台试采所选来源。获取到有效条目后自动启用。首次试采使用 0 模型 Token。</p>
-                      )}
-                    </>
-                  )}
+                          <div>
+                            <dt>订阅来源（{selectedSources.length}）</dt>
+                            <dd>{selectedSources.length ? (
+                              <ul className="onb-confirm-sources">
+                                {selectedSources.map((source) => <li key={source.url}>{source.title}</li>)}
+                              </ul>
+                            ) : "暂未选择新来源，可在发现页添加。"}</dd>
+                          </div>
+                        </dl>
 
-                  {step === "receive" && snapshot.coverage.some((domain) => domain.item_count > 0) && (
-                    <details className="onb-coverage onb-optional">
-                      <summary>查看本机资料</summary>
-                      {profile.domains.map((domain) => {
-                        const coverage = snapshot.coverage.find((c) => c.domain === domain);
-                        return (
-                          <article key={domain}>
-                            <header>
-                              <strong>{domain}</strong>
-                              <span>
-                                {coverage?.item_count ?? 0} 份资料 ·{" "}
-                                {coverage?.reviewed_count ?? 0} 份摘录已核对
-                              </span>
-                            </header>
-                            {!coverage?.item_count && (
-                              <p>尚无本机资料，启用后可通过已配置知识源持续采集补全。</p>
-                            )}
-                            {coverage?.samples.map((sample) => (
-                              <p key={sample.id} className="onb-sample">
-                                <span>{sample.title || sample.filename}</span>
-                                <small>{statuses[sample.status] ?? sample.status}</small>
-                              </p>
-                            ))}
-                          </article>
-                        );
-                      })}
-                    </details>
+                        {snapshot.coverage.some((domain) => domain.item_count > 0) && (
+                          <details className="onb-coverage onb-optional">
+                            <summary>查看本机资料</summary>
+                            {profile.domains.map((domain) => {
+                              const coverage = snapshot.coverage.find((c) => c.domain === domain);
+                              return (
+                                <article key={domain}>
+                                  <header>
+                                    <strong>{domain}</strong>
+                                    <span>
+                                      {coverage?.item_count ?? 0} 份资料 ·{" "}
+                                      {coverage?.reviewed_count ?? 0} 份摘录已核对
+                                    </span>
+                                  </header>
+                                  {!coverage?.item_count && (
+                                    <p>尚无本机资料，启用后可通过已配置知识源持续采集补全。</p>
+                                  )}
+                                  {coverage?.samples.map((sample) => (
+                                    <p key={sample.id} className="onb-sample">
+                                      <span>{sample.title || sample.filename}</span>
+                                      <small>{statuses[sample.status] ?? sample.status}</small>
+                                    </p>
+                                  ))}
+                                </article>
+                              );
+                            })}
+                          </details>
+                        )}
+                      </div>
+
+                      <aside className="onb-step4-rail" aria-label="自动采集与筛选设置">
+                        {canSchedule && (
+                          <div className="onb-schedule">
+                            <Clock3 size={20} aria-hidden="true" />
+                            <div>
+                              <label className="onb-schedule-option">
+                                <input type="checkbox" checked={automaticCollection}
+                                  onChange={(event) => setAutomaticCollection(event.target.checked)} />
+                                <strong>自动接收公开更新</strong>
+                              </label>
+                              {automaticCollection ? (
+                                <>
+                                  <label className="onb-schedule-time">
+                                    每日采集时间
+                                    <input type="time" required value={collectionTime}
+                                      onChange={(event) => setCollectionTime(event.target.value)} />
+                                    <small>{collectionTimezone || "工作区时区"}</small>
+                                  </label>
+                                  <p>每天从设定时间开始采集到期的已启用来源。</p>
+                                </>
+                              ) : <p>首次试采仍会运行。来源启用后可在发现中手动采集。</p>}
+                              {activeModel ? (
+                                <label className="onb-schedule-option">
+                                  <input type="checkbox" checked={autoScreening}
+                                    onChange={(event) => setAutoScreening(event.target.checked)} />
+                                  <span>同时开启每日自动 AI 筛选（03:30，消耗已配置模型额度）</span>
+                                </label>
+                              ) : (
+                                <p className="onb-muted">当前未配置可用模型：首次试采以 0 Token 运行，采集到的原文将在「今日 / 发现」等待配置模型后筛选。</p>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                        {!canSchedule && !snapshot?.active && !activeModel && (
+                          <p className="onb-muted">当前未配置可用模型：首次试采以 0 Token 运行，采集到的原文将在「今日 / 发现」等待配置模型后筛选。</p>
+                        )}
+                        {selectedSources.length > 0 && (
+                          <p className="onb-muted onb-step4-note">确认后在后台试采所选来源。获取到有效条目后自动启用。首次试采使用 0 模型 Token。</p>
+                        )}
+                        <p className="onb-step4-loop">
+                          启用后持续自动演进：<strong>阅读即反馈 · 睡梦有增益 · 越用越好用</strong>
+                        </p>
+                      </aside>
+                    </div>
                   )}
 
                   <div className="onb-actions">

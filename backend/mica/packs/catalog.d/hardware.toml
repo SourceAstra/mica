@@ -9,6 +9,24 @@ keywords = ["HBM4", "CoWoS", "UCIe", "TSMC", "GAA", "2nm", "Foundry", "Interpose
 exclude_keywords = ["股市点评", "概念股推荐", "散户", "营销广告"]
 description = "芯片架构、工艺与先进封装：论文流、技术媒体与官方期刊。"
 
+[domain.policy]
+blocked_domains = ["prnewswire.com", "globenewswire.com"]
+
+[domain.policy.evidence_rubric]
+primary_examples = "ISSCC/HotChips 论文、制程/封装技术白皮书、实测良率/功耗/带宽基准"
+depth_scale = "1=行业快讯 2=产品发布 3=微架构与封装权衡拆解 4=流片实测功耗/良率/带宽数据"
+pseudo_evidence = "无量化参数的新品宣传稿、纯股价评论"
+
+[domain.policy.empirical_hints]
+cues = ["benchmark", "latency", "throughput", "measured", "yield", "serdes", "实测", "功耗", "良率", "基准"]
+quant_patterns = ['\b\d+(?:\.\d+)?\s*(?:gbps|tbps|mhz|ghz|db|ber|pj/bit|flops|nm|mm2)\b']
+
+[domain.policy.term_synonyms]
+"cpo" = ["co-packaged optics", "co packaged optics"]
+"lpo" = ["linear pluggable optics"]
+"serdes" = ["serializer/deserializer"]
+"rdma" = ["remote direct memory access"]
+
 [[domain.sources]]
 id = "arxiv-cs-ar"
 title = "arXiv cs.AR 计算机架构论文流"
@@ -32,9 +50,9 @@ tags = ["device", "circuit", "neuromorphic"]
 reason = "电子学顶刊的一手目录"
 
 [[domain.sources]]
-id = "semiengineering"
-title = "Semiconductor Engineering 技术深度"
-url = "https://semiengineering.com/feed/"
+id = "eetimes"
+title = "EE Times 半导体与芯片工程深度报道"
+url = "https://www.eetimes.com/feed/"
 adapter = "rss"
 interval_hours = 24
 kind = "news"

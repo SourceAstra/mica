@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from mica.knowledge.cover_extract import save_candidate_cover, schedule_web_cover_backfill
 from mica.knowledge.discovery_papers import arxiv_id, paper_state
 from mica.knowledge.discovery_preferences import assess_candidate, evaluate_sleep_evidence, evidence_ranking_direction, prepare_ranking_scopes
+from mica.knowledge.adapters import get_adapter_cap
 from mica.knowledge.domain_policy import policy_for
 from mica.knowledge.intelligence import (
     BRIEF_READY_SQL,
@@ -629,11 +630,7 @@ class BriefingService:
                 vendor_penalty = -0.35 if source_tier == "vendor" else 0.0
                 relevance = max(1.0, min(4.8, 3.2 + 0.45 * len(kw_hits) + (0.3 if is_authoritative else 0.0) + vendor_penalty))
                 novelty = min(4.6, 3.1 + 0.25 * len(key_points) + (0.3 if metrics else 0.0) + (0.35 if age_hours <= 24 else 0.0))
-                sig_type = (
-                    "benchmark"
-                    if metrics
-                    else ("deep_dive" if adapter in ("academic_arxiv", "openalex", "pubmed_eutils") else ("breaking_change" if adapter == "git_releases" else "trend"))
-                )
+                sig_type = "benchmark" if metrics else (get_adapter_cap(adapter).default_signal_type or "trend")
                 why_you = ""
 
             ev_level = str(score_meta.get("evidence_level") or brief.get("evidence_level") or (

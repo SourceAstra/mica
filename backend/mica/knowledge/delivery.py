@@ -9,6 +9,8 @@ import hashlib
 import hmac
 import html
 import json
+import os
+import re
 import secrets
 import smtplib
 import urllib.request
@@ -366,8 +368,11 @@ class DeliveryStore:
     @staticmethod
     def _in_quiet_hours(rules: dict[str, Any]) -> bool:
         try:
+            qs = str(rules.get("quiet_start") or "").strip()
+            qe = str(rules.get("quiet_end") or "").strip()
+            if not (re.fullmatch(r"\d{2}:\d{2}", qs) and re.fullmatch(r"\d{2}:\d{2}", qe)):
+                return False
             now_hm = datetime.now().strftime("%H:%M")
-            qs, qe = rules.get("quiet_start", "22:00"), rules.get("quiet_end", "08:00")
             if qs <= qe:
                 return qs <= now_hm < qe
             return now_hm >= qs or now_hm < qe
@@ -377,7 +382,8 @@ class DeliveryStore:
     def _render_payload(self, item: dict[str, Any], channel: dict[str, Any]) -> tuple[str, str]:
         """P01 受限通知去敏：local_only 严禁向第三方渠道发送敏感标题、摘要或私人相关性。"""
         words = workspace_words(self.workspace)
-        library_url = "http://127.0.0.1:8961/#library"
+        port = (os.environ.get("MICA_PORT") or "8961").strip() or "8961"
+        library_url = f"http://127.0.0.1:{port}/#library"
         is_external = channel["adapter"] in ("webhook", "smtp")
         if bool(item["is_restricted"]) and is_external:
             title = "Mica " + words["change"]

@@ -1,0 +1,115 @@
+# 官方扩展包：国内 AI 大模型与一线开源工程
+# 全部信源均经过实时探针验真（GitHub Releases Atom 与活跃技术博客），零代码即插即用。
+
+[pack]
+id = "cn-ai-engineering"
+name = "国内 AI 大模型与开源工程包"
+version = "1.0.0"
+author = "Mica Official"
+license = "CC-BY-4.0"
+description = "补充国内主流大模型推理/微调/Agent 开源项目版本发布（SGLang、魔搭 ms-swift、Xinference、RAGFlow、Cherry Studio）、国产分布式数据库（TiDB、OceanBase）与一线独立工程博客。"
+
+[[domain]]
+id = "llm_systems"
+
+[[domain.sources]]
+id = "sglang-releases"
+title = "SGLang 推理引擎 Releases"
+url = "https://github.com/sgl-project/sglang/releases.atom"
+adapter = "git_releases"
+interval_hours = 24
+kind = "release"
+tier = "official"
+reason = "国内团队主导的高性能大模型推理引擎版本发布与算子优化日志。"
+
+[[domain.sources]]
+id = "ms-swift-releases"
+title = "魔搭 ModelScope ms-swift Releases"
+url = "https://github.com/modelscope/ms-swift/releases.atom"
+adapter = "git_releases"
+interval_hours = 24
+kind = "release"
+tier = "official"
+reason = "阿里魔搭社区主流大模型微调、对齐与部署框架官方发布。"
+
+[[domain.sources]]
+id = "xinference-releases"
+title = "Xorbits Xinference 推理平台 Releases"
+url = "https://github.com/xorbitsai/inference/releases.atom"
+adapter = "git_releases"
+interval_hours = 24
+kind = "release"
+tier = "official"
+reason = "国产开源多模态模型推理服务平台版本更新。"
+
+[[domain]]
+id = "agents_planning"
+
+[[domain.sources]]
+id = "ragflow-releases"
+title = "RAGFlow 开源知识库引擎 Releases"
+url = "https://github.com/infiniflow/ragflow/releases.atom"
+adapter = "git_releases"
+interval_hours = 24
+kind = "release"
+tier = "official"
+reason = "深度文档解析与企业级 RAG 开源引擎版本发布。"
+
+[[domain.sources]]
+id = "cherry-studio-releases"
+title = "Cherry Studio 多模型桌面客户端 Releases"
+url = "https://github.com/CherryHQ/cherry-studio/releases.atom"
+adapter = "git_releases"
+interval_hours = 24
+kind = "release"
+tier = "official"
+reason = "国内高活跃多模型与 MCP 桌面工作台版本更新。"
+
+[[domain]]
+id = "systems_cloud"
+
+[[domain.sources]]
+id = "tidb-releases"
+title = "PingCAP TiDB 分布式数据库 Releases"
+url = "https://github.com/pingcap/tidb/releases.atom"
+adapter = "git_releases"
+interval_hours = 24
+kind = "release"
+tier = "official"
+reason = "国产云原生 HTAP 分布式数据库核心版本发布。"
+
+[[domain.sources]]
+id = "oceanbase-releases"
+title = "OceanBase 分布式数据库 Releases"
+url = "https://github.com/oceanbase/oceanbase/releases.atom"
+adapter = "git_releases"
+interval_hours = 48
+kind = "release"
+tier = "official"
+reason = "国产原生分布式关系数据库社区版发布动态。"
+
+[[domain]]
+id = "software_eng"
+
+[[domain.sources]]
+id = "codingnow-blog"
+title = "云风的 BLOG（底层与系统工程）"
+url = "https://blog.codingnow.com/atom.xml"
+adapter = "rss"
+interval_hours = 48
+kind = "blog"
+tier = "authority"
+reason = "国内资深底层系统与游戏引擎工程师的一线实践笔记。"
+
+[[domain]]
+id = "ml_research"
+
+[[domain.sources]]
+id = "lilianweng-blog"
+title = "Lil'Log（Lilian Weng 深度技术综述）"
+url = "https://lilianweng.github.io/index.xml"
+adapter = "rss"
+interval_hours = 72
+kind = "blog"
+tier = "authority"
+reason = "大模型、Agent 与对齐方向高质量长篇工程综述。"

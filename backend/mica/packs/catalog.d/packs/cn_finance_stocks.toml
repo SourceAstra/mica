@@ -1,0 +1,220 @@
+# 官方样板扩展包：国内财经股票与宏观资本市场（完整可分享示例）
+# 本文件既是内置扩展包，也可直接分享给他人，通过「设置 → 配置包 → 添加知识包」一键安装。
+
+[pack]
+id = "cn-finance-stocks"
+name = "国内财经与 A 股资本市场包"
+version = "1.0.0"
+author = "Mica Official"
+license = "CC-BY-4.0"
+description = "覆盖 A 股上市公司、证券时报、中国人民银行、国家统计局与国内金融学核心期刊。"
+tags = ["财经", "A股", "股票", "宏观"]
+
+[[role]]
+id = "cn_investor"
+occupation = "A股 / 财经投研"
+short_name = "A股投研"
+goal = "追踪A股上市公司基本面、回购分红、宏观流动性与货币政策传导"
+depth = "expert"
+topics = ["cn_stocks_markets", "econ_macro"]
+focus = "A股基本面、业绩与政策传导"
+terms = ["财报", "回购", "分红", "社融", "货币政策", "估值"]
+avoid_terms = ["荐股群", "涨停预测", "无数据小作文"]
+evidence = "primary"
+
+[[role]]
+id = "founder"
+occupation = "创业者 / 商业决策者"
+short_name = "创业者"
+goal = "追踪行业周期、资本融资动向与企业法律合规风险，辅助经营决策"
+depth = "practical"
+topics = ["cn_stocks_markets", "product_design", "cn_law_practice"]
+focus = "行业趋势、资本动向与经营合规"
+terms = ["商业模式", "产业资本", "现金流", "公司治理", "劳动合规"]
+avoid_terms = ["成功学鸡汤", "无出处传闻"]
+evidence = "any"
+
+[[domain]]
+id = "cn_stocks_markets"
+name = "A股与国内资本市场"
+parent = "econ"
+description = "中国A股上市公司、证券监管、资本市场制度、行业基本面与国内金融研究。"
+aliases = ["A股", "国内股票", "中国股市", "沪深股市", "国内财经股票", "证券市场", "A-shares", "China Stock Market"]
+keywords = ["A股", "上市公司", "财报", "回购", "分红", "中证", "科创板", "北交所", "估值"]
+exclude_keywords = ["涨停预测", "荐股群", "内幕消息", "明天暴涨"]
+
+[domain.policy]
+academic_engine = "none"
+blocked_domains = ["prnewswire.com", "globenewswire.com"]
+
+[domain.policy.evidence_rubric]
+primary_examples = "交易所正式公告、财报原文、央行/证监会/统计局原始数据与卖方深度实证研报"
+depth_scale = "1=盘面快讯 2=行业评论 3=财报/估值/政策传导拆解 4=多周期定量回测与一手调研"
+pseudo_evidence = "纯涨跌情绪渲染、无财务口径的推荐喊单、营销软文"
+
+[domain.policy.empirical_hints]
+cues = ["ROE", "毛利率", "自由现金流", "社融", "同比", "环比", "中报", "年报", "财报", "估值", "证监会", "央行"]
+quant_patterns = ['\d+(?:\.\d+)?\s*(?:万亿元|亿元|万元|个百分点|bp|BP|倍PE|倍PB)']
+
+[domain.policy.term_synonyms]
+"pe" = ["市盈率", "price-to-earnings"]
+"pb" = ["市净率", "price-to-book"]
+"roe" = ["净资产收益率", "return on equity"]
+
+[[domain.sources]]
+id = "openalex-cn-capital-markets"
+title = "OpenAlex 课题流：中国资本市场与公司金融"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,is_paratext:false&search=%22stock+market%22+OR+%22A-share%22+OR+%22corporate+finance%22+OR+%22capital+market%22&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 48
+kind = "topic"
+tier = "primary"
+reason = "国内高校与研究机构关于A股定价、公司治理与资本市场实证的一手研究流。"
+tags = ["A股", "资本市场", "公司金融"]
+
+[[domain.sources]]
+id = "pacific-basin-finance-journal"
+title = "Pacific-Basin Finance Journal（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S29049940,is_paratext:false&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "journal_toc"
+tier = "primary"
+reason = "亚太与中国资本市场、A股资产定价与投资者行为研究的核心国际期刊。"
+tags = ["亚太金融", "资产定价", "资本市场"]
+
+[[domain.sources]]
+id = "china-journal-accounting-research"
+title = "China Journal of Accounting Research（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S2764806082,is_paratext:false&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "journal_toc"
+tier = "primary"
+reason = "聚焦中国上市公司财务报告质量、审计与公司治理的实证会计期刊。"
+tags = ["财报", "公司治理", "会计研究"]
+
+[[domain.sources]]
+id = "stcn-company"
+title = "证券时报 · 公司与A股"
+url = "https://www.stcn.com/article/list/gs.html"
+adapter = "web"
+interval_hours = 6
+kind = "news"
+tier = "authority"
+reason = "三大证券报之一，跟踪A股上市公司公告解读、回购增持、业绩预告与板块动态。"
+tags = ["证券时报", "A股", "上市公司"]
+
+[domain.sources.web_list]
+item_selector = "div.content"
+link_selector = "div.tt a[href^='/article/detail/']"
+title_selector = "div.tt a"
+excerpt_selector = "div.text"
+url_path_prefix = "/article/detail/"
+
+[[domain.sources]]
+id = "stcn-headlines"
+title = "证券时报 · 财经要闻"
+url = "https://www.stcn.com/article/list/yw.html"
+adapter = "web"
+interval_hours = 6
+kind = "news"
+tier = "authority"
+reason = "资本市场核心要闻、监管动向、公募私募与宏观流动性深度报道。"
+tags = ["证券时报", "财经要闻", "资本市场"]
+
+[domain.sources.web_list]
+item_selector = "div.content"
+link_selector = "div.tt a[href^='/article/detail/']"
+title_selector = "div.tt a"
+excerpt_selector = "div.text"
+url_path_prefix = "/article/detail/"
+
+[[domain.sources]]
+id = "zh-36kr-capital"
+title = "36氪 · 商业与产业资本"
+url = "https://36kr.com/feed"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+reason = "国内科技产业、一级与二级市场投融资及商业公司动态追踪。"
+tags = ["36氪", "产业资本", "商业"]
+
+# 稀疏增强既有宏观经济与量化投资主题（验证无损追加合并）
+[[domain]]
+id = "econ_macro"
+keywords = ["人民银行", "统计局", "CPI", "社融", "LPR", "降准", "财政政策"]
+
+[[domain.sources]]
+id = "pbc-news-releases"
+title = "中国人民银行 · 新闻发布"
+url = "https://www.pbc.gov.cn/goutongjiaoliu/113456/113469/index.html"
+adapter = "web"
+interval_hours = 12
+kind = "release"
+tier = "official"
+reason = "中国人民银行官方货币政策公告、公开市场操作、金融数据与政策发布会一手入口。"
+tags = ["央行", "货币政策", "宏观"]
+
+[domain.sources.web_list]
+item_selector = "tr"
+link_selector = "font.newslist_style a"
+title_selector = "font.newslist_style a"
+date_selector = "span.hui12"
+url_path_prefix = "/goutongjiaoliu/113456/113469/"
+
+[[domain.sources]]
+id = "nbs-latest-releases"
+title = "国家统计局 · 最新发布"
+url = "https://www.stats.gov.cn/sj/zxfb/"
+adapter = "web"
+interval_hours = 12
+kind = "release"
+tier = "official"
+reason = "国家统计局官方 CPI/PPI、PMI、工业增加值、GDP 与固定资产投资数据一手发布。"
+tags = ["统计局", "宏观数据", "CPI"]
+
+[domain.sources.web_list]
+item_selector = "li:has(a.pc_1600)"
+link_selector = "a.pc_1600"
+title_selector = "a.pc_1600"
+date_selector = "span"
+url_path_prefix = "/sj/zxfb/"
+
+[[domain.sources]]
+id = "china-economic-review"
+title = "China Economic Review（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S19645890,is_paratext:false&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "journal_toc"
+tier = "primary"
+reason = "专注中国宏观经济、产业政策、贸易与金融市场实证的国际权威期刊。"
+tags = ["中国经济", "实证经济", "宏观"]
+
+[[domain]]
+id = "investing_quant"
+keywords = ["A股因子", "公司金融", "基本面", "财报分析", "港股"]
+
+[[domain.sources]]
+id = "journal-corporate-finance"
+title = "Journal of Corporate Finance（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S152282257,is_paratext:false&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "journal_toc"
+tier = "primary"
+reason = "公司金融、并购重组、公司治理与资本结构实证研究的国际核心期刊。"
+tags = ["公司金融", "资本结构", "投研"]
+
+[[domain.sources]]
+id = "zh-tmtpost-finance"
+title = "钛媒体 · 科技与资本"
+url = "https://www.tmtpost.com/rss.xml"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+reason = "聚焦国内硬科技、算力半导体、新能源与二级市场公司财报的深度追踪。"
+tags = ["钛媒体", "硬科技", "资本市场"]

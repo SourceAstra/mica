@@ -342,7 +342,8 @@ export type SourceAdapter =
   | "pubmed_eutils"
   | "git_releases"
   | "tavily_search"
-  | LicensedAdapter;
+  | LicensedAdapter
+  | (string & {});
 
 export type ProfessionalProvider = {
   adapter: LicensedAdapter;
@@ -1053,6 +1054,20 @@ export type DomainPolicyConfig = {
   min_relevance: number;
   min_depth: number;
   drop_routine_signals: boolean;
+  drop_shallow_secondary?: boolean;
+  min_excerpt_chars?: number;
+  blocked_domains?: string[];
+  blocked_url_paths?: string[];
+  evidence_rubric?: {
+    primary_examples: string;
+    depth_scale: string;
+    pseudo_evidence: string;
+  };
+  empirical_hints?: {
+    quant_patterns: string[];
+    cues: string[];
+  };
+  term_synonyms?: Record<string, string[]>;
   academic_engine: "auto" | "pubmed" | "arxiv" | "both" | "none";
   audit_pass_score: number;
   doc_types: DomainDocTypeConfig[];

@@ -184,14 +184,20 @@ export function OnboardingSources({
           web_list: source.web_list,
         }),
       });
-      onSourcesChange((prev) =>
-        prev.map((item) => {
+      onSourcesChange((prev) => {
+        const mapped = prev.map((item) => {
           if (item.url !== source.url) return item;
           const resolvedUrl = res.probe.ok && res.probe.resolved_url ? res.probe.resolved_url : item.url;
           const resolvedAdapter = res.probe.ok && res.probe.resolved_adapter ? res.probe.resolved_adapter : item.adapter;
           return { ...item, url: resolvedUrl, adapter: resolvedAdapter, probe: res.probe };
-        }),
-      );
+        });
+        const byUrl = new Map<string, SourceSuggestion>();
+        for (const item of mapped) {
+          const existing = byUrl.get(item.url);
+          byUrl.set(item.url, existing ? { ...existing, ...item, selected: existing.selected || item.selected } : item);
+        }
+        return Array.from(byUrl.values());
+      });
       if (res.probe.ok) {
         onNotice(`「${source.title}」探针通过：实测拉取 ${res.probe.item_count} 条更新。`);
       } else {
@@ -229,12 +235,18 @@ export function OnboardingSources({
         if (probed.probe?.ok) okCount += 1;
         else failCount += 1;
       }
-      onSourcesChange((prev) =>
-        prev.map((item) => {
+      onSourcesChange((prev) => {
+        const mapped = prev.map((item) => {
           const hit = byOldUrl.get(item.url);
           return hit ? { ...item, ...hit } : item;
-        }),
-      );
+        });
+        const byUrl = new Map<string, SourceSuggestion>();
+        for (const item of mapped) {
+          const existing = byUrl.get(item.url);
+          byUrl.set(item.url, existing ? { ...existing, ...item, selected: existing.selected || item.selected } : item);
+        }
+        return Array.from(byUrl.values());
+      });
       onNotice(`批量探针完成：${okCount} 个实测可达并已加载真实样本${failCount ? `，${failCount} 个探测失败` : ""}。`);
     } catch (err) {
       onError(message(err));
@@ -458,7 +470,8 @@ export function OnboardingSources({
             </p>
           </div>
         ) : (
-          tierSections.map((section) => {
+          <div className="onb-src-scroll" aria-label="候选信源滚动列表">
+          {tierSections.map((section) => {
             const allChecked = section.items.every((item) => item.selected);
             return (
               <section key={section.key} className="onb-tier-section">
@@ -552,11 +565,11 @@ export function OnboardingSources({
                             <button type="button" className="onb-linkbtn" disabled={disabled || probingThis}
                               onClick={() => void probeSingleSource(source)}>
                               <Radar size={14} aria-hidden="true" />
-                              {probingThis ? "探测中…" : source.probe ? "重新预览样本" : "测试并预览样本"}
+                              {probingThis ? "探测中…" : source.probe ? "重测样本" : "试采预览"}
                             </button>
                           )}
                           <details className="onb-source-options">
-                            <summary>地址与可选过滤</summary>
+                            <summary>地址与过滤</summary>
                             <p className="onb-sourceurl">{source.url}</p>
                             <label>
                               可选过滤词（留空接收全部更新；填写后仅保留标题或摘要命中任一词的条目）
@@ -573,10 +586,11 @@ export function OnboardingSources({
                             </label>
                           </details>
                           <button type="button" className="onb-linkbtn danger" disabled={disabled}
+                            aria-label="移除此来源" title="移除此来源"
                             onClick={() =>
                               onSourcesChange((current) => current.filter((item) => item.url !== source.url))
                             }>
-                            <Trash2 size={14} aria-hidden="true" /> 移除
+                            <Trash2 size={14} aria-hidden="true" />
                           </button>
                         </div>
                       </article>
@@ -585,7 +599,8 @@ export function OnboardingSources({
                 </div>
               </section>
             );
-          })
+          })}
+          </div>
         )}
 
         <details className="onb-optional">
@@ -721,7 +736,7 @@ export function OnboardingSources({
               <div className="onb-grid">
                 <label>
                   收录到
-                  <select value={activeDomain} size={Math.min(domains.length, 3) || 1}
+                  <select value={activeDomain}
                     disabled={sniffBusy || domains.length < 2} onChange={(e) => setSniffDomain(e.target.value)}>
                     {(domains.length ? domains : [activeDomain]).map((d) => <option key={d} value={d}>{d}</option>)}
                   </select>

@@ -7,14 +7,29 @@ import re
 import time
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Iterable, Literal
-from urllib.parse import unquote, urlsplit
-
 from .budgets import BudgetExhausted
 from .cancellation import copy_token_context
 from .discovery_preferences import PROFILE_EXCLUDED_REASON, assess_candidate
 from .domain_policy import domain_key, policy_for
 from . import runlog
 from .output_language import instruction as language_instruction
+from .screening_rules import (
+    FilterVerdict,
+    L1_EXCLUDE_HIT_PREFIX,
+    L1_UNMATCHED_TOPIC_REASON,
+    LEGACY_TASTE_FILTER_PREFIX,
+    TASTE_SUPPRESSION_REASON,
+    _match_term,
+    empirical_l1_admission_score,
+    evaluate_l1_noise,
+    evaluate_l1_verdict,
+    evaluate_l2_gate,
+    evaluate_l2_verdict,
+    extract_l1_excluded_term,
+    l1_can_reopen,
+    select_l1_empirical_admissions,
+    taste_suppression,
+)
 from .settings import estimate_text_tokens, input_budget_for, pack_units
 from .source_excerpt import (
     normalize_grouped_numbers,
@@ -25,62 +40,13 @@ from .source_excerpt import (
 )
 from .source_recommendations import DiscoveryModels, parse_json_block
 from .taste import extract_concepts, normalize_concept
-from .usage import is_primary_source, parse_source_tier
 from .workspace import WorkspaceError, _json
 
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
 _HAN = re.compile(r"[\u3400-\u9fff]")
 _KANA_OR_HANGUL = re.compile(r"[\u3041-\u30fa\u1100-\u11ff\uac00-\ud7a3]")
 _QUOTED_NAMES = re.compile(r"《[^》]*》|“[^”]*”|「[^」]*」")
-_CI_TAG = re.compile(r"(?:ciflow/.+|viable/strict/\d+|trunk/[0-9a-f]{7,64})\Z", re.I)
-_PRE_RELEASE_TAG = re.compile(r"v?\d+(?:\.\d+)+[._-]?(?:rc|alpha|beta|preview|dev|nightly)(?:\d|[.+_-]|$)", re.I)
-_PATCH_FOUR_TAG = re.compile(r"^v?\d+\.\d+\.\d+\.\d+(?:[._-].*)?$", re.I)
-_MAJOR_RELEASE_HINTS = re.compile(
-    r"\b(?:breaking|major|security|cve|benchmark|architecture|deprecated|removed)\b|破坏性|架构|安全漏洞",
-    re.I,
-)
-_UNIVERSAL_NOISE_PATTERNS = tuple(
-    re.compile(pat, re.I)
-    for pat in (
-        r"\bstock\s+price\b",
-        r"\bdividend\b",
-        r"\bmarketplace\s+billing\b",
-        r"\bwebinar\b",
-        r"\bregister\s+now\b",
-        r"\bcall\s+for\s+papers\b",
-        r"\bwelcoming\s+.{1,40}\s+to\b",
-        r"\bjoins\s+our\s+team\b",
-        r"\bhiring\b",
-        r"娱乐八卦",
-        r"股价涨跌",
-        r"促销活动",
-        r"股票行情",
-        r"网红带货",
-        r"卖课",
-        r"招聘启事",
-        r"参会邀约",
-        r"新品促销",
-    )
-)
-_EARNINGS_CALL = re.compile(r"\bearnings\s+call\b", re.I)
-_EARNINGS_TRANSCRIPT = re.compile(r"\b(?:transcript|q[1-4]|fy\d{2,4}|webcast|earnings\s+release|financial\s+results)\b", re.I)
-_TERM_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "cpo": ("co-packaged optics", "co packaged optics"),
-    "lpo": ("linear pluggable optics",),
-    "serdes": ("serializer/deserializer",),
-    "rdma": ("remote direct memory access",),
-    "kv cache": ("key-value cache",),
-    "llm": ("large language model",),
-    "rag": ("retrieval-augmented generation",),
-}
-_STOP_BRANCH_WORDS = frozenset({
-    "the", "and", "for", "with", "from", "into", "that", "this", "over", "under", "via",
-    "与", "的", "及", "中", "和", "面向", "基于", "时代", "之争", "与可", "基础", "经典",
-})
-_GIT_TRAILER = re.compile(
-    r"(?:signed-off-by|co-authored-by|reviewed-by):[^@<>]+?<?[^\s<>]+@[^\s<>]+>?"
-    r"(?:\s+\(cherry picked from commit [0-9a-f]+\))?\s*", re.I,
-)
+
 
 BRIEF_VERSION = 5
 BRIEF_RETRY_REASON = "标题或摘要未通过校验，等待重新生成"
@@ -90,12 +56,10 @@ BRIEF_READY_SQL = """CASE WHEN json_valid(f.brief_json) THEN COALESCE(
     json_extract(f.brief_json,'$.version') IN (2, 3, 4, 5)
     AND trim(json_extract(f.brief_json,'$.title'))<>''
     AND trim(json_extract(f.brief_json,'$.summary'))<>'', 0) ELSE 0 END"""
-LEGACY_TASTE_FILTER_PREFIX = "画像降噪 · 命中「"
 LEGACY_TASTE_FILTER_PATTERN = LEGACY_TASTE_FILTER_PREFIX + "%"
 LEGACY_TASTE_FILTER_SQL = f"(f.decision='filtered' AND f.reason LIKE '{LEGACY_TASTE_FILTER_PATTERN}')"
 SCREENING_FILTERED_SQL = f"COALESCE(f.decision='filtered' AND NOT {LEGACY_TASTE_FILTER_SQL}, 0)"
 SCREENING_INCOMPLETE_SQL = f"(f.decision='selected' AND NOT {BRIEF_READY_SQL})"
-L1_UNMATCHED_TOPIC_REASON = "未命中活跃专题或核心关注词（0-Token 前置降噪）"
 SCREENING_PENDING_SQL = f"""(f.candidate_id IS NULL OR {SCREENING_INCOMPLETE_SQL}
     OR {LEGACY_TASTE_FILTER_SQL}
     OR (f.decision='filtered' AND f.reason='{L1_UNMATCHED_TOPIC_REASON}' AND f.model_uid='' AND f.brief_json IS NULL
@@ -147,6 +111,7 @@ class PreprocessedEntry:
     reason: str
     brief: IntelligenceBrief | None
     model_uid: str = ""
+    rule_id: str = ""
 
 
 class PartialScreeningFailure(Exception):
@@ -159,76 +124,6 @@ class PartialScreeningFailure(Exception):
 def _field(value: Any, limit: int | None = None) -> str:
     text = " ".join(value.split()) if isinstance(value, str) else ""
     return text if limit is None or len(text) <= limit else ""
-
-
-L1_EXCLUDE_HIT_PREFIX = "命中排除词「"
-_L1_EXCLUDE_HIT_RE = re.compile(r"命中排除词「([^」]+)」")
-
-
-def extract_l1_excluded_term(reason: str) -> str:
-    """从 L1 降噪理由中解析命中的排除词；未命中返回空串。"""
-    m = _L1_EXCLUDE_HIT_RE.search(reason or "")
-    return m.group(1).strip() if m else ""
-
-
-def _match_term(term: str, text_lower: str) -> bool:
-    clean = term.strip().casefold()
-    if not clean or len(clean) < 2:
-        return False
-    if clean.isascii():
-        return bool(re.search(rf"(?<![a-z0-9]){re.escape(clean)}(?![a-z0-9])", text_lower))
-    return clean in text_lower
-
-
-def _extract_positive_terms(high_kws: list[str], taste_context: dict[str, Any] | None) -> list[str]:
-    terms: dict[str, None] = {}
-    for kw in high_kws:
-        k = str(kw).strip()
-        if len(k) >= 2:
-            terms[k] = None
-    if taste_context:
-        for kw in taste_context.get("preferred_concepts") or []:
-            k = str(kw).strip()
-            if len(k) >= 2:
-                terms[k] = None
-        for b in taste_context.get("branches") or []:
-            text = f"{b.get('domain', '')} {b.get('name', '')}"
-            for tok in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9.+-]{1,24}|[\u4e00-\u9fff]{2,6}", text):
-                low = tok.casefold()
-                if low not in _STOP_BRANCH_WORDS and len(low) >= 2:
-                    terms[tok] = None
-        for anchor in taste_context.get("active_anchors") or []:
-            for tok in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9.+-]{1,24}|[\u4e00-\u9fff]{2,6}", str(anchor)):
-                low = tok.casefold()
-                if low not in _STOP_BRANCH_WORDS and len(low) >= 2:
-                    terms[tok] = None
-    for term in list(terms):
-        for syn in _TERM_SYNONYMS.get(term.casefold(), ()):
-            terms.setdefault(syn, None)
-    return list(terms.keys())
-
-
-def release_noise_reason(url: str, excerpt: str, title: str = "") -> str:
-    repo, marker, tag = unquote(urlsplit(url).path).partition("/releases/tag/")
-    if not marker or not tag:
-        return ""
-    if _CI_TAG.fullmatch(tag):
-        return "持续集成或分支构建标签"
-    if _PRE_RELEASE_TAG.match(tag):
-        return "候选版本或预发布标签"
-    clean_title = (title or "").strip()
-    if (_PATCH_FOUR_TAG.match(tag) or _PATCH_FOUR_TAG.match(clean_title)) and not _MAJOR_RELEASE_HINTS.search(
-        f"{clean_title}\n{excerpt[:1200]}"
-    ):
-        return "例行维护小补丁版本，无重大架构或破坏性变更"
-    text = excerpt.strip("#*` .。:").casefold()
-    version = tag.casefold()
-    project = repo.rsplit("/", 1)[-1].casefold()
-    if text in {version, f"{project} {version}", f"release {version}"}:
-        return "发布记录只包含版本号，缺少变更内容"
-    if text == "[ghstack-poisoned]" or (text and not _GIT_TRAILER.sub("", text).strip()):
-        return "发布摘录只包含提交元数据"
-    return ""
 
 
 def _matches_chinese(title: str, summary: str) -> bool:
@@ -254,22 +149,27 @@ def _source_brief(
     domain: str = "",
     high_keywords: list[str] | None = None,
     taste_context: dict[str, Any] | None = None,
+    allow_untranslated: bool = False,
 ) -> IntelligenceBrief | None:
     if not excerpt or not specific_excerpt(excerpt, title):
         return None
     summary = excerpt
-    if language == "source" or (language in ("zh-CN", "zh-TW") and _matches_chinese(title, summary)):
+    is_direct_lang = language == "source" or (language in ("zh-CN", "zh-TW") and _matches_chinese(title, summary))
+    if is_direct_lang or allow_untranslated:
         hay = (title + " " + excerpt).casefold()
         hits = [kw for kw in (high_keywords or []) if kw.casefold() in hay]
         anchors = [a for a in ((taste_context or {}).get("active_anchors") or []) if any(w in hay for w in re.findall(r"[\w\u4e00-\u9fff]{2,}", a.casefold()))]
         rel = min(5.0, 2.8 + 0.6 * len(hits) + (0.8 if anchors else 0.0))
         why = f"命中关注词：{'、'.join(hits[:2])}" if hits else (f"贴合追踪锚点：{anchors[0][:40]}" if anchors else f"{domain} 领域新动态")
+        if not is_direct_lang:
+            why = f"原文展示（未配置模型翻译）· {why}"
         return IntelligenceBrief(
             title,
             summary,
             "source",
             topic=domain,
-            language=language,
+            language=language if is_direct_lang else "source",
+            language_mode="source",
             relevance=round(rel, 2),
             novelty=3.2,
             depth=2,
@@ -492,25 +392,6 @@ def _screen_shard(
         raise
 
 
-TASTE_SUPPRESSION_REASON = "手动概念排除"
-
-
-def l1_can_reopen(reason: str) -> bool:
-    """识别可随画像或领域策略变化而放行的历史前置拒绝。"""
-    return reason == PROFILE_EXCLUDED_REASON or reason.startswith((
-        TASTE_SUPPRESSION_REASON + " · ", LEGACY_TASTE_FILTER_PREFIX,
-        "命中排除词「", "未命中活跃专题或核心关注词",
-        "命中通用营销/招聘/公告噪音「earnings call」",
-    ))
-
-
-def taste_suppression(row: Any, context: dict[str, Any]) -> str:
-    text = f"{row['title']} {row['excerpt'] or ''}".casefold()
-    term = next((rule["term"] for rule in context.get("hard_suppressions", [])
-                 if rule.get("manual") and _match_term(rule["term"], text)), "")
-    return f"{TASTE_SUPPRESSION_REASON} · 命中「{term}」" if term else ""
-
-
 def screening_taste_meta(row: Any, brief: dict[str, Any], profile: dict[str, Any],
                          context: dict[str, Any]) -> dict[str, Any]:
     fit = assess_candidate(row, profile, brief, direction_depths=context.get("direction_depths"))
@@ -536,152 +417,6 @@ def screening_score(row: Any, brief: dict[str, Any], profile: dict[str, Any],
         ) if key in brief},
         **screening_taste_meta(row, brief, profile, context),
     }
-
-
-_ROUNDUP_TITLE_RE = re.compile(r"\b(?:roundup|weekly|digest|newsletter|webinar|press\s+release|sponsored|hype)\b|周报|快讯|盘点|汇总", re.I)
-_EMPIRICAL_QUANT_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:%|ms|us|ns|gbps|tbps|mhz|ghz|db|ber|pj/bit|flops|tokens?|x|qubits?)\b|\d+(?:\.\d+)?\s*倍", re.I)
-_EMPIRICAL_CUES_RE = re.compile(r"\b(?:benchmark|ablation|dataset|latency|throughput|accuracy|error\s+rate|baseline|outperform|regression|measured|open-?source|code\s+released|repository)\b|实测|消融|吞吐|延迟|基准|开源", re.I)
-
-
-def empirical_l1_admission_score(row: Any) -> int:
-    """对仅缺关键词而被 L1 拦截的候选评估量化实证信号强度。"""
-    title, excerpt = str(row["title"] or ""), str(row["excerpt"] or "")
-    if not title or _ROUNDUP_TITLE_RE.search(title):
-        return 0
-    text = f"{title} {excerpt[:800]}"
-    q = len({m.group(0).casefold() for m in _EMPIRICAL_QUANT_RE.finditer(text)})
-    e = len({m.group(0).casefold() for m in _EMPIRICAL_CUES_RE.finditer(text)})
-    fields = row.keys() if hasattr(row, "keys") else ()
-    adapter = str(row["adapter"]) if "adapter" in fields else ""
-    tier = parse_source_tier(row["source_config_json"]) if "source_config_json" in fields else ""
-    primary = is_primary_source(adapter, tier)
-    if not ((q >= 1 and e >= 1) or (q >= 2 and len(excerpt.strip()) >= 120)):
-        return 3 if primary and source_ranking_quotes(excerpt) else 0
-    sc = min(2, q) + min(3, e) + int(primary)
-    return sc if sc >= 3 else 0
-
-
-def select_l1_empirical_admissions(blocked: list[tuple[int, Any, str]], *, total_count: int) -> set[int]:
-    """为仅缺关键词但含可信实证的候选分配少量二筛配额（硬噪音/排除项仍拦截）。"""
-    if total_count <= 0 or not blocked:
-        return set()
-    scored = sorted(
-        ((sc, idx) for idx, row, reason in blocked if reason == L1_UNMATCHED_TOPIC_REASON and (sc := empirical_l1_admission_score(row)) >= 3),
-        key=lambda x: (-x[0], x[1]),
-    )
-    return {idx for _, idx in scored[: min(3, max(1, total_count // 12))]}
-
-
-def evaluate_l1_noise(
-    row: Any,
-    config: dict[str, Any],
-    *,
-    taste_context: dict[str, Any] | None = None,
-    discovery_profile: dict[str, Any] | None = None,
-) -> tuple[str | None, Any]:
-    """L1 0-Token 前置降噪原语（SSOT）：返回 (拦截原因或 None, assess_candidate 结果)。"""
-    taste_context = taste_context or {}
-    title, excerpt = row["title"], row["excerpt"]
-    row_keys = row.keys() if hasattr(row, "keys") else ()
-    adapter = row["adapter"] if "adapter" in row_keys else ""
-    url = row["url"] if "url" in row_keys else ""
-    domain = row["domain"]
-    policy = config.get("policy") or {}
-    excludes = [word.casefold() for word in (config.get("exclude_keywords") or [])]
-    high_kws = list(config.get("high_keywords") or [])
-    gate_mode = str(policy.get("positive_gate_mode") or "broad_sources")
-    broad_patterns = [str(p).strip().lower() for p in (policy.get("broad_source_patterns") or []) if str(p).strip()]
-    head_lower = f"{title} {excerpt[:400]}".casefold()
-
-    fit = assess_candidate(row, discovery_profile or {})
-    if fit.status == "excluded":
-        return fit.reason, fit
-
-    # L1 闸门 1：Git 补丁与构建噪音
-    if adapter == "git_releases" and url:
-        rel_reason = release_noise_reason(url, excerpt, title)
-        if rel_reason:
-            return rel_reason, fit
-
-    # L1 闸门 2：中英双语负向词 + 明确抑制概念 + 跨行业通用商业/非正文噪音
-    # 归属未判定（未归类）或策略显式绑定了另一领域时，严禁提前套用目标领域的排除词硬拦截
-    raw_dom = str(domain or "").strip()
-    domain_assigned = bool(raw_dom) and raw_dom.casefold() not in ("unclassified", "unknown", "pending", "none")
-    scoped_dom = str(config.get("domain") or policy.get("domain") or "").strip()
-    allow_domain_excludes = domain_assigned and (not scoped_dom or domain_key(raw_dom) == domain_key(scoped_dom))
-    hit = next((word for word in excludes if _match_term(word, head_lower)), None) if allow_domain_excludes else None
-    if hit:
-        return f"{L1_EXCLUDE_HIT_PREFIX}{hit}」（0-Token 前置降噪）", fit
-    suppression = taste_suppression(row, taste_context)
-    if suppression:
-        return suppression, fit
-    scoped_taste = {
-        **taste_context,
-        "branches": [branch for branch in (taste_context.get("branches") or [])
-                     if domain_key(branch.get("domain")) == domain_key(domain)],
-    }
-    positive_terms = _extract_positive_terms(high_kws, scoped_taste)
-    probe_text = f"{title} {excerpt[:600]}".casefold()
-    gen_hit = next((pat.search(head_lower) for pat in _UNIVERSAL_NOISE_PATTERNS if pat.search(head_lower)), None)
-    if gen_hit:
-        return f"命中通用营销/招聘/公告噪音「{gen_hit.group(0)}」（0-Token 前置降噪）", fit
-    ec_hit = _EARNINGS_CALL.search(head_lower)
-    if ec_hit and (
-        _EARNINGS_TRANSCRIPT.search(title)
-        or not (fit.direction_id or fit.weak_match or any(_match_term(t, probe_text) for t in positive_terms))
-    ):
-        return f"命中通用营销/招聘/公告噪音「{ec_hit.group(0)}」（0-Token 前置降噪）", fit
-
-    # L1 闸门 3：可配置正向专题相关性门禁（默认仅对宽泛综合源或用户配置的泛源域名生效）
-    url_low = str(url).lower()
-    is_broad_source = (
-        adapter in ("rss", "web")
-        or any(pat in url_low for pat in broad_patterns)
-    )
-    apply_pos_gate = (gate_mode == "all") or (gate_mode == "broad_sources" and is_broad_source)
-    if apply_pos_gate and not (fit.direction_id or fit.weak_match) and len(positive_terms) >= 4:
-        domain_tokens = [
-            t for t in re.findall(r"[a-zA-Z0-9]{2,}|[\u4e00-\u9fff]{2,6}", str(domain))
-            if t.casefold() not in _STOP_BRANCH_WORDS
-        ]
-        if not any(_match_term(t, probe_text) for t in positive_terms) and not any(
-            _match_term(t, probe_text) for t in domain_tokens
-        ):
-            return L1_UNMATCHED_TOPIC_REASON, fit
-
-    return None, fit
-
-
-def evaluate_l2_gate(
-    brief_data: dict[str, Any],
-    policy: dict[str, Any],
-    *,
-    confirmed_focus: bool = False,
-    raw_reason: str = "",
-) -> str | None:
-    """L2 代码硬门槛原语（SSOT）：基于已提取的结构化字段做 0-Token 门槛判别。"""
-    min_rel = float(policy.get("min_relevance", 3.0))
-    min_dep = int(policy.get("min_depth", 2))
-    drop_routine = bool(policy.get("drop_routine_signals", True))
-    evidence_level = str(brief_data.get("evidence_level") or "").strip().lower()
-    try:
-        relevance = float(brief_data.get("relevance", 0.0))
-    except (TypeError, ValueError):
-        relevance = 0.0
-    try:
-        depth = int(brief_data.get("depth", 0))
-    except (TypeError, ValueError):
-        depth = 0
-    signal_type = str(brief_data.get("signal_type") or "").strip().lower()
-
-    if evidence_level == "noise":
-        suffix = f"（{raw_reason[:80]}）" if raw_reason else ""
-        return f"证据等级判定为噪音/软文，已自动过滤{suffix}"
-    if relevance < min_rel or (depth < min_dep and not confirmed_focus):
-        return f"相关性({relevance})或深度({depth})低于配置底线({min_rel}/{min_dep})"
-    if drop_routine and signal_type == "routine" and relevance < max(min_rel + 0.8, 3.8):
-        return "例行常规动态，无显著认知增量"
-    return None
 
 
 # 单条全部保留时的输出 Token 估值：实测 184 条保留简报最大 1076，留出理由字段与更长回复的余量
@@ -785,13 +520,14 @@ def preprocess_batch(
         retries = 1
     send_model = bool(use_model and (model_uid or pooled_screening))
     l1_checks = [
-        evaluate_l1_noise(row, policies[row["domain"]], taste_context=taste_context, discovery_profile=discovery_profile)
+        evaluate_l1_verdict(row, policies[row["domain"]], taste_context=taste_context, discovery_profile=discovery_profile)
         for row in rows
     ]
     admitted_l1 = (
         select_l1_empirical_admissions(
-            [(i, rows[i], reason) for i, (reason, _) in enumerate(l1_checks) if reason],
+            [(i, rows[i], verdict.reason) for i, (verdict, _) in enumerate(l1_checks) if verdict],
             total_count=len(rows),
+            policies=policies,
         )
         if send_model and l1_admitted_ids is None else set()
     )
@@ -801,10 +537,11 @@ def preprocess_batch(
         domain = row["domain"]
         config = policies[domain]
         high_kws = list(config.get("high_keywords") or [])
-        l1_reason, fit = l1_checks[index]
+        verdict, fit = l1_checks[index]
+        l1_reason = verdict.reason if verdict else None
         row_id = str(row["id"]) if hasattr(row, "keys") and "id" in row.keys() else ""
-        if l1_reason and index not in admitted_l1 and not (send_model and row_id in admitted_id_set and l1_reason == L1_UNMATCHED_TOPIC_REASON):
-            entries.append(PreprocessedEntry("filtered", l1_reason, None))
+        if verdict and index not in admitted_l1 and not (send_model and row_id in admitted_id_set and l1_reason == L1_UNMATCHED_TOPIC_REASON):
+            entries.append(PreprocessedEntry("filtered", verdict.reason, None, rule_id=verdict.rule_id))
             continue
         scoped_taste = {
             **(taste_context or {}),
@@ -813,22 +550,25 @@ def preprocess_batch(
         }
         scoped_taste["active_anchors"] = [*(scoped_taste.get("active_anchors") or []),
                                          *(domain_anchors or {}).get(domain_key(domain), [])]
-        entries.append(
-            PreprocessedEntry(
-                "selected",
-                "",
-                None
-                if send_model
-                else _source_brief(
-                    title,
-                    excerpt,
-                    language,
-                    domain=domain,
-                    high_keywords=high_kws,
-                    taste_context=scoped_taste,
-                ),
+        fallback_brief = (
+            None
+            if send_model
+            else _source_brief(
+                title,
+                excerpt,
+                language,
+                domain=domain,
+                high_keywords=high_kws,
+                taste_context=scoped_taste,
+                allow_untranslated=True,
             )
         )
+        fallback_reason = (
+            "未配置模型，按来源原文展示"
+            if fallback_brief is not None and fallback_brief.language == "source" and language != "source"
+            else ""
+        )
+        entries.append(PreprocessedEntry("selected", fallback_reason, fallback_brief))
         if send_model and excerpt:
             direction_id = fit.confirmed_direction_id
             depth_floor = taste_context.get("direction_depths", {}).get(
@@ -884,7 +624,7 @@ def preprocess_batch(
         "topic_branch(精确匹配的活跃专题名，未命中可留空字符串)、"
         "knowledge_delta('new_evidence'|'data_update'|'counter_evidence'|'routine')、"
         "why_you(<=60字具体关联理由)、cluster_key(用于多源同事件聚合的英文短横线标识)、metrics(至多4个来自原文的量化短标签)、"
-        "concepts(可选，2至5个标准化中英技术术语数组，英文用小写短横线如448g-serdes，无明显专有名词可留空数组)。"
+        "concepts(可选，2至5个标准化中英领域专有名词数组，英文用小写短横线格式，无明显专有名词可留空数组)。"
         "core_claim(<=160字，简洁核心论点，说明对象和机制)、core_result(<=280字，主要结论，保留对象、指标名、单位、限定词[最高/平均/中位数/至少，严禁将最高改平均]与英文原名比较基线，原文缺失则不补写)。"
         "各自提供 core_claim_evidence、core_result_evidence(<=600字符的连续原文逐字片段，必须完整支撑对应结论)；无依据的字段留空。"
         "quantitative_claims(可选数组，仅原文有明确量化对照时填，每项含 metric、value、baseline、verbatim_quote，后三者须逐字抄自原文；同句多组数字与不同基线必须拆成多条，无明确对照对象留空数组)。"
@@ -908,11 +648,21 @@ def preprocess_batch(
             b["name"] for b in (taste_context.get("branches") or [])
             if domain_key(b.get("domain")) == dk or (b.get("domain") and f"({b['domain']})" in topic_text)
         ][:12]
+        rubric_raw = (config.get("policy") or {}).get("evidence_rubric") or {}
+        rubric = {
+            k: v for k, v in (
+                ("一手样本", str(rubric_raw.get("primary_examples") or "").strip()),
+                ("深度刻度", str(rubric_raw.get("depth_scale") or "").strip()),
+                ("伪实证特征", str(rubric_raw.get("pseudo_evidence") or "").strip()),
+            )
+            if v
+        }
         return {
             "筛选口径": (config.get("prompts") or {}).get("digest_filter", ""),
             "关注词": config.get("high_keywords") or [],
             "本域活跃专题": d_branches,
             "本域深度底线": d_topics,
+            **({"本域实证标尺": rubric} if rubric else {}),
         }
 
     guidance = {name: _domain_guidance(name, config) for name, config in policies.items()}
@@ -1043,23 +793,29 @@ def preprocess_batch(
                     reason = "模型建议保留，标题与摘要采用来源原文"
                 policy = policies[source["domain"]].get("policy") or {}
                 # L2 代码硬门槛：命中拦截时保留 brief/score 资产以便未来调松阈值时 0-Token 恢复
-                l2_reason = evaluate_l2_gate(
+                l2_verdict = evaluate_l2_verdict(
                     asdict(brief),
                     policy,
                     confirmed_focus=bool(source.get("matches_confirmed_focus")),
                     raw_reason=reason,
                 )
-                if l2_reason:
+                l2_rule_id = ""
+                if l2_verdict:
                     final_decision = "filtered"
-                    reason = l2_reason
+                    reason = l2_verdict.reason
+                    l2_rule_id = l2_verdict.rule_id
             elif keep:
+                l2_rule_id = ""
                 ev_raw = str(result.get("evidence_level") or "").strip().lower()
                 if ev_raw == "noise":
                     final_decision = "filtered"
                     reason = "证据等级判定为噪音/软文，已自动过滤"
+                    l2_rule_id = "l2.noise"
                 else:
                     reason = BRIEF_RETRY_REASON
-            entries[index] = PreprocessedEntry(final_decision, reason, brief, used_uid)
+            else:
+                l2_rule_id = ""
+            entries[index] = PreprocessedEntry(final_decision, reason, brief, used_uid, rule_id=l2_rule_id)
         if shard:
             raise invalid
     if batch_error is not None:

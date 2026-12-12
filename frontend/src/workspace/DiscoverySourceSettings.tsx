@@ -38,6 +38,7 @@ export function DiscoverySourceSettings({ domains, sourceId, onChanged }: { doma
   const [selectedSourceIds, setSelectedSourceIds] = useState<string[]>([]);
   const [sourceQuery, setSourceQuery] = useState("");
   const [sourceFilter, setSourceFilter] = useState<"all" | "active" | "pending" | "ready" | "paused" | "error">("all");
+  const [domainFilter, setDomainFilter] = useState<string>("all");
   const [loaded, setLoaded] = useState(false);
   const [scheduled, setScheduled] = useState<DiscoveryOverview["jobs"]["recommend"]>();
   const [showScheduled, setShowScheduled] = useState(true);
@@ -290,11 +291,23 @@ export function DiscoverySourceSettings({ domains, sourceId, onChanged }: { doma
       onChanged();
     });
 
+  const sourceDomains = Array.from(new Set(sources.map((s) => s.domain).filter(Boolean)));
+  const activeDomainFilter = domainFilter === "all" || sourceDomains.includes(domainFilter) ? domainFilter : "all";
+  const kpiCounts = {
+    all: sources.length,
+    active: sources.filter((s) => s.status === "active").length,
+    pending: sources.filter((s) => s.status === "pending" || s.status === "ready").length,
+    error: sources.filter((s) => Boolean(s.last_error)).length,
+  };
   const visibleSources = sources.filter((source) => {
     const query = sourceQuery.trim().toLocaleLowerCase();
     const matchesQuery = !query || [source.title, source.domain, source.url, source.adapter].some((value) => value.toLocaleLowerCase().includes(query));
-    const matchesFilter = sourceFilter === "all" || (sourceFilter === "error" ? Boolean(source.last_error) : source.status === sourceFilter);
-    return matchesQuery && matchesFilter;
+    const matchesDomain = activeDomainFilter === "all" || source.domain === activeDomainFilter;
+    const matchesFilter = sourceFilter === "all"
+      || (sourceFilter === "error" ? Boolean(source.last_error)
+        : sourceFilter === "pending" ? (source.status === "pending" || source.status === "ready")
+          : source.status === sourceFilter);
+    return matchesQuery && matchesDomain && matchesFilter;
   });
   const sourceHealthById = new Map(sourceHealth.map((item) => [item.source_id, item]));
   const selectedSources = visibleSources.filter((source) => selectedSourceIds.includes(source.id));
@@ -538,6 +551,50 @@ export function DiscoverySourceSettings({ domains, sourceId, onChanged }: { doma
         }
       >
         <div className="discovery-source-controls">
+          {sources.length > 0 && (
+            <div className="dss-kpi-row" role="group" aria-label="来源健康概览">
+              {([
+                ["all", "全部来源", kpiCounts.all, ""],
+                ["active", "运行中", kpiCounts.active, "ok"],
+                ["pending", "待启用 / 待试采", kpiCounts.pending, "warn"],
+                ["error", "采集异常", kpiCounts.error, kpiCounts.error > 0 ? "err" : ""],
+              ] as const).map(([key, label, count, tone]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={`dss-kpi-card${tone ? ` tone-${tone}` : ""}${sourceFilter === key ? " active" : ""}`}
+                  onClick={() => {
+                    setSourceFilter(key);
+                    setSelectedSourceIds([]);
+                  }}
+                >
+                  <strong>{count}</strong>
+                  <span>{label}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          {sourceDomains.length > 1 && (
+            <div className="dss-domain-chips" role="group" aria-label="按领域筛选">
+              <button
+                type="button"
+                className={activeDomainFilter === "all" ? "dss-chip active" : "dss-chip"}
+                onClick={() => { setDomainFilter("all"); setSelectedSourceIds([]); }}
+              >
+                全部领域 ({sources.length})
+              </button>
+              {sourceDomains.map((dom) => (
+                <button
+                  key={dom}
+                  type="button"
+                  className={activeDomainFilter === dom ? "dss-chip active" : "dss-chip"}
+                  onClick={() => { setDomainFilter(dom); setSelectedSourceIds([]); }}
+                >
+                  {dom} ({sources.filter((s) => s.domain === dom).length})
+                </button>
+              ))}
+            </div>
+          )}
           <div className="discovery-source-toolbar">
           {sources.length > 0 && (
             <div className="discovery-source-filters">
@@ -865,8 +922,11 @@ export function DiscoverySourceSettings({ domains, sourceId, onChanged }: { doma
         )}
         {loaded && sources.length === 0 && <Empty>尚无知识源。可手动添加，也可从推荐中登记。</Empty>}
         {loaded && sources.length > 0 && visibleSources.length === 0 && <Empty>没有符合当前搜索和筛选条件的知识源。</Empty>}
+        {visibleSources.length > 0 && (
+        <div className="dss-scroll-viewport" aria-label="知识源列表">
+        <div className="dss-list-card">
         {visibleSources.map((source) => (
-          <article key={source.id} className="discovery-source discovery-source-manage"
+          <article key={source.id} className={`discovery-source discovery-source-manage dss-row status-${source.last_error ? "error" : source.status}`}
             ref={source.id === sourceId ? targetSource : undefined}
             tabIndex={source.id === sourceId ? -1 : undefined}
             aria-label={source.id === sourceId ? source.title : undefined}>
@@ -921,6 +981,9 @@ export function DiscoverySourceSettings({ domains, sourceId, onChanged }: { doma
             </div>
           </article>
         ))}
+        </div>
+        </div>
+        )}
       </Card>
     </div>
   );

@@ -12,8 +12,8 @@ _BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(_BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(_BACKEND_ROOT))
 
-from mica.knowledge import catalog
-from mica.knowledge.catalog import (
+from mica.packs import catalog
+from mica.packs.catalog import (
     BUILTIN_DIR,
     KINDS,
     TIERS,
@@ -25,13 +25,9 @@ from mica.knowledge.catalog import (
 
 @pytest.fixture(autouse=True)
 def _reset_cache():
-    catalog._CACHE["key"] = None
-    catalog._CACHE["domains"] = []
-    catalog._CACHE.pop("user_dir", None)
+    catalog.clear_catalog_cache()
     yield
-    catalog._CACHE["key"] = None
-    catalog._CACHE["domains"] = []
-    catalog._CACHE.pop("user_dir", None)
+    catalog.clear_catalog_cache()
 
 
 def _user_dir(tmp_path: Path, name: str, body: str) -> Path:
@@ -307,3 +303,82 @@ def test_professional_gate_report() -> None:
     print(f"\n目录缺口: {gaps}")
     missing_venues = [domain for domain, missing in gaps.items() if "primary" in missing]
     assert not missing_venues, f"公开期刊或会议少于两处: {missing_venues}"
+
+
+def test_official_packs_and_roles_loaded() -> None:
+    domains = {d["id"]: d for d in load_catalog()}
+    assert "cn_stocks_markets" in domains
+    assert "cn_law_practice" in domains
+    # Verify sparse enhancement appended without wiping builtin keywords
+    assert "人民银行" in domains["econ_macro"]["keywords"]
+    assert "最高人民法院" in domains["cn_law_practice"]["keywords"]
+
+    roles = {r["id"]: r for r in catalog.list_catalog_roles()}
+    assert len(roles) >= 12
+    for rid in ("llm", "cn_investor", "cn_lawyer", "founder"):
+        assert rid in roles
+        assert roles[rid]["topics"]
+
+
+def test_cross_layer_sparse_merge_preserves_builtin_lists(tmp_path: Path) -> None:
+    builtin_macro = next(d for d in load_catalog() if d["id"] == "econ_macro")
+    builtin_aliases = set(builtin_macro["aliases"])
+    builtin_keywords = set(builtin_macro["keywords"])
+
+    user_dir = _user_dir(tmp_path, "extra-macro.toml", """
+[[domain]]
+id = "econ_macro"
+aliases = ["自定义宏观别名"]
+keywords = ["特别国债"]
+""")
+    merged = next(d for d in load_catalog(user_dir) if d["id"] == "econ_macro")
+    assert builtin_aliases <= set(merged["aliases"]), "跨层稀疏片段不得清空内置别名"
+    assert "自定义宏观别名" in merged["aliases"]
+    assert builtin_keywords <= set(merged["keywords"]), "跨层稀疏片段不得清空内置关键词"
+    assert "特别国债" in merged["keywords"]
+
+
+def test_user_pack_adds_custom_category_and_role_zero_code(tmp_path: Path) -> None:
+    user_dir = _user_dir(tmp_path, "custom-vertical.toml", """
+[pack]
+id = "patent-pack"
+name = "专利实务包"
+version = "1.2.0"
+
+[[category]]
+id = "ip_custom"
+label = "知识产权与专利"
+
+[[role]]
+id = "patent_agent"
+occupation = "专利代理师"
+short_name = "专利代理"
+goal = "追踪专利无效宣告与标准必要专利案例"
+depth = "expert"
+topics = ["patent_sep"]
+focus = "SEP 与无效案例"
+terms = ["SEP", "FRAND"]
+avoid_terms = ["软文"]
+evidence = "primary"
+
+[[domain]]
+id = "patent_sep"
+name = "标准必要专利"
+parent = "ip_custom"
+aliases = ["SEP专利", "专利无效"]
+[[domain.sources]]
+id = "sep-oa"
+title = "OpenAlex SEP"
+url = "https://api.openalex.org/works?search=standard+essential+patent&per-page=5"
+adapter = "openalex"
+interval_hours = 24
+kind = "topic"
+tier = "primary"
+reason = "测试自定义大类与角色即插即用"
+""")
+    listed = {d["id"]: d for d in list_catalog_domains(user_dir)}
+    assert listed["patent_sep"]["parent"] == "ip_custom"
+    assert listed["patent_sep"]["parent_label"] == "知识产权与专利"
+    roles = {r["id"]: r for r in catalog.list_catalog_roles(user_dir)}
+    assert "patent_agent" in roles
+    assert roles["patent_agent"]["topics"] == [["patent_sep", "标准必要专利"]]

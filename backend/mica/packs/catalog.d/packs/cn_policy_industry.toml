@@ -1,0 +1,189 @@
+# 官方扩展包：国内部委政策与硬科技产业
+# 覆盖发改委、科技部一手政策原文与电子半导体中文深度源，全部经实时探针验真。
+
+[pack]
+id = "cn-policy-industry"
+name = "国内部委政策与硬科技产业包"
+version = "1.0.0"
+author = "Mica Official"
+license = "CC-BY-4.0"
+description = "聚合国家发改委（通知/解读/新闻发布）、科技部规范性文件等部委一手政策，并补充国内电子半导体中文深度媒体与芯片微架构评测。"
+
+[[domain]]
+id = "cn_policy_industry"
+name = "国内政策与产业动态"
+parent = "econ"
+description = "国家发改委、科技部一手产业政策、能源电力改革、科技创新与宏观调控权威发布"
+aliases = [
+  "国内政策",
+  "产业政策",
+  "部委政策",
+  "发改委政策",
+  "部委规范文件",
+  "硬科技产业",
+  "宏观政策",
+]
+keywords = [
+  "发改委",
+  "科技部",
+  "产业政策",
+  "虚拟电厂",
+  "新能源",
+  "科技创新",
+  "宏观调控",
+  "规范性文件",
+]
+exclude_keywords = [
+  "娱乐八卦",
+  "明星",
+  "低质搬运",
+]
+
+[domain.policy]
+academic_engine = "none"
+
+[domain.policy.evidence_rubric]
+primary_examples = "国务院/工信部/发改委/科技部正式印发文件、政策解读答记者问与国家统计公报"
+depth_scale = "1=会议通稿 2=媒体摘要 3=政策工具与产业链传导拆解 4=量化目标与配套细则对比分析"
+pseudo_evidence = "脱离原文的标题党解读、无文件依据的传闻"
+
+[domain.policy.empirical_hints]
+cues = ["印发", "实施意见", "征求意见稿", "行动计划", "工信部", "发改委", "国务院", "专项规划", "答记者问"]
+quant_patterns = ['\d+(?:\.\d+)?\s*(?:万亿元|亿元|GW|万台|万个|个百分点)']
+
+[[domain.sources]]
+id = "ndrc-tz"
+title = "国家发改委 · 政策通知"
+url = "https://www.ndrc.gov.cn/xxgk/zcfb/tz/"
+adapter = "web"
+interval_hours = 12
+kind = "standard"
+tier = "official"
+reason = "国家发展改革委能源、投资、产业与价格改革等一手红头文件通知。"
+
+[domain.sources.web_list]
+item_selector = "ul.u-list > li"
+link_selector = "a"
+title_selector = "a"
+date_selector = "span"
+url_path_prefix = "/xxgk/zcfb/tz/"
+
+[[domain.sources]]
+id = "ndrc-jd"
+title = "国家发改委 · 政策解读"
+url = "https://www.ndrc.gov.cn/xxgk/jd/jd/"
+adapter = "web"
+interval_hours = 24
+kind = "standard"
+tier = "official"
+reason = "发改委及能源局对重大产业与市场改革文件的官方口径解读与答记者问。"
+
+[domain.sources.web_list]
+item_selector = "ul.u-list > li"
+link_selector = "a"
+title_selector = "a"
+date_selector = "span"
+url_path_prefix = "/xxgk/jd/jd/"
+
+[[domain.sources]]
+id = "ndrc-xwfb"
+title = "国家发改委 · 新闻发布"
+url = "https://www.ndrc.gov.cn/xwdt/xwfb/"
+adapter = "web"
+interval_hours = 12
+kind = "standard"
+tier = "official"
+reason = "发改委新闻发布会、宏观经济运行与重大项目动态一手信息。"
+
+[domain.sources.web_list]
+item_selector = "ul.u-list > li"
+link_selector = "a"
+title_selector = "a"
+date_selector = "span"
+url_path_prefix = "/xwdt/xwfb/"
+
+[[domain.sources]]
+id = "most-zcfg"
+title = "科技部 · 规范性文件"
+url = "https://www.most.gov.cn/xxgk/xinxifenlei/fdzdgknr/fgzc/gfxwj/"
+adapter = "web"
+interval_hours = 48
+kind = "standard"
+tier = "official"
+reason = "科技部及多部委联合印发的科技创新、产业融合与科研管理一手政策文件。"
+
+[domain.sources.web_list]
+item_selector = "ul.a_list > li"
+link_selector = "a"
+title_selector = "a"
+url_path_prefix = "/xxgk/xinxifenlei/fdzdgknr/fgzc/gfxwj/"
+
+[[domain.sources]]
+id = "zh-chinanews-china"
+title = "中国新闻网 · 时政与部委要闻"
+url = "https://www.chinanews.com.cn/rss/china.xml"
+adapter = "rss"
+interval_hours = 6
+kind = "news"
+tier = "authority"
+reason = "国内部委动态与重大宏观产业政策高频中文新闻流。"
+
+
+[[domain.sources]]
+id = "openalex-cn-policy-topic"
+title = "OpenAlex 课题流：中国产业政策与硬科技转型"
+url = "https://api.openalex.org/works?search=China+industrial+policy+OR+energy+transition+OR+semiconductor+policy&filter=authorships.institutions.country_code:CN,is_paratext:false&sort=publication_date:desc&per-page=24"
+adapter = "openalex"
+interval_hours = 72
+kind = "topic"
+tier = "primary"
+reason = "国内学者关于产业政策、能源转型与半导体供应链的一手实证研究流。"
+
+[[domain.sources]]
+id = "research-policy-journal"
+title = "Research Policy（创新与产业政策顶刊 · OpenAlex）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S9731383,is_paratext:false&sort=publication_date:desc&per-page=24"
+adapter = "openalex"
+interval_hours = 72
+kind = "journal_toc"
+tier = "primary"
+reason = "科技创新、研发补贴与产业政策领域国际顶级期刊目录。"
+
+[[domain.sources]]
+id = "energy-policy-journal"
+title = "Energy Policy（能源与电力政策期刊 · OpenAlex）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S175056054,is_paratext:false&sort=publication_date:desc&per-page=24"
+adapter = "openalex"
+interval_hours = 72
+kind = "journal_toc"
+tier = "primary"
+reason = "电力市场改革、储能补贴与新能源产业政策核心期刊目录。"
+
+[[domain]]
+id = "chips_packaging"
+
+[[domain.sources]]
+id = "eet-china-news"
+title = "电子工程专辑 EET-China（中文半导体与电子工程）"
+url = "https://www.eet-china.com/news/"
+adapter = "web"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+reason = "国内电子产业链、半导体工艺、AI 芯片与嵌入式工程中文一线报道。"
+
+[domain.sources.web_list]
+item_selector = "div.theword"
+link_selector = "h4 a"
+title_selector = "h4 a"
+url_path_prefix = "/news/"
+
+[[domain.sources]]
+id = "chipsandcheese"
+title = "Chips and Cheese 处理器微架构评测"
+url = "https://chipsandcheese.com/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "authority"
+reason = "CPU/GPU 微架构、缓存层次与互连带宽深度实测分析。"

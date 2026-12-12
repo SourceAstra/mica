@@ -23,7 +23,7 @@ reason = "OpenAlex 法学与公共监管研究课题级一手论文流"
 [[domain.sources]]
 id = "federalregister"
 title = "US Federal Register 法规与行政命令官方 RSS"
-url = "https://www.federalregister.gov/documents/rss"
+url = "https://www.federalregister.gov/api/v1/documents.rss"
 adapter = "rss"
 interval_hours = 12
 kind = "standard"

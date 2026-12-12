@@ -177,9 +177,9 @@ tags = ["中国机构", "医学"]
 reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
 
 [[domain.sources]]
-id = "zh-xinhua-health"
-title = "新华网 健康"
-url = "https://www.xinhuanet.com/health/news_health.xml"
+id = "zh-chinanews-life"
+title = "中国新闻网 生活与健康"
+url = "https://www.chinanews.com.cn/rss/life.xml"
 adapter = "rss"
 interval_hours = 12
 kind = "news"
@@ -202,9 +202,9 @@ tags = ["中国机构", "生物化学"]
 reason = "中国机构作者的一手论文流，补足英文源对国内研究的覆盖"
 
 [[domain.sources]]
-id = "zh-xinhua-health-bio"
-title = "新华网 健康（生命科学）"
-url = "https://www.xinhuanet.com/health/news_health.xml"
+id = "zh-chinanews-life-bio"
+title = "中国新闻网 健康与生命科学"
+url = "https://www.chinanews.com.cn/rss/life.xml"
 adapter = "rss"
 interval_hours = 12
 kind = "news"
@@ -289,17 +289,6 @@ kind = "news"
 tier = "authority"
 tags = ["中文", "财经"]
 reason = "国内宏观政策与财经动态"
-
-[[domain.sources]]
-id = "zh-xinhua-fortune"
-title = "新华网 财经"
-url = "https://www.xinhuanet.com/fortune/news_fortune.xml"
-adapter = "rss"
-interval_hours = 12
-kind = "news"
-tier = "official"
-tags = ["中文", "财经"]
-reason = "官方口径的财经与政策信息"
 
 [[domain]]
 id = "earth_environment"
@@ -525,9 +514,9 @@ reason = "全球市场与投资中文报道"
 id = "law_regulation"
 
 [[domain.sources]]
-id = "zh-xinhua-legal"
-title = "新华网 法治"
-url = "https://www.xinhuanet.com/legal/news_legal.xml"
+id = "zh-chinanews-legal-base"
+title = "中国新闻网 法治"
+url = "https://www.chinanews.com.cn/rss/fz.xml"
 adapter = "rss"
 interval_hours = 12
 kind = "news"

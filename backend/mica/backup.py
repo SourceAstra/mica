@@ -21,12 +21,21 @@ from pathlib import Path
 from .platform_compat import fsync_file, sync_dir
 
 DEFAULT_DATA = Path(__file__).resolve().parents[2] / ".data"
-FORMAT = "mica.workspace-backup/1"
+LEGACY_FORMAT = "mica.workspace-backup/1"
+FORMAT = "mica.workspace-backup/2"
+SUPPORTED_FORMATS = (LEGACY_FORMAT, FORMAT)
+V1_EXCLUDED = ("catalog.d", "figures")
+V2_INCLUDES = ("runtime.sqlite", "objects/sha256", "catalog.d", "figures")
 MAX_FILES = 100_000
 MAX_BYTES = 20 * 1024**3
 MAX_MANIFEST = 32 * 1024**2
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 OBJECT = re.compile(r"objects/sha256/([0-9a-f]{2})/([0-9a-f]{62})\Z")
+CATALOG_FILE = re.compile(r"catalog\.d/(?:packs/)?(?!\.)[^/\\:\x00]+\.toml\Z")
+FIGURE_FILE = re.compile(
+    r"figures/(?:_shared/)?[0-9a-f]{32}/(?!\.)[^/\\\x00]+\.(?:png|jpe?g|webp|svg|gif)\Z",
+    re.IGNORECASE,
+)
 REFERENCES = {
     "items": ("source_hash",),
     "paper_downloads": ("source_hash",),
@@ -116,7 +125,82 @@ def _inventory(data: Path) -> dict[str, Path]:
             files[path.relative_to(data).as_posix()] = path
             if len(files) >= MAX_FILES:
                 raise BackupError("归档对象数量超过上限")
+    _collect_optional_assets(data, files)
     return files
+
+
+def _is_safe_archive_path(name: str, fmt: str) -> bool:
+    if not name or name.startswith("/") or "\\" in name or ".." in name.split("/"):
+        return False
+    if name == "runtime.sqlite" or OBJECT.fullmatch(name) is not None:
+        return True
+    if fmt == FORMAT:
+        return CATALOG_FILE.fullmatch(name) is not None or FIGURE_FILE.fullmatch(name) is not None
+    return False
+
+
+def _collect_optional_assets(data: Path, files: dict[str, Path]) -> None:
+    """按白名单收集自装知识包（catalog.d/）与工坊配图（figures/）。"""
+    catalog_root = data / "catalog.d"
+    if catalog_root.exists() or catalog_root.is_symlink():
+        catalog_root = _safe_path(catalog_root)
+        if not catalog_root.is_dir():
+            raise BackupError("catalog.d 路径无效")
+        scan_dirs = [catalog_root]
+        packs_sub = catalog_root / "packs"
+        if packs_sub.exists() or packs_sub.is_symlink():
+            packs_sub = _safe_path(packs_sub)
+            if not packs_sub.is_dir():
+                raise BackupError("catalog.d/packs 路径无效")
+            scan_dirs.append(packs_sub)
+        for directory in scan_dirs:
+            for path in sorted(directory.iterdir()):
+                if path.name == "packs" and directory == catalog_root and not path.is_symlink() and path.is_dir():
+                    continue
+                if path.name.startswith(".pending-") and not path.is_symlink():
+                    continue
+                if path.is_symlink():
+                    raise BackupError("知识包目录不得包含符号链接")
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(data).as_posix()
+                if CATALOG_FILE.fullmatch(rel):
+                    files[rel] = path
+                    if len(files) >= MAX_FILES:
+                        raise BackupError("归档对象数量超过上限")
+
+    figures_root = data / "figures"
+    if figures_root.exists() or figures_root.is_symlink():
+        figures_root = _safe_path(figures_root)
+        if not figures_root.is_dir():
+            raise BackupError("figures 路径无效")
+        fig_dirs: list[Path] = []
+        for entry in sorted(figures_root.iterdir()):
+            if entry.is_symlink():
+                raise BackupError("配图目录不得包含符号链接")
+            if not entry.is_dir():
+                continue
+            if entry.name == "_shared":
+                for group_dir in sorted(entry.iterdir()):
+                    if group_dir.is_symlink():
+                        raise BackupError("共享配图目录不得包含符号链接")
+                    if group_dir.is_dir() and re.fullmatch(r"[0-9a-f]{32}", group_dir.name):
+                        fig_dirs.append(group_dir)
+            elif re.fullmatch(r"[0-9a-f]{32}", entry.name):
+                fig_dirs.append(entry)
+        for directory in fig_dirs:
+            for path in sorted(directory.iterdir()):
+                if path.name.startswith(".pending-") and not path.is_symlink():
+                    continue
+                if path.is_symlink():
+                    raise BackupError("配图文件不得为符号链接")
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(data).as_posix()
+                if FIGURE_FILE.fullmatch(rel):
+                    files[rel] = path
+                    if len(files) >= MAX_FILES:
+                        raise BackupError("归档对象数量超过上限")
 
 
 def create(archive: Path, data_dir: Path = DEFAULT_DATA) -> dict:
@@ -152,7 +236,13 @@ def create(archive: Path, data_dir: Path = DEFAULT_DATA) -> dict:
                 raise BackupError("CAS 对象内容摘要不匹配")
             manifest_files[name] = {"size": size, "sha256": digest}
         _check_database(snapshot, {"".join(OBJECT.fullmatch(name).groups()) for name in files if OBJECT.fullmatch(name)})
-        manifest = {"format": FORMAT, "files": manifest_files, "scope": "sqlite-snapshot-and-all-valid-cas", "private": True}
+        manifest = {
+            "format": FORMAT,
+            "files": manifest_files,
+            "scope": "sqlite-snapshot-cas-packs-and-figures",
+            "includes": list(V2_INCLUDES),
+            "private": True,
+        }
         encoded = json.dumps(manifest, ensure_ascii=False, sort_keys=True).encode("utf-8")
         if len(encoded) > MAX_MANIFEST:
             raise BackupError("归档清单超过上限")
@@ -166,7 +256,7 @@ def create(archive: Path, data_dir: Path = DEFAULT_DATA) -> dict:
         fsync_file(staged)
         os.link(staged, archive)  # 排他发布，拒绝覆盖既有归档。
         _sync(archive.parent)
-    return {"archive": str(archive), "files": len(files), "bytes": total}
+    return {"archive": str(archive), "format": FORMAT, "files": len(files), "bytes": total, "includes": list(V2_INCLUDES)}
 
 
 def _sync(path: Path) -> None:
@@ -184,7 +274,8 @@ def _validate(archive: Path, stage: Path) -> dict:
             if bundle.getinfo("manifest.json").file_size > MAX_MANIFEST:
                 raise BackupError("归档清单超过上限")
             manifest = json.loads(bundle.read("manifest.json"))
-            if not isinstance(manifest, dict) or manifest.get("format") != FORMAT or not isinstance(manifest.get("files"), dict):
+            fmt = manifest.get("format") if isinstance(manifest, dict) else None
+            if not isinstance(manifest, dict) or fmt not in SUPPORTED_FORMATS or not isinstance(manifest.get("files"), dict):
                 raise BackupError("归档格式或版本不受支持")
             files = manifest["files"]
             if set(names) != {"manifest.json", *files} or "runtime.sqlite" not in files:
@@ -198,9 +289,9 @@ def _validate(archive: Path, stage: Path) -> dict:
                 name = entry.filename
                 if name == "manifest.json":
                     continue
-                match = OBJECT.fullmatch(name)
-                if name != "runtime.sqlite" and match is None:
+                if not _is_safe_archive_path(name, fmt):
                     raise BackupError("归档包含未经允许的路径")
+                match = OBJECT.fullmatch(name)
                 record = files[name]
                 if not isinstance(record, dict) or type(record.get("size")) is not int or record["size"] < 0 or not isinstance(record.get("sha256"), str) or not DIGEST.fullmatch(record["sha256"]) or record["size"] != entry.file_size:
                     raise BackupError("归档文件描述无效")
@@ -229,7 +320,16 @@ def _validate(archive: Path, stage: Path) -> dict:
             _check_database(stage / "runtime.sqlite", digests)
             for directory, _, _ in os.walk(stage, topdown=False):
                 _sync(Path(directory))
-            return {"format": FORMAT, "files": len(files), "bytes": total}
+            result = {
+                "format": fmt,
+                "files": len(files),
+                "bytes": total,
+                "includes": list(V2_INCLUDES) if fmt == FORMAT else ["runtime.sqlite", "objects/sha256"],
+            }
+            if fmt == LEGACY_FORMAT:
+                result["excluded"] = list(V1_EXCLUDED)
+                result["warning"] = "旧版 v1 备份不包含自装知识包（catalog.d）与工坊配图（figures），恢复后需另行补充"
+            return result
     except (zipfile.BadZipFile, ValueError, TypeError, KeyError, RuntimeError, RecursionError) as exc:
         raise BackupError("归档损坏、清单无效或解压校验失败") from exc
 

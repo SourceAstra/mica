@@ -15,6 +15,8 @@ from typing import Any, Callable, Protocol
 from urllib.parse import parse_qs, urlsplit
 
 from . import runlog
+from .adapters import CI_BUILD_TAG_REASON, get_adapter_cap, search_budget_adapter_names
+from .domain_policy import policy_for
 from .discovery_lineage import approved_search_scope, profile_query, query_version, search_route, version_of
 from .discovery_preferences import assess_candidate
 from .intelligence import LEGACY_TASTE_FILTER_SQL
@@ -636,25 +638,25 @@ class SleepReview:
                 ), totals AS (
                     SELECT source_id,SUM(NOT duplicate) AS judged,SUM(duplicate) AS duplicates,
                            SUM(decision='filtered' AND NOT duplicate) AS filtered,
-                           SUM(decision='filtered' AND reason='持续集成或分支构建标签') AS ci
+                           SUM(decision='filtered' AND reason=?) AS ci
                     FROM screened GROUP BY source_id
                 )
                 SELECT s.id,s.title,s.url,s.adapter,s.locked,t.judged,t.duplicates,t.filtered,t.ci,
                        (SELECT json_group_array(json_object('title',substr(title,1,160),'reason',substr(reason,1,160)))
                         FROM (SELECT title,reason FROM screened r WHERE r.source_id=s.id
                                AND r.decision='filtered' AND NOT r.duplicate
-                               ORDER BY (r.reason='持续集成或分支构建标签') DESC,r.seen_at DESC,r.title LIMIT 2)) AS samples
+                               ORDER BY (r.reason=?) DESC,r.seen_at DESC,r.title LIMIT 2)) AS samples
                 FROM feed_sources s JOIN totals t ON s.id=t.source_id WHERE s.status='active'
                    AND ((t.judged>=20 AND t.filtered*10>=t.judged*9)
-                        OR (s.adapter='tavily_search' AND t.judged>=20 AND t.filtered*4>=t.judged*3))
+                        OR (s.adapter IN ({','.join('?' for _ in search_budget_adapter_names())}) AND t.judged>=20 AND t.filtered*4>=t.judged*3))
                 ORDER BY (s.adapter='git_releases' AND t.ci*10>=t.judged*9) DESC,
-                         (s.adapter='tavily_search') DESC,t.filtered DESC,s.id LIMIT 3""",
-                (since, cutoff),
+                         (s.adapter IN ({','.join('?' for _ in search_budget_adapter_names())})) DESC,t.filtered DESC,s.id LIMIT 3""",
+                (since, cutoff, CI_BUILD_TAG_REASON, CI_BUILD_TAG_REASON, *search_budget_adapter_names(), *search_budget_adapter_names()),
             ).fetchall()
         diagnostics = []
         for row in rows:
             ci_feed = row["adapter"] == "git_releases" and row["ci"] * 10 >= row["judged"] * 9
-            is_search = row["adapter"] == "tavily_search"
+            is_search = get_adapter_cap(row["adapter"]).uses_search_budget
             query_params = parse_qs(urlsplit(row["url"]).query) if is_search else {}
             query = (query_params.get("q") or query_params.get("query") or [""])[0]
             suggestion = (
@@ -694,6 +696,7 @@ class SleepReview:
                   AND json_type(result_json,'$.direction_diagnostics.items')='array'
                 ORDER BY day DESC LIMIT 1""").fetchone()
             previous = {item["direction_id"]: item for item in json.loads(last[0])} if last else {}
+            policy_record = SettingsStore(self.workspace).get_domain_prompts()
             items = []
             for direction in directions:
                 key = direction["domain"], direction["query"]
@@ -718,7 +721,7 @@ class SleepReview:
                     item.update(status="inactive", suggestion="登记该定向来源，完成正式试采并启用。")
                 else:
                     self._measure_direction(db, item, matches[0], direction, profile["depth"], since, split, cutoff,
-                                            direction_depths=direction_depths)
+                                            direction_depths=direction_depths, policy_record=policy_record)
                 old = previous.get(direction["id"], {})
                 if item["query"] and old.get("criteria") == item["criteria"]:
                     if old.get("query") and old.get("windows") and old["query"] != item["query"]:
@@ -730,7 +733,8 @@ class SleepReview:
     @staticmethod
     def _measure_direction(db: Any, item: dict[str, Any], source: Any, direction: dict[str, Any],
                            depth: str, since: str, split: str, cutoff: str, *,
-                           direction_depths: dict[str, float] | None = None) -> None:
+                           direction_depths: dict[str, float] | None = None,
+                           policy_record: dict[str, Any] | None = None) -> None:
         windows = [
             {"start": start, "end": end, "judged": 0, "qualified": 0, "pending": 0,
              "duplicates": 0, "positive": 0, "negative": 0, "known": 0, "shallow": 0, "adopted": 0}
@@ -805,15 +809,17 @@ class SleepReview:
             return
         reason = reasons.most_common(1)[0][0] if reasons else ""
         evidence_terms = {
-            "any": ("case study", "engineering report"),
-            "primary": ("implementation", "source code"),
-            "measurement": ("benchmark baseline", "reproduction"),
-            "mechanism": ("technical design", "implementation details"),
+            "any": ("case study", "primary analysis"),
+            "primary": ("primary source", "official specification"),
+            "measurement": ("empirical evidence", "quantitative data"),
+            "mechanism": ("methodology", "mechanism analysis"),
         }
+        dom_policy = (policy_for(policy_record or {}, direction.get("domain")).get("policy") or {})
+        dom_cues = tuple(str(c).strip() for c in ((dom_policy.get("empirical_hints") or {}).get("cues") or ()) if str(c).strip())[:4]
         cues = direction["terms"] if reason == "未命中此方向" else ()
         query = direction["query"].strip()
         item.update(status="shortfall", suggestion=f"连续两周达标率至多 20%。主要原因：{reason}。建议修改检索词并试采。")
-        cue = next((term for term in (*cues, *evidence_terms[direction["evidence"]])
+        cue = next((term for term in (*cues, *dom_cues, *evidence_terms[direction["evidence"]])
                     if term.casefold() not in query.casefold() and len(query) + len(term) < 300), "")
         if cue:
             item["proposed_query"] = f"{query} {cue}"

@@ -10,7 +10,7 @@ from mica.api import Route
 from mica.api.reading_reports import attach_card_claims
 from pathlib import Path
 
-from mica.knowledge.catalog import list_catalog_domains, match_workspace_catalog
+from mica.packs.catalog import list_catalog_domains, list_catalog_roles, match_workspace_catalog
 from mica.knowledge.discovery_papers import DiscoveryPapers, paper_state
 from mica.knowledge.licensed_sources import Credentials, checked_credentials, provider_for, research_topic, topic_presets
 from mica.knowledge.source_probe import probe_candidates_batch, sniff_and_probe_url
@@ -21,7 +21,7 @@ from .workspace import _field, _object_body, _offset, _optional_topics, _source_
 async def catalog_domains(request: Request) -> JSONResponse:
     """列出系统内置跨学科领域及默认关键词概要（零 Token 成本）。"""
     user_dir = Path(request.app.state.workspace.root) / "catalog.d"
-    return JSONResponse({"domains": list_catalog_domains(user_dir)})
+    return JSONResponse({"domains": list_catalog_domains(user_dir), "roles": list_catalog_roles(user_dir)})
 
 
 async def catalog_match(request: Request) -> JSONResponse:

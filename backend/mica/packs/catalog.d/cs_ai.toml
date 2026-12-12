@@ -56,9 +56,9 @@ tags = ["model", "research", "safety"]
 reason = "前沿模型发布与研究公告的第一手来源"
 
 [[domain.sources]]
-id = "alignment-forum"
-title = "Alignment Forum 对齐研究讨论"
-url = "https://www.alignmentforum.org/feed.xml?view=full"
+id = "lesswrong-curated"
+title = "LessWrong Curated 对齐与 AI 研究精选"
+url = "https://www.lesswrong.com/feed.xml?view=curated-rss"
 adapter = "rss"
 interval_hours = 24
 kind = "blog"
@@ -80,11 +80,29 @@ reason = "交叉学科高质量解释性报道，覆盖 ML/数学/物理"
 [[domain]]
 id = "llm_systems"
 name = "大模型与推理系统"
+
 parent = "cs_ai"
 aliases = ["AI工程学", "AI工程", "人工智能", "大模型", "LLM", "Agent", "机器学习系统", "推理系统"]
 keywords = ["vLLM", "inference", "quantization", "KV Cache", "RAG", "evaluation"]
 exclude_keywords = ["AI绘图美女", "Prompt卖课", "股票行情", "网红带货"]
 description = "大模型训练与推理系统，覆盖模型服务、并行、编译、运行时与加速优化。"
+
+[domain.policy]
+blocked_domains = ["prnewswire.com", "globenewswire.com"]
+
+[domain.policy.evidence_rubric]
+primary_examples = "官方技术报告、推理框架发布说明、可复现吞吐/延迟基准与内核源码变更"
+depth_scale = "1=发布快讯 2=功能介绍 3=系统架构与算子权衡拆解 4=实测延迟/吞吐/显存定量基准与消融"
+pseudo_evidence = "无实测口径的跑分宣传、营销软文、泛科普入门"
+
+[domain.policy.empirical_hints]
+cues = ["benchmark", "ablation", "latency", "throughput", "accuracy", "kv-cache", "quantization", "实测", "消融", "吞吐", "延迟", "基准"]
+quant_patterns = ['\b\d+(?:\.\d+)?\s*(?:ms|us|ns|flops|tokens?|gb/s|tb/s)\b']
+
+[domain.policy.term_synonyms]
+"llm" = ["large language model"]
+"rag" = ["retrieval-augmented generation"]
+"kv cache" = ["key-value cache"]
 
 [[domain.sources]]
 id = "arxiv-cl-ai"
@@ -164,7 +182,7 @@ reason = "内核与系统圈公认的必读深度媒体"
 [[domain.sources]]
 id = "hnrss-front"
 title = "Hacker News 首页精选"
-url = "https://hnrss.org/frontpage"
+url = "https://news.ycombinator.com/rss"
 adapter = "rss"
 interval_hours = 12
 kind = "news"
@@ -225,10 +243,28 @@ keywords = ["SerDes", "224G", "448G", "CPO", "LPO", "Tomahawk", "UALink", "UEC",
 exclude_keywords = ["游戏显卡", "娱乐八卦", "股价涨跌", "促销活动"]
 description = "网络系统、数据中心组网与高速互连，覆盖网络协议、运行测量、可编程交换和光互连。"
 
+[domain.policy]
+blocked_domains = ["prnewswire.com", "globenewswire.com"]
+
+[domain.policy.evidence_rubric]
+primary_examples = "IEEE/OIF/UALink/UEC 规范、顶会实测论文、SerDes/光互连实测 BER 与功耗数据"
+depth_scale = "1=动态快讯 2=趋势概览 3=协议与互连架构权衡 4=实测误码率/功耗/延迟基准数据"
+pseudo_evidence = "无实测指标的厂商通稿、纯市场预测软文"
+
+[domain.policy.empirical_hints]
+cues = ["benchmark", "latency", "throughput", "ber", "serdes", "rdma", "cpo", "实测", "吞吐", "延迟", "基准"]
+quant_patterns = ['\b\d+(?:\.\d+)?\s*(?:gbps|tbps|mhz|ghz|db|ber|pj/bit|ns|us)\b']
+
+[domain.policy.term_synonyms]
+"cpo" = ["co-packaged optics", "co packaged optics"]
+"lpo" = ["linear pluggable optics"]
+"serdes" = ["serializer/deserializer"]
+"rdma" = ["remote direct memory access"]
+
 [[domain.sources]]
-id = "acm-sigcomm"
-title = "ACM SIGCOMM 会议论文（OpenAlex 索引）"
-url = "https://api.openalex.org/works?filter=primary_location.source.id:S7407086014,is_paratext:false&sort=publication_date:desc&per-page=24"
+id = "ieee-acm-ton"
+title = "IEEE/ACM Transactions on Networking（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S62238642,is_paratext:false&sort=publication_date:desc&per-page=24"
 adapter = "openalex"
 interval_hours = 72
 kind = "proceedings"

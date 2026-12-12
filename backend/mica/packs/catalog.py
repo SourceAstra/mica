@@ -1,18 +1,17 @@
-"""内置知识源目录：数据层（catalog.d/*.toml）+ 加载器。
+"""统一知识包与目录加载器：支持大类、身份模板、领域与知识源三层热插拔。
 
-在确立人物画像后零 Token 成本即可展开对应领域的公开知识源与关注关键词，
-无需每次强制消耗大模型；大模型推荐作为按需增强通道保留。
+数据分层：
+- 内置底座层：backend/mica/packs/catalog.d/*.toml
+- 官方样板包层：backend/mica/packs/catalog.d/packs/*.toml
+- 用户扩展包层：<工作区根>/catalog.d/*.toml（热重载、坏文件跳过）
 
-目录数据不在本模块硬编码：
-- 内置层：backend/mica/knowledge/catalog.d/*.toml（随包分发，CI 强校验）
-- 用户层：<工作区根>/catalog.d/*.toml（加领域/补源/覆盖/停用，坏文件跳过）
-合并语义见 docs/mica_catalog_design.md §6；密钥只允许按 provider 名引用
-（key_provider），密钥值永不进入目录数据，实际读取走 SettingsStore。
+新增任何垂直领域、身份模板或扩展大类只需放置一个声明式 .toml 包，公共代码零修改。
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 import re
 import tomllib
 import unicodedata
@@ -20,9 +19,11 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
 
-from .licensed_sources import PROVIDERS
-from .web_list import normalize_web_list
-from .workspace import WorkspaceError
+from mica.knowledge.adapters import registered_adapter_names
+from mica.knowledge.domain_policy import merge_policy_dicts, normalize_domain_policy
+from mica.knowledge.licensed_sources import PROVIDERS
+from mica.knowledge.web_list import normalize_web_list
+from mica.knowledge.workspace import WorkspaceError
 
 MAX_SOURCE_CANDIDATES = 30
 
@@ -30,7 +31,7 @@ log = logging.getLogger("mica.catalog")
 
 BUILTIN_DIR = Path(__file__).parent / "catalog.d"
 
-# 展示大类：顺序即前端分组顺序；领域通过 parent 字段归入大类。
+# 内置展示大类：顺序即前端分组顺序；扩展包可通过 [[category]] 追加新大类。
 CATEGORIES: list[dict[str, str]] = [
     {"id": "cs_ai", "label": "计算机与人工智能"},
     {"id": "hardware", "label": "电子与硬件"},
@@ -41,10 +42,11 @@ CATEGORIES: list[dict[str, str]] = [
     {"id": "law", "label": "法律、政策与社会"},
     {"id": "humanities", "label": "人文、设计与公共议题"},
 ]
-_CATEGORY_LABELS = {c["id"]: c["label"] for c in CATEGORIES}
 
 _ID_RE = re.compile(r"^[a-z0-9_]+$")
 _SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_ROLE_DEPTHS = ("overview", "practical", "expert")
+_ROLE_EVIDENCE = ("any", "primary", "measurement")
 DOMAIN_REQUIRED = ("id", "name", "aliases")
 DOMAIN_LIST_FIELDS = ("aliases", "keywords", "exclude_keywords")
 DOMAIN_SCALARS = ("name", "description", "parent")
@@ -61,21 +63,23 @@ _BIOMED_DOMAIN_RE = re.compile(
     r"(?<![a-z0-9])(?:clinical|medical|medicine|biomed|bio|oncology|neuro|pharma|genomic)(?![a-z0-9])",
     re.I,
 )
+_CJK_SPACE_RE = re.compile(r"(?<=[\u3400-\u9fff])\s+|\s+(?=[\u3400-\u9fff])")
 
 
 def _adapters() -> tuple[str, ...]:
-    try:
-        from .sources import ADAPTERS
-        return tuple(ADAPTERS)
-    except Exception:  # pragma: no cover - 仅在依赖缺失时降级
-        return ("rss", "web", "academic_arxiv", "openalex", "pubmed_eutils", "git_releases", "tavily_search")
+    return registered_adapter_names()
+
+
+def _normalize_domain(value: str) -> str:
+    collapsed = " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+    return _CJK_SPACE_RE.sub("", collapsed)
 
 
 def _user_catalog_dir(root: Any) -> Path | None:
     """工作区根 -> 用户目录层路径（root 是 runtime.sqlite 所在目录）。"""
     try:
         path = Path(root) if not isinstance(root, Path) else root
-        if path.suffix == ".sqlite":  # 允许直接传 db 文件
+        if path.suffix == ".sqlite":
             path = path.parent
         return path / "catalog.d"
     except (TypeError, ValueError):
@@ -87,9 +91,20 @@ def _db_workspace_root(db: Any) -> Path | None:
         for row in db.execute("PRAGMA database_list").fetchall():
             if row[1] == "main" and row[2]:
                 return Path(str(row[2])).parent
-    except Exception:  # noqa: BLE001 - 目录推导失败按无用户层处理
+    except Exception:  # noqa: BLE001
         return None
     return None
+
+
+def _iter_toml_files(base: Path | None) -> list[Path]:
+    """确定性枚举 .toml 文件：根层底座优先，其次 packs/ 子目录扩展包。"""
+    if base is None or not base.is_dir():
+        return []
+    files = sorted(base.glob("*.toml"))
+    packs_dir = base / "packs"
+    if packs_dir.is_dir():
+        files.extend(sorted(packs_dir.glob("*.toml")))
+    return files
 
 
 def _validate_source(domain_id: str, raw: Any, errors: list[str]) -> dict[str, Any] | None:
@@ -143,7 +158,6 @@ def _validate_source(domain_id: str, raw: Any, errors: list[str]) -> dict[str, A
     if isinstance(raw.get("filter_keywords"), list) and raw["filter_keywords"]:
         out["filter_keywords"] = [str(k) for k in raw["filter_keywords"]]
     elif isinstance(raw.get("keywords"), list) and raw["keywords"]:
-        # 兼容旧用户层配置中的 keywords 过滤写法；内置目录已全部迁移至 tags，不再误做标题截杀。
         out["filter_keywords"] = [str(k) for k in raw["keywords"]]
     if key_provider:
         out["key_provider"] = key_provider
@@ -152,7 +166,7 @@ def _validate_source(domain_id: str, raw: Any, errors: list[str]) -> dict[str, A
     return out
 
 
-def _parse_domain(data: Any, errors: list[str], layer: str = "builtin") -> dict[str, Any] | None:
+def _parse_domain(data: Any, errors: list[str]) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         errors.append("领域条目必须是表")
         return None
@@ -160,14 +174,12 @@ def _parse_domain(data: Any, errors: list[str], layer: str = "builtin") -> dict[
     if not _ID_RE.match(did):
         errors.append(f"领域 id 非法: {data.get('id', '?')!r}")
         return None
-    # 允许稀疏片段（仅给 id + sources，name/aliases 留空由先加载文件或内置层提供）。
     sparse = data.get("name") in (None, "")
     missing = [f for f in DOMAIN_REQUIRED if data.get(f) in (None, "", [])]
     if missing and not (sparse and set(missing) <= {"name", "aliases"}):
         errors.append(f"{did}: 缺少必填字段 {','.join(missing)}")
         return None
     name = str(data.get("name") or "")
-    # 别名去掉与 id/名称重复的项，避免误报别名冲突。
     aliases: list[str] = []
     seen_terms = {_normalize_domain(did), _normalize_domain(name)} if name else {_normalize_domain(did)}
     for alias in data.get("aliases") or []:
@@ -194,6 +206,8 @@ def _parse_domain(data: Any, errors: list[str], layer: str = "builtin") -> dict[
             domain[field] = [str(k) for k in data[field]]
     if "enabled" in data and isinstance(data["enabled"], bool):
         domain["enabled"] = data["enabled"]
+    if isinstance(data.get("policy"), dict) and data["policy"]:
+        domain["policy"] = dict(data["policy"])
     seen_ids: set[str] = set()
     for raw in data.get("sources") or []:
         src = _validate_source(did, raw, errors)
@@ -207,92 +221,261 @@ def _parse_domain(data: Any, errors: list[str], layer: str = "builtin") -> dict[
     return domain
 
 
-def _parse_file(path: Path, errors: list[str], layer: str = "builtin") -> tuple[list[dict[str, Any]], bool]:
+def _parse_category(data: Any, errors: list[str]) -> dict[str, str] | None:
+    if not isinstance(data, dict):
+        errors.append("大类条目必须是表")
+        return None
+    cid = str(data.get("id") or "")
+    label = str(data.get("label") or "").strip()
+    if not _ID_RE.match(cid) or not label:
+        errors.append(f"大类条目缺少合法 id 或 label: {cid!r}")
+        return None
+    return {"id": cid, "label": label}
+
+
+def _parse_role(data: Any, errors: list[str]) -> dict[str, Any] | None:
+    if not isinstance(data, dict):
+        errors.append("身份模板条目必须是表")
+        return None
+    rid = str(data.get("id") or "")
+    if not _SOURCE_ID_RE.match(rid):
+        errors.append(f"身份模板 id 非法: {rid!r}")
+        return None
+    if data.get("enabled") is False:
+        return {"id": rid, "enabled": False}
+    occupation = str(data.get("occupation") or "").strip()
+    goal = str(data.get("goal") or "").strip()
+    focus = str(data.get("focus") or "").strip()
+    if not occupation or not goal or not focus:
+        errors.append(f"role/{rid}: 缺少 occupation / goal / focus")
+        return None
+    depth = str(data.get("depth") or "practical")
+    if depth not in _ROLE_DEPTHS:
+        errors.append(f"role/{rid}: depth 必须是 {'/'.join(_ROLE_DEPTHS)}")
+        return None
+    evidence = str(data.get("evidence") or "any")
+    if evidence not in _ROLE_EVIDENCE:
+        errors.append(f"role/{rid}: evidence 必须是 {'/'.join(_ROLE_EVIDENCE)}")
+        return None
+    raw_topics = data.get("topics") or []
+    topics: list[list[str]] = []
+    if isinstance(raw_topics, list):
+        for item in raw_topics:
+            if isinstance(item, str) and item.strip():
+                topics.append([item.strip(), item.strip()])
+            elif isinstance(item, list) and len(item) >= 2 and str(item[0]).strip():
+                topics.append([str(item[0]).strip(), str(item[1]).strip()])
+    if not topics:
+        errors.append(f"role/{rid}: topics 至少需要一个领域")
+        return None
+    return {
+        "id": rid,
+        "occupation": occupation,
+        "shortName": str(data.get("short_name") or data.get("shortName") or occupation).strip(),
+        "goal": goal,
+        "depth": depth,
+        "topics": topics,
+        "focus": focus,
+        "terms": [str(t).strip() for t in (data.get("terms") or []) if str(t).strip()],
+        "avoidTerms": [str(t).strip() for t in (data.get("avoid_terms") or data.get("avoidTerms") or []) if str(t).strip()],
+        "evidence": evidence,
+        "enabled": True,
+    }
+
+
+def _parse_pack_meta(path: Path, data: dict[str, Any]) -> dict[str, Any]:
+    raw = data.get("pack") if isinstance(data.get("pack"), dict) else {}
+    return {
+        "id": str(raw.get("id") or path.stem).strip(),
+        "name": str(raw.get("name") or path.stem).strip(),
+        "version": str(raw.get("version") or "1.0.0").strip(),
+        "author": str(raw.get("author") or "").strip(),
+        "license": str(raw.get("license") or "CC-BY-4.0").strip(),
+        "description": str(raw.get("description") or "").strip(),
+        "tags": [str(t) for t in (raw.get("tags") or []) if str(t).strip()],
+        "filename": path.name,
+    }
+
+
+def _parse_file(path: Path, errors: list[str], layer: str = "builtin") -> tuple[dict[str, Any], bool]:
+    empty = {"pack": _parse_pack_meta(path, {}), "categories": [], "roles": [], "domains": []}
     try:
         with path.open("rb") as fh:
             data = tomllib.load(fh)
     except (OSError, tomllib.TOMLDecodeError) as exc:
         errors.append(f"{path.name}: 解析失败 {exc}")
-        return [], True
-    domains: list[dict[str, Any]] = []
+        return empty, True
+
     raw_domains = data.get("domain")
-    if not isinstance(raw_domains, list) or not raw_domains:
-        errors.append(f"{path.name}: 缺少 [[domain]] 表数组")
-        return domains, True
+    raw_roles = data.get("role")
+    raw_categories = data.get("category")
+    has_domains = isinstance(raw_domains, list) and bool(raw_domains)
+    has_roles = isinstance(raw_roles, list) and bool(raw_roles)
+    has_categories = isinstance(raw_categories, list) and bool(raw_categories)
+    if not (has_domains or has_roles or has_categories):
+        errors.append(f"{path.name}: 缺少 [[domain]]、[[role]] 或 [[category]] 配置段")
+        return empty, True
+
+    categories: list[dict[str, str]] = []
+    if has_categories:
+        for raw in raw_categories:
+            cat = _parse_category(raw, errors)
+            if cat is not None:
+                categories.append(cat)
+
+    roles: list[dict[str, Any]] = []
+    seen_roles: set[str] = set()
+    if has_roles:
+        for raw in raw_roles:
+            role = _parse_role(raw, errors)
+            if role is None:
+                continue
+            if role["id"] in seen_roles:
+                errors.append(f"{path.name}: 同文件内身份 id 重复 {role['id']}，已跳过后者")
+                continue
+            seen_roles.add(role["id"])
+            roles.append(role)
+
+    domains: list[dict[str, Any]] = []
     seen_in_file: set[str] = set()
-    for raw in raw_domains:
-        domain = _parse_domain(raw, errors, layer=layer)
-        if domain is None:
-            continue
-        if domain["id"] in seen_in_file:
-            errors.append(f"{path.name}: 同文件内领域 id 重复 {domain['id']}，已跳过后者")
-            continue
-        seen_in_file.add(domain["id"])
-        domain["_file"] = path.name
-        domains.append(domain)
-    return domains, False
+    if has_domains:
+        for raw in raw_domains:
+            domain = _parse_domain(raw, errors)
+            if domain is None:
+                continue
+            if domain["id"] in seen_in_file:
+                errors.append(f"{path.name}: 同文件内领域 id 重复 {domain['id']}，已跳过后者")
+                continue
+            seen_in_file.add(domain["id"])
+            domain["_file"] = path.name
+            domains.append(domain)
+
+    return {
+        "pack": _parse_pack_meta(path, data),
+        "categories": categories,
+        "roles": roles,
+        "domains": domains,
+    }, False
 
 
-def _merge(layers: list[tuple[str, list[dict[str, Any]]]]) -> tuple[list[dict[str, Any]], list[str]]:
-    """按层与文件名顺序合并领域：跨文件按 domain.id 合并；同层同字段后加载者覆盖，同 source.id 整体替换。"""
+def _merge_bundle(layers: list[tuple[str, list[dict[str, Any]]]]) -> tuple[dict[str, Any], list[str]]:
+    """按层与文件名顺序合并大类、身份模板与领域：
+    - 稀疏领域片段无论同层还是跨层均对 aliases/keywords/exclude_keywords 去重追加；
+    - 非稀疏完整条目按非空字段覆盖；
+    - 同 source.id 整体替换，新 source.id 追加。
+    """
     problems: list[str] = []
+
+    # 1. Categories
+    cat_map: dict[str, dict[str, str]] = {c["id"]: dict(c) for c in CATEGORIES}
+    cat_order: list[str] = [c["id"] for c in CATEGORIES]
+    for _layer_name, files in layers:
+        for parsed in files:
+            for cat in parsed["categories"]:
+                if cat["id"] not in cat_map:
+                    cat_order.append(cat["id"])
+                cat_map[cat["id"]] = dict(cat)
+    categories = [cat_map[cid] for cid in cat_order]
+    valid_cat_ids = set(cat_map)
+
+    # 2. Roles
+    role_order: list[str] = []
+    role_map: dict[str, dict[str, Any]] = {}
+    for _layer_name, files in layers:
+        for parsed in files:
+            for role in parsed["roles"]:
+                rid = role["id"]
+                if rid not in role_map:
+                    role_order.append(rid)
+                role_map[rid] = dict(role)
+    roles = [role_map[rid] for rid in role_order if role_map[rid].get("enabled") is not False]
+
+    # 3. Domains
     order: list[str] = []
     merged: dict[str, dict[str, Any]] = {}
-    for layer_name, domains in layers:
-        for domain in domains:
-            did = domain["id"]
-            existing = merged.get(did)
-            if existing is None:
-                if domain.get("sparse"):
-                    problems.append(f"稀疏领域片段没有可合并的既有领域: {did}，已跳过")
+    for layer_name, files in layers:
+        for parsed in files:
+            for domain in parsed["domains"]:
+                did = domain["id"]
+                existing = merged.get(did)
+                if existing is None:
+                    if domain.get("sparse"):
+                        problems.append(f"稀疏领域片段没有可合并的既有领域: {did}，已跳过")
+                        continue
+                    if not domain.get("parent") or domain["parent"] not in valid_cat_ids:
+                        if domain.get("parent"):
+                            problems.append(f"领域 {did} 的 parent={domain['parent']!r} 未知，已归入默认大类 cs_ai")
+                        domain["parent"] = "cs_ai"
+                    domain["_layer"] = layer_name
+                    merged[did] = domain
+                    order.append(did)
                     continue
-                if not domain.get("parent"):
-                    domain["parent"] = "cs_ai"
-                domain["_layer"] = layer_name
-                merged[did] = domain
-                order.append(did)
-                continue
-            # 跨文件或跨层合并：稀疏片段只追加/替换源与非空列表；完整条目按非空字段覆盖。
-            if not domain.get("sparse"):
-                for field in DOMAIN_SCALARS:
-                    if domain.get(field):
-                        existing[field] = domain[field]
-            for field in DOMAIN_LIST_FIELDS:
-                if field in domain and domain[field]:
-                    if domain.get("sparse") and existing.get("_layer") == layer_name:
-                        existing[field] = list(dict.fromkeys([*existing[field], *domain[field]]))
-                    else:
-                        existing[field] = domain[field]
-            if "enabled" in domain:
-                existing["enabled"] = domain["enabled"]
-            by_id = {s["id"]: s for s in existing["sources"]}
-            for src in domain["sources"]:
-                by_id[src["id"]] = src  # 同 id 整体替换，新 id 追加
-            existing["sources"] = list(by_id.values())
-            existing["_layer"] = layer_name
-    out: list[dict[str, Any]] = []
+                if not domain.get("sparse"):
+                    for field in DOMAIN_SCALARS:
+                        if domain.get(field):
+                            if field == "parent" and domain[field] not in valid_cat_ids:
+                                problems.append(f"领域 {did} 的 parent={domain[field]!r} 未知，已忽略")
+                                continue
+                            existing[field] = domain[field]
+                for field in DOMAIN_LIST_FIELDS:
+                    if field in domain and domain[field]:
+                        if domain.get("sparse"):
+                            existing[field] = list(dict.fromkeys([*existing[field], *domain[field]]))
+                        else:
+                            existing[field] = domain[field]
+                if "enabled" in domain:
+                    existing["enabled"] = domain["enabled"]
+                if isinstance(domain.get("policy"), dict) and domain["policy"]:
+                    existing["policy"] = merge_policy_dicts(
+                        existing.get("policy") or {}, domain["policy"], explicit_override=False,
+                    )
+                by_id = {s["id"]: s for s in existing["sources"]}
+                for src in domain["sources"]:
+                    by_id[src["id"]] = src
+                existing["sources"] = list(by_id.values())
+                existing["_layer"] = layer_name
+
+    domains_out: list[dict[str, Any]] = []
     for did in order:
         domain = merged[did]
-        domain.pop("_layer", None)
         domain.pop("_file", None)
         if domain.get("enabled") is False:
             continue
         domain["sources"] = [s for s in domain["sources"] if s.get("enabled") is not False]
-        if not domain["aliases"]:
+        if not domain["aliases"] and not domain.get("name"):
             continue
-        out.append(domain)
-    return out, problems
+        domains_out.append(domain)
+
+    # Resolve role topic fallback labels against loaded domains
+    domain_names = {d["id"]: d["name"] for d in domains_out}
+    for role in roles:
+        resolved_topics: list[list[str]] = []
+        for pair in role.get("topics") or []:
+            tid = pair[0]
+            fallback = domain_names.get(tid) or pair[1]
+            resolved_topics.append([tid, fallback])
+        role["topics"] = resolved_topics
+
+    return {"categories": categories, "roles": roles, "domains": domains_out}, problems
 
 
-_CACHE: dict[str, Any] = {"key": None, "domains": []}
+_CACHE_LOCK = threading.RLock()
+_CACHE_BY_DIR: dict[str | None, tuple[tuple, dict[str, Any]]] = {}
+_LAST_USER_DIR: Path | None = None
+
+
+def clear_catalog_cache() -> None:
+    global _LAST_USER_DIR
+    with _CACHE_LOCK:
+        _CACHE_BY_DIR.clear()
+        _POLICY_BASELINE_CACHE.clear()
+        _LAST_USER_DIR = None
 
 
 def _dir_signature(dirs: list[Path | None]) -> tuple:
     sig: list[tuple[str, int]] = []
     for d in dirs:
-        if d is None or not d.is_dir():
-            continue
-        for f in sorted(d.glob("*.toml")):
+        for f in _iter_toml_files(d):
             try:
                 sig.append((str(f), f.stat().st_mtime_ns))
             except OSError:
@@ -300,17 +483,25 @@ def _dir_signature(dirs: list[Path | None]) -> tuple:
     return tuple(sig)
 
 
-def load_catalog(user_dir: Path | None = None) -> list[dict[str, Any]]:
-    """加载并合并内置层与用户层目录（mtime 变化自动重载）。"""
+def load_catalog_bundle(user_dir: Path | None = None) -> dict[str, Any]:
+    """加载并合并内置底座、官方样板包与用户扩展包（mtime 变化自动重载，线程安全分目录缓存）。"""
+    global _LAST_USER_DIR
     key = _dir_signature([BUILTIN_DIR, user_dir])
-    if _CACHE["key"] == key and _CACHE.get("user_dir") == (str(user_dir) if user_dir else None):
-        return _CACHE["domains"]
+    user_key = str(user_dir) if user_dir else None
+    with _CACHE_LOCK:
+        if user_dir is not None:
+            _LAST_USER_DIR = user_dir
+        cached = _CACHE_BY_DIR.get(user_key)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
     layers: list[tuple[str, list[dict[str, Any]]]] = []
     for layer, path in (("builtin", BUILTIN_DIR), ("user", user_dir)):
-        if path is None or not path.is_dir():
+        files = _iter_toml_files(path)
+        if not files:
             continue
-        domains: list[dict[str, Any]] = []
-        for f in sorted(path.glob("*.toml")):
+        parsed_files: list[dict[str, Any]] = []
+        for f in files:
             errors: list[str] = []
             parsed, file_skipped = _parse_file(f, errors, layer=layer)
             if errors:
@@ -318,17 +509,110 @@ def load_catalog(user_dir: Path | None = None) -> list[dict[str, Any]]:
                 action = "已跳过整个文件" if file_skipped else "已跳过其中的非法条目"
                 for e in errors:
                     log.log(level, "目录文件 %s（%s 层）%s: %s", f.name, layer, action, e)
-            domains.extend(parsed)
-        layers.append((layer, domains))
-    domains, problems = _merge(layers)
+            if not file_skipped:
+                parsed_files.append(parsed)
+        layers.append((layer, parsed_files))
+
+    bundle, problems = _merge_bundle(layers)
     for p in problems:
         log.warning("%s", p)
-    if not domains:
+    if not bundle["domains"]:
         log.error("内置目录为空：catalog.d 加载失败或缺失")
-    _CACHE["key"] = key
-    _CACHE["user_dir"] = str(user_dir) if user_dir else None
-    _CACHE["domains"] = domains
-    return domains
+    with _CACHE_LOCK:
+        _CACHE_BY_DIR[user_key] = (key, bundle)
+        if len(_CACHE_BY_DIR) > 16:
+            oldest = next(k for k in _CACHE_BY_DIR if k != user_key and k is not None)
+            _CACHE_BY_DIR.pop(oldest, None)
+    return bundle
+
+
+def load_catalog(user_dir: Path | None = None) -> list[dict[str, Any]]:
+    """返回合并后的领域列表（含内置底座、官方扩展包与用户扩展包）。"""
+    return load_catalog_bundle(user_dir)["domains"]
+
+
+def list_catalog_roles(user_dir: Path | None = None) -> list[dict[str, Any]]:
+    """返回合并后的预设身份模板列表（零硬编码，随扩展包动态增长）。"""
+    return [
+        {k: v for k, v in role.items() if k != "enabled"}
+        for role in load_catalog_bundle(user_dir)["roles"]
+    ]
+
+
+def inspect_user_catalog_files(user_dir: Path | None) -> list[dict[str, Any]]:
+    """列出用户层 catalog.d/*.toml 的解析状态、元数据、告警与别名重叠提示。"""
+    if user_dir is None or not user_dir.is_dir():
+        return []
+    builtin_bundle = load_catalog_bundle(None)["domains"]
+    domain_name_by_id = {d["id"]: d["name"] for d in builtin_bundle}
+    builtin_aliases: dict[str, str] = {}
+    for d in builtin_bundle:
+        for term in (d["id"], d["name"], *d["aliases"]):
+            builtin_aliases[_normalize_domain(term)] = d["name"]
+
+    out: list[dict[str, Any]] = []
+    for f in sorted(user_dir.glob("*.toml")):
+        errors: list[str] = []
+        warnings: list[str] = []
+        parsed, skipped = _parse_file(f, errors, layer="user")
+        for d in parsed["domains"]:
+            if not d.get("sparse"):
+                for term in d.get("aliases") or []:
+                    owner = builtin_aliases.get(_normalize_domain(term))
+                    if owner and owner != d.get("name"):
+                        warnings.append(f"别名「{term}」与内置主题「{owner}」重叠，匹配时将优先归属本包")
+        meta = parsed["pack"]
+        out.append({
+            "filename": f.name,
+            "pack_id": meta["id"],
+            "name": meta["name"],
+            "version": meta["version"],
+            "author": meta["author"],
+            "description": meta["description"],
+            "source": "user",
+            "removable": True,
+            "ok": not skipped and bool(parsed["domains"] or parsed["roles"] or parsed["categories"]),
+            "domain_count": len(parsed["domains"]),
+            "role_count": len(parsed["roles"]),
+            "source_count": sum(len(d.get("sources") or []) for d in parsed["domains"]),
+            "domain_names": [d["name"] or domain_name_by_id.get(d["id"], d["id"]) for d in parsed["domains"]],
+            "role_names": [r.get("occupation") or r["id"] for r in parsed["roles"] if r.get("enabled") is not False],
+            "errors": errors,
+            "warnings": warnings,
+        })
+    return out
+
+
+def inspect_builtin_packs() -> list[dict[str, Any]]:
+    """列出内置官方扩展包（catalog.d/packs/*.toml）的元数据与摘要，随目录文件自动发现。"""
+    packs_dir = BUILTIN_DIR / "packs"
+    if not packs_dir.is_dir():
+        return []
+    domain_name_by_id = {d["id"]: d["name"] for d in load_catalog_bundle(None)["domains"]}
+    out: list[dict[str, Any]] = []
+    for f in sorted(packs_dir.glob("*.toml")):
+        errors: list[str] = []
+        parsed, skipped = _parse_file(f, errors, layer="builtin")
+        meta = parsed["pack"]
+        out.append({
+            "filename": f.name,
+            "pack_id": meta["id"],
+            "name": meta["name"],
+            "version": meta["version"],
+            "author": meta["author"],
+            "description": meta["description"],
+            "source": "builtin",
+            "removable": False,
+            "ok": not skipped and bool(parsed["domains"] or parsed["roles"] or parsed["categories"]),
+            "domain_count": len(parsed["domains"]),
+            "role_count": len(parsed["roles"]),
+            "source_count": sum(len(d.get("sources") or []) for d in parsed["domains"]),
+            "domain_names": [d["name"] or domain_name_by_id.get(d["id"], d["id"]) for d in parsed["domains"]],
+            "role_names": [r.get("occupation") or r["id"] for r in parsed["roles"] if r.get("enabled") is not False],
+            "errors": errors,
+            "warnings": [],
+        })
+    return out
 
 
 def _source_order(source: dict[str, Any]) -> tuple[bool, int, bool]:
@@ -341,10 +625,12 @@ def _source_order(source: dict[str, Any]) -> tuple[bool, int, bool]:
 
 def list_catalog_domains(user_dir: Path | None = None) -> list[dict[str, Any]]:
     """返回分组概要；目录候选不会自动授权或启动采集。"""
+    bundle = load_catalog_bundle(user_dir)
+    cat_labels = {c["id"]: c["label"] for c in bundle["categories"]}
     out: list[dict[str, Any]] = []
-    for d in load_catalog(user_dir):
+    for d in bundle["domains"]:
         parent = d.get("parent") or "cs_ai"
-        label = _CATEGORY_LABELS.get(parent, "其他领域")
+        label = cat_labels.get(parent, "其他领域")
         sources = sorted(d["sources"], key=_source_order)
         public_sources = [s for s in sources if not s.get("key_provider")]
         out.append({
@@ -353,7 +639,7 @@ def list_catalog_domains(user_dir: Path | None = None) -> list[dict[str, Any]]:
             "parent": parent,
             "parent_label": label,
             "group": parent,
-            "group_label": label,  # 兼容旧字段名
+            "group_label": label,
             "description": d.get("description") or "",
             "aliases": list(d["aliases"]),
             "keywords": list(d["keywords"]),
@@ -372,18 +658,11 @@ def list_catalog_domains(user_dir: Path | None = None) -> list[dict[str, Any]]:
     return out
 
 
-_CJK_SPACE_RE = re.compile(r"(?<=[\u3400-\u9fff])\s+|\s+(?=[\u3400-\u9fff])")
-
-
-def _normalize_domain(value: str) -> str:
-    collapsed = " ".join(unicodedata.normalize("NFKC", value).casefold().split())
-    return _CJK_SPACE_RE.sub("", collapsed)
-
-
 def _match_catalog_entry(user_domain: str, domains: list[dict[str, Any]]) -> dict[str, Any] | None:
     target = _normalize_domain(user_domain)
-    # 只接受明确名称、ID 或别名；关键词不是领域身份，不做包含或模糊猜测。
-    return next((cat for cat in domains
+    # 别名重叠时，用户层扩展包优先于内置层命中。
+    ordered = sorted(domains, key=lambda d: d.get("_layer") != "user")
+    return next((cat for cat in ordered
                  if target in {_normalize_domain(t) for t in [cat["id"], cat["name"], *cat["aliases"]]}), None)
 
 
@@ -437,7 +716,6 @@ def match_catalog_for_domains(
                     ),
                 })
         else:
-            # 未知领域：以 OpenAlex 全学科一手课题流为骨干（零 Key、支持中英文）；生物医学叠加 PubMed；ASCII 词叠加 arXiv。
             q = quote(user_dom, safe="")
             openalex_url = (
                 "https://api.openalex.org/works?search=" + q
@@ -525,7 +803,6 @@ def match_catalog_for_domains(
                 preset_keywords.append(user_dom)
         by_domain.append(candidates)
 
-    # 轮询各主题候选；草案候选池与工作区登记容量分开计算。
     sources: list[dict[str, Any]] = []
     for index in range(max((len(items) for items in by_domain), default=0)):
         for items in by_domain:
@@ -560,6 +837,35 @@ def match_workspace_catalog(
         user_dir=_user_catalog_dir(_db_workspace_root(db)), key_status=key_status)
 
 
-# 兼容导出：外部模块曾直接 import 这两个变量；指向内置层加载产物（仅作兼容，勿新增依赖）。
-DOMAIN_CATALOG: list[dict[str, Any]] = load_catalog()
-GENERAL_CATALOG: list[dict[str, Any]] = [d for d in DOMAIN_CATALOG if d.get("parent") == "humanities"]
+_POLICY_BASELINE_CACHE: dict[int, dict[str, dict[str, Any]]] = {}
+
+
+def domain_policy_baseline(domain: str | None, *, workspace_root: Any = None) -> dict[str, Any]:
+    """按领域名/ID/别名从目录与扩展包读取 [domain.policy] 只读基线（Layer 1，O(1) 缓存命中）。"""
+    norm = _normalize_domain(str(domain or ""))
+    if not norm:
+        return {}
+    with _CACHE_LOCK:
+        user_dir = _user_catalog_dir(workspace_root) if workspace_root is not None else _LAST_USER_DIR
+    bundle = load_catalog_bundle(user_dir=user_dir)
+    sig = id(bundle)
+    with _CACHE_LOCK:
+        index = _POLICY_BASELINE_CACHE.get(sig)
+    if index is None:
+        index = {}
+        for dom in bundle.get("domains") or ():
+            raw_pol = dom.get("policy")
+            if not isinstance(raw_pol, dict) or not raw_pol:
+                continue
+            normalized = normalize_domain_policy(raw_pol)
+            scoped = {k: normalized[k] for k in raw_pol if k in normalized}
+            for cand in (dom.get("id", ""), dom.get("name", ""), *(dom.get("aliases") or ())):
+                ck = _normalize_domain(str(cand))
+                if ck:
+                    index[ck] = scoped
+        with _CACHE_LOCK:
+            if len(_POLICY_BASELINE_CACHE) > 16:
+                _POLICY_BASELINE_CACHE.clear()
+            _POLICY_BASELINE_CACHE[sig] = index
+    hit = index.get(norm)
+    return dict(hit) if hit else {}

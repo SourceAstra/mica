@@ -1,0 +1,140 @@
+# 官方样板扩展包：国内法律、司法解释与企业合规（完整可分享示例）
+# 本文件既是内置扩展包，也可直接分享给他人，通过「设置 → 配置包 → 添加知识包」一键安装。
+
+[pack]
+id = "cn-law-practice"
+name = "中国法律与司法实务包"
+version = "1.0.0"
+author = "Mica Official"
+license = "CC-BY-4.0"
+description = "覆盖最高人民法院司法解释、法答网实务答问、中新网法治与中国法学核心期刊。"
+tags = ["法律", "司法解释", "合规", "法务"]
+
+[[role]]
+id = "cn_lawyer"
+occupation = "律师 / 企业法务"
+short_name = "法律实务"
+goal = "跟踪最高人民法院司法解释、法答网精选答问与民商事合规判例规则"
+depth = "expert"
+topics = ["cn_law_practice", "law_regulation"]
+focus = "司法解释、裁判口径与企业合规"
+terms = ["司法解释", "民法典", "公司法", "法答网", "劳动合规", "知识产权"]
+avoid_terms = ["普法段子", "律师营销广告", "无出处网传"]
+evidence = "primary"
+
+[[domain]]
+id = "cn_law_practice"
+name = "中国法律与司法实务"
+parent = "law"
+description = "中国民商法、刑法、行政法、最高人民法院司法解释、法答网实务答问与企业合规。"
+aliases = ["国内法律", "中国法", "民商法", "刑法", "司法解释", "法律实务", "律师实务", "企业法务", "合规法务", "China Law", "PRC Law"]
+keywords = ["司法解释", "民法典", "公司法", "劳动法", "知识产权", "最高人民法院", "法答网", "指导性案例", "合规", "数据安全"]
+exclude_keywords = ["普法段子", "律师广告", "情感调解"]
+
+[domain.policy]
+academic_engine = "none"
+
+[domain.policy.evidence_rubric]
+primary_examples = "最高法司法解释、指导性案例、法答网权威答复、立法草案与法学核心期刊论文"
+depth_scale = "1=法治简讯 2=案例转述 3=条文适用与裁判口径拆解 4=类案对比与实务合规边界分析"
+pseudo_evidence = "无条文与案号引用的泛科普、律所营销软文"
+
+[domain.policy.empirical_hints]
+cues = ["司法解释", "指导性案例", "裁判要旨", "民法典", "公司法", "法答网", "最高人民法院", "合规", "判例"]
+quant_patterns = ['第\d+条|\d+(?:\.\d+)?\s*(?:万元|亿元|年有期徒刑)']
+
+[[domain.sources]]
+id = "openalex-cn-law"
+title = "OpenAlex 课题流：中国法律与司法制度"
+url = "https://api.openalex.org/works?filter=authorships.institutions.country_code:CN,is_paratext:false&search=%22Chinese+law%22+OR+%22civil+code%22+OR+%22judicial+interpretation%22+OR+%22corporate+law%22&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 48
+kind = "topic"
+tier = "primary"
+reason = "中国民法典、公司法、司法解释与商事裁判研究的一手学术检索流。"
+tags = ["中国法", "司法制度", "法学研究"]
+
+[[domain.sources]]
+id = "peking-univ-law-journal"
+title = "Peking University Law Journal（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4210184064,is_paratext:false&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "journal_toc"
+tier = "primary"
+reason = "北京大学法学院主办的英文法学期刊，聚焦中国法制改革、民商法与司法实务。"
+tags = ["北大法学", "中国法", "比较法"]
+
+[[domain.sources]]
+id = "asian-journal-comparative-law"
+title = "Asian Journal of Comparative Law（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S198406126,is_paratext:false&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "journal_toc"
+tier = "primary"
+reason = "剑桥大学出版社出版的亚洲比较法核心期刊，涵盖中国商法、监管与司法实践。"
+tags = ["比较法", "商法", "亚洲法制"]
+
+[[domain.sources]]
+id = "spc-judicial-interpretations"
+title = "最高人民法院 · 司法解释"
+url = "https://www.court.gov.cn/fabu/gengduo/16.html"
+adapter = "web"
+interval_hours = 24
+kind = "standard"
+tier = "official"
+reason = "最高人民法院官方发布的最新司法解释与适用法律规定，一手权威规范。"
+tags = ["最高法", "司法解释", "权威规范"]
+
+[domain.sources.web_list]
+item_selector = "li:has(a[href^='/fabu/xiangqing/'])"
+link_selector = "a[href^='/fabu/xiangqing/']"
+title_selector = "a[href^='/fabu/xiangqing/']"
+date_selector = "i, span"
+url_path_prefix = "/fabu/xiangqing/"
+
+[[domain.sources]]
+id = "spc-authoritative-news"
+title = "最高人民法院 · 权威资讯与法答网"
+url = "https://www.court.gov.cn/zixun/gengduo/24.html"
+adapter = "web"
+interval_hours = 24
+kind = "release"
+tier = "official"
+reason = "最高人民法院最新司法动态、法答网精选答问与典型案例专题。"
+tags = ["最高法", "法答网", "司法实务"]
+
+[domain.sources.web_list]
+item_selector = "li:has(a[href^='/zixun/xiangqing/'])"
+link_selector = "a[href^='/zixun/xiangqing/']"
+title_selector = "a[href^='/zixun/xiangqing/']"
+date_selector = "i, span"
+url_path_prefix = "/zixun/xiangqing/"
+
+[[domain.sources]]
+id = "zh-chinanews-legal"
+title = "中国新闻网 · 法治频道"
+url = "https://www.chinanews.com.cn/rss/fz.xml"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+reason = "国内立法进展、典型司法判例与执法监管动态的持续 RSS 报道。"
+tags = ["法治", "判例", "中新网"]
+
+# 稀疏增强科技政策与 AI 治理（补充数据合规与网络法期刊）
+[[domain]]
+id = "tech_policy_ai"
+keywords = ["数据合规", "个人信息保护法", "算法备案", "生成式AI合规"]
+
+[[domain.sources]]
+id = "computer-law-security-review"
+title = "Computer Law & Security Review（OpenAlex 索引）"
+url = "https://api.openalex.org/works?filter=primary_location.source.id:S4394735566,is_paratext:false&sort=publication_date:desc&per-page=20"
+adapter = "openalex"
+interval_hours = 72
+kind = "journal_toc"
+tier = "primary"
+reason = "数据保护、AI 监管、网络安全与数字合规领域的国际权威法学期刊。"
+tags = ["数据合规", "AI监管", "网络法"]

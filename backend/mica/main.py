@@ -46,7 +46,7 @@ from mica.knowledge.discovery import DiscoveryService
 from mica.knowledge.gate import VerificationGate
 from mica.knowledge.inbox import InboxService
 from mica.knowledge.material_briefs import MaterialBriefStore
-from mica.knowledge.packs import PackStore
+from mica.packs.store import PackStore
 from mica.knowledge.profile import ProfileStore
 from mica.knowledge.questions import QuestionStore
 from mica.knowledge.reader import DocumentReaderService

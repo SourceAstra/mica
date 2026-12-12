@@ -32,7 +32,14 @@ from mica.knowledge.licensed_sources import Credentials, provider_for
 
 from . import budgets, model_pricing, model_reasoning, model_usage
 from . import runlog
-from .domain_policy import domain_key, policy_difference, policy_for
+from .domain_policy import (
+    DEFAULT_DOMAIN_POLICY,
+    domain_key,
+    merge_policy_dicts,
+    normalize_domain_policy as _normalize_domain_policy,
+    policy_difference,
+    policy_for,
+)
 from .cancellation import check_cancelled
 from ..platform_compat import file_lock
 from .output_language import DEFAULT as DEFAULT_OUTPUT_LANGUAGE, OPTIONS as OUTPUT_LANGUAGES, instruction as language_instruction, read_value as read_language_value, template_words
@@ -322,25 +329,6 @@ DEFAULT_POOL = {
     "models": [],
     "active_model_uid": "",
 }
-DEFAULT_DOMAIN_POLICY: dict[str, Any] = {
-    "positive_gate_mode": "broad_sources",  # "broad_sources" | "all" | "off"
-    "broad_source_patterns": [],
-    "min_relevance": 3.0,
-    "min_depth": 2,
-    "dedup_threshold": 0.78,
-    "drop_routine_signals": True,
-    "academic_engine": "auto",  # "auto" | "pubmed" | "arxiv" | "both" | "none"
-    "audit_pass_score": 8.0,
-    "audit_weights": {"accuracy": 30, "rigor": 25, "depth": 25, "clarity": 20},
-    "doc_types": [
-        {"id": "tech_doc", "label": "专业文档 / 报告", "rubric": "侧重核心依据、参数/样本口径统一、边界条件与落地可执行性。"},
-        {"id": "architecture_rfc", "label": "深度方案 / 规范 / 路径", "rubric": "侧重关键权衡取舍、风险与边界/禁忌披露、验证标准与回退机制。"},
-        {"id": "paper_review", "label": "文献 / 论文精读", "rubric": "侧重用本领域专业语言直观讲透核心机制、前置假设、样本与实验局限。"},
-        {"id": "comparison", "label": "多方案 / 路线对比", "rubric": "侧重同一任务与测量口径下正面对比、量化指标对齐、代价与适用拐点。"},
-        {"id": "wechat_article", "label": "深度长文 / 公众科普", "rubric": "侧重首段直击核心问题、结构节奏清晰、专业严谨与可读性平衡。"},
-    ],
-}
-
 DEFAULT_DOMAIN_PROMPTS = {
     "high_keywords": [],
     "exclude_keywords": [],
@@ -353,7 +341,7 @@ DEFAULT_DOMAIN_PROMPTS = {
         ),
         "digest_filter": (
             "按当前领域核心决策口径提炼严谨要点，优先抽取可核对的量化指标、条件边界、实验/临床样本或版本发布变化，"
-            "主动过滤八卦、股票行情、营销软文与非相关行业噪音。"
+            "主动过滤八卦、营销软文、无实据情绪帖与非相关行业噪音。"
         ),
         "deep_intel": (
             "围绕目标专题核心问题与待补证缺口筛选真正构成知识增量的一手证据（规范/指南/同行评审论文/官方发布/可核验实测或临床样本/反例纠偏），"
@@ -376,71 +364,6 @@ DEFAULT_DOMAIN_PROMPTS = {
 }
 
 
-def _clamp_num(raw: Any, low: float, high: float, default: float, *, as_int: bool = False) -> Any:
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        val = max(low, min(high, float(raw)))
-        return int(round(val)) if as_int else round(val, 2)
-    return int(default) if as_int else default
-
-
-def _normalize_domain_policy(raw: Any) -> dict[str, Any]:
-    src = raw if isinstance(raw, dict) else {}
-    gate_mode = str(src.get("positive_gate_mode") or DEFAULT_DOMAIN_POLICY["positive_gate_mode"]).strip()
-    if gate_mode not in ("broad_sources", "all", "off"):
-        gate_mode = "broad_sources"
-    acad = str(src.get("academic_engine") or DEFAULT_DOMAIN_POLICY["academic_engine"]).strip().lower()
-    if acad not in ("auto", "pubmed", "arxiv", "both", "none"):
-        acad = "auto"
-
-    raw_pats = src.get("broad_source_patterns")
-    if isinstance(raw_pats, str):
-        pats = [s.strip().lower()[:100] for s in re.split(r"[,，、\n]+", raw_pats) if s.strip()]
-    elif isinstance(raw_pats, list):
-        pats = [str(s).strip().lower()[:100] for s in raw_pats if str(s).strip()]
-    else:
-        pats = []
-    dedup_pats = list(dict.fromkeys(pats))[:30]
-
-    default_docs = {d["id"]: dict(d) for d in DEFAULT_DOMAIN_POLICY["doc_types"]}
-    raw_docs = src.get("doc_types")
-    merged_docs: list[dict[str, str]] = []
-    seen_ids: set[str] = set()
-    if isinstance(raw_docs, list):
-        for item in raw_docs:
-            if not isinstance(item, dict):
-                continue
-            did = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(item.get("id") or "").strip()).strip("_")[:40]
-            if not did or did in seen_ids:
-                continue
-            fallback = default_docs.get(did, {"label": did, "rubric": ""})
-            label = str(item.get("label") or fallback["label"]).strip()[:60] or fallback["label"]
-            rubric = str(item.get("rubric") or fallback["rubric"]).strip()[:400]
-            merged_docs.append({"id": did, "label": label, "rubric": rubric})
-            seen_ids.add(did)
-            if len(merged_docs) >= 12:
-                break
-    for did, dflt in default_docs.items():
-        if did not in seen_ids and not raw_docs:
-            merged_docs.append(dict(dflt))
-    if not merged_docs:
-        merged_docs = [dict(d) for d in DEFAULT_DOMAIN_POLICY["doc_types"]]
-
-    return {
-        "positive_gate_mode": gate_mode,
-        "broad_source_patterns": dedup_pats,
-        "min_relevance": _clamp_num(src.get("min_relevance"), 0.0, 5.0, 3.0),
-        "min_depth": _clamp_num(src.get("min_depth"), 1, 4, 2, as_int=True),
-        "dedup_threshold": DEFAULT_DOMAIN_POLICY["dedup_threshold"],  # 内部常量，不对外配置
-        "drop_routine_signals": (
-            src["drop_routine_signals"]
-            if isinstance(src.get("drop_routine_signals"), bool)
-            else True
-        ),
-        "academic_engine": acad,
-        "audit_pass_score": _clamp_num(src.get("audit_pass_score"), 5.0, 9.8, 8.0),
-        "audit_weights": dict(DEFAULT_DOMAIN_POLICY["audit_weights"]),  # 内部常量，不对外配置
-        "doc_types": merged_docs,
-    }
 
 
 def mask_secret_value(val: str) -> str:
@@ -2374,10 +2297,11 @@ class SettingsStore:
                     continue
                 check_cancelled()
                 est_chars = len(system) + sum(len(m.get("content", "")) for m in messages)
+                est_in = estimate_payload_tokens({"system": system, "messages": messages})
                 try:
                     self.consume_budget(
                         "model", 1, model=chosen,
-                        estimated_input_tokens=estimate_payload_tokens({"system": system, "messages": messages}),
+                        estimated_input_tokens=est_in,
                     )
                 except WorkspaceError as exc:
                     if getattr(exc, "status", 0) == 409 and index < len(candidates) - 1:
@@ -2937,9 +2861,11 @@ class SettingsStore:
             if not isinstance(value, str) or len(value) > 4000:
                 raise WorkspaceError(f"提示词 {key} 须为不超过 4000 字符的文本", 422)
             prompts[key] = value.strip() or fallback["prompts"][key]
-        policy = dict(current["policy"])
-        if isinstance(body.get("policy"), dict):
-            policy.update(body["policy"])
+        policy = (
+            merge_policy_dicts(current["policy"], body["policy"], explicit_override=True)
+            if isinstance(body.get("policy"), dict)
+            else dict(current["policy"])
+        )
         generated = body.get("generated_for_domains")
         return {
             **current,
@@ -2949,7 +2875,7 @@ class SettingsStore:
                 if isinstance(generated, list) else current["generated_for_domains"]
             ),
             "prompts": prompts,
-            "policy": _normalize_domain_policy(policy),
+            "policy": _normalize_domain_policy(policy, fallback=current["policy"]),
         }
 
     def update_domain_prompts(self, body: dict[str, Any], domain: str = "", *, db: Any | None = None) -> dict[str, Any]:
@@ -3048,6 +2974,15 @@ class SettingsStore:
             '  "policy": {\n'
             '    "academic_engine": "临床医学/生物医药填 pubmed；计算机/理工填 arxiv；医学AI交叉填 both；纯商业/法务填 none",\n'
             '    "broad_source_patterns": ["至多4个该领域偏泛的综合站点或分类标识，如 medrxiv.org 或 huggingface.co"],\n'
+            '    "evidence_rubric": {\n'
+            '      "primary_examples": "该领域最权威的一手来源与实证形态（<=120字）",\n'
+            '      "depth_scale": "该领域 1=快讯 2=观点 3=机制/条款拆解 4=一线实证/定量分析 的判别刻度（<=160字）",\n'
+            '      "pseudo_evidence": "该领域常见的伪实证、公关软文或空洞二手转述特征（<=120字）"\n'
+            '    },\n'
+            '    "empirical_hints": {\n'
+            '      "cues": ["6至12个该领域高质量实证/一手研究常见标志词（中英文结合，同时供实证放行与睡梦检索补强）"]\n'
+            '    },\n'
+            '    "term_synonyms": {"高频缩写小写": ["对应全称1", "对应全称2"]},\n'
             '    "doc_types": [\n'
             '      {"id": "tech_doc", "label": "贴合该行业的专业文档/综述名", "rubric": "针对该文体的审计侧重点"},\n'
             '      {"id": "architecture_rfc", "label": "贴合该行业的深度方案/指南路径名", "rubric": "针对该文体的审计侧重点"},\n'

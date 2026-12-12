@@ -1394,6 +1394,25 @@ class WorkspaceStore:
             raise WorkspaceError("请求标识已用于不同内容", 409)
         return row
 
+    @staticmethod
+    def _normalize_output_title(title: str) -> str:
+        return " ".join((title or "").strip().split()).casefold()
+
+    @classmethod
+    def _existing_output_titles(cls, db: sqlite3.Connection, *, exclude_id: str | None = None) -> set[str]:
+        rows = db.execute(
+            """SELECT json_extract(r.metadata, '$.title') AS title
+               FROM outputs o
+               JOIN output_revisions r ON r.output_id = o.id AND r.revision_id = o.revision_id
+               WHERE (? IS NULL OR o.id <> ?)""",
+            (exclude_id, exclude_id),
+        ).fetchall()
+        return {
+            norm
+            for row in rows
+            if (norm := cls._normalize_output_title(str(row["title"] or "")))
+        }
+
     def create_output(
         self,
         *,
@@ -1410,6 +1429,7 @@ class WorkspaceStore:
     ) -> dict[str, Any]:
         words = workspace_words(self)
         title = title.strip()
+        explicit_title = bool(title)
         source_id = source_id or None
         author_mode = (author_mode or "manual").strip()
         if author_mode not in ("manual", "ai"):
@@ -1575,6 +1595,19 @@ class WorkspaceStore:
                     and self._item(db, source_id)["revision_id"] != source_revision_id
                 ):
                     raise WorkspaceError("来源版本已变更，请重试", 409)
+                existing_titles = self._existing_output_titles(db)
+                if self._normalize_output_title(title) in existing_titles:
+                    if explicit_title:
+                        raise WorkspaceError(f"已存在同名文章「{title}」，请更换标题或直接编辑原稿", 409)
+                    base_title = title
+                    suffix = 2
+                    while self._normalize_output_title(f"{base_title} ({suffix})") in existing_titles:
+                        suffix += 1
+                    title = f"{base_title} ({suffix})"
+                    output["title"] = title
+                    if generated_body is None and body.startswith(f"# {base_title}\n"):
+                        body = f"# {title}\n" + body[len(f"# {base_title}\n"):]
+                        digest = self.write_object(body.encode("utf-8"))
                 db.execute(
                     "INSERT INTO outputs (id,revision_id,updated_at) VALUES (?,?,?)",
                     (output["id"], output["revision_id"], ts),
@@ -1617,6 +1650,8 @@ class WorkspaceStore:
             output = json.loads(self._output(db, output_id)["metadata"])
             if output["revision_id"] != revision_id:
                 raise WorkspaceError("工作产物版本已变更，请刷新后保存", 409)
+            if self._normalize_output_title(title) in self._existing_output_titles(db, exclude_id=output_id):
+                raise WorkspaceError(f"已存在同名文章「{title}」，请更换标题", 409)
             output.update(revision_id=_id(), title=title, updated_at=_now())
             if ai_draft_state is not None:
                 output["ai_draft_state"] = ai_draft_state

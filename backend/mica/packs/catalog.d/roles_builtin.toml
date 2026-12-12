@@ -1,0 +1,115 @@
+# 内置基础身份模板（数据驱动，由后端聚合下发，可由扩展包追加或覆盖）
+
+[pack]
+id = "roles-builtin"
+name = "内置基础身份模板"
+version = "1.0.0"
+license = "MIT"
+
+[[role]]
+id = "llm"
+occupation = "AI / 大模型工程师"
+short_name = "AI 工程师"
+goal = "比较长上下文和高并发条件下的推理成本与尾延迟"
+depth = "expert"
+topics = ["llm_systems", "ml_research"]
+focus = "推理吞吐与长上下文成本"
+terms = ["KV cache", "推理吞吐", "首字延迟", "continuous batching"]
+avoid_terms = ["工具盘点", "无基准跑分"]
+evidence = "measurement"
+
+[[role]]
+id = "software"
+occupation = "软件 / 平台工程师"
+short_name = "软件工程师"
+goal = "了解工程实践里被实证验证过的架构、测试和代码质量方法"
+depth = "practical"
+topics = ["software_eng", "systems_cloud"]
+focus = "工程实践的实证与取舍"
+terms = ["可靠性", "代码审查", "可观测性", "技术债"]
+avoid_terms = ["框架口水战", "无数据经验帖"]
+evidence = "any"
+
+[[role]]
+id = "perception"
+occupation = "视觉 / 语言算法研究员"
+short_name = "算法研究员"
+goal = "跟踪视觉与语言模型的新方法、评测设置和复现细节"
+depth = "expert"
+topics = ["computer_vision", "nlp"]
+focus = "视觉与语言模型的方法与评测"
+terms = ["benchmark", "ablation", "多模态", "数据集"]
+avoid_terms = ["刷榜标题党", "无代码复现"]
+evidence = "primary"
+
+[[role]]
+id = "hardware"
+occupation = "芯片与硬件架构师"
+short_name = "硬件架构师"
+goal = "评估 Chiplet 互连带宽、封装功耗与量产约束之间的取舍"
+depth = "expert"
+topics = ["chips_packaging", "network_interconnect"]
+focus = "Chiplet 与先进封装的工程取舍"
+terms = ["Chiplet", "UCIe", "HBM", "先进封装"]
+avoid_terms = ["概念炒作", "新品传闻"]
+evidence = "measurement"
+
+[[role]]
+id = "research"
+occupation = "科研学者 / 博士生"
+short_name = "科研人员"
+goal = "比较新型储能材料的实验条件、可重复性和负结果"
+depth = "expert"
+topics = ["chem_materials", "energy_storage"]
+focus = "储能材料实验与可重复性"
+terms = ["电极材料", "循环寿命", "electrolyte", "reproducibility"]
+avoid_terms = ["科普转载", "突破性新闻稿"]
+evidence = "primary"
+
+[[role]]
+id = "medicine"
+occupation = "临床医学 / 生物医药"
+short_name = "临床研究者"
+goal = "追踪临床研究的入组人群、主要终点及不良事件报告"
+depth = "expert"
+topics = ["clinical_medicine", "bio_life"]
+focus = "临床研究的终点与适用人群"
+terms = ["随机对照", "主要终点", "adverse events", "real-world evidence"]
+avoid_terms = ["保健品营销", "未经证实的疗效"]
+evidence = "primary"
+
+[[role]]
+id = "markets"
+occupation = "宏观与投研分析"
+short_name = "投研分析师"
+goal = "用可追溯的数据辨别利率预期与信用条件如何传导到实体经济"
+depth = "expert"
+topics = ["econ_macro", "investing_quant"]
+focus = "利率、信用与政策传导"
+terms = ["信用利差", "货币政策", "yield curve", "credit conditions"]
+avoid_terms = ["荐股", "无数据解读"]
+evidence = "primary"
+
+[[role]]
+id = "product"
+occupation = "产品与设计负责人"
+short_name = "产品负责人"
+goal = "找到有用户研究和上线指标支撑的复杂工作台设计案例"
+depth = "practical"
+topics = ["product_design"]
+focus = "复杂工作台的研究与交互决策"
+terms = ["可用性测试", "用户研究", "information architecture", "workflow"]
+avoid_terms = ["趋势盘点", "纯视觉案例"]
+evidence = "any"
+
+[[role]]
+id = "policy"
+occupation = "科技政策与法律"
+short_name = "政策研究者"
+goal = "跟踪 AI 治理立法、执法案例与合规义务的变化"
+depth = "practical"
+topics = ["tech_policy_ai", "law_regulation"]
+focus = "AI 治理条文与执行案例"
+terms = ["AI 治理", "监管指南", "AI Act", "enforcement"]
+avoid_terms = ["无出处评论", "标题党"]
+evidence = "primary"

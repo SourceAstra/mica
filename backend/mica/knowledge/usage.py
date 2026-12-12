@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from mica.knowledge.adapters import is_primary_source, parse_source_tier
 from mica.knowledge.discovery_papers import _ARXIV_VERSION, arxiv_id
 from mica.knowledge.discovery_preferences import learning_direction
 from mica.knowledge.discovery_lineage import material_batches
@@ -24,15 +25,6 @@ LOGGER = logging.getLogger(__name__)
 
 _TRACKING_PARAMS = frozenset({"ref", "fbclid", "gclid", "spm"})
 _VALID_VISIBILITY = ("public_source", "local_only")
-PRIMARY_ADAPTERS = frozenset({"academic_arxiv", "openalex", "pubmed_eutils", "git_releases"})
-
-
-def is_primary_source(adapter: str, tier: str = "") -> bool:
-    return adapter in PRIMARY_ADAPTERS or tier == "primary"
-
-
-def parse_source_tier(raw_cfg: Any) -> str:
-    return str(_json_dict(raw_cfg).get("tier") or "").strip() if raw_cfg else ""
 
 ACTION_WEIGHTS: dict[str, float] = {
     "cited_in_output": 1.0,

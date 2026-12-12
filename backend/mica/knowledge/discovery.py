@@ -19,12 +19,17 @@ from .cancellation import (
 from .discovery_limits import JOB_LEASE, backoff_minutes, limit_fields, stage_limits
 from .domain_policy import domain_key, policy_for
 from .discovery_excerpt import CandidateExcerpts
+from .adapters import release_noise_reason
 from .intelligence import (
-    BRIEF_READY_SQL, BRIEF_VERSION, L1_UNMATCHED_TOPIC_REASON, LEGACY_TASTE_FILTER_PATTERN,
-    SCREENING_INCOMPLETE_SQL, SCREENING_PENDING_SQL, TASTE_SUPPRESSION_REASON,
+    BRIEF_READY_SQL, BRIEF_VERSION, LEGACY_TASTE_FILTER_PATTERN,
+    SCREENING_INCOMPLETE_SQL, SCREENING_PENDING_SQL,
     IntelligenceBrief, PartialScreeningFailure, PreprocessedEntry, _fallback_cluster_key,
-    empirical_l1_admission_score, evaluate_l1_noise, evaluate_l2_gate, l1_can_reopen, preprocess_batch, release_noise_reason,
-    screening_score, screening_wave_size, select_l1_empirical_admissions,
+    preprocess_batch, screening_score, screening_wave_size,
+)
+from .screening_rules import (
+    L1_UNMATCHED_TOPIC_REASON, TASTE_SUPPRESSION_REASON,
+    empirical_l1_admission_score, evaluate_l1_noise, evaluate_l1_verdict,
+    evaluate_l2_gate, evaluate_l2_verdict, l1_can_reopen, select_l1_empirical_admissions,
 )
 from .discovery_preferences import PROFILE_EXCLUDED_REASON
 from .discovery_lineage import set_source_decision, source_decision_allows, version_of
@@ -956,21 +961,33 @@ class DiscoveryService:
         if not isinstance(previous_score, dict):
             previous_score = {}
         profile_data = profile.get("profile") or {}
+        rule_meta: dict[str, Any] = {}
         if protected:
             reason = None
         else:
-            reason, fit = evaluate_l1_noise(row, config, taste_context=taste_context, discovery_profile=profile_data)
+            verdict, fit = evaluate_l1_verdict(row, config, taste_context=taste_context, discovery_profile=profile_data)
+            reason = verdict.reason if verdict else None
+            if verdict:
+                rule_meta["l1_rule_id"] = verdict.rule_id
             if reason == L1_UNMATCHED_TOPIC_REASON and brief.get("method") == "model":
                 legacy_admission = row["decision"] == "selected" and row["profile_revision_id"] == profile.get("revision_id")
-                if previous_score.get("l1_empirical", legacy_admission) and empirical_l1_admission_score(row):
+                if previous_score.get("l1_empirical", legacy_admission) and empirical_l1_admission_score(row, policy=config.get("policy")):
                     previous_score["l1_empirical"] = True
                     reason = None
+                    rule_meta.pop("l1_rule_id", None)
             if not reason and brief.get("method") == "model":
-                reason = evaluate_l2_gate({**previous_score, **brief}, config.get("policy") or {},
-                                          confirmed_focus=bool(fit.confirmed_direction_id))
+                l2_v = evaluate_l2_verdict({**previous_score, **brief}, config.get("policy") or {},
+                                           confirmed_focus=bool(fit.confirmed_direction_id))
+                if l2_v:
+                    reason = l2_v.reason
+                    rule_meta["l2_rule_id"] = l2_v.rule_id
         decision = "filtered" if reason else "selected"
         reason = reason or (row["reason"] if row["decision"] == "selected" else "")
-        state = (_json({**previous_score, **screening_score(row, brief, profile_data, taste_context)}),
+        merged_score = {**previous_score, **screening_score(row, brief, profile_data, taste_context)}
+        merged_score.pop("l1_rule_id", None)
+        merged_score.pop("l2_rule_id", None)
+        merged_score.update(rule_meta)
+        state = (_json(merged_score),
                  profile.get("revision_id"), taste_context.get("revision"))
         if (decision, reason, *state) != (
             row["decision"], row["reason"], row["score_json"], row["profile_revision_id"], row["taste_revision"],
@@ -996,7 +1013,7 @@ class DiscoveryService:
                 return 0
             if not self._screening_preferences_current(db, profile.get("revision_id"), revision, policy_record.get("revision_id")):
                 return 0
-            rows = db.execute(f"""SELECT c.*,s.domain,s.adapter,s.config_json AS source_config_json,f.decision,f.reason,f.brief_json,f.score_json,
+            rows = db.execute(f"""SELECT c.*,s.domain,s.adapter,s.config_json AS source_config_json,s.locked AS source_locked,f.decision,f.reason,f.brief_json,f.score_json,
                        f.profile_revision_id,f.taste_revision,{BRIEF_READY_SQL} AS brief_ready
                 FROM feed_candidates c JOIN feed_sources s ON s.id=c.source_id
                 JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
@@ -1203,7 +1220,7 @@ class DiscoveryService:
                 rows = db.execute(
                     f"""WITH pending AS (
                            SELECT c.id,c.title,c.url,c.seen_at,c.excerpt,c.material_revision,
-                                  s.domain,s.adapter,s.title AS source_title,s.config_json AS source_config_json,
+                                  s.domain,s.adapter,s.title AS source_title,s.config_json AS source_config_json,s.locked AS source_locked,
                                   f.decision,f.reason,f.brief_json,f.score_json,f.profile_revision_id,f.taste_revision,
                                   {BRIEF_READY_SQL} AS brief_ready,
                                   {attempt_order} AS previous_attempt
@@ -1254,8 +1271,9 @@ class DiscoveryService:
 
             # Stage 1：先对整批候选统一执行 0-Token 漏斗（标题去重 + L1 规则），避免按小批切片反复交固定 Prompt 税
             survivors: list[Any] = []
-            pre_rejected: list[tuple[Any, str, str | None]] = []
+            pre_rejected: list[tuple[Any, str, str | None, str]] = []
             l1_blocked: list[tuple[int, Any, str]] = []
+            policies: dict[str, dict[str, Any]] = {}
             intra_batch_tokens: list[tuple[set[str], set[str]]] = []
             chunk_protected_ids: set[str] = set()
             l1_admitted_ids: set[str] = set()
@@ -1270,34 +1288,41 @@ class DiscoveryService:
                         intra_batch_tokens.append(sig)
                     survivors.append(row)
                     continue
-                cfg = policy_for(policy_record, row["domain"])
+                dom_key = str(row["domain"] or "")
+                cfg = policies.get(dom_key)
+                if cfg is None:
+                    cfg = policy_for(policy_record, row["domain"])
+                    policies[dom_key] = cfg
                 policy = cfg.get("policy") or {}
                 dedup_threshold = float(policy.get("dedup_threshold", 0.78))
                 if sig is not None and any(_is_duplicate_title(*sig, *prev, dedup_threshold) for prev in existing_selected_tokens):
-                    pre_rejected.append((row, "与近期已入选线索高度重复（送模前去重）", None))
+                    pre_rejected.append((row, "与近期已入选线索高度重复（送模前去重）", None, "l1.duplicate"))
                     continue
                 if sig is not None and any(_is_duplicate_title(*sig, *prev, dedup_threshold) for prev in intra_batch_tokens):
-                    pre_rejected.append((row, "与同批另一候选高度重复（送模前去重）", None))
+                    pre_rejected.append((row, "与同批另一候选高度重复（送模前去重）", None, "l1.duplicate"))
                     continue
-                l1_reason, _ = evaluate_l1_noise(
+                l1_verdict, _ = evaluate_l1_verdict(
                     row,
                     cfg,
                     taste_context=taste_context,
                     discovery_profile=active.get("profile"),
                 )
-                if l1_reason:
+                if l1_verdict:
+                    l1_reason = l1_verdict.reason
                     if use_model and l1_reason == L1_UNMATCHED_TOPIC_REASON:
                         l1_blocked.append((idx, row, l1_reason))
                     else:
-                        pre_rejected.append(
-                            (row, l1_reason, profile_revision if l1_reason in (PROFILE_EXCLUDED_REASON, L1_UNMATCHED_TOPIC_REASON) else None)
-                        )
+                        pre_rejected.append((
+                            row, l1_reason,
+                            profile_revision if l1_reason in (PROFILE_EXCLUDED_REASON, L1_UNMATCHED_TOPIC_REASON) else None,
+                            l1_verdict.rule_id,
+                        ))
                     continue
                 if sig is not None:
                     intra_batch_tokens.append(sig)
                 survivors.append(row)
             if l1_blocked:
-                admitted_idx = select_l1_empirical_admissions(l1_blocked, total_count=len(rows))
+                admitted_idx = select_l1_empirical_admissions(l1_blocked, total_count=len(rows), policies=policies)
                 for idx, row, l1_reason in l1_blocked:
                     if idx in admitted_idx:
                         l1_admitted_ids.add(row["id"])
@@ -1305,7 +1330,7 @@ class DiscoveryService:
                             intra_batch_tokens.append(sig)
                         survivors.append(row)
                     else:
-                        pre_rejected.append((row, l1_reason, profile_revision))
+                        pre_rejected.append((row, l1_reason, profile_revision, "l1.unmatched_topic"))
                 if l1_admitted_ids:
                     runlog.log("SCREEN", "l1_empirical", "admitted", count=len(l1_admitted_ids), total=len(rows))
 
@@ -1314,18 +1339,19 @@ class DiscoveryService:
                     pre_at = _now()
                     if not self._screening_preferences_current(db, profile_revision, taste_revision, policy_revision):
                         return {"interrupted": True}
-                    for prow, pre_reason, pre_prof_rev in pre_rejected:
+                    for prow, pre_reason, pre_prof_rev, pre_rule_id in pre_rejected:
+                        pre_score = _json({"l1_rule_id": pre_rule_id}) if pre_rule_id else None
                         changed = db.execute(
                             f"""INSERT INTO discovery_screenings
                                (candidate_id,decision,reason,model_uid,screened_at,material_revision,brief_json,score_json,cluster_key,profile_revision_id,taste_revision,policy_revision_id)
-                               SELECT c.id,'filtered',?,'',?,c.material_revision,NULL,NULL,NULL,?,?,?
+                               SELECT c.id,'filtered',?,'',?,c.material_revision,NULL,?,NULL,?,?,?
                                FROM feed_candidates c JOIN discovery_jobs j ON j.stage='screening' AND j.token=?
                                WHERE c.id=? AND c.seen_at=? AND c.material_revision=? AND j.lease_until>?
                                  AND EXISTS(SELECT 1 FROM feed_sources s WHERE s.id=c.source_id AND s.status<>'paused')
                                  {candidate_visibility_sql(db)}
                                ON CONFLICT(candidate_id) DO UPDATE SET
                                    decision='filtered',reason=excluded.reason,model_uid='',screened_at=excluded.screened_at,
-                                   material_revision=excluded.material_revision,brief_json=NULL,score_json=NULL,
+                                   material_revision=excluded.material_revision,brief_json=NULL,score_json=excluded.score_json,
                                    cluster_key=NULL,profile_revision_id=excluded.profile_revision_id,taste_revision=excluded.taste_revision,
                                    policy_revision_id=excluded.policy_revision_id
                                WHERE discovery_screenings.material_revision IS NOT excluded.material_revision
@@ -1336,7 +1362,7 @@ class DiscoveryService:
                                   OR (discovery_screenings.reason='{PROFILE_EXCLUDED_REASON}'
                                       AND discovery_screenings.profile_revision_id IS NOT excluded.profile_revision_id)""",
                             (
-                                pre_reason, pre_at, pre_prof_rev, taste_revision, policy_revision,
+                                pre_reason, pre_at, pre_score, pre_prof_rev, taste_revision, policy_revision,
                                 token, prow["id"], prow["seen_at"], prow["material_revision"], pre_at,
                             ),
                         ).rowcount
@@ -1441,6 +1467,8 @@ class DiscoveryService:
                         score = screening_score(row, brief, active.get("profile") or {}, taste_context)
                         if row["id"] in l1_admitted_ids:
                             score["l1_empirical"] = True
+                        if entry.rule_id:
+                            score["l1_rule_id" if entry.rule_id.startswith("l1.") else "l2_rule_id"] = entry.rule_id
                         score_json = _json(score)
                         cluster_key = entry.brief.cluster_key if entry.brief else None
                         changed = db.execute(
@@ -1530,7 +1558,7 @@ class DiscoveryService:
             )
             rows = db.execute(
                 f"""SELECT c.id,c.title,c.url,c.excerpt,c.material_revision,
-                           s.domain,s.adapter,s.title AS source_title,s.config_json AS source_config_json,
+                           s.domain,s.adapter,s.title AS source_title,s.config_json AS source_config_json,s.locked AS source_locked,
                            f.decision,f.reason,f.model_uid,f.brief_json,f.score_json,
                            f.profile_revision_id,f.taste_revision,{BRIEF_READY_SQL} AS brief_ready,
                            {SCREENING_INCOMPLETE_SQL} AS incomplete

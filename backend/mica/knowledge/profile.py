@@ -13,7 +13,7 @@ import uuid
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from .catalog import KINDS as CATALOG_SOURCE_KINDS, MAX_SOURCE_CANDIDATES, TIERS as CATALOG_SOURCE_TIERS
+from mica.packs.catalog import KINDS as CATALOG_SOURCE_KINDS, MAX_SOURCE_CANDIDATES, TIERS as CATALOG_SOURCE_TIERS
 from .domain_policy import domain_key
 from .discovery_preferences import MAX_DIRECTIONS, normalize_directions, public_queries
 from .licensed_sources import PROVIDERS

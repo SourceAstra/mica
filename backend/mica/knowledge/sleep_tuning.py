@@ -12,8 +12,9 @@ from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
+from mica.knowledge.adapters import get_adapter_cap
 from mica.knowledge.domain_policy import domain_key, policy_for
-from mica.knowledge.intelligence import L1_EXCLUDE_HIT_PREFIX, _match_term, evaluate_l1_noise, extract_l1_excluded_term
+from mica.knowledge.screening_rules import L1_EXCLUDE_HIT_PREFIX, _match_term, evaluate_l1_noise, extract_l1_excluded_term
 from mica.knowledge.profile import ProfileStore
 from mica.knowledge.query_codec import (
     adapter_syntax_hint,
@@ -369,7 +370,7 @@ class SleepTuningService:
     ) -> dict[str, Any]:
         rows = db.execute(
             """SELECT c.id AS candidate_id, c.source_id, c.title, c.excerpt, c.url, c.seen_at,
-                      s.domain, s.adapter, f.decision, f.reason, f.screened_at
+                      s.domain, s.adapter, f.decision, f.reason, f.score_json, f.screened_at
                FROM feed_candidates c
                JOIN feed_sources s ON s.id = c.source_id
                LEFT JOIN discovery_screenings f
@@ -434,9 +435,16 @@ class SleepTuningService:
                             l1_blocked_by_term.setdefault((dk, term_hit), []).append(sample_l1)
                         if wk not in seen_works and wk not in dup_works:
                             l1_unique_saved.add(wk)
-                    elif reason and _SILVER_NOISE_RE.search(reason) and not _SILVER_EXCLUDE_RE.search(reason):
-                        silver_by_domain.setdefault(dk, []).append(item)
-                        silver_by_source.setdefault(sid, []).append(item)
+                    else:
+                        score_meta = {}
+                        if r["score_json"]:
+                            try:
+                                score_meta = json.loads(r["score_json"]) or {}
+                            except ValueError:
+                                score_meta = {}
+                        if not score_meta.get("l1_rule_id") and reason and _SILVER_NOISE_RE.search(reason) and not _SILVER_EXCLUDE_RE.search(reason):
+                            silver_by_domain.setdefault(dk, []).append(item)
+                            silver_by_source.setdefault(sid, []).append(item)
                 elif item["decision"] == "selected":
                     st["selected"] += 1
             seen_works.add(wk)
@@ -879,11 +887,23 @@ class SleepTuningService:
     def _local_query_rewrite(self, snap: dict[str, Any], item: dict[str, Any]) -> dict[str, Any] | None:
         src, old_q, diagnosis, adapter = item["source"], item["source"]["current_query"], item["diagnosis"], item["source"]["adapter"]
         new_q, reason = "", ""
+        cap = get_adapter_cap(adapter)
         if diagnosis == "too_shallow":
-            if "benchmark" not in old_q.casefold() and "evaluation" not in old_q.casefold():
-                new_q = f"({old_q}) AND (benchmark OR evaluation)" if adapter != "tavily_search" else f"{old_q} benchmark evaluation"
-                reason = f"近 {snap['window_days']} 天该源出现多篇「太浅」反馈，补充实测/评测限定词收窄"
-        elif adapter == "tavily_search":
+            eff_pol = (policy_for(snap["policy_record"], src["domain"]).get("policy") or {})
+            raw_cues = ((eff_pol.get("empirical_hints") or {}).get("cues") or [])
+            depth_cues = [str(c).strip() for c in raw_cues if str(c).strip() and " " not in str(c).strip()][:2]
+            if not depth_cues:
+                depth_cues = ["evidence", "data"]
+            old_low = old_q.casefold()
+            missing = [c for c in depth_cues if c.casefold() not in old_low]
+            if missing:
+                if cap.query_syntax == "boolean":
+                    clause = " OR ".join(missing)
+                    new_q = f"({old_q}) AND ({clause})"
+                else:
+                    new_q = f"{old_q} {' '.join(missing)}"
+                reason = f"近 {snap['window_days']} 天该源出现多篇「太浅」反馈，补充领域实证限定词收窄"
+        elif cap.supports_negative_query:
             neg_pool = snap["neg_by_source"].get(src["id"], []) + snap["silver_by_source"].get(src["id"], [])
             pos_pool = snap["pos_by_source"].get(src["id"], [])
             counts: Counter[str] = Counter(p for doc in neg_pool for p in _extract_candidate_phrases(doc["title"]) if " " not in p)

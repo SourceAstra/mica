@@ -125,9 +125,9 @@ tags = []
 reason = "食品系统研究顶刊的一手目录"
 
 [[domain.sources]]
-id = "agfunder"
-title = "AgFunderNews 农业食品科技"
-url = "https://agfundernews.com/feed"
+id = "sciencedaily-ag"
+title = "ScienceDaily 农业与食品科学动态"
+url = "https://www.sciencedaily.com/rss/plants_animals/agriculture_and_food.xml"
 adapter = "rss"
 interval_hours = 24
 kind = "news"

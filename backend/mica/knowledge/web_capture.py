@@ -576,21 +576,31 @@ def _vet_request(cdp: _Cdp, session: str, message: dict[str, Any], checked: set[
     params = message.get("params") or {}
     request_id = params.get("requestId")
     try:
-        host = (urlsplit((params.get("request") or {}).get("url", "")).hostname or "").lower()
-        with checked_lock:
-            unseen = host and host not in checked
-        if unseen:
-            try:
-                if not _public_address(host) and not _is_fake_ip_tun(host):
-                    raise WorkspaceError("非公网地址", 422)
-            except ValueError:
-                _verify_direct_dns(host)
+        parts = urlsplit((params.get("request") or {}).get("url", ""))
+        scheme = (parts.scheme or "").lower()
+        if scheme not in ("http", "https", "data", "blob"):
+            raise WorkspaceError("不支持的协议", 422)
+        if scheme in ("http", "https"):
+            host = (parts.hostname or "").lower()
+            if not host:
+                raise WorkspaceError("缺少主机名", 422)
             with checked_lock:
-                checked.add(host)
+                unseen = host not in checked
+            if unseen:
+                try:
+                    if not _public_address(host) and not _is_fake_ip_tun(host):
+                        raise WorkspaceError("非公网地址", 422)
+                except ValueError:
+                    _verify_direct_dns(host)
+                with checked_lock:
+                    checked.add(host)
         method, verdict = "Fetch.continueRequest", {"requestId": request_id}
     except (WorkspaceError, ValueError):
         method, verdict = "Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"}
-    cdp.send(method, verdict, session=session)
+    try:
+        cdp.send(method, verdict, session=session)
+    except WorkspaceError:
+        pass
 
 
 def _probe(cdp: _Cdp, session: str, deadline: float) -> str:

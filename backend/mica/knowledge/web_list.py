@@ -119,8 +119,8 @@ def extract_web_list(
         raise WorkspaceError("栏目响应未包含可解码的 HTML", 422)
     try:
         page = BeautifulSoup(markup, "html5lib")
-    except FeatureNotFound as exc:
-        raise WorkspaceError("列表页解析依赖缺失，请更新 Mica 后端依赖", 503) from exc
+    except FeatureNotFound:
+        page = BeautifulSoup(markup, "html.parser")
     for template in page.find_all("template"):
         if not template.decomposed:
             template.decompose()

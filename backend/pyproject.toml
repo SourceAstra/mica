@@ -1,6 +1,6 @@
 [project]
 name = "mica"
-version = "0.1.9"
+version = "0.1.10"
 description = "Mica Personal Knowledge Workspace"
 requires-python = ">=3.12"
 dependencies = [
@@ -14,6 +14,7 @@ dependencies = [
   "tzdata; sys_platform == 'win32'",
   "PyMuPDF",
   "lark-oapi",
+  "cryptography",
 ]
 
 [project.scripts]
@@ -24,7 +25,10 @@ where = ["."]
 
 [tool.setuptools.package-data]
 mica = [
-  "knowledge/catalog.d/*.toml",
+  "packs/catalog.d/*.toml",
+  "packs/catalog.d/packs/*.toml",
+  "packs/*.pyd",
+  "packs/*.so",
   "knowledge/web_assets/*.js",
   "*.pyd",
   "*.so",

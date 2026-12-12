@@ -183,6 +183,9 @@ export function AboutSettings() {
           <a className="workspace-btn" href={`${projectUrl}/releases`} target="_blank" rel="noreferrer">
             GitHub Releases
           </a>
+          <a className="workspace-btn" href="#welcome">
+            查看欢迎序幕
+          </a>
         </div>
         {update?.state === "ok" && update.has_update && (
           <p className="workspace-banner" role="status">

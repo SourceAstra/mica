@@ -1,7 +1,7 @@
 import type { Persona } from "./Onboarding";
 import type { DiscoveryDirection } from "./DiscoveryProfileEditor";
 
-type RoleTemplate = {
+export type RoleTemplate = {
   id: string;
   occupation: string;
   shortName: string;

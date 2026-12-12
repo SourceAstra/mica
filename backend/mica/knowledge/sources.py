@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, quote, urljoin, urlspli
 
 import httpx
 
+from .adapters import get_adapter_cap, supplemental_adapter_names
 from .budgets import BudgetExhausted, usage as budget_usage
 from .discovery_limits import read_stage_limits
 from .discovery_preferences import is_profile_query_source, profile_query_sources, query_sources
@@ -75,7 +76,10 @@ def _next_collection(base: str, interval: int, failures: int, limits=None) -> st
 
 
 _LOCAL_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
+# 基准测试段（RFC 2544 / RFC 5180）：Clash/mihomo 类 TUN 的 fake-ip 模式会把域名解析到这两段
+# （IPv6 段仅在代理开启 ipv6 时出现；回环/RFC1918/链路本地/ULA 仍严格拦截）。
 _FAKE_IP_NET_V4 = ipaddress.ip_network("198.18.0.0/15")
+_FAKE_IP_NET_V6 = ipaddress.ip_network("2001:2::/48")
 
 
 def _public_address(value: str) -> bool:
@@ -91,11 +95,14 @@ def _public_address(value: str) -> bool:
 
 
 def _is_fake_ip_tun(value: str) -> bool:
+    if "%" in value:
+        return False
     try:
         addr = ipaddress.ip_address(value)
     except ValueError:
         return False
-    return isinstance(addr, ipaddress.IPv4Address) and addr in _FAKE_IP_NET_V4
+    net = _FAKE_IP_NET_V4 if isinstance(addr, ipaddress.IPv4Address) else _FAKE_IP_NET_V6
+    return addr in net
 
 
 def _configured_http_proxy() -> str | None:
@@ -1808,23 +1815,28 @@ class SourceStore:
                 return {**base, "status": "busy", "error": "采集并发已满"}
             setting = db.execute("SELECT value FROM workspace_settings WHERE key='search'").fetchone()
             search_enabled = self.settings is not None and source_search_enabled(json.loads(setting[0]) if setting else {})
-            row = db.execute(
-                """SELECT * FROM feed_sources WHERE status='active' AND domain=?
-                   AND (adapter IN ('academic_arxiv','openalex','pubmed_eutils') OR (adapter='tavily_search' AND ?))
-                   AND (? IS NULL OR (url=? AND json_extract(config_json,'$.profile_query')=1))
-                   AND (lease_until IS NULL OR lease_until<=?)
-                   ORDER BY CASE adapter
-                       WHEN 'tavily_search' THEN 0
-                       WHEN 'openalex' THEN 1
-                       WHEN 'pubmed_eutils' THEN 2
-                       ELSE 3 END, id LIMIT 1""",
-                (domain, search_enabled, allowed_url, allowed_url, ts),
-            ).fetchone()
+            supp_adapters = supplemental_adapter_names(include_search=search_enabled)
+            placeholders = ",".join("?" for _ in supp_adapters)
+            candidates = (
+                db.execute(
+                    f"""SELECT * FROM feed_sources WHERE status='active' AND domain=?
+                       AND adapter IN ({placeholders})
+                       AND (? IS NULL OR (url=? AND json_extract(config_json,'$.profile_query')=1))
+                       AND (lease_until IS NULL OR lease_until<=?)""",
+                    (domain, *supp_adapters, allowed_url, allowed_url, ts),
+                ).fetchall()
+                if supp_adapters else []
+            )
+            row = min(
+                candidates,
+                key=lambda r: (get_adapter_cap(r["adapter"]).supplemental_priority, r["id"]),
+                default=None,
+            )
             if row is None:
                 return {**base, "status": "unavailable", "error": "该领域没有可用的已启用搜索或学术检索来源"}
             source_id, adapter_name = row["id"], row["adapter"]
             try:
-                if adapter_name == "tavily_search":
+                if get_adapter_cap(adapter_name).uses_search_budget:
                     search_budget = budget_usage(db, ts[:10], "search")
                     if search_budget["used"] >= search_budget["cap"]:
                         raise BudgetExhausted("search", search_budget["cap"])
