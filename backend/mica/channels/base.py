@@ -49,8 +49,288 @@ from mica.knowledge.workspace import WorkspaceError
 LOGGER = logging.getLogger(__name__)
 
 
+# 纯 Python ISO/IEC 18004 二维码（Byte Mode, EC Level M, V1..V20, 最多 528 UTF-8 字节）
+# 零外部依赖，确保 Windows/macOS/Linux 未安装 qrcode 包时仍可稳定渲染可扫描的 SVG 二维码。
+_QR_VER_M: dict[int, tuple[int, int, int, int, int, int]] = {
+    1: (26, 10, 1, 16, 0, 0),
+    2: (44, 16, 1, 28, 0, 0),
+    3: (70, 26, 1, 44, 0, 0),
+    4: (100, 18, 2, 32, 0, 0),
+    5: (134, 24, 2, 43, 0, 0),
+    6: (172, 16, 4, 27, 0, 0),
+    7: (196, 18, 4, 31, 0, 0),
+    8: (242, 22, 2, 38, 2, 39),
+    9: (292, 22, 3, 36, 2, 37),
+    10: (346, 26, 4, 43, 1, 44),
+    11: (404, 30, 1, 50, 4, 51),
+    12: (466, 22, 6, 36, 2, 37),
+    13: (532, 22, 8, 37, 1, 38),
+    14: (581, 24, 4, 40, 5, 41),
+    15: (655, 24, 5, 41, 5, 42),
+    16: (733, 28, 7, 45, 3, 46),
+    17: (815, 28, 10, 46, 1, 47),
+    18: (901, 26, 9, 43, 4, 44),
+    19: (991, 26, 3, 44, 11, 45),
+    20: (1085, 26, 3, 41, 13, 42),
+}
+_QR_ALIGN: dict[int, tuple[int, ...]] = {
+    1: (), 2: (6, 18), 3: (6, 22), 4: (6, 26), 5: (6, 30),
+    6: (6, 34), 7: (6, 22, 38), 8: (6, 24, 42), 9: (6, 26, 46), 10: (6, 28, 50),
+    11: (6, 30, 54), 12: (6, 32, 58), 13: (6, 34, 62), 14: (6, 26, 46, 66), 15: (6, 26, 48, 70),
+    16: (6, 26, 50, 74), 17: (6, 30, 54, 78), 18: (6, 30, 56, 82), 19: (6, 30, 58, 86), 20: (6, 34, 62, 90),
+}
+_GF_EXP = [0] * 512
+_GF_LOG = [0] * 256
+_gf_x = 1
+for _gf_i in range(255):
+    _GF_EXP[_gf_i] = _gf_x
+    _GF_LOG[_gf_x] = _gf_i
+    _gf_x <<= 1
+    if _gf_x & 0x100:
+        _gf_x ^= 0x11D
+for _gf_i in range(255, 512):
+    _GF_EXP[_gf_i] = _GF_EXP[_gf_i - 255]
+
+
+def _gf_mul(a: int, b: int) -> int:
+    return 0 if a == 0 or b == 0 else _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+
+def _rs_encode(data: bytes, n_ec: int) -> bytes:
+    gen = [1]
+    for i in range(n_ec):
+        nxt = [0] * (len(gen) + 1)
+        a = _GF_EXP[i]
+        for j, g in enumerate(gen):
+            nxt[j] ^= g
+            nxt[j + 1] ^= _gf_mul(g, a)
+        gen = nxt
+    rem = [0] * n_ec
+    for b in data:
+        factor = b ^ rem[0]
+        rem = rem[1:] + [0]
+        if factor:
+            for j in range(n_ec):
+                rem[j] ^= _gf_mul(gen[j + 1], factor)
+    return bytes(rem)
+
+
+def _qr_bch(val: int, poly: int, bits: int) -> int:
+    d = val << bits
+    while d.bit_length() >= poly.bit_length():
+        d ^= poly << (d.bit_length() - poly.bit_length())
+    return (val << bits) | d
+
+
+def _pure_qr_matrix(content: str) -> list[list[bool]]:
+    raw = content.encode("utf-8")
+    ver = 0
+    for v, (_, _, g1b, g1d, g2b, g2d) in _QR_VER_M.items():
+        cap = g1b * g1d + g2b * g2d
+        if (4 + (8 if v < 10 else 16)) + len(raw) * 8 <= cap * 8:
+            ver = v
+            break
+    if not ver:
+        raise ValueError("二维码内容过长（超过 528 字节）")
+
+    _, n_ec, g1b, g1d, g2b, g2d = _QR_VER_M[ver]
+    data_cap = g1b * g1d + g2b * g2d
+    bits: list[int] = []
+
+    def _push(val: int, width: int) -> None:
+        for k in range(width - 1, -1, -1):
+            bits.append((val >> k) & 1)
+
+    _push(0b0100, 4)
+    _push(len(raw), 8 if ver < 10 else 16)
+    for b in raw:
+        _push(b, 8)
+    _push(0, min(4, data_cap * 8 - len(bits)))
+    while len(bits) % 8:
+        bits.append(0)
+    cw = bytearray()
+    for i in range(0, len(bits), 8):
+        byte_val = 0
+        for b in bits[i : i + 8]:
+            byte_val = (byte_val << 1) | b
+        cw.append(byte_val)
+    pad = (0xEC, 0x11)
+    pi = 0
+    while len(cw) < data_cap:
+        cw.append(pad[pi])
+        pi ^= 1
+
+    blocks: list[bytes] = []
+    ecs: list[bytes] = []
+    pos = 0
+    for cnt, dlen in ((g1b, g1d), (g2b, g2d)):
+        for _ in range(cnt):
+            blk = bytes(cw[pos : pos + dlen])
+            pos += dlen
+            blocks.append(blk)
+            ecs.append(_rs_encode(blk, n_ec))
+
+    stream: list[int] = []
+    max_d = max(len(b) for b in blocks)
+    for i in range(max_d):
+        for b in blocks:
+            if i < len(b):
+                stream.append(b[i])
+    for i in range(n_ec):
+        for e in ecs:
+            stream.append(e[i])
+
+    size = ver * 4 + 17
+    mat = [[False] * size for _ in range(size)]
+    func = [[False] * size for _ in range(size)]
+
+    def _set(r: int, c: int, val: bool) -> None:
+        mat[r][c] = val
+        func[r][c] = True
+
+    def _finder(r0: int, c0: int) -> None:
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = r0 + dr, c0 + dc
+                if 0 <= r < size and 0 <= c < size:
+                    dark = 0 <= dr <= 6 and 0 <= dc <= 6 and (
+                        dr in (0, 6) or dc in (0, 6) or (2 <= dr <= 4 and 2 <= dc <= 4)
+                    )
+                    _set(r, c, dark)
+
+    _finder(0, 0)
+    _finder(0, size - 7)
+    _finder(size - 7, 0)
+    for i in range(8, size - 8):
+        _set(6, i, i % 2 == 0)
+        _set(i, 6, i % 2 == 0)
+    for r0 in _QR_ALIGN[ver]:
+        for c0 in _QR_ALIGN[ver]:
+            if (r0 < 9 and c0 < 9) or (r0 < 9 and c0 > size - 10) or (r0 > size - 10 and c0 < 9):
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    _set(r0 + dr, c0 + dc, max(abs(dr), abs(dc)) != 1)
+    for i in range(9):
+        if i != 6:
+            func[8][i] = True
+            func[i][8] = True
+    for i in range(8):
+        func[8][size - 1 - i] = True
+        func[size - 1 - i][8] = True
+    _set(size - 8, 8, True)
+    if ver >= 7:
+        vbits = _qr_bch(ver, 0x1F25, 12)
+        for i in range(18):
+            bit = bool((vbits >> i) & 1)
+            r, c = i // 3, size - 11 + (i % 3)
+            _set(r, c, bit)
+            _set(c, r, bit)
+
+    bit_idx = 0
+    total_bits = len(stream) * 8
+    up = True
+    col = size - 1
+    while col > 0:
+        if col == 6:
+            col -= 1
+        rows = range(size - 1, -1, -1) if up else range(size)
+        for r in rows:
+            for c in (col, col - 1):
+                if not func[r][c]:
+                    if bit_idx < total_bits:
+                        mat[r][c] = bool((stream[bit_idx >> 3] >> (7 - (bit_idx & 7))) & 1)
+                        bit_idx += 1
+        up = not up
+        col -= 2
+
+    mask_fns = (
+        lambda r, c: (r + c) % 2 == 0,
+        lambda r, c: r % 2 == 0,
+        lambda r, c: c % 3 == 0,
+        lambda r, c: (r + c) % 3 == 0,
+        lambda r, c: ((r // 2) + (c // 3)) % 2 == 0,
+        lambda r, c: ((r * c) % 2 + (r * c) % 3) == 0,
+        lambda r, c: (((r * c) % 2) + ((r * c) % 3)) % 2 == 0,
+        lambda r, c: (((r + c) % 2) + ((r * c) % 3)) % 2 == 0,
+    )
+
+    def _apply_mask(m_idx: int) -> list[list[bool]]:
+        fn = mask_fns[m_idx]
+        g = [row[:] for row in mat]
+        for r in range(size):
+            for c in range(size):
+                if not func[r][c] and fn(r, c):
+                    g[r][c] = not g[r][c]
+        fmt = _qr_bch(m_idx, 0x537, 10) ^ 0x5412
+        for i in range(15):
+            bit = bool((fmt >> i) & 1)
+            if i < 6:
+                g[i][8] = bit
+            elif i < 8:
+                g[i + 1][8] = bit
+            else:
+                g[size - 15 + i][8] = bit
+            if i < 8:
+                g[8][size - 1 - i] = bit
+            elif i < 9:
+                g[8][15 - i] = bit
+            else:
+                g[8][14 - i] = bit
+        return g
+
+    def _penalty(g: list[list[bool]]) -> int:
+        pen = 0
+        for line in g + [[g[r][c] for r in range(size)] for c in range(size)]:
+            run = 1
+            for i in range(1, size):
+                if line[i] == line[i - 1]:
+                    run += 1
+                else:
+                    if run >= 5:
+                        pen += run - 2
+                    run = 1
+            if run >= 5:
+                pen += run - 2
+        for r in range(size - 1):
+            for c in range(size - 1):
+                v = g[r][c]
+                if v == g[r][c + 1] == g[r + 1][c] == g[r + 1][c + 1]:
+                    pen += 3
+        dark = sum(sum(row) for row in g)
+        return pen + abs(dark * 20 - size * size * 10) // (size * size) * 10
+
+    return min((_apply_mask(m) for m in range(8)), key=_penalty)
+
+
+def _pure_qr_svg_data_url(content: str, *, border: int = 2) -> str:
+    mat = _pure_qr_matrix(content)
+    n = len(mat)
+    vb = n + border * 2
+    cmds: list[str] = []
+    for r, row in enumerate(mat):
+        c = 0
+        while c < n:
+            if row[c]:
+                start = c
+                while c < n and row[c]:
+                    c += 1
+                cmds.append(f"M{start + border} {r + border}h{c - start}v1h-{c - start}z")
+            else:
+                c += 1
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {vb} {vb}" shape-rendering="crispEdges">'
+        f'<rect width="100%" height="100%" fill="#fff"/>'
+        f'<path fill="#000" d="{"".join(cmds)}"/>'
+        f"</svg>"
+    )
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode("ascii")).decode("ascii")
+
+
 def qr_svg_data_url(content: str) -> str:
-    """将二维码内容编码为内联 SVG Data URL；缺少 qrcode 依赖时静默回退为空串。"""
+    """将二维码内容编码为内联 SVG Data URL；优先使用 qrcode 包，缺包时自动回退内置纯 Python 编码器。"""
+    if not content:
+        return ""
     try:
         import qrcode
         import qrcode.image.svg
@@ -59,6 +339,10 @@ def qr_svg_data_url(content: str) -> str:
         buf = io.BytesIO()
         img.save(buf)
         return "data:image/svg+xml;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        pass
+    try:
+        return _pure_qr_svg_data_url(content)
     except Exception:
         return ""
 
