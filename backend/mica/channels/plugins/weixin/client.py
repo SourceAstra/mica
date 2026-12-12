@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import httpx
 
+from mica.channels.base import qr_svg_data_url as _qr_svg_data_url
 from mica.channels.protocol import QrLoginState
 from mica.knowledge.workspace import WorkspaceError
 
@@ -54,19 +55,6 @@ def _post_headers(token: str = "") -> dict[str, str]:
 def _base_info() -> dict[str, str]:
     return {"channel_version": CHANNEL_VERSION}
 
-
-def _qr_svg_data_url(content: str) -> str:
-    try:
-        import io
-        import qrcode
-        import qrcode.image.svg
-
-        img = qrcode.make(content, image_factory=qrcode.image.svg.SvgPathImage, box_size=12, border=2)
-        buf = io.BytesIO()
-        img.save(buf)
-        return "data:image/svg+xml;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-    except Exception:
-        return ""
 
 
 @dataclass

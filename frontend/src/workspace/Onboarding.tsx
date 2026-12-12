@@ -115,11 +115,11 @@ const blank: Persona = {
   output_kind: "creation_studio",
 };
 const steps = [
-  { id: "model", label: "连接模型（可选）", title: "选择如何开始", detail: "让知识主动到来，让知识创造价值。从公开订阅开始，也可以连接模型做提炼与伴读。" },
-  { id: "identity", label: "身份与关注主题", title: "你想持续了解什么？", detail: "从角色范例开始，或直接选择主题。所选主题决定下一步的来源推荐。" },
-  { id: "sources", label: "精选知识源", title: "选择要接收的来源", detail: "可先用探针预览样本。勾选来源后，在下一步确认正式试采。" },
-  { id: "receive", label: "开始接收", title: "开始接收知识更新", detail: "核对关注主题与来源。确认后，来源将先试采，通过后才能启用。" },
-  { id: "channels", label: "连接手机（可选）", title: "连接飞书或微信（可选）", detail: "把 Mica 接到手机上收早报、随手投喂文章回电脑；不需要可直接跳过。" },
+  { id: "model", label: "连接模型", title: "连接你的 AI 大脑", detail: "接入大模型开启智能提炼、伴读与手机自由对话；也可跳过，先以 0 Token 订阅公开资讯。" },
+  { id: "identity", label: "身份与主题", title: "你最想持续追踪什么？", detail: "选一个角色范例或直接勾选关注领域，Mica 将据此为你定制专属信息源。" },
+  { id: "sources", label: "精选信源", title: "挑选高质量信息源", detail: "支持探针预览内容样本，只保留真正值得每天关注的优质来源。" },
+  { id: "receive", label: "确认启用", title: "核对并启动采集", detail: "确认主题与来源清单，试采通过后即刻为你沉淀每日情报与知识库。" },
+  { id: "channels", label: "连接手机", title: "把 Mica 接到手机", detail: "支持飞书、企业微信、钉钉（推荐）与个人微信，手机扫码 10 秒接通早报、文件与 AI 对话。" },
 ] as const;
 type Step = typeof steps[number]["id"];
 const statuses: Record<string, string> = itemStatusLabels;
@@ -649,7 +649,7 @@ export function WorkspaceEntry({
 
   const currentStep = steps.findIndex(({ id }) => id === step);
   const skipped = snapshot?.skipped_sources ?? [];
-  const activatedWithSources = step !== "channels" && Boolean(snapshot?.active && (snapshot.source_startups?.length || skipped.length));
+  const activatedWithSources = step === "receive" && Boolean(snapshot?.active && (snapshot.source_startups?.length || skipped.length));
   const submitLabel: Record<Step, string> = {
     model: modelEdited || !activeModel ? "保存模型并继续" : "继续填写画像",
     identity: "查看精选知识源",
@@ -681,11 +681,22 @@ export function WorkspaceEntry({
           <p>{activatedWithSources ? "查看已确认来源的试采与启用进度。" : steps[currentStep].detail}</p>
         </div>
         <ol className="onb-steps" aria-label="配置进度">
-          {steps.map(({ id, label }, index) => (
-            <li key={id} aria-current={step === id ? "step" : undefined} data-complete={index < currentStep || undefined}>
-              <span>{index + 1}</span><strong>{label}</strong>
-            </li>
-          ))}
+          {steps.map(({ id, label }, index) => {
+            const canJumpBack = index < currentStep && !busy && !suggestBusy;
+            return (
+              <li key={id} aria-current={step === id ? "step" : undefined} data-complete={index < currentStep || undefined}>
+                {canJumpBack ? (
+                  <button type="button" className="onb-step-btn" onClick={() => goToStep(id)} title={`返回第 ${index + 1} 步：${label}`}>
+                    <span>{index + 1}</span><strong>{label}</strong>
+                  </button>
+                ) : (
+                  <>
+                    <span>{index + 1}</span><strong>{label}</strong>
+                  </>
+                )}
+              </li>
+            );
+          })}
         </ol>
         <section className="onb-card" aria-busy={busy || suggestBusy}>
           {error && (
@@ -721,7 +732,7 @@ export function WorkspaceEntry({
               onConnectMobile={firstSetupFlow ? () => goToStep("channels") : undefined}
               onDiscover={openCollected} />
           ) : step === "channels" ? (
-            <OnboardingChannels onEnterWorkspace={openCollected} />
+            <OnboardingChannels onBack={() => goToStep("receive")} onEnterWorkspace={openCollected} />
           ) : !snapshot ? (
             <div className="onb-loading" role="status">
               {busy ? "正在读取本机配置…" : "尚未读取到配置，请重新载入。"}

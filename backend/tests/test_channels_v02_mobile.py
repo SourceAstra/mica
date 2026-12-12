@@ -438,8 +438,7 @@ class MobileV02Tests(unittest.TestCase):
     # 4. 纯文本 0-Token 直收与撤销边界保护
     # ------------------------------------------------------------------
     def test_plain_text_0token_capture_when_llm_disabled_and_undo_guard(self) -> None:
-        cfg = self.hub.store.get_public_config(FEISHU_MANIFEST)
-        self.assertFalse(cfg["enable_builtin_llm"])
+        cfg = {**self.hub.store.get_public_config(FEISHU_MANIFEST), "enable_builtin_llm": False}
         msg = InboundMessage(
             channel_id="feishu", event_id="e-plain", peer_id=PEER, chat_type="dm",
             message_id="om_plain", text="群里提到 448G SerDes 封装损耗在 40dB 附近是个硬墙",
@@ -464,10 +463,12 @@ class MobileV02Tests(unittest.TestCase):
     # 5. 统一内置大模型开关矩阵 + 伴读报告单路径
     # ------------------------------------------------------------------
     def test_enable_builtin_llm_gate_matrix(self) -> None:
-        # Case A: 开关 False + 有模型 -> False
+        # Case A0: 默认配置（无需用户开关）+ 有模型 -> True
         self.settings.get_model_pool = lambda: {"models": [{"protocol": "openai", "api_key_configured": True}]}
-        cfg_off = self.hub.store.get_public_config(FEISHU_MANIFEST)
-        self.assertFalse(self.hub.engine._llm_enabled(cfg_off))
+        cfg_default = self.hub.store.get_public_config(FEISHU_MANIFEST)
+        self.assertTrue(self.hub.engine._llm_enabled(cfg_default))
+        # Case A: 显式 False + 有模型 -> False
+        self.assertFalse(self.hub.engine._llm_enabled({**cfg_default, "enable_builtin_llm": False}))
 
         # Case B: 开关 True + 模型池无可用模型 -> 仍为 False
         self.hub.store.save_config_raw("feishu", {"enabled": True, "enable_builtin_llm": True, "allowed_peers": [PEER]})

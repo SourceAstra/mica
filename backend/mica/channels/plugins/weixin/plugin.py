@@ -6,23 +6,16 @@ import logging
 import threading
 from typing import Any
 
-from mica.channels.plugins.weixin import renderer
+from mica.channels.base import BaseChannelPlugin
+from mica.channels.cards import markdown_to_plain_text
 from mica.channels.plugins.weixin.client import FIXED_BASE_URL, ILinkClient
 from mica.channels.protocol import (
     COMMON_PUSH_DEFAULTS,
     COMMON_PUSH_SCHEMA,
-    BriefingHeaderView,
     ChannelCapabilities,
     ChannelManifest,
-    ChannelRuntime,
-    FeedNavView,
     FieldSpec,
-    HelpView,
-    InboundMessage,
-    InboxItemView,
     QrLoginState,
-    ReadingReportView,
-    SignalCardView,
 )
 from mica.knowledge.workspace import WorkspaceError
 
@@ -96,13 +89,13 @@ def _extract_ilink_text(msg: dict[str, Any]) -> tuple[str, str]:
     return ("media" if has_non_text else "text"), ""
 
 
-class WeixinPlugin:
+class WeixinPlugin(BaseChannelPlugin):
     manifest = WEIXIN_MANIFEST
+    card_format = "plain"
 
     def __init__(self) -> None:
-        self._runtime: ChannelRuntime | None = None
+        super().__init__()
         self._client = ILinkClient()
-        self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._running = False
@@ -110,22 +103,12 @@ class WeixinPlugin:
         self._last_error = ""
         self._typing_tickets: dict[str, str] = {}
 
-    def bind(self, runtime: ChannelRuntime) -> None:
-        self._runtime = runtime
-
-    def _rt(self) -> ChannelRuntime:
-        if self._runtime is None:
-            raise RuntimeError("WeixinPlugin 尚未绑定 ChannelRuntime")
-        return self._runtime
-
     def validate_config(self, config: dict[str, Any], secrets: dict[str, str]) -> None:
         if config.get("enabled"):
             token = str(secrets.get("bot_token") or "").strip()
             if not token:
                 raise WorkspaceError("请先点击「扫码连接微信」完成授权，取得 Bot Token 后再启用。", 422)
-            peers = config.get("allowed_peers") or []
-            if not peers:
-                raise WorkspaceError("私聊安全模式下，至少须配置 1 个允许访问的微信用户 ID。", 422)
+            self._validate_enabled_peers(config, "微信用户 ID")
 
     def _creds(self) -> tuple[str, str, dict[str, Any]]:
         rt = self._rt()
@@ -140,21 +123,18 @@ class WeixinPlugin:
     def poll_qr_login(self, qr_id: str) -> QrLoginState:
         state, creds = self._client.poll_qr_status(qr_id)
         if state.status == "confirmed" and creds:
-            rt = self._rt()
-            rt.save_secret(self.manifest.id, "bot_token", creds["bot_token"])
-            cur = rt.get_config(self.manifest.id)
-            peers = list(cur.get("allowed_peers") or [])
-            uid = creds.get("user_id") or ""
-            if uid and uid not in peers:
-                peers.append(uid)
-            next_cfg = {
-                **cur,
-                "enabled": True,
-                "bot_id": creds.get("bot_id") or cur.get("bot_id", ""),
-                "base_url": creds.get("base_url") or FIXED_BASE_URL,
-                "allowed_peers": peers,
-            }
-            rt.save_config_raw(self.manifest.id, next_cfg)
+            cur = self._rt().get_config(self.manifest.id)
+            self._save_bootstrapped_credentials(
+                secret_field="bot_token",
+                secret_value=creds["bot_token"],
+                config_patch={
+                    "enabled": True,
+                    "bot_id": creds.get("bot_id") or cur.get("bot_id", ""),
+                    "base_url": creds.get("base_url") or FIXED_BASE_URL,
+                },
+                peer_id=creds.get("user_id") or "",
+                auto_bind_ttl=0.0,
+            )
         return state
 
     def start(self) -> None:
@@ -186,17 +166,18 @@ class WeixinPlugin:
             self._thread = None
             self._running = False
             self._connected = False
+        self._close_http()
 
     def status(self) -> dict[str, Any]:
         base_url, token, cfg = self._creds()
-        return {
-            "configured": bool(token),
-            "bot_id": str(cfg.get("bot_id") or ""),
-            "base_url": base_url,
-            "running": bool(self._running),
-            "connected": bool(self._connected),
-            "last_error": self._last_error,
-        }
+        return self._build_status(
+            configured=bool(token),
+            running=self._running,
+            connected=self._connected,
+            last_error=self._last_error,
+            bot_id=str(cfg.get("bot_id") or ""),
+            base_url=base_url,
+        )
 
     def _run_loop(self) -> None:
         rt = self._rt()
@@ -264,20 +245,15 @@ class WeixinPlugin:
                 chat_type = "group" if group_id else "dm"
                 msg_id = str(msg.get("message_id") or msg.get("seq") or "")
                 msg_type, text = _extract_ilink_text(msg)
-                if msg_type == "text" and not text:
-                    continue
-                rt.on_message(
-                    InboundMessage(
-                        channel_id=self.manifest.id,
-                        event_id=msg_id,
-                        peer_id=peer_id,
-                        chat_type=chat_type,
-                        message_id=msg_id,
-                        msg_type=msg_type,
-                        text=text,
-                        context_token=str(msg.get("context_token") or ""),
-                        raw=msg,
-                    )
+                self._emit_inbound(
+                    event_id=msg_id,
+                    peer_id=peer_id,
+                    chat_type=chat_type,
+                    message_id=msg_id,
+                    msg_type=msg_type,
+                    text=text,
+                    context_token=str(msg.get("context_token") or ""),
+                    raw=msg,
                 )
 
         with self._lock:
@@ -285,7 +261,7 @@ class WeixinPlugin:
             self._connected = False
         rt.set_connection_state(self.manifest.id, connected=False)
 
-    # ---------- 出站渲染与发送 ----------
+    # ---------- 出站发送（7 类视图渲染由 BaseChannelPlugin 统一提供） ----------
 
     def send_typing(self, peer_id: str, *, typing: bool = True) -> None:
         base_url, token, _ = self._creds()
@@ -319,7 +295,7 @@ class WeixinPlugin:
         if not token:
             raise WorkspaceError("个人微信尚未授权，请先扫码连接微信。", 409)
         ctx_tok = str(self._rt().get_peer_state(self.manifest.id, peer_id).get("context_token") or "")
-        plain = renderer.markdown_to_plain_text(text)
+        plain = markdown_to_plain_text(text)
         return self._client.send_text(
             base_url=base_url,
             token=token,
@@ -327,24 +303,6 @@ class WeixinPlugin:
             text=plain,
             context_token=ctx_tok,
         )
-
-    def render_and_send_briefing(self, peer_id: str, view: BriefingHeaderView, *, reply_to: str = "") -> str:
-        return self.send_text(peer_id, renderer.render_briefing_header(view), reply_to=reply_to)
-
-    def render_and_send_signal(self, peer_id: str, view: SignalCardView, *, reply_to: str = "") -> str:
-        return self.send_text(peer_id, renderer.render_signal(view), reply_to=reply_to)
-
-    def render_and_send_nav(self, peer_id: str, view: FeedNavView, *, reply_to: str = "") -> str:
-        return self.send_text(peer_id, renderer.render_feed_nav(view), reply_to=reply_to)
-
-    def render_and_send_report(self, peer_id: str, view: ReadingReportView, *, reply_to: str = "") -> str:
-        return self.send_text(peer_id, renderer.render_reading_report(view), reply_to=reply_to)
-
-    def render_and_send_inbox(self, peer_id: str, view: InboxItemView, *, reply_to: str = "") -> str:
-        return self.send_text(peer_id, renderer.render_inbox(view), reply_to=reply_to)
-
-    def render_and_send_help(self, peer_id: str, view: HelpView, *, reply_to: str = "") -> str:
-        return self.send_text(peer_id, renderer.render_help(view), reply_to=reply_to)
 
 
 def create_plugin() -> WeixinPlugin:

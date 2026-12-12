@@ -13,6 +13,8 @@ LOGGER = logging.getLogger(__name__)
 _BUILTIN_PLUGIN_PATHS = (
     ("feishu", "mica.channels.plugins.feishu:create_plugin"),
     ("weixin", "mica.channels.plugins.weixin:create_plugin"),
+    ("wecom", "mica.channels.plugins.wecom:create_plugin"),
+    ("dingtalk", "mica.channels.plugins.dingtalk:create_plugin"),
 )
 
 

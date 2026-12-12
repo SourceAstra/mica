@@ -47,6 +47,7 @@ type ChannelStatus = {
   last_event_at: string;
   last_error: string;
   last_rejected: { peer_id: string; chat_type: string; at: string } | null;
+  auto_bind_pending?: boolean;
 };
 
 type ChannelDetail = {
@@ -66,13 +67,32 @@ type QrLoginState = {
   channel?: ChannelDetail;
 };
 
+const PUSH_DESCRIPTIONS: Record<string, string> = {
+  push_daily_briefing: "按设定时刻汇总今日重点动态与高价值信号",
+  push_t0_signals: "发现突发高优先级信号时第一时间推送提醒",
+  push_inbox_digest: "提醒你在手机端发来的链接或文件待处理",
+  push_weekly_review: "每周自动生成领域趋势回顾与重点复盘",
+};
+
+const RECOMMENDED_CHANNELS = new Set(["feishu", "wecom", "dingtalk"]);
+const CHANNEL_ORDER: Record<string, number> = { feishu: 0, wecom: 1, dingtalk: 2, weixin: 3 };
+
+function shortChannelName(manifest: ChannelManifest): string {
+  return manifest.name.replace(/（[^）]*）|\([^)]*\)/g, "").trim() || manifest.name;
+}
+
 function channelPill(status: ChannelStatus): {
   tone: "ok" | "warn" | "danger" | "neutral";
   dotClass: string;
   label: string;
 } {
-  if (!status.enabled) return { tone: "neutral", dotClass: "", label: "未启用" };
-  if (status.connected) return { tone: "ok", dotClass: "is-ok", label: "在线" };
+  if (!status.enabled) return { tone: "neutral", dotClass: "", label: "未连接" };
+  if (status.connected) {
+    if (status.auto_bind_pending && status.allowed_peers.length === 0) {
+      return { tone: "warn", dotClass: "is-warn", label: "待发私聊绑定" };
+    }
+    return { tone: "ok", dotClass: "is-ok", label: "在线" };
+  }
   if (status.last_error) return { tone: "danger", dotClass: "is-danger", label: "异常" };
   if (status.running) return { tone: "warn", dotClass: "is-warn", label: "连接中" };
   return { tone: "warn", dotClass: "is-warn", label: "未启动" };
@@ -97,10 +117,13 @@ function toDraft(manifest: ChannelManifest, config: Record<string, unknown>): Re
   return draft;
 }
 
-function buildCapabilityBadges(cap: ChannelCapabilities): string[] {
-  const tags: string[] = [cap.interactive_cards ? "交互卡片" : "编号指令 [1]..[N]"];
+function buildCapabilityBadges(cid: string, cap: ChannelCapabilities): string[] {
+  const tags: string[] = [
+    cap.interactive_cards ? "交互卡片" : cid === "dingtalk" ? "Markdown 简报" : "纯文本编号指令",
+  ];
+  if (RECOMMENDED_CHANNELS.has(cid)) tags.push("文件/PDF 收发");
   if (cap.reply_quote) tags.push("引用追问");
-  if (cap.qr_login) tags.push("扫码授权");
+  if (cap.qr_login) tags.push("一键扫码");
   if (cap.typing_indicator) tags.push("输入态提示");
   return tags;
 }
@@ -109,29 +132,55 @@ function ChannelPanel({
   detail,
   onUpdated,
   onRefreshAll,
+  compact = false,
 }: {
   detail: ChannelDetail;
   onUpdated: (next: ChannelDetail) => void;
   onRefreshAll: () => void;
+  compact?: boolean;
 }) {
   const { manifest, config, status } = detail;
   const cid = manifest.id;
+  const shortName = shortChannelName(manifest);
   const [draft, setDraft] = useState<Record<string, unknown>>(() => toDraft(manifest, config));
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [qrState, setQrState] = useState<QrLoginState | null>(null);
-  const pollActiveRef = useRef(false);
+  const [advancedOpen, setAdvancedOpen] = useState(() => Boolean(status.last_error));
+  const pollTokenRef = useRef(0);
+  const configKey = JSON.stringify(config);
 
   useEffect(() => {
     setDraft(toDraft(manifest, config));
-  }, [manifest, config]);
+    // 仅在 config 实际内容变更时同步草稿，避免 3 秒状态轮询覆盖用户正在输入的凭证
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [manifest.id, configKey]);
 
   useEffect(() => {
     return () => {
-      pollActiveRef.current = false;
+      pollTokenRef.current += 1;
     };
   }, []);
+
+  const awaitingAutoBind = Boolean(status.auto_bind_pending) && status.allowed_peers.length === 0;
+  const shouldAutoRefresh = (status.running && !status.connected) || awaitingAutoBind;
+
+  useEffect(() => {
+    if (!shouldAutoRefresh) return;
+    let alive = true;
+    const timer = window.setInterval(() => {
+      void api<ChannelDetail>(`/channels/${cid}`)
+        .then((next) => {
+          if (alive) onUpdated(next);
+        })
+        .catch(() => undefined);
+    }, 3000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [cid, shouldAutoRefresh, onUpdated]);
 
   async function saveConfig(e: FormEvent) {
     e.preventDefault();
@@ -142,14 +191,21 @@ function ChannelPanel({
       const payload: Record<string, unknown> = {};
       for (const field of manifest.config_schema) {
         if (field.field_type === "readonly") continue;
-        const val = draft[field.name];
+        const raw = draft[field.name];
         if (field.field_type === "secret") {
-          const s = typeof val === "string" ? val.trim() : "";
+          const s = String(raw ?? "").trim();
           if (s) payload[field.name] = s;
+        } else if (field.field_type === "list") {
+          payload[field.name] = String(raw ?? "")
+            .split(/[\s,，;；\n]+/)
+            .map((v) => v.trim())
+            .filter(Boolean);
         } else if (field.field_type === "integer") {
-          payload[field.name] = Number(val);
+          payload[field.name] = Number(raw ?? field.default ?? 0);
+        } else if (field.field_type === "boolean") {
+          payload[field.name] = Boolean(raw);
         } else {
-          payload[field.name] = val;
+          payload[field.name] = String(raw ?? "").trim();
         }
       }
       const next = await api<ChannelDetail>(`/channels/${cid}`, {
@@ -157,28 +213,25 @@ function ChannelPanel({
         body: JSON.stringify(payload),
       });
       onUpdated(next);
-      setNotice(`${manifest.name}配置已保存并应用。`);
+      setNotice("配置已保存并应用。");
     } catch (err) {
       setError(message(err));
+      setAdvancedOpen(true);
     } finally {
       setBusy(false);
     }
   }
 
-  async function runAction(kind: "test" | "push-today") {
+  async function runAction(path: "test" | "push-today") {
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      const res = await api<{ peer_id: string; message_id?: string; limit?: number }>(`/channels/${cid}/${kind}`, {
+      const res = await api<{ message?: string; delivered?: number }>(`/channels/${cid}/${path}`, {
         method: "POST",
         body: JSON.stringify({}),
       });
-      setNotice(
-        kind === "test"
-          ? `测试消息已发送至 ${res.peer_id}。`
-          : `已向 ${res.peer_id} 推送今日简报（上限 ${res.limit ?? 5} 条）。`,
-      );
+      setNotice(res.message || (path === "test" ? "已发送测试消息。" : `已推送 ${res.delivered ?? 0} 条。`));
     } catch (err) {
       setError(message(err));
     } finally {
@@ -196,7 +249,7 @@ function ChannelPanel({
         body: JSON.stringify({ peer_id: peerId }),
       });
       onUpdated(next);
-      setNotice(`已将 ${peerId} 加入私聊白名单。`);
+      setNotice(`已将 ${peerId} 加入白名单。`);
     } catch (err) {
       setError(message(err));
     } finally {
@@ -205,45 +258,47 @@ function ChannelPanel({
   }
 
   async function startQrLogin() {
-    pollActiveRef.current = false;
+    setBusy(true);
     setError("");
     setNotice("");
-    setBusy(true);
+    const token = ++pollTokenRef.current;
     try {
-      const init = await api<QrLoginState>(`/channels/${cid}/auth/qr`, {
+      const state = await api<QrLoginState>(`/channels/${cid}/auth/qr`, {
         method: "POST",
         body: JSON.stringify({}),
       });
-      setQrState(init);
-      pollActiveRef.current = true;
-      void pollLoop(init.qr_id);
+      if (pollTokenRef.current !== token) return;
+      setQrState(state);
+      if (state.qr_id && state.status !== "confirmed") {
+        void pollQr(state.qr_id, token);
+      }
     } catch (err) {
-      setError(message(err));
+      if (pollTokenRef.current === token) setError(message(err));
     } finally {
       setBusy(false);
     }
   }
 
-  async function pollLoop(qrId: string) {
-    while (pollActiveRef.current) {
+  async function pollQr(qrId: string, token: number) {
+    while (pollTokenRef.current === token) {
       try {
         const res = await api<QrLoginState>(`/channels/${cid}/auth/qr/status?qr_id=${encodeURIComponent(qrId)}`);
-        if (!pollActiveRef.current) break;
+        if (pollTokenRef.current !== token) break;
         setQrState(res);
         if (res.status === "confirmed") {
-          pollActiveRef.current = false;
+          pollTokenRef.current += 1;
           if (res.channel) onUpdated(res.channel);
           setNotice(res.message || "扫码授权成功。");
           break;
         }
         if (res.status === "expired" || res.status === "error") {
-          pollActiveRef.current = false;
+          pollTokenRef.current += 1;
           break;
         }
       } catch (err) {
-        if (!pollActiveRef.current) break;
+        if (pollTokenRef.current !== token) break;
         setError(message(err));
-        pollActiveRef.current = false;
+        pollTokenRef.current += 1;
         break;
       }
       await new Promise((r) => setTimeout(r, 800));
@@ -257,25 +312,32 @@ function ChannelPanel({
   const pushBoolFields = manifest.config_schema.filter(
     (f) => f.field_type === "boolean" && f.name.startsWith("push_"),
   );
-  const inputFields = manifest.config_schema.filter((f) => f.field_type !== "boolean");
+  const limitField = manifest.config_schema.find((f) => f.name === "briefing_card_limit");
+  const credentialFields = manifest.config_schema.filter(
+    (f) => f.field_type !== "boolean" && f.name !== "briefing_card_limit",
+  );
+  const qrActive = Boolean(qrState && qrState.status !== "confirmed");
   const qrInProgress = qrState?.status === "wait" || qrState?.status === "scaned";
+  const peerCount = status.allowed_peers.length;
 
   return (
-    <form className="settings-panel workspace-form" onSubmit={saveConfig}>
-      <div className="settings-block-heading">
+    <form className="settings-panel workspace-form channel-panel-shell" onSubmit={saveConfig}>
+      <div className="channel-header-row">
         <div>
-          <h2>{manifest.name}</h2>
+          <div className="channel-header-title">
+            <h2>{shortName}</h2>
+            {RECOMMENDED_CHANNELS.has(cid) && <span className="channel-rec-badge">推荐</span>}
+            <StatusPill tone={pill.tone}>{pill.label}</StatusPill>
+          </div>
           <p className="workspace-note">{manifest.description}</p>
         </div>
-        <StatusPill tone={pill.tone}>{pill.label}</StatusPill>
-      </div>
-
-      <div className="channel-caps">
-        {buildCapabilityBadges(manifest.capabilities).map((tag) => (
-          <span key={tag} className="channel-cap-tag">
-            {tag}
-          </span>
-        ))}
+        <div className="channel-caps">
+          {buildCapabilityBadges(cid, manifest.capabilities).map((tag) => (
+            <span key={tag} className="channel-cap-tag">
+              {tag}
+            </span>
+          ))}
+        </div>
       </div>
 
       {error && (
@@ -289,177 +351,318 @@ function ChannelPanel({
         </p>
       )}
 
-      {manifest.capabilities.qr_login && (
-        <div className="channel-qr-box">
-          {qrState && qrState.status !== "confirmed" && qrState.qr_data_url && (
-            <img src={qrState.qr_data_url} alt={`${manifest.name} 授权二维码`} className="channel-qr-img" />
-          )}
-          <div className="channel-qr-body">
-            <p>
-              {qrState && qrState.status !== "confirmed"
-                ? qrState.message
-                : status.configured
-                  ? "已完成微信扫码绑定；若登录态过期可在此重新扫码授权。"
-                  : "首次接入无需手动配置密钥，点击右侧按钮后使用手机微信扫码确认即可。"}
-            </p>
+      {/* 首屏连接焦点卡：未配置时引导扫码；已配置时把高频操作放到最前面 */}
+      <div className={`channel-hero${status.configured ? "" : " is-unconfigured"}`}>
+        {status.configured ? (
+          <div className="channel-hero-top">
+            <div className="channel-hero-summary">
+              <strong>
+                {status.connected
+                  ? `${shortName}已在线，可直接收发简报、文件与 AI 对话`
+                  : status.enabled
+                    ? `${shortName}正在建立长连接…`
+                    : `${shortName}凭证已保存（当前未启用）`}
+              </strong>
+              <span>
+                {peerCount > 0
+                  ? `已绑定 ${peerCount} 位私聊白名单用户 · ${status.dm_only ? "仅限私聊（安全模式）" : "允许群聊"}`
+                  : "尚未绑定私聊账号，发一条私聊给机器人即可自动绑定"}
+              </span>
+            </div>
             <div className="workspace-actions">
-              <button type="button" className="workspace-primary" disabled={busy} onClick={() => void startQrLogin()}>
-                {qrInProgress ? "重新生成二维码" : status.configured ? "重新扫码授权" : "扫码连接（生成二维码）"}
+              <button
+                type="button"
+                className="workspace-primary"
+                disabled={busy || awaitingAutoBind}
+                title={awaitingAutoBind ? `请先在手机${shortName}给机器人发一句「你好」自动绑定` : undefined}
+                onClick={() => void runAction("test")}
+              >
+                发送测试消息
               </button>
-              {qrState && qrState.status !== "confirmed" && qrState.status !== "expired" && (
+              <button type="button" className="workspace-btn" disabled={busy || awaitingAutoBind} onClick={() => void runAction("push-today")}>
+                立即推送今日简报
+              </button>
+              <button type="button" className="workspace-btn" disabled={busy} onClick={onRefreshAll}>
+                刷新状态
+              </button>
+              {manifest.capabilities.qr_login && (
+                <button
+                  type="button"
+                  className="channel-link-btn"
+                  disabled={busy}
+                  title="重新扫码可重新绑定或切换机器人"
+                  onClick={() => void startQrLogin()}
+                >
+                  {qrInProgress ? "重新生成二维码" : "重新扫码"}
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="channel-hero-top">
+              <div className="channel-hero-summary">
+                <strong>用手机{shortName}扫一下，10 秒接通私人智库</strong>
+                <span>无需手动进开发者后台配回调，支持在手机里收简报、传文件、随时与 AI 对话。</span>
+              </div>
+              <div className="workspace-actions">
+                {manifest.capabilities.qr_login && (
+                  <button type="button" className="workspace-primary" disabled={busy} onClick={() => void startQrLogin()}>
+                    {qrInProgress ? "重新生成二维码" : `扫码连接${shortName}`}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="channel-link-btn"
+                  onClick={() => setAdvancedOpen((prev) => !prev)}
+                >
+                  {advancedOpen ? "收起手动凭证" : "已有凭证？手动填写"}
+                </button>
+              </div>
+            </div>
+            {manifest.capabilities.qr_login && (
+            <div className="channel-steps" aria-label="接入步骤">
+              <span className="channel-step">
+                <span className="channel-step-num">1</span>
+                点击「扫码连接{shortName}」
+              </span>
+              <span>→</span>
+              <span className="channel-step">
+                <span className="channel-step-num">2</span>
+                {cid === "weixin" ? "手机微信扫码确认授权" : `手机${shortName}扫码新建或选用已有机器人`}
+              </span>
+              <span>→</span>
+              <span className="channel-step">
+                <span className="channel-step-num">3</span>
+                {cid === "weixin" ? "自动上线开始对话" : "给机器人发句「你好」自动绑定本人账号"}
+              </span>
+            </div>
+            )}
+          </>
+        )}
+
+        {qrActive && qrState && (
+          <div className="channel-qr-stage">
+            {qrState.qr_data_url && (
+              <img src={qrState.qr_data_url} alt={`${shortName} 授权二维码`} className="channel-qr-img" />
+            )}
+            <div className="channel-qr-body">
+              <p>{qrState.message}</p>
+              <div className="workspace-actions">
+                <button type="button" className="workspace-btn" disabled={busy} onClick={() => void startQrLogin()}>
+                  刷新二维码
+                </button>
                 <button
                   type="button"
                   className="workspace-btn"
                   onClick={() => {
-                    pollActiveRef.current = false;
+                    pollTokenRef.current += 1;
                     setQrState(null);
                   }}
                 >
                   收起二维码
                 </button>
+              </div>
+              {qrState.qr_url && (
+                <div className="channel-qr-url">
+                  <details>
+                    <summary>查看原始授权链接</summary>
+                    <code>{qrState.qr_url}</code>
+                  </details>
+                </div>
               )}
             </div>
-            {qrState && qrState.status !== "confirmed" && qrState.qr_url && (
-              <div className="channel-qr-url">
-                <details>
-                  <summary>查看原始授权链接</summary>
-                  <code>{qrState.qr_url}</code>
-                </details>
-              </div>
+          </div>
+        )}
+
+        {awaitingAutoBind && (
+          <div className="channel-notice">
+            最后一步：请在手机{shortName}给机器人发一句「你好」，系统会自动绑定你的 {manifest.peer_label}，绑定完成后即可正常收发。
+          </div>
+        )}
+
+        {status.last_error && <small className="workspace-note">最近连接状态：{status.last_error}</small>}
+
+        {status.last_rejected && (
+          <div className="channel-rejected">
+            <small>
+              最近拦截：{manifest.peer_label}={status.last_rejected.peer_id || "-"}（{status.last_rejected.chat_type} ·{" "}
+              {status.last_rejected.at}）
+            </small>
+            {status.last_rejected.peer_id && (
+              <button
+                type="button"
+                className="workspace-btn"
+                disabled={busy}
+                onClick={() => void allowRejected(status.last_rejected!.peer_id)}
+              >
+                一键加入白名单
+              </button>
             )}
           </div>
-        </div>
-      )}
-
-      <div className="settings-fields">
-        {inputFields.map((field) => {
-          if (field.field_type === "readonly") {
-            const cur = String(draft[field.name] ?? "");
-            return (
-              <label key={field.name}>
-                {field.label}
-                <input value={cur || "（未获取）"} readOnly disabled />
-              </label>
-            );
-          }
-          if (field.field_type === "secret") {
-            const configured = Boolean(config[`${field.name}_configured`]);
-            return (
-              <label key={field.name}>
-                {field.label}（{configured ? "已配置，留空保持不变" : "未配置"}）
-                <input
-                  type="password"
-                  value={String(draft[field.name] ?? "")}
-                  onChange={(e) => setDraft({ ...draft, [field.name]: e.target.value })}
-                  placeholder={configured ? "••••••••（留空不改）" : field.placeholder}
-                />
-              </label>
-            );
-          }
-          if (field.field_type === "integer") {
-            return (
-              <label key={field.name}>
-                {field.label}
-                <input
-                  type="number"
-                  min={field.min_value ?? undefined}
-                  max={field.max_value ?? undefined}
-                  value={Number(draft[field.name] ?? field.default ?? 0)}
-                  onChange={(e) => setDraft({ ...draft, [field.name]: Number(e.target.value) })}
-                />
-              </label>
-            );
-          }
-          const isList = field.field_type === "list";
-          return (
-            <label key={field.name} className={isList ? "channel-field-wide" : undefined}>
-              {field.label}
-              <input
-                value={String(draft[field.name] ?? "")}
-                onChange={(e) => setDraft({ ...draft, [field.name]: e.target.value })}
-                placeholder={field.placeholder}
-              />
-              {field.help && <small>{field.help}</small>}
-            </label>
-          );
-        })}
+        )}
       </div>
 
-      {baseBoolFields.length > 0 && (
-        <div className="channel-checks">
-          {baseBoolFields.map((field) => (
-            <label key={field.name} className="settings-check">
-              <input
-                type="checkbox"
-                checked={Boolean(draft[field.name])}
-                onChange={(e) => setDraft({ ...draft, [field.name]: e.target.checked })}
-              />
-              <span>{field.label}</span>
-            </label>
-          ))}
-        </div>
-      )}
-
-      {pushBoolFields.length > 0 && (
-        <div className="channel-subsection">
-          <p className="channel-subsection-title">本通道主动推送内容（发送时刻与安静时段请在「主动推送」标签配置）</p>
-          <div className="channel-checks">
-            {pushBoolFields.map((field) => (
-              <label key={field.name} className="settings-check">
+      {/* 推送偏好区：直观 2x2 卡片 + 内联条数（引导页精简模式隐藏，默认已配好） */}
+      {!compact && pushBoolFields.length > 0 && (
+        <div className="channel-section">
+          <div className="channel-section-head">
+            <div>
+              <h3>主动推送内容</h3>
+              <small>发送时刻与安静时段请在顶部「主动推送」标签统一设置</small>
+            </div>
+            {limitField && (
+              <label className="channel-inline-limit">
+                <span>每日简报上限</span>
                 <input
-                  type="checkbox"
-                  checked={Boolean(draft[field.name])}
-                  onChange={(e) => setDraft({ ...draft, [field.name]: e.target.checked })}
+                  type="number"
+                  min={limitField.min_value ?? 1}
+                  max={limitField.max_value ?? 20}
+                  value={Number(draft[limitField.name] ?? limitField.default ?? 5)}
+                  onChange={(e) => setDraft({ ...draft, [limitField.name]: Number(e.target.value) })}
                 />
-                <span>{field.label.replace(/^主动推送：/, "")}</span>
+                <span>条</span>
               </label>
-            ))}
+            )}
+          </div>
+
+          <div className="channel-push-grid">
+            {pushBoolFields.map((field) => {
+              const checked = Boolean(draft[field.name]);
+              const title = field.label.replace(/^主动推送：/, "");
+              const desc = PUSH_DESCRIPTIONS[field.name] || "";
+              return (
+                <label key={field.name} className={`channel-push-card${checked ? " is-checked" : ""}`}>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => setDraft({ ...draft, [field.name]: e.target.checked })}
+                  />
+                  <span className="channel-push-card-text">
+                    <strong>{title}</strong>
+                    {desc && <span>{desc}</span>}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+
+          <div className="workspace-actions">
+            <button type="submit" className="workspace-primary" disabled={busy}>
+              保存设置
+            </button>
           </div>
         </div>
       )}
 
-      {status.last_error && <small className="workspace-note">最近连接状态：{status.last_error}</small>}
-      {status.last_rejected && (
-        <div className="channel-rejected">
-          <small>
-            最近拦截：{manifest.peer_label}={status.last_rejected.peer_id || "-"}（{status.last_rejected.chat_type} ·{" "}
-            {status.last_rejected.at}）
-          </small>
-          {status.last_rejected.peer_id && (
-            <button
-              type="button"
-              className="workspace-btn"
-              disabled={busy}
-              onClick={() => void allowRejected(status.last_rejected!.peer_id)}
-            >
-              一键加入白名单
-            </button>
-          )}
-        </div>
-      )}
+      {/* 高级与手动凭证配置：默认折叠，避免首屏堆砌技术字段 */}
+      <details
+        className="channel-advanced"
+        open={advancedOpen}
+        onToggle={(e) => setAdvancedOpen((e.currentTarget as HTMLDetailsElement).open)}
+      >
+        <summary>
+          <span>高级设置与手动凭证配置（App ID / Secret / 白名单 / 开关）</span>
+          <span>{advancedOpen ? "收起" : "展开"}</span>
+        </summary>
+        <div className="channel-advanced-body">
+          <div className="channel-form-grid">
+            {credentialFields.map((field) => {
+              if (field.field_type === "readonly") {
+                const cur = String(draft[field.name] ?? "");
+                return (
+                  <label key={field.name}>
+                    <span className="channel-field-label">
+                      <span>{field.label}</span>
+                    </span>
+                    <input value={cur || "（未获取）"} readOnly disabled />
+                  </label>
+                );
+              }
+              if (field.field_type === "secret") {
+                const configured = Boolean(config[`${field.name}_configured`]);
+                return (
+                  <label key={field.name}>
+                    <span className="channel-field-label">
+                      <span>{field.label}</span>
+                      <span className={`channel-field-badge${configured ? " is-ok" : ""}`}>
+                        {configured ? "已配置" : "未配置"}
+                      </span>
+                    </span>
+                    <input
+                      type="password"
+                      value={String(draft[field.name] ?? "")}
+                      onChange={(e) => setDraft({ ...draft, [field.name]: e.target.value })}
+                      placeholder={configured ? "••••••••（留空保持不变）" : field.placeholder}
+                    />
+                  </label>
+                );
+              }
+              if (field.field_type === "integer") {
+                return (
+                  <label key={field.name}>
+                    <span className="channel-field-label">
+                      <span>{field.label}</span>
+                    </span>
+                    <input
+                      type="number"
+                      min={field.min_value ?? undefined}
+                      max={field.max_value ?? undefined}
+                      value={Number(draft[field.name] ?? field.default ?? 0)}
+                      onChange={(e) => setDraft({ ...draft, [field.name]: Number(e.target.value) })}
+                    />
+                  </label>
+                );
+              }
+              const isList = field.field_type === "list";
+              return (
+                <label key={field.name} className={isList ? "channel-field-wide" : undefined}>
+                  <span className="channel-field-label">
+                    <span>{field.label}</span>
+                  </span>
+                  <input
+                    value={String(draft[field.name] ?? "")}
+                    onChange={(e) => setDraft({ ...draft, [field.name]: e.target.value })}
+                    placeholder={field.placeholder}
+                  />
+                  {field.help && <small>{field.help}</small>}
+                </label>
+              );
+            })}
+          </div>
 
-      <div className="channel-footer workspace-actions">
-        <button type="submit" className="workspace-primary" disabled={busy}>
-          保存配置
-        </button>
-        <button type="button" className="workspace-btn" disabled={busy} onClick={() => void runAction("test")}>
-          发送测试消息
-        </button>
-        <button type="button" className="workspace-btn" disabled={busy} onClick={() => void runAction("push-today")}>
-          立即推送今日简报
-        </button>
-        <button type="button" className="workspace-btn" disabled={busy} onClick={onRefreshAll}>
-          刷新状态
-        </button>
-      </div>
+          {baseBoolFields.length > 0 && (
+            <div className="channel-checks">
+              {baseBoolFields.map((field) => (
+                <label key={field.name} className="settings-check">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft[field.name])}
+                    onChange={(e) => setDraft({ ...draft, [field.name]: e.target.checked })}
+                  />
+                  <span>{field.label}</span>
+                </label>
+              ))}
+            </div>
+          )}
+
+          <div className="workspace-actions">
+            <button type="submit" className="workspace-primary" disabled={busy}>
+              保存手动配置
+            </button>
+          </div>
+        </div>
+      </details>
     </form>
   );
 }
 
 export function ChannelsSettings({
   onConfiguredCountChange,
+  compact = false,
 }: {
   onConfiguredCountChange?: (count: number) => void;
+  compact?: boolean;
 } = {}) {
   const [channels, setChannels] = useState<ChannelDetail[]>([]);
   const [activeId, setActiveId] = useState("");
@@ -468,9 +671,12 @@ export function ChannelsSettings({
   const loadAll = useCallback(async () => {
     try {
       const res = await api<{ channels: ChannelDetail[] }>("/channels");
-      setChannels(res.channels);
+      const ordered = [...res.channels].sort(
+        (a, b) => (CHANNEL_ORDER[a.manifest.id] ?? 99) - (CHANNEL_ORDER[b.manifest.id] ?? 99),
+      );
+      setChannels(ordered);
       setActiveId((prev) =>
-        prev && res.channels.some((c) => c.manifest.id === prev) ? prev : (res.channels[0]?.manifest.id ?? ""),
+        prev && ordered.some((c) => c.manifest.id === prev) ? prev : (ordered[0]?.manifest.id ?? ""),
       );
       setError("");
     } catch (e) {
@@ -488,9 +694,9 @@ export function ChannelsSettings({
     onConfiguredCountChange(count);
   }, [channels, onConfiguredCountChange]);
 
-  function handleUpdated(next: ChannelDetail) {
+  const handleUpdated = useCallback((next: ChannelDetail) => {
     setChannels((prev) => prev.map((c) => (c.manifest.id === next.manifest.id ? next : c)));
-  }
+  }, []);
 
   const active = channels.find((c) => c.manifest.id === activeId) ?? channels[0] ?? null;
 
@@ -503,27 +709,28 @@ export function ChannelsSettings({
       )}
 
       {channels.length > 0 && (
-        <div className="channel-switcher-bar">
-          <div className="v5-segmented" role="tablist" aria-label="IM 通道插件切换">
-            {channels.map((c) => {
-              const pill = channelPill(c.status);
-              const selected = active?.manifest.id === c.manifest.id;
-              return (
-                <button
-                  key={c.manifest.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  className={`channel-tab-btn${selected ? " active" : ""}`}
-                  onClick={() => setActiveId(c.manifest.id)}
-                >
+        <div className="channel-switcher-grid" role="tablist" aria-label="IM 通道切换">
+          {channels.map((c) => {
+            const pill = channelPill(c.status);
+            const selected = active?.manifest.id === c.manifest.id;
+            return (
+              <button
+                key={c.manifest.id}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                className={`channel-card-tab${selected ? " active" : ""}`}
+                onClick={() => setActiveId(c.manifest.id)}
+              >
+                <span className="channel-card-tab-main">
                   <span className={`channel-tab-dot ${pill.dotClass}`} aria-hidden="true" />
-                  <span>{c.manifest.name}</span>
-                </button>
-              );
-            })}
-          </div>
-          <small className="workspace-note">已加载 {channels.length} 个 IM 插件</small>
+                  <span className="channel-card-tab-name">{shortChannelName(c.manifest)}</span>
+                  {RECOMMENDED_CHANNELS.has(c.manifest.id) && <span className="channel-rec-badge">推荐</span>}
+                </span>
+                <span className="channel-card-tab-state">{pill.label}</span>
+              </button>
+            );
+          })}
         </div>
       )}
 
@@ -533,6 +740,7 @@ export function ChannelsSettings({
           detail={active}
           onUpdated={handleUpdated}
           onRefreshAll={() => void loadAll()}
+          compact={compact}
         />
       ) : (
         !error && <Empty>未发现已注册的 IM 通道插件。</Empty>

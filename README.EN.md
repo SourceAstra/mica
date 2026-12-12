@@ -1,6 +1,6 @@
-<p align="center">
-  <img src="docs/assets/mica-banner.png" alt="Mica — Your Personal AI Think Tank: Let knowledge find you. Turn knowledge into value." width="100%" />
-</p>
+<h1 align="center">Mica — Your Local-First Personal AI Think Tank</h1>
+
+<p align="center"><b>Let knowledge find you. Turn knowledge into value.</b></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2d6a4f?style=flat-square" alt="MIT" /></a>&nbsp;<img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square" alt="Python 3.12+" />&nbsp;<img src="https://img.shields.io/badge/React-19-20232A?style=flat-square" alt="React 19" />&nbsp;<img src="https://img.shields.io/badge/Storage-SQLite%20WAL-003B57?style=flat-square" alt="SQLite WAL" />&nbsp;<img src="https://img.shields.io/badge/MCP-6%20Primitives-2d6a4f?style=flat-square" alt="MCP Native" />
@@ -10,15 +10,10 @@
   <b>English</b> · <a href="README.md">简体中文</a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="#why-not-rss--obsidian--chatgpt">Why Mica</a> ·
-  <a href="#four-core-capabilities-turn-raw-feeds-into-compounding-assets">Capabilities</a> ·
+  <a href="#five-core-capabilities-turn-raw-feeds-into-compounding-assets">Capabilities</a> ·
   <a href="#up-and-running-in-3-steps">3-Step Setup</a> ·
   <a href="#connect-to-cursor--claude-mcp">MCP Setup</a>
 </p>
-
-> **"Known ≠ Not Interested" · "AI Summaries Without Line Numbers Are Just New Noise" · "Your Private Docs Shouldn't Train Cloud Chats"**  
-> A 100% local-first Personal AI Think Tank — zero Docker, single-machine SQLite, and **< $0.01/day** in LLM screening costs.
-
-**Built for: R&D engineers · architects · independent researchers · knowledge creators** — anyone who follows a technical field and needs every judgment backed by retrievable evidence.
 
 <p align="center">
   <img src="docs/screenshots/mica-hero-en.gif" alt="Mica Quick Product Tour: Filter Noise → Grounded Read → AI Vault → Sleep Gains → Mobile Sync" width="100%" />
@@ -26,11 +21,13 @@
   <sub>▲ <b>Quick Product Tour</b> · Feedback while reading · Overnight sleep gains · Smarter daily · Seamless mobile sync</sub>
 </p>
 
+Mica runs locally on your machine, continuously tracking high-signal technical breakthroughs and delivering them to your desk. Every article you read enters Q&A, writing, and your IDE with exact source line numbers. **Zero Docker, single-machine SQLite, private files stay on-device, and < $0.01/day in LLM screening costs.**
+
+> **Built for**: R&D engineers · architects · independent researchers · knowledge creators — anyone tracking a fast-moving technical field who needs every judgment backed by retrievable evidence.
+
 ---
 
 ## Why Not RSS + Obsidian + ChatGPT?
-
-If you are an R&D engineer, architect, independent researcher, or knowledge creator, your current workflow probably drains you in four ways:
 
 | Your Daily Grind | With Mica |
 | :--- | :--- |
@@ -51,7 +48,7 @@ If you are an R&D engineer, architect, independent researcher, or knowledge crea
 
 ```mermaid
 flowchart LR
-    A["1. Your Cognitive Signals<br/>Reading Ratings · Known/Shallow · Keep · Cite · IDE MCP"] --> B["2. Nightly Sleep Review<br/>Audit Day · Distill Concepts · Spawn Gap Searches"]
+    A["1. Your Cognitive Signals<br/>5-Tier Ratings · Known/Shallow · Keep · Cite · IDE MCP"] --> B["2. Nightly Sleep Review<br/>Audit Day · Distill Concepts · Spawn Gap Searches"]
     B --> C["3. White-Box Taste Model<br/>Interest ⊥ Depth Floor · Lockable · Rollbackable"]
     C --> D["4. Knowledge Finds You & Compounds<br/>95% Noise Cut · Conflict Diff · Studio · MCP"]
     D --> A
@@ -61,11 +58,11 @@ flowchart LR
 
 ---
 
-## Four Core Capabilities: Turn Raw Feeds into Compounding Assets
+## Five Core Capabilities: Turn Raw Feeds into Compounding Assets
 
 ### 1. White-Box Living Taste Model & Nightly Sleep Review
 - **Separates "I already know this" from "I don't care"**: Clicking **Known** or **Too Shallow** **never reduces** your affinity for that domain. Instead, it raises the topic's **Depth Floor (`L1 → L4`)**—pushing future briefings straight toward primary benchmarks, source diffs, and boundary conditions.
-- **Daytime micro-signals + Nightly Sleep Review**: Rate articles (`High Value / Medium / No Value`), cite evidence in Studio, or query your vault from an IDE. Overnight, Mica's Sleep Review consolidates your behavior, distills preferred/suppressed concepts, refines filtering rules, and spawns gap-filling searches.
+- **Daytime micro-signals + Nightly Sleep Review**: Rate articles across 5 tiers (`High Value / Useful / Too Shallow / Known / Not Useful`), cite evidence in Studio, or query your vault from an IDE. Overnight, Mica's Sleep Review consolidates your behavior, distills preferred/suppressed concepts, refines filtering rules, and spawns gap-filling searches.
 - **100% white-box and reversible**: Every overnight change shows which articles drove it. Edit any rule inline, **lock** hard constraints, forget single concepts, or **roll back to any historical revision in one click**.
 
 <p align="center">
@@ -81,7 +78,7 @@ flowchart LR
 - **One-click save, anchored to the line**: Saving an item fetches full text and binds key claims to **exact `start_line–end_line` spans**. Every future answer across your vault links directly back to the exact line in the source.
 
 <p align="center">
-  <img src="docs/screenshots/03-reading.png" alt="Mica Dual-Mode AI Technical Reading Workbench and Value Rating Bar" width="100%" />
+  <img src="docs/screenshots/03-reading.png" alt="Mica Dual-Mode AI Technical Reading Workbench and 5-Tier Value Rating Bar" width="100%" />
 </p>
 
 ### 4. Turn Knowledge into Output: Mica Studio, Living Docs & Native MCP
@@ -93,15 +90,22 @@ flowchart LR
   <img src="docs/screenshots/04-studio.png" alt="Mica Studio Evidence-Backed Workbench and Living Document Conflict Guard" width="100%" />
 </p>
 
+### 5. Seamless Mobile Sync: Feishu, DingTalk, WeCom & WeChat
+- **Zero inbound ports via outbound long connections**: Connect your phone natively through **Feishu, DingTalk, WeCom, and WeChat** without opening router ports—review daily briefings, rate signals, and save to your vault on the go.
+- **Toss links & PDFs straight to your local inbox**: Forward technical links, arXiv papers, or snippets anytime. Open pages auto-extract, restricted links queue cleanly for desktop capture, and public PDFs push both ways for offline reading.
+- **Zero-Token remote ops**: Check host health, switch models, and manage services right from chat (with 60-second confirmation codes for sensitive actions), while private local files never leave your machine.
+
+<p align="center">
+  <img src="docs/screenshots/mica-mobile-connect.jpg" alt="Mica Seamless Mobile Sync across Feishu, DingTalk, WeCom, and WeChat" width="100%" />
+</p>
+
 ---
 
 ## Minimalist Local-First Stack: Zero Docker, Zero Lock-In, Zero Data Leaks
 
-| Zero Heavy Dependencies | Physical Privacy Boundary (P01) | Task-Routed Pool · < $0.01/day |
+| Zero Heavy Dependencies | Physical Privacy Boundary | Task-Routed Pool · < $0.01/day |
 | :--- | :--- | :--- |
-| Powered by local **SQLite WAL + SHA-256 object store**. **No Docker, no external vector DB, no Redis.** Runs deterministically even without an LLM key. | `local_only` content stays on-device by default. Sending a private draft to NotebookLM requires confirmation for that revision and request. The global transfer block always takes precedence. | After 0-Token pre-gating, 20 sources/day run at **under $0.01/day**. Route screening, reading, and Studio to cloud or local Ollama models with daily budget caps. |
-
-> **Who is Mica for?** If you just want a cloud notebook or trending news feed, Mica isn't for you. If you are an **engineer, researcher, or technical builder** tired of drowning in papers and losing verified evidence when making real decisions, Mica was built for you.
+| Powered by local **SQLite WAL + SHA-256 object store**. **No Docker, no external vector DB, no Redis.** Runs deterministically even without an LLM key. | `local_only` content stays on-device by default. Sending private items to external services requires explicit per-action confirmation, and the global transfer lock always takes precedence. | After 0-Token pre-gating, 20 sources/day run at **under $0.01/day**. Route screening, reading, and Studio to cloud or local Ollama models with daily budget caps. |
 
 ---
 
@@ -121,7 +125,7 @@ pip install -e backend
 ./deploy.sh
 ```
 
-Open **`http://127.0.0.1:8961`** (loopback-only by default), describe your role, domains, and target depth in one sentence, and you're live in 60 seconds.
+Open **`http://127.0.0.1:8961`** (loopback-only by default), add any OpenAI-compatible API key or local Ollama endpoint during onboarding (or skip it to try the local rule engine at zero cost), describe your focus in one sentence, and you're live in 60 seconds.
 
 ```bash
 ./deploy.sh status          # Check server status
@@ -152,9 +156,7 @@ Add Mica to your MCP client configuration (also available over HTTP JSON-RPC at 
 
 ## License
 
-The open-source portions of this repository — frontend source (`frontend/`), build and packaging scripts, and documentation — are released under the [MIT license](LICENSE).
-
-The backend core (`backend/`) ships as compiled native binaries (.so / .pyd) inside official Mica releases ([Releases](https://github.com/SourceAstra/mica/releases)) and is proprietary: use it only as part of Mica; reverse engineering, standalone redistribution, or use outside Mica is not permitted.
+Mica is 100% open source: backend (`backend/`), frontend (`frontend/`), build and packaging scripts, and documentation are all released under the [MIT License](LICENSE) — free to use, modify, redistribute, and use commercially.
 
 ---
 

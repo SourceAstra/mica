@@ -3,32 +3,23 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import io
 import json
 import logging
-import threading
 from typing import Any
 
+from mica.channels.base import AsyncLoopRunner, BaseChannelPlugin
+from mica.channels.cards import CardDoc
 from mica.channels.ingest import extract_urls
 from mica.channels.plugins.feishu import renderer
+from mica.channels.plugins.feishu.bootstrap import FeishuBootstrapManager
 from mica.channels.protocol import (
     COMMON_PUSH_DEFAULTS,
     COMMON_PUSH_SCHEMA,
-    ActionResult,
-    BriefingHeaderView,
     ChannelCapabilities,
     ChannelManifest,
-    ChannelRuntime,
-    ClipReceiptView,
-    FeedNavView,
     FieldSpec,
-    HelpView,
-    InboundAction,
-    InboundMessage,
-    InboxItemView,
-    ReadingReportView,
-    SignalCardView,
+    QrLoginState,
 )
 from mica.knowledge.workspace import WorkspaceError
 
@@ -43,7 +34,7 @@ FEISHU_MANIFEST = ChannelManifest(
         interactive_cards=True,
         in_place_update=True,
         reply_quote=True,
-        qr_login=False,
+        qr_login=True,
         typing_indicator=False,
         max_text_len=3800,
         max_tables_per_card=4,  # 飞书富文本组件单个最多放 4 个表格
@@ -162,28 +153,17 @@ def _require_lark() -> tuple[Any, Any]:
     return lark, ws_client
 
 
-class FeishuPlugin:
+class FeishuPlugin(BaseChannelPlugin):
     manifest = FEISHU_MANIFEST
 
     def __init__(self) -> None:
-        self._runtime: ChannelRuntime | None = None
-        self._lock = threading.Lock()
-        self._thread: threading.Thread | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
+        super().__init__()
+        self._runner = AsyncLoopRunner("mica-feishu-ws")
         self._ws_client: Any = None
         self._rest_client: Any = None
         self._rest_key: tuple[str, str] | None = None
-        self._stop_requested = False
-        self._running = False
         self._last_error = ""
-
-    def bind(self, runtime: ChannelRuntime) -> None:
-        self._runtime = runtime
-
-    def _rt(self) -> ChannelRuntime:
-        if self._runtime is None:
-            raise RuntimeError("FeishuPlugin 尚未绑定 ChannelRuntime")
-        return self._runtime
+        self._bootstrap: FeishuBootstrapManager | None = None
 
     def validate_config(self, config: dict[str, Any], secrets: dict[str, str]) -> None:
         peers = config.get("allowed_peers") or []
@@ -191,13 +171,14 @@ class FeishuPlugin:
             if not str(oid).startswith("ou_") or not (12 <= len(str(oid)) <= 80):
                 raise WorkspaceError(f"无效的飞书 open_id（须以 ou_ 开头）：{str(oid)[:32]}", 422)
 
-        if config.get("enabled"):
-            app_id = str(config.get("app_id") or "").strip()
-            secret = str(secrets.get("app_secret") or "").strip()
-            if not app_id or not secret:
-                raise WorkspaceError("启用飞书前必须先填写 App ID 与 App Secret", 422)
-            if not peers:
-                raise WorkspaceError("私聊安全模式下，至少须配置 1 个允许访问的个人飞书 open_id", 422)
+        self._validate_enabled_config(
+            config,
+            secrets,
+            id_field="app_id",
+            secret_field="app_secret",
+            cred_label="App ID 与 App Secret",
+            peer_label="个人飞书 open_id",
+        )
 
     def _credentials(self) -> tuple[str, str, dict[str, Any]]:
         rt = self._rt()
@@ -223,64 +204,51 @@ class FeishuPlugin:
         return self._rest_client
 
     def start(self) -> None:
-        with self._lock:
-            if self._thread is not None and self._thread.is_alive():
-                return
-            app_id, app_secret, cfg = self._credentials()
-            if not cfg.get("enabled") or not app_id or not app_secret:
-                self._running = False
-                return
-            self._stop_requested = False
-            self._last_error = ""
-            self._thread = threading.Thread(
-                target=self._run_loop,
-                args=(app_id, app_secret),
-                name="mica-feishu-ws",
-                daemon=True,
-            )
-            self._thread.start()
+        app_id, app_secret, cfg = self._credentials()
+        if not cfg.get("enabled") or not app_id or not app_secret:
+            return
+        self._last_error = ""
+        self._runner.start(
+            lambda loop: self._run_ws(loop, app_id, app_secret),
+            before_stop=lambda: self._ws_client._disconnect() if self._ws_client is not None else None,
+        )
 
     def stop(self) -> None:
+        self._runner.stop(timeout=4.0)
         with self._lock:
-            self._stop_requested = True
-            loop = self._loop
-            ws = self._ws_client
-            thread = self._thread
-        if loop is not None and not loop.is_closed():
-            def _shutdown() -> None:
-                async def _close() -> None:
-                    if ws is not None:
-                        with contextlib.suppress(Exception):
-                            await ws._disconnect()
-                    current = asyncio.current_task()
-                    for task in asyncio.all_tasks(loop):
-                        if task is not current:
-                            task.cancel()
-                    loop.stop()
-
-                asyncio.ensure_future(_close(), loop=loop)
-
-            with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(_shutdown)
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=4)
-        with self._lock:
-            self._thread = None
-            self._loop = None
             self._ws_client = None
-            self._running = False
+        self._close_http()
 
     def status(self) -> dict[str, Any]:
         app_id, secret, _ = self._credentials()
         ws = self._ws_client
-        connected = bool(self._running and ws is not None and getattr(ws, "_conn", None) is not None)
-        return {
-            "configured": bool(app_id and secret),
-            "app_id": app_id,
-            "running": bool(self._running),
-            "connected": connected,
-            "last_error": self._last_error,
-        }
+        connected = bool(self._runner.running and ws is not None and getattr(ws, "_conn", None) is not None)
+        return self._build_status(
+            configured=bool(app_id and secret),
+            running=self._runner.running,
+            connected=connected,
+            last_error=self._last_error,
+            app_id=app_id,
+        )
+
+    def _activate_bootstrapped_credentials(self, app_id: str, app_secret: str, open_id: str = "") -> None:
+        self._save_bootstrapped_credentials(
+            secret_field="app_secret",
+            secret_value=app_secret,
+            config_patch={"app_id": app_id, "enabled": True, "dm_only": True},
+            peer_id=open_id,
+        )
+
+    def _get_bootstrap(self) -> FeishuBootstrapManager:
+        if self._bootstrap is None:
+            self._bootstrap = FeishuBootstrapManager(on_credentials=self._activate_bootstrapped_credentials)
+        return self._bootstrap
+
+    def start_qr_login(self) -> QrLoginState:
+        return self._get_bootstrap().start()
+
+    def poll_qr_login(self, qr_id: str) -> QrLoginState:
+        return self._get_bootstrap().poll(qr_id)
 
     def _on_ws_message(self, data: Any) -> None:
         header = getattr(data, "header", None)
@@ -311,23 +279,22 @@ class FeishuPlugin:
                 fobj = {}
             file_key, file_name = str(fobj.get("file_key") or "").strip(), str(fobj.get("file_name") or "").strip()
 
-        self._rt().on_message(
-            InboundMessage(
-                channel_id=self.manifest.id,
-                event_id=event_id,
-                peer_id=open_id,
-                chat_type=norm_chat_type,
-                message_id=message_id,
-                reply_to_id=str(getattr(msg, "parent_id", "") or ""),
-                root_id=str(getattr(msg, "root_id", "") or ""),
-                msg_type=msg_type,
-                text=text,
-                urls=urls,
-                title_hint=title_hint,
-                file_key=file_key,
-                file_name=file_name,
-                raw=data,
-            )
+        self._emit_inbound(
+            event_id=event_id,
+            peer_id=open_id,
+            chat_type=norm_chat_type,
+            message_id=message_id,
+            reply_to_id=str(getattr(msg, "parent_id", "") or ""),
+            root_id=str(getattr(msg, "root_id", "") or ""),
+            msg_type=msg_type,
+            text=text,
+            urls=urls,
+            title_hint=title_hint,
+            file_key=file_key,
+            file_name=file_name,
+            raw=data,
+            auto_bind_reply=True,
+            peer_validator=lambda oid: oid.startswith("ou_"),
         )
 
     def _on_ws_card_action(self, data: Any) -> Any:
@@ -351,14 +318,11 @@ class FeishuPlugin:
                 act_name = "feedback"
                 value["verdict"] = selected
 
-        res: ActionResult = self._rt().on_action(
-            InboundAction(
-                channel_id=self.manifest.id,
-                peer_id=open_id,
-                action=act_name,
-                payload=value,
-                raw=data,
-            )
+        res, updated_doc = self._dispatch_card_action(
+            peer_id=open_id,
+            action=act_name,
+            payload=value,
+            raw=data,
         )
 
         resp = P2CardActionTriggerResponse()
@@ -366,22 +330,15 @@ class FeishuPlugin:
         toast.type = res.toast_type
         toast.content = res.toast_text[:120]
         resp.toast = toast
-        if isinstance(res.updated_view, SignalCardView):
+        if updated_doc is not None:
             card = CallBackCard()
             card.type = "raw"
-            card.data = renderer.render_signal(res.updated_view)
-            resp.card = card
-        elif isinstance(res.updated_view, InboxItemView):
-            card = CallBackCard()
-            card.type = "raw"
-            card.data = renderer.render_inbox(res.updated_view)
+            card.data = renderer.render_card(updated_doc)
             resp.card = card
         return resp
 
-    def _run_loop(self, app_id: str, app_secret: str) -> None:
+    def _run_ws(self, loop: asyncio.AbstractEventLoop, app_id: str, app_secret: str) -> None:
         lark, ws_client = _require_lark()
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
         ws_client.loop = loop
 
         dispatcher = (
@@ -410,34 +367,19 @@ class FeishuPlugin:
         client.on_reconnected = _on_reconnected
 
         with self._lock:
-            if self._stop_requested:
-                loop.close()
-                return
-            self._loop = loop
             self._ws_client = client
-            self._running = True
         self._rt().set_connection_state(self.manifest.id, connected=True)
 
         try:
             client.start()
         except Exception as exc:
-            if not self._stop_requested:
+            if not self._runner.stop_requested:
                 self._last_error = f"{type(exc).__name__}: {exc}"[:200]
                 self._rt().set_connection_state(self.manifest.id, connected=False, error=self._last_error)
                 LOGGER.warning("飞书长连接退出：%s", self._last_error)
         finally:
-            with contextlib.suppress(Exception):
-                pending = asyncio.all_tasks(loop)
-                for task in pending:
-                    task.cancel()
-                if pending:
-                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-            with contextlib.suppress(Exception):
-                loop.close()
             with self._lock:
-                self._running = False
                 self._ws_client = None
-                self._loop = None
             self._rt().set_connection_state(self.manifest.id, connected=False)
 
     # ---------- 出站渲染与发送 ----------
@@ -486,26 +428,8 @@ class FeishuPlugin:
     def send_text(self, peer_id: str, text: str, *, reply_to: str = "") -> str:
         return self._send(peer_id, "text", {"text": text}, reply_to=reply_to)
 
-    def render_and_send_briefing(self, peer_id: str, view: BriefingHeaderView, *, reply_to: str = "") -> str:
-        return self._send(peer_id, "interactive", renderer.render_briefing_header(view), reply_to=reply_to)
-
-    def render_and_send_signal(self, peer_id: str, view: SignalCardView, *, reply_to: str = "") -> str:
-        return self._send(peer_id, "interactive", renderer.render_signal(view), reply_to=reply_to)
-
-    def render_and_send_nav(self, peer_id: str, view: FeedNavView, *, reply_to: str = "") -> str:
-        return self._send(peer_id, "interactive", renderer.render_feed_nav(view), reply_to=reply_to)
-
-    def render_and_send_report(self, peer_id: str, view: ReadingReportView, *, reply_to: str = "") -> str:
-        return self._send(peer_id, "interactive", renderer.render_reading_report(view), reply_to=reply_to)
-
-    def render_and_send_inbox(self, peer_id: str, view: InboxItemView, *, reply_to: str = "") -> str:
-        return self._send(peer_id, "interactive", renderer.render_inbox(view), reply_to=reply_to)
-
-    def render_and_send_help(self, peer_id: str, view: HelpView, *, reply_to: str = "") -> str:
-        return self._send(peer_id, "interactive", renderer.render_help(view), reply_to=reply_to)
-
-    def render_and_send_clip_receipt(self, peer_id: str, view: ClipReceiptView, *, reply_to: str = "") -> str:
-        return self._send(peer_id, "interactive", renderer.render_clip_receipt(view), reply_to=reply_to)
+    def send_card(self, peer_id: str, card: CardDoc, *, reply_to: str = "") -> str:
+        return self._send(peer_id, "interactive", renderer.render_card(card), reply_to=reply_to)
 
     def download_file(self, message_id: str, file_key: str) -> bytes:
         from lark_oapi.api.im.v1 import GetMessageResourceRequest
@@ -519,13 +443,25 @@ class FeishuPlugin:
     def send_file(self, peer_id: str, filename: str, data: bytes, *, reply_to: str = "") -> str:
         from lark_oapi.api.im.v1 import CreateFileRequest, CreateFileRequestBody
 
+        fname, ext = self._prepare_outbound_file(filename, data)
+        feishu_file_type = {
+            "opus": "opus",
+            "mp4": "mp4",
+            "pdf": "pdf",
+            "doc": "doc",
+            "docx": "doc",
+            "xls": "xls",
+            "xlsx": "xls",
+            "ppt": "ppt",
+            "pptx": "ppt",
+        }.get(ext, "stream")
         client = self._get_rest_client()
         req = (
             CreateFileRequest.builder()
             .request_body(
                 CreateFileRequestBody.builder()
-                .file_type("pdf")
-                .file_name(filename or "paper.pdf")
+                .file_type(feishu_file_type)
+                .file_name(fname)
                 .file(io.BytesIO(data))
                 .build()
             )

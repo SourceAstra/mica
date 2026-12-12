@@ -201,7 +201,7 @@ class ChannelEngine:
             return False
 
     def _llm_enabled(self, cfg: dict[str, Any] | None) -> bool:
-        return bool((cfg or {}).get("enable_builtin_llm")) and self._has_builtin_model()
+        return bool((cfg or {}).get("enable_builtin_llm", True)) and self._has_builtin_model()
 
     def _has_existing_reading_report(self, candidate_id: str) -> bool:
         if not candidate_id:
@@ -1310,8 +1310,6 @@ class ChannelEngine:
             if citations:
                 refs = "\n".join(f"[{c['index']}] {c['title']}" for c in citations[:5])
                 reply = f"{reply}\n\n参考来源：\n{refs}"
-            else:
-                reply = f"{reply}\n\n提示：如需浏览今日订阅简报或信号流，可直接回复「今日简报」或「信息流」。"
             self._send_text_split(plugin, msg.peer_id, reply, reply_to=msg.message_id)
         finally:
             self._toggle_typing(plugin, msg.peer_id, False)

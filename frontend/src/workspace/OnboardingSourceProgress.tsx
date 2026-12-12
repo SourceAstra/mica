@@ -104,10 +104,7 @@ export function OnboardingSourceProgress({ revision, initial, skipped, onRetryRe
         {otherSkipped.length > 0 && <button type="button" disabled={busy} onClick={onRetryRegistration}>重试登记</button>}
         <button type="button" disabled={busy} onClick={onManage}>管理知识源</button>
         {onConnectMobile ? (
-          <>
-            <button type="button" disabled={busy} onClick={onDiscover}>跳过，直接进入发现</button>
-            <button className="onb-primary" type="button" disabled={busy} onClick={onConnectMobile}>下一步：连接手机（可选） <ArrowRight size={16} aria-hidden="true" /></button>
-          </>
+          <button className="onb-primary" type="button" disabled={busy} onClick={onConnectMobile}>下一步：连接手机 <ArrowRight size={16} aria-hidden="true" /></button>
         ) : (
           <button className="onb-primary" type="button" disabled={busy} onClick={onDiscover}>前往发现 <ArrowRight size={16} aria-hidden="true" /></button>
         )}

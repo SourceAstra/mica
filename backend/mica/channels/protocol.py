@@ -78,13 +78,6 @@ class ChannelManifest:
 
 
 COMMON_PUSH_SCHEMA: tuple[FieldSpec, ...] = (
-    FieldSpec(
-        "enable_builtin_llm",
-        "启用内置大模型能力（现场生成伴读 / 追问问答 / 自然语言改配置）",
-        "boolean",
-        default=False,
-        help="关闭时 0-Token 运行：网页/PDF 链接（及飞书文件附件）直进电脑收件箱、非指令文本走本地公开库检索、已有伴读直接下发、远程运维走零 Token 规则。",
-    ),
     FieldSpec("push_daily_briefing", "主动推送：每日简报", "boolean", default=True),
     FieldSpec("push_t0_signals", "主动推送：T0 高优即时信号", "boolean", default=True),
     FieldSpec("push_inbox_digest", "主动推送：待审收件箱提醒", "boolean", default=False),
@@ -93,7 +86,7 @@ COMMON_PUSH_SCHEMA: tuple[FieldSpec, ...] = (
 )
 
 COMMON_PUSH_DEFAULTS: dict[str, Any] = {
-    "enable_builtin_llm": False,
+    "enable_builtin_llm": True,
     "push_daily_briefing": True,
     "push_t0_signals": True,
     "push_inbox_digest": False,

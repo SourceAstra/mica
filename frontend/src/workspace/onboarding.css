@@ -103,7 +103,7 @@
 }
 .onb-steps {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 10px;
   list-style: none;
   padding: 0;
@@ -740,6 +740,37 @@
 }
 .onb-optional-content {
   padding-top: 8px;
+}
+.onb-channels-host.workspace-app.workspace-settings-page.settings-content {
+  width: 100%;
+  max-width: none;
+  margin-inline: 0;
+  min-width: 0;
+  min-height: 0;
+  background: transparent;
+  container-type: normal;
+}
+.mica-onboarding .onb-channels-host .v5-segmented button {
+  min-height: 28px;
+  padding: 4px 11px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--v5-muted);
+}
+.mica-onboarding .onb-channels-host .v5-segmented button.active {
+  background: var(--v5-surface);
+  color: var(--v5-mica-strong);
+}
+.mica-onboarding .onb-channels-host .workspace-btn {
+  min-height: 36px;
+  padding: 7px 14px;
+  border-radius: 8px;
+}
+.mica-onboarding .onb-channels-host .workspace-primary {
+  border-color: var(--v5-mica);
+  background: var(--v5-mica);
+  color: var(--v5-canvas) !important;
 }
 .onb-profile-actions,
 .onb-keyword-options {
@@ -1480,22 +1511,144 @@ body.theme-light .onb-schedule-time input[type="time"] {
   color: var(--onb-green);
 }
 
-/* Step 5: 连接手机（飞书 / 微信，可选） */
-.onb-channels { display: grid; gap: 18px; }
-.onb-channels-intro { display: grid; gap: 14px; }
-.onb-channels-uses { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-.onb-channels-uses article { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--onb-line, #e2e8e4); background: var(--onb-surface-2, rgba(0, 0, 0, 0.02)); }
-.onb-channels-uses strong { display: block; font-size: 13.5px; margin-bottom: 4px; }
-.onb-channels-uses p { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--onb-muted, #5c6b64); }
-.onb-channels-compare { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.onb-channel-card { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--onb-line, #e2e8e4); background: var(--onb-surface, #ffffff); display: grid; gap: 8px; align-content: start; }
-.onb-channel-card.is-recommended { border-color: color-mix(in srgb, var(--onb-accent, #1e7a56) 42%, var(--onb-line, #e2e8e4)); background: color-mix(in srgb, var(--onb-accent, #1e7a56) 4%, var(--onb-surface, #ffffff)); }
-.onb-channel-card header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.onb-channel-card header strong { font-size: 14.5px; }
-.onb-channel-badge { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--onb-accent, #1e7a56) 14%, transparent); color: var(--onb-accent, #1e7a56); }
-.onb-channel-badge.is-muted { background: var(--onb-surface-2, rgba(0, 0, 0, 0.05)); color: var(--onb-muted, #5c6b64); }
-.onb-channel-card ul { margin: 0; padding-left: 18px; display: grid; gap: 5px; font-size: 12.5px; line-height: 1.5; color: var(--onb-muted, #5c6b64); }
-.onb-channels-actions { justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+/* Step 5: 连接手机 */
+.onb-channels { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.onb-channels-actions { justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding-top: 14px; border-top: 1px solid var(--onb-line, #e2e8e4); margin-top: 2px; }
 @media (max-width: 760px) {
-  .onb-channels-uses, .onb-channels-compare { grid-template-columns: 1fr; }
+  .onb-steps { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+/* ---------- 初始化引导页整体视觉精修（大气、克制、易上手） ---------- */
+.mica-onboarding {
+  background-image: radial-gradient(
+    ellipse 80% 420px at 50% -80px,
+    color-mix(in srgb, var(--onb-green) 11%, transparent),
+    transparent 72%
+  );
+  -webkit-font-smoothing: antialiased;
+}
+.onb-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: color-mix(in srgb, var(--onb-surface) 88%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+.onb-header-tools button,
+.onb-header-tools .onb-guide-link {
+  min-height: 34px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 500;
+  transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease;
+}
+.onb-intro {
+  margin-bottom: 6px;
+}
+.onb-intro h1 {
+  font-size: clamp(24px, 3vw, 34px);
+  letter-spacing: -0.035em;
+}
+.onb-intro > p:last-child {
+  font-size: 14.5px;
+  max-width: 68ch;
+  margin-bottom: 22px;
+}
+.onb-steps {
+  gap: 12px;
+  margin-bottom: 22px;
+}
+.onb-steps li {
+  padding: 0 0 11px;
+  transition: color 0.16s ease, border-color 0.16s ease;
+}
+.onb-steps li strong {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.onb-steps span {
+  width: 26px;
+  height: 26px;
+  font-size: 12px;
+  font-weight: 650;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+.mica-onboarding .onb-steps [aria-current] span {
+  background: var(--onb-green);
+  border-color: var(--onb-green);
+  color: #102019;
+}
+.theme-light .mica-onboarding .onb-steps [aria-current] span {
+  color: #ffffff;
+}
+.onb-card {
+  border-radius: 16px;
+  padding: clamp(20px, 2.8vw, 32px);
+  box-shadow: 0 1px 2px rgba(15, 35, 25, 0.04), 0 14px 36px -16px rgba(15, 35, 25, 0.1);
+}
+.mica-onboarding button {
+  transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease, transform 0.12s ease;
+}
+.mica-onboarding button:not(:disabled):hover {
+  border-color: color-mix(in srgb, var(--onb-green) 48%, var(--onb-line));
+}
+.onb-actions .onb-primary {
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--onb-green) 24%, transparent);
+}
+.onb-actions .onb-primary:not(:disabled):hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--onb-green) 32%, transparent);
+}
+.mica-onboarding input:focus,
+.mica-onboarding textarea:focus,
+.mica-onboarding select:focus {
+  outline: none;
+  border-color: var(--onb-green);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--onb-green) 16%, transparent);
+}
+.onb-model-modes article {
+  border-radius: 14px;
+  padding: 16px 18px;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.onb-model-modes article:hover {
+  border-color: color-mix(in srgb, var(--onb-green) 36%, var(--onb-line));
+  box-shadow: 0 4px 16px -8px rgba(15, 35, 25, 0.08);
+}
+.onb-channels-host {
+  padding: 0;
+  background: transparent;
+}
+.onb-channels-host .settings-panel {
+  border: none;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.onb-step-btn {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 0 !important;
+  padding: 0 !important;
+  border: none !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.onb-step-btn:hover {
+  color: var(--onb-green);
+}
+.onb-channels-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }
