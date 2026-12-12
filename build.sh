@@ -134,10 +134,11 @@ ensure_build_pip() {
     fi
 }
 
+# 这段 heredoc 正文里的双引号必须成对：macOS 自带的 bash 3.2 会把它们当成 shell 引号，奇数个会让整个脚本解析失败。
 VERSION="$("$PYTHON_BIN" - "$BACKEND_DIR/mica/__init__.py" <<'PY'
 import pathlib, re, sys
 text = pathlib.Path(sys.argv[1]).read_text("utf-8")
-m = re.search(r"""__version__\s*=\s*["\x27]([^"\x27]+)["\x27]""", text)
+m = re.search(r"""__version__\s*=\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]""", text)
 print(m.group(1) if m else "0.1.2")
 PY
 )"
