@@ -15,7 +15,21 @@ from mica.search.port import ChunkSpec, IndexDocument, WeightedConcept
 from mica.search.primitives import norm_title_key
 
 SUPPORTS_CONTENTLESS_DELETE = sqlite3.sqlite_version_info >= (3, 43, 0)
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
+_DERIVED_TABLES = (
+    "doc_vectors",
+    "chunk_vectors",
+    "doc_relations",
+    "topic_cluster_cache",
+    "doc_key_concepts",
+    "doc_concepts",
+    "concept_stats",
+    "chunk_fts",
+    "chunks",
+    "doc_fts",
+    "doc_domains",
+    "indexed_docs",
+)
 
 
 from mica.core.primitives import now_iso as _now
@@ -69,6 +83,20 @@ class SqliteCatalogStore:
                 return
             conn = self._connect()
             try:
+                has_meta = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='index_meta'"
+                ).fetchone()
+                cur_ver = ""
+                if has_meta:
+                    vrow = conn.execute(
+                        "SELECT value FROM index_meta WHERE key='schema_version'"
+                    ).fetchone()
+                    cur_ver = str(vrow["value"]) if vrow else ""
+                if cur_ver and cur_ver != SCHEMA_VERSION:
+                    for tbl in _DERIVED_TABLES:
+                        conn.execute(f"DROP TABLE IF EXISTS {tbl}")
+                    conn.execute("DELETE FROM index_meta WHERE key IN ('schema_version', 'index_fingerprint', 'index_signature', 'last_synced_seq', 'workspace_epoch')")
+                    conn.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES ('backfill_status', 'pending')")
                 fts_opts = (
                     "content='', contentless_delete=1, tokenize='unicode61'"
                     if SUPPORTS_CONTENTLESS_DELETE
@@ -124,12 +152,15 @@ class SqliteCatalogStore:
                         char_start     INTEGER NOT NULL,
                         char_end       INTEGER NOT NULL,
                         passage_id     TEXT NOT NULL DEFAULT '',
+                        passage_end_id TEXT NOT NULL DEFAULT '',
+                        page_start     INTEGER,
+                        page_end       INTEGER,
                         chunk_hash     TEXT NOT NULL
                     );
                     CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_key, chunk_index);
 
                     CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(
-                        title, section_path, tokens,
+                        section_path, tokens,
                         {fts_opts}
                     );
 
@@ -139,6 +170,16 @@ class SqliteCatalogStore:
                         df             INTEGER NOT NULL DEFAULT 0,
                         PRIMARY KEY (namespace, concept)
                     );
+                    CREATE TABLE IF NOT EXISTS doc_key_concepts (
+                        namespace      TEXT NOT NULL DEFAULT 'default',
+                        doc_key        TEXT NOT NULL REFERENCES indexed_docs(doc_key) ON DELETE CASCADE,
+                        work_key       TEXT NOT NULL,
+                        concept        TEXT NOT NULL,
+                        weight         REAL NOT NULL,
+                        PRIMARY KEY (namespace, doc_key, concept)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_doc_key_concepts_work
+                        ON doc_key_concepts(namespace, work_key, concept);
                     CREATE TABLE IF NOT EXISTS doc_concepts (
                         namespace      TEXT NOT NULL DEFAULT 'default',
                         concept        TEXT NOT NULL,
@@ -312,8 +353,9 @@ class SqliteCatalogStore:
         for ch in chunks:
             cur = db.execute(
                 """INSERT INTO chunks(
-                    doc_key, chunk_index, section_path, char_start, char_end, passage_id, chunk_hash
-                ) VALUES (?,?,?,?,?,?,?)""",
+                    doc_key, chunk_index, section_path, char_start, char_end,
+                    passage_id, passage_end_id, page_start, page_end, chunk_hash
+                ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
                 (
                     doc.doc_key,
                     ch.chunk_index,
@@ -321,14 +363,45 @@ class SqliteCatalogStore:
                     ch.char_start,
                     ch.char_end,
                     ch.passage_id,
+                    ch.passage_end_id or ch.passage_id,
+                    ch.page_start,
+                    ch.page_end if ch.page_end is not None else ch.page_start,
                     ch.chunk_hash,
                 ),
             )
             inserted_chunk_ids.append(int(cur.lastrowid))
 
-        # 维护 work_key 维度概念倒排与全局 DF（增量 O(len(concepts))）
-        self._sync_work_concepts(db, doc.namespace, doc.work_key, concepts)
+        # 按 doc_key 分别存储后归并至 work_key，避免同 work 兄弟文档互相覆盖概念
+        db.execute(
+            "DELETE FROM doc_key_concepts WHERE namespace=? AND doc_key=?",
+            (doc.namespace, doc.doc_key),
+        )
+        dedup_concepts: dict[str, float] = {}
+        for c in concepts:
+            dedup_concepts[c.concept] = max(dedup_concepts.get(c.concept, 0.0), float(c.weight))
+        if dedup_concepts:
+            db.executemany(
+                "INSERT INTO doc_key_concepts(namespace, doc_key, work_key, concept, weight) VALUES (?,?,?,?,?)",
+                [(doc.namespace, doc.doc_key, doc.work_key, k, w) for k, w in dedup_concepts.items()],
+            )
+        if existing is not None and str(existing["work_key"]) != doc.work_key:
+            self._resync_work_concepts_from_docs(db, str(existing["namespace"]), str(existing["work_key"]))
+        self._resync_work_concepts_from_docs(db, doc.namespace, doc.work_key)
         return doc_rowid, inserted_chunk_ids, deleted_chunk_ids
+
+    @classmethod
+    def _resync_work_concepts_from_docs(
+        cls, db: sqlite3.Connection, namespace: str, work_key: str
+    ) -> None:
+        agg_rows = db.execute(
+            """SELECT concept, MAX(weight) AS weight
+               FROM doc_key_concepts c JOIN indexed_docs d ON d.doc_key=c.doc_key
+               WHERE c.namespace=? AND c.work_key=? AND d.disposition NOT IN ('archive','merge')
+               GROUP BY concept""",
+            (namespace, work_key),
+        ).fetchall()
+        merged = [WeightedConcept(str(r["concept"]), float(r["weight"])) for r in agg_rows]
+        cls._sync_work_concepts(db, namespace, work_key, merged)
 
     @staticmethod
     def _sync_work_concepts(
@@ -401,6 +474,8 @@ class SqliteCatalogStore:
                 "DELETE FROM doc_relations WHERE namespace=? AND (src_work_key=? OR dst_work_key=?)",
                 (namespace, work_key, work_key),
             )
+        else:
+            self._resync_work_concepts_from_docs(db, namespace, work_key)
         return doc_rowid, chunk_ids, work_key, namespace
 
     def invalidate(self) -> dict[str, Any]:

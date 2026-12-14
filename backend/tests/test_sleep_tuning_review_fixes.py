@@ -137,7 +137,8 @@ def test_review_2_switch_no_reason_leak_and_before_send_budget_cap(tmp_path: Pat
         tuning = app.state.sleep_tuning
         _seed_basic_domain(ws)
 
-        # 1. 默认 sleep.use_model=False：即使手动传 use_model=True，也绝不调用模型
+        # 1. 显式关闭 sleep.use_model=False：即使手动传 use_model=True，也绝不调用模型
+        _enable_sleep_model(ws, use_model=False)
         calls = 0
 
         def forbidden_llm(**kwargs: Any) -> dict[str, Any]:

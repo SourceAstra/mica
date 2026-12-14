@@ -1,4 +1,4 @@
-"""显式待解问题探针（Open Question Probe）与月度关注回顾（§8.3–§8.5，P04）。"""
+"""显式待解问题追踪（Question Tracking）与月度关注回顾（§8.3–§8.5，P04）。"""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ from typing import Any, Callable
 
 from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
+from mica.search.port import RetrievalFilter
+from mica.search.primitives import query_token_coverage
 
 STATUS_MAP_LEGACY = {
     "open": "active",
@@ -60,7 +62,9 @@ class QuestionStore:
         if refresh:
             with self.workspace.connection() as db:
                 active = db.execute(
-                    "SELECT id,revision_id,metadata FROM knowledge_questions WHERE json_extract(metadata,'$.status') NOT IN ('archived','closed','dismissed')"
+                    "SELECT id,revision_id FROM knowledge_questions "
+                    "WHERE json_extract(metadata,'$.status') NOT IN ('archived','closed','dismissed','suggested') "
+                    "AND checked_seq<(SELECT COALESCE(MAX(seq),0) FROM knowledge_revisions)"
                 ).fetchall()
             for row in active:
                 try:
@@ -279,35 +283,62 @@ class QuestionStore:
         return self._normalize(q)
 
     def _valid_matches(self, question: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
-        # P04: 固定 SQLite 读取快照，仅检索通过 VerificationGate 的 active 正式发布页
+        # P04: 复用统一检索内核召回 Top-15 正式发布页，再在固定读快照内做覆盖率与证据一致性校验
+        kw = (question.get("public_query") or question.get("keyword") or "").strip()
+        ans_page_id = str((question.get("answer") or {}).get("knowledge_id") or "")
+        if not kw:
+            with self.workspace.connection() as db:
+                seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM knowledge_revisions").fetchone()[0]
+            return [], seq
+
+        from mica.search.pipeline import get_search_runtime
+
+        rt = get_search_runtime(self.workspace)
+        rt.coordinator.ensure_indexed(sync_relations=False)
+        pq = rt.processor.build_query(kw)
+        dom = (question.get("domain") or "").strip()
+        flt = RetrievalFilter(
+            domains=(dom,) if dom else (),
+            scope="active",
+            source_types=("knowledge_page",),
+        )
+        doc_res = rt.pipeline.search_docs(kw, flt, limit=15)
+        page_ids = list(
+            dict.fromkeys(
+                str(h.meta.get("source_id") or "")
+                for h in doc_res.hits
+                if h.meta.get("source_id")
+            )
+        )
+        if ans_page_id and ans_page_id not in page_ids:
+            page_ids.append(ans_page_id)
+
         with self.workspace.connection() as db:
             db.execute("BEGIN")
             seq = db.execute(
                 "SELECT COALESCE(MAX(seq),0) FROM knowledge_revisions"
             ).fetchone()[0]
+            if not page_ids:
+                return [], seq
+            ph = ",".join("?" for _ in page_ids)
             rows = db.execute(
-                "SELECT r.* FROM knowledge_pages p JOIN knowledge_revisions r ON r.revision_id=p.revision_id WHERE p.status='active' ORDER BY r.seq DESC"
+                f"SELECT r.* FROM knowledge_pages p JOIN knowledge_revisions r ON r.revision_id=p.revision_id "
+                f"WHERE p.status='active' AND p.id IN ({ph})",
+                page_ids,
             ).fetchall()
+            by_id = {r["page_id"]: r for r in rows}
             matches = []
-            kw = (question.get("public_query") or question.get("keyword") or "").lower()
-            terms = [t for t in kw.split() if t]
-            for row in rows:
-                entry = self.knowledge._entry(row)
-                if question["domain"] and entry["domain"] != question["domain"]:
+            for pid in page_ids:
+                row = by_id.get(pid)
+                if row is None:
                     continue
-                hay = (
-                    entry.get("excerpt", "")
-                    + "\n"
-                    + entry.get("conditions", "")
-                    + "\n"
-                    + entry.get("title", "")
-                ).lower()
-                if not terms or not all(t in hay for t in terms):
+                entry = self.knowledge._entry(row)
+                if dom and entry["domain"] != dom:
                     continue
                 if entry.get("verification_decision") == "block":
                     continue
                 try:
-                    self.workspace.read_object(row["body_hash"])
+                    body_bytes = self.workspace.read_object(row["body_hash"])
                     item = self.knowledge._evidence(
                         db, entry["source_item_id"], entry["source_revision_id"]
                     )
@@ -319,6 +350,17 @@ class QuestionStore:
                     entry.get(key) != item.get(key)
                     for key in ("excerpt", "source_sha256", "start_line", "end_line")
                 ):
+                    continue
+                hay = "\n".join(
+                    (
+                        entry.get("title", ""),
+                        entry.get("excerpt", ""),
+                        entry.get("conditions", ""),
+                        body_bytes.decode("utf-8", errors="replace"),
+                    )
+                )
+                anchor_cov, cjk_cov = query_token_coverage(pq, hay)
+                if anchor_cov < 0.8 or cjk_cov < 0.6:
                     continue
                 matches.append(entry)
         return matches, seq
@@ -333,7 +375,9 @@ class QuestionStore:
         if question["status"] == "suggested":
             return self._normalize(question)
 
+        prev_progress = set(question.get("progress_matches") or [])
         matches, seq = self._valid_matches(question)
+        new_hits = [m for m in matches if m["revision_id"] not in prev_progress]
         answer = question.get("answer")
         if answer and not any(
             m["id"] == answer["knowledge_id"]
@@ -368,7 +412,17 @@ class QuestionStore:
                 "UPDATE knowledge_questions SET revision_id=?,metadata=?,checked_seq=? WHERE id=?",
                 (question["revision_id"], _json(question), seq, question_id),
             )
-        return self._normalize(question)
+        normalized = self._normalize(question)
+        # 无人值守模式：首次命中新过门禁修订即触发「问题回响」，同修订靠 progress_matches 幂等去重
+        if (
+            not answer
+            and new_hits
+            and question.get("status") != "dismissed"
+            and normalized.get("notify_on_satisfied", True)
+        ):
+            for hook in self._satisfied_hooks:
+                hook(normalized)
+        return normalized
 
     def answer(
         self,

@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterator
 
+from mica.config import runtime_config
 from mica.core.schema import track_search_changes
 from .output_language import read_value
 from . import runlog
@@ -17,7 +18,6 @@ from .taste import extract_concepts, normalize_concept
 from .workspace import WorkspaceError, _id, _json, _now
 
 PROCESSOR_VERSION = 1
-LEASE_SECONDS = 900
 SECTIONS = ("mechanism", "findings", "limits")
 _NUMBERS = re.compile(r"(?<![A-Za-z0-9_])[-+]?\d+(?:[.,]\d+)*(?:%|％)?")
 _CLAIM_NUMBERS = re.compile(
@@ -300,6 +300,14 @@ class ReadingSource:
     visibility: str
     source_hash: str = ""  # 原件哈希；旧数据里存的是文本哈希，故须不相等才算带原件（PDF 或网页快照）
 
+    extraction: dict[str, Any] | None = field(default=None, compare=False)
+
+    def for_reading(self) -> ReadingSource:
+        # 仅有原件不能证明已解析全部页面。
+        if self.coverage == "full_text" and (self.extraction or {}).get("status") in {"failed", "truncated", "needs_ocr"}:
+            return replace(self, coverage="excerpt")
+        return self
+
     @property
     def has_original(self) -> bool:
         return bool(self.source_hash) and self.source_hash != self.text_hash
@@ -502,7 +510,8 @@ class ReadingReports:
         active = row is not None and row["status"] == "generating" and row["lease_until"] > time.time()
         parsed = json.loads(row["report_json"]) if ready else None
         return {"status": "ready" if ready else "generating" if active else "not_generated",
-                "source": {"id": source.id, "title": source.title, "url": source.url, "coverage": source.coverage},
+                "source": {"id": source.id, "title": source.title, "url": source.url, "coverage": source.for_reading().coverage,
+                           **({"extraction": source.extraction} if source.extraction else {})},
                 "language": language, "saved_language": row["language"] if ready else None,
                 "report": parsed, "markdown": report_to_markdown(parsed)}
 
@@ -542,7 +551,7 @@ class ReadingReports:
             """INSERT INTO reading_reports VALUES(?,?,?,?,?,?,?,?,?)
                ON CONFLICT(source_id,language,processor_version) DO UPDATE SET
                status='generating',lease_token=excluded.lease_token,lease_until=excluded.lease_until""",
-            (_id(), *key, "generating", token, time.time() + LEASE_SECONDS, None, _now()),
+            (_id(), *key, "generating", token, time.time() + int(runtime_config.get("reading", "report_lease_seconds")), None, _now()),
         )
 
     def _restore_report(self, key: tuple[Any, ...], token: str) -> None:
@@ -560,6 +569,7 @@ class ReadingReports:
             )
 
     def generate(self, source: ReadingSource, *, model_uid: str = "") -> dict[str, Any]:
+        source = source.for_reading()
         if source.coverage not in {"full_text", "excerpt"}:
             raise WorkspaceError("精读来源正文覆盖范围无效", 422)
         token = _id()
@@ -667,6 +677,7 @@ class ReadingReports:
         if doc_kind not in DOC_KINDS:
             raise WorkspaceError("伴读文档类型无效", 422)
         skill_name = (skill_name or "").strip()
+        source = source.for_reading()
         if source.coverage not in {"full_text", "excerpt"}:
             raise WorkspaceError("精读来源正文覆盖范围无效", 422)
 

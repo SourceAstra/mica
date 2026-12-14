@@ -118,16 +118,6 @@ def test_library_item_groups_create_and_list(client: TestClient) -> None:
     assert any(g["name"] == "互连专题" for g in groups)
 
 
-def test_watch_targets_create_and_list(client: TestClient) -> None:
-    res = client.get("/api/v1/watch-targets")
-    assert res.status_code == 200
-    assert res.json()["watches"] == []
-    created = client.post("/api/v1/watch-targets", json={"title": "224G 量产", "domain": "交换芯片技术", "note": "关注 224G 量产"})
-    assert created.status_code == 200, created.text
-    watches = client.get("/api/v1/watch-targets").json()["watches"]
-    assert len(watches) == 1
-
-
 def test_onboarding_discovery_preview_and_suggest_sources(client: TestClient) -> None:
     profile = {
         "domains": ["大模型与推理系统"],

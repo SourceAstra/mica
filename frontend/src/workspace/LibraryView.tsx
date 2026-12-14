@@ -424,7 +424,7 @@ export function LibraryView({
           confirm: true,
         }),
       });
-      setProbeMsg("已挂起为待解问题探针；新证据通过门禁后将发出回响提醒。");
+      setProbeMsg("已加入后台问题追踪；新证据通过门禁后将发出回响提醒。");
     } catch (err) {
       setProbeMsg(message(err));
     }
@@ -642,7 +642,7 @@ export function LibraryView({
                     </small>
                     <input value={probeQueryDraft} onChange={(e) => setProbeQueryDraft(e.target.value)} />
                     <button type="button" className="v5-btn primary" onClick={confirmProbe}>
-                      ＋ 挂起为后台问题探针
+                      ＋ 挂起为后台问题追踪
                     </button>
                   </div>
                 ) : (

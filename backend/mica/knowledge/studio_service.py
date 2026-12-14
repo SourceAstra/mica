@@ -9,8 +9,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
 
+from mica.config import runtime_config
 from mica.core.primitives import WorkspaceError, now_iso
 from mica.knowledge import runlog
+from mica.knowledge.retrieval_evidence import bound_context, item_context, scoped_context
 from mica.knowledge.cancellation import is_cancelled
 from mica.knowledge.domain_policy import policy_for, single_policy_domain
 from mica.knowledge.notebooklm_cli import require_notebooklm_version, run_notebooklm
@@ -66,8 +68,6 @@ def run_studio_chat(
     studio = app_state.studio
     settings = app_state.settings
     knowledge = app_state.knowledge
-    usage = app_state.usage
-    taste = app_state.taste
     doc = ws.get_output(output_id)
     out = doc["output"]
     body = doc["body"]
@@ -80,33 +80,11 @@ def run_studio_chat(
         except WorkspaceError:
             source_is_local = False
 
-    # 加载用户在创作台钉选的核心智库参考文档（长文按当前写作意图定向抽段，不再硬截断头部）
-    from mica.search.pipeline import get_search_runtime
-    from mica.search.port import RetrievalFilter
-
+    pinned_contexts: list[dict[str, Any]] = []
     pinned_blocks: list[str] = []
     pinned_is_local = False
     policy_domains = [ref.get("domain") for ref in doc.get("bound_references", [])]
     focus_query = f"{message or ''} {selected_excerpt or ''}".strip()
-    search_rt = get_search_runtime(ws) if pinned_refs else None
-    if search_rt is not None and focus_query:
-        search_rt.coordinator.ensure_indexed()
-
-    def _scoped_excerpt(doc_key: str, fallback_text: str, *, limit_chars: int) -> str:
-        if search_rt is not None and focus_query and len(fallback_text) > limit_chars:
-            res = search_rt.pipeline.search_chunks(
-                focus_query,
-                RetrievalFilter(doc_keys=(doc_key,), scope="all"),
-                limit=3,
-                max_excerpt_chars=max(900, limit_chars // 2),
-            )
-            if res.hits:
-                segs = [
-                    (f"【{h.section_path}】\n{h.excerpt}" if h.section_path else h.excerpt)
-                    for h in res.hits
-                ]
-                return "\n\n".join(segs)[:limit_chars]
-        return fallback_text[:limit_chars]
 
     for ref in (pinned_refs or [])[:6]:
         if not isinstance(ref, dict):
@@ -122,33 +100,21 @@ def run_studio_chat(
                 policy_domains.append(entry.get("domain"))
                 if entry.get("visibility") != "public_source":
                     pinned_is_local = True
+                if entry.get("evidence_status") == "unavailable" or entry.get("status") == "retracted":
+                    raise WorkspaceError("知识页已撤回或证据失效", 409)
+                page = scoped_context(ws, f"page:{r_id}", entry["revision_id"], detail["markdown"], focus_query, 2200)
+                md_text = page.pop("body_text")
                 raw_extra = ""
                 if entry.get("source_item_id"):
-                    try:
-                        full_raw = ws.get_item(entry["source_item_id"]).get("text") or ""
-                        raw_extra = _scoped_excerpt(
-                            f"item:{entry['source_item_id']}", full_raw, limit_chars=2000
-                        )
-                    except WorkspaceError:
-                        pass
-                md_text = _scoped_excerpt(
-                    f"page:{r_id}", detail.get("markdown", "") or "", limit_chars=2200
-                )
+                    original = bound_context(ws, entry, focus_query, 2000)
+                    raw_extra = original.pop("body_text")
+                    page["source_context"] = original
+                pinned_contexts.append(page)
                 pinned_blocks.append(
                     f"#### [智库认知页] {entry['title']}（{entry['domain']}）\n"
                     f"适用条件：{entry.get('conditions', '')}\n"
                     f"{md_text}\n"
                     + (f"绑定原文节选：\n{raw_extra}" if raw_extra else "")
-                )
-                vis = entry.get("visibility", "local_only")
-                usage.record_event(
-                    target_type="knowledge_page",
-                    target_id=entry["id"],
-                    release_id=entry["revision_id"],
-                    action="cited_in_output",
-                    context_ref=output_id,
-                    visibility=vis,
-                    on_learning_event=taste.apply_usage_event,
                 )
             elif r_type == "item":
                 idoc = ws.get_item(r_id)
@@ -156,12 +122,14 @@ def run_studio_chat(
                 policy_domains.append(it.get("domain"))
                 if it.get("visibility") != "public_source":
                     pinned_is_local = True
-                txt = (idoc.get("text") or it.get("summary") or it.get("excerpt") or "").strip()
-                excerpt_txt = _scoped_excerpt(f"item:{r_id}", txt, limit_chars=3200)
+                context = item_context(ws, idoc, focus_query, 3200)
+                excerpt_txt = context.pop("body_text")
+                pinned_contexts.append(context)
                 pinned_blocks.append(
                     f"#### [智库参考文档] {it['title']}（{it.get('domain', '')}）\n{excerpt_txt}"
                 )
-        except WorkspaceError:
+        except WorkspaceError as exc:
+            runlog.log("STUDIO", "pinned", "unavailable", target=r_id, error=str(exc))
             continue
 
     if active_profile is None:
@@ -319,6 +287,7 @@ def run_studio_chat(
         "assistant_message": assistant_msg,
         "updated": updated,
         "revise_meta": revise_meta,
+        "pinned_contexts": pinned_contexts,
         "model_uid": res["model_uid"],
         "duration_ms": res["duration_ms"],
     }
@@ -331,7 +300,6 @@ _TARGET_LENGTH_RANGES: dict[str, tuple[int, int]] = {
     "xlong": (10000, 16000),   # 系列专题 / 白皮书
 }
 # 篇幅封顶不应超过 writing 池的输出上限，否则只是徒增等待
-_MAX_WRITING_TOKENS = 20000
 
 def _skills_registry(app_state: Any, ws: WorkspaceStore):
     registry = getattr(app_state, "skills", None)
@@ -492,8 +460,10 @@ def prepare_synthesis_context(
     if spec.get("rubric"):
         type_prompt = f"{type_prompt}\n附加评审侧重点：{spec['rubric']}"
 
+    writing_cfg = (app_state.settings.get_model_pool().get("app_configs") or {}).get("writing") or {}
+    corpus_cap = max(4000, int(writing_cfg.get("max_item_chars") or 40000))
     corpus_blocks = [*primary_blocks, *other_blocks]
-    joined_corpus = "\n\n---\n\n".join(corpus_blocks)[:28000]
+    joined_corpus = "\n\n---\n\n".join(corpus_blocks)[:corpus_cap]
     if custom_title:
         draft_title = custom_title
     elif len(titles) == 1:
@@ -562,7 +532,7 @@ def prepare_synthesis_context(
         "skill": skill_spec.to_meta_dict() if skill_spec is not None else None,
         "max_output_tokens": (
             # 中英文混排约 1 字 ≈ 0.75 token，上限再留 25% 余量给 Markdown 标记
-            min(_MAX_WRITING_TOKENS, int(length_range[1] * 0.75 * 1.25) + 256)
+            min(int(runtime_config.get("writing", "max_writing_tokens")), int(length_range[1] * 0.75 * 1.25) + 256)
             if length_range
             else 0
         ),

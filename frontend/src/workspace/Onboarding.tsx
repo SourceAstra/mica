@@ -209,8 +209,7 @@ export function WorkspaceEntry({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [automaticCollection, setAutomaticCollection] = useState(true);
-  const [autoScreening, setAutoScreening] = useState(false);
-  const [collectionTime, setCollectionTime] = useState("01:30");
+  const [collectionTime, setCollectionTime] = useState("06:30");
   const [collectionTimezone, setCollectionTimezone] = useState("");
   const [light, setLight] = useState(() => {
     try {
@@ -334,7 +333,7 @@ export function WorkspaceEntry({
       ]);
       setWorkspaceKeywords(prompts?.value.high_keywords || []);
       setKeywordOverride(null);
-      setCollectionTime(onb.collection_schedule?.time || "01:30");
+      setCollectionTime(onb.collection_schedule?.time || "06:30");
       setCollectionTimezone(onb.collection_schedule?.timezone || "");
       adopt(onb);
       setBootFailed(false);
@@ -623,7 +622,6 @@ export function WorkspaceEntry({
           ...(keywordOverride !== null || (!wasActive && selectedKeywords.length) ? { high_keywords: selectedKeywords } : {}),
           ...(!wasActive && sourcePlan?.exclude_keywords.length ? { exclude_keywords: sourcePlan.exclude_keywords } : {}),
           ...(!wasActive ? { local_collection_time: canSchedule && automaticCollection ? collectionTime : "" } : {}),
-          ...(!wasActive ? { enable_auto_screening: Boolean(activeModel && autoScreening) } : {}),
         }),
       });
       adopt(activated, { keepStep: true });
@@ -1143,26 +1141,20 @@ export function WorkspaceEntry({
                                   onChange={(event) => setAutomaticCollection(event.target.checked)} />
                                 <strong>自动接收公开更新</strong>
                               </label>
-                              {automaticCollection ? (
-                                <>
-                                  <label className="onb-schedule-time">
-                                    每日采集时间
-                                    <input type="time" required value={collectionTime}
-                                      onChange={(event) => setCollectionTime(event.target.value)} />
-                                    <small>{collectionTimezone || "工作区时区"}</small>
-                                  </label>
-                                  <p>每天从设定时间开始采集到期的已启用来源。</p>
-                                </>
-                              ) : <p>首次试采仍会运行。来源启用后可在发现中手动采集。</p>}
-                              {activeModel ? (
-                                <label className="onb-schedule-option">
-                                  <input type="checkbox" checked={autoScreening}
-                                    onChange={(event) => setAutoScreening(event.target.checked)} />
-                                  <span>同时开启每日自动 AI 筛选（03:30，消耗已配置模型额度）</span>
-                                </label>
-                              ) : (
-                                <p className="onb-muted">当前未配置可用模型：首次试采以 0 Token 运行，采集到的原文将在「今日 / 发现」等待配置模型后筛选。</p>
-                              )}
+                                {automaticCollection ? (
+                                  <>
+                                    <label className="onb-schedule-time">
+                                      首选更新时间
+                                      <input type="time" required value={collectionTime}
+                                        onChange={(event) => setCollectionTime(event.target.value)} />
+                                      <small>{collectionTimezone || "工作区时区"}</small>
+                                    </label>
+                                    <p>激活后自动设为首选时刻与 12 小时后早晚两档；采完自动筛选与提炼。</p>
+                                  </>
+                                ) : <p>首次试采仍会运行，采完自动筛选；来源启用后可在发现页手动采集。</p>}
+                                {!activeModel && (
+                                  <p className="onb-muted">当前未配置可用模型：首采与更新后自动走 0 Token 规则筛选，配好模型后自动 AI 提炼。</p>
+                                )}
                             </div>
                           </div>
                         )}

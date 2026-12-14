@@ -575,37 +575,23 @@ export type SourceSuggestion = Pick<
   query_version?: string;
 };
 
-export type DiscoveryStage = {
-  enabled: boolean; time: string; model_uid: string; use_default_model?: boolean; auto_recommend?: boolean;
-  entries_per_source_run?: number; candidate_retention_limit?: number;
-  http_timeout_seconds?: number; http_total_timeout_seconds?: number; arxiv_results?: number;
-  source_backoff_hours?: number; source_backoff_max_hours?: number;
-  dedup_days?: number; dedup_reference_limit?: number; continuation_minutes?: number;
-  round_limit?: number; concurrency?: number;
-  excerpt_limit?: number; excerpt_attempts?: number; excerpt_timeout_seconds?: number;
-  excerpt_backoff_minutes?: number; excerpt_backoff_max_minutes?: number;
-  job_attempts?: number; job_backoff_minutes?: number; job_backoff_max_minutes?: number;
+export type DiscoveryCollection = {
+  enabled: boolean;
+  times: string[];
+  auto_recommend?: boolean;
 };
 
 export type DiscoveryPolicy = {
   version: 1;
   timezone: string;
-  collection: DiscoveryStage;
-  screening: DiscoveryStage;
-  sleep?: Pick<DiscoveryStage, "enabled" | "time"> & {
+  collection: DiscoveryCollection;
+  sleep?: {
+    enabled: boolean;
+    time: string;
     use_model?: boolean;
     auto_search?: boolean;
-    max_calls_per_night?: number;
-    tuning_window_days?: number;
+    tuning_enabled?: boolean;
   };
-};
-
-export type DiscoveryLimitField = {
-  key: Exclude<keyof DiscoveryStage, "enabled" | "time" | "model_uid" | "use_default_model" | "auto_recommend">;
-  label: string;
-  default: number;
-  min: number;
-  max: number;
 };
 
 export type DiscoveryScreeningProgress = {
@@ -646,8 +632,20 @@ type DiscoveryJob<Result> = {
   attempts?: number;
 };
 
+export type DiscoveryCollectionStatus = {
+  running: boolean;
+  total: number;
+  completed: number;
+  imported_count: number;
+  failed_sources: number;
+  started_at: string;
+  finished_at: string | null;
+  cancelled?: boolean;
+};
+
 export type DiscoveryScreeningStatus = {
   screening: DiscoveryJob<DiscoveryProcessingResult> | null;
+  collection?: DiscoveryCollectionStatus | null;
   timezone: string;
   automatic_enabled: boolean;
   model_ready?: boolean;
@@ -668,7 +666,6 @@ export type DiscoveryCollectionToday = {
 export type DiscoveryOverview = {
   revision_id: string;
   value: DiscoveryPolicy;
-  limit_fields?: Record<"collection" | "screening", DiscoveryLimitField[]>;
   jobs: {
     recommend?: DiscoveryJob<{ sources: SourceSuggestion[]; model_uid: string; generated_at: string; budget_exhausted: boolean }>;
     screening?: DiscoveryJob<DiscoveryProcessingResult>;
@@ -770,16 +767,8 @@ export type DomainBranch = {
   locked: boolean;
   baseline_page_id: string | null;
   created_at: string;
-};
-
-export type WatchTarget = {
-  id: string;
-  domain: string;
-  title: string;
-  target_type: "spec" | "repo" | "author" | "journal" | "product";
-  url: string;
-  urgent: boolean;
-  active: boolean;
+  keywords: string[];
+  base_terms: string[];
 };
 
 export type QuestionProbe = {
@@ -1511,7 +1500,7 @@ export type MissingEvidence = {
 
 export type DeepIntelFinding = {
   id: string;
-  target_type: "branch" | "output";
+  target_type: "branch" | "output" | "question";
   target_id: string;
   target_title: string;
   domain: string;
@@ -1526,6 +1515,7 @@ export type DeepIntelFinding = {
   why_relevant: string;
   suggested_action: string;
   status: "new" | "kept" | "dismissed";
+  kept_item_id?: string;
   created_at: string;
 };
 

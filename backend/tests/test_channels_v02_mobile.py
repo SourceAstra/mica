@@ -845,6 +845,48 @@ class MobileV02Tests(unittest.TestCase):
             with env.workspace.connection() as db:
                 self.assertIsNone(db.execute("SELECT 1 FROM feed_candidates WHERE url=?", (fs["url"],)).fetchone())
 
+    def test_inbox_wechat_tempkey_links_never_merge_into_one_signal(self) -> None:
+        """同公众号两条 tempkey 链接送发现必须各成信号（12-14 事故：URL 占位标题撞 cluster_key 误合并）。"""
+        import shutil
+        from starlette.applications import Starlette
+        from starlette.responses import JSONResponse
+        from starlette.testclient import TestClient
+        from tests.test_v5_1_taste_sleep_loop import _make_env
+        from mica.api.inbox import inbox_routes
+        from mica.channels.store import ChannelStore
+        from mica.knowledge.inbox import InboxService
+        from mica.knowledge.workspace import WorkspaceError
+
+        env_dir = tempfile.mkdtemp(prefix="mica_inbox_tempkey_")
+        self.addCleanup(shutil.rmtree, env_dir, True)
+        env = _make_env(Path(env_dir))
+        store = ChannelStore(env.workspace, env.settings); store.open()
+        inbox = InboxService(env.workspace); inbox.open()
+        app = Starlette(
+            routes=inbox_routes(),
+            exception_handlers={WorkspaceError: lambda _r, e: JSONResponse({"detail": str(e)}, status_code=e.status)},
+        )
+        app.state.workspace, app.state.inbox, app.state.briefing, app.state.reading_sources = env.workspace, inbox, env.briefing, env.reading_sources
+        app.state.channel_hub = SimpleNamespace(store=store)
+
+        def _clip(tempkey: str) -> dict:
+            return store.upsert_mobile_inbox_link(
+                url=f"https://mp.weixin.qq.com/s?__biz=MzU5MDkyNzA4Nw%3D%3D&tempkey={tempkey}&xtrack=1",
+                raw_url=f"https://mp.weixin.qq.com/s?__biz=MzU5MDkyNzA4Nw==&tempkey={tempkey}&xtrack=1",
+                channel_id="feishu", fail_reason="wechat_mp_restricted",
+            )
+
+        clip_a, clip_b = _clip("aaa%3D%3D"), _clip("bbb%3D%3D")
+        with TestClient(app) as client:
+            acc_a = client.post(f"/api/v1/inbox/mobile/{clip_a['id']}/accept", json={"is_private": False}).json()
+            acc_b = client.post(f"/api/v1/inbox/mobile/{clip_b['id']}/accept", json={"is_private": False}).json()
+            self.assertEqual((acc_a["status"], acc_b["status"]), ("imported", "imported"))
+            self.assertNotEqual(acc_a["cluster_id"], acc_b["cluster_id"])
+            with env.workspace.connection() as db:
+                for cl_id in (acc_a["cluster_id"], acc_b["cluster_id"]):
+                    n = db.execute("SELECT COUNT(*) FROM signal_cluster_members WHERE cluster_id=?", (cl_id,)).fetchone()[0]
+                    self.assertEqual(n, 1)
+
     def test_mobile_submit_source_collected_and_feishu_file_direct_to_vault(self) -> None:
         from mica.channels.ingest import MOBILE_SUBMIT_SOURCE_ID, ensure_mobile_submit_source
 

@@ -104,6 +104,27 @@
     font-weight: 600;
   }
 
+  .settings-navigation-advanced > summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 12px 6px;
+    color: var(--muted);
+    font-size: .75rem;
+    font-weight: 500;
+    letter-spacing: .02em;
+    cursor: pointer;
+    list-style: none;
+  }
+
+  .settings-navigation-advanced > summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .settings-navigation-advanced[open] > summary svg {
+    transform: rotate(180deg);
+  }
+
   .settings-category {
     display: none;
   }

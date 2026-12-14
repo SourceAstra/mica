@@ -14,7 +14,7 @@ from mica.search.port import (
     RelatedWork,
     RetrievalFilter,
 )
-from mica.search.primitives import GENERIC_CONCEPTS, jaccard, norm_title_key, title_tokens
+from mica.search.primitives import GENERIC_CONCEPTS, jaccard, title_tokens, tokenize_for_fts
 
 # 强关联硬门槛与数量封顶（宁缺毋滥，绝不凑数）
 MIN_STRONG_REL_SCORE = 0.28
@@ -139,8 +139,14 @@ class SqliteIdfRelationPlugin:
                 )
                 return 0
 
-            # 拉取候选作品的规范元数据与活跃态
-            cand_keys = list(cand_shared.keys())[:200]
+            # 按共享加权概念总分排序后再截断，避免字典序前 200 丢掉真正强关联
+            cand_keys = [
+                wk
+                for wk, _ in sorted(
+                    cand_shared.items(),
+                    key=lambda kv: (-sum(w for _, w in kv[1]), -len(kv[1]), kv[0]),
+                )[:200]
+            ]
             cph = ",".join("?" for _ in cand_keys)
             meta_rows = db.execute(
                 f"""SELECT d.work_key, d.doc_key, d.title, d.norm_title_key, d.knowledge_delta,
@@ -162,7 +168,7 @@ class SqliteIdfRelationPlugin:
             src_norm = str(src_doc["norm_title_key"] or "")
             src_dom = str(src_doc["domain"] or "")
 
-            strong_edges: list[tuple[str, float, str, list[str], list[int]]] = []
+            strong_edges: list[tuple[str, float, str, list[str]]] = []
             for dst_wk, pairs in cand_shared.items():
                 meta = cand_meta.get(dst_wk)
                 if meta is None:
@@ -192,21 +198,17 @@ class SqliteIdfRelationPlugin:
                 else:
                     rel_kind = "same_topic"
 
-                # 挂载对方文档中最多 2 个高置信关联章节（section_path 命中共享概念或首节）
-                ev_chunks = self._pick_evidence_chunks(
-                    db, str(meta["doc_key"]), shared_names[:4]
-                )
-                strong_edges.append((dst_wk, score, rel_kind, shared_names[:5], ev_chunks))
+                strong_edges.append((dst_wk, score, rel_kind, shared_names[:5]))
 
-            strong_edges.sort(key=lambda e: -e[1])
+            strong_edges.sort(key=lambda e: (-e[1], e[0]))
             kept = strong_edges[:MAX_STORED_EDGES_PER_WORK]
-
             ts = _now()
             db.execute(
                 "DELETE FROM doc_relations WHERE namespace=? AND src_work_key=?",
                 (namespace, work_key),
             )
-            for dst_wk, score, rel_kind, shared, ev_chunks in kept:
+            for dst_wk, score, rel_kind, shared in kept:
+                ev_chunks = self._pick_evidence_chunks(db, cand_meta[dst_wk]["doc_key"], shared)
                 db.execute(
                     """INSERT INTO doc_relations(
                         namespace, src_work_key, dst_work_key, score, lex_score, vec_score,
@@ -226,7 +228,7 @@ class SqliteIdfRelationPlugin:
                 )
 
             # 反向仅增量更新 Top-8 强邻居（且仅在进入对方 Top-12 时替换，防止写放大）
-            for dst_wk, score, rel_kind, shared, _ in kept[:MAX_REVERSE_UPDATES]:
+            for dst_wk, score, rel_kind, shared in kept[:MAX_REVERSE_UPDATES]:
                 rev_ev = self._pick_evidence_chunks(db, str(src_doc["doc_key"]), shared[:4])
                 db.execute(
                     """INSERT INTO doc_relations(
@@ -268,22 +270,31 @@ class SqliteIdfRelationPlugin:
     def _pick_evidence_chunks(
         db: Any, doc_key: str, shared_concepts: list[str]
     ) -> list[int]:
-        rows = db.execute(
-            "SELECT chunk_id, section_path FROM chunks WHERE doc_key=? ORDER BY chunk_index LIMIT 24",
-            (doc_key,),
-        ).fetchall()
-        if not rows:
+        phrases = [tokenize_for_fts(c) for c in shared_concepts[:4]]
+        expr = " OR ".join(f'tokens:"{phrase}"' for phrase in phrases if phrase)
+        if not expr:
             return []
-        matched: list[int] = []
-        for r in rows:
-            sp = str(r["section_path"] or "").lower()
-            if sp and any(c in sp for c in shared_concepts):
-                matched.append(int(r["chunk_id"]))
-                if len(matched) >= 2:
-                    return matched
-        if not matched:
-            matched.append(int(rows[0]["chunk_id"]))
-        return matched[:2]
+        # 限制到作品成员的连续行号范围，报告只提供概念线索。
+        docs = db.execute(
+            """SELECT d.doc_key,
+                      (SELECT MIN(chunk_id) FROM chunks WHERE doc_key=d.doc_key),
+                      (SELECT MAX(chunk_id) FROM chunks WHERE doc_key=d.doc_key)
+               FROM indexed_docs src JOIN indexed_docs d ON d.namespace=src.namespace AND d.work_key=src.work_key
+               WHERE src.doc_key=? AND d.disposition NOT IN ('archive','merge') AND d.doc_key NOT LIKE 'report:%'
+               ORDER BY (d.doc_key=?) DESC, d.doc_key""",
+            (doc_key, doc_key),
+        )
+        for key, lo, hi in docs:
+            if lo is None:
+                continue
+            rows = db.execute(
+                """SELECT c.chunk_id FROM chunk_fts JOIN chunks c ON c.chunk_id=chunk_fts.rowid
+                   WHERE chunk_fts MATCH ? AND chunk_fts.rowid BETWEEN ? AND ? AND c.doc_key=?
+                   ORDER BY bm25(chunk_fts, 2.0, 1.0), c.chunk_id LIMIT 2""", (expr, lo, hi, key),
+            ).fetchall()
+            if rows:
+                return [int(row[0]) for row in rows]
+        return []
 
     def remove_work(self, work_key: str, *, namespace: str = "default") -> None:
         with self.catalog.connection(write=True) as db:
@@ -384,7 +395,7 @@ class SqliteIdfRelationPlugin:
                        (SELECT domain FROM doc_domains dd WHERE dd.namespace=d.namespace AND dd.doc_key=d.doc_key LIMIT 1) AS domain
                 FROM indexed_docs d
                 WHERE d.namespace=? AND d.work_key IN ({ph})
-                  AND d.disposition NOT IN ('archive','merge'){vis_sql}
+                  AND d.disposition NOT IN ('archive','merge') AND d.doc_key NOT LIKE 'report:%'{vis_sql}
                 ORDER BY CASE WHEN d.source_type='knowledge_page' THEN 0 ELSE 1 END, d.updated_at DESC""",
             params,
         ).fetchall()
@@ -401,15 +412,16 @@ class SqliteIdfRelationPlugin:
                 ev_ids.extend(int(x) for x in json.loads(r["evidence_chunks"] or "[]")[:2])
             except (TypeError, ValueError):
                 pass
-        sec_by_cid: dict[int, str] = {}
+        evidence: dict[int, dict[str, Any]] = {}
         if ev_ids:
             eph = ",".join("?" for _ in set(ev_ids))
             for cr in db.execute(
-                f"SELECT chunk_id, section_path FROM chunks WHERE chunk_id IN ({eph})",
+                f"""SELECT c.chunk_id, c.doc_key, c.section_path, c.passage_id, c.passage_end_id,
+                           c.char_start, c.char_end, c.page_start, c.page_end, d.revision_id, d.text_hash
+                    FROM chunks c JOIN indexed_docs d ON d.doc_key=c.doc_key WHERE c.chunk_id IN ({eph})""",
                 list(set(ev_ids)),
             ).fetchall():
-                if cr["section_path"]:
-                    sec_by_cid[int(cr["chunk_id"])] = str(cr["section_path"])
+                evidence[int(cr["chunk_id"])] = dict(cr)
 
         out: list[RelatedWork] = []
         exclude = set(flt.exclude_work_keys)
@@ -428,7 +440,13 @@ class SqliteIdfRelationPlugin:
                 cids = [int(x) for x in json.loads(r["evidence_chunks"] or "[]")[:2]]
             except (TypeError, ValueError):
                 cids = []
-            ev_secs = tuple(dict.fromkeys(sec_by_cid[c] for c in cids if c in sec_by_cid))
+            ev = tuple(evidence[c] for c in cids if c in evidence)
+            if ev:
+                owner = next((d for d in doc_rows if d["doc_key"] == ev[0]["doc_key"] and d["work_key"] == wk), None)
+                if owner is not None:
+                    meta = dict(owner)
+                ev = tuple(e for e in ev if e["doc_key"] == meta["doc_key"])
+            ev_secs = tuple(dict.fromkeys(e["section_path"] for e in ev if e["section_path"]))
             out.append(
                 RelatedWork(
                     work_key=wk,
@@ -443,6 +461,7 @@ class SqliteIdfRelationPlugin:
                     relation_kind=str(r["relation_kind"] or "same_topic"),
                     shared_concepts=shared,
                     evidence_sections=ev_secs,
+                    evidence_chunks=ev,
                     updated_at=str(meta.get("updated_at") or ""),
                     summary=str(meta.get("summary") or ""),
                 )

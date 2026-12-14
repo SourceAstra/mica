@@ -574,11 +574,10 @@ class DeliveryStore:
         domain = entry.get("domain", "")
         change_kind = entry.get("change_kind", "NEW")
 
-        # 检查是否命中活跃工作任务或问题探针 (R1) / 锁定来源 (R2) / 监视目标 (R5)
+        # 检查是否命中活跃工作任务或问题追踪 (R1) / 锁定来源 (R2)
         triggered_rule = ""
         gap_hint = f"命中关注领域「{domain}」"
         gap_target = None
-        urgent = False
 
         with self.workspace.connection() as db:
             if db.execute(
@@ -591,17 +590,6 @@ class DeliveryStore:
                 if src:
                     triggered_rule = "R2"
                     gap_hint = f"锁定来源「{src['title']}」在领域「{domain}」有新知识发布"
-            if not triggered_rule and db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_targets'"
-            ).fetchone():
-                wt = db.execute(
-                    "SELECT id, title, urgent FROM watch_targets WHERE active=1 AND domain=? LIMIT 1",
-                    (domain,),
-                ).fetchone()
-                if wt and wt["title"].lower() in (entry.get("title", "") + entry.get("excerpt", "")).lower():
-                    triggered_rule = "R5"
-                    urgent = bool(wt["urgent"])
-                    gap_hint = f"监视目标「{wt['title']}」出现新事件"
             if not triggered_rule and change_kind in ("UPDATE", "SUPERSEDE", "CONTRADICT"):
                 out = db.execute(
                     "SELECT o.id, json_extract(r.metadata,'$.title') AS title FROM outputs o JOIN output_revisions r ON r.revision_id=o.revision_id ORDER BY o.updated_at DESC LIMIT 1"
@@ -625,15 +613,24 @@ class DeliveryStore:
             gap_hint=gap_hint,
             gap_target_ref=gap_target,
             is_restricted=is_restricted,
-            urgent=urgent,
+            urgent=False,
         )
 
     def on_question_satisfied(self, question: dict[str, Any]) -> None:
-        """T0 R4：显式探针经门禁重验转为 satisfied 后即时点破提醒。"""
+        """T0 R4：问题追踪命中过门禁新证据后即时发出「问题回响」提醒。"""
         if not question.get("notify_on_satisfied", True):
             return
         words = workspace_words(self.workspace)
-        ans = question.get("answer") or {}
+        top = (question.get("matches") or [None])[0]
+        ans = question.get("answer") or (
+            {
+                "knowledge_id": top.get("id", ""),
+                "knowledge_revision_id": top.get("revision_id", ""),
+                "title": top.get("title", ""),
+            }
+            if isinstance(top, dict)
+            else {}
+        )
         rel_id = ans.get("knowledge_revision_id", question["revision_id"])
         self.enqueue_item(
             tier="T0",

@@ -1,0 +1,370 @@
+"""定向深挖、检索底座补强与问题追踪闭环回归单测（纯本地替身，不触外网）。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from mica.ingest.doc_extract import _collect_pdf_pages
+from mica.knowledge import deep_intel as deep_intel_mod
+from mica.knowledge.deep_intel import (
+    MAX_EXTRA_KEYWORDS,
+    DeepIntelService,
+    _build_public_queries,
+    _resolve_academic_engines,
+    branch_base_terms,
+    normalize_keywords,
+)
+from mica.knowledge.delivery import DeliveryStore
+from mica.knowledge.gate import VerificationGate
+from mica.knowledge.questions import QuestionStore
+from mica.knowledge.releases import KnowledgeStore
+from mica.knowledge.settings import SettingsStore
+from mica.knowledge.sources import DomainBranchStore, SourceStore
+from mica.knowledge.usage import UsageStore
+from mica.knowledge.workspace import WorkspaceError, WorkspaceStore
+from mica.search.pipeline import get_search_runtime
+from mica.search.port import RetrievalFilter
+
+
+def _setup(tmp_path: Path) -> SimpleNamespace:
+    ws = WorkspaceStore(tmp_path)
+    ws.open()
+    gate = VerificationGate(ws)
+    gate.open()
+    usage = UsageStore(ws)
+    usage.open()
+    settings = SettingsStore(ws)
+    settings.open()
+    knowledge = KnowledgeStore(ws, gate)
+    knowledge.open()
+    sources = SourceStore(ws, settings=settings)
+    sources.open()
+    branches = DomainBranchStore(ws)
+    branches.open()
+    questions = QuestionStore(ws, knowledge)
+    questions.open()
+    # 本文件不提交评价，rate_article 给个不会被调用的替身即可
+    delivery = DeliveryStore(ws, settings, usage, rate_article=lambda *_a, **_k: {"feedback": {}})
+    delivery.open()
+    questions.add_satisfied_hook(delivery.on_question_satisfied)
+    deep_intel = DeepIntelService(ws, settings, sources, knowledge)
+    deep_intel.open()
+    return SimpleNamespace(
+        workspace=ws,
+        settings=settings,
+        knowledge=knowledge,
+        sources=sources,
+        branches=branches,
+        questions=questions,
+        delivery=delivery,
+        deep_intel=deep_intel,
+    )
+
+
+def _publish_page(
+    env: SimpleNamespace,
+    *,
+    title: str,
+    excerpt: str,
+    conditions: str,
+    domain: str,
+    req_id: str,
+    claims: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    item = env.workspace.import_item(
+        filename=f"{req_id}.txt",
+        title=title,
+        domain=domain,
+        media_type="text/plain",
+        data=excerpt.encode("utf-8"),
+        text=excerpt,
+        origin="user_provided",
+        origin_url=f"https://example.org/{req_id}",
+        visibility="public_source",
+    )
+    rev = env.workspace.review_item(item["id"], revision_id=item["revision_id"], excerpt=excerpt)
+    return env.knowledge.publish(
+        item_id=item["id"],
+        item_revision_id=rev["revision_id"],
+        conditions=conditions,
+        title=title,
+        request_id=req_id,
+        confirm=True,
+        claims=claims,
+    )
+
+
+def test_branch_hunt_fixes_500_injects_baseline_and_protects_p01(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _setup(tmp_path)
+    page = _publish_page(
+        env,
+        title="SRv6 uSID 压缩头实测基线",
+        excerpt="实测 16-bit uSID 容器单跳转发延迟为 420ns。",
+        conditions="400G 骨干网拓扑",
+        domain="芯片架构",
+        req_id="base-srv6",
+        claims=[{"subject": "SRv6 uSID", "assertion": "16-bit uSID 延迟 420ns", "qualifiers": "400G", "is_key": True}],
+    )
+    branch = env.branches.attach_baseline("芯片架构", "SRv6 uSID", page["id"])
+    # 已确认问题：仅 public_query 进上下文，私有 text 绝不泄露；未确认 suggested 问题不参与
+    env.questions.create(text="私有内网拓扑SECRET_INTERNAL_99", keyword="uSID MRC", domain="芯片架构")
+    env.questions.suggest(text="未确认私密问题SECRET_UNCONFIRMED", public_query="UNCONFIRMED_TOKEN", domain="芯片架构")
+
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(env.deep_intel, "_web_search_available", lambda: True)
+    monkeypatch.setattr(
+        env.settings,
+        "search_query",
+        lambda q, **_kw: {"results": [{"title": "SRv6 MRC 实测", "url": "https://example.org/mrc", "content": "MRC 降低 35% 封装开销"}]},
+    )
+    monkeypatch.setattr(
+        deep_intel_mod.ArxivAdapter,
+        "fetch",
+        lambda _self, _url: [
+            {"title": "SRv6 uSID Overhead Study", "url": "https://arxiv.org/abs/2501.12345v1", "excerpt": "uSID reduces header 35%"},
+            {"title": "SRv6 uSID Overhead Study", "url": "https://arxiv.org/pdf/2501.12345v2", "excerpt": "v2 pdf mirror"},
+        ],
+    )
+    monkeypatch.setattr(
+        env.settings,
+        "get_model_pool",
+        lambda: {"models": [{"uid": "m1", "enabled": True, "api_key_configured": True}]},
+    )
+
+    def fake_invoke(**kwargs: Any) -> dict[str, Any]:
+        captured["payload"] = json.loads(kwargs["messages"][0]["content"])
+        return {
+            "reply": json.dumps({
+                "items": [{
+                    "url": "https://arxiv.org/abs/2501.12345",
+                    "title": "SRv6 uSID 开销新实测",
+                    "impact": "data_update",
+                    "evidence_level": "primary",
+                    "key_params": "35% header reduction",
+                    "summary": "补充最新实验数据",
+                    "why_relevant": "推进基线指标",
+                }]
+            })
+        }
+
+    monkeypatch.setattr(env.settings, "invoke_pool_model", fake_invoke)
+
+    res = env.deep_intel.hunt(target_type="branch", target_id=branch["id"])
+    assert res["status"] == "found" and res["found"] == 1
+    assert "16-bit uSID 延迟 420ns" in captured["payload"]["known_baseline"]
+    serialized = json.dumps(captured["payload"], ensure_ascii=False)
+    assert "SECRET_INTERNAL_99" not in serialized
+    assert "UNCONFIRMED_TOKEN" not in serialized
+    # arXiv v1/v2/pdf 规范合并去重后仅保留 1 条 arXiv 候选 + 1 条公开搜索
+    assert len(captured["payload"]["candidates"]) == 2
+    assert res["items"][0]["url"] == "https://arxiv.org/abs/2501.12345"
+
+
+def test_engine_routing_no_channel_and_orthogonal_queries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _resolve_academic_engines("auto", "宏观财经", "美联储利率") == set()
+    assert _resolve_academic_engines("auto", "芯片架构", "CXL 交换机") == {"arxiv"}
+    assert _resolve_academic_engines("auto", "临床医学", "NSCLC 靶向") == {"pubmed"}
+    pairs = _build_public_queries("CXL Switch", "芯片架构", "HBM4 延迟")
+    # 合并查询（arXiv 仍挂首条）→ 缺口查询 → 首个英文词之后的子专题词各一条网页查询
+    assert "AND%20%28" in pairs[0][1] and pairs[1][0].startswith("HBM4") and pairs[2] == ("Switch 芯片架构", "")
+    # 中文整段成词，不再按 8 字切断；单词标题不补子专题查询
+    assert [q for q, _ in _build_public_queries("广域与数据中心路由架构：SRv6 uSID、VXLAN 与 MRC", "路由与网络织构", "")] == [
+        "SRv6 uSID VXLAN MRC 广域与数据中心路由架构 路由与网络织构",
+        "uSID 广域与数据中心路由架构",
+        "VXLAN 广域与数据中心路由架构",
+        "MRC 广域与数据中心路由架构",
+    ]
+    assert len(_build_public_queries("HBM4 堆叠演进", "存储与先进封装", "")) == 1
+
+    env = _setup(tmp_path)
+    branch = env.branches.create(domain="宏观财经", name="制造业PMI")
+    res = env.deep_intel.hunt(target_type="branch", target_id=branch["id"])
+    assert res["status"] == "no_channel"
+
+    # SearXNG 仅需 endpoint 不需要 API key；Tavily 全进小黑屋时判定不可用
+    env.settings.update_search({"provider": "searxng", "enabled": True, "endpoint": "https://searx.example.org/search"})
+    assert env.deep_intel._web_search_available() is True
+    env.settings.update_search({"provider": "tavily", "enabled": True})
+    monkeypatch.setattr(env.settings, "get_tavily_pool_status", lambda: {"available_keys": 0, "total_keys": 1})
+    assert env.deep_intel._web_search_available() is False
+
+
+def test_subtopic_queries_reach_model_even_when_list_is_long(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _setup(tmp_path)
+    branch = env.branches.create(domain="宏观财经", name="PMI PPI CPI M2 OPR 汇率")
+    names = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta")
+    seen: list[str] = []
+
+    def fake_search(q: str, **_kw: Any) -> dict[str, Any]:
+        seen.append(q)
+        return {"results": [
+            {"title": f"{name}{len(seen)}", "url": f"https://example.org/{len(seen)}/{i}", "content": "指标 x" * 200}
+            for i, name in enumerate(names)
+        ]}
+
+    captured: dict[str, Any] = {}
+
+    def fake_invoke(**kwargs: Any) -> dict[str, Any]:
+        captured["candidates"] = json.loads(kwargs["messages"][0]["content"])["candidates"]
+        return {"reply": '{"items": []}'}
+
+    monkeypatch.setattr(env.deep_intel, "_web_search_available", lambda: True)
+    monkeypatch.setattr(env.settings, "search_query", fake_search)
+    monkeypatch.setattr(env.settings, "get_model_pool", lambda: {"models": [{"uid": "m1", "enabled": True, "api_key_configured": True}]})
+    monkeypatch.setattr(env.settings, "invoke_pool_model", fake_invoke)
+
+    res = env.deep_intel.hunt(target_type="branch", target_id=branch["id"])
+    assert res["status"] == "no_delta"
+    assert seen == ["PMI PPI CPI M2 OPR 汇率 宏观财经", "PPI 汇率", "CPI 汇率", "M2 汇率", "OPR 汇率"]
+    urls = [c["url"] for c in captured["candidates"]]
+    # 30 条候选送 24 条：按各查询名次轮流取，末位子专题的前 4 条都在；摘录截到 300 字
+    assert len(urls) == 24 and all(f"https://example.org/5/{i}" in urls for i in range(4))
+    assert max(len(c["excerpt"]) for c in captured["candidates"]) == 300
+
+
+def test_question_hunt_and_arxiv_pdf_keep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _setup(tmp_path)
+    q = env.questions.create(text="448G SerDes 功耗边界？", keyword="448G SerDes", domain="芯片架构")
+    sug = env.questions.suggest(text="未确认问题", public_query="448G PAM4", domain="芯片架构")
+    with pytest.raises(WorkspaceError):
+        env.deep_intel.hunt(target_type="question", target_id=sug["id"])
+
+    monkeypatch.setattr(env.deep_intel, "_web_search_available", lambda: False)
+    monkeypatch.setattr(
+        deep_intel_mod.ArxivAdapter,
+        "fetch",
+        lambda _self, _url: [
+            {"title": "448G SerDes Power Study", "url": "https://arxiv.org/abs/2601.00001v1", "excerpt": "448G SerDes 3.2 pJ/bit"}
+        ],
+    )
+    res = env.deep_intel.hunt(target_type="question", target_id=q["id"])
+    assert res["status"] == "found" and res["found"] == 1
+    fid = res["items"][0]["id"]
+
+    monkeypatch.setattr(deep_intel_mod, "download_arxiv_pdf_bytes", lambda _u, _t="": (b"%PDF-1.4\n%%EOF", "arxiv-2601.00001.pdf"))
+    monkeypatch.setattr(deep_intel_mod, "extract_pdf_structured", lambda _b: _collect_pdf_pages(["448G SerDes full PDF text"], 2 ** 21, "test"))
+    kept = env.deep_intel.keep_finding(fid)
+    assert kept["kept_item_id"] == kept["item"]["id"]
+    assert kept["item"]["media_type"] == "application/pdf"
+    listed = env.deep_intel.list_findings(target_type="question")
+    assert listed[0]["kept_item_id"] == kept["kept_item_id"]
+
+
+def test_keep_downloads_non_arxiv_pdf_attachment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """证据是公开 PDF（非 arXiv，如会议讲义）：暂存即取回原件，不存成摘要快照。"""
+    env = _setup(tmp_path)
+    branch = env.branches.create(domain="路由与网络织构", name="SRv6 与 MRC")
+    url = "https://storage.googleapis.com/meetings/NANOG98/Styszynski_Srv6_And_Mrc.pdf"
+    monkeypatch.setattr(env.deep_intel, "_web_search_available", lambda: True)
+    monkeypatch.setattr(env.settings, "search_query", lambda q, **_kw: {"results": [{"title": "SRv6 and MRC", "url": url, "content": "MRC 讲义"}]})
+    monkeypatch.setattr(env.settings, "get_model_pool", lambda: {"models": [{"uid": "m1", "enabled": True, "api_key_configured": True}]})
+    monkeypatch.setattr(env.settings, "invoke_pool_model", lambda **_kw: {"reply": json.dumps({"items": [{
+        "url": url, "title": "SRv6 and MRC", "impact": "new_evidence", "evidence_level": "primary",
+        "key_params": "", "summary": "讲义", "why_relevant": "补证", "suggested_action": "",
+    }]})})
+    res = env.deep_intel.hunt(target_type="branch", target_id=branch["id"])
+    assert res["status"] == "found"
+
+    fetched: list[str] = []
+
+    def fake_download(u: str, _t: str = "") -> tuple[bytes, str]:
+        fetched.append(u)
+        return b"%PDF-1.4\n%%EOF", "original.pdf"
+
+    monkeypatch.setattr(deep_intel_mod, "download_arxiv_pdf_bytes", fake_download)
+    monkeypatch.setattr(deep_intel_mod, "extract_pdf_structured", lambda _b: _collect_pdf_pages(["448G full PDF text"], 2 ** 21, "test"))
+    kept = env.deep_intel.keep_finding(res["items"][0]["id"])
+    assert fetched == [url] and kept["item"]["media_type"] == "application/pdf"
+    assert env.workspace.get_item(kept["item"]["id"])["text"] == "448G full PDF text"
+
+
+def test_branch_extra_keywords_run_verbatim_after_baseline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """补充关键字原样各成一条检索，排在基线检索之后、不挤占它们；进模型提示与无模型兜底；老库启动自动补列。"""
+    assert normalize_keywords([" MRC OCP ", "mrc ocp", "", 7]) == ["MRC OCP", "7"]
+    with pytest.raises(WorkspaceError):
+        normalize_keywords([f"k{i}" for i in range(MAX_EXTRA_KEYWORDS + 1)])
+
+    old = WorkspaceStore(tmp_path / "old")
+    old.open()
+    with old.connection(write=True) as db:
+        db.execute("CREATE TABLE domain_branches (id TEXT PRIMARY KEY, domain TEXT NOT NULL, name TEXT NOT NULL, locked INTEGER NOT NULL DEFAULT 0, baseline_page_id TEXT, created_at TEXT NOT NULL)")
+        db.execute("INSERT INTO domain_branches VALUES ('b1','宏观财经','旧专题',0,NULL,'2026-01-01')")
+    DomainBranchStore(old).open()
+    assert DomainBranchStore(old).list()[0]["keywords"] == []
+
+    env = _setup(tmp_path)
+    branch = env.branches.create(domain="宏观财经", name="SRv6 uSID VXLAN MRC")
+    extras = ["Multipath Reliable Connection MRC OCP", "OCP RaMP"]
+    assert branch_base_terms(branch["name"], branch["domain"]) == ["SRv6", "uSID", "VXLAN", "MRC", "宏观财经"]
+    assert env.branches.set_keywords(branch["id"], extras)["keywords"] == extras
+    seen: list[str] = []
+    captured: dict[str, Any] = {}
+
+    def fake_invoke(**kwargs: Any) -> dict[str, Any]:
+        captured["payload"] = json.loads(kwargs["messages"][0]["content"])
+        return {"reply": '{"items": []}'}
+
+    monkeypatch.setattr(env.deep_intel, "_web_search_available", lambda: True)
+    monkeypatch.setattr(env.settings, "search_query", lambda q, **_kw: seen.append(q) or {"results": [
+        {"title": "OCP RaMP spec", "url": "https://example.org/ocp", "content": "35% gain"},
+    ]})
+    monkeypatch.setattr(env.settings, "get_model_pool", lambda: {"models": [{"uid": "m1", "enabled": True, "api_key_configured": True}]})
+    monkeypatch.setattr(env.settings, "invoke_pool_model", fake_invoke)
+
+    env.deep_intel.hunt(target_type="branch", target_id=branch["id"])
+    assert seen == ["SRv6 uSID VXLAN MRC 宏观财经", "uSID 宏观财经", "VXLAN 宏观财经", "MRC 宏观财经", *extras]
+    assert captured["payload"]["extra_keywords"] == extras
+    hit = {"title": "OCP RaMP spec", "excerpt": "35% gain", "source": "公开检索", "url": "https://example.org/r", "published_at": None}
+    ctx = {"title": "SRv6", "gaps": "", "extra_keywords": extras}
+    assert DeepIntelService._fallback_filter([hit], ctx) and not DeepIntelService._fallback_filter([hit], {**ctx, "extra_keywords": []})
+
+
+def test_search_source_types_question_coverage_and_unattended_echo(tmp_path: Path) -> None:
+    env = _setup(tmp_path)
+    # 1. 四字中文短语不因插字漏召回，且 source_types=("knowledge_page",) 不被 item 吞掉
+    page = _publish_page(
+        env,
+        title="采用液冷的交换芯片实测",
+        excerpt="102.4T 液冷交换芯片单机柜功耗下降 28%，thermal 稳态 42C。",
+        conditions="智算中心液冷机柜",
+        domain="芯片架构",
+        req_id="lq-switch",
+    )
+    noise = _publish_page(
+        env,
+        title="通用交换芯片市场综述",
+        excerpt="交换芯片出货量稳步提升，暂无散热实测数据。",
+        conditions="行业年报",
+        domain="芯片架构",
+        req_id="noise-switch",
+    )
+    rt = get_search_runtime(env.workspace)
+    rt.coordinator.ensure_indexed(sync_relations=False)
+    hits = rt.pipeline.search_docs("液冷交换芯片", RetrievalFilter(domains=("芯片架构",), source_types=("knowledge_page",)), limit=10).hits
+    assert any(h.doc_key == f"page:{page['id']}" for h in hits)
+    assert all(h.meta.get("source_type") == "knowledge_page" for h in hits)
+
+    # 2. 问题追踪：覆盖率门槛挡掉仅含泛词“交换芯片”的噪音页，命中实测页并无人值守触发 T0 R4 推送
+    q = env.questions.create(text="102.4T 液冷交换芯片功耗如何？", keyword="102.4T 液冷交换芯片", domain="芯片架构")
+    checked = env.questions.check(q["id"], revision_id=q["revision_id"])
+    assert checked["status"] == "candidate"
+    matched_ids = [m["id"] for m in checked["matches"]]
+    assert page["id"] in matched_ids and noise["id"] not in matched_ids
+
+    with env.workspace.connection() as db:
+        deliveries = db.execute("SELECT rule_id, target_id, title FROM delivery_items WHERE rule_id='R4'").fetchall()
+    assert len(deliveries) == 1 and deliveries[0]["target_id"] == page["id"]
+
+    # 3. 同一修订重复 check / list_questions 遵守水位线，不重复推送
+    checked2 = env.questions.check(q["id"], revision_id=checked["revision_id"])
+    assert checked2["matches"][0]["id"] == page["id"]
+    with env.workspace.connection() as db:
+        assert db.execute("SELECT COUNT(*) FROM delivery_items WHERE rule_id='R4'").fetchone()[0] == 1
+    assert env.questions.list_questions(refresh=True)["questions"][0]["id"] == q["id"]

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from mica.config import runtime_config
 from . import runlog
 from .cancellation import check_cancelled
 from .source_excerpt import _matching_title, candidate_article_text
@@ -25,7 +26,6 @@ from .sources import _https_get, _is_fake_ip_tun, _public_address, _verify_direc
 from .workspace import WorkspaceError
 
 PROFILE_DIR: Path | None = None  # main.py 指到工作区数据目录；未配置时落系统临时目录
-IDLE_SECONDS = 900.0  # 无头实例闲置多久后退出：暖着等下一次伴读，省掉浏览器冷启动
 _LOCK = threading.RLock()  # 浏览器实例与可见窗口会话全程独占
 _NO_KERNEL = "未检测到可用的浏览器内核（需要 Chrome、Edge 或 Chromium）"
 _KERNEL_LAUNCH_HINT = "未能启动本地浏览器内核，请将 Edge 或 Chrome 升级到最新版本后重试（也可直接粘贴网页正文继续伴读）。"
@@ -563,7 +563,7 @@ class _Browser:
     def arm(self) -> None:
         if self._idle is not None:
             self._idle.cancel()
-        self._idle = threading.Timer(IDLE_SECONDS, self.stop)
+        self._idle = threading.Timer(float(runtime_config.get("browser", "headless_idle_seconds")), self.stop)
         self._idle.daemon = True
         self._idle.start()
 

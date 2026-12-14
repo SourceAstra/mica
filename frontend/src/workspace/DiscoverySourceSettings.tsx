@@ -41,6 +41,8 @@ export function DiscoverySourceSettings({ domains, sourceId, onChanged }: { doma
   const [domainFilter, setDomainFilter] = useState<string>("all");
   const [loaded, setLoaded] = useState(false);
   const [scheduled, setScheduled] = useState<DiscoveryOverview["jobs"]["recommend"]>();
+  const [discoveryOverview, setDiscoveryOverview] = useState<DiscoveryOverview | null>(null);
+  const [autoRecommendBusy, setAutoRecommendBusy] = useState(false);
   const [showScheduled, setShowScheduled] = useState(true);
   const [persistedSuggestions, setPersistedSuggestions] = useState<SourceSuggestion[]>([]);
   const [sourceDecisions, setSourceDecisions] = useState<NonNullable<DiscoveryOverview["source_decisions"]>>([]);
@@ -74,18 +76,20 @@ export function DiscoverySourceSettings({ domains, sourceId, onChanged }: { doma
   }, [loaded, sourceId]);
 
   const load = async (signal?: AbortSignal) => {
-    const [result, health, databaseOptions] = await Promise.all([
+    const [result, health, databaseOptions, discOverview] = await Promise.all([
       api<{ sources: FeedSource[] }>("/sources", { signal }),
       api<{ sources: SourceHealthItem[] }>("/sources/health", { signal }).catch(() => ({ sources: [] })),
       api<ProfessionalSources>("/sources/professional", { signal })
         .then((data) => ({ data, error: "" }))
         .catch((err) => ({ data: null, error: message(err) })),
+      api<DiscoveryOverview>("/settings/discovery", { signal }).catch(() => null),
     ]);
     if (!signal?.aborted) {
       setSources(result.sources);
       setSourceHealth(health.sources);
       setProfessional(databaseOptions.data);
       setProfessionalError(databaseOptions.error);
+      if (discOverview) setDiscoveryOverview(discOverview);
       setLoaded(true);
     }
   };
@@ -530,6 +534,43 @@ export function DiscoverySourceSettings({ domains, sourceId, onChanged }: { doma
         </div>
       )}
       {notice && <p className="workspace-banner" role="status">{notice}</p>}
+      {discoveryOverview && (
+        <div className="settings-panel" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "10px 14px" }}>
+          <div>
+            <strong>AI 寻源推荐</strong>
+            <p className="workspace-note" style={{ margin: "2px 0 0" }}>每日睡梦发现方向缺口时自动推荐新来源进入待采纳列表。</p>
+          </div>
+          <label className="settings-check" style={{ margin: 0 }}>
+            <input
+              type="checkbox"
+              disabled={autoRecommendBusy || Boolean(busy)}
+              checked={discoveryOverview.value.collection.auto_recommend !== false}
+              onChange={async (event) => {
+                const checked = event.target.checked;
+                setAutoRecommendBusy(true);
+                setError("");
+                try {
+                  const next = await api<DiscoveryOverview>("/settings/discovery", {
+                    method: "PUT",
+                    body: JSON.stringify({
+                      ...discoveryOverview.value,
+                      collection: { ...discoveryOverview.value.collection, auto_recommend: checked },
+                      revision_id: discoveryOverview.revision_id,
+                    }),
+                  });
+                  setDiscoveryOverview(next);
+                  setNotice(checked ? "已开启 AI 寻源推荐。" : "已关闭 AI 寻源推荐。");
+                } catch (err) {
+                  setError(message(err));
+                } finally {
+                  setAutoRecommendBusy(false);
+                }
+              }}
+            />
+            {discoveryOverview.value.collection.auto_recommend !== false ? "已开启" : "已关闭"}
+          </label>
+        </div>
+      )}
       <Card title="知识源" icon={Radio} className="discovery-source-list discovery-source-settings"
         action={
           <div className="discovery-source-actions">

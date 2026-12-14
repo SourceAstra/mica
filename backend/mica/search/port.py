@@ -17,6 +17,7 @@ class PluginCapabilities:
     version: str = "1.0.0"
     description: str = ""
     source: str = "builtin"  # 'builtin' | 'entry_point' | 'local_file' | 'custom'
+    concurrent_reads: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +41,7 @@ class IndexDocument:
     updated_at: str = ""
     namespace: str = "default"      # 商业化预留：多租户 / 多知识库隔离
     acl_tags: tuple[str, ...] = ()  # 商业化预留：团队权限标签
+    pdf_page_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +53,8 @@ class RetrievalFilter:
     doc_keys: tuple[str, ...] = ()  # 工坊钉选范围限定
     exclude_work_keys: tuple[str, ...] = ()
     acl_tags: tuple[str, ...] = ()
+    source_types: tuple[str, ...] = ()
+    exclude_reports: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +66,9 @@ class ChunkSpec:
     passage_id: str
     chunk_hash: str
     tokens: str                     # 供词法索引消费，不落盘 chunks 表正文
+    passage_end_id: str = ""
+    page_start: int | None = None
+    page_end: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +114,16 @@ class ChunkHit:
     updated_at: str = ""
     source_item_id: str = ""
     revision_id: str = ""
+    passage_end_id: str = ""
+    char_start: int = 0
+    char_end: int = 0
+    page_start: int | None = None
+    page_end: int | None = None
+    text_hash: str = ""
+    evidence_text: str = ""  # 原文精确切片；excerpt 可含相邻块和补入的表头
+    match_mode: str = "fts_chunk"
+    start_line: int = 0
+    end_line: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +142,7 @@ class RelatedWork:
     evidence_sections: tuple[str, ...] = ()
     updated_at: str = ""
     summary: str = ""
+    evidence_chunks: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

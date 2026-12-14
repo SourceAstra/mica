@@ -421,7 +421,7 @@ export function ItemDetailView({
                       >
                         按所选语言生成
                       </AiStopButton>
-                      <a className="workspace-text" href={settingsLocation("language")}>语言设置</a>
+                      <a className="workspace-text" href={settingsLocation("preferences", "general")}>语言设置</a>
                     </div>
                   )}
                   {!!data.item.material.excerpts?.length && (

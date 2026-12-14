@@ -59,7 +59,7 @@ from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.settings import SettingsStore
 from mica.knowledge.sleep_review import SleepReview
 from mica.knowledge.sleep_tuning import SleepTuningService
-from mica.knowledge.sources import DomainBranchStore, SourceStore, WatchTargetStore
+from mica.knowledge.sources import DomainBranchStore, SourceStore
 from mica.knowledge.storage import StorageService
 from mica.knowledge.studio import StudioStore
 from mica.knowledge.taste import TasteModelService
@@ -246,23 +246,28 @@ async def frontend_unavailable(_request: Request) -> PlainTextResponse:
 
 async def _scheduler_loop(
     profiles: ProfileStore, name: str, tick: Callable[[dict[str, Any]], object],
-    workspace: WorkspaceStore, get_change_event: Callable[[], asyncio.Event],
+    workspace: WorkspaceStore, get_wake_event: Callable[[], asyncio.Event | None] | None = None,
 ) -> None:
     loop = asyncio.get_running_loop()
     last_tick = loop.time()
     interval_seconds = DEFAULT_WORKER_SETTINGS["scheduler_interval_seconds"]
     while True:
-        changed = get_change_event()
+        wake = get_wake_event() if get_wake_event is not None else None
         try:
             config = await run_in_threadpool(get_worker_settings, workspace)
             interval_seconds = config["value"]["scheduler_interval_seconds"]
             remaining = max(0, interval_seconds - (loop.time() - last_tick))
             if remaining:
-                try:
-                    await asyncio.wait_for(changed.wait(), timeout=remaining)
-                    continue
-                except asyncio.TimeoutError:
-                    pass
+                if wake is not None:
+                    try:
+                        await asyncio.wait_for(wake.wait(), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(remaining)
+            # 先 clear() 再执行 tick：避免筛选运行期间新采集到达的 set() 被结束后的 clear() 吞掉。
+            if wake is not None:
+                wake.clear()
             active = await run_in_threadpool(profiles.current)
             if active is not None:
                 await run_in_threadpool(tick, active["profile"])
@@ -271,10 +276,7 @@ async def _scheduler_loop(
         except Exception:
             LOGGER.exception("后台任务 %s 执行失败", name)
             last_tick = loop.time()
-            try:
-                await asyncio.wait_for(get_change_event().wait(), timeout=interval_seconds)
-            except asyncio.TimeoutError:
-                pass
+            await asyncio.sleep(interval_seconds)
             continue
         last_tick = loop.time()
 
@@ -323,8 +325,6 @@ def create_app() -> Starlette:
         await run_in_threadpool(discovery.open)
         branches = DomainBranchStore(store)
         await run_in_threadpool(branches.open)
-        watches = WatchTargetStore(store)
-        await run_in_threadpool(watches.open)
         delivery = DeliveryStore(store, settings, usage, rate_article=taste.rate_article)
         await run_in_threadpool(delivery.open)
         studio = StudioStore(store, gate, usage, settings=settings, on_usage_event=taste.apply_usage_event)
@@ -391,7 +391,6 @@ def create_app() -> Starlette:
         app.state.discovery = discovery
         app.state.sleep_tuning = sleep_tuning
         app.state.branches = branches
-        app.state.watches = watches
         app.state.questions = questions
         app.state.delivery = delivery
         app.state.studio = studio
@@ -415,21 +414,22 @@ def create_app() -> Starlette:
         app.state.channel_hub = channel_hub
         channel_hub.start()
 
-        app.state.worker_schedule_changed = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        screen_wake = asyncio.Event()
+        discovery.set_screen_wake(lambda: loop.call_soon_threadsafe(screen_wake.set))
         schedulers = [
-            asyncio.create_task(_scheduler_loop(profiles, name, tick, store, lambda: app.state.worker_schedule_changed))
-            for name, tick in (
-                ("主动采集", lambda _: discovery.collect_due()),
-                ("AI寻源推荐", discovery.recommend_due),
-                ("AI筛选与提炼", lambda _: discovery.screen_due()),
-                ("每日睡梦", lambda _: discovery.sleep_due()),
-                ("跨源聚簇与合成每日简报", lambda _: briefing.build_due()),
-                ("网页封面", lambda _: reading_sources.backfill_web_covers()),
-                ("整理本机资料", lambda _: materials.process_pending()),
-                ("检索索引维护", lambda _: app.state.search.coordinator.drain_relation_queue()),
-                ("刷新问题探针", lambda _: questions.refresh_due()),
-                ("处理送达队列", lambda _: delivery.process_outbox(get_worker_settings(store)["value"]["delivery_background_batch_size"])),
-                ("手机主动推送", lambda _: channel_hub.run_push_tick()),
+            asyncio.create_task(_scheduler_loop(profiles, name, tick, store, wake_getter))
+            for name, tick, wake_getter in (
+                ("主动采集", lambda _: discovery.collect_due(), None),
+                ("AI筛选与提炼", lambda _: discovery.screen_due(), lambda: screen_wake),
+                ("每日睡梦", lambda _: discovery.sleep_due(), None),
+                ("跨源聚簇与合成每日简报", lambda _: briefing.build_due(), None),
+                ("网页封面", lambda _: reading_sources.backfill_web_covers(), None),
+                ("整理本机资料", lambda _: materials.process_pending(), None),
+                ("检索索引维护", lambda _: app.state.search.coordinator.drain_relation_queue(), None),
+                ("刷新问题追踪", lambda _: questions.refresh_due(), None),
+                ("处理送达队列", lambda _: delivery.process_outbox(get_worker_settings(store)["value"]["delivery_background_batch_size"]), None),
+                ("手机主动推送", lambda _: channel_hub.run_push_tick(), None),
             )
         ]
         try:

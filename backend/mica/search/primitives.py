@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Iterable
+from typing import Any
 
 from mica.search.port import (
     ChunkSpec,
@@ -168,8 +168,8 @@ def build_fts_query(query: str) -> ParsedQuery:
                     if bg not in seen_tokens:
                         seen_tokens.add(bg)
                         fts_tokens.append(bg)
-                if len(piece) <= 4:
-                    # 2-4 字中文词（如 芯片 / 大模型 / 光模块 / 司法解释）走精确相邻短语
+                if len(piece) <= 3:
+                    # 2-3 字中文词走精确相邻短语；≥4 字复合词走 2-gram OR 避免中间插字导致 0 命中
                     term_exprs.append('"' + " ".join(bigrams) + '"' if len(bigrams) > 1 else bigrams[0])
                 else:
                     # >4 字未切分长串（如 光模块功耗墙）走 2-gram OR，由 BM25 按命中密度自然置顶
@@ -191,6 +191,27 @@ def build_fts_query(query: str) -> ParsedQuery:
         strict_expr=strict_expr,
         relaxed_expr=relaxed_expr,
     )
+
+
+def query_token_coverage(pq: ParsedQuery, text: str) -> tuple[float, float]:
+    """计算查询在目标文本上的 (ASCII 锚点覆盖率, 中文 2-gram 覆盖率)。"""
+    if not pq.fts_tokens:
+        return (0.0, 0.0)
+    doc_toks = set(tokenize_for_fts(text).split())
+    anchors = [t for t in pq.fts_tokens if t.isascii()]
+    cjk = [t for t in pq.fts_tokens if not t.isascii()]
+
+    def _hit_anchor(tok: str) -> bool:
+        if tok in doc_toks:
+            return True
+        if any(ch in tok for ch in ("-", "_", ".", "+")):
+            parts = [p for p in re.split(r"[-_.+]+", tok) if len(p) >= 2]
+            return bool(parts) and all(p in doc_toks for p in parts)
+        return False
+
+    anchor_cov = sum(1 for t in anchors if _hit_anchor(t)) / len(anchors) if anchors else 1.0
+    cjk_cov = sum(1 for t in cjk if t in doc_toks) / len(cjk) if cjk else 1.0
+    return (anchor_cov, cjk_cov)
 
 
 def extract_concepts(text: str, *, limit: int | None = 12) -> list[str]:
@@ -259,22 +280,39 @@ def _passage_spans(text: str) -> list[tuple[int, int, str]]:
     return spans
 
 
-def _lookup_passage_id(spans: list[tuple[int, int, str]], char_start: int) -> str:
+def _lookup_span(spans: list[tuple[int, int, Any]], char_pos: int, default: Any) -> Any:
     if not spans:
-        return ""
+        return default
     lo, hi = 0, len(spans) - 1
     best = spans[0][2]
     while lo <= hi:
         mid = (lo + hi) // 2
-        s, e, pid = spans[mid]
-        if s <= char_start <= e:
-            return pid
-        if char_start < s:
+        s, e, val = spans[mid]
+        if s <= char_pos < e:
+            return val
+        if char_pos < s:
             hi = mid - 1
         else:
-            best = pid
+            best = val
             lo = mid + 1
     return best
+
+
+def _page_spans(text: str) -> list[tuple[int, int, int]]:
+    """仅当正文含 PDF 分页符 (\\f) 时构建 (char_start, char_end, page_num) 索引。"""
+    if "\f" not in text:
+        return []
+    spans: list[tuple[int, int, int]] = []
+    pos = 0
+    for idx, seg in enumerate(text.split("\f"), 1):
+        end = pos + len(seg)
+        spans.append((pos, end, idx))
+        pos = end + 1
+    return spans
+
+
+def _lookup_passage_id(spans: list[tuple[int, int, str]], char_start: int) -> str:
+    return str(_lookup_span(spans, char_start, ""))
 
 
 def _split_long_block(
@@ -330,16 +368,14 @@ def chunk_document(
     target_chars: int = 550,
     overlap_chars: int = 100,
     max_atomic_chars: int = 1800,
+    pdf_page_count: int = 0,
 ) -> list[ChunkSpec]:
     """结构感知分块：追踪 Markdown 标题栈，保护表格/代码块，仅产出偏移与分词，不存正文副本。"""
     if not (text or "").strip():
-        if not (title or "").strip():
-            return []
-        toks = tokenize_for_fts(title)
-        h = hashlib.sha256(f"{title}\x00".encode("utf-8")).hexdigest()[:16]
-        return [ChunkSpec(0, "", 0, 0, "", h, toks)]
+        return []
 
     p_spans = _passage_spans(text)
+    pg_spans = [(0, len(text), 1)] if pdf_page_count and "\f" not in text else _page_spans(text)
     heading_stack: list[tuple[int, str]] = []
     # 解析为结构块列表：(section_path, char_start, char_end, is_atomic)
     blocks: list[tuple[str, int, int, bool]] = []
@@ -432,6 +468,9 @@ def chunk_document(
         real_s = s + len(text[s:e]) - len(text[s:e].lstrip())
         real_e = real_s + len(raw_seg)
         pid = _lookup_passage_id(p_spans, real_s)
+        pend = _lookup_passage_id(p_spans, max(real_s, real_e - 1)) or pid
+        pg_s = _lookup_span(pg_spans, real_s, None)
+        pg_e = _lookup_span(pg_spans, max(real_s, real_e - 1), pg_s)
         chash = hashlib.sha256(f"{sec}\x00{raw_seg}".encode("utf-8")).hexdigest()[:16]
         chunks.append(
             ChunkSpec(
@@ -442,6 +481,9 @@ def chunk_document(
                 passage_id=pid,
                 chunk_hash=chash,
                 tokens=tokenize_for_fts(raw_seg),
+                passage_end_id=pend,
+                page_start=pg_s,
+                page_end=pg_e,
             )
         )
 

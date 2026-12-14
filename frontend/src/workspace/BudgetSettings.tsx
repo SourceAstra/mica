@@ -10,11 +10,10 @@ type BudgetRecord = {
     day: string;
     model: { used: number; cap: number };
     search: { used: number; cap: number };
-    cost: { used: number; cap: number; saved: number; currency: string };
+    cost: { used: number; cap: number; saved: number; currency: string; unpriced_models?: string[] };
   };
 };
-type Limits = { model: string; search: string };
-type BudgetKey = keyof Limits;
+
 const keys = [
   ["model", "模型调用"],
   ["search", "搜索"],
@@ -32,8 +31,8 @@ const costPresets = [
 
 export function BudgetSettings({ onSaved }: { onSaved: () => void }) {
   const [saved, setSaved] = useState<BudgetRecord | null>(null);
-  const [limits, setLimits] = useState<Limits>({ model: "", search: "" });
-  const [costCap, setCostCap] = useState("0");
+  const [searchCap, setSearchCap] = useState("");
+  const [costCap, setCostCap] = useState("1");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -41,11 +40,8 @@ export function BudgetSettings({ onSaved }: { onSaved: () => void }) {
 
   const adopt = (record: BudgetRecord) => {
     setSaved(record);
-    setLimits({
-      model: String(record.budget.model.cap),
-      search: String(record.budget.search.cap),
-    });
-    setCostCap(String(record.budget.cost?.cap ?? 0));
+    setSearchCap(String(record.budget.search.cap));
+    setCostCap(String(record.budget.cost?.cap ?? 1));
   };
 
   useEffect(() => {
@@ -60,9 +56,9 @@ export function BudgetSettings({ onSaved }: { onSaved: () => void }) {
   const save = async (event: FormEvent) => {
     event.preventDefault();
     if (!saved) return;
-    const parsed = Object.fromEntries(keys.map(([key]) => [key, Number(limits[key])])) as Record<BudgetKey, number>;
-    if (keys.some(([key]) => !/^\d+$/.test(limits[key]) || !Number.isSafeInteger(parsed[key]) || parsed[key] < 0)) {
-      setError("请求次数预算必须是非负安全整数。");
+    const parsedSearch = Number(searchCap);
+    if (!/^\d+$/.test(searchCap) || !Number.isSafeInteger(parsedSearch) || parsedSearch < 0) {
+      setError("搜索每日次数上限必须是非负安全整数。");
       return;
     }
     const rawCost = costCap.trim();
@@ -79,7 +75,7 @@ export function BudgetSettings({ onSaved }: { onSaved: () => void }) {
         method: "PUT",
         body: JSON.stringify({
           revision_id: saved.revision_id,
-          limits: { ...parsed, cost: parsedCost },
+          limits: { search: parsedSearch, cost: parsedCost },
         }),
       });
       adopt(next);
@@ -106,11 +102,12 @@ export function BudgetSettings({ onSaved }: { onSaved: () => void }) {
     );
   }
 
-  const cost = saved.budget.cost ?? { used: 0, cap: 0, saved: 0, currency: "CNY" };
+  const cost = saved.budget.cost ?? { used: 0, cap: 1, saved: 0, currency: "CNY" };
   const costRatio = cost.cap > 0 ? Math.min(1, cost.used / cost.cap) : 0;
   const costTone: "ok" | "warn" | "danger" | "neutral" =
     cost.cap <= 0 ? "neutral" : cost.used >= cost.cap ? "danger" : costRatio >= 0.8 ? "warn" : "ok";
   const remaining = cost.cap > 0 ? Math.max(0, cost.cap - cost.used) : 0;
+  const unpriced = cost.unpriced_models ?? [];
 
   return (
     <form className="settings-panel workspace-form" onSubmit={save}>
@@ -184,6 +181,9 @@ export function BudgetSettings({ onSaved }: { onSaved: () => void }) {
         <p className="workspace-note">
           今日缓存命中已节省 {formatCny(cost.saved)}。超出设定金额后，工作区对话、简报、筛选与后台复盘都会被自动拦截。
         </p>
+        <p className="workspace-note">
+          未配置单价的模型不计入金额上限，受每日请求次数限制（{saved.budget.model.cap} 次/天）{unpriced.length > 0 ? `；今日未定价模型：${unpriced.join("、")}` : ""}。
+        </p>
       </div>
 
       <dl className="settings-budget" aria-label="UTC 统计日次数用量">
@@ -200,20 +200,18 @@ export function BudgetSettings({ onSaved }: { onSaved: () => void }) {
       </dl>
 
       <div className="workspace-two">
-        {keys.map(([key, label]) => (
-          <label key={key}>{label}每日次数上限
-            <input
-              type="number"
-              required
-              min={0}
-              step={1}
-              inputMode="numeric"
-              disabled={busy}
-              value={limits[key]}
-              onChange={(event) => setLimits((current) => ({ ...current, [key]: event.target.value }))}
-            />
-          </label>
-        ))}
+        <label>搜索每日次数上限
+          <input
+            type="number"
+            required
+            min={0}
+            step={1}
+            inputMode="numeric"
+            disabled={busy}
+            value={searchCap}
+            onChange={(event) => setSearchCap(event.target.value)}
+          />
+        </label>
       </div>
 
       <div className="workspace-actions">

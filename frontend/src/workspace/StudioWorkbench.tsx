@@ -800,7 +800,7 @@ export function StudioWorkbench({
     const op = newAiOperation();
     deepOp.current = op;
     try {
-      const res = await api<{ found?: number; message?: string }>("/deep-intel/run", {
+      const res = await api<{ status?: string; found?: number; message?: string }>("/deep-intel/run", {
         method: "POST",
         body: JSON.stringify({
           target_type: "output",
@@ -816,11 +816,15 @@ export function StudioWorkbench({
         `/deep-intel?target_type=output&target_id=${encodeURIComponent(outputId)}`,
       );
       setDeepFindings(listRes.findings || []);
-      setNotice(
-        (res.found ?? 0) > 0
-          ? `已针对本文缺口定向深挖出 ${res.found} 条一手增量证据。`
-          : res.message || "未检索到新证据增量，已静默跳过。",
-      );
+      if (res.status === "no_channel") {
+        setError(res.message || "未配置可用联网搜索或学术引擎，无法执行定向深挖。");
+      } else {
+        setNotice(
+          (res.found ?? 0) > 0
+            ? `已针对本文缺口定向深挖出 ${res.found} 条一手增量证据。`
+            : res.message || "未检索到新证据增量，已静默跳过。",
+        );
+      }
     } catch (e) {
       if (isStopped(op)) setNotice("已停止定向深挖。");
       else setError(message(e));
@@ -2600,18 +2604,20 @@ export function StudioWorkbench({
                           </small>
                           <small style={{ display: "block", marginBottom: 6 }}>{f.summary}</small>
                           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                            {f.status !== "kept" && (
+                            {f.status === "kept" ? (
+                              <span className="v5-badge ok">已存资料</span>
+                            ) : (
                               <button
                                 type="button"
                                 className="v5-btn primary"
                                 style={{ padding: "3px 9px", fontSize: 11 }}
                                 onClick={async () => {
-                                  await api(`/deep-intel/${encodeURIComponent(f.id)}/keep`, { method: "POST", body: JSON.stringify({}) });
-                                  setDeepFindings((prev) => prev.map((x) => (x.id === f.id ? { ...x, status: "kept" } : x)));
-                                  setNotice(`已将「${f.title}」存入智库。`);
+                                  const kept = await api<{ kept_item_id?: string }>(`/deep-intel/${encodeURIComponent(f.id)}/keep`, { method: "POST", body: JSON.stringify({}) });
+                                  setDeepFindings((prev) => prev.map((x) => (x.id === f.id ? { ...x, status: "kept", kept_item_id: kept.kept_item_id } : x)));
+                                  setNotice(`已暂存「${f.title}」。`);
                                 }}
                               >
-                                存入智库
+                                暂存资料
                               </button>
                             )}
                             <button

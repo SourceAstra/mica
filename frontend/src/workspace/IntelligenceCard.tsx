@@ -268,6 +268,7 @@ export function IntelligenceCard({
           <TechnicalReadingAction
             targetType="candidate"
             targetId={entry.id}
+            label={readingClaim ? "阅读正文" : "AI 伴读"}
             onClaimChanged={setReadingClaim}
             onSummaryChanged={(nextSummary, nextTitle) => {
               if (nextSummary) setExcerpt(nextSummary);

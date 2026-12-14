@@ -1,6 +1,5 @@
 """模型、搜索、二元自治模式与自动处理日志接口。"""
 
-import asyncio
 import platform
 import re
 import sys
@@ -12,7 +11,7 @@ from starlette.responses import JSONResponse
 from mica.api import Route
 from mica import __version__
 from mica.api.workspace import WORKSPACE_API, _field, _object_body
-from mica.knowledge import worker_settings
+from mica.config import runtime_config
 from mica.knowledge.domain_policy import domain_key, domain_override, policy_for
 from mica.knowledge.notebooklm_cli import (
     NOTEBOOKLM_REQUIREMENT,
@@ -249,15 +248,10 @@ async def model_usage(request: Request) -> JSONResponse:
     return JSONResponse(await run_in_threadpool(request.app.state.settings.model_usage_summary, int(days)))
 
 
-async def workers_setting(request: Request) -> JSONResponse:
-    state = request.app.state
-    if request.method == "GET":
-        return JSONResponse(await run_in_threadpool(worker_settings.get_settings, state.workspace))
-    result = await run_in_threadpool(worker_settings.update_settings, state.workspace, await _object_body(request))
-    waiting = state.worker_schedule_changed
-    state.worker_schedule_changed = asyncio.Event()
-    waiting.set()
-    return JSONResponse(result)
+async def runtime_config_diagnostics(request: Request) -> JSONResponse:
+    return JSONResponse(
+        await run_in_threadpool(runtime_config.diagnostics, data_root=request.app.state.workspace.root)
+    )
 
 
 async def discovery_setting(request: Request) -> JSONResponse:
@@ -308,7 +302,12 @@ async def model_pool(request: Request) -> JSONResponse:
     if request.method == "GET":
         return JSONResponse(await run_in_threadpool(store.get_model_pool))
     body = await _object_body(request)
-    return JSONResponse(await run_in_threadpool(store.save_model_pool, body))
+    res = await run_in_threadpool(store.save_model_pool, body)
+    if any(m.get("enabled") and m.get("api_key_configured") for m in res.get("models", [])):
+        discovery = getattr(request.app.state, "discovery", None)
+        if discovery is not None:
+            discovery.notify_screen_wake()
+    return JSONResponse(res)
 
 
 async def discover_models_endpoint(request: Request) -> JSONResponse:
@@ -684,7 +683,7 @@ def settings_routes() -> list[Route]:
         Route(f"{WORKSPACE_API}/settings/search", search_setting, methods=["GET", "PUT"]),
         Route(f"{WORKSPACE_API}/settings/budgets", budgets_setting, methods=["GET", "PUT"]),
         Route(f"{WORKSPACE_API}/settings/model-usage", model_usage, methods=["GET"]),
-        Route(f"{WORKSPACE_API}/settings/workers", workers_setting, methods=["GET", "PUT"]),
+        Route(f"{WORKSPACE_API}/settings/runtime-config", runtime_config_diagnostics, methods=["GET"]),
         Route(f"{WORKSPACE_API}/settings/discovery", discovery_setting, methods=["GET", "PUT"]),
         Route(f"{WORKSPACE_API}/settings/prompts", domain_prompts_setting, methods=["GET", "PUT"]),
         Route(f"{WORKSPACE_API}/settings/wechat", wechat_setting, methods=["GET", "PUT"]),

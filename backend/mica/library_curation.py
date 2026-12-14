@@ -29,7 +29,7 @@ def _representative_references(db: sqlite3.Connection, item_ids: set[str]) -> se
         if r["item_id"] in item_ids
     }
     protected = set()
-    excluded = {"items", "item_revisions", "item_topics", "material_briefs", "library_curation"}
+    excluded = {"items", "item_revisions", "item_topics", "material_briefs", "library_curation", "search_changelog", "workspace_meta"}
     for (table,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table'"):
         if table in excluded or table.startswith(("item_search", "sqlite_")):
             continue

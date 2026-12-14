@@ -82,9 +82,25 @@ def related_documents(
                     work_key = f"page:{tid}"
         rel_res = rt.pipeline.related_works(work_key, flt, limit=limit)
         for rw in rel_res.hits:
-            shared = list(rw.shared_concepts[:6])
+            doc = rt.coordinator.read_document(rw.doc_key)
+            if not doc or doc.visibility != rw.visibility or doc.disposition in ("archive", "merge"):
+                continue
+            if doc.work_key != rw.work_key or doc.source_id != rw.source_id or (dom and dom not in doc.domains):
+                continue
+            evidence = []
+            for block in rw.evidence_chunks:
+                if (block["doc_key"], block["revision_id"], block["text_hash"]) != (doc.doc_key, doc.revision_id, doc.text_hash):
+                    continue
+                quote = doc.text[block["char_start"]:block["char_end"]]
+                folded = quote.casefold()
+                supported = [c for c in rw.shared_concepts if c.casefold() in folded]
+                if supported:
+                    evidence.append({**block, "excerpt": quote, "concepts": supported})
+            shared = list(dict.fromkeys(c for block in evidence for c in block["concepts"]))
             if shared:
-                reason = f"强概念共现：{'、'.join(_fmt_concept(c) for c in shared[:3])}"
+                reason = f"共同概念包括{'、'.join(_fmt_concept(c) for c in shared[:3])}"
+            elif rw.shared_concepts:
+                reason = "概念关联，暂无可核对的引文"
             elif rw.relation_kind == "counter_evidence":
                 reason = "反证/对照视角"
             elif rw.relation_kind == "cross_domain":
@@ -104,7 +120,8 @@ def related_documents(
                     "score": round(rw.score, 2),
                     "relation_kind": rw.relation_kind,
                     "shared_concepts": shared,
-                    "evidence_sections": list(rw.evidence_sections[:2]),
+                    "evidence_sections": list(dict.fromkeys(b["section_path"] for b in evidence if b["section_path"])),
+                    "evidence_chunks": evidence,
                     "reason": reason,
                     "updated_at": rw.updated_at or "",
                 }
@@ -172,236 +189,288 @@ def unified_library(
     offset: int = 0,
     limit: int = 40,
 ) -> dict[str, Any]:
-    """统一智库资产列表（SSOT）：融合 L2/L3 认知资产与全部入库研究资料。"""
+    """统一智库资产列表（SSOT）：SQL 级过滤/计数/排序/分页，只反序列化当前页 <=limit 篇。"""
     offset = max(0, int(offset or 0))
     limit = max(1, min(200, int(limit or 40)))
     q_clean = query.strip()
+    dom_clean = domain.strip()
     if scope not in catalog.SCOPES:
         raise WorkspaceError("资料范围无效", 400)
 
-    with workspace.connection() as db:
-        pages_by_id = _load_active_pages(db)
-        covered_items = {
-            p["source_item_id"] for p in pages_by_id.values() if p.get("source_item_id")
-        }
-        fts_matched_ids: set[str] | None = None
-        search_rank: dict[str, int] = {}
-        if q_clean:
-            try:
-                rt = get_search_runtime(workspace)
-                rt.coordinator.ensure_indexed()
-                doc_res = rt.pipeline.search_docs(
-                    q_clean,
-                    RetrievalFilter(domains=(domain.strip(),) if domain.strip() else (), scope=scope),
-                    limit=240,
-                )
-                # 保留命中名次：转集合会丢弃检索内核的相关性排序
-                for pos, cand in enumerate(doc_res.hits):
-                    keys = (cand.meta.get("source_item_id"), cand.meta.get("source_id"))
-                    for key in keys:
-                        if key:
-                            search_rank.setdefault(str(key), pos)
-                fts_matched_ids = set(search_rank)
-            except Exception as exc:
-                from . import runlog
-                runlog.log("SEARCH", "library", "metadata_only", error=type(exc).__name__)
-                fts_matched_ids = None
-
-        raw_item_rows = db.execute(
-            f"""SELECT ir.metadata, i.group_id, {catalog.COLUMNS} FROM items i
-               JOIN item_revisions ir ON ir.revision_id=i.revision_id
-               {catalog.JOIN}
-               WHERE {catalog.SCOPES[scope]} AND (?='' OR {catalog.DOMAIN})
-               ORDER BY i.updated_at DESC, i.id""",
-            (domain.strip(), *catalog.domain_args(domain.strip())),
-        ).fetchall()
-        item_group_map = {
-            json.loads(row["metadata"])["id"]: (
-                row["group_id"] if "group_id" in row.keys() else ""
-            )
-            for row in raw_item_rows
-        }
-        item_url_map = {
-            m["id"]: m["origin_url"]
-            for row in raw_item_rows
-            for m in (json.loads(row["metadata"]),)
-            if m.get("origin_url")
-        }
-        missing_url_ids = [sid for sid in covered_items if sid not in item_url_map]
-        if missing_url_ids:
-            placeholders = ",".join("?" for _ in missing_url_ids)
-            for r in db.execute(
-                f"SELECT i.id, ir.metadata FROM items i JOIN item_revisions ir ON ir.revision_id=i.revision_id WHERE i.id IN ({placeholders})",
-                missing_url_ids,
-            ).fetchall():
-                url = json.loads(r["metadata"]).get("origin_url") or ""
-                if url:
-                    item_url_map[r["id"]] = url
-        domain_item_ids = {
-            row["id"] for row in db.execute(
-                f"SELECT i.id FROM items i WHERE {catalog.DOMAIN}",
-                catalog.domain_args(domain.strip()),
-            )
-        } if domain.strip() else set()
-        topics_map = catalog.load_item_topics_map(db)
-
-    page_ids = list(pages_by_id.keys())
-    usage_map = usage.page_usage_map(page_ids) if page_ids else {}
-
-    all_docs: list[dict[str, Any]] = []
-    for p in (pages_by_id.values() if scope != "archived" else ()):
-        p_topics = catalog.merge_topics(
-            p.get("domain") or "",
-            [*(p.get("topics") or []), *(topics_map.get(p.get("source_item_id") or "") or [])],
-        )
-        if domain.strip() and domain.strip() not in p_topics and p.get("source_item_id") not in domain_item_ids:
-            continue
-        all_docs.append(
-            {
-                "id": p["id"],
-                "target_type": "knowledge_page",
-                "source_item_id": p.get("source_item_id"),
-                "revision_id": p.get("revision_id"),
-                "title": p["title"],
-                "domain": p.get("domain") or "未分类",
-                "topics": p_topics or ["未分类"],
-                "summary": p.get("conditions") or p.get("excerpt") or "",
-                "status": p.get("status") or "active",
-                "trust_tier": p.get("trust_tier") or "human_verified",
-                "visibility": p.get("visibility") or "local_only",
-                "origin_url": item_url_map.get(p.get("source_item_id") or "")
-                or (p.get("source_family_id") if str(p.get("source_family_id") or "").startswith(("http://", "https://")) else ""),
-                "usage": usage_map.get(p["id"], {"output_count": 0, "answer_count": 0, "mcp_count": 0}),
-                "updated_at": p.get("updated_at") or "",
-                "group_id": item_group_map.get(p.get("source_item_id") or "", ""),
-            }
-        )
-
-    for row in raw_item_rows:
-        m = catalog.attach_curation(json.loads(row["metadata"]), row)
-        if m["id"] in covered_items:
-            continue
-        if m.get("status") in ("withdrawn", "revoked", "deleted"):
-            continue
-        item_topics = catalog.merge_topics(
-            m.get("domain") or "",
-            topics_map.get(m["id"]),
-        )
-        all_docs.append(
-            {
-                "id": m["id"],
-                "target_type": "item",
-                "source_item_id": m["id"],
-                "revision_id": m.get("revision_id"),
-                "title": m["title"],
-                "domain": m.get("domain") or "未分类",
-                "topics": item_topics or ["未分类"],
-                "summary": m.get("summary") or m.get("excerpt") or m.get("filename") or "",
-                "status": m.get("status") or "archived",
-                "trust_tier": m.get("trust_tier") or "archived_vault",
-                "visibility": m.get("visibility") or "local_only",
-                "origin_url": m.get("origin_url") or "",
-                "filename": m.get("filename") or "",
-                "media_type": m.get("media_type") or "",
-                "usage": {"output_count": 0, "answer_count": 0, "mcp_count": 0},
-                "updated_at": m.get("updated_at") or "",
-                "group_id": row["group_id"] if "group_id" in row.keys() else "",
-                **({"curation": m["curation"]} if "curation" in m else {}),
-            }
-        )
-
+    search_rank: dict[str, int] = {}
     if q_clean:
-        ql = q_clean.casefold()
-        all_docs = [
-            d
-            for d in all_docs
-            if (fts_matched_ids is not None and (d.get("source_item_id") in fts_matched_ids or d["id"] in fts_matched_ids))
-            or ql in f"{d['title']} {d['summary']} {d['domain']} {' '.join(d.get('topics') or [])}".casefold()
-        ]
-
-    counts = {
-        "all": len(all_docs),
-        "l3": sum(1 for d in all_docs if d["trust_tier"] == "human_verified"),
-        "l2": sum(1 for d in all_docs if d["trust_tier"] == "ai_anchored"),
-        "archived": sum(1 for d in all_docs if d["trust_tier"] == "archived_vault"),
-        "disputed": sum(1 for d in all_docs if d["status"] == "disputed"),
-        "local": sum(1 for d in all_docs if d["visibility"] == "local_only"),
-        "total_usage": sum(
-            (d["usage"].get("output_count", 0) + d["usage"].get("mcp_count", 0)) for d in all_docs
-        ),
-    }
-
-    if tier == "l3":
-        filtered = [d for d in all_docs if d["trust_tier"] == "human_verified"]
-    elif tier == "l2":
-        filtered = [d for d in all_docs if d["trust_tier"] == "ai_anchored"]
-    elif tier == "archived":
-        filtered = [d for d in all_docs if d["trust_tier"] == "archived_vault"]
-    elif tier == "disputed":
-        filtered = [d for d in all_docs if d["status"] == "disputed"]
-    elif tier == "local":
-        filtered = [d for d in all_docs if d["visibility"] == "local_only"]
-    else:
-        filtered = all_docs
-
-    # L3/L2 优先靠前展示，其次按更新时间倒序
-    tier_rank = {"human_verified": 0, "ai_anchored": 1, "archived_vault": 2}
-    filtered.sort(key=lambda d: (tier_rank.get(d["trust_tier"], 3), d["updated_at"]))
-    # 同 tier 内按 updated_at 倒序
-    filtered.sort(key=lambda d: d["updated_at"], reverse=True)
-    filtered.sort(key=lambda d: tier_rank.get(d["trust_tier"], 3))
-    if q_clean and search_rank:
-        # 搜索态按相关性名次靠前；仅文案兜底命中（无名次）的排在其后
-        tail = len(search_rank)
-        filtered.sort(
-            key=lambda d: min(search_rank.get(d.get("source_item_id") or "", tail), search_rank.get(d["id"], tail))
-        )
-
-    sliced = filtered[offset : offset + limit]
-    if sliced:
-        item_urls: dict[str, str] = {}
-        for row in raw_item_rows:
-            meta = json.loads(row["metadata"])
-            if meta.get("origin_url"):
-                item_urls[meta["id"]] = str(meta["origin_url"])
-        missing_item_ids = [
-            str(d["source_item_id"])
-            for d in sliced
-            if d["visibility"] == "public_source"
-            and d.get("source_item_id")
-            and str(d["source_item_id"]) not in item_urls
-        ]
-        if missing_item_ids:
-            ph = ",".join("?" for _ in missing_item_ids)
-            with workspace.connection() as db:
-                for ir in db.execute(
-                    f"""SELECT i.id, json_extract(ir.metadata,'$.origin_url') AS origin_url
-                        FROM items i JOIN item_revisions ir ON ir.revision_id=i.revision_id
-                        WHERE i.id IN ({ph})""",
-                    missing_item_ids,
-                ).fetchall():
-                    if ir["origin_url"]:
-                        item_urls[ir["id"]] = str(ir["origin_url"])
-        doc_keys = [
-            canonical_article_key(
-                url=item_urls.get(str(d.get("source_item_id") or ""), ""),
-                target_type=d["target_type"],
-                target_id=d["id"],
-                visibility=d["visibility"],
-                item_id=str(d.get("source_item_id") or ""),
+        try:
+            rt = get_search_runtime(workspace)
+            rt.coordinator.ensure_indexed()
+            doc_res = rt.pipeline.search_docs(
+                q_clean,
+                RetrievalFilter(domains=(dom_clean,) if dom_clean else (), scope=scope),
+                limit=240,
             )
-            for d in sliced
+            for pos, cand in enumerate(doc_res.hits):
+                for key in (cand.meta.get("source_item_id"), cand.meta.get("source_id")):
+                    if key:
+                        search_rank.setdefault(str(key), pos)
+        except Exception as exc:
+            from . import runlog
+            runlog.log("SEARCH", "library", "metadata_only", error=type(exc).__name__)
+
+    with workspace.connection() as db:
+        db.execute("BEGIN")
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        has_pages = {"knowledge_pages", "knowledge_revisions"} <= tables
+        has_topics = "item_topics" in tables
+        has_usage = "usage_events" in tables
+
+        item_wheres = [
+            catalog.SCOPES[scope],
+            "COALESCE(json_extract(ir.metadata,'$.status'),'') NOT IN ('withdrawn','revoked','deleted')",
+            "NOT COALESCE(json_extract(ir.metadata,'$.withdrawn'), 0)",
         ]
-        eval_map = usage.evaluation_map_for_keys(doc_keys)
-        for d, akey in zip(sliced, doc_keys):
-            d["evaluation"] = eval_map.get(akey)
-        with workspace.connection() as db:
+        args: list[Any] = []
+        if has_pages and scope != "archived":
+            item_wheres.append(
+                """i.id NOT IN (
+                    SELECT COALESCE(json_extract(kr2.metadata,'$.source_item_id'),'')
+                    FROM knowledge_pages kp2 JOIN knowledge_revisions kr2 ON kr2.revision_id=kp2.revision_id
+                    WHERE kp2.status IN ('active','disputed')
+                )"""
+            )
+        if dom_clean:
+            item_wheres.append(catalog.DOMAIN)
+            args.extend(catalog.domain_args(dom_clean))
+
+        item_sql = f"""
+            SELECT i.id AS id, 'item' AS target_type, i.id AS source_item_id, i.revision_id AS revision_id,
+                   COALESCE(NULLIF(json_extract(ir.metadata,'$.trust_tier'),''), i.trust_tier, 'archived_vault') AS trust_tier,
+                   COALESCE(NULLIF(json_extract(ir.metadata,'$.status'),''), 'archived') AS status,
+                   COALESCE(NULLIF(json_extract(ir.metadata,'$.visibility'),''), 'local_only') AS visibility,
+                   COALESCE(json_extract(ir.metadata,'$.updated_at'), i.updated_at, '') AS updated_at,
+                   COALESCE(json_extract(ir.metadata,'$.title'), '') AS title,
+                   COALESCE(NULLIF(json_extract(ir.metadata,'$.summary'),''), NULLIF(json_extract(ir.metadata,'$.excerpt'),''), json_extract(ir.metadata,'$.filename'), '') AS summary,
+                   COALESCE(NULLIF(json_extract(ir.metadata,'$.domain'),''), i.domain, '未分类') AS domain,
+                   ir.metadata AS metadata, i.group_id AS group_id, {catalog.COLUMNS}
+            FROM items i
+            JOIN item_revisions ir ON ir.revision_id=i.revision_id
+            {catalog.JOIN}
+            WHERE {' AND '.join(item_wheres)}
+        """
+
+        if has_pages and scope != "archived":
+            page_wheres = [
+                "kp.status IN ('active','disputed')",
+                """(COALESCE(json_extract(kr.metadata,'$.source_item_id'),'')='' OR EXISTS (
+                    SELECT 1 FROM items i2 JOIN item_revisions ir2 ON ir2.revision_id=i2.revision_id
+                    WHERE i2.id=json_extract(kr.metadata,'$.source_item_id')
+                      AND COALESCE(json_extract(ir2.metadata,'$.status'),'') NOT IN ('withdrawn','revoked','deleted')
+                      AND NOT COALESCE(json_extract(ir2.metadata,'$.withdrawn'), 0)
+                ))""",
+            ]
+            page_args: list[Any] = []
+            if dom_clean:
+                dom_parts = [
+                    "kp.domain=?",
+                    f"EXISTS (SELECT 1 FROM items i WHERE i.id=json_extract(kr.metadata,'$.source_item_id') AND {catalog.DOMAIN})",
+                    "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type(kr.metadata,'$.topics')='array' THEN json_extract(kr.metadata,'$.topics') ELSE '[]' END) WHERE value=?)",
+                ]
+                page_args.extend([dom_clean, *catalog.domain_args(dom_clean), dom_clean])
+                page_wheres.append("(" + " OR ".join(dom_parts) + ")")
+            page_sql = f"""
+                SELECT kp.id AS id, 'knowledge_page' AS target_type,
+                       COALESCE(json_extract(kr.metadata,'$.source_item_id'), '') AS source_item_id,
+                       kp.revision_id AS revision_id,
+                       COALESCE(NULLIF(json_extract(kr.metadata,'$.trust_tier'),''), kp.trust_tier, 'human_verified') AS trust_tier,
+                       kp.status AS status,
+                       COALESCE(NULLIF(json_extract(kr.metadata,'$.visibility'),''), 'local_only') AS visibility,
+                       COALESCE(json_extract(kr.metadata,'$.updated_at'), json_extract(kr.metadata,'$.published_at'), '') AS updated_at,
+                       COALESCE(json_extract(kr.metadata,'$.title'), '') AS title,
+                       COALESCE(NULLIF(json_extract(kr.metadata,'$.conditions'),''), json_extract(kr.metadata,'$.excerpt'), '') AS summary,
+                       COALESCE(NULLIF(json_extract(kr.metadata,'$.domain'),''), kp.domain, '未分类') AS domain,
+                       kr.metadata AS metadata, '' AS group_id,
+                       NULL AS catalog_disposition, NULL AS catalog_reason, NULL AS catalog_canonical,
+                       NULL AS catalog_batch, NULL AS catalog_evidence, NULL AS catalog_at
+                FROM knowledge_pages kp
+                JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id
+                WHERE {' AND '.join(page_wheres)}
+            """
+            union_sql = f"{page_sql} UNION ALL {item_sql}"
+            base_args = [*page_args, *args]
+        else:
+            union_sql = item_sql
+            base_args = list(args)
+
+        q_where = "1=1"
+        q_args: list[Any] = []
+        if q_clean:
+            q_parts = [
+                "instr(lower(title || ' ' || summary || ' ' || domain), lower(?)) > 0",
+                "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type(metadata,'$.topics')='array' THEN json_extract(metadata,'$.topics') ELSE '[]' END) WHERE instr(lower(value), lower(?)) > 0)",
+            ]
+            q_args.extend([q_clean, q_clean])
+            if has_topics:
+                q_parts.append("EXISTS (SELECT 1 FROM item_topics it WHERE it.item_id=source_item_id AND instr(lower(it.topic), lower(?)) > 0)")
+                q_args.append(q_clean)
+            if search_rank:
+                ph_m = ",".join("?" for _ in search_rank)
+                sorted_m = sorted(search_rank)
+                q_parts.append(f"id IN ({ph_m}) OR source_item_id IN ({ph_m})")
+                q_args.extend([*sorted_m, *sorted_m])
+            q_where = "(" + " OR ".join(q_parts) + ")"
+
+        cte_sql = f"WITH unified AS ({union_sql}), q_rows AS (SELECT * FROM unified WHERE {q_where})"
+        all_args = [*base_args, *q_args]
+        cnt_row = db.execute(
+            cte_sql + """
+            SELECT COUNT(*) AS cnt_all,
+                   COALESCE(SUM(CASE WHEN trust_tier='human_verified' THEN 1 ELSE 0 END), 0) AS cnt_l3,
+                   COALESCE(SUM(CASE WHEN trust_tier='ai_anchored' THEN 1 ELSE 0 END), 0) AS cnt_l2,
+                   COALESCE(SUM(CASE WHEN trust_tier='archived_vault' THEN 1 ELSE 0 END), 0) AS cnt_arch,
+                   COALESCE(SUM(CASE WHEN status='disputed' THEN 1 ELSE 0 END), 0) AS cnt_disp,
+                   COALESCE(SUM(CASE WHEN visibility='local_only' THEN 1 ELSE 0 END), 0) AS cnt_local
+            FROM q_rows""",
+            all_args,
+        ).fetchone()
+        total_usage = 0
+        if has_usage and has_pages and scope != "archived":
+            urow = db.execute(
+                cte_sql + """
+                SELECT COUNT(*) FROM usage_events
+                WHERE target_id IN (SELECT id FROM q_rows WHERE target_type='knowledge_page')
+                  AND action IN ('cited_in_output','mcp_fetched')""",
+                all_args,
+            ).fetchone()
+            total_usage = int(urow[0] or 0) if urow else 0
+        counts = {
+            "all": int(cnt_row["cnt_all"] or 0),
+            "l3": int(cnt_row["cnt_l3"] or 0),
+            "l2": int(cnt_row["cnt_l2"] or 0),
+            "archived": int(cnt_row["cnt_arch"] or 0),
+            "disputed": int(cnt_row["cnt_disp"] or 0),
+            "local": int(cnt_row["cnt_local"] or 0),
+            "total_usage": total_usage,
+        }
+
+        tier_sql = {
+            "l3": "trust_tier='human_verified'",
+            "l2": "trust_tier='ai_anchored'",
+            "archived": "trust_tier='archived_vault'",
+            "disputed": "status='disputed'",
+            "local": "visibility='local_only'",
+        }.get(tier, "1=1")
+        total = counts.get({"l3": "l3", "l2": "l2", "archived": "archived", "disputed": "disputed", "local": "local"}.get(tier, "all"), counts["all"])
+
+        order_prefix = ""
+        rank_cte = ""
+        rank_args: list[Any] = []
+        if q_clean and search_rank:
+            tail = len(search_rank)
+            vals = ",".join("(?,?)" for _ in search_rank)
+            rank_cte = f", rank_map(k, r) AS (VALUES {vals})"
+            for k, r_idx in search_rank.items():
+                rank_args.extend([k, r_idx])
+            order_prefix = f"COALESCE((SELECT MIN(r) FROM rank_map WHERE k IN (q_rows.id, q_rows.source_item_id)), {tail}) ASC, "
+
+        rows = db.execute(
+            cte_sql + rank_cte + f"""
+            SELECT * FROM q_rows WHERE {tier_sql}
+            ORDER BY {order_prefix}
+                     CASE trust_tier WHEN 'human_verified' THEN 0 WHEN 'ai_anchored' THEN 1 ELSE 2 END ASC,
+                     updated_at DESC, id ASC
+            LIMIT ? OFFSET ?""",
+            [*all_args, *rank_args, limit, offset],
+        ).fetchall()
+
+        page_sids = [str(r["source_item_id"]) for r in rows if r["source_item_id"]]
+        page_pids = [str(r["id"]) for r in rows if r["target_type"] == "knowledge_page"]
+        topics_map = catalog.load_item_topics_map(db, page_sids) if page_sids else {}
+        item_urls: dict[str, str] = {}
+        group_by_sid: dict[str, str] = {}
+        if page_sids:
+            ph_s = ",".join("?" for _ in page_sids)
+            for ir in db.execute(
+                f"SELECT i.id, i.group_id, json_extract(ir.metadata,'$.origin_url') AS origin_url "
+                f"FROM items i JOIN item_revisions ir ON ir.revision_id=i.revision_id WHERE i.id IN ({ph_s})",
+                page_sids,
+            ).fetchall():
+                if ir["origin_url"]:
+                    item_urls[str(ir["id"])] = str(ir["origin_url"])
+                if ir["group_id"]:
+                    group_by_sid[str(ir["id"])] = str(ir["group_id"])
+
+        usage_map = usage.page_usage_map(page_pids) if page_pids else {}
+        sliced: list[dict[str, Any]] = []
+        for row in rows:
+            meta = json.loads(row["metadata"])
+            sid = str(row["source_item_id"] or "")
+            if row["target_type"] == "knowledge_page":
+                p_topics = catalog.merge_topics(row["domain"] or "", [*(meta.get("topics") or []), *(topics_map.get(sid) or [])])
+                sliced.append(
+                    {
+                        "id": row["id"],
+                        "target_type": "knowledge_page",
+                        "source_item_id": sid or None,
+                        "revision_id": row["revision_id"],
+                        "title": row["title"],
+                        "domain": row["domain"] or "未分类",
+                        "topics": p_topics or ["未分类"],
+                        "summary": row["summary"] or "",
+                        "status": row["status"] or "active",
+                        "trust_tier": row["trust_tier"] or "human_verified",
+                        "visibility": row["visibility"] or "local_only",
+                        "origin_url": item_urls.get(sid)
+                        or (meta.get("source_family_id") if str(meta.get("source_family_id") or "").startswith(("http://", "https://")) else ""),
+                        "usage": usage_map.get(row["id"], {"output_count": 0, "answer_count": 0, "mcp_count": 0}),
+                        "updated_at": row["updated_at"] or "",
+                        "group_id": group_by_sid.get(sid, ""),
+                    }
+                )
+            else:
+                m = catalog.attach_curation(meta, row)
+                item_topics = catalog.merge_topics(m.get("domain") or "", topics_map.get(m["id"]))
+                sliced.append(
+                    {
+                        "id": m["id"],
+                        "target_type": "item",
+                        "source_item_id": m["id"],
+                        "revision_id": m.get("revision_id"),
+                        "title": m["title"],
+                        "domain": m.get("domain") or "未分类",
+                        "topics": item_topics or ["未分类"],
+                        "summary": m.get("summary") or m.get("excerpt") or m.get("filename") or "",
+                        "status": m.get("status") or "archived",
+                        "trust_tier": m.get("trust_tier") or "archived_vault",
+                        "visibility": m.get("visibility") or "local_only",
+                        "origin_url": m.get("origin_url") or "",
+                        "filename": m.get("filename") or "",
+                        "media_type": m.get("media_type") or "",
+                        "usage": {"output_count": 0, "answer_count": 0, "mcp_count": 0},
+                        "updated_at": m.get("updated_at") or "",
+                        "group_id": row["group_id"] or "",
+                        **({"curation": m["curation"]} if "curation" in m else {}),
+                    }
+                )
+
+        if sliced:
+            doc_keys = [
+                canonical_article_key(
+                    url=item_urls.get(str(d.get("source_item_id") or ""), ""),
+                    target_type=d["target_type"],
+                    target_id=d["id"],
+                    visibility=d["visibility"],
+                    item_id=str(d.get("source_item_id") or ""),
+                )
+                for d in sliced
+            ]
+            eval_map = usage.evaluation_map_for_keys(doc_keys)
+            for d, akey in zip(sliced, doc_keys):
+                d["evaluation"] = eval_map.get(akey)
             _attach_reading_and_covers(workspace, db, sliced, item_urls)
             _attach_mobile_origin(db, sliced, item_urls)
-    next_offset = offset + len(sliced) if offset + len(sliced) < len(filtered) else None
+
+    next_offset = offset + len(sliced) if offset + len(sliced) < total else None
     return {
         "documents": sliced,
-        "total": len(filtered),
+        "total": total,
         "next_offset": next_offset,
         "counts": counts,
     }
@@ -875,7 +944,29 @@ def topic_clusters(
     limit: int = 24,
     include_archive: bool = True,
 ) -> list[dict[str, Any]]:
-    """汇总智库专题专栏与专栏内高价值聚合选题。"""
+    """汇总智库专题专栏与专栏内高价值聚合选题（按 search_generation 复用 topic_cluster_cache）。"""
+    cap = max(1, min(30, limit))
+    cache_key = f"topic_clusters:v1:{int(bool(include_archive))}:{cap}"
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    src_gen = -1
+    rt = None
+    try:
+        rt = get_search_runtime(workspace)
+        with workspace.connection() as db:
+            g_row = db.execute("SELECT version FROM search_generation WHERE id=1").fetchone()
+            src_gen = int(g_row[0]) if g_row else 0
+        with rt.catalog.connection() as idx_db:
+            crow = idx_db.execute(
+                "SELECT payload_json, updated_at FROM topic_cluster_cache WHERE cache_key=?",
+                (cache_key,),
+            ).fetchone()
+            if crow and str(crow["updated_at"] or "")[:10] == today:
+                cached = json.loads(crow["payload_json"])
+                if cached.get("gen") == src_gen:
+                    return cached["clusters"]
+    except Exception:
+        rt = None
+
     with workspace.connection() as db:
         rows = db.execute(
             f"""SELECT ir.metadata FROM items i
@@ -912,7 +1003,7 @@ def topic_clusters(
         trust_tier = (
             page.get("trust_tier") or "ai_anchored"
             if page
-            else "archived_vault"
+            else m.get("trust_tier") or "archived_vault"
         )
         is_recent = (m.get("updated_at") or "") >= recent_cutoff
         for dom in all_topics:
@@ -1003,6 +1094,18 @@ def topic_clusters(
                 ],
             }
         )
+    if rt is not None and src_gen >= 0:
+        try:
+            with rt.catalog.connection(write=True) as idx_db:
+                idx_db.execute(
+                    """INSERT INTO topic_cluster_cache(cache_key, payload_json, doc_count, updated_at)
+                       VALUES (?,?,?,?)
+                       ON CONFLICT(cache_key) DO UPDATE SET
+                         payload_json=excluded.payload_json, doc_count=excluded.doc_count, updated_at=excluded.updated_at""",
+                    (cache_key, json.dumps({"gen": src_gen, "clusters": clusters}, ensure_ascii=False), len(rows), datetime.now(timezone.utc).isoformat()),
+                )
+        except Exception:
+            pass
     return clusters
 
 

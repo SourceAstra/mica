@@ -22,6 +22,7 @@ from .discovery_preferences import assess_candidate
 from .intelligence import LEGACY_TASTE_FILTER_SQL
 from .profile import ProfileStore
 from .reading_reports import CLAIM_VERIFICATION_VERSION
+from mica.config import runtime_config
 from .settings import SettingsStore, estimate_text_tokens
 from .source_excerpt import EVIDENCE_CONDITIONS, SCREENING_CRITERIA, evidence_conditions, grounded_criterion_matches, source_ranking_quotes
 from .source_recommendations import parse_json_block
@@ -33,7 +34,6 @@ from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 LOGGER = logging.getLogger(__name__)
 VOTES = ("high_value", "useful", "too_shallow", "known", "irrelevant")
 DEFAULT_SLEEP_INPUT_TOKENS = SettingsStore.DEFAULT_APP_CONFIGS["sleep"]["max_input_tokens"]
-_MAX_ITEM_ATTEMPTS = 5
 _LEGACY_MISSED_SEND_MIGRATION = "v1_backfill_zero_call_reviewed"
 _RETRYABLE_REVIEWS = ("model_interrupted", "invalid_model_review")
 _LEASE_TIMEOUT = timedelta(minutes=20)
@@ -921,7 +921,7 @@ class SleepReview:
             "enabled": flags.get("enabled") is not False,
             "use_model": flags.get("use_model") is True,
             "auto_search": flags.get("auto_search") is True,
-            "max_calls_per_night": max(1, min(32, int(flags.get("max_calls_per_night") or 4))),
+            "max_calls_per_night": int(runtime_config.get("sleep", "max_calls_per_night")),
             "max_input_tokens": max(256, min(256000, int(app_sleep.get("max_input_tokens") or defaults["max_input_tokens"]))),
             "max_output_tokens": max(0, min(65536, int(app_sleep.get("max_output_tokens") if app_sleep.get("max_output_tokens") is not None else defaults["max_output_tokens"]))),
             "timeout_seconds": max(0, min(600, int(app_sleep.get("timeout_seconds") if app_sleep.get("timeout_seconds") is not None else defaults["timeout_seconds"]))),
@@ -1056,11 +1056,12 @@ class SleepReview:
             WHERE q.status IN ('pending', 'reviewed') ORDER BY q.enqueued_at, q.article_key""")
         pending = []
         anchors = defaultdict(list)
+        max_item_attempts = int(runtime_config.get("sleep", "max_item_attempts"))
         for row in rows:
             item = json.loads(row["payload_json"])
             if row["status"] == "pending":
                 retry_day = item.get("retry_day") or row["updated_at"][:10]
-                if row["attempts"] >= _MAX_ITEM_ATTEMPTS or (
+                if row["attempts"] >= max_item_attempts or (
                     row["next_retry_at"] and row["next_retry_at"] > now and retry_day >= day
                 ):
                     continue
@@ -1824,7 +1825,7 @@ class SleepReview:
                 pending_after, next_item_retry = db.execute(
                     """SELECT COUNT(*),MIN(CASE WHEN next_retry_at>? THEN next_retry_at END)
                        FROM sleep_review_items WHERE status='pending' AND attempts<?""",
-                    (now, _MAX_ITEM_ATTEMPTS),
+                    (now, int(runtime_config.get("sleep", "max_item_attempts"))),
                 ).fetchone()
                 result["pending_after"] = int(pending_after)
                 retry_at = (
@@ -2137,7 +2138,7 @@ class SleepReview:
         result.setdefault("ingested", result.get("changed", 0))
         pending_now = db.execute(
             "SELECT COUNT(*) FROM sleep_review_items WHERE status='pending' AND attempts<?",
-            (_MAX_ITEM_ATTEMPTS,),
+            (int(runtime_config.get("sleep", "max_item_attempts")),),
         ).fetchone()[0]
         result.setdefault("pending_after", int(pending_now))
         result["pending_now"] = int(pending_now)

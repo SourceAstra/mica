@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
 import re
@@ -12,11 +13,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from mica.config import runtime_config
 from .budgets import BudgetExhausted
 from .cancellation import (
     CancelToken, OperationCancelled, bind_token, check_cancelled, current_token,
 )
-from .discovery_limits import JOB_LEASE, backoff_minutes, limit_fields, stage_limits
+from .discovery_limits import JOB_LEASE, backoff_minutes, stage_limits
 from .domain_policy import domain_key, policy_for
 from .discovery_excerpt import CandidateExcerpts
 from .adapters import release_noise_reason
@@ -86,15 +88,34 @@ def _is_duplicate_title(
     return not (vers_a and vers_b and vers_a != vers_b) and _title_jaccard(toks_a, toks_b) >= threshold
 
 
-DEFAULT_SLEEP = {"enabled": True, "time": "00:30", "use_model": False, "auto_search": True, "max_calls_per_night": 4, "tuning_window_days": 7, "tuning_enabled": True}
+DEFAULT_COLLECTION_TIMES = ["06:30", "18:30"]
+DEFAULT_SLEEP = {"enabled": True, "time": "00:30", "use_model": True, "auto_search": True, "tuning_enabled": True}
 
 DEFAULT_POLICY = {
     "version": 1,
     "timezone": "Asia/Shanghai",
-    "collection": {"enabled": True, "time": "01:30", "model_uid": "", "auto_recommend": False},
-    "screening": {"enabled": True, "time": "03:30", "model_uid": "", "use_default_model": True},
-    "sleep": DEFAULT_SLEEP,
+    "collection": {"enabled": True, "times": list(DEFAULT_COLLECTION_TIMES), "auto_recommend": True},
+    "sleep": dict(DEFAULT_SLEEP),
 }
+
+_CLOCK_RE = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+
+
+def normalize_collection_times(raw: Any) -> list[str]:
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 6:
+        raise WorkspaceError("采集时间段须包含 1 至 6 个 HH:MM 时刻", 422)
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not _CLOCK_RE.fullmatch(item):
+            raise WorkspaceError("采集时间须采用 HH:MM 格式", 422)
+        cleaned.append(item)
+    return sorted(set(cleaned))
+
+
+def paired_collection_times(clock: str) -> list[str]:
+    hour, minute = map(int, clock.split(":"))
+    second = f"{(hour + 12) % 24:02d}:{minute:02d}"
+    return sorted({clock, second})
 
 
 class DiscoverySources(Protocol):
@@ -102,14 +123,32 @@ class DiscoverySources(Protocol):
 
     def run_due(self, *, limit: int = 4, daily_slot: str | None = None) -> dict[str, int]: ...
 
+    def has_due_sources(self, daily_slot: str | None = None) -> bool: ...
+
+
+def _latest_slot(times: list[str], zone: str, *, max_age_hours: int | None = None) -> str | None:
+    if not times:
+        return None
+    now = utc_now()
+    tz = ZoneInfo(zone)
+    local = now.astimezone(tz)
+    age_cap = timedelta(hours=int(runtime_config.get("schedule", "slot_max_age_hours")) if max_age_hours is None else max_age_hours)
+    best: datetime | None = None
+    for day_offset in (0, -1):
+        day_base = local + timedelta(days=day_offset)
+        for clock in times:
+            if not isinstance(clock, str) or not _CLOCK_RE.fullmatch(clock):
+                continue
+            hour, minute = map(int, clock.split(":"))
+            slot = day_base.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
+            utc_slot = slot.astimezone(timezone.utc)
+            if utc_slot <= now and (now - utc_slot) <= age_cap and (best is None or utc_slot > best):
+                best = utc_slot
+    return best.isoformat(timespec="microseconds") if best is not None else None
+
 
 def _daily_slot(clock: str, zone: str) -> str | None:
-    now = utc_now()
-    hour, minute = map(int, clock.split(":"))
-    local = now.astimezone(ZoneInfo(zone))
-    slot = local.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
-    utc_slot = slot.astimezone(timezone.utc)
-    return utc_slot.isoformat(timespec="microseconds") if utc_slot <= now else None
+    return _latest_slot([clock], zone)
 
 
 class DiscoveryService:
@@ -123,6 +162,7 @@ class DiscoveryService:
         sleep_review: SleepReview | None = None,
         sleep_tuning: Any = None,
         profile_provider: Callable[[], dict[str, Any] | None] | None = None,
+        on_screen_wake: Callable[[], None] | None = None,
     ):
         self.workspace = workspace
         self.sources = sources
@@ -133,8 +173,38 @@ class DiscoveryService:
         self.sleep_tuning = sleep_tuning
         self.excerpts = CandidateExcerpts(workspace)
         self._after_screen_hooks: list[Callable[[bool], None]] = []
+        self._on_screen_wake = on_screen_wake
+        self._collect_lock = threading.Lock()
+        self._collect_cancel = threading.Event()
+        self._collect_state: dict[str, Any] | None = None
         # 正在执行的任务 token → 取消令牌；stop_screening 据此让在途的模型调用作废。
         self._running: dict[str, CancelToken] = {}
+        if hasattr(sources, "add_collect_hook"):
+            sources.add_collect_hook(self._on_source_collected)
+
+    @property
+    def _collect_running(self) -> bool:
+        return bool(self._collect_state and self._collect_state.get("running"))
+
+    @staticmethod
+    def _new_collect_state(total: int) -> dict[str, Any]:
+        return {
+            "running": True, "total": total, "completed": 0,
+            "imported_count": 0, "failed_sources": 0,
+            "started_at": _now(), "finished_at": None, "cancelled": False,
+        }
+
+    def set_screen_wake(self, callback: Callable[[], None] | None) -> None:
+        self._on_screen_wake = callback
+
+    def notify_screen_wake(self) -> None:
+        if self._on_screen_wake is not None:
+            self._on_screen_wake()
+
+    def _on_source_collected(self, event: dict[str, Any]) -> None:
+        # 手动整批采集由 _run_collect_batch 结束后统一唤醒，单源/首次试采有新条目落库时即时唤醒筛选。
+        if not self._collect_running and not event.get("scheduled") and int(event.get("imported_count") or 0) > 0:
+            self.notify_screen_wake()
 
     def add_screen_hook(self, hook: Callable[[bool], None]) -> None:
         self._after_screen_hooks.append(hook)
@@ -215,10 +285,26 @@ class DiscoveryService:
         value = json.loads(row["value"])
         if value.get("version") != 1:
             raise WorkspaceError("发现配置版本超出当前支持范围", 409)
-        for name in ("collection", "screening"):
-            value[name] = stage_limits(name, value[name])
-        value["sleep"] = {**DEFAULT_SLEEP, **value.get("sleep", {})}
-        value["collection"].setdefault("auto_recommend", False)
+        raw_col = value.get("collection") if isinstance(value.get("collection"), dict) else {}
+        times = raw_col.get("times")
+        if not isinstance(times, list) or not times:
+            # 老库只有单字段 time（或为空）时按方案统一迁移到 06:30 / 18:30 双档，开关沿用库中值。
+            times = list(DEFAULT_COLLECTION_TIMES)
+        col = stage_limits("collection", {
+            "enabled": bool(raw_col.get("enabled", True)),
+            "times": times,
+            "auto_recommend": bool(raw_col.get("auto_recommend", True)),
+        })
+        value = {
+            "version": 1,
+            "timezone": value.get("timezone") or "Asia/Shanghai",
+            "collection": col,
+            "screening": stage_limits("screening"),
+            "sleep": {
+                **DEFAULT_SLEEP,
+                **{k: v for k, v in (value.get("sleep") or {}).items() if k in DEFAULT_SLEEP},
+            },
+        }
         return {"value": value, "revision_id": row["revision_id"], "updated_at": row["updated_at"]}
 
     def _policy(self) -> dict[str, Any]:
@@ -227,7 +313,8 @@ class DiscoveryService:
 
     def collection_schedule(self) -> dict[str, Any]:
         policy = self._policy()["value"]
-        return {"timezone": policy["timezone"], "time": policy["collection"]["time"]}
+        times = list(policy["collection"].get("times") or DEFAULT_COLLECTION_TIMES)
+        return {"timezone": policy["timezone"], "times": times, "time": times[0] if times else ""}
 
     @staticmethod
     def _job_status(row: Any, now: str) -> dict[str, Any]:
@@ -250,12 +337,15 @@ class DiscoveryService:
             db.execute("BEGIN")
             config = self._read(db)["value"]
             row = db.execute("SELECT * FROM discovery_jobs WHERE stage='screening'").fetchone()
-        stage = config["screening"]
-        model_uid, pool_route = self._screening_route(stage["model_uid"])
+        col = config["collection"]
+        model_uid, pool_route = self._screening_route("")
+        with self._collect_lock:
+            collection = dict(self._collect_state) if self._collect_state else None
         return {
             "screening": self._job_status(row, _now()) if row else None,
+            "collection": collection,
             "timezone": config["timezone"],
-            "automatic_enabled": bool(stage["enabled"] and stage["time"]),
+            "automatic_enabled": bool(col["enabled"] and col["times"]),
             "model_ready": bool(model_uid or pool_route),
         }
 
@@ -312,7 +402,7 @@ class DiscoveryService:
             source_suggestions = self.pending_recommendations(db)
             source_decisions = [dict(r) for r in db.execute("""SELECT url,state,changed_at FROM discovery_source_decisions
                    WHERE state IN ('dismissed','revoked') ORDER BY changed_at DESC LIMIT 20""")]
-        return {**config, "jobs": jobs, "limit_fields": limit_fields(), "last_collection": dict(last) if last else None,
+        return {**config, "jobs": jobs, "last_collection": dict(last) if last else None,
                 "collection_today": collection_today, "sleep_run": sleep, "source_decisions": source_decisions, "source_suggestions": source_suggestions}
 
     def configure(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -329,57 +419,35 @@ class DiscoveryService:
             old = self._read(db)
             if old["revision_id"] != body.get("revision_id"):
                 raise WorkspaceError("发现设置已更新，请重新加载后保存", 409)
-            model_pool = db.execute("SELECT value FROM workspace_settings WHERE key='model_pool'").fetchone()
-            enabled = {m["uid"] for m in json.loads(model_pool["value"])["models"] if m.get("enabled")}
-            for name, label in (("collection", "主动采集"), ("screening", "AI筛选与提炼")):
-                stage = body.get(name)
-                if not isinstance(stage, dict) or type(stage.get("enabled")) is not bool:
-                    raise WorkspaceError(f"{label}开关无效", 422)
-                clock, model_uid = stage.get("time"), stage.get("model_uid")
-                if not isinstance(clock, str) or (
-                    (clock or name == "screening") and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", clock)
-                ):
-                    raise WorkspaceError(f"{label}时间须采用 HH:MM 格式", 422)
-                if not isinstance(model_uid, str) or (
-                    model_uid and model_uid != old["value"][name]["model_uid"] and model_uid not in enabled
-                ):
-                    raise WorkspaceError(f"请选择已启用的{label}模型", 422)
-                value[name] = stage_limits(name, old["value"][name], stage)
-                value[name].update(enabled=stage["enabled"], time=clock, model_uid=model_uid)
-                if name == "collection":
-                    auto_rec = stage.get(
-                        "auto_recommend",
-                        old["value"][name].get("auto_recommend", bool(old["value"][name].get("model_uid"))),
-                    )
-                    if type(auto_rec) is not bool:
-                        raise WorkspaceError("自动推荐新来源开关无效", 422)
-                    value[name]["auto_recommend"] = auto_rec
-                if name == "screening":
-                    use_default = stage.get("use_default_model", old["value"][name].get("use_default_model", True))
-                    if type(use_default) is not bool:
-                        raise WorkspaceError("预处理默认模型设置无效", 422)
-                    value[name]["use_default_model"] = use_default
+            raw_col = body.get("collection")
+            if not isinstance(raw_col, dict) or type(raw_col.get("enabled")) is not bool:
+                raise WorkspaceError("自动更新开关无效", 422)
+            raw_times = raw_col.get("times") if "times" in raw_col else old["value"]["collection"]["times"]
+            times = normalize_collection_times(raw_times)
+            auto_rec = raw_col.get("auto_recommend", old["value"]["collection"].get("auto_recommend", True))
+            if type(auto_rec) is not bool:
+                raise WorkspaceError("自动推荐新来源开关无效", 422)
+            value["collection"] = {"enabled": raw_col["enabled"], "times": times, "auto_recommend": auto_rec}
+
             sleep = body.get("sleep", old["value"]["sleep"])
             if not isinstance(sleep, dict) or type(sleep.get("enabled")) is not bool:
                 raise WorkspaceError("睡梦开关无效", 422)
             clock = sleep.get("time")
-            if not isinstance(clock, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", clock):
+            if not isinstance(clock, str) or not _CLOCK_RE.fullmatch(clock):
                 raise WorkspaceError("睡梦时间须采用 HH:MM 格式", 422)
-            value["sleep"] = {"enabled": sleep["enabled"], "time": clock}
-            for field in ("use_model", "auto_search", "tuning_enabled"):
-                flag = sleep.get(field, old["value"]["sleep"].get(field, True if field == "tuning_enabled" else False))
+            value["sleep"] = {"enabled": sleep["enabled"], "time": clock, "use_model": True}
+            for field in ("auto_search", "tuning_enabled"):
+                flag = sleep.get(field, old["value"]["sleep"].get(field, True))
                 if type(flag) is not bool:
                     raise WorkspaceError("睡梦授权开关无效", 422)
                 value["sleep"][field] = flag
-            max_calls = sleep.get("max_calls_per_night", old["value"]["sleep"].get("max_calls_per_night", 4))
-            if type(max_calls) is not int or not 1 <= max_calls <= 32:
-                raise WorkspaceError("睡梦每晚模型调用次数须为 1 至 32 的整数", 422)
-            value["sleep"]["max_calls_per_night"] = max_calls
-            tuning_days = sleep.get("tuning_window_days", old["value"]["sleep"].get("tuning_window_days", 7))
-            if type(tuning_days) is not int or tuning_days not in (7, 14):
-                raise WorkspaceError("睡梦调优窗口仅支持 7 天或 14 天", 422)
-            value["sleep"]["tuning_window_days"] = tuning_days
-            if value != old["value"]:
+            old_persisted = {
+                "version": 1,
+                "timezone": old["value"]["timezone"],
+                "collection": {k: old["value"]["collection"][k] for k in ("enabled", "times", "auto_recommend")},
+                "sleep": old["value"]["sleep"],
+            }
+            if value != old_persisted:
                 db.execute(
                     """UPDATE workspace_settings SET value=?,revision_id=?,updated_at=?
                        WHERE key='discovery'""",
@@ -392,9 +460,9 @@ class DiscoveryService:
         policy = self._policy()["value"]
         stage = policy["collection"]
         self.sources.run_startups(limit=stage["round_limit"])
-        if not stage["enabled"] or not stage["time"]:
+        if not stage["enabled"] or not stage["times"]:
             return
-        slot = _daily_slot(stage["time"], policy["timezone"])
+        slot = _latest_slot(stage["times"], policy["timezone"])
         if not slot:
             return
         self.sources.run_due(limit=stage["round_limit"], daily_slot=slot)
@@ -417,38 +485,146 @@ class DiscoveryService:
                     self.sleep_tuning.run_if_due(use_model=stage["use_model"])
                 except Exception:
                     LOGGER.exception("睡梦调优下游执行失败（已隔离，不影响睡梦巩固）")
+            active = (self.profile_provider() if self.profile_provider else None) or {}
+            if active.get("profile"):
+                try:
+                    self.recommend_due(active["profile"])
+                except Exception:
+                    LOGGER.exception("睡梦后 AI 寻源推荐失败（已隔离）")
 
-    def collect_now(self) -> dict[str, Any]:
-        """手动立即采集：对全部启用信源各跑一轮（忽略到期时间），逐源汇总结果。"""
-        policy = self._policy()["value"]
-        limit = int(policy["collection"].get("round_limit") or 4) * 4
-        with self.workspace.connection() as db:
-            ids = [
-                r[0] for r in db.execute(
-                    """SELECT id FROM feed_sources WHERE status='active'
-                       ORDER BY next_run_at,id LIMIT ?""", (min(max(limit, 1), 100),)
-                ).fetchall()
-            ]
+    def _run_collect_batch(
+        self,
+        ids: list[str],
+        concurrency: int,
+        *,
+        cancel_event: threading.Event | None = None,
+        trigger_screen: bool = False,
+    ) -> dict[str, Any]:
         runlog.log("COLLECT", "manual", "started", sources=len(ids))
         t0 = time.monotonic()
-        results = []
-        for source_id in ids:
-            try:
-                outcome = self.sources.collect(source_id)
-                view = outcome.get("source") or {}
-                results.append({"id": source_id, "title": view.get("title", ""),
-                                "imported_count": outcome.get("imported_count", 0),
-                                "supplemented_count": outcome.get("supplemented_count", 0),
-                                "error": view.get("last_error") or ""})
-            except WorkspaceError as exc:
-                results.append({"id": source_id, "title": "", "imported_count": 0,
-                                "supplemented_count": 0, "error": str(exc)[:200]})
-        new_total = sum(r["imported_count"] for r in results)
-        failed = sum(1 for r in results if r["error"])
-        runlog.log("COLLECT", "manual", "ok", sources=len(results), new=new_total,
-                   failed=failed, dur=f"{time.monotonic() - t0:.1f}s")
-        return {"sources": len(results), "imported_count": new_total,
-                "failed_sources": failed, "results": results}
+        with self._collect_lock:
+            if not self._collect_running:
+                self._collect_state = self._new_collect_state(len(ids))
+        results: list[dict[str, Any]] = []
+
+        def _collect_one(source_id: str) -> dict[str, Any] | None:
+            for retry in range(6):
+                if cancel_event and cancel_event.is_set():
+                    return None
+                try:
+                    outcome = self.sources.collect(source_id)
+                    view = outcome.get("source") or {}
+                    return {
+                        "id": source_id, "title": view.get("title", ""),
+                        "imported_count": outcome.get("imported_count", 0),
+                        "supplemented_count": outcome.get("supplemented_count", 0),
+                        "error": view.get("last_error") or "",
+                    }
+                except WorkspaceError as exc:
+                    if exc.status == 409 and "并发上限" in str(exc) and retry < 5:
+                        if cancel_event:
+                            if cancel_event.wait(0.5):
+                                return None
+                        else:
+                            time.sleep(0.5)
+                        continue
+                    return {"id": source_id, "title": "", "imported_count": 0,
+                            "supplemented_count": 0, "error": str(exc)[:200]}
+            return {"id": source_id, "title": "", "imported_count": 0, "supplemented_count": 0, "error": "采集并发繁忙"}
+
+        cancelled = False
+        new_total = 0
+        failed = 0
+        screen_started = False
+        try:
+            if ids:
+                workers = max(1, min(concurrency, len(ids)))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(_collect_one, sid) for sid in ids]
+                    for fut in as_completed(futures):
+                        item = fut.result()
+                        if item is None:
+                            continue
+                        results.append(item)
+                        inc_new = int(item["imported_count"] or 0)
+                        inc_fail = int(bool(item["error"]))
+                        new_total += inc_new
+                        failed += inc_fail
+                        with self._collect_lock:
+                            if self._collect_state:
+                                self._collect_state["completed"] += 1
+                                self._collect_state["imported_count"] += inc_new
+                                self._collect_state["failed_sources"] += inc_fail
+            cancelled = bool(cancel_event and cancel_event.is_set())
+            if not cancelled:
+                if trigger_screen:
+                    self.process_now(request_model=True, background=True)
+                    screen_started = True
+                elif new_total > 0:
+                    self.notify_screen_wake()
+        finally:
+            with self._collect_lock:
+                # 二次确认取消标志，防止在无锁触发 process_now 窗口内点停止导致漏回滚。
+                cancelled = cancelled or bool(cancel_event and cancel_event.is_set())
+                if self._collect_state:
+                    self._collect_state["running"] = False
+                    self._collect_state["finished_at"] = _now()
+                    self._collect_state["cancelled"] = cancelled
+            if screen_started and cancelled:
+                self.stop_screening()
+        runlog.log("COLLECT", "manual", "cancelled" if cancelled else "ok",
+                   sources=len(results), new=new_total, failed=failed, dur=f"{time.monotonic() - t0:.1f}s")
+        return {"started": True, "running": False, "cancelled": cancelled, "sources": len(results),
+                "imported_count": new_total, "failed_sources": failed, "results": results}
+
+    def collect_now(self, *, background: bool = True, screen: bool = False) -> dict[str, Any]:
+        """手动立即采集：默认后台异步并发推进最多 100 个启用信源，可选采完立即衔接 AI 萃取。"""
+        policy = self._policy()["value"]
+        stage = policy["collection"]
+        limit = min(max(int(stage["manual_round_limit"]), 1), 100)
+        concurrency = max(1, int(stage["concurrency"]))
+        run_screen_only = False
+        with self._collect_lock:
+            if self._collect_running:
+                return {
+                    "started": False, "running": True,
+                    "sources": (self._collect_state or {}).get("total", 0),
+                    "phase": "collecting", "reason": "already_running",
+                    "collection": dict(self._collect_state or {}),
+                }
+            with self.workspace.connection() as db:
+                if screen and db.execute(
+                    "SELECT 1 FROM discovery_jobs WHERE stage='screening' AND lease_until>? AND finished_at IS NULL",
+                    (_now(),),
+                ).fetchone():
+                    return {"started": False, "running": True, "sources": 0, "phase": "screening", "reason": "already_running"}
+                ids = [
+                    r[0] for r in db.execute(
+                        """SELECT id FROM feed_sources WHERE status='active'
+                           ORDER BY next_run_at,id LIMIT ?""", (limit,)
+                    ).fetchall()
+                ]
+            if screen and not ids:
+                run_screen_only = True
+            else:
+                cancel = threading.Event()
+                self._collect_cancel = cancel
+                self._collect_state = self._new_collect_state(len(ids))
+                col_snapshot = dict(self._collect_state)
+        if run_screen_only:
+            res = self.process_now(request_model=True, background=background)
+            return {**res, "sources": 0, "phase": "screening"}
+        if not background:
+            return self._run_collect_batch(ids, concurrency, cancel_event=cancel, trigger_screen=screen)
+
+        threading.Thread(
+            target=self._run_collect_batch,
+            args=(ids, concurrency),
+            kwargs={"cancel_event": cancel, "trigger_screen": screen},
+            name="mica-collect-now",
+            daemon=True,
+        ).start()
+        return {"started": True, "running": True, "sources": len(ids), "phase": "collecting", "collection": col_snapshot}
 
     def _source_signals(self) -> dict[str, Any] | None:
         if not self.taste_provider:
@@ -480,7 +656,7 @@ class DiscoveryService:
         probe_fn, feedback_sources = self._recommendation_hooks(domains, existing, profile)
         result = recommend_sources_for_profile(
             self.models, profile, existing_urls=existing,
-            model_uid=policy["collection"]["model_uid"], review_focus=self._review_focus(policy),
+            model_uid="", review_focus=self._review_focus(policy),
             source_signals=self._source_signals(),
             probe_fn=probe_fn,
             feedback_sources=feedback_sources,
@@ -568,15 +744,11 @@ class DiscoveryService:
 
     def recommend_due(self, profile: dict[str, Any]) -> None:
         config = self._policy()
-        stage = config["value"]["collection"]
-        auto_recommend = (
-            stage["auto_recommend"]
-            if isinstance(stage.get("auto_recommend"), bool)
-            else bool(stage.get("model_uid"))
-        )
-        if not stage["enabled"] or not (stage["time"] and auto_recommend):
+        col = config["value"]["collection"]
+        sleep = config["value"]["sleep"]
+        if not sleep["enabled"] or not col.get("auto_recommend", True):
             return
-        slot = _daily_slot(stage["time"], config["value"]["timezone"])
+        slot = _daily_slot(sleep["time"], config["value"]["timezone"])
         if slot:
             active = (self.profile_provider() if self.profile_provider else None) or {}
             def recommend(token: str, started_at: str) -> dict[str, Any]:
@@ -604,7 +776,7 @@ class DiscoveryService:
                                                  if d["id"] in gap_directions],
                     }
                     result = recommend_sources_for_profile(
-                        self.models, restricted, existing_urls=existing, model_uid=stage.get("model_uid", ""),
+                        self.models, restricted, existing_urls=existing, model_uid="",
                         review_focus=list(fresh.values()), source_signals=self._source_signals(),
                         probe_fn=probe_fn, feedback_sources=feedback_sources,
                     )
@@ -625,11 +797,28 @@ class DiscoveryService:
 
             self._run("recommend", slot, config["revision_id"], recommend)
 
+    def _pending_watermark(self, db: Any, profile_revision: str | None, excerpt_attempts: int) -> tuple[str | None, int]:
+        """待筛候选唯一事实源水位线：(最大 seen_at, 已有短摘待筛数)。排除暂停源与补摘耗尽条目。"""
+        row = db.execute(
+            f"""SELECT MAX(c.seen_at),
+                       COUNT(CASE WHEN c.excerpt<>'' THEN 1 END)
+                FROM feed_candidates c
+                JOIN feed_sources s ON s.id=c.source_id
+                LEFT JOIN discovery_excerpt_attempts a ON a.candidate_id=c.id
+                LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
+                WHERE s.status<>'paused'
+                  AND (c.excerpt<>'' OR COALESCE(a.attempts,0)<:attempts)
+                  AND {SCREENING_PENDING_SQL}
+                  {candidate_visibility_sql(db)}""",
+            {"profile_revision": profile_revision, "attempts": excerpt_attempts, "cutoff": _now()},
+        ).fetchone()
+        return (row[0], int(row[1] or 0)) if row and row[0] else (None, 0)
+
     def screen_due(self) -> None:
-        """定时入口：只在每日定时点触发一轮，不再因新候选到达而自动启动。
-        定时任务自己留下的续跑计划（未跑完的积压）仍按 next_attempt_at 接续，手动触发不受此限制。"""
+        """采集→筛选两段异步接力入口：按 pending_watermark 触发，定时档位内未满一批且仍在采时先攒批。"""
         config = self._policy()
         stage = config["value"]["screening"]
+        col = config["value"]["collection"]
         with self.workspace.connection() as db:
             saved = db.execute("""SELECT token,slot_at,next_attempt_at,json_extract(result_json,'$.continuation') AS plan
                 FROM discovery_jobs WHERE stage='screening' AND next_attempt_at IS NOT NULL
@@ -642,13 +831,17 @@ class DiscoveryService:
                               request_model=plan["request_model"], candidate_cutoff=plan["cutoff"]),
                           manual=True, continuation=plan, resume_token=saved["token"])
             return
-        if not stage["enabled"]:
+        active = (self.profile_provider() if self.profile_provider else None) or {}
+        with self.workspace.connection() as db:
+            watermark, ready_count = self._pending_watermark(db, active.get("revision_id"), stage["excerpt_attempts"])
+        if not watermark:
             return
-        daily_slot = _daily_slot(stage["time"], config["value"]["timezone"])
-        if not daily_slot:
-            return
+        if col["enabled"] and col["times"] and ready_count < stage["round_limit"]:
+            daily_slot = _latest_slot(col["times"], config["value"]["timezone"])
+            if daily_slot and self.sources.has_due_sources(daily_slot):
+                return
         self._run(
-            "screening", daily_slot, config["revision_id"],
+            "screening", watermark, config["revision_id"],
             lambda token, started_at: self._process(stage, token, started_at),
         )
 
@@ -698,6 +891,12 @@ class DiscoveryService:
         running = self._running.get(job_token)
         if running is not None:
             running.cancel()
+        with self._collect_lock:
+            if self._collect_running:
+                self._collect_cancel.set()
+                if self._collect_state:
+                    self._collect_state["cancelled"] = True
+                stopped = True
         runlog.log("SCREEN", "manual", "stopped" if stopped else "stop_idle", job=job_token[:8] or None)
         return {**self.screening_status(), "stopped": stopped}
 
@@ -721,8 +920,9 @@ class DiscoveryService:
                 return {"started": False, "running": False, "processed": 0}
             scope = {}
             if stage == "screening":
+                m_uid, pool_route = self._screening_route("")
                 scope = {"processor_version": BRIEF_VERSION, "output_language": read_output_language(db)["language"],
-                         "discovery_revision": revision}
+                         "discovery_revision": revision, "model_ready": bool(m_uid or pool_route)}
                 if old and not resume_token:
                     previous = json.loads(old["result_json"])
                     if any(previous.get(key) != value for key, value in scope.items()):
@@ -1102,10 +1302,10 @@ class DiscoveryService:
         if candidate_scope is None:
             rescored = self._recheck_taste(token, stage["round_limit"])
             self._filter_release_noise(token, candidate_cutoff, progress)
-        wants_model = bool(request_model or stage.get("use_default_model", True) or stage["model_uid"])
         job = token[:8]
-        model_uid, pool_route = self._screening_route(stage["model_uid"], job=job) if wants_model else ("", False)
+        model_uid, pool_route = self._screening_route("", job=job)
         use_model = bool(model_uid or pool_route)
+        wants_model = bool(request_model or use_model)
         progress["mode"] = "model" if use_model else "rules"
         route = "pool" if pool_route else "single" if model_uid else "rules"
         runlog.log("SCREEN", "route", route, job=job, model=model_uid or None, requested_model=wants_model)

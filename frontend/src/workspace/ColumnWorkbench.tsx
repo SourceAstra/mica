@@ -60,7 +60,6 @@ type ColumnEntry = {
 type ReadingTarget = {
   entryType: "knowledge_page" | "item";
   id: string;
-  layout: "source" | "split";
   rightPanel: "ai" | "related";
 };
 
@@ -363,12 +362,13 @@ export function ColumnWorkbench({
     [filteredEntries],
   );
 
-  const openReader = (entry: ColumnEntry, layout: "source" | "split" = "source", rightPanel: "ai" | "related" = "ai") => {
+  // 阅读入口一律进伴读工作台（原文＋AI），与其它入口共用同一页
+  const openReader = (entry: ColumnEntry, rightPanel: "ai" | "related" = "ai") => {
     if (entry.entryType === "note") {
       setExpandedNotes((prev) => ({ ...prev, [entry.key]: !prev[entry.key] }));
       return;
     }
-    setReadingTarget({ entryType: entry.entryType, id: entry.id, layout, rightPanel });
+    setReadingTarget({ entryType: entry.entryType, id: entry.id, rightPanel });
   };
 
   const updateEntryEvaluation = (entryType: "knowledge_page" | "item", id: string, { evaluation }: EvaluateResponse) => {
@@ -814,7 +814,7 @@ export function ColumnWorkbench({
                   <article
                     key={entry.key}
                     className="v5-signal v5-colwb-card"
-                    onClick={() => openReader(entry, "source", "ai")}
+                    onClick={() => openReader(entry)}
                   >
                     <header className="v5-signal-head">
                       <div className="v5-colwb-cardtitle">
@@ -917,18 +917,15 @@ export function ColumnWorkbench({
                           </button>
                         ) : (
                           <>
-                            <button type="button" className="v5-btn primary" onClick={() => openReader(entry, "source", "ai")}>
+                            <button type="button" className="v5-btn primary" onClick={() => openReader(entry)}>
                               <BookOpen size={13} aria-hidden="true" /> 阅读正文
                             </button>
                             <RelatedHoverButton
                               targetType={entry.entryType as "knowledge_page" | "item"}
                               targetId={entry.id}
-                              onOpenAll={() => openReader(entry, "split", "related")}
-                              onOpenDoc={(t, id) => setReadingTarget({ entryType: t, id, layout: "source", rightPanel: "ai" })}
+                              onOpenAll={() => openReader(entry, "related")}
+                              onOpenDoc={(t, id) => setReadingTarget({ entryType: t, id, rightPanel: "ai" })}
                             />
-                            <button type="button" className="v5-btn" onClick={() => openReader(entry, "split", "ai")}>
-                              <Sparkles size={13} aria-hidden="true" /> 技术伴读
-                            </button>
                           </>
                         )}
                       </div>
@@ -995,7 +992,6 @@ export function ColumnWorkbench({
           key={`col:${readingTarget.entryType}:${readingTarget.id}`}
           targetType={readingTarget.entryType}
           targetId={readingTarget.id}
-          initialLayout={readingTarget.layout}
           initialRightPanel={readingTarget.rightPanel}
           backLabel="返回专栏"
           articles={readableEntries.map((e) => ({ id: e.id, title: e.title }))}
@@ -1006,7 +1002,7 @@ export function ColumnWorkbench({
             }
           }}
           onSavedNote={onChanged}
-          onOpenDoc={(t, id) => setReadingTarget((cur) => ({ entryType: t, id, layout: cur?.layout || "source", rightPanel: "ai" }))}
+          onOpenDoc={(t, id) => setReadingTarget({ entryType: t, id, rightPanel: "ai" })}
           onLaunchSynthesis={(payload) => { setReadingTarget(null); onSynthesizeWithTheme(payload); }}
           onClose={() => setReadingTarget(null)}
         />,

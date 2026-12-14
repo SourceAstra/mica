@@ -213,8 +213,8 @@ def test_withdraw_removes_every_document_form(tmp_path: Path) -> None:
     ks.publish(item_id=pub["id"], item_revision_id=rev["revision_id"], conditions="c1", request_id="req-pub", confirm=True, title="公开页")
     rt.coordinator.ensure_indexed()
 
-    kinds_before = _keys(rt.pipeline.search_docs("gyjhk", RetrievalFilter(scope="all"), limit=10))
-    assert kinds_before and any(k.endswith((":" + pub["id"], pub["id"])) for k in kinds_before), f"C0 撤回前应可检索: {kinds_before}"
+    res_before = rt.pipeline.search_docs("gyjhk", RetrievalFilter(scope="all"), limit=10)
+    assert any(h.work_key == pub["id"] for h in res_before.hits), f"C0 撤回前应可检索: {_keys(res_before)}"
 
     ws.withdraw_item(pub["id"], revision_id=rev["revision_id"], reason="测试撤回")
     chat = _chat(ws, ks, rt)

@@ -15,6 +15,7 @@ from mica.knowledge.reader_prompts import (
     render_system_prompt,
 )
 from mica.knowledge.releases import KnowledgeStore
+from mica.knowledge.retrieval_evidence import bound_context, item_context, scoped_context
 from mica.knowledge.settings import SettingsStore
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _now
 
@@ -71,11 +72,16 @@ class DocumentReaderService:
             )
         return {"cleared": True}
 
+    def _reading_char_cap(self) -> int:
+        app_cfg = (self.settings.get_model_pool().get("app_configs") or {}).get("reading") or {}
+        return max(4000, int(app_cfg.get("max_item_chars") or 80000))
+
     def _load_context(self, target_type: str, target_id: str, query: str = "") -> dict[str, Any]:
         from mica.knowledge.reading_sources import ReadingSources
 
         rs = ReadingSources(self.workspace)
         doc_kind = rs.doc_kind(target_type, target_id)
+        cap = self._reading_char_cap()
         if target_type == "candidate":
             cand = rs.candidate(target_id)
             captured = rs.captured_candidate(target_id)
@@ -97,37 +103,19 @@ class DocumentReaderService:
                 "domain": row["domain"] if row else "",
                 "visibility": "public_source",
                 "conditions": "",
-                "body_text": body[:28000],
+                "body_text": body[:cap],
                 "doc_kind": doc_kind,
             }
-        def focused_text(doc_key: str, text: str, budget: int) -> str:
-            if not query.strip() or len(text) <= budget:
-                return text[:budget]
-            from mica.search.pipeline import get_search_runtime
-            from mica.search.port import RetrievalFilter
-            rt = get_search_runtime(self.workspace)
-            rt.coordinator.ensure_indexed(sync_relations=False)
-            result = rt.pipeline.search_chunks(
-                query, RetrievalFilter(doc_keys=(doc_key,), scope="all"), limit=3, max_excerpt_chars=2200,
-            )
-            excerpts = list(dict.fromkeys(h.excerpt for h in result.hits if h.doc_key == doc_key and h.excerpt))
-            if not excerpts:
-                return text[:budget]
-            tail = "\n\n原文相关段落\n" + "\n\n".join(excerpts)
-            return text[:max(0, budget - len(tail))] + tail[:budget]
 
         if target_type == "item":
             doc = self.workspace.get_item(target_id)
             item = doc["item"]
-            if item.get("withdrawn") or item.get("status") == "withdrawn":
-                raise WorkspaceError("资料已撤回授权", 409)
-            text = (doc.get("text") or "").strip()
             return {
                 "title": item.get("title") or target_id,
                 "domain": item.get("domain") or "",
                 "visibility": item.get("visibility", "local_only"),
                 "conditions": "",
-                "body_text": focused_text(f"item:{target_id}", text, 24000) if text else (item.get("summary") or item.get("excerpt") or ""),
+                **item_context(self.workspace, doc, query, cap),
                 "doc_kind": doc_kind,
             }
         detail = self.knowledge.get(target_id)
@@ -135,22 +123,19 @@ class DocumentReaderService:
         if entry.get("evidence_status") == "unavailable" or entry.get("status") == "retracted":
             raise WorkspaceError("知识页已撤回或证据失效", 409)
         source_id = entry.get("source_item_id")
-        parts = [focused_text(f"page:{target_id}", detail.get("markdown") or "", 12500 if source_id else 25000)]
+        context = scoped_context(self.workspace, f"page:{target_id}", entry["revision_id"],
+                                 detail.get("markdown") or "", query, cap // 2 if source_id else cap)
         if source_id:
-            try:
-                src = self.workspace.get_item(source_id)
-                raw_text = (src.get("text") or "").strip()
-                if raw_text and src["item"].get("status") != "withdrawn":
-                    budget = min(20000, 24950 - len(parts[0]))
-                    parts.append("\n--- 绑定原始资料全文节选 ---\n" + focused_text(f"item:{source_id}", raw_text, budget))
-            except WorkspaceError:
-                pass
+            budget = cap - len(context["body_text"]) - 50
+            original = bound_context(self.workspace, entry, query, budget)
+            context["body_text"] += "\n--- 绑定原文节选 ---\n" + original.pop("body_text")
+            context["source_context"] = original
         return {
             "title": entry.get("title") or target_id,
             "domain": entry.get("domain") or "",
             "visibility": entry.get("visibility", "local_only"),
             "conditions": entry.get("conditions") or "",
-            "body_text": "\n".join(p for p in parts if p)[:25000],
+            **context,
             "doc_kind": doc_kind,
         }
 
@@ -233,7 +218,8 @@ class DocumentReaderService:
         reply: str,
         model_uid: str,
         duration_ms: int,
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        ctx: dict[str, Any],
+    ) -> dict[str, Any]:
         user_msg = {
             "id": _id(),
             "target_type": target_type,
@@ -269,7 +255,11 @@ class DocumentReaderService:
                         msg["created_at"],
                     ),
                 )
-        return user_msg, assistant_msg
+        return {
+            "user_message": user_msg, "assistant_message": assistant_msg,
+            "model_uid": model_uid, "duration_ms": duration_ms,
+            **{k: ctx[k] for k in ("visibility", "domain", "match_mode", "evidence", "source_context") if k in ctx},
+        }
 
     def ask(
         self,
@@ -291,17 +281,9 @@ class DocumentReaderService:
             messages=messages,
             has_local_only=has_local_only,
         )
-        user_msg, assistant_msg = self._save_chat_turn(
-            target_type, target_id, user_display, res["reply"], res["model_uid"], res["duration_ms"]
+        return self._save_chat_turn(
+            target_type, target_id, user_display, res["reply"], res["model_uid"], res["duration_ms"], ctx
         )
-        return {
-            "user_message": user_msg,
-            "assistant_message": assistant_msg,
-            "model_uid": res["model_uid"],
-            "duration_ms": res["duration_ms"],
-            "visibility": ctx["visibility"],
-            "domain": ctx["domain"],
-        }
 
     def stream_ask(
         self,
@@ -336,15 +318,7 @@ class DocumentReaderService:
                 reply = ev["reply"]
                 active_model = ev["model_uid"]
                 duration_ms = ev["duration_ms"]
-        user_msg, assistant_msg = self._save_chat_turn(
-            target_type, target_id, user_display, reply, active_model, duration_ms
-        )
         yield {
             "type": "done",
-            "user_message": user_msg,
-            "assistant_message": assistant_msg,
-            "model_uid": active_model,
-            "duration_ms": duration_ms,
-            "visibility": ctx["visibility"],
-            "domain": ctx["domain"],
+            **self._save_chat_turn(target_type, target_id, user_display, reply, active_model, duration_ms, ctx),
         }

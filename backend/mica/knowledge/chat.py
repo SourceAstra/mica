@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from mica.knowledge.releases import KnowledgeStore
+from mica.knowledge.retrieval_evidence import citation, record_citation
 from mica.search.pipeline import RetrievalPipeline, get_search_runtime
 from mica.search.port import RetrievalFilter
 from mica.knowledge.settings import SettingsStore
@@ -171,40 +172,19 @@ class ResearchChatService:
             scope="active",
         )
         res = pipeline.search_chunks(q, flt, limit=limit * 2, max_excerpt_chars=2200)
-        picked: list[dict[str, Any]] = []
-        seen: set[str] = set()
+        by_work = {}
         for hit in res.hits:
-            work_key = hit.work_key or hit.doc_key
-            if work_key in seen or (public_only and hit.visibility != "public_source"):
+            if not hit.evidence_text or (public_only and hit.visibility != "public_source"):
                 continue
-            seen.add(work_key)
-            is_report = hit.doc_key.startswith("report:")
-            body_snippet = hit.excerpt
-            if hit.section_path:
-                body_snippet = f"【{hit.section_path}】\n{body_snippet}"
-            picked.append(
-                {
-                    "score": round(hit.score, 4),
-                    "target_type": hit.source_type,
-                    "id": hit.source_id,
-                    "page_id": hit.source_id if hit.source_type == "knowledge_page" else "",
-                    "source_item_id": hit.source_item_id or (hit.source_id if hit.source_type == "item" else ""),
-                    "title": f"{hit.title}（伴读报告）" if is_report else hit.title,
-                    "doc_key": hit.doc_key,
-                    "revision_id": hit.revision_id,
-                    "evidence_kind": "report" if is_report else hit.source_type,
-                    "domain": hit.domain or "未分类",
-                    "trust_tier": hit.trust_tier or "archived_vault",
-                    "visibility": hit.visibility or "local_only",
-                    "excerpt": hit.excerpt[:320],
-                    "section_path": hit.section_path,
-                    "passage_id": hit.passage_id,
-                    "body_snippet": body_snippet,
-                    "updated_at": hit.updated_at or "",
-                }
-            )
-            if len(picked) >= limit:
-                break
+            work_key = hit.work_key or hit.doc_key
+            prior = by_work.get(work_key)
+            if prior is None or (prior.doc_key.startswith("report:") and not hit.doc_key.startswith("report:")):
+                by_work[work_key] = hit
+        picked = []
+        for hit in list(by_work.values())[:limit]:
+            context = f"【{hit.section_path}】\n" if hit.section_path else ""
+            picked.append({**citation(hit), "score": round(hit.score, 4), "updated_at": hit.updated_at,
+                           "body_snippet": context + hit.excerpt})
         return picked
 
     def send_message(
@@ -245,34 +225,22 @@ class ResearchChatService:
             ).fetchall()
 
         retrieved = self._retrieve_context(query, scope_domain=clean_domain, limit=7, public_only=public_only)
-        citations = [
-            {
-                "index": idx + 1,
-                "target_type": d["target_type"],
-                "id": d["id"],
-                "page_id": d["page_id"],
-                "source_item_id": d["source_item_id"],
-                "title": d["title"],
-                "domain": d["domain"],
-                "trust_tier": d["trust_tier"],
-                "doc_key": d["doc_key"],
-                "revision_id": d["revision_id"],
-                "evidence_kind": d["evidence_kind"],
-                "excerpt": (d.get("excerpt") or d["title"])[:220],
-            }
-            for idx, d in enumerate(retrieved)
-        ]
+        evidence = []
+        remaining = 14000
+        for idx, d in enumerate(retrieved, 1):
+            block = f"[[{idx}]] 《{d['title']}》（专栏：{d['domain']} · 层级：{d['trust_tier']}）\n{d['body_snippet']}"
+            if len(block) > remaining:
+                break
+            evidence.append(block)
+            remaining -= len(block) + 2
+        retrieved = retrieved[:len(evidence)]
 
         prof = (active_profile or {}).get("profile") or {}
         role_hint = str(prof.get("occupation") or prof.get("role") or "资深研发 / 科研人员").strip()
         domains_hint = clean_domain or "、".join(prof.get("domains") or []) or "全智库领域"
 
         if retrieved:
-            evidence_block = "\n\n".join(
-                f"[[{idx + 1}]] 《{d['title']}》（专栏：{d['domain']} · 层级：{d['trust_tier']}）\n"
-                f"{d['body_snippet']}"
-                for idx, d in enumerate(retrieved)
-            )
+            evidence_block = "\n\n".join(evidence)
             system_prompt = (
                 f"你是 Mica 个人智库的智能助手，面向背景为【{role_hint}】（当前聚焦：{domains_hint}）的用户。\n"
                 "回答规范：\n"
@@ -280,7 +248,7 @@ class ResearchChatService:
                 "标题标有「伴读报告」的内容仅作解读线索，须说明来自伴读，不得当作原文引述或独立证据。\n"
                 "2. **自由补充、边界清晰**：如果问题超出下方智库片段（例如通用技术概念、文本润色、方案讨论），可自然结合通用知识完整作答，但须区分哪些来自智库原文、哪些属于通用分析，严禁杜撰不存在的本地数据或引用编号；\n"
                 "3. **工程师清晰表达**：保留英文核心技术术语原词，结论先行，结构清晰易读。\n\n"
-                f"=== 智库召回证据（共 {len(retrieved)} 篇） ===\n{evidence_block[:14000]}"
+                f"=== 智库召回证据（共 {len(retrieved)} 篇） ===\n{evidence_block}"
             )
         else:
             system_prompt = (
@@ -328,6 +296,11 @@ class ResearchChatService:
             else:
                 answer_text = f"当前模型服务暂不可用（`{exc}`），且本地智库暂未检索到直接匹配的文档片段。你可以切换顶部「直搜原文库」模式，或在「设置 → 模型与预算」检查模型配置。"
 
+        cited = {int(n) for n in re.findall(r"(?<!\[)\[([1-9]\d{0,2})\](?!\]|\()", answer_text)}
+        citations = [
+            {"index": idx, "cited": idx in cited, **{k: v for k, v in d.items() if k != "body_snippet"}}
+            for idx, d in enumerate(retrieved, 1)
+        ]
         ts_msg = _now()
         user_msg = {
             "id": _id(),
@@ -387,17 +360,9 @@ class ResearchChatService:
             if not retrieved:
                 self.usage.record_miss(origin="qa_miss", query=text, domain=scope_domain)
             else:
-                for d in retrieved:
-                    if d.get("target_type") == "knowledge_page":
-                        target_id = d.get("page_id") or d["id"]
-                        self.usage.record_event(
-                            target_type="knowledge_page",
-                            target_id=target_id,
-                            release_id=d.get("revision_id") or target_id,
-                            action="cited_in_answer",
-                            actor="user",
-                            visibility=d.get("visibility", "local_only"),
-                        )
+                for ref in citations:
+                    if ref.get("cited"):
+                        record_citation(self.usage, ref)
 
         return {
             "session": self._session_view(updated_sess, int(updated_sess["msg_count"] or 0)),

@@ -249,9 +249,11 @@ def _workspace_state(state: Any, target_type: str, target_id: str) -> tuple[dict
         reading_claim = _reading_claim(state, db, target_type, target_id) if source.visibility == "public_source" else None
     external = state.reading_sources.external_report(target_type, target_id)
     revision = external["external_revision"]
-    doc_kind = reading_doc_kind(external_revision=revision)
-    is_pdf = doc_kind == "paper"
-    pdf_url = _pdf_original_url(target_type, target_id, revision) if is_pdf else ""
+    downloaded = revision.startswith("original:")
+    # 摘要快照挂着 PDF 链接：按论文对待，原件未取回时不给 pdf_url；已有原件的维持原判定
+    is_pdf = downloaded or (not source.has_original and has_pdf_attachment(source.url))
+    doc_kind = "paper" if is_pdf else "web"
+    pdf_url = _pdf_original_url(target_type, target_id, revision) if downloaded else ""
     raw_text = state.workspace.read_object(source.text_hash).decode("utf-8", errors="replace")
     passages = all_passages(raw_text)
     report_view = state.reading_reports.get(source, saved_fallback=True)
@@ -268,7 +270,7 @@ def _workspace_state(state: Any, target_type: str, target_id: str) -> tuple[dict
         "attachment": {
             "has_attachment": is_pdf,
             "kind": "pdf" if is_pdf else None,
-            "downloaded": is_pdf,
+            "downloaded": downloaded,
             "pdf_url": pdf_url,
             "download_url": f"{pdf_url}&download=1" if pdf_url else "",
             "html_url": html_url,
@@ -476,24 +478,11 @@ _POSITIVE_SIGNAL_VERDICTS = frozenset({
 
 
 def _maybe_promote(state: Any, target_type: str, target_id: str, result: dict[str, Any]) -> dict[str, Any]:
-    verdict = result.get("verdict")
-    if verdict in _POSITIVE_SIGNAL_VERDICTS:
+    # 评价只影响选材，核验由绑定修订的独立入口完成。
+    if target_type == "candidate" and result.get("verdict") in _POSITIVE_SIGNAL_VERDICTS:
         briefing = getattr(state, "briefing", None)
-        if briefing is not None and target_type == "candidate":
-            if pid := briefing.promote_candidate_to_signal(target_id):
-                result["promoted_cluster_id"] = pid
-        elif target_type == "knowledge_page":
-            releases = getattr(state, "releases", None)
-            if releases is not None:
-                try:
-                    releases.verify_knowledge_page(target_id)
-                except Exception:
-                    pass
-        elif target_type == "item":
-            try:
-                state.workspace.mark_item_verified(target_id)
-            except Exception:
-                pass
+        if briefing is not None and (pid := briefing.promote_candidate_to_signal(target_id)):
+            result["promoted_cluster_id"] = pid
     return result
 
 

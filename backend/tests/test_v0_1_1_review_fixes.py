@@ -254,34 +254,13 @@ def test_mcp_all_six_primitives_enforce_p01_visibility(tmp_path: Path) -> None:
 
 
 def test_onboarding_activation_auto_screening_explicit_consent(tmp_path: Path) -> None:
-    # 1. 无模型时禁止开启自动 AI 筛选（409）
+    # 1. 引导激活将单时间扩为早晚双档；留空则停用定时
     w1 = _make_world(tmp_path / "no_model")
     rev1 = _draft_and_review(w1.profiles)
-    with pytest.raises(WorkspaceError) as exc:
-        w1.profiles.activate(
-            revision_id=rev1,
-            local_collection_time="08:00",
-            enable_auto_screening=True,
-            has_ready_model=False,
-        )
-    assert exc.value.status == 409
-
-    # 2. 有模型但未显式勾选：自动筛选保持关闭。
-    # save(revision_id) 是乐观并发令牌：上一轮 activate 被拦后草稿仍在，
-    # 必须传当前 draft/active 的 revision，None 只指「全新空白」状态。
-    current = w1.profiles.snapshot()
-    rev2 = _draft_and_review(
-        w1.profiles, revision_id=(current["draft"] or current["active"])["revision_id"],
-    )
-    w1.profiles.activate(
-        revision_id=rev2,
-        local_collection_time="08:00",
-        enable_auto_screening=False,
-        has_ready_model=True,
-    )
+    w1.profiles.activate(revision_id=rev1, local_collection_time="")
     assert w1.discovery.screening_status()["automatic_enabled"] is False
 
-    # 3. API 层有可用模型且显式授权时：自动筛选开启
+    # 2. API 层激活写入早晚双档并开启自动更新与接力筛选
     w2 = _make_world(tmp_path / "with_model")
     w2.settings.save_model_pool(
         {
@@ -312,13 +291,13 @@ def test_onboarding_activation_auto_screening_explicit_consent(tmp_path: Path) -
             "revision_id": rev3,
             "local_collection_time": "08:00",
             "start_sources": False,
-            "enable_auto_screening": True,
         },
     )
     assert resp.status_code == 200
     status = w2.discovery.screening_status()
     assert status["automatic_enabled"] is True
     assert status["model_ready"] is True
+    assert w2.discovery.collection_schedule()["times"] == ["08:00", "20:00"]
 
 
 def test_manual_screening_api_returns_async_202_and_can_stop(tmp_path: Path) -> None:
@@ -370,11 +349,10 @@ def test_cost_budget_blocks_unpriced_model_and_oversized_input(tmp_path: Path) -
         {"revision_id": cfg["revision_id"], "limits": {"cost": 0.05}},
     )
 
-    # 未定价模型在开启金额上限时禁止以 0 元绕过
+    # 未定价模型统一按 ¥0 计入金额上限并放行（仍受每日请求次数限制）
     with world.workspace.connection(write=True) as db:
-        with pytest.raises(WorkspaceError) as exc:
-            budgets.reserve(db, "model", 1, model_id="sensenova-6.8-flash-lite", protocol="openai")
-        assert exc.value.status == 409
+        res_unpriced = budgets.reserve(db, "model", 1, model_id="sensenova-6.8-flash-lite", protocol="openai")
+        assert res_unpriced["used"] == 1
 
     # 显式设为 0 单价的自定义模型可放行
     with world.workspace.connection(write=True) as db:
@@ -387,7 +365,7 @@ def test_cost_budget_blocks_unpriced_model_and_oversized_input(tmp_path: Path) -
             custom_pricing={"input_per_1m": 0.0, "output_per_1m": 0.0},
             estimated_input_tokens=1000,
         )
-        assert res["used"] == 1
+        assert res["used"] == 2
 
     # 已定价模型：累计 0 + 本次估算输入成本 > 0.05 提前熔断
     with world.workspace.connection(write=True) as db:

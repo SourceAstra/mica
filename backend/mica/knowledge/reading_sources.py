@@ -12,8 +12,9 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any
 
-from .discovery_papers import DiscoveryPapers, arxiv_id, has_pdf_attachment
+from .discovery_papers import DiscoveryPapers, arxiv_id, download_arxiv_pdf_bytes, has_pdf_attachment
 from mica.core.schema import track_search_changes
+from mica.ingest.doc_extract import extract_pdf_structured
 from . import runlog, web_capture
 from .cover_extract import save_candidate_cover
 from .output_language import read_value
@@ -92,6 +93,8 @@ class ReadingSources:
                 coverage TEXT NOT NULL CHECK(coverage IN ('full_text','excerpt')),
                 created_at TEXT NOT NULL
             )""")
+            if "extraction_json" not in {row["name"] for row in db.execute("PRAGMA table_info(reading_source_revisions)")}:
+                db.execute("ALTER TABLE reading_source_revisions ADD COLUMN extraction_json TEXT NOT NULL DEFAULT '{}'")
             db.execute("""CREATE INDEX IF NOT EXISTS reading_source_hashes
                 ON reading_source_revisions(source_hash,text_hash,coverage)""")
             db.execute("""CREATE TABLE IF NOT EXISTS reading_source_captures (
@@ -106,28 +109,32 @@ class ReadingSources:
                 source_id TEXT NOT NULL REFERENCES reading_source_revisions(id),
                 PRIMARY KEY (item_id,item_source_hash)
             )""")
+            db.execute("CREATE INDEX IF NOT EXISTS reading_items_by_source ON reading_item_sources(source_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS reading_items_by_hash ON reading_item_sources(item_source_hash)")
             db.execute("""CREATE TABLE IF NOT EXISTS reading_item_external_revisions (
                 item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
                 item_source_hash TEXT NOT NULL,
                 external_revision TEXT NOT NULL,
                 PRIMARY KEY (item_id,item_source_hash)
             )""")
+            db.execute("CREATE INDEX IF NOT EXISTS reading_items_by_external ON reading_item_external_revisions(external_revision)")
             track_search_changes(db, "reading_item_sources", "reading_source_revisions",
                                  "external_reading_reports", "reading_item_external_revisions")
 
     @staticmethod
     def _source_from_row(row: sqlite3.Row, visibility: str) -> ReadingSource:
-        return ReadingSource(row["id"], row["title"], row["url"], row["coverage"], row["text_hash"], visibility, row["source_hash"])
+        return ReadingSource(row["id"], row["title"], row["url"], row["coverage"], row["text_hash"], visibility, row["source_hash"], json.loads(row["extraction_json"]) or None)
 
     @staticmethod
     def _identity(source_hash: str, text_hash: str, coverage: str, url: str) -> str:
         return hashlib.sha256(_json([source_hash, text_hash, coverage, url]).encode()).hexdigest()
 
     @staticmethod
-    def _insert(db: sqlite3.Connection, source: ReadingSource, source_hash: str) -> None:
-        db.execute("""INSERT INTO reading_source_revisions(id,source_hash,text_hash,url,title,coverage,created_at)
-            VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
-            (source.id, source_hash, source.text_hash, source.url, source.title, source.coverage, _now()))
+    def _insert(db: sqlite3.Connection, source: ReadingSource, source_hash: str, extraction: dict | None = None) -> None:
+        db.execute("""INSERT INTO reading_source_revisions(id,source_hash,text_hash,url,title,coverage,created_at,extraction_json)
+            VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET extraction_json=excluded.extraction_json
+            WHERE reading_source_revisions.extraction_json='{}' AND excluded.extraction_json<>'{}'""",
+            (source.id, source_hash, source.text_hash, source.url, source.title, source.coverage, _now(), _json(extraction or source.extraction or {})))
 
     @staticmethod
     def _candidate(db: sqlite3.Connection, candidate_id: str) -> ReadingCandidate:
@@ -277,7 +284,10 @@ class ReadingSources:
             row = db.execute("SELECT metadata FROM item_revisions WHERE item_id=? AND revision_id=?",
                              (entry.get("source_item_id"), entry.get("source_revision_id"))).fetchone()
         metadata = json.loads(row["metadata"]) if row else {}
-        if metadata.get("media_type") == "application/pdf" or str(metadata.get("filename") or "").lower().endswith(".pdf"):
+        is_pdf = metadata.get("media_type") == "application/pdf" or str(metadata.get("filename") or "").lower().endswith(".pdf")
+        # 摘要快照后补的 PDF 原件同样按原件哈希复用；链接像 PDF 但原件是网页快照的不算
+        healed = source.has_original and has_pdf_attachment(source.url) and not self._is_html(source.source_hash)
+        if is_pdf or healed:
             return "original:" + source_hash
         item_id = target_id if target_type == "item" else entry.get("source_item_id")
         linked = db.execute("""SELECT external_revision FROM reading_item_external_revisions
@@ -484,19 +494,22 @@ class ReadingSources:
             if existing and not (refresh or legacy_refresh or visible) and (existing.coverage == "full_text" or not upgrade_excerpt):
                 return existing
             text = original_hash = page_title = page_html = ""
+            extraction = None
             try:
                 if has_pdf_attachment(candidate.url):
                     if preserve_external:
                         raise WorkspaceError("请先手动下载 PDF 原件", 409)
-                    from mica.ingest.doc_extract import extract_pdf_text as _pdf_text_python
-
                     papers = DiscoveryPapers(self.workspace)
                     papers.download(target_id)
                     paper = papers.read_download(target_id)
                     original_hash = paper.source_hash
-                    text = self.extracted_pdf_text(original_hash)
-                    if text is None:
-                        text = _pdf_text_python(paper.data)
+                    cached = self.candidate_pdf_source(target_id, original_hash)
+                    if cached and cached.coverage == "full_text" and cached.extraction:
+                        text = self.workspace.read_object(cached.text_hash).decode("utf-8")
+                        extraction = cached.extraction
+                    else:
+                        result = extract_pdf_structured(paper.data)
+                        text, extraction = result.text, result.metadata
                 else:
                     page = self._fetch_verified_page(candidate.url, title=candidate.title, visible=visible, budget=budget)
                     page_html = page.html or ""
@@ -509,10 +522,13 @@ class ReadingSources:
                 if not candidate.excerpt:
                     raise WorkspaceError(f"未取得可精读的原文：{exc}", 422) from exc
             if strict and not text.strip():
+                if extraction:
+                    message = "PDF 需要文字识别" if extraction.get("needs_ocr") else "PDF 正文抽取失败"
+                    raise WorkspaceError(message, 422)
                 raise WorkspaceError("未能从目标网页提取到足够的正文内容", 422)
             captured = self.capture(
                 candidate, text, original_hash=original_hash, force=refresh or legacy_refresh or visible,
-                preserve_external=preserve_external, page_title=page_title,
+                preserve_external=preserve_external, page_title=page_title, extraction=extraction,
             )
             if page_html:
                 save_candidate_cover(self.workspace, candidate.id, html=page_html, page_url=candidate.url)
@@ -563,22 +579,42 @@ class ReadingSources:
             item_id = KnowledgeStore._entry(KnowledgeStore._current(db, target_id)).get("source_item_id") or ""
         return item_id, json.loads(WorkspaceStore._item(db, item_id)["metadata"])
 
-    def _attach_full_text(
-        self, item: dict[str, Any], url: str, text: str, original_hash: str, *, force: bool = False
-    ) -> ReadingSource:
-        """把已取到的全文登记为原文版本并挂到条目上；无原件时以全文哈希充当标识。"""
-        text_hash = self.workspace.write_object(text.encode("utf-8"))
-        original_hash = original_hash or text_hash
-        visibility = str(item.get("visibility") or "public_source")
-        source = ReadingSource(self._identity(original_hash, text_hash, "full_text", url), item["title"],
-                               url, "full_text", text_hash, visibility, original_hash)
+    def _adopt_source(self, item: dict[str, Any], source: ReadingSource) -> None:
+        if source.coverage != "full_text" or not source.has_original:
+            return
+        text = self.workspace.read_object(source.text_hash).decode("utf-8")
+        self.workspace.read_object(source.source_hash)
+        if not text.strip():
+            raise WorkspaceError("原件尚未抽取出可读正文，保留已有原文版本", 422)
+        extraction = source.extraction
         with self.workspace.object_maintenance(exclusive=False), self.workspace.connection(write=True) as db:
-            self._insert(db, source, original_hash)
-            self.link_item(db, item, source, force=force)
+            current = json.loads(WorkspaceStore._item(db, item["id"])["metadata"])
+            if current["revision_id"] != item["revision_id"] or current.get("status") in ("withdrawn", "revoked", "deleted") or current.get("withdrawn"):
+                raise WorkspaceError("资料版本或授权已变化，请刷新后重试", 409)
+            self._insert(db, source, source.source_hash, extraction)
+            updated = self.workspace.upgrade_item_text(item["id"], text_hash=source.text_hash, text=text,
+                source_hash=source.source_hash, extraction=extraction, expected_revision=item["revision_id"], db=db)
+            self.link_item(db, updated or current, source, force=True)
+        if updated is not None:
+            self.workspace.sync_search(item_id=item["id"])
+
+    def _attach_full_text(
+        self, item: dict[str, Any], url: str, text: str, original_hash: str, *, force: bool = False,
+        extraction: dict | None = None,
+    ) -> ReadingSource:
+        if not text.strip() or not original_hash:
+            raise WorkspaceError("未取得完整原件与可读正文，保留已有原文版本", 422)
+        text_hash = self.workspace.write_object(text.encode("utf-8"))
+        source = ReadingSource(self._identity(original_hash, text_hash, "full_text", url), item["title"],
+                               url, "full_text", text_hash, str(item.get("visibility") or "public_source"), original_hash,
+                               self.workspace._store_extraction(extraction))
+        self._adopt_source(item, source)
         return source
 
     def _prepare_item(self, target_type: str, target_id: str, *, strict: bool, visible: bool, refresh: bool = False, budget: float | None) -> ReadingSource:
         """智库条目取全文：只对带公开 HTTPS 出处的公开资料取，取到即登记并挂到条目。"""
+        if target_type == "knowledge_page":
+            return self.item_source(target_type, target_id, register=True)
         with self._prepare_lock:
             with self.workspace.connection() as db:
                 item_id, item = self._origin_item(db, target_type, target_id)
@@ -588,17 +624,27 @@ class ReadingSources:
                           if url and source.visibility == "public_source" and source.coverage != "full_text" else None)
             if shared and not shared.has_original:
                 shared = None  # 复用的是旧壳全文（无原件）：不照搬，走重取升级
-            if shared:  # 发现页已取到的全文直接复用，不重复抓
-                with self.workspace.connection(write=True) as db:
-                    self.link_item(db, {"id": item_id, "source_sha256": item["source_sha256"]}, shared)
+            if shared:
+                self._adopt_source(item, shared)
                 return shared
-            if source.coverage != "full_text" and strict and has_pdf_attachment(item.get("origin_url") or ""):
-                raise WorkspaceError("这篇是 PDF 论文，全文请在发现页下载原件后伴读", 422)
-            # 已有全文且带原件才算齐；旧全文缺原件或明确重抓/人工保存时重取升级（与发现条目同一语义）
+            pdf = has_pdf_attachment(url)
+            original_pdf = source.has_original and self.workspace.read_object(source.source_hash).startswith(b"%PDF-") if pdf else False
             settled = source.coverage == "full_text" and source.has_original and not (refresh or visible)
-            can_fetch_local = source.visibility == "local_only" and item.get("origin") in ("signal_snapshot", "feed_metadata")
-            if settled or (source.visibility != "public_source" and not can_fetch_local) or not url or has_pdf_attachment(item.get("origin_url") or ""):
+            if settled and (not pdf or original_pdf):
+                if source.text_hash == _EMPTY_TEXT or (source.extraction and source.extraction.get("status") in ("needs_ocr", "failed")):
+                    raise WorkspaceError("PDF 正文提取失败或暂无可读正文，无法准备精读", 422)
+                self._adopt_source(item, source)
                 return self.item_source(target_type, target_id, register=True)
+            can_fetch_local = source.visibility == "local_only" and item.get("origin") in ("signal_snapshot", "feed_metadata")
+            if (source.visibility != "public_source" and not can_fetch_local) or not url:
+                if source.text_hash == _EMPTY_TEXT:
+                    raise WorkspaceError("PDF 正文提取失败或暂无可读正文，无法准备精读", 422)
+                return self.item_source(target_type, target_id, register=True)
+            if pdf:
+                pdf_bytes = self.workspace.read_object(source.source_hash) if original_pdf else download_arxiv_pdf_bytes(url, item["title"])[0]
+                result = extract_pdf_structured(pdf_bytes)
+                return self._attach_full_text(item, url, result.text, self.workspace.write_object(pdf_bytes),
+                                              force=True, extraction=result.metadata)
             try:
                 page = self._fetch_verified_page(url, title=item["title"], visible=visible, budget=budget)
             except WorkspaceError as exc:
@@ -785,6 +831,7 @@ class ReadingSources:
         preserve_external: bool = False,
         material_revision: int | None = None,
         page_title: str = "",
+        extraction: dict | None = None,
     ) -> ReadingSource:
         # 保留 PDF 中的分页符和精确原文行，以便报告可定位。
         coverage = "full_text" if text.strip() else "excerpt"
@@ -793,6 +840,10 @@ class ReadingSources:
             raise WorkspaceError("尚未取得这条线索的正文或摘要，请从来源页核对", 409)
         if len(encoded) > MAX_TEXT_BYTES:
             raise WorkspaceError("原文超过本地可读正文大小上限", 413)
+        extraction = self.workspace._store_extraction(extraction)
+        if original_hash:
+            self.workspace.read_object(original_hash)
+        text_hash = self.workspace.write_object(encoded)
         with self.workspace.object_maintenance(exclusive=False), self.workspace.connection(write=True) as db:
             current = self._candidate(db, candidate.id)
             if (current.url != candidate.url or current.feed_content_revision != candidate.feed_content_revision
@@ -803,7 +854,6 @@ class ReadingSources:
             existing = self._captured(db, current)
             if not force and existing and (existing.coverage == "full_text" or coverage == "excerpt"):
                 return existing
-            text_hash = hashlib.sha256(encoded).hexdigest()
             bound = db.execute("SELECT revision FROM external_reading_reports WHERE revision=?",
                                (self._external_revision(db, "candidate", current.id),)).fetchone()
             old = db.execute("SELECT text_hash FROM reading_source_revisions WHERE id=?",
@@ -813,15 +863,12 @@ class ReadingSources:
                                       or (old is not None and old["text_hash"] == text_hash))
             if bound and not carry and preserve_external:
                 raise ExternalReadingBound()
-            if original_hash:
-                self.workspace.read_object(original_hash)
-            self.workspace.write_object(encoded)
             source_hash = original_hash or text_hash
             url = _public_origin(candidate.origin)
             title = self._backfill_candidate_summary(db, candidate.id, text, page_title=page_title) if coverage == "full_text" else ""
             source = ReadingSource(self._identity(source_hash, text_hash, coverage, candidate.origin),
-                                   title or candidate.title, url, coverage, text_hash, "public_source", source_hash)
-            self._insert(db, source, source_hash)
+                                   title or candidate.title, url, coverage, text_hash, "public_source", source_hash, extraction)
+            self._insert(db, source, source_hash, extraction)
             excerpt_hash = current.capture_key if current.feed_content_revision or coverage == "excerpt" else ""
             db.execute("""INSERT INTO reading_source_captures(origin,excerpt_hash,source_id) VALUES(?,?,?)
                 ON CONFLICT(origin,excerpt_hash) DO UPDATE SET source_id=excluded.source_id""",
@@ -839,7 +886,8 @@ class ReadingSources:
     ) -> None:
         db.execute("""INSERT INTO reading_item_sources(item_id,item_source_hash,source_id) VALUES(?,?,?)
             ON CONFLICT(item_id,item_source_hash) DO UPDATE SET source_id=excluded.source_id
-            WHERE (SELECT coverage FROM reading_source_revisions WHERE id=excluded.source_id)='full_text'
+            WHERE reading_item_sources.source_id<>excluded.source_id
+              AND (SELECT coverage FROM reading_source_revisions WHERE id=excluded.source_id)='full_text'
               AND (? OR EXISTS (SELECT 1 FROM reading_source_revisions old, reading_source_revisions new
                                 WHERE old.id=reading_item_sources.source_id AND new.id=excluded.source_id
                                   AND (old.coverage='excerpt'
@@ -887,6 +935,8 @@ class ReadingSources:
                         (item_id,item_source_hash,external_revision) VALUES(?,?,?)
                         ON CONFLICT(item_id,item_source_hash) DO NOTHING""",
                         (item["id"], item["source_sha256"], revision))
+        if captured and captured.coverage == "full_text" and captured.has_original:
+            self._adopt_source(current, captured)
         self._sync_search_target("item", str(item["id"]))
 
     def extracted_pdf_text(self, source_hash: str) -> str | None:
@@ -926,7 +976,7 @@ class ReadingSources:
             target_id = entry.get("source_item_id") or ""
         current = WorkspaceStore._item(db, target_id)
         item = json.loads(current["metadata"])
-        if item.get("status") == "withdrawn":
+        if item.get("withdrawn") or item.get("status") in {"withdrawn", "deleted", "revoked"}:
             raise WorkspaceError("资料已撤回授权", 409)
         visibility = item.get("visibility", "local_only")
         if entry:
@@ -946,10 +996,15 @@ class ReadingSources:
         linked = db.execute("""SELECT r.* FROM reading_item_sources l
             JOIN reading_source_revisions r ON r.id=l.source_id
             WHERE l.item_id=? AND l.item_source_hash=?""", (target_id, source_hash)).fetchone()
-        if linked and (not is_pdf or linked["source_hash"] == source_hash):
-            return self._source_from_row(linked, visibility), linked["source_hash"]
+        if linked and (not entry or linked["text_hash"] == text_hash) and (
+            not is_pdf or (linked["source_hash"] == source_hash and linked["text_hash"] == text_hash)
+        ):
+            source = self._source_from_row(linked, visibility)
+            if is_pdf and item.get("extraction"):
+                source = replace(source, extraction=item["extraction"])
+            return source, linked["source_hash"]
         url = _normalized_origin(item.get("origin_url") or "")
-        if visibility == "public_source" and url and not is_pdf:
+        if not entry and visibility == "public_source" and url and not is_pdf:
             shared = db.execute(
                 """SELECT r.* FROM reading_source_captures c
                    JOIN reading_source_revisions r ON r.id=c.source_id
@@ -960,11 +1015,12 @@ class ReadingSources:
             ).fetchone()
             if shared:
                 return self._source_from_row(shared, visibility), shared["source_hash"]
-        if text_hash == _EMPTY_TEXT:
+        if text_hash == _EMPTY_TEXT and not (is_pdf and item.get("extraction")):
             raise WorkspaceError("资料暂无可读正文，无法生成精读", 409)
-        coverage = "excerpt" if item.get("origin") in ("signal_snapshot", "feed_metadata") else "full_text"
+        partial = item.get("origin") in ("signal_snapshot", "feed_metadata") and item.get("text_origin") != "reading_full_text"
+        coverage = "excerpt" if partial else "full_text"
         source = ReadingSource(self._identity(source_hash, text_hash, coverage, url), item["title"],
-                               url, coverage, text_hash, visibility, source_hash)
+                               url, coverage, text_hash, visibility, source_hash, item.get("extraction"))
         existing = db.execute("SELECT * FROM reading_source_revisions WHERE id=?", (source.id,)).fetchone()
         if existing:
             source = replace(source, title=existing["title"])

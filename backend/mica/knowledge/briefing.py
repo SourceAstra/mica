@@ -35,6 +35,7 @@ from mica.knowledge.inbox import InboxService
 from mica.knowledge.material_catalog import load_item_topics_map
 from mica.knowledge.output_language import read_value as read_output_language
 from mica.knowledge.questions import QuestionStore
+from mica.knowledge.reading_reports import is_placeholder_title
 from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.source_excerpt import is_complete_quote, normalize_grouped_numbers, source_ranking_quotes, verify_structured_claims
 from mica.knowledge.source_recommendations import parse_model_object
@@ -855,7 +856,7 @@ class BriefingService:
             elif primary["knowledge_delta"] == "data_update":
                 vault_score += 0.2
 
-            # 因子 4：核心课题与问题探针锚定（Anchor 0..+1.8）
+            # 因子 4：核心课题与问题追踪锚定（Anchor 0..+1.8）
             focus_hits = [c for c in primary["concepts"] if c in focus_concepts]
             branch_hits = [c for c in primary["concepts"] if c in branch_concepts]
             anchor_score = 0.0
@@ -1209,7 +1210,7 @@ class BriefingService:
     ) -> tuple[str, list[dict[str, Any]], str]:
         if not top_clusters:
             return (
-                f"当前统计窗口暂未识别到高价值认知增量（已扫描 {raw_candidates} 条原始动态，静默过滤 {filtered_count} 条常规噪音）。你可前往「发现」探索候补线索或补充问题探针。",
+                f"当前统计窗口暂未识别到高价值认知增量（已扫描 {raw_candidates} 条原始动态，静默过滤 {filtered_count} 条常规噪音）。你可前往「发现」探索候补线索或补充问题追踪。",
                 [],
                 "",
             )
@@ -1624,7 +1625,7 @@ class BriefingService:
                 papers = DiscoveryPapers(self.workspace)
                 paper = papers.read_download(candidate_id)
                 if not paper.item_id:
-                    papers.keep(paper, text, topics=topics,
+                    papers.keep(paper, text, topics=topics, extraction=source.extraction,
                                 on_imported=lambda db, item: self.reading_sources.link_item(db, item, source))
                 with self.workspace.connection() as db:
                     row = db.execute("SELECT item_id FROM paper_downloads WHERE candidate_id=? AND source_hash=?",
@@ -1987,6 +1988,8 @@ class BriefingService:
                 )
             )
             cluster_key = str(brief_dict.get("cluster_key") or _fallback_cluster_key(row["title"], row["domain"]))[:64]
+            if is_placeholder_title(str(row["title"] or "")):
+                cluster_key = f"mobile-{candidate_id}"[:64]  # 标题仍为链接占位：无语义可聚簇，独立成簇防同公众号链接同日撞键误合并
             db.execute(
                 """INSERT INTO discovery_screenings
                    (candidate_id,decision,reason,model_uid,screened_at,material_revision,brief_json,score_json,cluster_key,taste_revision)

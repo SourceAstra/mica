@@ -58,6 +58,48 @@ def paper_state(
     return {"candidate_id": candidate_id, "downloaded": bool(source_hash), "item_id": item_id}
 
 
+def download_arxiv_pdf_bytes(url: str, title: str = "") -> tuple[bytes, str]:
+    """下载并校验 arXiv/公开 PDF 原件字节流，返回 (data, filename)。"""
+    identifier = arxiv_id(url) or url
+    arxiv = arxiv_id(url)
+    target_url = f"https://arxiv.org/pdf/{arxiv}" if arxiv else url
+    runlog.log("PAPER", "DOWNLOAD", "started", arxiv=arxiv, title=title[:60])
+    t0 = time.monotonic()
+
+    def same_paper_pdf(next_url: str) -> bool:
+        if not urlsplit(next_url).path.startswith("/pdf/"):
+            return False
+        target_id = arxiv_id(next_url)
+        return target_id == identifier or (
+            target_id is not None and _ARXIV_VERSION.sub("", target_id) == identifier
+        )
+
+    try:
+        data, _ = _https_get(
+            target_url,
+            "application/pdf",
+            deadline_seconds=30,
+            check_dns=True,
+            max_bytes=MAX_SOURCE_BYTES,
+            allow_url=same_paper_pdf if arxiv else None,
+        )
+        if not data.startswith(b"%PDF-") or not data[-1024:].rstrip().endswith(b"%%EOF"):
+            raise WorkspaceError("未返回完整的 PDF，请从来源页确认原件", 422)
+    except WorkspaceError as exc:
+        runlog.log("PAPER", "DOWNLOAD", "✗", arxiv=arxiv,
+                   error=str(exc)[:120], dur=f"{time.monotonic() - t0:.1f}s")
+        raise
+    runlog.log("PAPER", "DOWNLOAD", "ok", arxiv=arxiv,
+               size=f"{len(data) / 1048576:.2f}MiB", dur=f"{time.monotonic() - t0:.1f}s")
+    title_stem = re.sub(r'[\\/:*?"<>|\s]+', "_", (title or "").strip()).strip("._")[:80]
+    filename = (
+        f"arxiv-{arxiv.replace('/', '-')}.pdf"
+        if arxiv
+        else f"{title_stem}.pdf" if (not _is_public_url(url) and title_stem) else "original.pdf"
+    )
+    return data, filename
+
+
 @dataclass(frozen=True)
 class DownloadedPaper:
     candidate_id: str
@@ -96,36 +138,7 @@ class DiscoveryPapers:
             self.workspace.read_object(row["source_hash"])
             return paper_state(candidate_id, row["source_hash"], row["item_id"])
 
-        arxiv = arxiv_id(row["url"])
-        url = f"https://arxiv.org/pdf/{arxiv}" if arxiv else row["url"]
-        runlog.log("PAPER", "DOWNLOAD", "started", arxiv=arxiv, title=row["title"][:60])
-        t0 = time.monotonic()
-
-        def same_paper_pdf(url: str) -> bool:
-            if not urlsplit(url).path.startswith("/pdf/"):
-                return False
-            target_id = arxiv_id(url)
-            return target_id == identifier or (
-                target_id is not None and _ARXIV_VERSION.sub("", target_id) == identifier
-            )
-
-        try:
-            data, _ = _https_get(
-                url,
-                "application/pdf",
-                deadline_seconds=30,
-                check_dns=True,
-                max_bytes=MAX_SOURCE_BYTES,
-                allow_url=same_paper_pdf if arxiv else None,
-            )
-            if not data.startswith(b"%PDF-") or not data[-1024:].rstrip().endswith(b"%%EOF"):
-                raise WorkspaceError("未返回完整的 PDF，请从来源页确认原件", 422)
-        except WorkspaceError as exc:
-            runlog.log("PAPER", "DOWNLOAD", "✗", arxiv=arxiv,
-                       error=str(exc)[:120], dur=f"{time.monotonic() - t0:.1f}s")
-            raise
-        runlog.log("PAPER", "DOWNLOAD", "ok", arxiv=arxiv,
-                   size=f"{len(data) / 1048576:.2f}MiB", dur=f"{time.monotonic() - t0:.1f}s")
+        data, _ = download_arxiv_pdf_bytes(row["url"], row["title"])
 
         with self.workspace.object_maintenance(exclusive=False), self.workspace.connection(write=True) as db:
             row, current_id = self._candidate(db, candidate_id)
@@ -163,6 +176,7 @@ class DiscoveryPapers:
         )
 
     def keep(self, paper: DownloadedPaper, text: str, *, topics: list[str] | None = None,
+             extraction: dict[str, Any] | None = None,
              on_imported: Callable[[sqlite3.Connection, dict[str, Any]], None] | None = None) -> dict[str, Any]:
         def link_item(db: sqlite3.Connection, item: dict[str, Any]) -> None:
             if item["media_type"] != "application/pdf":
@@ -185,7 +199,7 @@ class DiscoveryPapers:
                 domain=paper.domain,
                 media_type="application/pdf",
                 data=paper.data,
-                text=text,
+                text=text, extraction=extraction,
                 origin="external_readonly" if is_public else "user_provided",
                 origin_url=paper.origin_url if is_public else None,
                 visibility="public_source" if is_public else "local_only",

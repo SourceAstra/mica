@@ -392,7 +392,8 @@ def test_reading_report_is_delivered_in_parts_without_truncation(tmp_path: Path,
 
 def test_reading_job_waits_for_report_being_generated_elsewhere(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """别处（如网页伴读）正持有生成租约时，等它落库再下发，而不是发出一张空报告。"""
-    monkeypatch.setattr(engine_module, "_READING_POLL_SECONDS", 0.1)
+    orig_get = engine_module.runtime_config.get
+    monkeypatch.setattr(engine_module.runtime_config, "get", lambda s, k, **kw: 0.1 if (s, k) == ("channels", "reading_poll_seconds") else orig_get(s, k, **kw))
     w = _world(tmp_path, today=1)
     plugin = _RecordingPlugin(FEISHU_MANIFEST, feishu_renderer, "fei")
     _use(w, plugin, enable_builtin_llm=True)

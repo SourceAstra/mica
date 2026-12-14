@@ -345,6 +345,7 @@ export function SignalCard({
               <TechnicalReadingAction
                 targetType="candidate"
                 targetId={primarySource.candidate_id}
+                label={readingClaim ? "阅读正文" : "AI 伴读"}
                 articles={signal.members.map((member) => ({
                   id: member.candidate_id,
                   title: member.title,

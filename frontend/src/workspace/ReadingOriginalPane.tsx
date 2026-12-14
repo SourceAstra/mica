@@ -38,7 +38,7 @@ export function useReadingOriginal(base: string, ws: ReadingWorkspaceResponse | 
     if (action === "recapture") setPanelOpen(true);
     try {
       let next: ReadingWorkspaceResponse;
-      if (action === "pdf") {
+      if (action === "pdf" && ws.target_type === "candidate") {  // 智库条目的 PDF 原件由准备接口现取并挂到条目
         await api(`/discovery/papers/${encodeURIComponent(ws.target_id)}/pdf`, {
           method: "POST", body: "{}", signal, timeoutMs: 90000,
         });

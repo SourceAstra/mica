@@ -438,18 +438,11 @@ def activate_and_configure_sources(
     exclude_keywords: Any = None,
     local_collection_time: str | None = None,
     start_sources: bool | None = None,
-    enable_auto_screening: Any = None,
 ) -> dict[str, Any]:
-    pool = state.settings.get_model_pool()
-    has_ready_model = any(
-        m.get("enabled") and m.get("api_key_configured") for m in pool.get("models", [])
-    )
     snap = state.profiles.activate(
         revision_id=revision_id,
         local_collection_time=local_collection_time,
         start_sources=start_sources,
-        enable_auto_screening=enable_auto_screening,
-        has_ready_model=has_ready_model,
     )
     approved = snap.get("approved_sources") or []
     sources_store = state.sources

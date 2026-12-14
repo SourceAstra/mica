@@ -1,4 +1,4 @@
-"""公开来源授权、多协议采集、领域分支与监视目标接口。"""
+"""公开来源授权、多协议采集、领域分支接口。"""
 from functools import partial
 from sqlite3 import Connection
 
@@ -11,11 +11,12 @@ from mica.api.reading_reports import attach_card_claims
 from pathlib import Path
 
 from mica.packs.catalog import list_catalog_domains, list_catalog_roles, match_workspace_catalog
+from mica.knowledge.deep_intel import branch_base_terms, normalize_keywords
 from mica.knowledge.discovery_papers import DiscoveryPapers, paper_state
 from mica.knowledge.licensed_sources import Credentials, checked_credentials, provider_for, research_topic, topic_presets
 from mica.knowledge.source_probe import probe_candidates_batch, sniff_and_probe_url
 from mica.knowledge.workspace import WorkspaceError
-from .workspace import _field, _object_body, _offset, _optional_topics, _source_text
+from .workspace import _field, _object_body, _offset, _optional_topics, _source_document
 
 
 async def catalog_domains(request: Request) -> JSONResponse:
@@ -114,17 +115,18 @@ async def keep_discovery_paper(request: Request) -> JSONResponse:
         sources = request.app.state.reading_sources
         candidate = await run_in_threadpool(sources.candidate, paper.candidate_id)
         source = await run_in_threadpool(sources.candidate_pdf_source, paper.candidate_id, paper.source_hash)
-        if source and source.coverage == "full_text":
+        if source and source.coverage == "full_text" and source.extraction:
+            extraction = source.extraction
             content = await run_in_threadpool(sources.workspace.read_object, source.text_hash)
             text = content.decode("utf-8")
         else:
-            text = await _source_text(paper.data, ".pdf")
+            text, extraction = await _source_document(paper.data, ".pdf")
 
         def link_reading(db, item):
             if source:
                 sources.link_item(db, item, source)
 
-        result = await run_in_threadpool(papers.keep, paper, text, topics=topics, on_imported=link_reading)
+        result = await run_in_threadpool(papers.keep, paper, text, topics=topics, extraction=extraction, on_imported=link_reading)
         await run_in_threadpool(request.app.state.usage.record_candidate_kept, paper.candidate_id,
                                 material_revision=candidate.material_revision)
         promoted_cluster_id = await run_in_threadpool(
@@ -171,11 +173,15 @@ async def stop_discovery(request: Request) -> JSONResponse:
 
 
 async def collect_discovery_now(request: Request) -> JSONResponse:
-    """对全部启用信源立即各采集一轮（忽略调度到期时间），并返回逐源结果。"""
-    await _object_body(request)
-    return JSONResponse(
-        await run_in_threadpool(request.app.state.discovery.collect_now)
+    """对全部启用信源立即各采集一轮（默认后台异步并发执行，避免超时）。"""
+    body = await _object_body(request)
+    res = await run_in_threadpool(
+        request.app.state.discovery.collect_now,
+        background=body.get("wait") is not True,
+        screen=body.get("screen") is True,
     )
+    status_code = 202 if res.get("started") and res.get("running") else 200
+    return JSONResponse(res, status_code=status_code)
 
 
 async def rescreen_discovery(request: Request) -> JSONResponse:
@@ -215,15 +221,13 @@ async def run_deep_intel(request: Request) -> JSONResponse:
         return JSONResponse(res)
     target_type = _field(body, "target_type") or "branch"
     target_id = _field(body, "target_id")
-    if target_type not in ("branch", "output") or not target_id:
+    if target_type not in ("branch", "output", "question") or not target_id:
         raise WorkspaceError("请提供有效的深挖目标类型与编号", 422)
-    extra_gaps = _field(body, "extra_gaps")
     model_uid = _field(body, "model_uid")
     res = await run_in_threadpool(
         request.app.state.deep_intel.hunt,
         target_type=target_type,
         target_id=target_id,
-        extra_gaps=extra_gaps,
         model_uid=model_uid,
     )
     return JSONResponse(res)
@@ -305,6 +309,13 @@ async def sources(request: Request) -> JSONResponse:
         web_list=body.get("web_list"),
         max_age_days=body["max_age_days"] if "max_age_days" in body else 90,
     )
+    if body.get("auto_start") is not False:
+        active = getattr(request.state, "active_profile", None) or {}
+        await run_in_threadpool(
+            store.enqueue_startup,
+            source["id"],
+            profile_revision=str(active.get("revision_id") or "manual"),
+        )
     return JSONResponse({"source": source})
 
 
@@ -495,7 +506,7 @@ async def keep_candidate(request: Request) -> JSONResponse:
     binding_id = result.pop("reading_candidate_id", None)
     binding_revision = result.pop("reading_material_revision", None)
     link_type = "signal_cluster" if result.get("cluster_id") else "candidate"
-    if not result.get("already_kept") or binding_id:
+    if result.get("item"):
         await run_in_threadpool(request.app.state.reading_sources.link_kept_item, link_type,
                                 result.get("cluster_id") or candidate_id, result["item"],
                                 reading_candidate_id=binding_id, material_revision=binding_revision)
@@ -516,13 +527,10 @@ async def keep_candidate(request: Request) -> JSONResponse:
 async def branches(request: Request) -> JSONResponse:
     store = request.app.state.branches
     if request.method == "GET":
-        return JSONResponse(
-            {
-                "branches": await run_in_threadpool(
-                    store.list, request.query_params.get("domain", "")
-                )
-            }
-        )
+        domain = request.query_params.get("domain", "")
+        return JSONResponse({"branches": await run_in_threadpool(
+            lambda: [b | {"base_terms": branch_base_terms(b["name"], b["domain"])} for b in store.list(domain)]
+        )})
     body = await _object_body(request)
     branch = await run_in_threadpool(
         store.create,
@@ -545,39 +553,23 @@ async def branch_lock(request: Request) -> JSONResponse:
     return JSONResponse({"branch": branch})
 
 
+async def branch_keywords(request: Request) -> JSONResponse:
+    """保存专题的补充深挖关键字：原样各成一条检索，排在该专题基线检索之后。"""
+    body = await _object_body(request)
+    branch = await run_in_threadpool(
+        request.app.state.branches.set_keywords,
+        request.path_params["branch_id"],
+        normalize_keywords(body.get("keywords")),
+    )
+    return JSONResponse({"branch": branch})
+
+
 async def branch_delete(request: Request) -> JSONResponse:
     res = await run_in_threadpool(
         request.app.state.branches.delete, request.path_params["branch_id"]
     )
     await run_in_threadpool(request.app.state.taste.sync_static_profile)
     return JSONResponse(res)
-
-
-async def watch_targets(request: Request) -> JSONResponse:
-    store = request.app.state.watches
-    if request.method == "GET":
-        return JSONResponse({"watches": await run_in_threadpool(store.list)})
-    body = await _object_body(request)
-    watch = await run_in_threadpool(
-        store.create,
-        domain=_field(body, "domain"),
-        title=_field(body, "title"),
-        target_type=_field(body, "target_type") or "spec",
-        url=_field(body, "url"),
-        urgent=body.get("urgent") is True,
-    )
-    return JSONResponse({"watch": watch})
-
-
-async def watch_item(request: Request) -> JSONResponse:
-    body = await _object_body(request)
-    watch = await run_in_threadpool(
-        request.app.state.watches.toggle,
-        request.path_params["watch_id"],
-        active=body.get("active") if isinstance(body.get("active"), bool) else None,
-        urgent=body.get("urgent") if isinstance(body.get("urgent"), bool) else None,
-    )
-    return JSONResponse({"watch": watch})
 
 
 async def discovery_cover(request: Request) -> Response:
@@ -663,13 +655,12 @@ def source_routes() -> list[Route]:
                 branch_lock,
                 methods=["POST"],
             ),
+            Route("/api/v1/domains/branches/{branch_id}/keywords", branch_keywords, methods=["POST"]),
             Route(
                 "/api/v1/domains/branches/{branch_id}",
                 branch_delete,
                 methods=["DELETE"],
             ),
-            Route("/api/v1/watch-targets", watch_targets, methods=["GET", "POST"]),
-            Route("/api/v1/watch-targets/{watch_id}", watch_item, methods=["PATCH"]),
             Route("/api/v1/discovery/covers/{cover_hash}", discovery_cover, methods=["GET"]),
         )
     )

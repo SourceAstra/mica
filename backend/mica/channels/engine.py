@@ -11,6 +11,7 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
+from mica.config import runtime_config
 from mica.channels.commands import (
     ChannelCommandRegistry,
     IntentContext,
@@ -53,12 +54,7 @@ _P01_RESTRICTED_INBOX_CATEGORIES = frozenset(
     {"pending_review_item", "impact_notice", "disputed_knowledge"}
 )
 
-_REPORT_PART_CHARS = 3000  # 单条精读消息的正文预算（字符）
 _REPORT_PART_OVERHEAD = 600  # 每条消息里标题、链接、操作提示等固定开销的预留
-_READING_WAIT_SECONDS = 180.0  # 等待别处持有的精读生成租约的上限
-_READING_POLL_SECONDS = 3.0  # 等待期间检查生成结果的间隔
-_PEER_SLOT_KEEP = 20  # 每个对端保留的编号槽位条数
-_FEISHU_MAX_PDF_BYTES = 30 * 1024 * 1024
 _LLM_DISABLED_READING_TIP = (
     "当前未开启手机端内置大模型能力，且该篇暂无已生成的伴读报告；可在设置中开启，或先在电脑端完成伴读后直接查看。"
 )
@@ -166,10 +162,11 @@ def _split_report(md: str, *, budget: int, max_tables: int = 0) -> list[str]:
 
 def _report_budget(plugin: ChannelPlugin) -> int:
     """单条精读消息的正文预算：不超过通用分段上限，并为标题、链接等固定开销留出余量。"""
+    part_chars = int(runtime_config.get("channels", "report_part_chars"))
     cap = int(plugin.manifest.capabilities.max_text_len or 0)
     if cap <= 0:
-        return _REPORT_PART_CHARS
-    return max(800, min(_REPORT_PART_CHARS, cap - _REPORT_PART_OVERHEAD))
+        return part_chars
+    return max(800, min(part_chars, cap - _REPORT_PART_OVERHEAD))
 
 
 class ChannelEngine:
@@ -649,8 +646,9 @@ class ChannelEngine:
     def register_signal_slot(self, plugin: ChannelPlugin, peer_id: str, view: SignalCardView, slot: int) -> None:
         """把一张已送达的信号卡追加到对端的编号槽位（沿用现有编号，只保留最近若干条）。"""
         cid = plugin.manifest.id
+        keep = int(runtime_config.get("channels", "peer_slot_keep"))
         slots = [*self._peer_slots(cid, peer_id), self._signal_slot_entry(view, slot)]
-        self.store.save_peer_state(cid, peer_id, {"slots": slots[-_PEER_SLOT_KEEP:]})
+        self.store.save_peer_state(cid, peer_id, {"slots": slots[-keep:]})
 
     def _claim_reading(self, key: tuple[str, str, str]) -> bool:
         with self._reading_lock:
@@ -671,8 +669,9 @@ class ChannelEngine:
         interval: float | None = None,
     ) -> str:
         """等待别处持有的精读生成租约落库；租约已失效且没有结果时由本次任务重新生成。"""
-        deadline = time.monotonic() + (_READING_WAIT_SECONDS if max_wait is None else max_wait)
-        pause = _READING_POLL_SECONDS if interval is None else interval
+        wait_sec = float(runtime_config.get("channels", "reading_wait_seconds")) if max_wait is None else max_wait
+        pause = float(runtime_config.get("channels", "reading_poll_seconds")) if interval is None else interval
+        deadline = time.monotonic() + wait_sec
         while True:
             view = self.state.reading_reports.get(source)
             md = str(view.get("markdown") or "")
@@ -923,8 +922,9 @@ class ChannelEngine:
             papers = DiscoveryPapers(self.state.workspace)
             papers.download(target_id)
             paper = papers.read_download(target_id)
-            if len(paper.data) > _FEISHU_MAX_PDF_BYTES:
-                plugin.send_text(peer_id, "该公开 PDF 体积超过飞书 30 MB 上限，已保存在电脑端资料库。")
+            max_pdf_bytes = int(runtime_config.get("channels", "feishu_max_pdf_bytes"))
+            if len(paper.data) > max_pdf_bytes:
+                plugin.send_text(peer_id, f"该公开 PDF 体积超过飞书 {max_pdf_bytes // (1024 * 1024)} MB 上限，已保存在电脑端资料库。")
                 return
             msg_id = plugin.send_file(peer_id, paper.filename, paper.data)
             if msg_id:

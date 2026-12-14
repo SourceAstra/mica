@@ -2,19 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import io
 import json
 import logging
 import re
-import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import AsyncIterator
-from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
-from shutil import which
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -60,7 +56,7 @@ from mica.knowledge.workspace import (
 from mica.ingest.doc_extract import (
     MEDIA_TYPES,
     extract_docx_text as _docx_text,
-    extract_pdf_text as _pdf_text_python,
+    extract_pdf_structured,
 )
 
 WORKSPACE_API = "/api/v1"
@@ -143,54 +139,13 @@ async def _upload_form(request: Request) -> FormData:
         raise WorkspaceError("无法读取上传表单", 400) from exc
 
 
-async def _pdf_text(source: bytes) -> str:
-    if not source.startswith(b"%PDF-"):
-        raise WorkspaceError("文件内容不是有效的 PDF", 422)
-    pdftotext = which("pdftotext")
-    if pdftotext is None:
-        return await run_in_threadpool(_pdf_text_python, source)
-
-    with tempfile.TemporaryFile() as original:
-        await run_in_threadpool(original.write, source)
-        await run_in_threadpool(original.seek, 0)
-        try:
-            process = await asyncio.create_subprocess_exec(
-                pdftotext,
-                "-enc",
-                "UTF-8",
-                "-",
-                "-",
-                stdin=original,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-        except OSError:
-            return ""
-
-        assert process.stdout is not None
-        text = bytearray()
-        try:
-            async with asyncio.timeout(20):
-                while chunk := await process.stdout.read(65536):
-                    text.extend(chunk)
-                    if len(text) > MAX_TEXT_BYTES:
-                        return ""
-                if await process.wait() == 0:
-                    return text.decode("utf-8")
-        except (TimeoutError, UnicodeError):
-            return ""
-        finally:
-            if process.returncode is None:
-                with suppress(ProcessLookupError):
-                    process.kill()
-                await process.communicate()
-    return ""
-
-
-async def _source_text(source: bytes, suffix: str) -> str:
+async def _source_document(source: bytes, suffix: str) -> tuple[str, dict | None]:
     if suffix == ".pdf":
-        text = await _pdf_text(source)
-    elif suffix == ".docx":
+        if not source.startswith(b"%PDF-"):
+            raise WorkspaceError("文件内容不是有效的 PDF", 422)
+        result = await run_in_threadpool(extract_pdf_structured, source)
+        return result.text, result.metadata
+    if suffix == ".docx":
         text = await run_in_threadpool(_docx_text, source)
     elif suffix in (".html", ".htm"):
         from mica.knowledge.source_excerpt import extract_article_markdown
@@ -205,7 +160,7 @@ async def _source_text(source: bytes, suffix: str) -> str:
             raise WorkspaceError("文本资料需使用 UTF-8 编码", 422) from exc
         if "\x00" in text:
             raise WorkspaceError("文本资料含二进制内容", 422)
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+    return text.replace("\r\n", "\n").replace("\r", "\n"), None
 
 
 def _store(request: Request) -> WorkspaceStore:
@@ -380,7 +335,6 @@ async def activate_profile(request: Request) -> JSONResponse:
         revision_id=_field(body, "revision_id"),
         local_collection_time=body.get("local_collection_time"),
         start_sources=body.get("start_sources"),
-        enable_auto_screening=body.get("enable_auto_screening") if "enable_auto_screening" in body else None,
         high_keywords=body.get("high_keywords") if "high_keywords" in body else None,
         exclude_keywords=body.get("exclude_keywords") if "exclude_keywords" in body else None,
     )
@@ -432,6 +386,18 @@ async def localize_library_item(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
+async def _import_document(
+    request: Request, filename: str, title: str, domain: str, source: bytes, suffix: str, *, origin_url: str = "",
+) -> dict:
+    await _validate_import_domain(request, domain)
+    text, extraction = await _source_document(source, suffix)
+    origin = dict(origin="external_readonly", origin_url=origin_url, visibility="public_source") if origin_url else {}
+    return await run_in_threadpool(
+        _store(request).import_item, filename=filename, title=title, domain=domain, media_type=MEDIA_TYPES[suffix],
+        data=source, text=text, extraction=extraction, **origin,
+    )
+
+
 async def import_library(request: Request) -> JSONResponse:
     async with request.app.state.upload_slot:
         form = await _upload_form(request)
@@ -453,17 +419,7 @@ async def import_library(request: Request) -> JSONResponse:
         finally:
             await form.close()
 
-        await _validate_import_domain(request, domain)
-
-        item = await run_in_threadpool(
-            _store(request).import_item,
-            filename=filename,
-            title=title,
-            domain=domain,
-            media_type=MEDIA_TYPES[suffix],
-            data=source,
-            text=await _source_text(source, suffix),
-        )
+        item = await _import_document(request, filename, title, domain, source, suffix)
     return JSONResponse({"item": item})
 
 
@@ -502,20 +458,7 @@ async def import_library_url(request: Request) -> JSONResponse:
                 title = source_text(match.group(1).decode("utf-8", errors="replace"), 500)
         title = title or Path(filename).stem
         domain = _field(body, "domain").strip() or "未分类"
-        await _validate_import_domain(request, domain)
-        text = await _source_text(source, suffix)
-        item = await run_in_threadpool(
-            _store(request).import_item,
-            filename=filename,
-            title=title,
-            domain=domain,
-            media_type=MEDIA_TYPES[suffix],
-            data=source,
-            text=text,
-            origin="external_readonly",
-            origin_url=canonical,
-            visibility="public_source",
-        )
+        item = await _import_document(request, filename, title, domain, source, suffix, origin_url=canonical)
     return JSONResponse({"item": item})
 
 

@@ -1,4 +1,4 @@
-import { ChevronRight } from "lucide-react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import type { NumberDraft, NumberField } from "./modelPool";
 import { settingsLocation, settingsTabs } from "./routes";
 import type { SettingsTab } from "./routes";
@@ -9,23 +9,36 @@ export function SettingsNavigation({ active, onChange }: {
   active: SettingsTab;
   onChange: (tab: SettingsTab) => void;
 }) {
+  const activeInAdvanced = settingsTabs.some((tab) => tab.group === "高级" && tab.id === active);
+
+  const renderLinks = (group: string) =>
+    settingsTabs.filter((tab) => tab.group === group).map((tab) => (
+      <a key={tab.id} href={settingsLocation(tab.id)} aria-current={tab.id === active ? "page" : undefined}
+        onClick={(event) => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          onChange(tab.id);
+        }}>
+        {tab.label}
+        {tab.id === active && <ChevronRight size={15} aria-hidden="true" />}
+      </a>
+    ));
+
   return (
     <>
       <nav className="settings-navigation" aria-label="设置分类">
-        {groups.map((group) => (
+        {groups.map((group) => group === "高级" ? (
+          <details key={group} className="settings-navigation-group settings-navigation-advanced" open={activeInAdvanced || undefined}>
+            <summary>
+              <span>{group}</span>
+              <ChevronDown size={14} aria-hidden="true" />
+            </summary>
+            {renderLinks(group)}
+          </details>
+        ) : (
           <div key={group} className="settings-navigation-group">
             <p>{group}</p>
-            {settingsTabs.filter((tab) => tab.group === group).map((tab) => (
-              <a key={tab.id} href={settingsLocation(tab.id)} aria-current={tab.id === active ? "page" : undefined}
-                onClick={(event) => {
-                  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-                  event.preventDefault();
-                  onChange(tab.id);
-                }}>
-                {tab.label}
-                {tab.id === active && <ChevronRight size={15} aria-hidden="true" />}
-              </a>
-            ))}
+            {renderLinks(group)}
           </div>
         ))}
       </nav>

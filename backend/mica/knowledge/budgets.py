@@ -8,18 +8,21 @@ import math
 import sqlite3
 from typing import Any
 
+from mica.config import runtime_config
+
 from . import model_usage
 from .model_pricing import resolve_pricing
 from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
 
-DAILY_DEFAULTS = {"model": 100, "search": 100}
-DEFAULT_DAILY_COST_CAP_CNY = 0.0
+DAILY_DEFAULTS = {"model": 500, "search": 100}
+DEFAULT_DAILY_COST_CAP_CNY = 1.0
 _MAX_COST_CAP_CNY = 100_000.0
 _FIELDS = {
     "model": ("model", "daily_requests_cap"),
     "search": ("search", "daily_search_cap"),
 }
+_CONFIGURABLE_KINDS = ("search",)
 _LABELS = {"model": "模型调用", "search": "搜索"}
 _MAX_SAFE_INTEGER = 2**53 - 1
 
@@ -29,7 +32,7 @@ class BudgetExhausted(WorkspaceError):
         if reason == "cost":
             msg = (
                 f"今日模型费用预算已达上限（已用 ¥{(used or 0.0):.2f} / 上限 ¥{float(cap):.2f}），"
-                "请在「设置 → 模型与预算」调整每日费用上限"
+                "请在「设置 → 模型与费用」调整每日费用上限"
             )
         else:
             msg = f"今日{_LABELS[kind]}预算已达上限（{cap} 次）"
@@ -54,6 +57,9 @@ def validate_cost_limit(value: Any) -> float:
 
 
 def read_limit(db: sqlite3.Connection, kind: str) -> int:
+    if kind == "model":
+        # 模型每日请求次数兜底仅读 TOML，避免老库 SQLite 残留 100 遮蔽配置中心。
+        return int(runtime_config.get("budget", "daily_requests_cap"))
     key, field = _FIELDS[kind]
     try:
         row = db.execute("SELECT value FROM workspace_settings WHERE key=?", (key,)).fetchone()
@@ -118,13 +124,8 @@ def reserve(
                     custom_pricing_map, model_id, protocol
                 )
                 pricing = resolve_pricing(model_id, protocol, effective_custom)
-                if pricing.source == "unpriced":
-                    raise WorkspaceError(
-                        f"已开启每日模型费用上限（¥{cost_cap:.2f}），但模型 {model_id or '当前模型'} 未配置单价，"
-                        "无法执行金额保护；请在「设置 → 模型与预算」填写自定义单价（免费或包月额度可填 0），或将每日费用上限设为 0",
-                        409,
-                    )
-                if pricing.source != "local_free" and estimated_input_tokens > 0:
+                # 未定价与本机免费模型统一按 ¥0 计入金额护栏（仍受每日请求次数限制）。
+                if pricing.source not in ("unpriced", "local_free") and estimated_input_tokens > 0:
                     min_call_cost = max(0, int(estimated_input_tokens)) * pricing.input_per_1m / 1_000_000.0
             if cost_info["cost_cny"] >= cost_cap or (
                 min_call_cost > 0 and cost_info["cost_cny"] + min_call_cost > cost_cap
@@ -163,7 +164,7 @@ def _revision(limits: dict[str, Any]) -> str:
 
 def record(db: sqlite3.Connection, *, custom_pricing_map: dict[Any, Any] | None = None) -> dict[str, Any]:
     budget = summary(db, custom_pricing_map=custom_pricing_map)
-    caps: dict[str, Any] = {kind: budget[kind]["cap"] for kind in _FIELDS}
+    caps: dict[str, Any] = {kind: budget[kind]["cap"] for kind in _CONFIGURABLE_KINDS}
     caps["cost"] = budget["cost"]["cap"]
     return {"revision_id": _revision(caps), "budget": budget}
 
@@ -175,13 +176,13 @@ def configure(
     custom_pricing_map: dict[Any, Any] | None = None,
 ) -> dict[str, Any]:
     limits = body.get("limits")
-    allowed_keys = _FIELDS.keys() | {"cost"}
+    allowed_keys = set(_CONFIGURABLE_KINDS) | {"cost"}
     if not isinstance(limits, dict) or not limits or limits.keys() - allowed_keys:
         raise WorkspaceError("请提供要调整的每日预算", 422)
     changes: dict[str, int] = {
         kind: validate_limit(kind, value)
         for kind, value in limits.items()
-        if kind in _FIELDS
+        if kind in _CONFIGURABLE_KINDS
     }
     cost_change = validate_cost_limit(limits["cost"]) if "cost" in limits else None
 
@@ -189,7 +190,7 @@ def configure(
     if not isinstance(expected, str):
         raise WorkspaceError("请刷新每日预算后再保存", 422)
     with workspace.connection(write=True) as db:
-        current: dict[str, Any] = {kind: read_limit(db, kind) for kind in _FIELDS}
+        current: dict[str, Any] = {kind: read_limit(db, kind) for kind in _CONFIGURABLE_KINDS}
         current_cost = read_cost_limit(db)
         current["cost"] = current_cost
         if _revision(current) != expected:

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from mica.config import runtime_config
 from mica.channels.store import ChannelStore
 from mica.knowledge import web_capture
 from mica.knowledge.discovery_papers import arxiv_id, has_pdf_attachment
@@ -30,7 +31,6 @@ _TRACKING_PARAMS = frozenset({
     "sharer_shareinfo", "sharer_shareinfo_first", "from",
     "isappinstalled", "fbclid", "gclid", "ref", "ref_src",
 })
-_MIN_ARTICLE_CHARS = 120
 
 
 def extract_urls(text: str) -> tuple[list[str], str]:
@@ -172,7 +172,7 @@ def ingest_mobile_url(
         page = web_capture.capture(norm_url, title=title_hint, budget=10.0)
         ReadingSources._verify_captured_page(norm_url, page)
         text = (page.text or "").strip()
-        if len(text) < _MIN_ARTICLE_CHARS:
+        if len(text) < int(runtime_config.get("channels", "min_article_chars")):
             raise WorkspaceError("没有足够的对应文章正文", 422)
         html_raw = (page.html or "").strip()
         original_hash = app_state.workspace.write_object(html_raw.encode("utf-8")) if html_raw else ""

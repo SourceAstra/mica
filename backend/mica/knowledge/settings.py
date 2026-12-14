@@ -262,7 +262,6 @@ DEFAULT_MODEL = {
     "endpoint": "",
     "model": "",
     "is_private_boundary": False,
-    "daily_requests_cap": budgets.DAILY_DEFAULTS["model"],
 }
 DEFAULT_POOL = {
     "models": [],
@@ -494,27 +493,15 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
     _detect_protocol = staticmethod(detect_protocol)
     # 应用模型路由：每个应用可绑定一组有序模型池与独立推理/装箱参数；未配置的应用沿用全局默认模型。
     MODEL_APPS = {
-        "collection": "信息采集（AI 寻源推荐与知识源拓展）",
         "screening": "信息处理（AI筛选与提炼、摘要提纯与信号聚簇）",
         "reading": "精读伴读（技术伴读、追问、资料简报与问答）",
         "writing": "工坊写作（多文档融合创作、专题深挖与画像提炼）",
-        "sleep": "睡梦复盘（夜间品味反思与方向校准）",
+        "sleep": "睡梦复盘（夜间品味反思、方向校准与 AI 寻源推荐）",
     }
 
     APP_STRATEGIES = ("primary_backup", "pool")
 
     DEFAULT_APP_CONFIGS: dict[str, dict[str, Any]] = {
-        "collection": {
-            "strategy": "primary_backup",
-            "thinking": "default",
-            "reasoning_effort": "default",
-            "retries": 1,
-            "max_output_tokens": 4096,
-            "timeout_seconds": 120,
-            "max_input_tokens": 32000,
-            "max_item_chars": 8000,
-            "workers": 1,
-        },
         "screening": {
             "strategy": "primary_backup",
             "thinking": "default",
@@ -532,9 +519,9 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
             "reasoning_effort": "default",
             "retries": 1,
             "max_output_tokens": 16000,
-            "timeout_seconds": 180,
-            "max_input_tokens": 64000,
-            "max_item_chars": 40000,
+            "timeout_seconds": 240,
+            "max_input_tokens": 128000,
+            "max_item_chars": 80000,
             "workers": 1,
         },
         "writing": {
@@ -544,18 +531,18 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
             "retries": 1,
             "max_output_tokens": 16000,
             "timeout_seconds": 180,
-            "max_input_tokens": 64000,
-            "max_item_chars": 24000,
+            "max_input_tokens": 128000,
+            "max_item_chars": 40000,
             "workers": 1,
         },
         "sleep": {
             "strategy": "primary_backup",
             "thinking": "default",
             "reasoning_effort": "low",
-            "retries": 0,
-            "max_output_tokens": 2048,
+            "retries": 1,
+            "max_output_tokens": 4096,
             "timeout_seconds": 120,
-            "max_input_tokens": 16000,
+            "max_input_tokens": 32000,
             "max_item_chars": 4000,
             "workers": 1,
         },
@@ -704,18 +691,12 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                     (key, _json(default), _id(), _now()),
                 )
             self._apply_defaults_upgrade(db)
-            db.execute(
-                """UPDATE workspace_settings SET value=json_remove(value,'$.briefing_min_head_count'),
-                   revision_id=?,updated_at=? WHERE key='worker_settings'
-                   AND json_type(value,'$.briefing_min_head_count') IS NOT NULL""",
-                (_id(), _now()),
-            )
 
     def _apply_defaults_upgrade(self, db: Any) -> None:
-        """默认值升级迁移（v2→v3）：仅把等于旧版默认的值改为新默认，用户自定义保留；幂等。"""
+        """默认值升级迁移（v2→v5）：仅把等于旧版默认的值改为新默认，用户自定义保留；幂等。"""
         ver_row = db.execute("SELECT value FROM workspace_settings WHERE key='defaults_version'").fetchone()
         cur_ver = json.loads(ver_row[0]) if ver_row else 0
-        if isinstance(cur_ver, int) and cur_ver >= 4:
+        if isinstance(cur_ver, int) and cur_ver >= 5:
             return
         ts = _now()
 
@@ -723,32 +704,12 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
             db.execute("UPDATE workspace_settings SET value=?,updated_at=? WHERE key=?", (_json(value), ts, key))
 
         if not isinstance(cur_ver, int) or cur_ver < 2:
-            # 预算：0.1.1 旧默认 50/20 → 100/100（抓取旧新一致 200，不动）
-            for key, field, old, new in (
-                ("model", "daily_requests_cap", 50, 100),
-                ("search", "daily_search_cap", 20, 100),
-            ):
-                row = db.execute("SELECT value FROM workspace_settings WHERE key=?", (key,)).fetchone()
-                if row:
-                    value = json.loads(row[0])
-                    if isinstance(value, dict) and value.get(field) == old:
-                        value[field] = new
-                        _update(key, value)
-            # 调度：0.1.1 旧默认 采集空/筛选03:00 → 01:30/03:30（睡梦 00:30 一致）
-            row = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
+            row = db.execute("SELECT value FROM workspace_settings WHERE key='search'").fetchone()
             if row:
                 value = json.loads(row[0])
-                changed = False
-                stage = value.get("collection")
-                if isinstance(stage, dict) and not str(stage.get("time") or "").strip():
-                    stage["time"] = "01:30"
-                    changed = True
-                stage = value.get("screening")
-                if isinstance(stage, dict) and stage.get("time") == "03:00":
-                    stage["time"] = "03:30"
-                    changed = True
-                if changed:
-                    _update("discovery", value)
+                if isinstance(value, dict) and value.get("daily_search_cap") == 20:
+                    value["daily_search_cap"] = 100
+                    _update("search", value)
             # 模型池：0.1.1 旧默认输出 4096/8192/16000、超时 120/180 → 32768/300
             row = db.execute("SELECT value FROM workspace_settings WHERE key='model_pool'").fetchone()
             if row:
@@ -776,7 +737,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                     cfg["max_age_days"] = 90
                     db.execute("UPDATE feed_sources SET config_json=? WHERE id=?", (_json(cfg), row["id"]))
 
-        # v3→v4：升级睡梦自动补搜及 16,000 Token 建议预算（用户自定义非旧默认保留）
+        # v3→v5：老用户升级后自动补搜、睡梦用模型及睡梦输入预算顺延升级
         row = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
         if row:
             value = json.loads(row[0])
@@ -786,8 +747,8 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                 if sleep.get("auto_search") is False and (not isinstance(cur_ver, int) or cur_ver < 3):
                     sleep["auto_search"] = True
                     changed = True
-                if "max_calls_per_night" not in sleep:
-                    sleep["max_calls_per_night"] = 4
+                if sleep.get("use_model") is not True and (not isinstance(cur_ver, int) or cur_ver < 5):
+                    sleep["use_model"] = True
                     changed = True
                 if changed:
                     _update("discovery", value)
@@ -803,7 +764,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
 
         db.execute(
             "INSERT OR REPLACE INTO workspace_settings VALUES ('defaults_version',?,?,?)",
-            (_json(4), _id(), ts),
+            (_json(5), _id(), ts),
         )
 
     def get_output_language(self) -> dict[str, Any]:
@@ -1202,7 +1163,6 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                     "endpoint": chosen["base_url"],
                     "model": chosen["model_id"],
                     "is_private_boundary": chosen["is_private_boundary"],
-                    "daily_requests_cap": budgets.read_limit(db, "model"),
                     "daily_cost_cap_cny": budgets.read_cost_limit(db),
                 }
                 db.execute(
@@ -2266,7 +2226,6 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                 "::1",
             ):
                 raise WorkspaceError("非本机模型地址必须使用 HTTPS", 422)
-        cap = budgets.validate_limit("model", body["daily_requests_cap"]) if "daily_requests_cap" in body else None
         is_private = bool(body.get("is_private_boundary", False))
         if endpoint and urlsplit(endpoint).hostname in ("127.0.0.1", "localhost", "::1"):
             is_private = bool(body.get("is_private_boundary", True))
@@ -2282,7 +2241,6 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
         elif body.get("clear_api_key") is True:
             self._write_secret("model_api_key", "")
         with self.workspace.connection(write=True) as db:
-            payload["daily_requests_cap"] = budgets.read_limit(db, "model") if cap is None else cap
             payload["daily_cost_cap_cny"] = budgets.read_cost_limit(db)
             db.execute(
                 "INSERT OR REPLACE INTO workspace_settings VALUES ('model',?,?,?)",

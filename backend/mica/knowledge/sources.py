@@ -1,4 +1,4 @@
-"""多协议公开知识源采集（RSS/Web/arXiv/Git Releases）、领域分支与监视目标。"""
+"""多协议公开知识源采集（RSS/Web/arXiv/Git Releases）与领域分支。"""
 from __future__ import annotations
 
 import hashlib
@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, quote, urljoin, urlspli
 
 import httpx
 
+from mica.config import runtime_config
 from mica.core.ext import PluginRegistry
 from mica.core.primitives import now_iso as _now
 from mica.ingest.http_client import build_http_client as _build_http_client
@@ -43,11 +44,11 @@ from .source_excerpt import MAX_EXCERPT_CHARS, page_text, select_evidence_preser
 from .web_list import extract_web_list, normalize_web_list
 from .workspace import WorkspaceError, WorkspaceStore, _json, utc_now
 
-MAX_FEED_BYTES = 2 * 1024 * 1024
+def _collection_lease_hours() -> float:
+    return int(runtime_config.get("collection", "collection_lease_seconds")) / 3600.0
+
+
 MAX_ENTRIES = 100
-FETCH_SECONDS = 20
-MAX_REDIRECTS = 3
-COLLECTION_LEASE_SECONDS = 60
 ADAPTERS = ("rss", "web", "academic_arxiv", "openalex", "pubmed_eutils", "git_releases", "tavily_search", *PROVIDERS)
 RSS_READER_USER_AGENT = "Mica/0.1 (public RSS reader)"
 LOGGER = logging.getLogger(__name__)
@@ -165,7 +166,7 @@ def _https_get(
     *,
     deadline_seconds: float | None = None,
     check_dns: bool = False,
-    max_bytes: int = MAX_FEED_BYTES,
+    max_bytes: int | None = None,
     allow_url: Callable[[str], bool] | None = None,
     auth_headers: dict[str, str] | None = None,
     auth_params: dict[str, str] | None = None,
@@ -173,7 +174,9 @@ def _https_get(
     with_media_type: bool = False,
 ) -> tuple[bytes, str] | tuple[bytes, str, str]:
     options = _COLLECTION_OPTIONS.get() or {}
-    timeout_seconds = options.get("http_timeout_seconds", FETCH_SECONDS)
+    timeout_seconds = options.get("http_timeout_seconds", int(runtime_config.get("collection", "http_timeout_seconds")))
+    max_bytes = int(runtime_config.get("collection", "max_feed_bytes")) if max_bytes is None else max_bytes
+    max_redirects = int(runtime_config.get("collection", "max_redirects"))
     deadline = time.monotonic() + deadline_seconds if deadline_seconds is not None else None
     if options.get("deadline") is not None:
         deadline = min(deadline, options["deadline"]) if deadline is not None else options["deadline"]
@@ -206,7 +209,7 @@ def _https_get(
     )
     auth_log_token = _AUTHENTICATED_FEED_REQUEST.set(authenticated)
     try:
-        for _ in range(MAX_REDIRECTS + 1):
+        for _ in range(max_redirects + 1):
             check_deadline()
             current = public_url(current)
             if not authenticated and is_licensed_api_url(current):
@@ -300,7 +303,7 @@ def _https_get(
     finally:
         _AUTHENTICATED_FEED_REQUEST.reset(auth_log_token)
         client.close()
-    raise WorkspaceError(f"来源跳转超过 {MAX_REDIRECTS} 次，已拒绝", 422)
+    raise WorkspaceError(f"来源跳转超过 {max_redirects} 次，已拒绝", 422)
 
 
 class FeedAdapter(Protocol):
@@ -589,7 +592,7 @@ def _extract_web_articles(html_text: str, base_url: str) -> list[dict[str, str |
 
 def _academic_excerpt(value: str | None) -> str:
     """在原有短摘预算内保留摘要完整句，优先保留带明确对照对象的完整定量对照句与验证机制。"""
-    text = source_text(value, MAX_FEED_BYTES)
+    text = source_text(value, int(runtime_config.get("collection", "max_feed_bytes")))
     return select_evidence_preserving_excerpt(text, MAX_EXCERPT_CHARS) or source_text(value)
 
 
@@ -1688,13 +1691,13 @@ class SourceStore:
         stopped = threading.Event()
 
         def renew() -> None:
-            while not stopped.wait(COLLECTION_LEASE_SECONDS / 2):
+            while not stopped.wait(int(runtime_config.get("collection", "collection_lease_seconds")) / 2):
                 try:
                     with self.workspace.connection(write=True) as db:
                         changed = db.execute(
                             """UPDATE feed_sources SET lease_until=?
                                WHERE id=? AND lease_token=? AND lease_until>?""",
-                            (_later(COLLECTION_LEASE_SECONDS / 3600), source_id, token, _now()),
+                            (_later(_collection_lease_hours()), source_id, token, _now()),
                         ).rowcount
                     if not changed:
                         break
@@ -1849,7 +1852,7 @@ class SourceStore:
             except BudgetExhausted as exc:
                 return {**base, "status": "failed", "error": str(exc)}
             db.execute("UPDATE feed_sources SET lease_token=?,lease_until=? WHERE id=?",
-                       (token, _later(COLLECTION_LEASE_SECONDS / 3600), source_id))
+                       (token, _later(_collection_lease_hours()), source_id))
             db.execute(
                 """INSERT INTO supplemental_searches(query_id,query,domain,source_id,lease_token,status,updated_at)
                    VALUES(?,?,?,?,?,'running',?) ON CONFLICT(query_id) DO UPDATE SET
@@ -2044,7 +2047,7 @@ class SourceStore:
                 raise WorkspaceError("外发抓取授权已撤回，已阻止发出新请求", 409)
             db.execute(
                 "UPDATE feed_sources SET lease_token=?,lease_until=? WHERE id=?",
-                (token, _later(COLLECTION_LEASE_SECONDS / 3600), source_id),
+                (token, _later(_collection_lease_hours()), source_id),
             )
             url = row["url"]
             adapter_name = row["adapter"] if "adapter" in row.keys() else "rss"
@@ -2139,8 +2142,9 @@ class SourceStore:
                 ]
                 if sample and not save_entries:
                     failure = "试采未取得匹配条目" if src_kws else "试采未取得可用条目"
+                entry_limit = limits["initial_entries_per_source"] if sample else limits["entries_per_source_run"]
                 saved_entries, supplemented, _ = self._save_candidates(
-                    db, source_id, save_entries, ts, limits["entries_per_source_run"]
+                    db, source_id, save_entries, ts, entry_limit
                 )
                 db.execute(
                     "DELETE FROM feed_candidates WHERE source_id=? AND id NOT IN (SELECT id FROM feed_candidates WHERE source_id=? ORDER BY seen_at DESC,id LIMIT ?)",
@@ -2171,11 +2175,13 @@ class SourceStore:
                     )
                 else:
                     self._retry_startup(db, startup, failure, blocked=False, limits=limits)
-            next_run = (
-                _next_collection(_now(), row["interval_hours"], failures, limits)
-                if status == "active"
-                else None
-            )
+            # 手动/试采不推进定时节奏：next_run 只由定时采集重算，避免手动全量把窗口节流推走一天
+            if status != "active":
+                next_run = None
+            elif not scheduled and row["next_run_at"]:
+                next_run = row["next_run_at"]
+            else:
+                next_run = _next_collection(_now(), row["interval_hours"], failures, limits)
             # 配置修订号与运行态解耦：仅当状态流转或首次试采成功时推进 revision_id，
             # 正常周期/手动采集不改变配置版本，避免阻断后续调优撤回。
             next_revision_id = _id() if (status != row["status"] or (sample and failure is None)) else row["revision_id"]
@@ -2203,6 +2209,7 @@ class SourceStore:
                 "supplemented_count": supplemented,
                 "batch_id": token if failure is None else None,
                 "outcome": outcome,
+                "scheduled": bool(scheduled),
                 "attempted": True,
             }
             runlog.log("COLLECT", adapter_name, "ok" if failure is None else "✗",
@@ -2263,26 +2270,69 @@ class SourceStore:
                     limits = read_stage_limits(db, "collection")
                     self._retry_startup(db, job, str(exc), blocked=blocked, limits=limits)
 
+    def enqueue_startup(self, source_id: str, *, profile_revision: str = "manual") -> bool:
+        """为新增的待试采普通源写入首次试采队列（幂等跳过已存在任务或专业库）。"""
+        now = _now()
+        with self.workspace.connection(write=True) as db:
+            row = self._row(db, source_id)
+            if row["status"] != "pending" or row["adapter"] in PROVIDERS:
+                return False
+            payload = {
+                "title": row["title"],
+                "domain": row["domain"],
+                "url": row["url"],
+                "interval_hours": row["interval_hours"],
+                "adapter": row["adapter"],
+                **self._source_config(row),
+            }
+            cur = db.execute(
+                """INSERT OR IGNORE INTO source_startups(profile_revision,url,payload,source_id,next_attempt_at)
+                   VALUES(?,?,?,?,?)""",
+                (profile_revision or "manual", row["url"], _json(payload), source_id, now),
+            )
+            return cur.rowcount == 1
+
+    def _due_candidates(self, db: Any, now: str, daily_slot: str | None) -> list[str]:
+        """共享到期源过滤：统一剔除不可用搜索源与外发撤回源，供 run_due 与定时攒批判断复用。"""
+        search_enabled = True
+        if self.settings is not None:
+            row = db.execute("SELECT value FROM workspace_settings WHERE key='search'").fetchone()
+            search_budget = budget_usage(db, now[:10], "search")
+            search_enabled = source_search_enabled(json.loads(row[0]) if row else {}) and search_budget["used"] < search_budget["cap"]
+        forbid_local = bool(
+            self.settings is not None
+            and hasattr(self.settings, "is_local_external_forbidden")
+            and self.settings.is_local_external_forbidden()
+        )
+        rows = db.execute(
+            """SELECT id, config_json FROM feed_sources
+               WHERE status='active' AND next_run_at<=?
+                 AND (lease_until IS NULL OR lease_until<=?)
+                 AND (? IS NULL OR failures>0 OR last_run_at IS NULL OR last_run_at<?)
+                 AND (adapter<>'tavily_search' OR ?)
+               ORDER BY next_run_at,id""",
+            (now, now, daily_slot, daily_slot, search_enabled),
+        ).fetchall()
+        out: list[str] = []
+        for r in rows:
+            cfg = self._source_config(r)
+            if cfg.get("external_fetch_revoked") or (forbid_local and cfg.get("require_external_auth")):
+                continue
+            out.append(r["id"])
+        return out
+
+    def has_due_sources(self, daily_slot: str | None = None) -> bool:
+        """当前定时档位是否还有正在采集或待轮询的到期可执行源。"""
+        now = _now()
+        with self.workspace.connection() as db:
+            if db.execute("SELECT 1 FROM feed_sources WHERE status='active' AND lease_until>? LIMIT 1", (now,)).fetchone():
+                return True
+            return bool(self._due_candidates(db, now, daily_slot))
+
     def run_due(self, *, limit: int = 4, daily_slot: str | None = None) -> dict[str, int]:
         now = _now()
         with self.workspace.connection() as db:
-            search_enabled = True
-            if self.settings is not None:
-                row = db.execute("SELECT value FROM workspace_settings WHERE key='search'").fetchone()
-                search_budget = budget_usage(db, now[:10], "search")
-                search_enabled = source_search_enabled(json.loads(row[0]) if row else {}) and search_budget["used"] < search_budget["cap"]
-            ids = [
-                r[0]
-                for r in db.execute(
-                    """SELECT id FROM feed_sources
-                       WHERE status='active' AND next_run_at<=?
-                         AND (lease_until IS NULL OR lease_until<=?)
-                         AND (? IS NULL OR failures>0 OR last_run_at IS NULL OR last_run_at<?)
-                         AND (adapter<>'tavily_search' OR ?)
-                       ORDER BY next_run_at,id LIMIT ?""",
-                    (now, now, daily_slot, daily_slot, search_enabled, min(max(limit, 0), 100)),
-                )
-            ]
+            ids = self._due_candidates(db, now, daily_slot)[:min(max(limit, 0), 100)]
         counts = {"due": len(ids), "attempted": 0, "succeeded": 0, "budget_skipped": 0}
         for index, source_id in enumerate(ids):
             try:
@@ -2365,9 +2415,16 @@ class DomainBranchStore:
                     locked INTEGER NOT NULL DEFAULT 0,
                     baseline_page_id TEXT,
                     created_at TEXT NOT NULL,
+                    keywords TEXT NOT NULL DEFAULT '[]',
                     UNIQUE(domain, name)
                 )"""
             )
+            if "keywords" not in {row["name"] for row in db.execute("PRAGMA table_info(domain_branches)")}:
+                db.execute("ALTER TABLE domain_branches ADD COLUMN keywords TEXT NOT NULL DEFAULT '[]'")
+
+    @staticmethod
+    def _branch(row: Any) -> dict[str, Any]:
+        return dict(row) | {"locked": bool(row["locked"]), "keywords": json.loads(row["keywords"] or "[]")}
 
     def list(self, domain: str = "") -> list[dict[str, Any]]:
         with self.workspace.connection() as db:
@@ -2381,7 +2438,7 @@ class DomainBranchStore:
                     "SELECT * FROM domain_branches ORDER BY domain, created_at, name"
                 ).fetchall()
             )
-        return [dict(r) | {"locked": bool(r["locked"])} for r in rows]
+        return [self._branch(r) for r in rows]
 
     def create(self, *, domain: str, name: str, locked: bool = False) -> dict[str, Any]:
         domain, name = domain.strip(), name.strip()
@@ -2395,40 +2452,31 @@ class DomainBranchStore:
                 (domain, name),
             ).fetchone()
             if existing:
-                return dict(existing) | {"locked": bool(existing["locked"])}
+                return self._branch(existing)
             db.execute(
-                "INSERT INTO domain_branches VALUES (?,?,?,?,NULL,?)",
+                "INSERT INTO domain_branches VALUES (?,?,?,?,NULL,?,'[]')",
                 (branch_id, domain, name, int(bool(locked)), ts),
             )
-        return {
-            "id": branch_id,
-            "domain": domain,
-            "name": name,
-            "locked": bool(locked),
-            "baseline_page_id": None,
-            "created_at": ts,
-        }
+            row = db.execute("SELECT * FROM domain_branches WHERE id=?", (branch_id,)).fetchone()
+        return self._branch(row)
 
-    def set_lock(self, branch_id: str, *, locked: bool) -> dict[str, Any]:
+    def _update(self, branch_id: str, assignment: str, params: tuple[Any, ...]) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:
             row = db.execute("SELECT * FROM domain_branches WHERE id=?", (branch_id,)).fetchone()
             if row is None:
                 raise WorkspaceError("知识分支不存在", 404)
-            db.execute(
-                "UPDATE domain_branches SET locked=? WHERE id=?", (int(bool(locked)), branch_id)
-            )
+            db.execute(f"UPDATE domain_branches SET {assignment} WHERE id=?", (*params, branch_id))
             row = db.execute("SELECT * FROM domain_branches WHERE id=?", (branch_id,)).fetchone()
-        return dict(row) | {"locked": bool(row["locked"])}
+        return self._branch(row)
+
+    def set_lock(self, branch_id: str, *, locked: bool) -> dict[str, Any]:
+        return self._update(branch_id, "locked=?", (int(bool(locked)),))
+
+    def set_keywords(self, branch_id: str, keywords: list[str]) -> dict[str, Any]:
+        return self._update(branch_id, "keywords=?", (json.dumps(keywords, ensure_ascii=False),))
 
     def attach_baseline(self, domain: str, name: str, page_id: str) -> dict[str, Any]:
-        branch = self.create(domain=domain, name=name)
-        with self.workspace.connection(write=True) as db:
-            db.execute(
-                "UPDATE domain_branches SET baseline_page_id=? WHERE id=?",
-                (page_id, branch["id"]),
-            )
-            row = db.execute("SELECT * FROM domain_branches WHERE id=?", (branch["id"],)).fetchone()
-        return dict(row) | {"locked": bool(row["locked"])}
+        return self._update(self.create(domain=domain, name=name)["id"], "baseline_page_id=?", (page_id,))
 
     def delete(self, branch_id: str) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:
@@ -2439,82 +2487,3 @@ class DomainBranchStore:
                 raise WorkspaceError("锁定分支不可删除", 409)
             db.execute("DELETE FROM domain_branches WHERE id=?", (branch_id,))
         return {"deleted": True, "id": branch_id}
-
-
-class WatchTargetStore:
-    """监视目标（特定标准、仓库、作者等），支持紧急标记与 T0 R5。"""
-
-    def __init__(self, workspace: WorkspaceStore):
-        self.workspace = workspace
-
-    def open(self) -> None:
-        with self.workspace.connection(write=True) as db:
-            db.execute(
-                """CREATE TABLE IF NOT EXISTS watch_targets (
-                    id TEXT PRIMARY KEY,
-                    domain TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    target_type TEXT NOT NULL,
-                    url TEXT NOT NULL,
-                    urgent INTEGER NOT NULL DEFAULT 0,
-                    active INTEGER NOT NULL DEFAULT 1,
-                    last_event_at TEXT,
-                    created_at TEXT NOT NULL
-                )"""
-            )
-
-    def list(self) -> list[dict[str, Any]]:
-        with self.workspace.connection() as db:
-            rows = db.execute("SELECT * FROM watch_targets ORDER BY created_at DESC").fetchall()
-        return [
-            dict(r) | {"urgent": bool(r["urgent"]), "active": bool(r["active"])}
-            for r in rows
-        ]
-
-    def create(
-        self,
-        *,
-        domain: str,
-        title: str,
-        target_type: str = "spec",
-        url: str = "",
-        urgent: bool = False,
-    ) -> dict[str, Any]:
-        domain, title = domain.strip(), title.strip()
-        if not domain or not title:
-            raise WorkspaceError("监视目标标题与领域不能为空", 422)
-        if target_type not in ("spec", "repo", "author", "journal", "product"):
-            raise WorkspaceError("监视目标类型无效", 422)
-        clean_url = public_url(url) if url.strip() else ""
-        watch_id = _id()
-        ts = _now()
-        with self.workspace.connection(write=True) as db:
-            db.execute(
-                "INSERT INTO watch_targets VALUES (?,?,?,?,?,?,1,NULL,?)",
-                (watch_id, domain, title, target_type, clean_url, int(bool(urgent)), ts),
-            )
-        return {
-            "id": watch_id,
-            "domain": domain,
-            "title": title,
-            "target_type": target_type,
-            "url": clean_url,
-            "urgent": bool(urgent),
-            "active": True,
-            "last_event_at": None,
-            "created_at": ts,
-        }
-
-    def toggle(self, watch_id: str, *, active: bool | None = None, urgent: bool | None = None) -> dict[str, Any]:
-        with self.workspace.connection(write=True) as db:
-            row = db.execute("SELECT * FROM watch_targets WHERE id=?", (watch_id,)).fetchone()
-            if row is None:
-                raise WorkspaceError("监视目标不存在", 404)
-            new_active = int(bool(active)) if active is not None else row["active"]
-            new_urgent = int(bool(urgent)) if urgent is not None else row["urgent"]
-            db.execute(
-                "UPDATE watch_targets SET active=?, urgent=? WHERE id=?",
-                (new_active, new_urgent, watch_id),
-            )
-            row = db.execute("SELECT * FROM watch_targets WHERE id=?", (watch_id,)).fetchone()
-        return dict(row) | {"urgent": bool(row["urgent"]), "active": bool(row["active"])}

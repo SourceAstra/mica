@@ -13,7 +13,8 @@ if str(_BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(_BACKEND_ROOT))
 
 from tests.test_v5_1_taste_sleep_loop import _make_env, _seed_candidate, _seed_cluster
-from mica.knowledge import web_capture
+from mica.ingest.doc_extract import _collect_pdf_pages
+from mica.knowledge import reading_sources as rs_mod, web_capture
 from mica.knowledge.reading_reports import ReadingSource
 from mica.knowledge.reading_sources import ExternalReadingBound
 from mica.knowledge.workspace import WorkspaceError
@@ -151,6 +152,44 @@ def test_keep_pdf_candidate_keeps_the_pdf_original(tmp_path: Path, monkeypatch: 
     with env.workspace.connection() as db:
         row = db.execute("SELECT item_id FROM paper_downloads WHERE candidate_id=?", (cid,)).fetchone()
         assert row["item_id"] == item["id"]  # 与论文卡「收藏智库」得到同一个条目
+
+
+def test_item_with_pdf_link_reads_as_paper_and_fetches_original(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """智库条目挂着 PDF 链接却只存了摘要快照：按论文对待，取原文＝下载 PDF 挂到条目，不走网页抓取。"""
+    from starlette.testclient import TestClient
+
+    from mica.main import create_app
+
+    url, pdf = "https://example.org/talks/srv6-mrc.pdf", b"%PDF-1.4\n%%EOF"
+    monkeypatch.setattr(rs_mod, "download_arxiv_pdf_bytes", lambda u, _t="": (pdf, "original.pdf"))
+    monkeypatch.setattr(rs_mod, "extract_pdf_structured", lambda _b: _collect_pdf_pages([_FULL], 2 ** 21, "test"))
+    captured: list[str] = []
+    monkeypatch.setattr(web_capture, "capture", lambda u, **_kw: captured.append(u) or _page())
+    monkeypatch.setenv("MICA_DATA_DIR", str(tmp_path))
+    with TestClient(create_app(), base_url="http://127.0.0.1", client=("127.0.0.1", 50000), headers={"Origin": "http://127.0.0.1"}) as client:
+        client.app.state.profiles.current = lambda: {"id": "test", "name": "Test"}  # 过全局引导门
+        item = client.app.state.workspace.import_item(
+            filename="deep-intel-x.txt", title=_TITLE, domain="AI算力", media_type="text/plain",
+            data=b"stub", text="stub", origin="signal_snapshot", origin_url=url, visibility="public_source",
+        )
+        base = f"/api/v1/reader/item/{item['id']}"
+        att = client.get(f"{base}/workspace").json()["attachment"]
+        assert att["kind"] == "pdf" and not att["downloaded"] and not att["pdf_url"]  # 提示下载原件，而非取回网页
+        assert client.post(f"{base}/prepare", json={"mode": "full", "strict": True}).status_code == 200
+        att = client.get(f"{base}/workspace").json()["attachment"]
+        assert att["downloaded"] and client.get(att["pdf_url"]).content == pdf and captured == []
+
+        # 网页快照原件＋看起来像 PDF 的链接（如 arXiv 摘要页）：维持网页判定，不变成「待下载论文」
+        web_url = "https://arxiv.org/abs/2401.12345"
+        web = client.app.state.workspace.import_item(
+            filename="abs.html", title=_TITLE, domain="AI算力", media_type="text/html", data=_SNAPSHOT.encode(), text=_FULL,
+            origin="external_readonly", origin_url=web_url, visibility="public_source",
+        )
+        client.app.state.reading_sources._attach_full_text(
+            web, web_url, _FULL, client.app.state.workspace.write_object(_SNAPSHOT.encode()), force=True
+        )
+        att = client.get(f"/api/v1/reader/item/{web['id']}/workspace").json()["attachment"]
+        assert att["kind"] is None and att["html_url"]
 
 
 def test_open_visible_wires_the_registration_callback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

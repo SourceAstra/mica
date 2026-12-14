@@ -168,7 +168,7 @@ def recommend_sources_for_profile(
         return parsed
 
     res = settings.invoke_pool_model(
-        app="collection",
+        app="sleep",
         model_uid=model_uid,
         strict_model=bool(model_uid),
         system=system,

@@ -1,0 +1,85 @@
+# Mica 运行参数默认值。本地调节：<数据目录>/runtime.toml 只写要改的键，按 mtime_ns 热生效。
+# 界面上可改的设置不在此处（存 SQLite）。语法错误或越界的值：记告警并回退默认值，不阻断启动。
+
+[schedule]                                # 定时档位
+slot_max_age_hours = 24                   # 档位生效到下一档到来为止，最长 N 小时，更早的不补
+
+[collection]                              # 采集吞吐、防洪与网络容错
+round_limit = 12                          # 每拍推进的到期来源数（原 2）
+manual_round_limit = 100                  # 「立即采集」一次处理的来源上限（原每轮来源数乘 4）
+concurrency = 4                           # 全局同时抓取租约上限（定时/手动/补搜共享，原 2）
+entries_per_source_run = 15               # 单源每次收录上限（原 100）
+initial_entries_per_source = 5            # 首次试采单源条数（原沿用收录上限）
+arxiv_results = 15                        # arXiv 默认返回条数，链接自带数量时以链接为准
+http_timeout_seconds = 20                 # 公开 HTTP 单次超时
+http_total_timeout_seconds = 55           # 含重定向与网页回退的总时限
+max_redirects = 3                         # HTTP 最大重定向次数
+max_feed_bytes = 5242880                  # 单次 Feed 响应体积上限（原 2 MB）
+collection_lease_seconds = 60             # 单源采集租约
+source_backoff_hours = 1                  # 来源失败指数退避起点
+source_backoff_max_hours = 720            # 来源失败指数退避上限（30 天）
+candidate_retention_limit = 2000          # 单源历史候选保留条数
+
+[screening]                               # AI 初筛与缺摘要补抓
+round_limit = 80                          # 每轮预处理条数
+excerpt_limit = 15                        # 每轮补抓缺摘要正文的条数（原 4，0 为关闭）
+excerpt_attempts = 6                      # 单条补摘最大重试次数
+excerpt_timeout_seconds = 25              # 补摘单次外网超时
+excerpt_backoff_minutes = 5               # 补摘失败退避起点
+excerpt_backoff_max_minutes = 1440        # 补摘失败退避上限（24 小时）
+dedup_days = 14                           # 标题相似度去重的回看天数
+dedup_reference_limit = 160               # 标题去重比对的参考历史条数
+
+[jobs]                                    # 后台作业重试与续跑
+attempts = 12                             # 单作业最大重试次数
+backoff_minutes = 1                       # 作业失败退避起点
+backoff_max_minutes = 60                  # 作业失败退避上限
+continuation_minutes = 1                  # 分轮续跑的调度间隔
+
+[budget]
+daily_requests_cap = 500                  # 每日模型请求次数兜底（原 100，仅读 TOML）；费用上限在界面上设
+
+[sleep]                                   # 睡梦数值参数；开关类授权存 SQLite
+max_calls_per_night = 4                   # 每晚模型调用封顶
+max_item_attempts = 5                     # 单条复盘项最大重试次数
+tuning_window_days = 7                    # 调优观察窗口，7 或 14 天
+tuning_cooldown_days = 14                 # 同一建议被拒或执行后的冷却天数
+
+[workers]                                 # 后台轮询与批次
+question_batch_size = 6                   # 问题追踪每批刷新数量（原 4）
+scheduler_interval_seconds = 60           # 调度器轮询粒度，也是开机与唤醒后的首拍延迟
+material_batch_size = 256                 # 本机资料单批整理条数
+delivery_background_batch_size = 5        # 后台推送单批条数
+delivery_manual_batch_size = 10           # 手动推送单批条数
+webhook_timeout_seconds = 8               # 外发 Webhook 超时
+smtp_timeout_seconds = 10                 # 外发 SMTP 超时
+
+[briefing]                                # 每日简报重排、合成与回溯窗口
+head_candidate_limit = 48                 # 头条重排候选池
+head_limit = 6                            # 常规头条数，另保留 1 个跨界探索槽
+synthesis_candidate_limit = 5             # 送入模型做跨源合成的候选数
+idea_limit = 2                            # 跨信号研判切入点数
+window_hours = 72                         # 简报优先新鲜窗口
+fallback_days = 14                        # 当期无精选时的历史回溯天数
+feedback_days = 60                        # 信源健康与反馈统计的回看天数
+candidate_limit = 200                     # 新鲜窗口内参与排序的候选上限
+fallback_candidate_limit = 120            # 回溯窗口内参与排序的候选上限
+knowledge_page_limit = 80                 # 参与智库冲突比对的知识页数
+
+[channels]                                # IM 伴读与投喂
+report_part_chars = 3000                  # 精读长消息的单条分段字数
+report_body_cap = 20000                   # 卡片正文总长度防爆上限
+reading_wait_seconds = 240                # 等待精读生成的最长时间（原 180）
+reading_poll_seconds = 3                  # 等待期间的轮询间隔
+peer_slot_keep = 20                       # 每个会话保留的编号槽位数
+min_article_chars = 120                   # 投喂正文视为有效文章的最小字符数
+feishu_max_pdf_bytes = 31457280           # 飞书附件 PDF 体积上限（30 MB）
+
+[reading]
+report_lease_seconds = 900                # 精读生成防重租约
+
+[writing]
+max_writing_tokens = 40000                # 创作台单次写作总输入预算（原 20000）
+
+[browser]
+headless_idle_seconds = 900               # 无头浏览器闲置退出时长

@@ -45,10 +45,9 @@ import {
   TEXT_SCALE_DEFAULT,
   TEXT_SCALE_PRESETS,
 } from "./textScale";
-import { settingsTabs } from "./routes";
+import { dataSettingsTabs, preferenceSettingsTabs, settingsTabs } from "./routes";
 import { SettingsNavigation } from "./SettingsLayout";
-import { WorkerSettings } from "./WorkerSettings";
-import type { DiscoverySettingsTab, ModelSettingsTab, SettingsSubtab, SettingsTab } from "./routes";
+import type { DataSettingsTab, DiscoverySettingsTab, ModelSettingsTab, PreferenceSettingsTab, SettingsSubtab, SettingsTab } from "./routes";
 import type { DiscoveryOverview, DiscoveryQuerySuggestion } from "./types";
 import { Empty, StatusPill, Tabs, WorkspacePageHeader } from "./ui";
 import "./pages.css";
@@ -58,11 +57,6 @@ const studioTabs = [
   { id: "ppt", label: "演讲 PPT" },
   { id: "wechat", label: "微信公众号" },
   { id: "profile", label: "创作画像" },
-] as const;
-
-const storageTabs = [
-  { id: "cleanup", label: "清理" },
-  { id: "backups", label: "备份" },
 ] as const;
 
 const deliveryTabs = [
@@ -174,6 +168,8 @@ export function SettingsView({
   tab,
   discoveryTab,
   modelTab,
+  preferenceTab,
+  dataTab,
   modelApp,
   sourceId,
   settingsVersion,
@@ -188,6 +184,8 @@ export function SettingsView({
   tab: SettingsTab;
   discoveryTab: DiscoverySettingsTab;
   modelTab: ModelSettingsTab;
+  preferenceTab: PreferenceSettingsTab;
+  dataTab: DataSettingsTab;
   modelApp?: string;
   sourceId?: string;
   settingsVersion: number;
@@ -201,7 +199,6 @@ export function SettingsView({
 }) {
   const [studioTab, setStudioTab] = useState<(typeof studioTabs)[number]["id"]>("ppt");
   const [promptsTab, setPromptsTab] = useState<DomainPolicySection>("keywords");
-  const [storageTab, setStorageTab] = useState<(typeof storageTabs)[number]["id"]>("cleanup");
   const [deliveryTab, setDeliveryTab] = useState<(typeof deliveryTabs)[number]["id"]>("im");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -314,17 +311,17 @@ export function SettingsView({
   };
 
   useEffect(() => {
-    if (tab !== "prompts" && tab !== "models" && tab !== "discovery" && tab !== "language" && tab !== "workers" && !loadedOtherTabs) {
+    if (tab !== "models" && tab !== "discovery" && tab !== "routes" && !loadedOtherTabs) {
       setLoadedOtherTabs(true);
       loadAll();
     }
   }, [tab, loadedOtherTabs]);
 
-  // 进入「创作台 → 演讲 PPT」时检测 NotebookLM 连接（独立请求，不阻塞其他设置加载）
+  // 进入「偏好与创作 → 创作台 → 演讲 PPT」时检测 NotebookLM 连接（独立请求，不阻塞其他设置加载）
   useEffect(() => {
-    if (tab === "studio" && studioTab === "ppt" && nbConn === null && !nbChecking) checkNotebookLM();
+    if (tab === "preferences" && preferenceTab === "studio" && studioTab === "ppt" && nbConn === null && !nbChecking) checkNotebookLM();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, studioTab]);
+  }, [tab, preferenceTab, studioTab]);
 
   const selectTab = (section: SettingsTab, subtab?: SettingsSubtab, app?: string) => {
     setError("");
@@ -382,12 +379,12 @@ export function SettingsView({
       <div className="settings-layout">
       <SettingsNavigation active={tab} onChange={selectTab} />
       <div className="settings-content">
-      {tab !== "discovery" && tab !== "models" && error && (
+      {tab !== "discovery" && tab !== "models" && tab !== "routes" && error && (
         <div className="workspace-error" role="alert">
           {error}
         </div>
       )}
-      {tab !== "discovery" && tab !== "models" && notice && (
+      {tab !== "discovery" && tab !== "models" && tab !== "routes" && notice && (
         <p className="workspace-banner" role="status">
           {notice}
         </p>
@@ -401,24 +398,64 @@ export function SettingsView({
           onTabChange={(value) => selectTab("discovery", value)}
           domains={domains}
           onChanged={onChanged}
-          openModels={(app) => selectTab("models", "routes", app)}
           openPrompts={() => {
             setPromptsTab("collect");
-            selectTab("prompts");
+            selectTab("preferences", "prompts");
           }}
           openProfile={openProfile}
           openTaste={openTaste}
         />
-      {tab === "studio" && (
+      {tab === "preferences" && (
         <div className="workspace-stack">
           <Tabs
+            id="preferences-settings"
             className="workspace-tabs-line settings-section-tabs"
-            active={studioTab}
-            items={studioTabs}
-            onChange={setStudioTab}
-            label="创作台设置分区"
+            active={preferenceTab}
+            items={preferenceSettingsTabs}
+            onChange={(value) => selectTab("preferences", value)}
+            label="偏好与创作分区"
           />
-          {studioTab === "ppt" && (
+          {preferenceTab === "general" && (
+            <div className="workspace-stack">
+              <section className="settings-panel">
+                <div className="settings-head">
+                  <div>
+                    <h2>界面显示 · 文字放大比例</h2>
+                    <p className="workspace-note" style={{ margin: "4px 0 0" }}>
+                      默认 100% 已按新闻资讯阅读尺度优化；点选下方比例即时全局生效，仅保存在本机浏览器。
+                    </p>
+                  </div>
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
+                  {TEXT_SCALE_PRESETS.map((pct) => (
+                    <button
+                      key={pct}
+                      type="button"
+                      className={`v5-chip v5-tabular${textScalePct === pct ? " active" : ""}`}
+                      onClick={() => updateTextScale(pct)}
+                    >
+                      {pct}%{pct === TEXT_SCALE_DEFAULT ? "（默认）" : ""}
+                    </button>
+                  ))}
+                </div>
+              </section>
+              <OutputLanguageSettings
+                onChanged={onChanged}
+                openModels={() => selectTab("models", "pool")}
+              />
+              <TimezoneSettings onChanged={onChanged} />
+            </div>
+          )}
+          {preferenceTab === "studio" && (
+            <div className="workspace-stack">
+              <Tabs
+                className="workspace-tabs-line settings-section-tabs"
+                active={studioTab}
+                items={studioTabs}
+                onChange={setStudioTab}
+                label="创作台设置分区"
+              />
+              {studioTab === "ppt" && (
           <section className="settings-panel workspace-form" aria-label="演讲 PPT（NotebookLM）">
             <div className="workspace-toolbar">
               <div className="workspace-fill">
@@ -791,46 +828,19 @@ export function SettingsView({
             )}
           </section>
           )}
+            </div>
+          )}
         </div>
       )}
 
-      {tab === "language" && (
-        <div className="workspace-stack">
-          <section className="settings-panel">
-            <div className="settings-head">
-              <div>
-                <h2>界面显示 · 文字放大比例</h2>
-                <p className="workspace-note" style={{ margin: "4px 0 0" }}>
-                  默认 100% 已按新闻资讯阅读尺度优化；点选下方比例即时全局生效，仅保存在本机浏览器。
-                </p>
-              </div>
-            </div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
-              {TEXT_SCALE_PRESETS.map((pct) => (
-                <button
-                  key={pct}
-                  type="button"
-                  className={`v5-chip v5-tabular${textScalePct === pct ? " active" : ""}`}
-                  onClick={() => updateTextScale(pct)}
-                >
-                  {pct}%{pct === TEXT_SCALE_DEFAULT ? "（默认）" : ""}
-                </button>
-              ))}
-            </div>
-          </section>
-          <OutputLanguageSettings
-            onChanged={onChanged}
-            openModels={() => selectTab("models", "pool")}
-          />
-          <TimezoneSettings onChanged={onChanged} />
-        </div>
-      )}
-      {tab === "workers" && <WorkerSettings onChanged={onChanged} />}
+      <ModelSettings active={tab === "models"} mode="main" tab={modelTab}
+        onTabChange={(section, app) => selectTab("models", section, app)}
+        onOpenRoutes={(app) => selectTab("routes", undefined, app)} onChanged={onChanged} />
 
-      <ModelSettings active={tab === "models"} tab={modelTab} application={modelApp}
-        onTabChange={(section, app) => selectTab("models", section, app)} onChanged={onChanged} />
+      <ModelSettings active={tab === "routes"} mode="routes" application={modelApp}
+        onTabChange={(_section, app) => selectTab("routes", undefined, app)} onChanged={onChanged} />
 
-      <DomainPolicySettings active={tab === "prompts"} domains={profileDomains} section={promptsTab}
+      <DomainPolicySettings active={tab === "preferences" && preferenceTab === "prompts"} domains={profileDomains} section={promptsTab}
         onSectionChange={setPromptsTab} onChanged={onChanged} />
 
       {tab === "delivery" && (
@@ -944,22 +954,23 @@ export function SettingsView({
         </div>
       )}
 
-      {tab === "about" && <AboutSettings />}
-      {tab === "storage" && (
+      {tab === "data" && (
         <div className="workspace-stack">
           <Tabs
+            id="data-settings"
             className="workspace-tabs-line settings-section-tabs"
-            active={storageTab}
-            items={storageTabs}
-            onChange={setStorageTab}
-            label="存储与备份分区"
+            active={dataTab}
+            items={dataSettingsTabs}
+            onChange={(value) => selectTab("data", value)}
+            label="数据与关于分区"
           />
-          {storageTab === "cleanup" && (
+          {dataTab === "about" && <AboutSettings />}
+          {dataTab === "cleanup" && (
             <section className="settings-panel workspace-form" aria-label="清理">
               <CleanupPanel onDone={() => loadAll()} onNotice={(t) => setNotice(t)} onError={(t) => setError(t)} />
             </section>
           )}
-          {storageTab === "backups" && (<>
+          {dataTab === "backups" && (<>
           {storage && (
             <div className="workspace-probecard">
               <strong>

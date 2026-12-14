@@ -30,6 +30,7 @@ from mica.api.sources import (
     keep_deep_intel as api_keep_deep_intel,
 )
 from mica.api.studio import _record_cited_pages_usage, output_chat as api_output_chat
+from mica.config import runtime_config
 from mica.knowledge.briefing import BriefingService
 from mica.knowledge.deep_intel import DeepIntelService
 from mica.knowledge.discovery import DiscoveryService
@@ -2189,10 +2190,8 @@ def test_sleep_configurable_budget_batching_and_failover(tmp_path: Path) -> None
         app_cfg = json.loads(app_row[0]) if app_row else {}
         app_cfg.setdefault("sleep", {}).update(max_input_tokens=1050, max_output_tokens=1200, timeout_seconds=45)
         db.execute("INSERT OR REPLACE INTO workspace_settings VALUES ('app_configs',?,?,?)", (_json(app_cfg), _id(), _now()))
-        disc_row = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
-        disc_cfg = json.loads(disc_row[0])
-        disc_cfg["sleep"]["max_calls_per_night"] = 1
-        db.execute("UPDATE workspace_settings SET value=? WHERE key='discovery'", (_json(disc_cfg),))
+    (env.workspace.root / "runtime.toml").write_text("[sleep]\nmax_calls_per_night = 1\n", encoding="utf-8")
+    runtime_config.reset_cache()
 
     src = env.sources.add(title="Perf Source", domain="AI算力", url="https://perf.example/rss", adapter="rss")
     start_ts = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="microseconds")
@@ -2215,10 +2214,8 @@ def test_sleep_configurable_budget_batching_and_failover(tmp_path: Path) -> None
     assert len(packed["articles"]) == r1["model_articles"] == 2 * len(packed["scopes"])
 
     # 次日调用次数放宽后，自动从队列补完剩余积压且不重算首日已复盘条目
-    with env.workspace.connection(write=True) as db:
-        disc_cfg = json.loads(db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()[0])
-        disc_cfg["sleep"]["max_calls_per_night"] = 6
-        db.execute("UPDATE workspace_settings SET value=? WHERE key='discovery'", (_json(disc_cfg),))
+    (env.workspace.root / "runtime.toml").write_text("[sleep]\nmax_calls_per_night = 6\n", encoding="utf-8")
+    runtime_config.reset_cache()
     env.sleep_review.run(day=day2, start=start_ts, cutoff=cutoff, use_model=True)
     with env.workspace.connection() as db:
         r2 = json.loads(db.execute("SELECT result_json FROM sleep_review_runs WHERE day=?", (day2,)).fetchone()[0])

@@ -10,14 +10,50 @@ const phaseLabels: Record<DiscoveryScreeningProgress["phase"], string> = {
   finalizing: "正在整理本轮结果",
 };
 
-export function ScreeningStatus({ status, submitting, unavailable, submissionNote, stop }: {
+export function ScreeningStatus({ status, submitting, submittingPhase = null, unavailable, submissionNote, stop }: {
   status: DiscoveryScreeningStatus | null;
   submitting: boolean;
+  submittingPhase?: "collecting" | "screening" | null;
   unavailable: boolean;
   submissionNote: string;
   stop: () => Promise<void>;
 }) {
   if (!status && !submitting && !unavailable && !submissionNote) return null;
+  const col = status?.collection;
+  if (col?.running || submittingPhase === "collecting") {
+    const active = Boolean(col?.running);
+    const pct = active ? Math.min(100, Math.round(((col?.completed ?? 0) / Math.max(1, col?.total ?? 0)) * 100)) : 0;
+    const ColIcon = active && col?.cancelled ? Square : Activity;
+    return (
+      <section className="screening-status" aria-label="采集与萃取任务状态">
+        <div className="screening-status-line" role="status">
+          <strong className="screening-status-label">
+            <ColIcon size={15} aria-hidden="true" /> 采集与萃取 · {!active ? "正在提交请求" : col?.cancelled ? "正在停止采集" : "正在采集信源"}
+          </strong>
+          {col && active && (
+            <span className="screening-status-counts v5-tabular">
+              <span>已完成 <b>{col.completed}</b>/{col.total} 源</span>
+              <span>新增 <b>{col.imported_count}</b></span>
+              {col.failed_sources > 0 && <span>失败 <b>{col.failed_sources}</b></span>}
+            </span>
+          )}
+          {col && active && (
+            <time dateTime={col.started_at} className="screening-status-time v5-tabular">
+              开始 {discoveryDate(col.started_at, status?.timezone)}
+            </time>
+          )}
+        </div>
+        {active && (
+          <div className="screening-visual" aria-label="信源采集进度">
+            <div className="screening-bar" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+              <span className="screening-bar-pass" style={{ width: `${pct}%` }} />
+            </div>
+          </div>
+        )}
+        <p className="screening-status-detail">采完将自动衔接 AI 筛选与提炼，可随时点击上方按钮停止。</p>
+      </section>
+    );
+  }
   const job = status?.screening;
   const result = job?.result;
   const progress = result?.progress;

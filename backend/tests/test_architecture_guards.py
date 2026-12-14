@@ -300,7 +300,7 @@ def test_mark_item_verified_syncs_search_index(tmp_path: Path) -> None:
         media_type="text/plain",
         data=b"Optical interconnect reaches 448G per lane.",
         text="Optical interconnect reaches 448G per lane.",
-        origin="feed_metadata",
+        origin="external_readonly",
         visibility="public_source",
     )
     item_id = item["id"]

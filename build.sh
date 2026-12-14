@@ -1130,6 +1130,7 @@ build_native() {
         --paths "$BACKEND_DIR" \
         --add-data "${FRONTEND_DIST}${sep}frontend/build" \
         --add-data "${BACKEND_DIR}/mica/packs/catalog.d${sep}mica/packs/catalog.d" \
+        --add-data "${BACKEND_DIR}/mica/config/defaults.toml${sep}mica/config" \
         --add-data "${BACKEND_DIR}/mica/skills/builtin${sep}mica/skills/builtin" \
         --collect-data tzdata \
         --hidden-import uvicorn.logging \

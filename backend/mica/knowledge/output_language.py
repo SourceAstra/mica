@@ -39,14 +39,14 @@ def instruction(language):
 
 # 本地证据回答的固定连接语不是引文，按策略本地渲染，不为此外发资料。
 QA = {
-    'zh-CN': ('基于本地已核验知识库命中 {count} 条有效依据：', '适用条件', '引文（第 {start}–{end} 行）', '当前已发布知识库中没有足以回答该问题的有效原文证据（unknown）。'),
-    'zh-TW': ('本機已核驗知識庫命中 {count} 條有效依據：', '適用條件', '引文（第 {start}–{end} 行）', '目前已發布知識庫沒有足以回答此問題的有效原文證據（unknown）。'),
-    'en': ('Found {count} verified local sources:', 'Conditions', 'Quote (lines {start}–{end})', 'The published local knowledge base has insufficient verified evidence to answer this question (unknown).'),
-    'ja': ('検証済みのローカル根拠が {count} 件見つかりました：', '適用条件', '引用（{start}–{end} 行）', '公開済みのローカル知識には、この質問に答える十分な検証済み根拠がありません（unknown）。'),
-    'ko': ('검증된 로컬 근거 {count}개를 찾았습니다:', '적용 조건', '인용 ({start}–{end}행)', '게시된 로컬 지식에 이 질문에 답할 충분한 검증 근거가 없습니다 (unknown).'),
-    'fr': ('{count} sources locales vérifiées trouvées :', 'Conditions', 'Citation (lignes {start}–{end})', 'La base locale publiée ne contient pas de preuves vérifiées suffisantes pour répondre (unknown).'),
-    'de': ('{count} geprüfte lokale Quellen gefunden:', 'Bedingungen', 'Zitat (Zeilen {start}–{end})', 'Die veröffentlichte lokale Wissensbasis enthält keine ausreichenden geprüften Belege für eine Antwort (unknown).'),
-    'es': ('Se encontraron {count} fuentes locales verificadas:', 'Condiciones', 'Cita (líneas {start}–{end})', 'La base local publicada no contiene pruebas verificadas suficientes para responder (unknown).'),
+    'zh-CN': ('在本地资料中找到 {count} 处相关内容。', '适用条件', '引文（第 {start}–{end} 行）', '当前已发布知识库中没有足以回答该问题的有效原文证据（unknown）。'),
+    'zh-TW': ('在本機資料中找到 {count} 處相關內容。', '適用條件', '引文（第 {start}–{end} 行）', '目前已發布知識庫沒有足以回答此問題的有效原文證據（unknown）。'),
+    'en': ('Found {count} relevant local passages.', 'Conditions', 'Quote (lines {start}–{end})', 'The published local knowledge base has insufficient verified evidence to answer this question (unknown).'),
+    'ja': ('ローカル資料に関連箇所が {count} 件見つかりました。', '適用条件', '引用（{start}–{end} 行）', '公開済みのローカル知識には、この質問に答える十分な検証済み根拠がありません（unknown）。'),
+    'ko': ('로컬 자료에서 관련 구절 {count}개를 찾았습니다.', '적용 조건', '인용 ({start}–{end}행)', '게시된 로컬 지식에 이 질문에 답할 충분한 검증 근거가 없습니다 (unknown).'),
+    'fr': ('{count} passages pertinents trouvés dans les documents locaux.', 'Conditions', 'Citation (lignes {start}–{end})', 'La base locale publiée ne contient pas de preuves vérifiées suffisantes pour répondre (unknown).'),
+    'de': ('{count} relevante Textstellen in lokalen Dokumenten gefunden.', 'Bedingungen', 'Zitat (Zeilen {start}–{end})', 'Die veröffentlichte lokale Wissensbasis enthält keine ausreichenden geprüften Belege für eine Antwort (unknown).'),
+    'es': ('Se encontraron {count} pasajes relevantes en los documentos locales.', 'Condiciones', 'Cita (líneas {start}–{end})', 'La base local publicada no contiene pruebas verificadas suficientes para responder (unknown).'),
 }
 
 IDEA = {

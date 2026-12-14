@@ -6,19 +6,25 @@ import json
 import logging
 import re
 from sqlite3 import Connection
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Sequence
+from urllib.parse import quote
 
+from mica.ingest.doc_extract import extract_pdf_structured
+from mica.search.primitives import jaccard, title_tokens
 
-from .domain_policy import policy_for
 from .cancellation import check_cancelled
+from .discovery_papers import download_arxiv_pdf_bytes, has_pdf_attachment
+from .domain_policy import policy_for
+from .search_providers import SearchProviders, source_search_enabled
 from .source_recommendations import parse_model_object
 from .sources import ArxivAdapter, fetch_pubmed_eutils, public_url
+from .usage import canonical_signal_url
 from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
 LOGGER = logging.getLogger(__name__)
 _FindingActionHook = Callable[[Connection, dict[str, Any]], None]
 
-_TECH_TOKEN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9.+_-]{1,28}|[\u4e00-\u9fff]{2,8}")
+_TECH_TOKEN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9.+_-]{1,28}|[\u4e00-\u9fff]{2,}")
 _STOP_WORDS = frozenset({
     "的", "与", "和", "及", "在", "中", "基于", "面向", "如何", "什么", "为什么",
     "分析", "研究", "对比", "评估", "探讨", "实现", "原理", "技术", "方案", "文档",
@@ -26,6 +32,7 @@ _STOP_WORDS = frozenset({
 })
 _IMPACTS = ("new_evidence", "gap_fill", "data_update", "counter_evidence")
 _EVIDENCE_LEVELS = ("primary", "secondary")
+MAX_EXTRA_KEYWORDS = 4  # 每个补充关键字各多一次联网检索，封顶控制单次深挖的检索次数
 _BIOMED_HINTS = re.compile(
     r"医|临床|病|药|肿瘤|基因|免疫|细胞|指南|外科|内科|护理|病理|影像|"
     r"(?<![a-z0-9])(?:clinical|medical|medicine|oncology|cardio|neuro|trial|pubmed|therapy|patient|diagnosis|nsclc|egfr|biomed|mri)(?![a-z0-9])",
@@ -55,36 +62,101 @@ def _resolve_academic_engines(engine_pref: str, domain: str, title: str) -> set[
         return {"pubmed", "arxiv"}
     if is_med:
         return {"pubmed"}
-    return {"arxiv"}
+    if is_stem:
+        return {"arxiv"}
+    return set()
 
 
-def _build_public_queries(title: str, domain: str, gaps_text: str) -> tuple[str, str]:
-    """仅抽取脱敏后的公开技术检索词，严格遵守 P01 隐私边界（不泄露任何私有正文）。"""
-    raw = f"{title} {gaps_text} {domain}"
+def _extract_terms(text: str) -> tuple[list[str], list[str]]:
     ascii_terms: list[str] = []
     zh_terms: list[str] = []
     seen: set[str] = set()
-    for tok in _TECH_TOKEN.findall(raw):
+    for tok in _TECH_TOKEN.findall(text):
         low = tok.casefold()
         if low in _STOP_WORDS or low in seen or len(low) < 2:
             continue
         seen.add(low)
-        if tok.isascii():
-            ascii_terms.append(tok)
-        else:
-            zh_terms.append(tok)
-    if ascii_terms:
-        q_search = " ".join((ascii_terms[:6] + zh_terms[:2]))[:150]
-        q_arxiv = " AND ".join(f'all:"{t}"' for t in ascii_terms[:3])
-        arxiv_url = (
-            f"https://export.arxiv.org/api/query?search_query={q_arxiv}&sortBy=submittedDate&sortOrder=descending&max_results=8"
-            if q_arxiv
-            else ""
-        )
+        (ascii_terms if tok.isascii() else zh_terms).append(tok)
+    return ascii_terms, zh_terms
+
+
+def _primary_terms(ascii_terms: list[str], zh_terms: list[str]) -> list[str]:
+    return ascii_terms[:6] + zh_terms[:2]
+
+
+def _format_query_pair(ascii_terms: list[str], zh_terms: list[str], fallback: str) -> tuple[str, str]:
+    if not ascii_terms:
+        return (" ".join(zh_terms[:5])[:150] or fallback[:80]).strip(), ""
+    q_search = " ".join(_primary_terms(ascii_terms, zh_terms))[:150].strip()
+    if len(ascii_terms) == 1:
+        q_arxiv = f'all:"{ascii_terms[0]}"'
     else:
-        q_search = " ".join(zh_terms[:5])[:150] or title[:80]
-        arxiv_url = ""
-    return q_search.strip(), arxiv_url
+        ext = " OR ".join(f'all:"{t}"' for t in ascii_terms[1:4])
+        q_arxiv = f'all:"{ascii_terms[0]}" AND ({ext})'
+    arxiv_url = f"https://export.arxiv.org/api/query?search_query={quote(q_arxiv, safe='')}&sortBy=submittedDate&sortOrder=descending&max_results=8"
+    return q_search, arxiv_url
+
+
+def _build_public_queries(
+    title: str, domain: str, gaps_text: str, extras: Sequence[str] = ()
+) -> list[tuple[str, str]]:
+    """仅抽取脱敏后的公开技术检索词，拆出主线、缺口与各子专题词查询；补充关键字原样各成一条（P01 边界）。"""
+    a1, z1 = _extract_terms(f"{title} {domain}")
+    pairs: list[tuple[str, str]] = []
+    q1 = _format_query_pair(a1, z1, title)
+    if q1[0] or q1[1]:
+        pairs.append(q1)
+    if gaps_text.strip():
+        a2, z2 = _extract_terms(f"{gaps_text} {domain}")
+        primary_set = {t.casefold() for t in _primary_terms(a1, z1)}
+        if any(t.casefold() not in primary_set for t in (a2[:4] + z2[:3])) or not pairs:
+            q2 = _format_query_pair(a2, z2, gaps_text)
+            if (q2[0] or q2[1]) and q2 not in pairs:
+                pairs.append(q2)
+    # 合并查询被首个英文词主导，其后的子专题会被稀释：各补一条网页查询，arXiv 仍只认合并查询
+    lead = z1[0] if z1 else ""
+    pairs += [(f"{term} {lead}".strip(), "") for term in a1[1:5]]
+    # 补充关键字原样各成一条网页检索：排在基线查询之后，不与它们合并、也不挤占它们
+    return pairs[:6] + [(k, "") for k in extras]
+
+
+def branch_base_terms(name: str, domain: str) -> list[str]:
+    """专题名自动得出的深挖关键字，与合并检索取词同一口径。"""
+    return _primary_terms(*_extract_terms(f"{name} {domain}"))
+
+
+def normalize_keywords(raw: Any) -> list[str]:
+    """补充关键字：去空白、大小写不敏感去重；超上限报错而不是悄悄截断。"""
+    out: list[str] = []
+    for item in raw if isinstance(raw, list) else []:
+        text = str(item).strip()
+        if text and text.casefold() not in {k.casefold() for k in out}:
+            out.append(text)
+    if len(out) > MAX_EXTRA_KEYWORDS:
+        raise WorkspaceError(f"补充关键字最多 {MAX_EXTRA_KEYWORDS} 个", 422)
+    return out
+
+
+_DEEP_INTEL_TABLE_SQL = """CREATE TABLE IF NOT EXISTS deep_intel_findings (
+    id TEXT PRIMARY KEY,
+    target_type TEXT NOT NULL CHECK (target_type IN ('branch', 'output', 'question')),
+    target_id TEXT NOT NULL,
+    target_title TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL,
+    source TEXT NOT NULL,
+    published_at TEXT,
+    impact TEXT NOT NULL CHECK (impact IN ('new_evidence', 'gap_fill', 'data_update', 'counter_evidence')),
+    evidence_level TEXT NOT NULL DEFAULT 'primary',
+    key_params TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL,
+    why_relevant TEXT NOT NULL,
+    suggested_action TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'kept', 'dismissed')),
+    kept_item_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+)"""
 
 
 class DeepIntelService:
@@ -102,37 +174,109 @@ class DeepIntelService:
 
     def open(self) -> None:
         with self.workspace.connection(write=True) as db:
-            db.execute(
-                """CREATE TABLE IF NOT EXISTS deep_intel_findings (
-                    id TEXT PRIMARY KEY,
-                    target_type TEXT NOT NULL CHECK (target_type IN ('branch', 'output')),
-                    target_id TEXT NOT NULL,
-                    target_title TEXT NOT NULL,
-                    domain TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    url TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    published_at TEXT,
-                    impact TEXT NOT NULL CHECK (impact IN ('new_evidence', 'gap_fill', 'data_update', 'counter_evidence')),
-                    evidence_level TEXT NOT NULL DEFAULT 'primary',
-                    key_params TEXT NOT NULL DEFAULT '',
-                    summary TEXT NOT NULL,
-                    why_relevant TEXT NOT NULL,
-                    suggested_action TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'kept', 'dismissed')),
-                    created_at TEXT NOT NULL
-                )"""
-            )
+            existing = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='deep_intel_findings'"
+            ).fetchone()
+            if existing is None:
+                db.execute(_DEEP_INTEL_TABLE_SQL)
+            elif "'question'" not in existing["sql"] or "kept_item_id" not in existing["sql"]:
+                db.execute("ALTER TABLE deep_intel_findings RENAME TO _deep_intel_findings_old")
+                db.execute(_DEEP_INTEL_TABLE_SQL)
+                db.execute(
+                    """INSERT INTO deep_intel_findings
+                       (id,target_type,target_id,target_title,domain,title,url,source,published_at,
+                        impact,evidence_level,key_params,summary,why_relevant,suggested_action,status,kept_item_id,created_at)
+                       SELECT id,target_type,target_id,target_title,domain,title,url,source,published_at,
+                              impact,evidence_level,key_params,summary,why_relevant,suggested_action,status,'',created_at
+                       FROM _deep_intel_findings_old"""
+                )
+                db.execute("DROP TABLE _deep_intel_findings_old")
             db.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS deep_intel_dedup ON deep_intel_findings(target_type, target_id, url)"
             )
 
+    def _web_search_available(self) -> bool:
+        if not hasattr(self.settings, "workspace"):
+            return True
+        try:
+            sp = SearchProviders(self.settings)
+            cfg, _ = sp.raw()
+        except Exception:
+            return False
+        if not source_search_enabled(cfg):
+            return False
+        provider = cfg.get("provider", "tavily")
+        if provider == "tavily":
+            return int(self.settings.get_tavily_pool_status().get("available_keys") or 0) > 0
+        if provider == "brave":
+            return bool(sp.key("brave", cfg["providers"]["brave"]))
+        if provider == "searxng":
+            return bool((cfg["providers"]["searxng"].get("endpoint") or "").strip())
+        return False
+
+    @staticmethod
+    def _load_known_baseline(
+        db: Connection, *, domain: str, baseline_page_id: str | None, query_hint: str
+    ) -> str:
+        """精确抽取专题基线页与当前修订关键断言（上限 800 字，0 额外模型调用）。"""
+        has_pages = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_pages'"
+        ).fetchone()
+        if not has_pages:
+            return ""
+        if baseline_page_id:
+            p_row = db.execute(
+                """SELECT p.id, p.revision_id, r.metadata
+                   FROM knowledge_pages p JOIN knowledge_revisions r ON r.revision_id=p.revision_id
+                   WHERE p.id=? AND p.status='active'""",
+                (baseline_page_id,),
+            ).fetchone()
+            if p_row:
+                meta = json.loads(p_row["metadata"])
+                lines = [
+                    f"基线页：{str(meta.get('title') or '')[:120]}",
+                    f"摘要：{str(meta.get('excerpt') or '')[:240]}",
+                ]
+                has_claims = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_claims'"
+                ).fetchone()
+                if has_claims:
+                    claims = db.execute(
+                        """SELECT assertion, qualifiers FROM knowledge_claims
+                           WHERE page_id=? AND revision_id=? AND is_key=1 AND status='active'
+                           LIMIT 4""",
+                        (p_row["id"], p_row["revision_id"]),
+                    ).fetchall()
+                    for c in claims:
+                        qual = f"（{c['qualifiers']}）" if c["qualifiers"] else ""
+                        lines.append(f"- {c['assertion']}{qual}")
+                return "\n".join(lines)[:800]
+
+        q_toks = title_tokens(query_hint)
+        scored: list[tuple[float, str, str]] = []
+        rows = db.execute(
+            """SELECT r.metadata FROM knowledge_pages p
+               JOIN knowledge_revisions r ON r.revision_id=p.revision_id
+               WHERE p.domain=? AND p.status='active' ORDER BY r.seq DESC LIMIT 40""",
+            (domain,),
+        ).fetchall()
+        for r in rows:
+            meta = json.loads(r["metadata"])
+            title = str(meta.get("title") or "").strip()
+            excerpt = str(meta.get("excerpt") or "").strip()
+            if not (title or excerpt):
+                continue
+            sim = jaccard(q_toks, title_tokens(f"{title} {excerpt}")) if q_toks else 0.0
+            scored.append((sim, title, excerpt))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return "\n".join(f"- {t[:100]}：{ex[:200]}" for _, t, ex in scored[:2])[:800]
+
     def _target_context(
-        self, target_type: Literal["branch", "output"], target_id: str, extra_gaps: str
+        self, target_type: Literal["branch", "output", "question"], target_id: str
     ) -> dict[str, Any]:
         with self.workspace.connection() as db:
             existing_urls = {
-                r["url"]
+                canonical_signal_url(r["url"]) or r["url"]
                 for r in db.execute(
                     "SELECT url FROM deep_intel_findings WHERE target_type=? AND target_id=?",
                     (target_type, target_id),
@@ -142,13 +286,32 @@ class DeepIntelService:
                 row = db.execute("SELECT * FROM domain_branches WHERE id=?", (target_id,)).fetchone()
                 if row is None:
                     raise WorkspaceError("专题分支不存在", 404)
-                q_rows = db.execute(
-                    """SELECT question_text FROM knowledge_questions
-                       WHERE domain=? AND demand_state IN ('active','open')
-                       ORDER BY updated_at DESC LIMIT 4""",
-                    (row["domain"],),
-                ).fetchall()
-                gaps = " ".join([extra_gaps] + [r["question_text"] for r in q_rows]).strip()
+                has_q = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_questions'"
+                ).fetchone()
+                q_rows = (
+                    db.execute(
+                        """SELECT json_extract(metadata, '$.public_query') AS pq,
+                                  json_extract(metadata, '$.keyword') AS kw
+                           FROM knowledge_questions
+                           WHERE json_extract(metadata, '$.domain') = ?
+                             AND json_extract(metadata, '$.status') IN ('open', 'candidate', 'active')
+                             AND COALESCE(json_extract(metadata, '$.public_query_confirmed'), 0) = 1
+                           ORDER BY json_extract(metadata, '$.updated_at') DESC
+                           LIMIT 4""",
+                        (row["domain"],),
+                    ).fetchall()
+                    if has_q
+                    else []
+                )
+                pub_gaps = [str(r["pq"] or r["kw"] or "").strip() for r in q_rows]
+                gaps = " ".join(pub_gaps).strip()
+                known_baseline = self._load_known_baseline(
+                    db,
+                    domain=row["domain"],
+                    baseline_page_id=row["baseline_page_id"],
+                    query_hint=f"{row['name']} {gaps}",
+                )
                 return {
                     "target_type": "branch",
                     "target_id": target_id,
@@ -156,6 +319,48 @@ class DeepIntelService:
                     "domain": row["domain"],
                     "question": row["name"],
                     "gaps": gaps,
+                    "extra_keywords": json.loads(row["keywords"] or "[]"),
+                    "known_baseline": known_baseline,
+                    "existing_urls": existing_urls,
+                }
+
+            if target_type == "question":
+                q_row = db.execute("SELECT metadata FROM knowledge_questions WHERE id=?", (target_id,)).fetchone()
+                if q_row is None:
+                    raise WorkspaceError("追踪问题不存在", 404)
+                q = json.loads(q_row["metadata"])
+                if q.get("status") == "suggested" or not (q.get("public_query_confirmed") or q.get("origin") == "user"):
+                    raise WorkspaceError("请先确认脱敏公开检索词后再发起定向深挖", 422)
+                pub_q = str(q.get("public_query") or q.get("keyword") or "").strip()
+                if not pub_q:
+                    raise WorkspaceError("缺少脱敏公开检索词", 422)
+                dom = str(q.get("domain") or "").strip()
+                gaps = pub_q
+                has_branches = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='domain_branches'"
+                ).fetchone()
+                b_row = (
+                    db.execute(
+                        "SELECT baseline_page_id FROM domain_branches WHERE domain=? AND baseline_page_id IS NOT NULL ORDER BY locked DESC, created_at ASC LIMIT 1",
+                        (dom,),
+                    ).fetchone()
+                    if (dom and has_branches)
+                    else None
+                )
+                known_baseline = self._load_known_baseline(
+                    db,
+                    domain=dom,
+                    baseline_page_id=b_row["baseline_page_id"] if b_row else None,
+                    query_hint=gaps,
+                )
+                return {
+                    "target_type": "question",
+                    "target_id": target_id,
+                    "title": pub_q[:120],
+                    "domain": dom,
+                    "question": pub_q[:200],
+                    "gaps": gaps,
+                    "known_baseline": known_baseline,
                     "existing_urls": existing_urls,
                 }
 
@@ -183,9 +388,10 @@ class DeepIntelService:
                 except Exception:
                     pass
             # P01：仅读取公开检索安全字段（title/question/falsifier_and_gaps/suggested_query），绝不读取 local_only 正文
-            gaps = " ".join(
-                [extra_gaps, str(brief.get("falsifier_and_gaps") or ""), *audit_gaps]
-            ).strip()
+            gaps = " ".join([str(brief.get("falsifier_and_gaps") or ""), *audit_gaps]).strip()
+            known_baseline = self._load_known_baseline(
+                db, domain=domain, baseline_page_id=None, query_hint=f"{metadata['title']} {gaps}"
+            )
             return {
                 "target_type": "output",
                 "target_id": target_id,
@@ -193,97 +399,126 @@ class DeepIntelService:
                 "domain": domain,
                 "question": str(brief.get("question") or metadata["title"]),
                 "gaps": gaps,
+                "known_baseline": known_baseline,
                 "existing_urls": existing_urls,
             }
 
     def hunt(
         self,
         *,
-        target_type: Literal["branch", "output"],
+        target_type: Literal["branch", "output", "question"],
         target_id: str,
-        extra_gaps: str = "",
         model_uid: str = "",
     ) -> dict[str, Any]:
         # 每个专题开工前先看用户有没有点「停止」（重点专题深挖会连续调用本方法）。
         check_cancelled()
-        ctx = self._target_context(target_type, target_id, extra_gaps)
-        q_search, arxiv_url = _build_public_queries(ctx["title"], ctx["domain"], ctx["gaps"])
+        ctx = self._target_context(target_type, target_id)
         dp = policy_for(self.settings.get_domain_prompts(), ctx["domain"])
         policy = dp.get("policy") if isinstance(dp.get("policy"), dict) else {}
         deep_rubric = str((dp.get("prompts") or {}).get("deep_intel") or "").strip()
         engines = _resolve_academic_engines(str(policy.get("academic_engine") or "auto"), ctx["domain"], ctx["title"])
+        web_ready = self._web_search_available()
 
+        if not web_ready and not engines:
+            return {
+                "status": "no_channel",
+                "target_type": target_type,
+                "target_id": target_id,
+                "found": 0,
+                "items": [],
+                "queries_used": [],
+                "message": "当前分支偏向工程/产业动态且未启用联网搜索，请在「设置 → 模型与费用」配置联网搜索，或在领域策略中指定学术引擎",
+            }
+
+        extras = ctx.get("extra_keywords") or []
+        query_pairs = _build_public_queries(ctx["title"], ctx["domain"], ctx["gaps"], extras)
         queries_used: list[str] = []
-        raw_hits: list[dict[str, Any]] = []
-        seen_urls: set[str] = set(ctx["existing_urls"])
+        existing_urls: set[str] = set(ctx["existing_urls"])
+        candidates_by_url: dict[str, dict[str, Any]] = {}
+        title_idx: list[tuple[set[str], str]] = []
 
-        if q_search:
-            queries_used.append(q_search)
+        def _add_hit(title: str, raw_url: str, source: str, published_at: Any, excerpt: str, rank: int = 0) -> None:
             try:
-                res = self.settings.search_query(
-                    q_search,
-                    topic="general",
-                    search_depth="basic",
-                    legacy_source=True,
-                    purpose="deep",
-                )
-                for item in res.get("results") or []:
-                    try:
-                        link = public_url(str(item.get("url") or "").strip())
-                    except WorkspaceError:
-                        continue
-                    if link in seen_urls:
-                        continue
-                    seen_urls.add(link)
-                    raw_hits.append(
-                        {
-                            "title": str(item.get("title") or "").strip()[:240],
-                            "url": link,
-                            "source": "公开检索",
-                            "published_at": item.get("published_date") or None,
-                            "excerpt": str(item.get("content") or "").strip()[:1000],
-                        }
-                    )
+                link = public_url(raw_url.strip())
             except WorkspaceError:
-                pass
-            except Exception:
-                LOGGER.warning("DeepIntel 公开搜索失败，继续尝试学术源")
+                return
+            canon = canonical_signal_url(link) or link
+            if canon in existing_urls:
+                return
+            if canon in candidates_by_url:
+                candidates_by_url[canon]["hit_count"] += 1
+                return
+            ttoks = title_tokens(title)
+            for prev_toks, prev_canon in title_idx:
+                if jaccard(ttoks, prev_toks) >= 0.8:
+                    candidates_by_url[prev_canon]["hit_count"] += 1
+                    return
+            candidates_by_url[canon] = {
+                "title": title.strip()[:240],
+                "url": canon,
+                "source": source,
+                "published_at": published_at or None,
+                "excerpt": excerpt.strip()[:1000],
+                "hit_count": 1,
+                "rank": rank,
+            }
+            title_idx.append((ttoks, canon))
 
-        if "pubmed" in engines and q_search:
-            queries_used.append(f"pubmed:{q_search}")
-            try:
-                for item in fetch_pubmed_eutils(q_search, max_results=6):
-                    if item["url"] in seen_urls:
-                        continue
-                    seen_urls.add(item["url"])
-                    raw_hits.append(item)
-            except Exception:
-                LOGGER.warning("DeepIntel PubMed 检索失败")
-
-        if "arxiv" in engines and arxiv_url:
-            queries_used.append(arxiv_url)
-            try:
-                arxiv_entries = ArxivAdapter().fetch(arxiv_url)
-                for item in arxiv_entries[:6]:
-                    try:
-                        link = public_url(str(item.get("url") or "").strip())
-                    except WorkspaceError:
-                        continue
-                    if link in seen_urls:
-                        continue
-                    seen_urls.add(link)
-                    raw_hits.append(
-                        {
-                            "title": str(item.get("title") or "").strip()[:240],
-                            "url": link,
-                            "source": "arXiv",
-                            "published_at": item.get("published_at") or None,
-                            "excerpt": str(item.get("excerpt") or "").strip()[:1000],
-                        }
+        for q_search, arxiv_url in query_pairs:
+            if web_ready and q_search:
+                queries_used.append(q_search)
+                try:
+                    res = self.settings.search_query(
+                        q_search,
+                        topic="general",
+                        search_depth="basic",
+                        legacy_source=True,
+                        purpose="deep",
                     )
-            except Exception:
-                LOGGER.warning("DeepIntel arXiv 检索失败")
+                    for rank, item in enumerate(res.get("results") or []):
+                        _add_hit(
+                            str(item.get("title") or ""),
+                            str(item.get("url") or ""),
+                            "公开检索",
+                            item.get("published_date"),
+                            str(item.get("content") or ""),
+                            rank,
+                        )
+                except WorkspaceError:
+                    pass
+                except Exception:
+                    LOGGER.warning("DeepIntel 公开搜索失败，继续尝试学术源")
 
+            if "pubmed" in engines and q_search:
+                queries_used.append(f"pubmed:{q_search}")
+                try:
+                    for item in fetch_pubmed_eutils(q_search, max_results=6):
+                        _add_hit(
+                            str(item.get("title") or ""),
+                            str(item.get("url") or ""),
+                            str(item.get("source") or "PubMed"),
+                            item.get("published_at"),
+                            str(item.get("excerpt") or ""),
+                        )
+                except Exception:
+                    LOGGER.warning("DeepIntel PubMed 检索失败")
+
+            if "arxiv" in engines and arxiv_url:
+                queries_used.append(arxiv_url)
+                try:
+                    for item in ArxivAdapter().fetch(arxiv_url)[:6]:
+                        _add_hit(
+                            str(item.get("title") or ""),
+                            str(item.get("url") or ""),
+                            "arXiv",
+                            item.get("published_at"),
+                            str(item.get("excerpt") or ""),
+                        )
+                except Exception:
+                    LOGGER.warning("DeepIntel arXiv 检索失败")
+
+        # 各查询按名次轮流排：末位子专题的头条排在其它查询的尾部结果之前
+        raw_hits = sorted(candidates_by_url.values(), key=lambda h: (-h["hit_count"], h["rank"]))
         if not raw_hits:
             return {
                 "status": "no_delta",
@@ -303,6 +538,11 @@ class DeepIntelService:
         if enabled:
             try:
                 rubric_block = f"\n本领域深挖口径：{deep_rubric}" if deep_rubric else ""
+                # 上限随查询数放宽；摘录截短，提示词体积与原先 10 条全文时相当
+                shortlist = [
+                    {**{k: h[k] for k in ("title", "url", "source", "published_at")}, "excerpt": h["excerpt"][:300]}
+                    for h in raw_hits[:24]
+                ]
                 reply = self.settings.invoke_pool_model(
                     app="writing",
                     usage_app="research",
@@ -311,7 +551,9 @@ class DeepIntelService:
                     validate_reply=lambda raw: parse_model_object(raw, items=list),
                     system=(
                         "你是个人 AI 智库的高级专业情报分析师（I4 专题定向深挖）。坚持严苛去重与宁缺毋滥原则。\n"
-                        "只保留对目标核心问题或待补证缺口有**实质推进**的新证据，若候选都是常识科普、营销报道或与核心缺口无关，必须返回 {\"items\": []}，绝不凑数！"
+                        "只保留对目标核心问题或待补证缺口有**实质推进**的新证据，对照 known_baseline 已覆盖结论或常识科普/营销报道一律丢弃，若无真增量必须返回 {\"items\": []}，绝不凑数！\n"
+                        "仅保留推翻/修正基线的 counter_evidence、刷新指标的 data_update、填补 gaps_to_verify 的 gap_fill 与一手 new_evidence。"
+                        "用户为专题补充的 extra_keywords 是其点名要追的方向，与之相关的条目按 new_evidence 保留。"
                         f"{rubric_block}\n"
                         "输出严格 JSON 对象：{\"items\": [{\"url\": \"原样保留\", \"title\": \"精准中文标题\", \"source\": \"来源名\", "
                         "\"published_at\": \"YYYY-MM-DD或空\", \"impact\": \"new_evidence|gap_fill|data_update|counter_evidence\", "
@@ -327,7 +569,9 @@ class DeepIntelService:
                                     "domain": ctx["domain"],
                                     "core_question": ctx["question"][:200],
                                     "gaps_to_verify": ctx["gaps"][:300],
-                                    "candidates": raw_hits[:10],
+                                    "extra_keywords": extras,
+                                    "known_baseline": ctx["known_baseline"],
+                                    "candidates": shortlist,
                                 }
                             ),
                         }
@@ -339,7 +583,8 @@ class DeepIntelService:
                 for entry in (raw_items if isinstance(raw_items, list) else [])[:6]:
                     if not isinstance(entry, dict):
                         continue
-                    url = str(entry.get("url") or "").strip()
+                    raw_u = str(entry.get("url") or "").strip()
+                    url = raw_u if raw_u in by_url else (canonical_signal_url(raw_u) or raw_u)
                     if url not in by_url:
                         continue
                     orig = by_url[url]
@@ -426,7 +671,7 @@ class DeepIntelService:
     def _fallback_filter(raw_hits: list[dict[str, Any]], ctx: dict[str, Any]) -> list[dict[str, Any]]:
         key_terms = [
             t.casefold()
-            for t in _TECH_TOKEN.findall(f"{ctx['title']} {ctx['gaps']}")
+            for t in _TECH_TOKEN.findall(f"{ctx['title']} {ctx['gaps']} {' '.join(ctx.get('extra_keywords') or [])}")
             if t.casefold() not in _STOP_WORDS and len(t) >= 2
         ]
         scored: list[tuple[int, dict[str, Any]]] = []
@@ -487,8 +732,13 @@ class DeepIntelService:
         clauses = ["1=1"]
         params: list[Any] = []
         if target_type:
-            clauses.append("target_type=?")
-            params.append(target_type)
+            types = [t.strip() for t in target_type.split(",") if t.strip()]
+            if len(types) == 1:
+                clauses.append("target_type=?")
+                params.append(types[0])
+            elif types:
+                clauses.append(f"target_type IN ({','.join('?' for _ in types)})")
+                params.extend(types)
         if target_id:
             clauses.append("target_id=?")
             params.append(target_id)
@@ -528,25 +778,51 @@ class DeepIntelService:
             )
         ).strip()
 
-        def mark_kept(db, _item):
-            db.execute("UPDATE deep_intel_findings SET status='kept' WHERE id=?", (finding_id,))
+        filename = f"deep-intel-{finding_id}.txt"
+        media_type = "text/plain"
+        data = text.encode("utf-8")
+        body_text = text
+        origin = "signal_snapshot"
+        extraction = None
+        if has_pdf_attachment(finding["url"]):
+            try:
+                pdf_bytes, pdf_name = download_arxiv_pdf_bytes(finding["url"], finding["title"])
+                extracted = extract_pdf_structured(pdf_bytes)
+                filename, media_type, data = pdf_name, "application/pdf", pdf_bytes
+                body_text, extraction = extracted.text, extracted.metadata
+                origin = "external_readonly"
+            except Exception:
+                LOGGER.warning("DeepIntel PDF 原件下载失败，降级暂存摘要快照")
+
+        def mark_kept(db, imported_item):
+            db.execute(
+                "UPDATE deep_intel_findings SET status='kept', kept_item_id=? WHERE id=?",
+                (imported_item["id"], finding_id),
+            )
             if on_action is not None:
                 on_action(db, finding)
 
         item = self.workspace.import_item(
-            filename=f"deep-intel-{finding_id}.txt",
+            filename=filename,
             title=finding["title"],
             domain=finding["domain"],
-            media_type="text/plain",
-            data=text.encode("utf-8"),
-            text=text,
-            origin="signal_snapshot",
+            media_type=media_type,
+            data=data,
+            text=body_text,
+            origin=origin,
             origin_url=finding["url"],
             visibility="public_source",
             topics=topics,
             on_imported=mark_kept,
+            extraction=extraction,
         )
-        return {"item": item, "finding_id": finding_id, "status": "kept", "domain": finding["domain"]}
+        return {
+            "item": item,
+            "finding_id": finding_id,
+            "kept_item_id": item["id"],
+            "status": "kept",
+            "domain": finding["domain"],
+        }
 
     def dismiss_finding(self, finding_id: str, *, on_action: _FindingActionHook | None = None) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:

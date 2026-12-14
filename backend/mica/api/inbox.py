@@ -7,7 +7,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from mica.api import Route
-from mica.api.workspace import WORKSPACE_API, _docx_text, _object_body, _pdf_text
+from mica.api.workspace import WORKSPACE_API, _docx_text, _object_body, _source_document
 from mica.channels.ingest import _upsert_feed_candidate, normalize_url
 from mica.knowledge.workspace import WorkspaceError
 
@@ -54,9 +54,6 @@ async def _extract_full_text_from_original(raw_bytes: bytes, media_type: str, fa
     if not raw_bytes:
         return fallback
     try:
-        if media_type == "application/pdf":
-            extracted = (await _pdf_text(raw_bytes)).strip()
-            return extracted or fallback
         if media_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
             extracted = (await run_in_threadpool(_docx_text, raw_bytes)).strip()
             return extracted or fallback
@@ -95,11 +92,13 @@ async def mobile_clip_accept(request: Request) -> JSONResponse:
     preview_content = str(item.get("content") or "").strip()
     try:
         raw_bytes = await run_in_threadpool(ws.read_object, orig_hash) if orig_hash else b""
-        full_text = (
-            await _extract_full_text_from_original(raw_bytes, media_type, preview_content)
-            if orig_hash
-            else preview_content
-        )
+        is_pdf = media_type == "application/pdf" or raw_bytes.startswith(b"%PDF-")
+        extraction = None
+        if raw_bytes and is_pdf:
+            media_type = "application/pdf"
+            full_text, extraction = await _source_document(raw_bytes, ".pdf")
+        else:
+            full_text = await _extract_full_text_from_original(raw_bytes, media_type, preview_content)
 
         def _run() -> dict:
             title = str(item.get("title_hint") or item.get("file_name") or item.get("url") or "手机投喂").strip()
@@ -112,7 +111,7 @@ async def mobile_clip_accept(request: Request) -> JSONResponse:
                     fname = str(item.get("file_name") or "").strip() or f"{title[:40]}{_MEDIA_EXT.get(media_type, '.txt')}"
                     mtype = media_type or "text/plain"
                     data_bytes = raw_bytes
-                    text = full_text or note
+                    text = full_text if is_pdf else full_text or note
                     item_origin = "user_provided"
                 else:
                     pending_hint = f"{origin}（待打开伴读取回原文）" if url_str else ("" if note else f"{origin}（待打开伴读取回原文）")
@@ -122,14 +121,13 @@ async def mobile_clip_accept(request: Request) -> JSONResponse:
                 imported = ws.import_item(
                     filename=fname, title=title, domain="未分类",
                     media_type=mtype, data=data_bytes, text=text,
-                    origin=item_origin, origin_url=url_str or None, visibility="local_only",
+                    origin=item_origin, origin_url=url_str or None, visibility="local_only", extraction=extraction,
                 )
                 result = {"ok": True, "clip_id": clip_id, "destination": "library", "item_id": imported["id"], "status": "imported"}
                 store.update_mobile_inbox_status(clip_id, "imported", result=result)
                 return result
 
             # 公开条目：0-Token 送入发现精选（有正文用首段摘录，无正文则用附言或直接标明来源）
-            is_pdf = media_type == "application/pdf" or raw_bytes.startswith(b"%PDF-")
             url = normalize_url(str(item.get("url") or item.get("raw_url") or "").strip())
             if not url:
                 ext = ".pdf" if is_pdf else _MEDIA_EXT.get(media_type, "")
@@ -140,7 +138,7 @@ async def mobile_clip_accept(request: Request) -> JSONResponse:
                 ws.record_paper_download(cand_id, orig_hash)
             rs = getattr(request.app.state, "reading_sources", None)
             if rs is not None and (full_text or orig_hash):
-                rs.capture(rs.candidate(cand_id), full_text, original_hash=orig_hash, force=True)
+                rs.capture(rs.candidate(cand_id), full_text, original_hash=orig_hash, force=True, extraction=extraction)
             if raw_bytes:
                 from mica.knowledge.cover_extract import save_candidate_cover
                 if is_pdf:

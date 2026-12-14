@@ -79,6 +79,9 @@ class StorageService:
                 )"""
             )
 
+    def _has_active_backup_hold(self) -> bool:
+        return backup.has_active_hold(self.workspace.root)
+
     def _referenced_digests(self, db: sqlite3.Connection) -> tuple[set[str], dict[str, int]]:
         refs: set[str] = set()
         tables = {
@@ -109,16 +112,10 @@ class StorageService:
             for (d,) in rows:
                 if isinstance(d, str) and DIGEST_RE.fullmatch(d):
                     refs.add(d)
-        for table in ("item_revisions", "knowledge_revisions"):
-            if table not in tables:
-                continue
-            for (raw,) in db.execute(f'SELECT metadata FROM "{table}"'):
-                try:
-                    d = json.loads(raw).get("source_sha256")
-                    if isinstance(d, str) and DIGEST_RE.fullmatch(d):
-                        refs.add(d)
-                except ValueError:
-                    continue
+        try:
+            refs.update(backup.metadata_digests(db))
+        except backup.BackupError as exc:
+            raise WorkspaceError(str(exc), 409) from exc
         return refs, table_counts
 
     def _cas_inventory(self) -> dict[str, tuple[Path, int]]:
@@ -255,8 +252,6 @@ class StorageService:
         if not wanted:
             raise WorkspaceError("未选择任何清理类别", 422)
         keys = keys or {}
-        preview = self.cleanup_preview(filtered_days=filtered_days, stale_days=stale_days)
-        by_id = {c["id"]: c for c in preview["categories"]}
 
         results: dict[str, dict[str, Any]] = {}
         journal_items: list[dict[str, Any]] = []
@@ -264,15 +259,21 @@ class StorageService:
             with self.workspace.connection(write=True) as db:
                 active = db.execute(
                     "SELECT COUNT(*) FROM feed_sources WHERE lease_until>?", (_now(),)
-                ).fetchone()[0]
+                ).fetchone()[0] if db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='feed_sources'"
+                ).fetchone() else 0
                 if active > 0:
                     raise WorkspaceError(
                         "存在活跃采集任务租约，禁止执行清理（fail closed），请稍后再试", 409
                     )
+                if any(c in ("cas_orphans", "dangling_downloads") for c in wanted) and self._has_active_backup_hold():
+                    raise WorkspaceError(
+                        "存在活跃备份任务持锁，禁止清理 CAS 对象（fail closed），请稍后再试", 409
+                    )
                 # ---- 执行前复核：重新计算每类的实际集合，与预览求交 ----
                 for cid in wanted:
                     res = self._execute_category(
-                        db, cid, by_id[cid], set(keys.get(cid, [])), filtered_days, stale_days
+                        db, cid, set(keys.get(cid, [])), filtered_days, stale_days
                     )
                     results[cid] = res
                     journal_items.append(
@@ -306,7 +307,6 @@ class StorageService:
         self,
         db: sqlite3.Connection,
         cid: str,
-        previewed: dict[str, Any],
         only_keys: set[str],
         filtered_days: int,
         stale_days: int,
@@ -400,10 +400,12 @@ class StorageService:
                 db.execute("DELETE FROM signal_clusters WHERE id=?", (it["cluster_id"],))
                 count += 1
         elif cid == "backups":
-            # 备份逐项勾选：只删 only_keys 里列出的；未指定则一类都不删（强制显式）
-            for it in previewed["items"]:
+            # 持维护锁重新读取主清单，分卷与主包只能作为一个清理单位。
+            for it in self._scan_backups():
                 if it["key"] not in only_keys:
                     continue
+                if it.get("error"):
+                    raise WorkspaceError(f"备份不完整，禁止清理：{it['label']}：{it['error']}", 409)
                 p = Path(it["path"])
                 # 安全：路径必须落在 backups/ 或 .data/migrations/ 下
                 allowed = p.is_file() and not p.is_symlink() and (
@@ -412,21 +414,12 @@ class StorageService:
                 )
                 if not allowed:
                     continue
-                size += p.stat().st_size
-                p.unlink()
+                for member in it.get("members", [str(p)]):
+                    target = Path(member)
+                    if target.is_file() and not target.is_symlink():
+                        size += target.stat().st_size
+                        target.unlink()
                 count += 1
-            # 主循环只处理预览里列出的项。若调用方传了预览里没有的 key
-            # （如明细被截断、或前后台两次扫描之间新增/删除了文件），
-            # 一律以实时扫描为准补删，避免"count 与实际删除不符"。
-            matched_via_preview = {x["key"] for x in previewed["items"]} & only_keys
-            if only_keys - matched_via_preview:
-                for it in self._scan_backups():
-                    if it["key"] in only_keys and it["key"] not in matched_via_preview:
-                        p = Path(it["path"])
-                        if p.is_file() and not p.is_symlink():
-                            size += p.stat().st_size
-                            p.unlink()
-                            count += 1
         return {"count": count, "bytes": size, "detail": detail}
 
     def _delete_candidate(self, db: sqlite3.Connection, candidate_id: str) -> None:
@@ -550,6 +543,8 @@ class StorageService:
         if confirm is not True:
             raise WorkspaceError("执行维护清理必须明确确认", 422)
         with self.workspace.object_maintenance(exclusive=True):
+            if self._has_active_backup_hold():
+                raise WorkspaceError("存在活跃备份任务持锁，禁止清理 CAS 对象，请稍后再试", 409)
             with self.workspace.connection(write=True) as db:
                 if db.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='feed_sources'"
@@ -609,13 +604,15 @@ class StorageService:
             return []
         files = []
         for p in sorted(self.backup_dir.glob("*.zip"), reverse=True):
-            files.append(
-                {
-                    "name": p.name,
-                    "size_bytes": p.stat().st_size,
-                    "modified_at": p.stat().st_mtime,
-                }
-            )
+            if re.search(r"\.part-[0-9]+\.zip$", p.name):
+                continue
+            record = {"name": p.name, "size_bytes": p.stat().st_size, "modified_at": p.stat().st_mtime}
+            try:
+                members = backup.archive_members(p)
+                record["size_bytes"] = sum(m.stat().st_size for m in members)
+            except backup.BackupError as exc:
+                record["error"] = str(exc)
+            files.append(record)
         return files
 
     # ===== 清理中心：扫描各类可回收数据（只读预览 → 勾选确认 → 执行 → 日志） =====
@@ -636,13 +633,22 @@ class StorageService:
                     continue
                 if not p.name.endswith(self._BACKUP_EXTS) or p.name.endswith(".sha256"):
                     continue
+                if re.search(r"\.part-[0-9]+\.zip$", p.name):
+                    continue
+                error = ""
+                try:
+                    members = backup.archive_members(p) if p.suffix == ".zip" else (p,)
+                except backup.BackupError as exc:
+                    members, error = (p,), str(exc)
                 st = p.stat()
                 out.append(
                     {
                         "key": f"backup:{p.name}",
                         "label": p.name,
                         "path": str(p),
-                        "size_bytes": st.st_size,
+                        "members": [str(m) for m in members],
+                        "error": error,
+                        "size_bytes": sum(m.stat().st_size for m in members if m.is_file()),
                         "modified_at": _ts(st.st_mtime),
                     }
                 )
@@ -668,6 +674,10 @@ class StorageService:
 
     def _scan_dangling_downloads(self, db: sqlite3.Connection) -> list[dict[str, Any]]:
         """候选和智库条目均不存在的论文下载残留。"""
+        if db.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('paper_downloads','feed_candidates')"
+        ).fetchone()[0] < 2:
+            return []
         rows = db.execute(
             "SELECT pd.candidate_id, pd.source_hash FROM paper_downloads pd "
             "LEFT JOIN feed_candidates c ON c.id = pd.candidate_id "

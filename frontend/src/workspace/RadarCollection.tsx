@@ -1,8 +1,5 @@
 import type { ReactNode } from "react";
-import {
-  ArrowRight, Radio, RefreshCw, Sparkles,
-} from "lucide-react";
-import { AiStopButton } from "./AiStopButton";
+import { ArrowRight, Radio } from "lucide-react";
 import { discoveryDate } from "./discoveryDisplay";
 import type { DiscoveryCollectionToday, DiscoveryDateRange, DiscoveryFunnel } from "./types";
 
@@ -61,8 +58,8 @@ export function RadarHeartbeat({
     <button
       type="button"
       className={`radar-heartbeat ${heartbeatTone}`}
-      title="打开信源与信噪比治理表"
-      aria-label="打开信源与信噪比页面"
+      title="打开信源质量治理表"
+      aria-label="打开信源质量页面"
       onClick={onOpenSources}
     >
       <span className="radar-heartbeat-dot" aria-hidden="true" />
@@ -84,26 +81,13 @@ export function RadarHeartbeat({
 
 export function RadarCollection({
   funnel,
-  analyzing,
-  canContinueScreening,
   activeStage,
   onSelectStage,
-  onAnalyzeNow,
-  onStop,
-  onCollectNow,
-  collecting,
   children,
 }: {
   funnel?: DiscoveryFunnel | null;
-  analyzing: boolean;
-  canContinueScreening: boolean;
   activeStage: RadarPipelineStage | "none";
   onSelectStage: (stage: RadarPipelineStage) => void;
-  onAnalyzeNow: () => void;
-  /** 萃取进行中时点击按钮即停止本轮萃取。 */
-  onStop: () => void;
-  onCollectNow: () => void;
-  collecting: boolean;
   children?: ReactNode;
 }) {
   const rawTotal = funnel?.raw_total ?? 0;
@@ -113,9 +97,6 @@ export function RadarCollection({
   const signalClusters = funnel?.signal_clusters ?? 0;
   const headlineClusters = funnel?.headline_clusters ?? 0;
   const exploreClusters = funnel?.explore_clusters ?? 0;
-
-  const showAnalyzeButton = unprocessed > 0 || analyzing || canContinueScreening;
-  const analyzeLabel = canContinueScreening ? "继续萃取" : "AI 萃取";
 
   const steps: {
     id: RadarPipelineStage;
@@ -180,30 +161,6 @@ export function RadarCollection({
               <span className="radar-strip-label">{item.label}</span>
               <strong className="v5-tabular">{funnel ? item.count : "–"}</strong>
             </button>
-            {item.id === "raw_all" && (
-              <button
-                type="button"
-                className="radar-strip-analyze"
-                disabled={collecting}
-                title={collecting ? "正在采集全部启用信源…" : "立即重新采集全部启用信源"}
-                onClick={onCollectNow}
-              >
-                <RefreshCw size={12} className={collecting ? "radar-spin" : undefined} aria-hidden="true" />
-                {collecting ? "采集中…" : "重新采集"}
-              </button>
-            )}
-            {item.id === "unprocessed" && showAnalyzeButton && (
-              <AiStopButton
-                className="radar-strip-analyze"
-                busy={analyzing}
-                busyLabel="萃取中…"
-                onStop={onStop}
-                onClick={onAnalyzeNow}
-                icon={<Sparkles size={12} aria-hidden="true" />}
-              >
-                {analyzeLabel}
-              </AiStopButton>
-            )}
             {idx < steps.length - 1 && <ArrowRight size={12} className="radar-strip-arrow" aria-hidden="true" />}
           </span>
         ))}

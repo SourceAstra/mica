@@ -347,7 +347,7 @@ def test_col01_col05_col06_col07_collection_idempotent_fault_isolation_and_feed_
         monkeypatch.setattr(sources_mod, "_https_get", _fake_https_get)
 
         # 第一轮手动采集：故障源报错隔离、暂停源不调用、健康源 2 条入库
-        r1 = client.post("/api/v1/discovery/collect", json={})
+        r1 = client.post("/api/v1/discovery/collect", json={"wait": True})
         assert r1.status_code == 200, r1.text
         d1 = r1.json()
         assert d1["imported_count"] == 2
@@ -364,7 +364,7 @@ def test_col01_col05_col06_col07_collection_idempotent_fault_isolation_and_feed_
         assert "缺失发布时间的中文条目" in titles
 
         # COL-01: 第二轮完全相同内容重复采集必须幂等（0 新增）
-        r2 = client.post("/api/v1/discovery/collect", json={})
+        r2 = client.post("/api/v1/discovery/collect", json={"wait": True})
         assert r2.status_code == 200
         assert r2.json()["imported_count"] == 0
 
@@ -718,7 +718,7 @@ def test_e2e04_fault_injected_collection_keeps_library_and_studio_usable_then_re
         monkeypatch.setattr(sources_mod, "_https_get", _flaky_get)
 
         # 断网阶段：采集失败但智库和创作室全流程可用
-        r_fail = client.post("/api/v1/discovery/collect", json={})
+        r_fail = client.post("/api/v1/discovery/collect", json={"wait": True})
         assert r_fail.status_code == 200
         assert r_fail.json()["failed_sources"] == 1
 
@@ -734,7 +734,7 @@ def test_e2e04_fault_injected_collection_keeps_library_and_studio_usable_then_re
 
         # 恢复网络后：采集重新成功入库
         state["down"] = False
-        r_ok = client.post("/api/v1/discovery/collect", json={})
+        r_ok = client.post("/api/v1/discovery/collect", json={"wait": True})
         assert r_ok.status_code == 200
         assert r_ok.json()["failed_sources"] == 0
         assert r_ok.json()["imported_count"] == 1

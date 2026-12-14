@@ -1,4 +1,4 @@
-"""显式问题探针与月度关注回顾 HTTP 边界。"""
+"""显式问题追踪与月度关注回顾 HTTP 边界。"""
 
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request

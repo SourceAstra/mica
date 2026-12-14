@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
+from mica.config import runtime_config
 from mica.knowledge.intelligence import policy_for
 from mica.knowledge.query_codec import (
     adapter_syntax_hint,
@@ -178,28 +179,25 @@ def test_query_codec_guardrails_syntax_cjk_complexity_and_anchor():
 # ---------------------------------------------------------------------------
 
 def test_tuning_window_days_policy_validation(tmp_path: Path):
+    runtime_config.reset_cache()
     app = _boot_app(tmp_path)
     with TestClient(app):
-        discovery = app.state.discovery
-        rec = discovery._policy()
-        cur = rec["value"]
-        assert cur["sleep"]["tuning_window_days"] == 7
+        ws, tuning = app.state.workspace, app.state.sleep_tuning
+        cfg_path = tmp_path / "runtime.toml"
+        with ws.connection() as db:
+            assert tuning._window_days(db) == 7
 
-        discovery.configure({
-            **cur,
-            "revision_id": rec["revision_id"],
-            "sleep": {**cur["sleep"], "tuning_window_days": 14},
-        })
-        upd_rec = discovery._policy()
-        assert upd_rec["value"]["sleep"]["tuning_window_days"] == 14
+        cfg_path.write_text("[sleep]\ntuning_window_days = 14\n", encoding="utf-8")
+        runtime_config.reset_cache()
+        with ws.connection() as db:
+            assert tuning._window_days(db) == 14
 
         for bad in (3, 30, 60, 90):
-            with pytest.raises(WorkspaceError):
-                discovery.configure({
-                    **upd_rec["value"],
-                    "revision_id": upd_rec["revision_id"],
-                    "sleep": {**upd_rec["value"]["sleep"], "tuning_window_days": bad},
-                })
+            cfg_path.write_text(f"[sleep]\ntuning_window_days = {bad}\n", encoding="utf-8")
+            runtime_config.reset_cache()
+            with ws.connection() as db:
+                assert tuning._window_days(db) == 7
+            assert any("tuning_window_days" in w for w in runtime_config.diagnostics(data_root=tmp_path)["warnings"])
 
 
 # ---------------------------------------------------------------------------

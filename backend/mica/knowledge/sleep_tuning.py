@@ -12,6 +12,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
+from mica.config import runtime_config
 from mica.knowledge.adapters import get_adapter_cap
 from mica.knowledge.domain_policy import domain_key, policy_for
 from mica.knowledge.screening_rules import L1_EXCLUDE_HIT_PREFIX, _match_term, evaluate_l1_noise, extract_l1_excluded_term
@@ -34,7 +35,6 @@ LOGGER = logging.getLogger(__name__)
 
 VALID_WINDOW_DAYS = (7, 14)
 DEFAULT_WINDOW_DAYS = 7
-COOLDOWN_DAYS = 14
 DRAFT_SETTINGS_KEY = "sleep_tuning_draft"
 
 _SILVER_NOISE_RE = re.compile(
@@ -229,13 +229,8 @@ class SleepTuningService:
     def _window_days(self, db: Any, override: int | None = None) -> int:
         if override in VALID_WINDOW_DAYS:
             return int(override)
-        try:
-            days = int(self._sleep_cfg(db).get("tuning_window_days") or DEFAULT_WINDOW_DAYS)
-            if days in VALID_WINDOW_DAYS:
-                return days
-        except (ValueError, TypeError):
-            pass
-        return DEFAULT_WINDOW_DAYS
+        days = int(runtime_config.get("sleep", "tuning_window_days"))
+        return days if days in VALID_WINDOW_DAYS else DEFAULT_WINDOW_DAYS
 
     def _is_tuning_enabled(self, db: Any) -> bool:
         sleep_cfg = self._sleep_cfg(db)
@@ -324,7 +319,8 @@ class SleepTuningService:
         return {str(r["term"]) for r in rows}
 
     def _add_cooldown(self, db: Any, key: str, domain: str, reason: str, now_iso: str) -> None:
-        until = (datetime.fromisoformat(now_iso) + timedelta(days=COOLDOWN_DAYS)).isoformat(timespec="microseconds")
+        cooldown_days = int(runtime_config.get("sleep", "tuning_cooldown_days"))
+        until = (datetime.fromisoformat(now_iso) + timedelta(days=cooldown_days)).isoformat(timespec="microseconds")
         db.execute(
             """INSERT INTO sleep_query_cooldowns (term, domain, cooled_until, reason, created_at)
                VALUES (?, ?, ?, ?, ?)

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, Plus, RefreshCw, Search, Sparkles, X } from "lucide-react";
+import { ChevronDown, Plus, Search, Sparkles, X } from "lucide-react";
 import { AiStopButton } from "./AiStopButton";
 import { api, message } from "./api";
 import { DiscoveryFeed } from "./DiscoveryFeed";
@@ -124,7 +124,6 @@ export function DiscoverView({
     | null
   >(null);
   const [collecting, setCollecting] = useState("");
-  const [collectAllBusy, setCollectAllBusy] = useState(false);
   const [reload, setReload] = useState(0);
   const [pollTick, setPollTick] = useState(0);
   const [rankingRefresh, setRankingRefresh] = useState(0);
@@ -142,8 +141,10 @@ export function DiscoverView({
   const screeningCompletion = screening.completion;
   const canContinueScreening = Boolean(screening.status?.screening?.result.has_more);
   const screeningResult = screening.status?.screening?.result;
+  const col = screening.status?.collection;
   const screeningAttention = Boolean(screening.status?.screening?.error || screening.status?.screening?.retry_at
-    || screeningResult?.paused_pending || screeningResult?.missing_excerpt || screeningResult?.waiting_for_model);
+    || screeningResult?.paused_pending || screeningResult?.missing_excerpt || screeningResult?.waiting_for_model
+    || screening.submissionNote);
 
   const radarQueryString = new URLSearchParams({
     scope: "all",
@@ -208,7 +209,7 @@ export function DiscoverView({
         if (!signal.aborted) setReadError(message(e));
       });
     return () => controller.abort();
-  }, [version, pollTick, tab]);
+  }, [version, pollTick, tab, screeningCompletion]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -300,35 +301,11 @@ export function DiscoverView({
     };
   }, []);
 
-  const collectAllNow = async () => {
-    if (collectAllBusy) return;
-    setCollectAllBusy(true);
-    setActionError("");
-    setNotice("正在对全部启用信源重新采集最新信息…");
-    try {
-      const result = await api<{ sources: number; imported_count: number; failed_sources: number }>(
-        "/discovery/collect",
-        { method: "POST", body: "{}", timeoutMs: 300000 },
-      );
-      setNotice(
-        `采集完成：${result.sources} 个信源共新增 ${result.imported_count} 条动态` +
-          (result.failed_sources > 0 ? `（${result.failed_sources} 个信源失败，详见信源健康）` : "") +
-          "。采集到的内容可在「原始采集」阅读。",
-      );
-    } catch (e) {
-      setActionError(message(e));
-    } finally {
-      setCollectAllBusy(false);
-      refresh();
-      onChanged();
-    }
-  };
-
-  const runAnalyzeNow = async () => {
+  const runPipeline = async (collect: boolean) => {
     if (screening.busy) return;
     setActionError("");
     setNotice("");
-    await screening.start();
+    await (collect && !canContinueScreening ? screening.collectAndScreen() : screening.start());
   };
 
   const collect = async (source: FeedSource) => {
@@ -428,9 +405,9 @@ export function DiscoverView({
 
   const tabs: { id: DiscoverTab; label: string; count?: number }[] = [
     { id: "stream", label: "信号流", count: funnel?.signal_clusters },
-    { id: "sources", label: "信源与信噪比", count: sources.length || undefined },
-    { id: "domains", label: "关注领域", count: domains.length || undefined },
-    { id: "probes", label: "问题探针" },
+    { id: "sources", label: "信源质量", count: sources.length || undefined },
+    { id: "domains", label: "专题深挖", count: domains.length || undefined },
+    { id: "probes", label: "问题追踪" },
   ];
 
   const hasRadarFilter = Boolean(domainFilter || sourceId || radarQuery || unratedOnly);
@@ -444,7 +421,7 @@ export function DiscoverView({
             <RadarHeartbeat
               today={overview?.collection_today}
               loading={overviewLoading && !overview}
-              automatic={overview ? Boolean(overview.value.collection.enabled && overview.value.collection.time) : undefined}
+              automatic={overview ? Boolean(overview.value.collection.enabled && overview.value.collection.times.length > 0) : undefined}
               onOpenSources={() => setTab("sources")}
             />
           </div>
@@ -654,28 +631,25 @@ export function DiscoverView({
                     />
                   </>
                 )}
-                <button
-                  type="button"
-                  className="v5-btn"
-                  disabled={collectAllBusy}
-                  onClick={() => void collectAllNow()}
-                >
-                  <RefreshCw size={13} className={collectAllBusy ? "radar-spin" : undefined} aria-hidden="true" />
-                  {collectAllBusy ? "采集中…" : "采集"}
-                </button>
                 <AiStopButton
-                  className={`v5-btn${(funnel?.unprocessed ?? 0) > 0 || screening.busy || canContinueScreening ? " primary" : ""}`}
+                  className="v5-btn primary"
                   busy={screening.busy}
-                  busyLabel="AI 萃取中…"
+                  busyLabel={screening.collecting
+                    ? (col?.running && col.cancelled
+                      ? "正在停止…"
+                      : col?.running && col.total > 0
+                        ? `采集中 ${col.completed}/${col.total}`
+                        : "采集中…")
+                    : "AI 萃取中…"}
                   onStop={() => void screening.stop()}
-                  onClick={() => void runAnalyzeNow()}
+                  onClick={() => void runPipeline(true)}
                   icon={<Sparkles size={13} aria-hidden="true" />}
                 >
                   {canContinueScreening
                     ? "继续萃取"
                     : (funnel?.unprocessed ?? 0) > 0
-                      ? `AI 萃取 (${funnel?.unprocessed})`
-                      : "AI 萃取"}
+                      ? `采集并萃取 (${funnel?.unprocessed})`
+                      : "采集并萃取"}
                 </AiStopButton>
               </div>
             </div>
@@ -770,17 +744,7 @@ export function DiscoverView({
       })()}
 
       {tab === "stream" && (pipelineOpen || stage !== "signals" || screening.busy || screeningAttention) && (
-        <RadarCollection
-          funnel={funnel}
-          analyzing={screening.busy}
-          canContinueScreening={canContinueScreening}
-          activeStage={stage}
-          onSelectStage={chooseStage}
-          onAnalyzeNow={() => void runAnalyzeNow()}
-          onStop={() => void screening.stop()}
-          onCollectNow={() => void collectAllNow()}
-          collecting={collectAllBusy}
-        >
+        <RadarCollection funnel={funnel} activeStage={stage} onSelectStage={chooseStage}>
           {(pipelineOpen || screening.busy || screeningAttention) && <ScreeningStatus {...screening} />}
         </RadarCollection>
       )}
@@ -828,7 +792,7 @@ export function DiscoverView({
             <Card title="当前筛选条件暂无 AI 精选信号">
               <Empty>
                 {(funnel?.unprocessed ?? 0) > 0
-                  ? `当前时间范围还有 ${funnel?.unprocessed} 条新采集动态尚未完成 AI 筛选，你可以在上方「采集与萃取」中触发筛选或查看原文。`
+                  ? `当前时间范围还有 ${funnel?.unprocessed} 条新采集动态尚未完成 AI 筛选，可点击下方或右上角「采集并萃取」处理。`
                   : "当前筛选条件下没有匹配的已提炼信号，可放宽时间范围或清除筛选条件。"}
               </Empty>
               <div className="workspace-actions" style={{ marginTop: 10 }}>
@@ -838,7 +802,7 @@ export function DiscoverView({
                     busy={screening.busy}
                     busyLabel="AI 萃取中…"
                     onStop={() => void screening.stop()}
-                    onClick={() => void runAnalyzeNow()}
+                    onClick={() => void runPipeline(false)}
                     icon={<Sparkles size={14} aria-hidden="true" />}
                   >
                     AI 萃取

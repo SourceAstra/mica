@@ -76,7 +76,7 @@ function splitTerms(text: string): string[] {
   return text.split(/[、，,\n]/).map((term) => term.trim()).filter(Boolean).slice(0, 12);
 }
 
-function TermsInput({ label, value, onChange }: { label: string; value: string[]; onChange: (terms: string[]) => void }) {
+export function TermsInput({ label, value, onChange }: { label: string; value: string[]; onChange: (terms: string[]) => void }) {
   return (
     <label>
       {label}

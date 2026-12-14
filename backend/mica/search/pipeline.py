@@ -9,14 +9,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
+from mica.core.schema import get_workspace_epoch
 from mica.search.plugins.lexical.sqlite_catalog import SqliteCatalogStore
 from mica.search.plugins.lexical.sqlite_fts5 import SqliteFts5LexicalPlugin
 from mica.search.plugins.ranker.builtin import Bm25BusinessRanker, MmrDiversityRanker
@@ -39,6 +42,9 @@ from mica.search.port import (
 )
 from mica.search.plugins.processor.default_text import DefaultTextProcessor
 from mica.search.primitives import _TABLE_SEP_RE
+
+
+_RECALL_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mica-recall")
 
 
 def _parse_json(raw: Any, default: Any) -> Any:
@@ -156,8 +162,10 @@ class RetrievalPipeline:
     ) -> tuple[list[ScoredCandidate], str]:
         try:
             if chunk_scope is None:
-                return self.vector.search_docs(pq, flt, limit=limit), ""
-            return self.vector.search_chunks(pq, flt, limit=limit, candidate_doc_keys=chunk_scope), ""
+                hits = self.vector.search_docs(pq, flt, limit=limit)
+            else:
+                hits = self.vector.search_chunks(pq, flt, limit=limit, candidate_doc_keys=chunk_scope)
+            return [hit for hit in hits if not (flt.exclude_reports and hit.doc_key.startswith("report:"))], ""
         except Exception as exc:
             return [], type(exc).__name__
 
@@ -251,7 +259,10 @@ class RetrievalPipeline:
         for cand in ranked:
             meta = cand.meta
             key_pair = (cand.doc_key, str(meta.get("text_hash") or ""))
-            if self.document_loader and (key_pair[1] or meta.get("source_item_id") or cand.doc_key.startswith(("report:", "page:"))):
+            store_backed = bool(
+                self.document_loader and (key_pair[1] or meta.get("source_item_id") or cand.doc_key.startswith(("report:", "page:")))
+            )
+            if store_backed:
                 if cand.doc_key not in documents:
                     documents[cand.doc_key] = self.document_loader(cand.doc_key)
                 doc = documents[cand.doc_key]
@@ -272,17 +283,29 @@ class RetrievalPipeline:
             full_text = text_cache[key_pair]
             char_start = int(meta.get("char_start") or 0)
             char_end = int(meta.get("char_end") or 0)
-            if full_text and char_end > char_start and char_start < len(full_text):
+            match_mode = "fts_chunk" if cand.channel == "lexical_chunk" else cand.channel
+            if full_text:
+                if not (0 <= char_start < char_end <= len(full_text)):
+                    continue
+                evidence_text = full_text[char_start:char_end]
+                if not evidence_text.strip():
+                    continue
                 eff_s, eff_e = self._expand_neighbor_span(
                     cand.doc_key, int(meta.get("chunk_index", -1)), str(meta.get("section_path") or ""),
-                    char_start, min(char_end, len(full_text)), max_excerpt_chars,
+                    char_start, char_end, max_excerpt_chars,
                 )
                 excerpt = full_text[eff_s : min(eff_e, len(full_text))].strip()[:max_excerpt_chars]
                 excerpt = self._prepend_table_header(full_text, eff_s, excerpt, max_excerpt_chars)
-            elif full_text:
-                excerpt = full_text[:max_excerpt_chars].strip()
+                start_line = full_text.count("\n", 0, char_start) + 1
+                end_line = full_text.count("\n", 0, char_end - 1) + 1
+            elif not store_backed:
+                # 无存储后备的独立合成文档（如基准单测），允许退回元数据摘要
+                fallback = str(meta.get("summary") or meta.get("title") or "").strip()[:max_excerpt_chars]
+                if not fallback:
+                    continue
+                evidence_text, excerpt, match_mode, start_line, end_line = fallback, fallback, "index_meta", 0, 0
             else:
-                excerpt = str(meta.get("summary") or meta.get("title") or "").strip()[:max_excerpt_chars]
+                continue
 
             hits.append(
                 ChunkHit(
@@ -298,10 +321,20 @@ class RetrievalPipeline:
                     section_path=str(meta.get("section_path") or ""),
                     passage_id=str(meta.get("passage_id") or ""),
                     excerpt=excerpt,
+                    evidence_text=evidence_text,
+                    match_mode=match_mode,
                     score=cand.score,
                     updated_at=str(meta.get("updated_at") or ""),
                     source_item_id=str(meta.get("source_item_id") or ""),
                     revision_id=str(meta.get("revision_id") or ""),
+                    passage_end_id=str(meta.get("passage_end_id") or meta.get("passage_id") or ""),
+                    char_start=char_start,
+                    char_end=char_end,
+                    start_line=start_line,
+                    end_line=end_line,
+                    page_start=meta.get("page_start"),
+                    page_end=meta.get("page_end"),
+                    text_hash=str(meta.get("text_hash") or ""),
                 )
             )
 
@@ -344,21 +377,31 @@ class RetrievalPipeline:
                     "final_hits": 0,
                 },
             )
-        lex_hits = self.lexical.search_docs(pq, eff_flt, limit=max(limit * 2, 60))
-        if len(lex_hits) < limit:
-            seen_dks = {c.doc_key for c in lex_hits}
-            best_by_dk: dict[str, ScoredCandidate] = {}
-            for cc in self.lexical.search_chunks(pq, eff_flt, limit=max(limit * 3, 60)):
-                if cc.doc_key not in seen_dks and (cc.doc_key not in best_by_dk or cc.score > best_by_dk[cc.doc_key].score):
-                    best_by_dk[cc.doc_key] = ScoredCandidate(
-                        item_id=cc.doc_key, doc_key=cc.doc_key, work_key=cc.work_key,
-                        score=cc.score * 0.85, channel="lexical_doc", meta=cc.meta,
-                    )
-            if best_by_dk:
-                lex_hits = list(lex_hits) + sorted(best_by_dk.values(), key=lambda c: c.score, reverse=True)
+        doc_limit = max(limit * 2, 60)
+        future = None
+        if getattr(self.lexical.capabilities, "concurrent_reads", False):
+            future = _RECALL_POOL.submit(self.lexical.search_docs, pq, eff_flt, limit=doc_limit)
+        try:
+            chunks = self.lexical.search_chunks(pq, eff_flt, limit=max(limit * 3, 60))
+            doc_hits = (future.result(timeout=30) if future is not None
+                        else self.lexical.search_docs(pq, eff_flt, limit=doc_limit))
+        finally:
+            if future is not None:
+                future.cancel()
+        best_by_dk: dict[str, ScoredCandidate] = {}
+        for cc in chunks:
+            if cc.doc_key not in best_by_dk or cc.score > best_by_dk[cc.doc_key].score:
+                best_by_dk[cc.doc_key] = ScoredCandidate(
+                    item_id=cc.doc_key, doc_key=cc.doc_key, work_key=cc.work_key,
+                    score=cc.score, channel="lexical_body", meta=cc.meta,
+                )
+        body_hits = sorted(best_by_dk.values(), key=lambda c: c.score, reverse=True)
         vec_hits, vector_error = self._vector_candidates(pq, eff_flt, limit=max(limit * 2, 60))
         candidates = self._run_rankers(
-            pq, {"lexical_doc": lex_hits, "vector_doc": vec_hits}, eff_flt, limit=max(limit * 2, 60),
+            pq,
+            {"lexical_doc": doc_hits, "lexical_body": body_hits, "vector_doc": vec_hits},
+            eff_flt,
+            limit=max(limit * 2, 60),
         )
         ranked: list[ScoredCandidate] = []
         seen_works: set[str] = set()
@@ -380,7 +423,7 @@ class RetrievalPipeline:
                     "rankers": [r.capabilities.name for r in self.rankers],
                 },
                 "query_terms": list(pq.terms),
-                "lexical_hits": len(lex_hits),
+                "lexical_hits": len({c.doc_key for c in doc_hits} | set(best_by_dk)),
                 "vector_hits": len(vec_hits),
                 "vector_error": vector_error,
                 "final_hits": len(ranked),
@@ -534,6 +577,7 @@ class IndexCoordinator:
             text=text,
             summary=summary,
             text_hash=text_hash,
+            pdf_page_count=int((meta.get("extraction") or {}).get("page_count") or 0),
             source_item_id=item_id,
             domains=tuple(topics),
             disposition=str(row["disposition"] or "keep"),
@@ -547,8 +591,19 @@ class IndexCoordinator:
     @staticmethod
     def _load_report_markdown(db: sqlite3.Connection, item_id: str) -> tuple[str, str, tuple[str, ...], str]:
         """读取与原文关联的最新就绪伴读报告（内置 reading_reports 或外部 external_reading_reports）。"""
-        rr = None
-        for sql in (
+        def first_report(column: str, *queries: str) -> sqlite3.Row | None:
+            for sql in queries:
+                try:
+                    row = db.execute(sql, (item_id,)).fetchone()
+                except sqlite3.OperationalError as exc:
+                    if "no such table:" not in str(exc):
+                        raise
+                    continue
+                if row and str(row[column] or "").strip():
+                    return row
+            return None
+
+        rr = first_report("report_json",
             """SELECT rr.id, rr.report_json, rr.created_at FROM reading_item_sources ris
                JOIN reading_reports rr ON rr.source_id = ris.source_id
                WHERE ris.item_id = ? AND rr.status = 'ready' AND rr.report_json IS NOT NULL
@@ -559,14 +614,8 @@ class IndexCoordinator:
                JOIN reading_reports rr ON rr.source_id = rsr.id
                WHERE i.id = ? AND rr.status = 'ready' AND rr.report_json IS NOT NULL
                ORDER BY COALESCE(json_extract(rr.report_json,'$.edited_at'), rr.created_at) DESC LIMIT 1""",
-        ):
-            try:
-                rr = db.execute(sql, (item_id,)).fetchone()
-                if rr and rr["report_json"]:
-                    break
-            except sqlite3.Error:
-                continue
-        if rr and rr["report_json"]:
+        )
+        if rr:
             rpt = _parse_json(rr["report_json"], {})
             if isinstance(rpt, dict):
                 md = str(rpt.get("edited_markdown") or rpt.get("markdown") or "").strip()
@@ -576,7 +625,7 @@ class IndexCoordinator:
                 if md:
                     concepts = tuple(str(c).strip() for c in (rpt.get("concepts") or []) if str(c or "").strip())[:24]
                     return (str(rpt.get("id") or rr["id"]), md, concepts, str(rpt.get("edited_at") or rr["created_at"] or ""))
-        for sql in (
+        er = first_report("markdown",
             """SELECT er.revision, er.markdown, er.updated_at FROM items i
                JOIN external_reading_reports er ON er.revision = ('original:' || i.source_hash)
                WHERE i.id = ? LIMIT 1""",
@@ -592,15 +641,10 @@ class IndexCoordinator:
                JOIN reading_source_revisions rsr ON rsr.source_hash = i.source_hash AND rsr.text_hash = ir.text_hash
                JOIN external_reading_reports er ON er.revision = ('source:' || rsr.id)
                WHERE i.id = ? ORDER BY er.updated_at DESC LIMIT 1""",
-        ):
-            try:
-                er = db.execute(sql, (item_id,)).fetchone()
-                if er and str(er["markdown"] or "").strip():
-                    md = str(er["markdown"]).strip()
-                    ts = str(er["updated_at"] or "")
-                    return (f"ext:{er['revision']}:{ts}", md, (), ts)
-            except sqlite3.Error:
-                continue
+        )
+        if er:
+            ts = str(er["updated_at"] or "")
+            return (f"ext:{er['revision']}:{ts}", str(er["markdown"]).strip(), (), ts)
         return ("", "", (), "")
 
     def _load_report_doc(self, db: sqlite3.Connection, item_id: str) -> IndexDocument | None:
@@ -620,7 +664,7 @@ class IndexCoordinator:
             title=base.title,
             text=md,
             summary=md[:600],
-            text_hash="",
+            text_hash=hashlib.sha256(md.encode("utf-8")).hexdigest(),
             source_item_id=item_id,
             domains=base.domains,
             disposition=base.disposition,
@@ -679,6 +723,9 @@ class IndexCoordinator:
             domains.insert(0, dom)
         source_item_id = str(meta.get("source_item_id") or "").strip()
         work_key = source_item_id or f"page:{page_id}"
+        page_summary = _extract_summary_from_meta(meta) or "\n".join(
+            s for s in (str(meta.get("excerpt") or "").strip(), str(meta.get("conditions") or "").strip()) if s
+        )[:600]
         return IndexDocument(
             doc_key=f"page:{page_id}",
             work_key=work_key,
@@ -687,7 +734,7 @@ class IndexCoordinator:
             revision_id=str(row["revision_id"]),
             title=title,
             text=text,
-            summary=_extract_summary_from_meta(meta),
+            summary=page_summary,
             text_hash=body_hash,
             source_item_id=source_item_id,
             domains=tuple(domains),
@@ -849,8 +896,66 @@ class IndexCoordinator:
             self.vector.upsert_doc(entry["doc"], entry["chunks"], chunk_ids)
         pending.clear()
 
+    @staticmethod
+    def _collect_report_revs(
+        src_db: sqlite3.Connection, item_disps: dict[str, str]
+    ) -> dict[str, tuple[str, str, str]]:
+        out: dict[str, tuple[str, str, str]] = {}
+        available = {str(r[0]) for r in src_db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for sql in (
+            """SELECT ris.item_id,
+                      COALESCE(json_extract(rr.report_json, '$.id'), rr.id) AS rep_rev,
+                      COALESCE(json_extract(rr.report_json, '$.edited_at'), rr.created_at) AS rep_ts
+               FROM reading_item_sources ris
+               JOIN reading_reports rr ON rr.source_id = ris.source_id
+               WHERE rr.status = 'ready' AND rr.report_json IS NOT NULL
+               ORDER BY rep_ts DESC""",
+            """SELECT i.id AS item_id,
+                      COALESCE(json_extract(rr.report_json, '$.id'), rr.id) AS rep_rev,
+                      COALESCE(json_extract(rr.report_json, '$.edited_at'), rr.created_at) AS rep_ts
+               FROM items i
+               JOIN item_revisions ir ON ir.revision_id = i.revision_id
+               JOIN reading_source_revisions rsr ON rsr.source_hash = i.source_hash AND rsr.text_hash = ir.text_hash
+               JOIN reading_reports rr ON rr.source_id = rsr.id
+               WHERE rr.status = 'ready' AND rr.report_json IS NOT NULL
+               ORDER BY rep_ts DESC""",
+            """SELECT i.id AS item_id, ('ext:' || er.revision || ':' || COALESCE(er.updated_at,'')) AS rep_rev,
+                      COALESCE(er.updated_at, '') AS rep_ts
+               FROM items i
+               JOIN external_reading_reports er ON er.revision = ('original:' || i.source_hash)""",
+            """SELECT rir.item_id, ('ext:' || er.revision || ':' || COALESCE(er.updated_at,'')) AS rep_rev,
+                      COALESCE(er.updated_at, '') AS rep_ts
+               FROM reading_item_external_revisions rir
+               JOIN external_reading_reports er ON er.revision = rir.external_revision
+               ORDER BY er.updated_at DESC""",
+            """SELECT ris.item_id, ('ext:' || er.revision || ':' || COALESCE(er.updated_at,'')) AS rep_rev,
+                      COALESCE(er.updated_at, '') AS rep_ts
+               FROM reading_item_sources ris
+               JOIN external_reading_reports er
+                 ON er.revision = ('source:' || ris.source_id) OR er.revision = ('original:' || ris.item_source_hash)
+               ORDER BY er.updated_at DESC""",
+            """SELECT i.id AS item_id, ('ext:' || er.revision || ':' || COALESCE(er.updated_at,'')) AS rep_rev,
+                      COALESCE(er.updated_at, '') AS rep_ts
+               FROM items i
+               JOIN item_revisions ir ON ir.revision_id = i.revision_id
+               JOIN reading_source_revisions rsr ON rsr.source_hash = i.source_hash AND rsr.text_hash = ir.text_hash
+               JOIN external_reading_reports er ON er.revision = ('source:' || rsr.id)
+               ORDER BY er.updated_at DESC""",
+        ):
+            if not set(re.findall(r"(?:FROM|JOIN)\s+(\w+)", sql)).issubset(available):
+                continue
+            for r in src_db.execute(sql).fetchall():
+                iid = str(r["item_id"])
+                if iid in item_disps and f"report:{iid}" not in out:
+                    out[f"report:{iid}"] = (
+                        str(r["rep_rev"] or ""),
+                        str(r["rep_ts"] or ""),
+                        item_disps[iid],
+                    )
+        return out
+
     def ensure_indexed(self, *, sync_relations: bool = True, force: bool = False) -> dict[str, Any]:
-        """两阶段增量对账补建：只补缺失或 revision 变化的文档，已同步时毫秒级返回。"""
+        """增量消费 search_changelog，冷建/签名变更/代际重置时自动回退全量对账。"""
         if self.workspace is None or not Path(self.workspace.db_path).exists():
             return {"indexed": 0, "deleted": 0, "relations_updated": 0}
         with self._backfill_lock:
@@ -858,129 +963,149 @@ class IndexCoordinator:
             with self._open_source_db() as src_db:
                 src_db.execute("BEGIN")
                 wm = self._compute_watermark(src_db)
-                force = (force or self.catalog.get_meta("index_signature") != self.index_signature
+                src_epoch = get_workspace_epoch(src_db)
+                seq_row = src_db.execute("SELECT COALESCE(MAX(seq), 0) FROM search_changelog").fetchone()
+                cur_max_seq = int(seq_row[0]) if seq_row else 0
+                idx_epoch = self.catalog.get_meta("workspace_epoch")
+                last_raw = self.catalog.get_meta("last_synced_seq", "-1")
+                last_seq = int(last_raw) if last_raw.lstrip("-").isdigit() else -1
+                force = (force or not src_epoch or idx_epoch != src_epoch or last_seq < 0 or cur_max_seq < last_seq
+                         or self.catalog.get_meta("index_signature") != self.index_signature
                          or self.catalog.get_meta("backfill_status", "ready") != "ready")
-                if not force and wm == self._synced_watermark:
+                need_full = force
+                if not need_full and wm == self._synced_watermark and cur_max_seq == last_seq:
                     return {"indexed": 0, "deleted": 0, "relations_updated": 0}
-                src_revs: dict[str, tuple[str, str, str]] = {}
-                for r in src_db.execute(
-                    """SELECT i.id, i.revision_id, i.updated_at,
-                              COALESCE(c.disposition, 'keep') AS disposition,
-                              json_extract(r.metadata, '$.status') AS status,
-                              json_extract(r.metadata, '$.withdrawn') AS withdrawn
-                       FROM items i
-                       JOIN item_revisions r ON r.revision_id = i.revision_id
-                       LEFT JOIN library_curation c ON c.item_id = i.id AND c.revision_id = i.revision_id"""
-                ).fetchall():
-                    if r["withdrawn"] or r["status"] in ("withdrawn", "revoked", "deleted"):
-                        continue
-                    src_revs[f"item:{r['id']}"] = (
-                        str(r["revision_id"]),
-                        str(r["updated_at"] or ""),
-                        str(r["disposition"] or "keep"),
-                    )
-                for sql in (
-                    """SELECT ris.item_id,
-                              COALESCE(json_extract(rr.report_json, '$.id'), rr.id) AS rep_rev,
-                              COALESCE(json_extract(rr.report_json, '$.edited_at'), rr.created_at) AS rep_ts
-                       FROM reading_item_sources ris
-                       JOIN reading_reports rr ON rr.source_id = ris.source_id
-                       WHERE rr.status = 'ready' AND rr.report_json IS NOT NULL
-                       ORDER BY rep_ts DESC""",
-                    """SELECT i.id AS item_id,
-                              COALESCE(json_extract(rr.report_json, '$.id'), rr.id) AS rep_rev,
-                              COALESCE(json_extract(rr.report_json, '$.edited_at'), rr.created_at) AS rep_ts
-                       FROM items i
-                       JOIN item_revisions ir ON ir.revision_id = i.revision_id
-                       JOIN reading_source_revisions rsr ON rsr.source_hash = i.source_hash AND rsr.text_hash = ir.text_hash
-                       JOIN reading_reports rr ON rr.source_id = rsr.id
-                       WHERE rr.status = 'ready' AND rr.report_json IS NOT NULL
-                       ORDER BY rep_ts DESC""",
-                    """SELECT i.id AS item_id, ('ext:' || er.revision || ':' || COALESCE(er.updated_at,'')) AS rep_rev,
-                              COALESCE(er.updated_at, '') AS rep_ts
-                       FROM items i
-                       JOIN external_reading_reports er ON er.revision = ('original:' || i.source_hash)""",
-                    """SELECT rir.item_id, ('ext:' || er.revision || ':' || COALESCE(er.updated_at,'')) AS rep_rev,
-                              COALESCE(er.updated_at, '') AS rep_ts
-                       FROM reading_item_external_revisions rir
-                       JOIN external_reading_reports er ON er.revision = rir.external_revision
-                       ORDER BY er.updated_at DESC""",
-                    """SELECT ris.item_id, ('ext:' || er.revision || ':' || COALESCE(er.updated_at,'')) AS rep_rev,
-                              COALESCE(er.updated_at, '') AS rep_ts
-                       FROM reading_item_sources ris
-                       JOIN external_reading_reports er
-                         ON er.revision = ('source:' || ris.source_id) OR er.revision = ('original:' || ris.item_source_hash)
-                       ORDER BY er.updated_at DESC""",
-                    """SELECT i.id AS item_id, ('ext:' || er.revision || ':' || COALESCE(er.updated_at,'')) AS rep_rev,
-                              COALESCE(er.updated_at, '') AS rep_ts
-                       FROM items i
-                       JOIN item_revisions ir ON ir.revision_id = i.revision_id
-                       JOIN reading_source_revisions rsr ON rsr.source_hash = i.source_hash AND rsr.text_hash = ir.text_hash
-                       JOIN external_reading_reports er ON er.revision = ('source:' || rsr.id)
-                       ORDER BY er.updated_at DESC""",
-                ):
-                    try:
-                        for r in src_db.execute(sql).fetchall():
-                            iid = str(r["item_id"])
-                            if f"item:{iid}" in src_revs and f"report:{iid}" not in src_revs:
-                                src_revs[f"report:{iid}"] = (
-                                    str(r["rep_rev"] or ""),
-                                    str(r["rep_ts"] or ""),
-                                    src_revs[f"item:{iid}"][2],
-                                )
-                    except sqlite3.Error:
-                        pass
-                has_pages = (
-                    src_db.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_pages'"
-                    ).fetchone()
-                    is not None
-                )
-                if has_pages:
-                    for r in src_db.execute(
-                        "SELECT p.id, p.revision_id, r.metadata FROM knowledge_pages p "
-                        "JOIN knowledge_revisions r ON r.revision_id=p.revision_id"
-                    ).fetchall():
-                        meta = _parse_json(r["metadata"], {})
-                        source_id = meta.get("source_item_id")
-                        if source_id and f"item:{source_id}" not in src_revs:
-                            continue
-                        status = str(meta.get("status") or "active")
-                        disp = "archive" if status in ("retracted", "archived", "deleted") else (
-                            "core" if str(meta.get("trust_tier") or "") == "human_verified" else "keep"
-                        )
-                        src_revs[f"page:{r['id']}"] = (
-                            str(r["revision_id"]),
-                            str(meta.get("updated_at") or meta.get("published_at") or ""),
-                            disp,
-                        )
 
-                with self.catalog.connection() as idx_db:
-                    idx_revs = {
-                        str(r["doc_key"]): (
+                to_delete: list[str] = []
+                to_upsert: list[str] = []
+                idx_revs: dict[str, tuple[str, str, str]] = {}
+
+                if not need_full:
+                    latest_op: dict[str, str] = {}
+                    for r in src_db.execute(
+                        "SELECT seq, doc_key, op FROM search_changelog WHERE seq > ? ORDER BY seq ASC",
+                        (last_seq,),
+                    ).fetchall():
+                        dk = str(r["doc_key"] or "")
+                        if dk in {"*", "report:*"}:
+                            need_full = True
+                            break
+                        if dk:
+                            latest_op[dk] = str(r["op"] or "upsert")
+                    if not need_full:
+                        del_set: set[str] = set()
+                        up_set: set[str] = set()
+                        for dk, op in latest_op.items():
+                            if op == "delete":
+                                del_set.add(dk)
+                                if dk.startswith("item:"):
+                                    del_set.add(f"report:{dk[5:]}")
+                            else:
+                                up_set.add(dk)
+                                if dk.startswith("item:"):
+                                    up_set.add(f"report:{dk[5:]}")
+                        idx_revs = {dk: ("", "", "") for dk in (del_set | up_set)}
+                        to_delete = sorted(del_set)
+                        to_upsert = [dk for dk in dict.fromkeys(up_set) if dk not in del_set]
+
+                if need_full:
+                    src_revs: dict[str, tuple[str, str, str]] = {}
+                    item_disps: dict[str, str] = {}
+                    for r in src_db.execute(
+                        """SELECT i.id, i.revision_id, i.updated_at,
+                                  COALESCE(c.disposition, 'keep') AS disposition,
+                                  json_extract(r.metadata, '$.status') AS status,
+                                  json_extract(r.metadata, '$.withdrawn') AS withdrawn
+                           FROM items i
+                           JOIN item_revisions r ON r.revision_id = i.revision_id
+                           LEFT JOIN library_curation c ON c.item_id = i.id AND c.revision_id = i.revision_id"""
+                    ).fetchall():
+                        if r["withdrawn"] or r["status"] in ("withdrawn", "revoked", "deleted"):
+                            continue
+                        iid = str(r["id"])
+                        disp = str(r["disposition"] or "keep")
+                        item_disps[iid] = disp
+                        src_revs[f"item:{iid}"] = (
                             str(r["revision_id"]),
                             str(r["updated_at"] or ""),
-                            str(r["disposition"] or "keep"),
+                            disp,
                         )
-                        for r in idx_db.execute(
-                            "SELECT doc_key, revision_id, updated_at, disposition FROM indexed_docs"
-                        ).fetchall()
-                    }
+                    src_revs.update(self._collect_report_revs(src_db, item_disps))
+                    has_pages = (
+                        src_db.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_pages'"
+                        ).fetchone()
+                        is not None
+                    )
+                    if has_pages:
+                        for r in src_db.execute(
+                            "SELECT p.id, p.revision_id, r.metadata FROM knowledge_pages p "
+                            "JOIN knowledge_revisions r ON r.revision_id=p.revision_id"
+                        ).fetchall():
+                            meta = _parse_json(r["metadata"], {})
+                            source_id = meta.get("source_item_id")
+                            if source_id and f"item:{source_id}" not in src_revs:
+                                continue
+                            status = str(meta.get("status") or "active")
+                            disp = "archive" if status in ("retracted", "archived", "deleted") else (
+                                "core" if str(meta.get("trust_tier") or "") == "human_verified" else "keep"
+                            )
+                            src_revs[f"page:{r['id']}"] = (
+                                str(r["revision_id"]),
+                                str(meta.get("updated_at") or meta.get("published_at") or ""),
+                                disp,
+                            )
 
-                to_delete = [dk for dk in idx_revs if dk not in src_revs]
-                changed = {dk for dk, rev in src_revs.items() if force or idx_revs.get(dk) != rev}
-                to_upsert = [
-                    dk for dk in src_revs
-                    if dk in changed or (dk.startswith("report:") and f"item:{dk[7:]}" in changed)
-                ]
+                    with self.catalog.connection() as idx_db:
+                        idx_revs = {
+                            str(r["doc_key"]): (
+                                str(r["revision_id"]),
+                                str(r["updated_at"] or ""),
+                                str(r["disposition"] or "keep"),
+                            )
+                            for r in idx_db.execute(
+                                "SELECT doc_key, revision_id, updated_at, disposition FROM indexed_docs"
+                            ).fetchall()
+                        }
+
+                    to_delete = [dk for dk in idx_revs if dk not in src_revs]
+                    changed = {dk for dk, rev in src_revs.items() if force or idx_revs.get(dk) != rev}
+                    to_upsert = [
+                        dk for dk in src_revs
+                        if dk in changed or (dk.startswith("report:") and f"item:{dk[7:]}" in changed)
+                    ]
 
                 if not force and not to_delete and not to_upsert:
+                    self.catalog.set_meta("workspace_epoch", src_epoch)
+                    self.catalog.set_meta("last_synced_seq", str(cur_max_seq))
+                    self.catalog.set_meta("index_signature", self.index_signature)
+                    self.catalog.set_meta("backfill_status", "ready")
                     self._synced_watermark = wm
                     return {"indexed": 0, "deleted": 0, "relations_updated": 0}
 
-                self.catalog.set_meta("backfill_status", "running")
-                for dk in to_delete:
+                def _delete_with_cascade(dk: str) -> None:
+                    linked_pages: list[str] = []
+                    if dk.startswith("item:"):
+                        with self.catalog.connection() as idx_db:
+                            linked_pages = [
+                                str(r[0])
+                                for r in idx_db.execute(
+                                    "SELECT doc_key FROM indexed_docs WHERE source_item_id=? AND source_type='knowledge_page'",
+                                    (dk[5:],),
+                                ).fetchall()
+                            ]
                     self.delete_doc(dk)
+                    for pdk in linked_pages:
+                        if pdk not in del_done:
+                            self.delete_doc(pdk)
+                            del_done.add(pdk)
+
+                self.catalog.set_meta("backfill_status", "running")
+                del_done: set[str] = set()
+                for dk in to_delete:
+                    if dk not in del_done:
+                        del_done.add(dk)
+                        _delete_with_cascade(dk)
 
                 touched_works: list[str] = []
                 use_batch = isinstance(self.lexical, SqliteFts5LexicalPlugin)
@@ -988,9 +1113,9 @@ class IndexCoordinator:
                 for dk in to_upsert:
                     doc = self._load_document(src_db, dk)
                     if doc is None:
-                        if dk in idx_revs:
-                            self.delete_doc(dk)
-                            to_delete.append(dk)
+                        if dk in idx_revs and dk not in del_done:
+                            del_done.add(dk)
+                            _delete_with_cascade(dk)
                         continue
                     touched_works.append(doc.work_key)
                     if use_batch:
@@ -1014,12 +1139,14 @@ class IndexCoordinator:
                 rel_updated = 0
                 if sync_relations:
                     rel_updated = self.drain_relation_queue(max_works=max(len(touched_works), 64))
+                self.catalog.set_meta("workspace_epoch", src_epoch)
+                self.catalog.set_meta("last_synced_seq", str(cur_max_seq))
                 self.catalog.set_meta("index_signature", self.index_signature)
                 self.catalog.set_meta("backfill_status", "ready")
                 self._synced_watermark = self._compute_watermark(src_db)
                 return {
                     "indexed": len(touched_works),
-                    "deleted": len(to_delete),
+                    "deleted": len(del_done),
                     "relations_updated": rel_updated,
                 }
 
@@ -1064,7 +1191,7 @@ class SearchRuntime:
             relation=relation,
         )
         versions = [(p.capabilities.name, p.capabilities.version) for p in (processor, lexical, vector, relation)]
-        fingerprint = json.dumps([2, versions, index_config], sort_keys=True).encode()
+        fingerprint = json.dumps([5, versions, index_config], sort_keys=True).encode()
         self.coordinator.index_signature = hashlib.sha256(fingerprint).hexdigest()
         self.pipeline = RetrievalPipeline(
             processor=processor,

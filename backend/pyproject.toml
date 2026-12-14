@@ -27,6 +27,7 @@ where = ["."]
 mica = [
   "packs/catalog.d/*.toml",
   "packs/catalog.d/packs/*.toml",
+  "config/defaults.toml",
   "skills/builtin/*/*/SKILL.md",
   "skills/builtin/*/*/references/*.md",
   "packs/*.pyd",

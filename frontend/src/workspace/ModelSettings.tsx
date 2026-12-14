@@ -149,11 +149,13 @@ function appLabel(label: string) {
   return label.split("（", 1)[0];
 }
 
-export function ModelSettings({ active, tab, application, onTabChange, onChanged }: {
+export function ModelSettings({ active, mode = "main", tab = "pool", application, onTabChange, onOpenRoutes, onChanged }: {
   active: boolean;
-  tab: ModelSettingsTab;
+  mode?: "main" | "routes";
+  tab?: ModelSettingsTab;
   application?: string;
   onTabChange: (tab: ModelSettingsTab, app?: string) => void;
+  onOpenRoutes?: (app?: string) => void;
   onChanged: () => void;
 }) {
   const [editor, setEditor] = useState<{ saved: ModelPoolResponse; draft: PoolDraft } | null>(null);
@@ -169,10 +171,11 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
   const [currencyByUid, setCurrencyByUid] = useState<Record<string, PricingCurrency>>({});
   const [budget, setBudget] = useState<Record<"model" | "search", { used: number; cap: number }> | null>(null);
   const testOp = useRef<AiOperation | null>(null);
-  const editsModels = tab === "pool" || tab === "routes" || tab === "add";
+  const isRoutes = mode === "routes";
+  const editsModels = isRoutes || tab === "pool" || tab === "add";
   const loaded = editor !== null;
   const readPool = active && editsModels && !loaded;
-  const readUsage = active && tab === "usage";
+  const readUsage = active && !isRoutes && tab === "usage";
 
   useEffect(() => {
     if (!readPool) return;
@@ -301,9 +304,11 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
   const tabId = tab === "add" ? "pool" : tab;
   return (
     <>
-      <Tabs id="settings-models" className="workspace-tabs-line settings-section-tabs" label="模型与预算"
-        active={tabId} items={modelSettingsTabs} onChange={onTabChange} />
-      <div id="settings-models-panel" className="workspace-stack" role="tabpanel" aria-labelledby={`settings-models-${tabId}`}>
+      {!isRoutes && (
+        <Tabs id="settings-models" className="workspace-tabs-line settings-section-tabs" label="模型与费用"
+          active={tabId} items={modelSettingsTabs} onChange={onTabChange} />
+      )}
+      <div id="settings-models-panel" className="workspace-stack" role="tabpanel" aria-labelledby={!isRoutes ? `settings-models-${tabId}` : undefined}>
         {editsModels && !editor && (
           <div className="settings-panel">
             {loadError ? <div className="workspace-error" role="alert">
@@ -311,11 +316,19 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
             </div> : <p className="workspace-note" role="status">正在加载模型设置…</p>}
           </div>
         )}
-        {draft && tab === "routes" && (app ? (
+        {draft && isRoutes && (app ? (
           <ModelRoutes key={app} app={app} labels={labels} draft={draft}
             recommendations={editor?.saved.app_reasoning_recommendations} patch={patch} busy={saving} />
         ) : <div className="settings-panel"><Empty>当前没有可配置的应用路由。</Empty></div>)}
-        {draft && tab === "pool" && <>
+        {draft && !isRoutes && tab === "pool" && <>
+          {draft.models.length >= 2 && onOpenRoutes && (
+            <div className="settings-link-row">
+              <span className="workspace-note">已接入 {draft.models.length} 个模型，如需为信息处理 / 精读 / 写作 / 睡梦分别指定模型：</span>
+              <button type="button" className="workspace-text" onClick={() => onOpenRoutes()}>
+                前往「高级 → 选择模型」
+              </button>
+            </div>
+          )}
           <ModelInventory presets={editor?.saved.presets ?? []} draft={draft} patch={patch} busy={saving} add={() => onTabChange("add")}
             testingUid={testingUid} results={testResults} test={(model) => { void test(model); }}
             stopTest={() => stopAiOperation(testOp.current)}
@@ -341,7 +354,7 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
               }
             }} />
         </>}
-        {editor && <ConnectModel active={tab === "add"} presets={editor.saved.presets} models={editor.draft.models}
+        {editor && <ConnectModel active={!isRoutes && tab === "add"} presets={editor.saved.presets} models={editor.draft.models}
           busy={saving} back={() => onTabChange("pool")} onTested={() => setUsageKey((value) => value + 1)}
           onImport={(connection, ids) => {
             const imported = importPoolModels(editor.draft.models, connection, ids);
@@ -360,7 +373,7 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
               setNotice("");
             }} />
         )}
-        {tab === "usage" && <>
+        {!isRoutes && tab === "usage" && <>
           {budget && (
             <dl className="settings-budget" aria-label="今日使用量">
               {([["model", "模型调用"], ["search", "搜索"]] as const).map(([key, label]) => (
@@ -382,8 +395,8 @@ export function ModelSettings({ active, tab, application, onTabChange, onChanged
             }}
           />
         </>}
-        {tab === "budget" && <BudgetSettings onSaved={onChanged} />}
-        {tab === "search" && <SearchProviderSettings onSaved={onChanged} />}
+        {!isRoutes && tab === "budget" && <BudgetSettings onSaved={onChanged} />}
+        {!isRoutes && tab === "search" && <SearchProviderSettings onSaved={onChanged} />}
       </div>
     </>
   );

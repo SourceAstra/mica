@@ -288,7 +288,7 @@ export function WorkspaceApp({
         tasteRevision={tasteRevision}
         unseenSleepUpdate={unseenSleepUpdate}
         updateInfo={updateInfo}
-        openAboutUpdates={() => openSettings("about")}
+        openAboutUpdates={() => openSettings("data", "about")}
         openSearch={() => {
           go("search");
           window.setTimeout(() => {
@@ -428,7 +428,8 @@ export function WorkspaceApp({
             onDirtyChange={updateEditorDirty} settingsVersion={settingsVersion} />
         </div>}
         {screen.page === "settings" && <SettingsView tab={screen.tab} discoveryTab={screen.discoveryTab}
-          modelTab={screen.modelTab} modelApp={screen.modelApp} sourceId={screen.sourceId} settingsVersion={settingsVersion}
+          modelTab={screen.modelTab} preferenceTab={screen.preferenceTab} dataTab={screen.dataTab}
+          modelApp={screen.modelApp} sourceId={screen.sourceId} settingsVersion={settingsVersion}
           onTabChange={openSettings} backHref={settingsBackId ? outputLocation(settingsBackId) : undefined}
           domains={domains} profileDomains={profile.domains} onChanged={() => { refresh(); setSettingsVersion((value) => value + 1); }}
           openProfile={openProfile}
@@ -457,7 +458,7 @@ export function WorkspaceApp({
           info={updateInfo}
           onSnooze={snoozeUpdate}
           onDismiss={dismissUpdate}
-          onOpenAbout={() => openSettings("about")}
+          onOpenAbout={() => openSettings("data", "about")}
         />
       )}
 

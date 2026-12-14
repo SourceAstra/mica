@@ -172,7 +172,10 @@ class WorkspaceStore:
     """每次操作独立连接；CAS 先持久化，SQLite 短事务只提交引用。"""
 
     def __init__(self, root: Path):
+        from mica.config import runtime_config
+
         self.root = Path(root)
+        runtime_config.set_data_root(self.root)
         self.db_path = self.root / "runtime.sqlite"
         self.objects = self.root / "objects" / "sha256"
         self._withdraw_hooks: list[Callable[[dict[str, Any]], None]] = []
@@ -198,6 +201,13 @@ class WorkspaceStore:
     def add_withdraw_hook(self, hook: Callable[[dict[str, Any]], None]) -> None:
         self._withdraw_hooks.append(hook)
 
+    @staticmethod
+    def _migrate_curation_revision(db: sqlite3.Connection, item_id: str, revision_id: str) -> None:
+        db.execute(
+            "UPDATE library_curation SET revision_id=? WHERE item_id=?",
+            (revision_id, item_id),
+        )
+
     def mark_item_verified(
         self,
         item_id: str,
@@ -209,7 +219,7 @@ class WorkspaceStore:
         """items.trust_tier='human_verified' 的单一事实源写入入口，自动保持 item_revisions 与检索索引同步。"""
         def _apply(conn: sqlite3.Connection) -> bool:
             row = conn.execute(
-                """SELECT i.id, i.revision_id, i.trust_tier, r.metadata
+                """SELECT i.id, i.revision_id, i.trust_tier, r.metadata, r.text_hash
                    FROM items i
                    JOIN item_revisions r ON r.item_id=i.id AND r.revision_id=i.revision_id
                    WHERE i.id=?""",
@@ -218,7 +228,13 @@ class WorkspaceStore:
             if row is None:
                 return False
             meta = json.loads(row["metadata"]) if row["metadata"] else {}
-            changed = row["trust_tier"] != "human_verified" or meta.get("trust_tier") != "human_verified"
+            if meta.get("withdrawn") or meta.get("status") in {"withdrawn", "deleted", "revoked", "text_unavailable", "metadata_only"}:
+                raise WorkspaceError("当前资料无法核验", 409)
+            changed = (
+                row["trust_tier"] != "human_verified"
+                or meta.get("trust_tier") != "human_verified"
+                or meta.get("verification_state") != "human_verified"
+            )
             if update_status and meta.get("status") == "ai_anchored":
                 meta["status"] = "excerpt_reviewed"
                 changed = True
@@ -226,15 +242,14 @@ class WorkspaceStore:
                 return False
             ts = _now()
             meta["trust_tier"] = "human_verified"
+            meta["verification_state"] = "human_verified"
             meta["updated_at"] = ts
-            conn.execute(
-                "UPDATE item_revisions SET metadata=? WHERE revision_id=?",
-                (_json(meta), row["revision_id"]),
-            )
-            conn.execute(
-                "UPDATE items SET trust_tier='human_verified', updated_at=? WHERE id=?",
-                (ts, item_id),
-            )
+            meta["revision_id"] = _id()
+            conn.execute("INSERT INTO item_revisions VALUES (?,?,?,?)",
+                         (meta["revision_id"], item_id, _json(meta), row["text_hash"]))
+            conn.execute("UPDATE items SET revision_id=?, trust_tier='human_verified', updated_at=? WHERE id=?",
+                         (meta["revision_id"], ts, item_id))
+            self._migrate_curation_revision(conn, item_id, meta["revision_id"])
             return True
 
         if db is not None:
@@ -392,6 +407,7 @@ class WorkspaceStore:
             ensure_shared_schema(db)
             track_search_changes(db, "items", "item_revisions", "item_topics", "library_curation")
             db.execute("PRAGMA user_version=1")
+        self.reconcile_item_texts()
         self._sync_dir(self.root)
 
     def _path(self, digest: str) -> Path:
@@ -604,6 +620,7 @@ class WorkspaceStore:
         legacy: dict[str, Any] | None = None,
         topics: list[str] | None = None,
         on_imported: Callable[[sqlite3.Connection, dict[str, Any]], None] | None = None,
+        extraction: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         selected = self.clean_topics(topics) if topics is not None else []
         filename = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
@@ -626,6 +643,11 @@ class WorkspaceStore:
             raise WorkspaceError("资料来源类别无效")
         if visibility not in ("local_only", "public_source"):
             raise WorkspaceError("资料可见性取值无效")
+        if media_type == "application/pdf" and extraction is None and not text.strip():
+            from mica.ingest.doc_extract import extract_pdf_structured
+            result = extract_pdf_structured(data)
+            text, extraction = result.text, result.metadata
+        extraction = self._store_extraction(extraction)
         text_bytes = text.encode("utf-8")
         if legacy is not None:
             if legacy.get("schema") != 1 or not legacy.get("path"):
@@ -657,6 +679,8 @@ class WorkspaceStore:
             created_at=ts,
             updated_at=ts,
             status=status,
+            trust_tier="archived_vault",
+            verification_state="unverified",
             summary=text[:240],
             excerpt=None,
             size_bytes=len(data),
@@ -664,6 +688,8 @@ class WorkspaceStore:
             start_line=None,
             end_line=None,
         )
+        if extraction is not None:
+            item["extraction"] = extraction
         if selected:
             item["topics"] = selected
         if legacy is not None:
@@ -677,10 +703,14 @@ class WorkspaceStore:
             ).fetchone()
             if existing:
                 item = self._imported_item(db, existing[0], selected)
+                current = self._item(db, existing[0])
+                if text.strip() and current["text_hash"] == hashlib.sha256(b"").hexdigest():
+                    item = self.upgrade_item_text(existing[0], text_hash=text_hash, text=text,
+                                                  source_hash=source_hash, extraction=extraction, db=db) or item
             else:
                 db.execute(
                     "INSERT INTO items(id,revision_id,source_hash,domain,updated_at,trust_tier,anchor_confidence) VALUES (?,?,?,?,?,?,?)",
-                    (item["id"], item["revision_id"], source_hash, domain, ts, "human_verified", "exact"),
+                    (item["id"], item["revision_id"], source_hash, domain, ts, "archived_vault", "exact"),
                 )
                 db.execute(
                     "INSERT INTO item_revisions VALUES (?,?,?,?)",
@@ -715,6 +745,8 @@ class WorkspaceStore:
             revision_id=_id(),
             updated_at=_now(),
             status="excerpt_reviewed",
+            trust_tier="human_verified",
+            verification_state="human_verified",
             excerpt=excerpt,
             start_line=text.count("\n", 0, start) + 1,
             end_line=text.count("\n", 0, start + len(excerpt) - 1) + 1,
@@ -730,8 +762,174 @@ class WorkspaceStore:
                 "UPDATE items SET revision_id=?,updated_at=?,trust_tier='human_verified' WHERE id=?",
                 (item["revision_id"], item["updated_at"], item_id),
             )
+            self._migrate_curation_revision(db, item_id, item["revision_id"])
         self.sync_search(item_id=item_id)
         return item
+
+    def _store_extraction(self, extraction: dict[str, Any] | None) -> dict[str, Any] | None:
+        if extraction is None:
+            return None
+        compact = dict(extraction)
+        positions = {key: compact.pop(key) for key in ("page_offsets", "blocks", "tables") if key in compact}
+        if positions:
+            compact["structure_hash"] = self.write_object(_json(positions).encode("utf-8"))
+        return compact
+
+    @staticmethod
+    def _human_verified(meta: dict[str, Any]) -> bool:
+        if meta.get("verification_state"):
+            return meta["verification_state"] == "human_verified"
+        return meta.get("status") == "excerpt_reviewed" or (
+            meta.get("trust_tier") == "human_verified"
+            and meta.get("status") not in ("pending_review", "metadata_only", "archived", "text_unavailable")
+        )
+
+    def upgrade_item_text(
+        self, item_id: str, *, text_hash: str, summary: str | None = None,
+        source_hash: str | None = None, text_origin: str = "reading_full_text",
+        extraction: dict[str, Any] | None = None, text: str | None = None,
+        expected_revision: str | None = None, sync_index: bool = True,
+        db: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        """追加不可变修订；新正文必须重新接地核验，历史凭据保持原版本。"""
+        body = text if text is not None else self.read_object(text_hash).decode("utf-8")
+        if text is not None and hashlib.sha256(text.encode("utf-8")).hexdigest() != text_hash:
+            raise WorkspaceError("正文与引用哈希不一致", 409)
+        extraction = self._store_extraction(extraction)
+
+        def _apply(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                """SELECT i.revision_id, i.source_hash, i.trust_tier, r.text_hash, r.metadata
+                   FROM items i JOIN item_revisions r ON r.revision_id=i.revision_id WHERE i.id=?""", (item_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            if expected_revision and row["revision_id"] != expected_revision:
+                raise WorkspaceError("资料版本已变更，请重试", 409)
+            meta = json.loads(row["metadata"])
+            if meta.get("status") in ("withdrawn", "revoked", "deleted") or meta.get("withdrawn"):
+                return None
+            if not body.strip() and text_hash != row["text_hash"]:
+                return None
+            previous_source = meta.get("source_sha256") or row["source_hash"]
+            target_source = source_hash or previous_source
+            excerpt = meta.get("excerpt")
+            pos = body.find(excerpt) if isinstance(excerpt, str) and excerpt.strip() else -1
+            human = self._human_verified(meta)
+            anchored = meta.get("status") == "ai_anchored"
+            verified = human and (pos >= 0 or (not excerpt and text_hash == row["text_hash"]
+                                  and meta.get("trust_tier") == "human_verified"))
+            tier = "human_verified" if verified else "ai_anchored" if anchored and pos >= 0 else "archived_vault"
+            state = tier if tier != "archived_vault" else "unverified"
+            if (row["text_hash"] == text_hash and meta.get("source_sha256") == target_source
+                    and meta.get("trust_tier") == tier and row["trust_tier"] == tier
+                    and meta.get("verification_state") == state
+                    and (extraction is None or meta.get("extraction") == extraction)):
+                return None
+            ts, new_rev = _now(), _id()
+            meta.update(captured_source_hash=meta.get("captured_source_hash") or row["source_hash"],
+                        source_sha256=target_source, revision_id=new_rev, updated_at=ts,
+                        text_origin=text_origin, summary=summary if summary is not None else body[:240],
+                        trust_tier=tier, verification_state=state)
+            if extraction is not None:
+                meta["extraction"] = extraction
+            elif text_hash != row["text_hash"] or target_source != previous_source:
+                meta.pop("extraction", None)
+            if pos >= 0:
+                meta.update(start_line=body.count("\n", 0, pos) + 1,
+                            end_line=body.count("\n", 0, pos + len(excerpt) - 1) + 1)
+            elif excerpt:
+                meta.update(excerpt=None, start_line=None, end_line=None)
+            if (human or anchored) and tier == "archived_vault" or meta.get("status") in ("metadata_only", "text_unavailable") and body.strip():
+                meta["status"] = "pending_review"
+            conn.execute("INSERT INTO item_revisions VALUES (?,?,?,?)", (new_rev, item_id, _json(meta), text_hash))
+            conn.execute("UPDATE items SET revision_id=?, updated_at=?, trust_tier=? WHERE id=?", (new_rev, ts, tier, item_id))
+            self._migrate_curation_revision(conn, item_id, new_rev)
+            return meta
+
+        if db is not None:
+            return _apply(db)
+        with self.connection(write=True) as wdb:
+            updated = _apply(wdb)
+        if updated is not None and sync_index:
+            self.sync_search(item_id=item_id)
+        return updated
+
+    def reconcile_item_texts(self) -> None:
+        """信任元数据按批迁移，仅正文变化时读取 CAS；并发冲突保留重试入口。"""
+        from . import runlog
+
+        marker, after, failed = "item_text_contract_v1", "", False
+        with self.connection() as db:
+            if db.execute("SELECT 1 FROM workspace_meta WHERE key=?", (marker,)).fetchone():
+                return
+            linked = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reading_item_sources'").fetchone())
+        while True:
+            with self.connection() as db:
+                join = """LEFT JOIN reading_item_sources l ON l.item_id=i.id
+                    AND l.item_source_hash=json_extract(r.metadata,'$.source_sha256')
+                    LEFT JOIN reading_source_revisions s ON s.id=l.source_id AND s.coverage='full_text'
+                    AND s.source_hash<>s.text_hash""" if linked else ""
+                capture = ("s.id AS captured_id, s.text_hash AS captured_text, s.source_hash AS captured_source"
+                           if linked else "NULL AS captured_text, NULL AS captured_source")
+                rows = db.execute(f"""SELECT i.id, i.revision_id, i.trust_tier, r.text_hash, r.metadata, {capture}
+                    FROM items i JOIN item_revisions r ON r.revision_id=i.revision_id {join}
+                    WHERE i.id>? ORDER BY i.id LIMIT 100""", (after,)).fetchall()
+            if not rows:
+                break
+            trust_updates = []
+            for row in rows:
+                after = row["id"]
+                meta = json.loads(row["metadata"])
+                if meta.get("status") in ("withdrawn", "revoked", "deleted") or meta.get("withdrawn"):
+                    continue
+                try:
+                    text_hash, source_hash = row["text_hash"], meta.get("source_sha256")
+                    changed = row["captured_text"] and (row["captured_text"] != text_hash or row["captured_source"] != source_hash)
+                    empty_pdf = text_hash == hashlib.sha256(b"").hexdigest() and meta.get("media_type") == "application/pdf"
+                    if not changed and not empty_pdf:
+                        human = self._human_verified(meta)
+                        tier = "human_verified" if human else "ai_anchored" if meta.get("status") == "ai_anchored" else "archived_vault"
+                        state = tier if tier != "archived_vault" else "unverified"
+                        if row["trust_tier"] != tier or meta.get("trust_tier") != tier or meta.get("verification_state") != state:
+                            meta.update(revision_id=_id(), trust_tier=tier, verification_state=state)
+                            trust_updates.append((row, meta))
+                        continue
+                    if changed:
+                        self.read_object(row["captured_source"])
+                        text_hash, source_hash = row["captured_text"], row["captured_source"]
+                    body = self.read_object(text_hash).decode("utf-8")
+                    extraction = None
+                    if not body.strip() and meta.get("media_type") == "application/pdf":
+                        from mica.ingest.doc_extract import extract_pdf_structured
+                        result = extract_pdf_structured(self.read_object(source_hash))
+                        body, extraction = result.text, result.metadata
+                        text_hash = self.write_object(body.encode("utf-8"))
+                        extraction = self._store_extraction(extraction)
+                    with self.connection(write=True) as db:
+                        updated = self.upgrade_item_text(row["id"], text_hash=text_hash, text=body, source_hash=source_hash,
+                                                         extraction=extraction, expected_revision=row["revision_id"], db=db)
+                        if updated and changed and text_hash == row["captured_text"]:
+                            db.execute("""INSERT OR IGNORE INTO reading_item_sources(item_id,item_source_hash,source_id)
+                                          VALUES (?,?,?)""", (row["id"], source_hash, row["captured_id"]))
+                except (WorkspaceError, UnicodeError) as exc:
+                    runlog.log("WORKSPACE", "reconcile_text", "deferred", item=row["id"], error=type(exc).__name__)
+                    failed = True
+            if trust_updates:
+                with self.connection(write=True) as db:
+                    for row, meta in trust_updates:
+                        current = db.execute("SELECT revision_id FROM items WHERE id=?", (row["id"],)).fetchone()
+                        if not current or current[0] != row["revision_id"]:
+                            failed = True
+                            continue
+                        db.execute("INSERT INTO item_revisions VALUES (?,?,?,?)", (meta["revision_id"], row["id"], _json(meta), row["text_hash"]))
+                        db.execute("UPDATE items SET revision_id=?, trust_tier=? WHERE id=?", (meta["revision_id"], meta["trust_tier"], row["id"]))
+                        self._migrate_curation_revision(db, row["id"], meta["revision_id"])
+            if len(rows) < 100:
+                break
+        if not failed:
+            with self.connection(write=True) as db:
+                db.execute("INSERT OR IGNORE INTO workspace_meta(key,value) VALUES (?,?)", (marker, "1"))
 
     def import_anchored_item(
         self,
@@ -781,6 +979,7 @@ class WorkspaceStore:
             updated_at=ts,
             status="ai_anchored",
             trust_tier="ai_anchored",
+            verification_state="ai_anchored",
             anchor_confidence=anchor_confidence,
             summary=text[:240],
             excerpt=excerpt,

@@ -8,39 +8,49 @@ export const libraryTabs = [
 ] as const;
 
 export const settingsTabs = [
-  { id: "discovery", label: "发现", group: "日常设置" },
-  { id: "models", label: "模型与预算", group: "日常设置" },
-  { id: "studio", label: "创作台", group: "日常设置" },
-  { id: "language", label: "通用与显示", group: "日常设置" },
-  { id: "prompts", label: "领域策略", group: "规则与连接" },
-  { id: "delivery", label: "手机", group: "规则与连接" },
-  { id: "autonomy", label: "自治", group: "规则与连接" },
-  { id: "workers", label: "后台任务", group: "系统管理" },
-  { id: "mcp", label: "MCP", group: "系统管理" },
-  { id: "storage", label: "存储与备份", group: "系统管理" },
-  { id: "about", label: "关于", group: "系统管理" },
+  { id: "models", label: "模型与费用", group: "日常设置" },
+  { id: "discovery", label: "知识源与更新", group: "日常设置" },
+  { id: "delivery", label: "推送与手机", group: "日常设置" },
+  { id: "preferences", label: "偏好与创作", group: "日常设置" },
+  { id: "data", label: "数据与关于", group: "日常设置" },
+  { id: "routes", label: "选择模型", group: "高级" },
+  { id: "mcp", label: "MCP", group: "高级" },
+  { id: "autonomy", label: "自治模式", group: "高级" },
 ] as const;
 
 export const discoverySettingsTabs = [
-  { id: "automation", label: "采集与预处理" },
-  { id: "sources", label: "知识源" },
-  { id: "connections", label: "外部接入" },
+  { id: "sources", label: "订阅源" },
   { id: "packs", label: "配置包" },
+  { id: "connections", label: "外部接入" },
+  { id: "automation", label: "更新与睡梦" },
 ] as const;
 
 export const modelSettingsTabs = [
   { id: "pool", label: "模型池" },
-  { id: "routes", label: "选择模型" },
   { id: "budget", label: "每日预算" },
   { id: "usage", label: "用量统计" },
   { id: "search", label: "搜索服务" },
+] as const;
+
+export const preferenceSettingsTabs = [
+  { id: "general", label: "输出与显示" },
+  { id: "studio", label: "创作台" },
+  { id: "prompts", label: "领域关注词" },
+] as const;
+
+export const dataSettingsTabs = [
+  { id: "cleanup", label: "清理" },
+  { id: "backups", label: "备份" },
+  { id: "about", label: "关于与诊断" },
 ] as const;
 
 export type LibraryTab = (typeof libraryTabs)[number]["id"];
 export type SettingsTab = (typeof settingsTabs)[number]["id"];
 export type DiscoverySettingsTab = (typeof discoverySettingsTabs)[number]["id"];
 export type ModelSettingsTab = (typeof modelSettingsTabs)[number]["id"] | "add";
-export type SettingsSubtab = DiscoverySettingsTab | ModelSettingsTab;
+export type PreferenceSettingsTab = (typeof preferenceSettingsTabs)[number]["id"];
+export type DataSettingsTab = (typeof dataSettingsTabs)[number]["id"];
+export type SettingsSubtab = DiscoverySettingsTab | ModelSettingsTab | PreferenceSettingsTab | DataSettingsTab;
 
 type OverviewPage = "today" | "inbox" | "search";
 export type WorkspaceLocation =
@@ -49,7 +59,16 @@ export type WorkspaceLocation =
   | { page: "help"; section?: string }
   | { page: "library"; tab: LibraryTab; id?: string }
   | { page: "outputs"; id?: string }
-  | { page: "settings"; tab: SettingsTab; discoveryTab: DiscoverySettingsTab; modelTab: ModelSettingsTab; modelApp?: string; sourceId?: string };
+  | {
+      page: "settings";
+      tab: SettingsTab;
+      discoveryTab: DiscoverySettingsTab;
+      modelTab: ModelSettingsTab;
+      preferenceTab: PreferenceSettingsTab;
+      dataTab: DataSettingsTab;
+      modelApp?: string;
+      sourceId?: string;
+    };
 export type WorkspaceRoute = WorkspaceLocation["page"];
 
 const resourceId = (value?: string) => value && /^[a-zA-Z0-9_-]{1,128}$/.test(value) ? value : undefined;
@@ -75,13 +94,40 @@ export function readWorkspaceLocation(): WorkspaceLocation {
     case "outputs":
       return { page, id: resourceId(view) };
     case "settings": {
-      const modelTab = detail === "add" ? detail : modelSettingsTabs.find((entry) => entry.id === detail)?.id ?? "pool";
+      // 兼容旧 hash 深链映射到收敛后的 5 组 + 高级结构
+      let mappedTab: SettingsTab = settingsTabs.find((entry) => entry.id === view)?.id ?? "models";
+      let mappedPref: PreferenceSettingsTab = preferenceSettingsTabs.find((entry) => entry.id === detail)?.id ?? "general";
+      let mappedData: DataSettingsTab = dataSettingsTabs.find((entry) => entry.id === detail)?.id ?? "about";
+      let modelTab: ModelSettingsTab = detail === "add" ? detail : modelSettingsTabs.find((entry) => entry.id === detail)?.id ?? "pool";
+      let modelApp: string | undefined = view === "routes" ? appKey(detail) : undefined;
+      if (view === "models" && detail === "routes") {
+        mappedTab = "routes";
+        modelTab = "pool";
+        modelApp = appKey(selection);
+      } else if (view === "language" || view === "display") {
+        mappedTab = "preferences";
+        mappedPref = "general";
+      } else if (view === "studio") {
+        mappedTab = "preferences";
+        mappedPref = "studio";
+      } else if (view === "prompts") {
+        mappedTab = "preferences";
+        mappedPref = "prompts";
+      } else if (view === "storage") {
+        mappedTab = "data";
+        mappedData = detail === "backups" ? "backups" : "cleanup";
+      } else if (view === "about") {
+        mappedTab = "data";
+        mappedData = "about";
+      }
       return {
         page,
-        tab: view === "display" ? "language" : (settingsTabs.find((entry) => entry.id === view)?.id ?? "models"),
-        discoveryTab: discoverySettingsTabs.find((entry) => entry.id === detail)?.id ?? "automation",
+        tab: mappedTab,
+        discoveryTab: discoverySettingsTabs.find((entry) => entry.id === detail)?.id ?? "sources",
         modelTab,
-        modelApp: view === "models" && modelTab === "routes" ? appKey(selection) : undefined,
+        preferenceTab: mappedPref,
+        dataTab: mappedData,
+        modelApp,
         sourceId: view === "discovery" && detail === "sources" ? resourceId(selection) : undefined,
       };
     }
@@ -111,11 +157,14 @@ export function libraryTopicsTitle(topics?: string[]): string | undefined {
 
 export function settingsLocation(tab: SettingsTab, subtab?: SettingsSubtab, selection?: string): string {
   const path = `#settings/${tab}`;
-  if (tab === "models" && subtab) {
-    return `${path}/${subtab}${subtab === "routes" && selection ? `/${encodeURIComponent(selection)}` : ""}`;
+  if (tab === "routes" && selection) {
+    return `${path}/${encodeURIComponent(selection)}`;
   }
-  if (tab === "discovery" && subtab) {
-    return `${path}/${subtab}${subtab === "sources" && selection ? `/${encodeURIComponent(selection)}` : ""}`;
+  if (tab === "models" && subtab) {
+    return `${path}/${subtab}`;
+  }
+  if ((tab === "discovery" || tab === "preferences" || tab === "data") && subtab) {
+    return `${path}/${subtab}${tab === "discovery" && subtab === "sources" && selection ? `/${encodeURIComponent(selection)}` : ""}`;
   }
   return path;
 }

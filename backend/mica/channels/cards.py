@@ -7,6 +7,7 @@ import base64
 import re
 from typing import Any
 
+from mica.config import runtime_config
 from mica.channels.engine import VERDICT_LABELS
 from mica.channels.protocol import (
     BriefingHeaderView,
@@ -28,7 +29,6 @@ CARD_VERDICT_LABELS: dict[str, str] = {
 # 信号卡评价档位与桌面端反馈条同一套词
 CARD_RATING_LABELS: dict[str, str] = {"high_value": "高价值", "useful": "有用", "irrelevant": "没用"}
 
-_REPORT_BODY_CAP = 20000  # 仅防异常超大正文撑爆卡片；正常精读由引擎分段
 _FENCE_RE = re.compile(r"```[^\n]*\n?([\s\S]*?)```")
 _IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]*)\)")
@@ -401,7 +401,7 @@ def build_reading_report_card(view: ReadingReportView) -> CardDoc:
     part = view.part if multi else 1
     is_last = not multi or part >= view.parts_total
 
-    body_text = clean_md(view.markdown)[:_REPORT_BODY_CAP] or "（暂无精读内容）"
+    body_text = clean_md(view.markdown)[:int(runtime_config.get("channels", "report_body_cap"))] or "（暂无精读内容）"
     has_url = view.source_url.startswith(("http://", "https://"))
     button_rows = (
         ((CardButton("🔗 查看原文", url=view.source_url, solid=True),),)

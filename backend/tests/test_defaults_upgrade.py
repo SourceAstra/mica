@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from mica.knowledge import budgets
 from mica.knowledge.settings import SettingsStore
 from mica.knowledge.sources import SourceStore
 from mica.knowledge.workspace import WorkspaceStore, _json
@@ -54,11 +55,10 @@ def test_defaults_upgrade_migrates_legacy_and_preserves_custom(tmp_path: Path) -
 
     settings.open()  # 迁移执行
 
-    assert _value(ws, "model")["daily_requests_cap"] == 100
+    assert budgets.read_limit(ws.connection().__enter__(), "model") == 500
     assert _value(ws, "search")["daily_search_cap"] == 100
     policy = _value(ws, "discovery")
-    assert policy["collection"]["time"] == "01:30"
-    assert policy["screening"]["time"] == "03:30"
+    assert policy["sleep"]["use_model"] is True
     assert policy["sleep"]["time"] == "00:30"
     models = {m["uid"]: m for m in _value(ws, "model_pool")["models"]}
     assert models["a"] == {"uid": "a", "max_output_tokens": 32768, "timeout_seconds": 300}
@@ -68,8 +68,8 @@ def test_defaults_upgrade_migrates_legacy_and_preserves_custom(tmp_path: Path) -
 
     # 幂等：标记已写，之后的手工改动不再被迁移触碰
     with ws.connection(write=True) as db:
-        model = json.loads(db.execute("SELECT value FROM workspace_settings WHERE key='model'").fetchone()[0])
-        model["daily_requests_cap"] = 77
-        db.execute("UPDATE workspace_settings SET value=? WHERE key='model'", (_json(model),))
+        search = json.loads(db.execute("SELECT value FROM workspace_settings WHERE key='search'").fetchone()[0])
+        search["daily_search_cap"] = 77
+        db.execute("UPDATE workspace_settings SET value=? WHERE key='search'", (_json(search),))
     settings.open()
-    assert _value(ws, "model")["daily_requests_cap"] == 77
+    assert _value(ws, "search")["daily_search_cap"] == 77

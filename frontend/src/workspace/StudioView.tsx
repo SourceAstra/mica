@@ -47,7 +47,7 @@ const ORIGIN_LABELS: Record<string, string> = {
   delta: "来自智库新变化",
   high_signal: "来自高分信号",
   signal: "来自高价值信号",
-  probe: "来自问题探针",
+  probe: "来自问题追踪",
   column_ai: "AI 专栏精炼",
   user_manual: "自主创建",
   user: "自主创建",
@@ -539,7 +539,7 @@ export function StudioView({
                   method: "POST",
                   body: JSON.stringify({}),
                 });
-                setNotice("已挂起 Q2 补证问题探针。");
+                setNotice("已挂起 Q2 补证问题追踪。");
                 loadAll();
               }}
             >

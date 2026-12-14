@@ -18,6 +18,7 @@ import type {
   ColumnSubtopic,
   DailyBriefingResponse,
   DiscoveryQuerySuggestion,
+  FeedSource,
   Output,
   SignalCluster,
   VaultTopicCluster,
@@ -71,6 +72,7 @@ export function TodayView({
   const [undoItem, setUndoItem] = useState<{ cluster: SignalCluster; effect: string } | null>(null);
   const [probeDraft, setProbeDraft] = useState("");
   const [probeBusy, setProbeBusy] = useState(false);
+  const [startupStats, setStartupStats] = useState<{ total: number; done: number; running: number } | null>(null);
   const undoTimer = useRef<number | null>(null);
   const screening = useScreeningStatus({ refreshKey });
 
@@ -110,6 +112,31 @@ export function TodayView({
   }, [domain, refreshKey, screening.completion]);
 
   useEffect(() => {
+    if (loading || signals.some((s) => (s.latest_seen_day || s.day || "") === briefing?.day)) return;
+    let alive = true;
+    const syncStartups = () => {
+      void api<{ sources: FeedSource[] }>("/sources")
+        .then(({ sources }) => {
+          if (!alive) return;
+          const startups = sources.filter((s) => s.startup_status);
+          const running = startups.filter((s) => ["queued", "running", "retry"].includes(s.startup_status || "")).length;
+          const done = startups.filter((s) => s.startup_status === "complete").length;
+          setStartupStats(startups.length ? { total: startups.length, done, running } : null);
+          if (running === 0 && startups.length > 0) loadBriefing();
+        })
+        .catch(() => {});
+    };
+    syncStartups();
+    const timer = window.setInterval(() => {
+      if (!document.hidden && (startupStats?.running ?? 0) > 0) syncStartups();
+    }, 6000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [loading, briefing?.day, startupStats?.running]);
+
+  useEffect(() => {
     return () => {
       if (undoTimer.current) window.clearTimeout(undoTimer.current);
     };
@@ -140,7 +167,7 @@ export function TodayView({
         }),
       });
       setProbeDraft("");
-      setToast(`已挂起问题探针「${clean}」，命中后将推送至头条流。`);
+      setToast(`已添加问题追踪「${clean}」，命中后将推送至头条流。`);
       loadBriefing();
     } catch (err) {
       setError(message(err));
@@ -337,15 +364,17 @@ export function TodayView({
                     <h3>今日暂无新增高价值信号</h3>
                   </div>
                   <p className="v5-today-status-desc">
-                    {(todayStats?.raw_count ?? 0) > 0
-                      ? (todayStats?.pending_count ?? 0) > 0
-                        ? screening.status?.model_ready === false
-                          ? `今日收到 ${todayStats!.raw_count} 条订阅更新（${todayStats!.pending_count} 条待筛选：尚未配置可用模型），可直接阅读原文，或配置模型后执行 AI 萃取。`
-                          : screening.status?.model_ready === true && !screening.status.automatic_enabled
-                            ? `今日收到 ${todayStats!.raw_count} 条订阅更新（${todayStats!.pending_count} 条待筛选：自动 AI 筛选默认未开启），可前往「发现」执行 AI 萃取或开启定时筛选。`
+                    {(startupStats?.running ?? 0) > 0
+                      ? `正在首次试采信源（已完成 ${startupStats!.done} / 共 ${startupStats!.total} 个），采完后将自动筛选。`
+                      : screening.status?.screening?.running
+                        ? "正在自动筛选与提炼刚采集的新线索，完成后自动展示今日头条。"
+                        : (todayStats?.raw_count ?? 0) > 0
+                          ? (todayStats?.pending_count ?? 0) > 0
+                            ? screening.status?.model_ready === false
+                              ? `今日收到 ${todayStats!.raw_count} 条订阅更新（${todayStats!.pending_count} 条待补充 AI 提炼：尚未配置可用模型），可直接阅读原文或前往「设置 → 模型与费用」接入模型。`
+                              : `今日收到 ${todayStats!.raw_count} 条订阅更新（${todayStats!.pending_count} 条待筛选，将自动接力处理），可直接阅读原文。`
                             : `今日收到 ${todayStats!.raw_count} 条订阅更新，可直接阅读原文。`
-                        : `今日收到 ${todayStats!.raw_count} 条订阅更新，可直接阅读原文。`
-                      : "今日暂无订阅更新。"}
+                          : "今日暂无订阅更新。"}
                   </p>
                   <div className="workspace-actions">
                     <a className="v5-btn primary" href="#discover/collected">
@@ -371,7 +400,7 @@ export function TodayView({
         {/* 右侧轻量化辅助栏（仅保留真正可操作的价值入口） */}
         <aside className="v5-stack">
           <Card
-            title="聚焦与问题探针"
+            title="聚焦与问题追踪"
             icon={HelpCircle}
             action={
               <button type="button" className="workspace-text" onClick={() => openProfile()}>
@@ -434,7 +463,7 @@ export function TodayView({
                 onChange={(e) => setProbeDraft(e.target.value)}
                 placeholder="输入待解问题"
                 maxLength={300}
-                aria-label="新增问题探针"
+                aria-label="新增问题追踪"
               />
               <button type="submit" disabled={probeBusy || !probeDraft.trim()}>
                 {probeBusy ? "保存中" : "挂起追踪"}

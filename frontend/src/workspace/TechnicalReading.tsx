@@ -78,7 +78,8 @@ export type ReadingWorkspaceResponse = {
   visibility: string;
   prepared: boolean;
   attachment: ReadingAttachment;
-  source: null | { id: string; title: string; url: string; coverage: "full_text" | "excerpt" | "none" };
+  source: null | { id: string; title: string; url: string; coverage: "full_text" | "excerpt" | "none";
+    extraction?: { status: "failed" | "truncated" | "needs_ocr" | "ready" } };
   passages: ReadingPassage[];
   report: ReadingReportView;
   reading_claim?: ReadingCardClaim | null;
@@ -252,6 +253,10 @@ function ReadingModeChooser({ ws, needsDownload, modelStatus, hasModel, onChoose
 
 function coverageLabel(ws: ReadingWorkspaceResponse | null): { text: string; tone: string } {
   if (!ws) return { text: "加载中", tone: "neutral" };
+  const status = ws.source?.extraction?.status;
+  if (status === "truncated") return { text: "PDF 正文已截断", tone: "warn" };
+  if (status === "needs_ocr") return { text: "PDF 需文字识别", tone: "warn" };
+  if (status === "failed") return { text: "PDF 正文提取失败", tone: "warn" };
   if (ws.attachment.has_attachment && ws.attachment.downloaded) return { text: "PDF 原件", tone: "mica" };
   const cov = ws.source?.coverage;
   if (cov === "full_text") return { text: "全文对照", tone: "mica" };

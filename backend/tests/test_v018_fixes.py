@@ -23,6 +23,7 @@ _BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(_BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(_BACKEND_ROOT))
 
+from mica.ingest.doc_extract import _collect_pdf_pages
 from mica.channels.hub import ChannelHub
 from mica.channels.plugins.feishu.plugin import FEISHU_MANIFEST
 from mica.channels.protocol import InboundMessage
@@ -35,6 +36,10 @@ from mica.knowledge.sources import SourceStore, _classify_collect_outcome
 from mica.knowledge.workspace import KINDS, WorkspaceError, WorkspaceStore, _id, _now
 
 PEER = "ou_v018_fix_peer"
+
+
+def _inbox_pdf(text: str):
+    return patch("mica.api.workspace.extract_pdf_structured", return_value=_collect_pdf_pages([text], 2 ** 21, "test"))
 
 
 class _StubFeishu:
@@ -269,7 +274,7 @@ class V018FixListTests(unittest.TestCase):
 
         # 1) 飞书长 PDF 附件：收件箱预览被 store 截断到 12,000，但转智库必须从原件重提完整全文（含末尾标记）
         fake_pdf = b"%PDF-1.4\n%mock-long-paper\n%%EOF"
-        with patch("mica.api.workspace._pdf_text_python", return_value=long_text):
+        with patch("mica.ingest.doc_extract.extract_pdf_text", return_value=long_text):
             ing = ingest_mobile_file(
                 self.app, self.hub.store,
                 file_name="attention_is_all_you_need.pdf", data=fake_pdf, channel_id="feishu",
@@ -285,11 +290,11 @@ class V018FixListTests(unittest.TestCase):
         for k, v in vars(self.app).items():
             setattr(app.state, k, v)
 
-        async def _fake_async_pdf_text(data: bytes) -> str:
+        def _fake_pdf(data: bytes):
             self.assertEqual(data, fake_pdf)
-            return long_text
+            return _collect_pdf_pages([long_text], 2 ** 21, "test")
 
-        with patch("mica.api.inbox._pdf_text", side_effect=_fake_async_pdf_text), TestClient(app) as client:
+        with patch("mica.api.workspace.extract_pdf_structured", side_effect=_fake_pdf), TestClient(app) as client:
             resp = client.post(f"/api/v1/inbox/mobile/{ing['clip_id']}/accept", json={"is_private": True})
         self.assertEqual(resp.status_code, 200)
         item_id = resp.json()["item_id"]
@@ -633,11 +638,11 @@ class V018FixListTests(unittest.TestCase):
             ws = app.state.workspace
 
             # 1) P1：飞书上传 PDF → 送入发现精选 → 伴读识别为已下载 PDF 且原件接口返回 200
-            with patch("mica.api.workspace._pdf_text_python", return_value="Attention Is All You Need full text."):
+            with patch("mica.ingest.doc_extract.extract_pdf_text", return_value="Attention Is All You Need full text."):
                 ing = ingest_mobile_file(
                     app.state, store, file_name="attention.pdf", data=fake_pdf, channel_id="feishu",
                 )
-            with patch("mica.api.inbox._pdf_text", return_value="Attention Is All You Need full text."):
+            with _inbox_pdf("Attention Is All You Need full text."):
                 r_pdf1 = client.post(f"/api/v1/inbox/mobile/{ing['clip_id']}/accept", json={"is_private": False})
             self.assertEqual(r_pdf1.status_code, 200, r_pdf1.text)
             cand_id1 = r_pdf1.json()["candidate_id"]
@@ -668,7 +673,7 @@ class V018FixListTests(unittest.TestCase):
                 content="Attention Is All You Need", original_hash=pdf_hash,
                 media_type="application/pdf", channel_id="weixin", status="captured",
             )
-            with patch("mica.api.inbox._pdf_text", return_value="Attention Is All You Need full text."):
+            with _inbox_pdf("Attention Is All You Need full text."):
                 r_pdf2 = client.post(f"/api/v1/inbox/mobile/{clip_wx['id']}/accept", json={"is_private": False})
             self.assertEqual(r_pdf2.status_code, 200, r_pdf2.text)
             cand_id2 = r_pdf2.json()["candidate_id"]
@@ -731,11 +736,11 @@ class V018FixListTests(unittest.TestCase):
             app.state.profiles.current = lambda: {"id": "test", "name": "Test"}
             store = app.state.channel_hub.store
 
-            with patch("mica.api.workspace._pdf_text_python", return_value=full_body):
+            with patch("mica.ingest.doc_extract.extract_pdf_text", return_value=full_body):
                 ing = ingest_mobile_file(
                     app.state, store, file_name="feishu_paper.pdf", data=fake_pdf, channel_id="feishu",
                 )
-            with patch("mica.api.inbox._pdf_text", return_value=full_body):
+            with _inbox_pdf(full_body):
                 acc = client.post(f"/api/v1/inbox/mobile/{ing['clip_id']}/accept", json={"is_private": False})
             self.assertEqual(acc.status_code, 200, acc.text)
             cand_id = acc.json()["candidate_id"]
@@ -751,7 +756,7 @@ class V018FixListTests(unittest.TestCase):
             self.assertEqual(pdf_resp.content, fake_pdf)
 
             # 点「取回原文」后重开，依然保持 full_text，不会退回 excerpt
-            with patch("mica.api.workspace._pdf_text_python", return_value=full_body):
+            with patch("mica.knowledge.reading_sources.extract_pdf_structured", return_value=_collect_pdf_pages([full_body], 2 ** 21, "test")):
                 prep = client.post(
                     f"/api/v1/reader/candidate/{cand_id}/prepare",
                     json={"mode": "full", "refresh": True},
@@ -786,7 +791,7 @@ class V018FixListTests(unittest.TestCase):
                 store1 = app1.state.channel_hub.store
                 ws1 = app1.state.workspace
 
-                with patch("mica.api.workspace._pdf_text_python", return_value="PDF body"):
+                with patch("mica.ingest.doc_extract.extract_pdf_text", return_value="PDF body"):
                     c1 = ingest_mobile_file(app1.state, store1, file_name="c1.pdf", data=fake_pdf1, channel_id="feishu")["clip_id"]
                     c2 = ingest_mobile_file(app1.state, store1, file_name="c2.pdf", data=fake_pdf2, channel_id="feishu")["clip_id"]
                     c3 = ingest_mobile_file(app1.state, store1, file_name="c3.pdf", data=fake_pdf3, channel_id="feishu")["clip_id"]
@@ -801,7 +806,7 @@ class V018FixListTests(unittest.TestCase):
                 self.assertEqual(client1.post(f"/api/v1/inbox/mobile/{c1}/dismiss").status_code, 409)
 
                 # c3：发现写入已完成，但在写回 status='imported' 前进程崩溃
-                with patch("mica.api.inbox._pdf_text", return_value="PDF body 3"):
+                with _inbox_pdf("PDF body 3"):
                     r3 = client1.post(f"/api/v1/inbox/mobile/{c3}/accept", json={"is_private": False})
                 self.assertEqual(r3.status_code, 200, r3.text)
                 cand3, clus3 = r3.json()["candidate_id"], r3.json()["cluster_id"]
@@ -812,7 +817,7 @@ class V018FixListTests(unittest.TestCase):
                     )
 
                 # c4：本机智库写入已完成，但在写回 status='imported' 前进程崩溃
-                with patch("mica.api.inbox._pdf_text", return_value="PDF body 4"):
+                with _inbox_pdf("PDF body 4"):
                     r4 = client1.post(f"/api/v1/inbox/mobile/{c4}/accept", json={"is_private": True})
                 self.assertEqual(r4.status_code, 200, r4.text)
                 item4 = r4.json()["item_id"]
@@ -838,7 +843,7 @@ class V018FixListTests(unittest.TestCase):
                 self.assertEqual(store2.get_mobile_inbox_item(c4)["status"], "imported")
 
                 # c1 重试接受成功且只建 1 条，c2 可正常丢弃
-                with patch("mica.api.inbox._pdf_text", return_value="PDF body 1"):
+                with _inbox_pdf("PDF body 1"):
                     acc1 = client2.post(f"/api/v1/inbox/mobile/{c1}/accept", json={"is_private": False})
                 self.assertEqual(acc1.status_code, 200, acc1.text)
                 dis2 = client2.post(f"/api/v1/inbox/mobile/{c2}/dismiss")
@@ -929,11 +934,11 @@ class V018FixListTests(unittest.TestCase):
                 # 2) 飞书原生 PDF → 送入发现精选 → 从精选「收藏入智库」：保留原件、文件名、local_only，不泄露 mica.local
                 fake_pdf = b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n"
                 full_txt = "224G PAM4 SerDes receiver achieving 1.2 pJ/bit efficiency. " * 20
-                with patch("mica.api.workspace._pdf_text_python", return_value=full_txt):
+                with patch("mica.ingest.doc_extract.extract_pdf_text", return_value=full_txt):
                     ing = ingest_mobile_file(
                         app.state, store, file_name="serdes_224g.pdf", data=fake_pdf, channel_id="feishu",
                     )
-                with patch("mica.api.inbox._pdf_text", return_value=full_txt):
+                with _inbox_pdf(full_txt):
                     acc_pdf = client.post(f"/api/v1/inbox/mobile/{ing['clip_id']}/accept", json={"is_private": False})
                 self.assertEqual(acc_pdf.status_code, 200, acc_pdf.text)
                 cluster_id = acc_pdf.json()["cluster_id"]
@@ -1213,7 +1218,6 @@ def test_m05_019_duplicate_sources_briefing_no_keyerror(tmp_path):
                     )
                     saved_cids = [r["id"] for r in db.execute("SELECT id FROM feed_candidates").fetchall()]
 
-            p_row = st.discovery._policy(); pol = {**p_row["value"], "revision_id": p_row["revision_id"]}; pol["screening"]["use_default_model"] = False; pol["screening"]["enabled"] = True; st.discovery.configure(pol)
             st.discovery.screen_due()
             with st.workspace.connection(write=True) as db:
                 import json

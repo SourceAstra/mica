@@ -22,6 +22,13 @@ type AboutInfo = {
   runtime: { python: string; platform: string; data_dir: string };
 };
 
+type RuntimeDiagnostics = {
+  path: string;
+  exists: boolean;
+  overrides: { key: string; value: unknown; default: unknown }[];
+  warnings: string[];
+};
+
 type UpdateCheck = {
   state: "ok" | "unavailable";
   reason?: string;
@@ -46,6 +53,7 @@ export function AboutSettings() {
   const [error, setError] = useState("");
   const [stars, setStars] = useState<number | null>(null);
   const [update, setUpdate] = useState<UpdateCheck | null>(null);
+  const [runtimeDiag, setRuntimeDiag] = useState<RuntimeDiagnostics | null>(null);
   const [checking, setChecking] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -80,6 +88,9 @@ export function AboutSettings() {
     api<AboutInfo>("/about")
       .then((data) => { if (alive) setInfo(data); })
       .catch((e) => { if (alive) setError(String(e?.message || e)); });
+    api<RuntimeDiagnostics>("/settings/runtime-config")
+      .then((diag) => { if (alive) setRuntimeDiag(diag); })
+      .catch(() => {});
     return () => { alive = false; };
   }, []);
 
@@ -257,6 +268,33 @@ export function AboutSettings() {
             <dd><code>{info.runtime.data_dir}</code></dd>
           </div>
         </dl>
+        {runtimeDiag && (
+          <details className="settings-disclosure" style={{ marginTop: 8 }}>
+            <summary>运行参数诊断（runtime.toml）</summary>
+            <div className="workspace-form">
+              <p className="workspace-note">
+                配置文件：<code>{runtimeDiag.path || "未指定"}</code>（{runtimeDiag.exists ? "已加载" : "未创建，全部使用内置默认值"}）
+              </p>
+              {runtimeDiag.warnings.length > 0 && (
+                <div className="workspace-error" role="alert">
+                  {runtimeDiag.warnings.map((w) => <div key={w}>{w}</div>)}
+                </div>
+              )}
+              {runtimeDiag.overrides.length > 0 ? (
+                <dl className="about-grid">
+                  {runtimeDiag.overrides.map((item) => (
+                    <div key={item.key}>
+                      <dt><code>{item.key}</code></dt>
+                      <dd>{String(item.value)} <small>（默认 {String(item.default)}）</small></dd>
+                    </div>
+                  ))}
+                </dl>
+              ) : (
+                <p className="workspace-note">当前全部运行参数均使用内置默认值。</p>
+              )}
+            </div>
+          </details>
+        )}
       </section>
     </div>
   );

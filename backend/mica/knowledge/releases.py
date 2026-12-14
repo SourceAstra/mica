@@ -180,21 +180,28 @@ class KnowledgeStore:
         if row is None:
             raise WorkspaceError("资料版本不存在", 409)
         item, current = json.loads(row["metadata"]), json.loads(row["current_metadata"])
-        if current.get("status") == "withdrawn" or current.get("origin") == "feed_metadata":
+        if current.get("withdrawn") or current.get("status") in {"withdrawn", "deleted", "revoked"} or current.get("origin") == "feed_metadata":
             raise WorkspaceError("来源已撤回授权，原文不可继续使用", 409)
         if item.get("origin") == "feed_metadata" or item.get("status") not in (
             "excerpt_reviewed",
             "ai_anchored",
         ):
             raise WorkspaceError("仅允许发布已核对或已自动锚定的原文摘录", 409)
+        row_sha = row["source_hash"]
+        rev_sha = item.get("source_sha256")
+        cur_sha = current.get("source_sha256")
         if (
             item.get("id") != item_id
             or item.get("revision_id") != revision_id
-            or item.get("source_sha256") != row["source_hash"]
-            or current.get("source_sha256") != row["source_hash"]
+            or not rev_sha
+            or not cur_sha
+            or (rev_sha != row_sha and item.get("captured_source_hash") != row_sha)
+            or (cur_sha != row_sha and current.get("captured_source_hash") != row_sha)
         ):
             raise WorkspaceError("资料身份与原始对象绑定不匹配", 409)
-        self.workspace.read_object(item["source_sha256"])
+        self.workspace.read_object(rev_sha)
+        if cur_sha != rev_sha:
+            self.workspace.read_object(cur_sha)
         try:
             text = self.workspace.read_object(row["text_hash"]).decode("utf-8")
         except UnicodeError as exc:
@@ -595,7 +602,7 @@ class KnowledgeStore:
         }
 
     def verify_to_l3(self, page_id: str, *, revision_id: str) -> dict[str, Any]:
-        """将 L2 (ai_anchored) 知识页及底层原文摘录原地升格为 L3 (human_verified)。"""
+        """核验知识页，仅同步升格与其绑定修订一致的当前原文。"""
         with self.workspace.connection(write=True) as db:
             row = self._current(db, page_id)
             entry = self._entry(row)
@@ -603,12 +610,13 @@ class KnowledgeStore:
                 raise WorkspaceError("知识版本已变化，请刷新后再核验", 409)
             if entry.get("status") == "retracted":
                 raise WorkspaceError("已撤回的知识不能升格为权威", 409)
-            self._evidence(db, entry["source_item_id"], entry["source_revision_id"])
+            if self._read_entry(row, source_db=db).get("evidence_status") == "unavailable":
+                raise WorkspaceError("知识页原文绑定已失效", 409)
             item_row = WorkspaceStore._item(db, entry["source_item_id"])
-            item_meta = json.loads(item_row["metadata"])
-            self.workspace.mark_item_verified(
-                item_meta["id"], db=db, update_status=True, sync_index=False
-            )
+            if item_row["revision_id"] == entry["source_revision_id"]:
+                self.workspace.mark_item_verified(
+                    entry["source_item_id"], db=db, update_status=True, sync_index=False
+                )
             entry["trust_tier"] = "human_verified"
             entry["updated_at"] = _now()
             db.execute(
@@ -619,7 +627,7 @@ class KnowledgeStore:
                 "UPDATE knowledge_pages SET trust_tier='human_verified' WHERE id=?",
                 (page_id,),
             )
-            verified = self._read_entry(self._current(db, page_id))
+            verified = self._read_entry(self._current(db, page_id), source_db=db)
         self.workspace.sync_search(item_id=entry.get("source_item_id") or "", page_id=page_id)
         return verified
 
@@ -740,125 +748,56 @@ class KnowledgeStore:
         if not terms:
             terms = [query.lower()]
 
-        data = self.list_entries(domain=domain, query="", offset=0)
-        scored: list[tuple[int, dict[str, Any]]] = []
-        for entry in data["entries"]:
-            hay = " ".join(
-                [
-                    entry.get("title", ""),
-                    entry.get("conditions", ""),
-                    entry.get("excerpt", ""),
-                    " ".join((entry.get("sections") or {}).values()),
-                ]
-            ).lower()
-            hits = sum(1 for t in terms if t in hay)
-            if hits > 0:
-                scored.append((hits, entry))
-        scored.sort(key=lambda pair: pair[0], reverse=True)
+        from mica.search.pipeline import get_search_runtime
+        from mica.search.port import RetrievalFilter
 
-        # 从当前智库的入库资料补充有据问答候选。
-        item_citations: list[dict[str, Any]] = []
-        if len(scored) < 5 and terms:
-            need = 5 - len(scored)
-            covered_sources = {e.get("source_item_id") for _, e in scored if e.get("source_item_id")}
-            from mica.search.pipeline import get_search_runtime
-            from mica.search.port import RetrievalFilter
+        from .retrieval_evidence import citation, record_citation
 
-            rt = get_search_runtime(self.workspace)
-            rt.coordinator.ensure_indexed()
-            flt = RetrievalFilter(domains=(domain,) if domain else (), scope="active")
-            doc_res = rt.pipeline.search_docs(query, flt, limit=24)
-            cand_item_ids = [
-                str(c.meta.get("source_id") or "")
-                for c in doc_res.hits
-                if c.meta.get("source_type") == "item" and c.meta.get("source_id")
-            ]
-            cand_rows: list[Any] = []
-            with self.workspace.connection() as db:
-                if cand_item_ids:
-                    ph = ",".join("?" for _ in cand_item_ids)
-                    cand_rows = db.execute(
-                        f"""SELECT ir.metadata FROM items i
-                           JOIN item_revisions ir ON ir.revision_id=i.revision_id
-                           {catalog.JOIN}
-                           WHERE i.id IN ({ph}) AND {catalog.SCOPES['active']}""",
-                        cand_item_ids,
-                    ).fetchall()
-                if not cand_rows:
-                    cand_rows = db.execute(
-                        f"""SELECT ir.metadata FROM items i
-                           JOIN item_revisions ir ON ir.revision_id=i.revision_id
-                           {catalog.JOIN}
-                           WHERE (?='' OR i.domain=?)
-                             AND {catalog.SCOPES['active']}
-                             AND instr(lower(json_extract(ir.metadata,'$.title') || ' ' || coalesce(json_extract(ir.metadata,'$.summary'),'')), lower(?)) > 0
-                           LIMIT 20""",
-                        (domain, domain, terms[0]),
-                    ).fetchall()
-            item_scored: list[tuple[int, dict[str, Any]]] = []
-            for r in cand_rows:
-                m = json.loads(r["metadata"])
-                if m["id"] in covered_sources or m.get("status") in ("withdrawn", "revoked", "deleted"):
-                    continue
-                if domain and m.get("domain") != domain:
-                    continue
-                hay = f"{m.get('title', '')} {m.get('summary', '')} {m.get('excerpt', '')}".lower()
-                hits = sum(1 for t in terms if t in hay)
-                if hits > 0:
-                    item_scored.append((hits, m))
-            item_scored.sort(key=lambda pair: pair[0], reverse=True)
-            for _, m in item_scored[:need]:
-                item_citations.append(
-                    {
-                        "page_id": "",
-                        "revision_id": m.get("revision_id") or "",
-                        "title": m["title"],
-                        "domain": m.get("domain") or "未分类",
-                        "conditions": "已入库研究资料",
-                        "excerpt": (m.get("excerpt") or m.get("summary") or m["title"])[:260],
-                        "source_item_id": m["id"],
-                        "start_line": m.get("start_line") or 1,
-                        "end_line": m.get("end_line") or 1,
-                    }
-                )
+        rt = get_search_runtime(self.workspace)
+        rt.coordinator.ensure_indexed(sync_relations=False)
+        flt = RetrievalFilter(domains=(domain,) if domain else (), scope="active", exclude_reports=True)
+        hits = rt.pipeline.search_chunks(query, flt, limit=24).hits
+        by_work = {}
+        for hit in hits:
+            if not hit.evidence_text or hit.doc_key.startswith("report:"):
+                continue
+            key = hit.work_key or hit.doc_key
+            previous = by_work.get(key)
+            if previous is None or (hit.source_type == "knowledge_page" and previous.source_type != hit.source_type):
+                by_work[key] = hit
 
-        if scored or item_citations:
-            top = [entry for _, entry in scored[:5]]
-            citations = (
-                [
-                    {
-                        "page_id": e["id"],
-                        "revision_id": e["revision_id"],
-                        "title": e["title"],
-                        "domain": e["domain"],
-                        "conditions": e["conditions"],
-                        "excerpt": e["excerpt"],
-                        "source_item_id": e["source_item_id"],
-                        "start_line": e["start_line"],
-                        "end_line": e["end_line"],
-                        "visibility": e.get("visibility", "local_only"),
-                    }
-                    for e in top
-                ]
-                + item_citations
-            )[:5]
-            if usage is not None:
-                for entry in top:
-                    usage.record_event(
-                        target_type="knowledge_page",
-                        target_id=entry["id"],
-                        release_id=entry["revision_id"],
-                        action="cited_in_answer",
-                        actor="user",
-                        visibility=entry.get("visibility", "local_only"),
-                    )
-            answer_lines = [
-                phrases[0].format(count=len(citations)) + "\n"
-            ]
-            for idx, c in enumerate(citations, 1):
-                answer_lines.append(
-                    f"{idx}. **{c['title']}** ({phrases[1]}: {c['conditions']})\n   {phrases[2].format(start=c['start_line'], end=c['end_line'])}: {c['excerpt'][:220]}"
-                )
+        citations = []
+        with self.workspace.connection() as db:
+            db.execute("BEGIN")
+            for hit in by_work.values():
+                ref = citation(hit)
+                if ref["page_id"]:
+                    row = db.execute(
+                        """SELECT r.* FROM knowledge_pages p JOIN knowledge_revisions r ON r.revision_id=p.revision_id
+                           WHERE p.id=? AND p.revision_id=? AND p.status IN ('active','disputed')""",
+                        (ref["page_id"], hit.revision_id),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    entry = self._read_entry(row, source_db=db)
+                    if entry.get("evidence_status") == "unavailable" or entry["visibility"] != hit.visibility:
+                        continue
+                    ref.update(conditions=entry["conditions"], source_revision_id=entry["source_revision_id"],
+                               source_sha256=entry["source_sha256"], source_start_line=entry["start_line"],
+                               source_end_line=entry["end_line"])
+                else:
+                    ref.update(conditions=hit.section_path, source_revision_id=hit.revision_id)
+                citations.append(ref)
+                if len(citations) == 5:
+                    break
+
+        if citations:
+            answer_lines = [phrases[0].format(count=len(citations))]
+            for idx, ref in enumerate(citations, 1):
+                record_citation(usage, ref)
+                conditions = f" ({phrases[1]}: {ref['conditions']})" if ref["conditions"] else ""
+                location = phrases[2].format(start=ref["start_line"], end=ref["end_line"])
+                answer_lines.append(f"{idx}. **{ref['title']}**{conditions}\n   {location}: {ref['excerpt']}")
             return {
                 "answer_status": "answered",
                 "output_language": language, "language_mode": "template",
@@ -901,7 +840,7 @@ class KnowledgeStore:
                 probe = {
                     "should_prompt": False,
                     "deduplicated": True,
-                    "reason": "同会话 1 小时内近似追问已合并提示过待解问题探针",
+                    "reason": "同会话 1 小时内近似追问已合并提示过待解问题追踪",
                 }
         return {
             "answer_status": "unknown",
@@ -1057,14 +996,34 @@ class KnowledgeStore:
             args.append(phase)
         if offset < 0 or len(query) > 500 or len(domain) > 500:
             raise WorkspaceError("检索参数超出范围", 422)
-        for term in query.split():
-            where += " AND (json_extract(r.metadata,'$.title') LIKE ? ESCAPE '\\' OR json_extract(r.metadata,'$.excerpt') LIKE ? ESCAPE '\\' OR json_extract(r.metadata,'$.conditions') LIKE ? ESCAPE '\\')"
-            pattern = (
-                "%"
-                + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                + "%"
+        ordering, rank_args = "r.seq DESC", []
+        if query.strip():
+            from mica.search.pipeline import get_search_runtime
+            from mica.search.port import RetrievalFilter
+
+            rt = get_search_runtime(self.workspace)
+            rt.coordinator.ensure_indexed()
+            flt = RetrievalFilter(
+                domains=(domain.strip(),) if domain.strip() else (),
+                scope="all" if include_disputed else "active",
+                visibility="public_source" if public_only else None,
+                source_types=("knowledge_page",),
             )
-            args.extend([pattern] * 3)
+            res = rt.pipeline.search_docs(query.strip(), flt, limit=500)
+            matched_ids = list(
+                dict.fromkeys(str(c.meta.get("source_id") or "") for c in res.hits if c.meta.get("source_id"))
+            )
+            if matched_ids:
+                ph = ",".join("?" for _ in matched_ids)
+                where += f" AND p.id IN ({ph})"
+                args.extend(matched_ids)
+                ordering = "CASE p.id " + " ".join(f"WHEN ? THEN {i}" for i in range(len(matched_ids))) + " END"
+                rank_args = matched_ids
+            elif len(query.strip()) <= 2:
+                where += " AND instr(lower(json_extract(r.metadata,'$.title') || ' ' || coalesce(json_extract(r.metadata,'$.excerpt'),'')), lower(?)) > 0"
+                args.append(query.strip())
+            else:
+                where += " AND 1=0"
         with self.workspace.connection() as db:
             db.execute("BEGIN")
             if domain:
@@ -1087,10 +1046,10 @@ class KnowledgeStore:
             rows = db.execute(
                 "SELECT r.* FROM knowledge_pages p JOIN knowledge_revisions r ON r.revision_id=p.revision_id WHERE "
                 + where
-                + " ORDER BY r.seq DESC LIMIT ? OFFSET ?",
-                (*args, PAGE_SIZE, offset),
+                + f" ORDER BY {ordering} LIMIT ? OFFSET ?",
+                (*args, *rank_args, PAGE_SIZE, offset),
             ).fetchall()
-            topics_map = catalog.load_item_topics_map(db)
+            topics_map = catalog.load_item_topics_map(db, [self._entry(r).get("source_item_id") for r in rows])
         entries = []
         for row in rows:
             entry = self._read_entry(row)
@@ -1108,7 +1067,7 @@ class KnowledgeStore:
         return dict(
             entries=entries,
             total=total,
-            next_offset=offset + len(entries) if offset + len(entries) < total else None,
+            next_offset=offset + len(rows) if rows and offset + len(rows) < total else None,
         )
 
     def changes(self, *, after: int = 0, public_only: bool = False) -> dict[str, Any]:
