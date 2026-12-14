@@ -198,7 +198,7 @@ class InboxService:
 
             # 6. 手机待整理条目（网页链接 + 文件附件统一进收件箱）
             if not high_only and "mobile_inbox_items" in tables:
-                channel_names = {"feishu": "飞书", "weixin": "微信"}
+                channel_names = {"feishu": "飞书", "weixin": "微信", "wecom": "企业微信", "dingtalk": "钉钉"}
                 reason_labels = {
                     "wechat_mp_restricted": "公众号页面，送发现后在伴读打开取回正文",
                     "captcha_required": "目标站点需验证，送发现后在伴读打开取回",

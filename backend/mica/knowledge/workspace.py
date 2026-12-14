@@ -21,18 +21,17 @@ from .domain_policy import single_policy_domain
 from .output_language import read_value as read_output_language, workspace_words, template_words, PROFILE_LABELS
 from .material_briefs import BRIEF_COLUMNS, ITEMS as MATERIAL_ITEMS, MATERIAL_TABLE
 from . import material_catalog as catalog
+from mica.core.primitives import (
+    WorkspaceError,
+    json_dumps as _json,
+    new_id as _id,
+    now_iso as _now,
+    utc_now,
+    workspace_clock,
+)
+from mica.core.schema import ensure_shared_schema, track_search_changes
 from . import versiondiff
 from ..platform_compat import file_lock, sync_dir
-
-
-class WorkspaceError(Exception):
-    def __init__(
-        self, message: str, status: int = 400, *, code: str = "", details: dict[str, Any] | None = None
-    ):
-        super().__init__(message)
-        self.status = status
-        self.code = code
-        self.details = details
 
 
 PAGE_SIZE = 50
@@ -65,33 +64,7 @@ KINDS = {
 }
 
 
-_clock: ContextVar[Callable[[], datetime] | None] = ContextVar("workspace_clock", default=None)
-
-
-def utc_now() -> datetime:
-    clock = _clock.get()
-    return clock() if clock else datetime.now(timezone.utc)
-
-
-@contextmanager
-def workspace_clock(clock: Callable[[], datetime]) -> Iterator[None]:
-    token = _clock.set(clock)
-    try:
-        yield
-    finally:
-        _clock.reset(token)
-
-
-def _now() -> str:
-    return utc_now().isoformat(timespec="microseconds")
-
-
-def _json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def _id() -> str:
-    return uuid.uuid4().hex
+# 基础原语（WorkspaceError / utc_now / workspace_clock / _now / _json / _id）已收口至 mica.core.primitives 并在此兼容导出。
 
 
 def _ts(epoch: float) -> str:
@@ -130,7 +103,7 @@ def _validate_figure_bytes(ext: str, data: bytes) -> None:
                     if length != 13 or pos != 8:
                         raise ValueError("bad ihdr")
                     w, h = struct.unpack(">II", payload[:8])
-                    if w <= 0 or h <= 0:
+                    if w <= 0 or h <= 0 or w > 16384 or h > 16384 or w * h > 64_000_000:
                         raise ValueError("bad png dims")
                     seen_ihdr = True
                 elif ctype == b"IDAT":
@@ -141,7 +114,9 @@ def _validate_figure_bytes(ext: str, data: bytes) -> None:
                 pos = end
             if not (seen_ihdr and seen_iend and idats):
                 raise ValueError("incomplete png")
-            zlib.decompress(b"".join(idats))
+            inflated = zlib.decompressobj().decompress(b"".join(idats), 32 * 1024 * 1024 + 1)
+            if len(inflated) > 32 * 1024 * 1024:
+                raise ValueError("png decompressed too large")
         elif ext in (".jpg", ".jpeg"):
             if len(data) < 4 or data[:2] != b"\xff\xd8":
                 raise ValueError("bad jpeg soi")
@@ -201,9 +176,84 @@ class WorkspaceStore:
         self.db_path = self.root / "runtime.sqlite"
         self.objects = self.root / "objects" / "sha256"
         self._withdraw_hooks: list[Callable[[dict[str, Any]], None]] = []
+        self.search_page_entry: Callable[..., dict[str, Any]] | None = None
+
+    def sync_search(self, *, item_id: str = "", page_id: str = "", reconcile: bool = False,
+                    sync_relations: bool = True) -> None:
+        """主库已提交，派生索引失败交给下一次对账，不中断业务事件。"""
+        from . import runlog
+        from mica.search.pipeline import get_search_runtime
+
+        try:
+            with get_search_runtime(self).coordinator.committed_update() as coord:
+                if item_id:
+                    coord.upsert_item(item_id, sync_relations=sync_relations)
+                if page_id:
+                    coord.upsert_page(page_id, sync_relations=sync_relations)
+                if reconcile:
+                    coord.ensure_indexed(sync_relations=sync_relations)
+        except Exception as exc:
+            runlog.log("SEARCH", "sync", "deferred", item=item_id, page=page_id, error=type(exc).__name__)
 
     def add_withdraw_hook(self, hook: Callable[[dict[str, Any]], None]) -> None:
         self._withdraw_hooks.append(hook)
+
+    def mark_item_verified(
+        self,
+        item_id: str,
+        *,
+        db: sqlite3.Connection | None = None,
+        update_status: bool = False,
+        sync_index: bool = True,
+    ) -> bool:
+        """items.trust_tier='human_verified' 的单一事实源写入入口，自动保持 item_revisions 与检索索引同步。"""
+        def _apply(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
+                """SELECT i.id, i.revision_id, i.trust_tier, r.metadata
+                   FROM items i
+                   JOIN item_revisions r ON r.item_id=i.id AND r.revision_id=i.revision_id
+                   WHERE i.id=?""",
+                (item_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            meta = json.loads(row["metadata"]) if row["metadata"] else {}
+            changed = row["trust_tier"] != "human_verified" or meta.get("trust_tier") != "human_verified"
+            if update_status and meta.get("status") == "ai_anchored":
+                meta["status"] = "excerpt_reviewed"
+                changed = True
+            if not changed:
+                return False
+            ts = _now()
+            meta["trust_tier"] = "human_verified"
+            meta["updated_at"] = ts
+            conn.execute(
+                "UPDATE item_revisions SET metadata=? WHERE revision_id=?",
+                (_json(meta), row["revision_id"]),
+            )
+            conn.execute(
+                "UPDATE items SET trust_tier='human_verified', updated_at=? WHERE id=?",
+                (ts, item_id),
+            )
+            return True
+
+        if db is not None:
+            updated = _apply(db)
+        else:
+            with self.connection(write=True) as conn:
+                updated = _apply(conn)
+        if updated and sync_index and db is None:
+            self.sync_search(item_id=item_id)
+        return updated
+
+    def record_paper_download(self, candidate_id: str, source_hash: str) -> None:
+        """记录候选条目的已下载原文对象哈希（供收件箱与伴读共用）。"""
+        with self.connection(write=True) as db:
+            db.execute(
+                """INSERT INTO paper_downloads(candidate_id, source_hash) VALUES(?,?)
+                   ON CONFLICT(candidate_id) DO UPDATE SET source_hash=excluded.source_hash""",
+                (candidate_id, source_hash),
+            )
 
     @staticmethod
     def _sync_dir(path: Path) -> None:
@@ -327,14 +377,7 @@ class WorkspaceStore:
                         )
                     db.execute("DROP TABLE item_groups")
                     db.execute("ALTER TABLE item_groups_v2 RENAME TO item_groups")
-            try:
-                db.execute(
-                    "CREATE VIRTUAL TABLE IF NOT EXISTS item_search USING fts5(item_id UNINDEXED, content, tokenize='trigram')"
-                )
-            except sqlite3.OperationalError:
-                db.execute(
-                    "CREATE TABLE IF NOT EXISTS item_search (item_id TEXT PRIMARY KEY, content TEXT NOT NULL)"
-                )
+            # 检索索引已独立迁至 search_index.db（由 SearchRuntime 托管）
             item_cols = {r[1] for r in db.execute("PRAGMA table_info(items)")}
             if "trust_tier" not in item_cols:
                 db.execute(
@@ -346,6 +389,8 @@ class WorkspaceStore:
                 )
             for statement in catalog.SCHEMA:
                 db.execute(statement)
+            ensure_shared_schema(db)
+            track_search_changes(db, "items", "item_revisions", "item_topics", "library_curation")
             db.execute("PRAGMA user_version=1")
         self._sync_dir(self.root)
 
@@ -461,22 +506,39 @@ class WorkspaceStore:
         if domain:
             clauses.append(catalog.DOMAIN)
             args.extend(catalog.domain_args(domain))
-        for term in query.split():
-            escape = " ESCAPE '\\'" if any(char in term for char in "\\%_") else ""
-            clauses.append(
-                "i.id IN (SELECT item_id FROM item_search WHERE content LIKE ?"
-                + escape
-                + ")"
-            )
-            args.append(
-                "%"
-                + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                + "%"
-            )
+        if query.strip():
+            from mica.search.pipeline import get_search_runtime
+            from mica.search.port import RetrievalFilter
+
+            rt = get_search_runtime(self)
+            rt.coordinator.ensure_indexed()
+            flt = RetrievalFilter(domains=(domain,) if domain else (), scope=scope)
+            res = rt.pipeline.search_docs(query, flt, limit=500)
+            matched_ids: list[str] = []
+            seen_ids: set[str] = set()
+            for cand in res.hits:
+                mid = (
+                    str(cand.meta.get("source_id") or "")
+                    if cand.meta.get("source_type") == "item"
+                    else str(cand.meta.get("source_item_id") or "")
+                )
+                if mid and mid not in seen_ids:
+                    seen_ids.add(mid)
+                    matched_ids.append(mid)
+            if matched_ids:
+                ph = ",".join("?" for _ in matched_ids)
+                clauses.append(f"i.id IN ({ph})")
+                args.extend(matched_ids)
+            else:
+                # 极短标点/单字精确文件名兜底（不扫正文）
+                clauses.append(
+                    "instr(lower(json_extract(r.metadata,'$.title') || ' ' || coalesce(json_extract(r.metadata,'$.filename'),'')), lower(?)) > 0"
+                )
+                args.append(query.strip())
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with self.connection() as db:
             db.execute("BEGIN")
-            total = db.execute("SELECT COUNT(*) FROM items i" + catalog.JOIN + where, args).fetchone()[
+            total = db.execute("SELECT COUNT(*) " + MATERIAL_ITEMS + catalog.JOIN + where, args).fetchone()[
                 0
             ]
             rows = db.execute(
@@ -624,13 +686,10 @@ class WorkspaceStore:
                     "INSERT INTO item_revisions VALUES (?,?,?,?)",
                     (item["revision_id"], item["id"], _json(item), text_hash),
                 )
-                db.execute(
-                    "INSERT INTO item_search(item_id,content) VALUES (?,?)",
-                    (item["id"], "\n".join((title, filename, " ".join(selected) or domain, text))),
-                )
                 self._write_topic_rows(db, item["id"], selected, ts)
             if on_imported is not None:
                 on_imported(db, item)
+        self.sync_search(item_id=item["id"])
         return item
 
     def review_item(
@@ -643,6 +702,8 @@ class WorkspaceStore:
         item = json.loads(row["metadata"])
         if item["revision_id"] != revision_id:
             raise WorkspaceError("资料版本已变更，请刷新后核对", 409)
+        if item.get("withdrawn") or item.get("status") == "withdrawn":
+            raise WorkspaceError("资料已撤回授权", 409)
         if item.get("origin") == "feed_metadata":
             raise WorkspaceError("这条记录是来源线索。核对摘录前请导入原始资料", 422)
         self.read_object(item["source_sha256"])
@@ -669,6 +730,7 @@ class WorkspaceStore:
                 "UPDATE items SET revision_id=?,updated_at=?,trust_tier='human_verified' WHERE id=?",
                 (item["revision_id"], item["updated_at"], item_id),
             )
+        self.sync_search(item_id=item_id)
         return item
 
     def import_anchored_item(
@@ -752,11 +814,8 @@ class WorkspaceStore:
                 "INSERT INTO item_revisions VALUES (?,?,?,?)",
                 (item["revision_id"], item["id"], _json(item), text_hash),
             )
-            db.execute(
-                "INSERT INTO item_search(item_id,content) VALUES (?,?)",
-                (item["id"], "\n".join((title, filename, " ".join(selected) or domain, text))),
-            )
             self._write_topic_rows(db, item["id"], selected, ts)
+        self.sync_search(item_id=item["id"])
         return item
 
     @staticmethod
@@ -822,7 +881,9 @@ class WorkspaceStore:
     def update_item_topics(self, item_id: str, *, topics: list[str]) -> dict[str, Any]:
         clean = self.clean_topics(topics)
         with self.connection(write=True) as db:
-            return self._imported_item(db, item_id, clean)
+            meta = self._imported_item(db, item_id, clean)
+        self.sync_search(item_id=item_id, reconcile=True)
+        return meta
 
     @staticmethod
     def _write_topic_rows(db: sqlite3.Connection, item_id: str, topics: list[str], ts: str) -> None:
@@ -849,15 +910,7 @@ class WorkspaceStore:
         db.execute("UPDATE item_revisions SET metadata=? WHERE revision_id=?", (_json(meta), meta["revision_id"]))
         db.execute("DELETE FROM item_topics WHERE item_id=?", (item_id,))
         self._write_topic_rows(db, item_id, topics, ts)
-        try:
-            text = self.read_object(row["text_hash"]).decode("utf-8", errors="ignore")
-        except WorkspaceError:
-            text = ""
-        db.execute("DELETE FROM item_search WHERE item_id=?", (item_id,))
-        db.execute(
-            "INSERT INTO item_search(item_id,content) VALUES (?,?)",
-            (item_id, "\n".join((meta.get("title") or "", meta.get("filename") or "", " ".join(topics), text))),
-        )
+
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if {"knowledge_pages", "knowledge_revisions"} <= tables:
             linked = db.execute(
@@ -936,6 +989,8 @@ class WorkspaceStore:
                     (_json(entry), row["revision_id"]),
                 )
                 pages += 1
+        if renamed_items or pages:
+            self.sync_search(reconcile=True)
         return {"topic": old, "new_topic": new, "items": len(renamed_items), "skipped_items": len(skipped_items), "pages": pages}
 
     def list_library_topics(self) -> list[str]:
@@ -1065,6 +1120,7 @@ class WorkspaceStore:
                 (_json(meta), row["revision_id"]),
             )
             db.execute("UPDATE items SET updated_at=? WHERE id=?", (_now(), item_id))
+        self.sync_search(item_id=item_id)
         return {"item": meta}
 
     def delete_item(self, item_id: str) -> dict[str, Any]:
@@ -1128,9 +1184,9 @@ class WorkspaceStore:
                 )
             if "delivery_receipts" in tables:
                 db.execute("DELETE FROM delivery_receipts WHERE item_id=?", (item_id,))
-            db.execute("DELETE FROM item_search WHERE item_id=?", (item_id,))
             db.execute("DELETE FROM item_revisions WHERE item_id=?", (item_id,))
             db.execute("DELETE FROM items WHERE id=?", (item_id,))
+        self.sync_search(item_id=item_id, reconcile=bool(linked_page_ids))
         return {"deleted": item_id, "deleted_page_ids": linked_page_ids}
 
     @staticmethod
@@ -1707,8 +1763,8 @@ class WorkspaceStore:
                 "UPDATE items SET revision_id=?,updated_at=? WHERE id=?",
                 (item["revision_id"], ts, item_id),
             )
-            db.execute("DELETE FROM item_search WHERE item_id=?", (item_id,))
             db.execute("DELETE FROM material_briefs WHERE item_id=?", (item_id,))
+        self.sync_search(item_id=item_id, reconcile=True)
         for hook in self._withdraw_hooks:
             hook(item)
         return item

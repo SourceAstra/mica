@@ -46,9 +46,11 @@ def test_rename_library_topic_updates_items_and_search(tmp_path: Path) -> None:
     assert _item_meta(ws, b["id"])["domain"] == "AI 算力"
     assert _item_topics(ws, b["id"]) == ["AI 算力", "光互连与 CPO"]
     assert _item_meta(ws, c["id"])["domain"] == "其它"
-    with ws.connection() as db:
-        search = db.execute("SELECT content FROM item_search WHERE item_id=?", (a["id"],)).fetchone()[0]
-    assert "光互连与 CPO" in search
+    from mica.search.pipeline import get_search_runtime
+    from mica.search.port import RetrievalFilter
+
+    res = get_search_runtime(ws).pipeline.search_docs("光互连与 CPO", RetrievalFilter(scope="active"))
+    assert any(h.meta.get("source_id") == a["id"] for h in res.hits)
 
 
 def test_rename_library_topic_skips_duplicate_source_and_is_idempotent(tmp_path: Path) -> None:

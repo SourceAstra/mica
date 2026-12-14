@@ -135,12 +135,12 @@ def _extract_positive_terms(
                 terms[k] = None
         for b in taste_context.get("branches") or []:
             text = f"{b.get('domain', '')} {b.get('name', '')}"
-            for tok in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9.+-]{1,24}|[\u4e00-\u9fff]{2,6}", text):
+            for tok in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9.+-]{1,24}|[\u4e00-\u9fff]{2,24}", text):
                 low = tok.casefold()
                 if low not in _STOP_BRANCH_WORDS and len(low) >= 2:
                     terms[tok] = None
         for anchor in taste_context.get("active_anchors") or []:
-            for tok in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9.+-]{1,24}|[\u4e00-\u9fff]{2,6}", str(anchor)):
+            for tok in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9.+-]{1,24}|[\u4e00-\u9fff]{2,24}", str(anchor)):
                 low = tok.casefold()
                 if low not in _STOP_BRANCH_WORDS and len(low) >= 2:
                     terms[tok] = None
@@ -346,7 +346,7 @@ def evaluate_l1_verdict(
     apply_pos_gate = (gate_mode == "all") or (gate_mode == "broad_sources" and is_broad)
     if apply_pos_gate and not (fit.direction_id or fit.weak_match) and len(positive_terms) >= 4:
         domain_tokens = [
-            t for t in re.findall(r"[a-zA-Z0-9]{2,}|[\u4e00-\u9fff]{2,6}", domain)
+            t for t in re.findall(r"[a-zA-Z0-9]{2,}|[\u4e00-\u9fff]{2,24}", domain)
             if t.casefold() not in _STOP_BRANCH_WORDS
         ]
         if not any(_match_term(t, probe_text) for t in positive_terms) and not any(

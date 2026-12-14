@@ -10,16 +10,34 @@ import struct
 import threading
 import time
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import httpx
+
+from mica.ingest.http_client import build_http_client
 
 from mica.channels.base import qr_svg_data_url as _qr_svg_data_url
 from mica.channels.protocol import QrLoginState
 from mica.knowledge.workspace import WorkspaceError
 
 FIXED_BASE_URL = "https://ilinkai.weixin.qq.com"
+
+
+def _safe_weixin_base_url(raw: str) -> str:
+    """仅接受 *.weixin.qq.com 的 https 根地址，否则回退固定域，防止 bot_token 随重定向泄露。"""
+    try:
+        parts = urlsplit((raw or "").strip())
+        host = (parts.hostname or "").lower()
+        ok = (
+            parts.scheme == "https" and (host == "weixin.qq.com" or host.endswith(".weixin.qq.com"))
+            and parts.username is None and parts.password is None and parts.port in (None, 443)
+        )
+    except ValueError:
+        return FIXED_BASE_URL
+    return f"https://{host}" if ok else FIXED_BASE_URL
+
+
 ILINK_APP_ID = "bot"
 CHANNEL_VERSION = "2.1.1"
 ILINK_APP_CLIENT_VERSION = str((2 << 16) | (1 << 8) | 1)  # "131329"
@@ -85,7 +103,7 @@ class ILinkClient:
             self._purge_expired_qr()
         url = f"{FIXED_BASE_URL}/ilink/bot/get_bot_qrcode?bot_type={quote(DEFAULT_BOT_TYPE)}"
         try:
-            with httpx.Client(trust_env=False, timeout=8.0) as client:
+            with build_http_client(8.0, target_url=url, allow_proxy=False) as client:
                 resp = client.get(url, headers=_common_headers())
                 resp.raise_for_status()
                 data = resp.json()
@@ -129,7 +147,7 @@ class ILinkClient:
 
         url = f"{sess.base_url.rstrip('/')}/ilink/bot/get_qrcode_status?qrcode={quote(sess.qrcode)}"
         try:
-            with httpx.Client(trust_env=False, timeout=20.0) as client:
+            with build_http_client(20.0, target_url=url, allow_proxy=False) as client:
                 resp = client.get(url, headers=_common_headers())
                 resp.raise_for_status()
                 data = resp.json()
@@ -150,7 +168,7 @@ class ILinkClient:
             if redirect_host:
                 with self._qr_lock:
                     if qr_id in self._qr_sessions:
-                        self._qr_sessions[qr_id].base_url = f"https://{redirect_host}"
+                        self._qr_sessions[qr_id].base_url = _safe_weixin_base_url(f"https://{redirect_host}")
             return (
                 QrLoginState(status="scaned", qr_id=qr_id, qr_url=sess.qr_url, qr_data_url=sess.qr_data_url, message="已扫码，请在手机微信上点击确认…"),
                 {},
@@ -173,7 +191,7 @@ class ILinkClient:
             bot_token = str(data.get("bot_token") or "").strip()
             bot_id = str(data.get("ilink_bot_id") or "").strip()
             user_id = str(data.get("ilink_user_id") or "").strip()
-            base_url = str(data.get("baseurl") or FIXED_BASE_URL).strip().rstrip("/") or FIXED_BASE_URL
+            base_url = _safe_weixin_base_url(str(data.get("baseurl") or FIXED_BASE_URL))
             if not bot_token:
                 return (
                     QrLoginState(status="error", qr_id=qr_id, message="微信已确认但未返回有效 bot_token，请重试。"),
@@ -214,7 +232,7 @@ class ILinkClient:
             ensure_ascii=False,
         )
         try:
-            with httpx.Client(trust_env=False, timeout=timeout_sec) as client:
+            with build_http_client(timeout_sec, target_url=url, allow_proxy=False) as client:
                 resp = client.post(url, headers=_post_headers(token), content=payload.encode("utf-8"))
                 resp.raise_for_status()
                 return resp.json()
@@ -243,7 +261,7 @@ class ILinkClient:
         if context_token:
             msg_obj["context_token"] = context_token
         payload = json.dumps({"msg": msg_obj, "base_info": _base_info()}, ensure_ascii=False)
-        with httpx.Client(trust_env=False, timeout=15.0) as client:
+        with build_http_client(15.0, target_url=url, allow_proxy=False) as client:
             resp = client.post(url, headers=_post_headers(token), content=payload.encode("utf-8"))
             resp.raise_for_status()
             data = resp.json() if resp.text.strip() else {}
@@ -263,7 +281,7 @@ class ILinkClient:
         body: dict[str, Any] = {"ilink_user_id": user_id, "base_info": _base_info()}
         if context_token:
             body["context_token"] = context_token
-        with httpx.Client(trust_env=False, timeout=8.0) as client:
+        with build_http_client(8.0, target_url=url, allow_proxy=False) as client:
             resp = client.post(url, headers=_post_headers(token), content=json.dumps(body).encode("utf-8"))
             resp.raise_for_status()
             data = resp.json()
@@ -279,5 +297,5 @@ class ILinkClient:
             "status": status,
             "base_info": _base_info(),
         }
-        with httpx.Client(trust_env=False, timeout=8.0) as client:
+        with build_http_client(8.0, target_url=url, allow_proxy=False) as client:
             client.post(url, headers=_post_headers(token), content=json.dumps(body).encode("utf-8"))

@@ -512,22 +512,25 @@ class ChannelStore:
             row = db.execute("SELECT * FROM mobile_inbox_items WHERE id=?", (item_id,)).fetchone()
         return dict(row) if row is not None else None
 
-    def update_mobile_inbox_status(self, item_id: str, status: str, *, result: dict[str, Any] | None = None) -> bool:
+    def update_mobile_inbox_status(
+        self, item_id: str, status: str, *, result: dict[str, Any] | None = None, expected_status: str | None = None,
+    ) -> bool:
+        guard, tail = (" AND status=?", (expected_status,)) if expected_status else ("", ())
         with self.workspace.connection(write=True) as db:
             if result is not None:
                 cur = db.execute(
-                    "UPDATE mobile_inbox_items SET status=?, result_json=?, updated_at=? WHERE id=?",
-                    (status, json.dumps(result, ensure_ascii=False), _now(), item_id),
+                    "UPDATE mobile_inbox_items SET status=?, result_json=?, updated_at=? WHERE id=?" + guard,
+                    (status, json.dumps(result, ensure_ascii=False), _now(), item_id, *tail),
                 )
             elif status in ("pending", "captured"):
                 cur = db.execute(
-                    "UPDATE mobile_inbox_items SET status=?, result_json='', updated_at=? WHERE id=?",
-                    (status, _now(), item_id),
+                    "UPDATE mobile_inbox_items SET status=?, result_json='', updated_at=? WHERE id=?" + guard,
+                    (status, _now(), item_id, *tail),
                 )
             else:
                 cur = db.execute(
-                    "UPDATE mobile_inbox_items SET status=?, updated_at=? WHERE id=?",
-                    (status, _now(), item_id),
+                    "UPDATE mobile_inbox_items SET status=?, updated_at=? WHERE id=?" + guard,
+                    (status, _now(), item_id, *tail),
                 )
         return cur.rowcount == 1
 

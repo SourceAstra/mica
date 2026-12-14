@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from typing import Any
 from urllib.parse import parse_qsl, quote_plus, urlencode, urlparse, urlunparse
@@ -114,6 +115,7 @@ class DingtalkPlugin(JsonWsPlugin):
         self._token_expires_at: float = 0.0
         self._token_key: tuple[str, str] | None = None
         self._qr: QrBootstrapManager | None = None
+        self._token_lock = threading.Lock()  # accessToken 刷新的阻塞 HTTP 不得持有全局 _lock
 
     def _qr_mgr(self) -> QrBootstrapManager:
         if self._qr is None:
@@ -125,7 +127,7 @@ class DingtalkPlugin(JsonWsPlugin):
                     raise WorkspaceError(f"请求钉钉扫码注册失败 ({resp.status_code})", 502)
                 body = resp.json() if resp.content else {}
                 if int(body.get("errcode", -1)) != 0:
-                    raise WorkspaceError(f"钉钉扫码注册返回错误：{body.get('errmsg') or body.get('errcode')}", 502)
+                    raise WorkspaceError(f"钉钉扫码注册返回错误：{body.get('errmsg') or body.get('errcode')}", 422)
                 return body
 
             def _begin() -> tuple[str, str, float]:
@@ -147,7 +149,9 @@ class DingtalkPlugin(JsonWsPlugin):
             def _poll(device_code: str) -> tuple[str, dict[str, Any] | str]:
                 try:
                     polled = _reg_post("/app/registration/poll", {"device_code": device_code})
-                except WorkspaceError:
+                except WorkspaceError as exc:
+                    if exc.status == 422:  # 业务错误（如 device_code 无效）终止轮询，仅网络/5xx 抖动继续等待
+                        return "error", str(exc)
                     return "wait", ""
                 st = str(polled.get("status") or "").strip().upper()
                 if st == "SUCCESS":
@@ -288,7 +292,7 @@ class DingtalkPlugin(JsonWsPlugin):
         if not client_id or not secret:
             raise WorkspaceError("钉钉尚未配置 Client ID 与 Client Secret", 409)
         key = (client_id, secret)
-        with self._lock:
+        with self._token_lock:
             now = time.monotonic()
             if not force_refresh and self._token and self._token_key == key and now < self._token_expires_at:
                 return self._token

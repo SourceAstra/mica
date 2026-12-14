@@ -6,15 +6,10 @@ import json
 import re
 from typing import Any
 
-from mica.knowledge import material_catalog as catalog
-from mica.knowledge.relations import (
-    _GENERIC_CONCEPTS,
-    _load_active_pages,
-    _norm_title_key,
-)
 from mica.knowledge.releases import KnowledgeStore
+from mica.search.pipeline import RetrievalPipeline, get_search_runtime
+from mica.search.port import RetrievalFilter
 from mica.knowledge.settings import SettingsStore
-from mica.knowledge.taste import extract_concepts
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
 
@@ -25,11 +20,15 @@ class ResearchChatService:
         knowledge: KnowledgeStore,
         settings: SettingsStore,
         usage: Any = None,
+        retrieval: RetrievalPipeline | None = None,
+        retrieval_getter: Any = None,
     ):
         self.workspace = workspace
         self.knowledge = knowledge
         self.settings = settings
         self.usage = usage
+        self._retrieval = retrieval
+        self._retrieval_getter = retrieval_getter
 
     def open(self) -> None:
         with self.workspace.connection(write=True) as db:
@@ -150,8 +149,8 @@ class ResearchChatService:
     def _retrieve_context(
         self,
         query: str,
-        scope_domain: str = "",
         *,
+        scope_domain: str = "",
         limit: int = 7,
         public_only: bool = False,
     ) -> list[dict[str, Any]]:
@@ -159,239 +158,51 @@ class ResearchChatService:
         if not q:
             return []
         dom_filter = scope_domain.strip()
-        concepts = extract_concepts(q, limit=10)
-        q_terms = [
-            t.lower()
-            for t in re.split(r"[\s,，。？?、；;：:（）()]+", q)
-            if len(t) >= 2
-        ]
-        search_tokens = list(dict.fromkeys([*concepts, *q_terms]))[:12]
+        if self._retrieval is not None:
+            pipeline = self._retrieval() if callable(self._retrieval) else self._retrieval
+        else:
+            rt = get_search_runtime(self.workspace)
+            rt.coordinator.ensure_indexed(sync_relations=False)
+            pipeline = self._retrieval_getter() if callable(self._retrieval_getter) else rt.pipeline
 
-        with self.workspace.connection() as db:
-            tables = {
-                r[0]
-                for r in db.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-            pages_by_id = (
-                _load_active_pages(db)
-                if {"knowledge_pages", "knowledge_revisions"} <= tables
-                else {}
-            )
-            pages_by_source: dict[str, dict[str, Any]] = {
-                p["source_item_id"]: p
-                for p in pages_by_id.values()
-                if p.get("source_item_id")
-            }
-
-            fts_hits: dict[str, int] = {}
-            matched_tokens: dict[str, list[str]] = {}
-            dom_clause = f" AND {catalog.DOMAIN}" if dom_filter else ""
-            dom_params = catalog.domain_args(dom_filter) if dom_filter else ()
-
-            for tok in search_tokens[:8]:
-                clean = re.sub(r'["\'\*\(\):^]+', " ", tok).strip()
-                if len(clean) >= 3:
-                    try:
-                        rows = db.execute(
-                            f"""SELECT item_search.item_id FROM item_search
-                                JOIN items i ON i.id=item_search.item_id
-                                {catalog.JOIN}
-                                WHERE item_search MATCH ? AND {catalog.SCOPES['active']}{dom_clause}
-                                LIMIT 80""",
-                            (f'"{clean}"', *dom_params),
-                        ).fetchall()
-                        for idx, row in enumerate(rows):
-                            iid = row["item_id"]
-                            bonus = 0 if tok.lower() in _GENERIC_CONCEPTS else 20
-                            rank = max(1, 80 - idx + bonus)
-                            if rank > fts_hits.get(iid, 0):
-                                fts_hits[iid] = rank
-                            matched_tokens.setdefault(iid, [])
-                            if tok not in matched_tokens[iid]:
-                                matched_tokens[iid].append(tok)
-                    except Exception:
-                        pass
-                elif len(clean) == 2:
-                    try:
-                        rows = db.execute(
-                            f"""SELECT i.id AS item_id FROM items i
-                                JOIN item_revisions ir ON ir.revision_id=i.revision_id
-                                {catalog.JOIN}
-                                WHERE {catalog.SCOPES['active']}{dom_clause}
-                                  AND LOWER(ir.metadata) LIKE ?
-                                ORDER BY i.updated_at DESC LIMIT 40""",
-                            (*dom_params, f"%{clean.lower()}%"),
-                        ).fetchall()
-                        for idx, row in enumerate(rows):
-                            iid = row["item_id"]
-                            rank = max(1, 55 - idx)
-                            if rank > fts_hits.get(iid, 0):
-                                fts_hits[iid] = rank
-                            matched_tokens.setdefault(iid, [])
-                            if tok not in matched_tokens[iid]:
-                                matched_tokens[iid].append(tok)
-                    except Exception:
-                        pass
-
-            cand_items: dict[str, tuple[dict[str, Any], str]] = {}
-            if fts_hits:
-                ph = ",".join("?" for _ in fts_hits)
-                for row in db.execute(
-                    f"""SELECT ir.metadata, ir.text_hash FROM items i
-                        JOIN item_revisions ir ON ir.revision_id=i.revision_id
-                        {catalog.JOIN}
-                        WHERE {catalog.SCOPES['active']} AND i.id IN ({ph})""",
-                    list(fts_hits.keys()),
-                ).fetchall():
-                    meta = json.loads(row["metadata"])
-                    if meta.get("status") not in ("withdrawn", "revoked", "deleted"):
-                        cand_items[meta["id"]] = (meta, row["text_hash"])
-
-            if dom_filter:
-                for row in db.execute(
-                    f"""SELECT ir.metadata, ir.text_hash FROM items i
-                        JOIN item_revisions ir ON ir.revision_id=i.revision_id
-                        {catalog.JOIN}
-                        WHERE {catalog.SCOPES['active']} AND {catalog.DOMAIN}
-                        ORDER BY i.updated_at DESC LIMIT 20""",
-                    dom_params,
-                ).fetchall():
-                    meta = json.loads(row["metadata"])
-                    if meta.get("status") not in ("withdrawn", "revoked", "deleted"):
-                        cand_items.setdefault(meta["id"], (meta, row["text_hash"]))
-            elif len(cand_items) < 12:
-                for row in db.execute(
-                    f"""SELECT ir.metadata, ir.text_hash FROM items i
-                        JOIN item_revisions ir ON ir.revision_id=i.revision_id
-                        {catalog.JOIN}
-                        WHERE {catalog.SCOPES['active']}
-                        ORDER BY i.updated_at DESC LIMIT 20"""
-                ).fetchall():
-                    meta = json.loads(row["metadata"])
-                    if meta.get("status") not in ("withdrawn", "revoked", "deleted"):
-                        cand_items.setdefault(meta["id"], (meta, row["text_hash"]))
-
-            topics_map = catalog.load_item_topics_map(db)
-
-        scored: list[dict[str, Any]] = []
-        seen_keys: set[str] = set()
-
-        for page in pages_by_id.values():
-            if public_only and (page.get("visibility") or "local_only") != "public_source":
-                continue
-            sid = page.get("source_item_id") or ""
-            p_topics = catalog.merge_topics(
-                page.get("domain") or "",
-                [*(page.get("topics") or []), *(topics_map.get(sid) or [])],
-            )
-            if dom_filter and dom_filter not in p_topics:
-                continue
-            title = page.get("title") or ""
-            summary = f"{page.get('conditions', '')} {page.get('excerpt', '')}".strip()
-            title_l = title.lower()
-            hay_l = f"{title} {summary}".lower()
-            title_hits = sum(
-                1 for tok in search_tokens if tok in title_l and tok not in _GENERIC_CONCEPTS
-            )
-            body_hits = sum(1 for tok in search_tokens if tok in hay_l)
-            fts_hit_cnt = len(matched_tokens.get(sid, []))
-            score = (
-                title_hits * 5.0
-                + fts_hit_cnt * 2.2
-                + body_hits * 1.4
-                + (fts_hits.get(sid, 0) / 50.0)
-                + (1.5 if page.get("trust_tier") == "human_verified" else 0.8)
-            )
-            if score < 1.8 and not dom_filter:
-                continue
-            seen_keys.add(f"knowledge_page:{page['id']}")
-            scored.append(
-                {
-                    "score": score,
-                    "target_type": "knowledge_page",
-                    "id": page["id"],
-                    "page_id": page["id"],
-                    "revision_id": page.get("revision_id") or "",
-                    "source_item_id": sid,
-                    "title": title,
-                    "domain": page.get("domain") or "未分类",
-                    "trust_tier": page.get("trust_tier") or "human_verified",
-                    "visibility": page.get("visibility") or "local_only",
-                    "excerpt": summary or title,
-                    "text_hash": cand_items[sid][1] if sid in cand_items else None,
-                    "updated_at": page.get("updated_at") or "",
-                }
-            )
-
-        for iid, (meta, text_hash) in cand_items.items():
-            if iid in pages_by_source:
-                continue
-            if public_only and (meta.get("visibility") or "local_only") != "public_source":
-                continue
-            title = meta.get("title") or ""
-            summary = meta.get("summary") or meta.get("excerpt") or ""
-            title_l = title.lower()
-            hay_l = f"{title} {summary}".lower()
-            title_hits = sum(
-                1 for tok in search_tokens if tok in title_l and tok not in _GENERIC_CONCEPTS
-            )
-            body_hits = sum(1 for tok in search_tokens if tok in hay_l)
-            fts_hit_cnt = len(matched_tokens.get(iid, []))
-            score = (
-                title_hits * 5.0
-                + fts_hit_cnt * 2.4
-                + body_hits * 1.2
-                + (fts_hits.get(iid, 0) / 50.0)
-            )
-            if score < 1.5 and not dom_filter:
-                continue
-            seen_keys.add(f"item:{iid}")
-            scored.append(
-                {
-                    "score": score,
-                    "target_type": "item",
-                    "id": iid,
-                    "page_id": "",
-                    "source_item_id": iid,
-                    "title": title,
-                    "domain": meta.get("domain") or "未分类",
-                    "trust_tier": meta.get("trust_tier") or "archived_vault",
-                    "visibility": meta.get("visibility") or "local_only",
-                    "excerpt": summary or title,
-                    "text_hash": text_hash,
-                    "updated_at": meta.get("updated_at") or "",
-                }
-            )
-
-        scored.sort(key=lambda x: (x["score"], x["updated_at"]), reverse=True)
+        flt = RetrievalFilter(
+            domains=(dom_filter,) if dom_filter else (),
+            visibility="public_source" if public_only else None,
+            scope="active",
+        )
+        res = pipeline.search_chunks(q, flt, limit=limit * 2, max_excerpt_chars=2200)
         picked: list[dict[str, Any]] = []
-        seen_norm: set[str] = set()
-        for doc in scored:
-            nk = _norm_title_key(doc["title"])
-            if nk and nk in seen_norm:
+        seen: set[str] = set()
+        for hit in res.hits:
+            work_key = hit.work_key or hit.doc_key
+            if work_key in seen or (public_only and hit.visibility != "public_source"):
                 continue
-            if nk:
-                seen_norm.add(nk)
-            body_snippet = ""
-            if doc["target_type"] == "knowledge_page":
-                try:
-                    detail = self.knowledge.get(doc["id"])
-                    body_snippet = (detail.get("markdown") or "")[:2200]
-                except Exception:
-                    body_snippet = ""
-            if not body_snippet and doc.get("text_hash"):
-                try:
-                    body_snippet = self.workspace.read_object(doc["text_hash"]).decode(
-                        "utf-8", errors="ignore"
-                    )[:2200]
-                except WorkspaceError:
-                    body_snippet = ""
-            if not body_snippet:
-                body_snippet = doc["excerpt"]
-            doc["body_snippet"] = body_snippet
-            picked.append(doc)
+            seen.add(work_key)
+            is_report = hit.doc_key.startswith("report:")
+            body_snippet = hit.excerpt
+            if hit.section_path:
+                body_snippet = f"【{hit.section_path}】\n{body_snippet}"
+            picked.append(
+                {
+                    "score": round(hit.score, 4),
+                    "target_type": hit.source_type,
+                    "id": hit.source_id,
+                    "page_id": hit.source_id if hit.source_type == "knowledge_page" else "",
+                    "source_item_id": hit.source_item_id or (hit.source_id if hit.source_type == "item" else ""),
+                    "title": f"{hit.title}（伴读报告）" if is_report else hit.title,
+                    "doc_key": hit.doc_key,
+                    "revision_id": hit.revision_id,
+                    "evidence_kind": "report" if is_report else hit.source_type,
+                    "domain": hit.domain or "未分类",
+                    "trust_tier": hit.trust_tier or "archived_vault",
+                    "visibility": hit.visibility or "local_only",
+                    "excerpt": hit.excerpt[:320],
+                    "section_path": hit.section_path,
+                    "passage_id": hit.passage_id,
+                    "body_snippet": body_snippet,
+                    "updated_at": hit.updated_at or "",
+                }
+            )
             if len(picked) >= limit:
                 break
         return picked
@@ -433,7 +244,7 @@ class ResearchChatService:
                 (session_id,),
             ).fetchall()
 
-        retrieved = self._retrieve_context(query, clean_domain, limit=7, public_only=public_only)
+        retrieved = self._retrieve_context(query, scope_domain=clean_domain, limit=7, public_only=public_only)
         citations = [
             {
                 "index": idx + 1,
@@ -444,6 +255,9 @@ class ResearchChatService:
                 "title": d["title"],
                 "domain": d["domain"],
                 "trust_tier": d["trust_tier"],
+                "doc_key": d["doc_key"],
+                "revision_id": d["revision_id"],
+                "evidence_kind": d["evidence_kind"],
                 "excerpt": (d.get("excerpt") or d["title"])[:220],
             }
             for idx, d in enumerate(retrieved)
@@ -462,7 +276,8 @@ class ResearchChatService:
             system_prompt = (
                 f"你是 Mica 个人智库的智能助手，面向背景为【{role_hint}】（当前聚焦：{domains_hint}）的用户。\n"
                 "回答规范：\n"
-                "1. **智库优先、有据引用**：优先基于下方 `[[1]]..[[N]]` 智库原文作答，在引用到的论据或数据后紧跟 `[1]`、`[2]` 标明来源编号；\n"
+                "1. **智库优先、有据引用**：优先基于下方 `[[1]]..[[N]]` 智库原文作答，在引用到的论据或数据后紧跟 `[1]`、`[2]` 标明来源编号；"
+                "标题标有「伴读报告」的内容仅作解读线索，须说明来自伴读，不得当作原文引述或独立证据。\n"
                 "2. **自由补充、边界清晰**：如果问题超出下方智库片段（例如通用技术概念、文本润色、方案讨论），可自然结合通用知识完整作答，但须区分哪些来自智库原文、哪些属于通用分析，严禁杜撰不存在的本地数据或引用编号；\n"
                 "3. **工程师清晰表达**：保留英文核心技术术语原词，结论先行，结构清晰易读。\n\n"
                 f"=== 智库召回证据（共 {len(retrieved)} 篇） ===\n{evidence_block[:14000]}"

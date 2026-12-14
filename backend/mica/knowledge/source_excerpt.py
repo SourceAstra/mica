@@ -1039,8 +1039,12 @@ def specific_excerpt(excerpt: str, title: str) -> str:
 class _ArticleText(HTMLParser):
     """补抓专用：正文与标题分开收集，不把站点 metadata 当逐篇正文。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, preserve_markdown: bool = False) -> None:
         super().__init__(convert_charrefs=True)
+        self.preserve_markdown = preserve_markdown
+        self.in_table_row = False
+        self.table_row_cells: list[str] = []
+        self.table_header_emitted = False
         self.stack: list[str] = []
         self.article: list[str] = []
         self.main: list[str] = []
@@ -1071,7 +1075,17 @@ class _ArticleText(HTMLParser):
             self.canonical = fields.get("href") or ""
         if tag == "h1":
             self.headings.append([])
-        if tag in _BLOCKS:
+        if self.preserve_markdown:
+            if tag == "table":
+                self.table_header_emitted = False
+            elif tag == "tr":
+                self.in_table_row = True
+                self.table_row_cells = []
+            elif tag in ("th", "td") and self.in_table_row:
+                self.table_row_cells.append("")
+            elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+                self._body("\n" + "#" * int(tag[1]) + " ")
+        if tag in _BLOCKS and not (self.preserve_markdown and tag in ("td", "th", "h1", "h2", "h3", "h4", "h5", "h6")):
             self._body("\n")
         if tag not in _VOID_TAGS:
             self.stack.append(tag)
@@ -1082,7 +1096,16 @@ class _ArticleText(HTMLParser):
             self.handle_endtag(tag)
 
     def handle_endtag(self, tag):
-        if tag in _BLOCKS:
+        if self.preserve_markdown and tag == "tr" and self.in_table_row:
+            cells = [" ".join(c.split()).replace("|", "\\|") for c in self.table_row_cells]
+            if any(cells):
+                self._body("\n| " + " | ".join(cells) + " |\n")
+                if not self.table_header_emitted:
+                    self._body("| " + " | ".join("---" for _ in cells) + " |\n")
+                    self.table_header_emitted = True
+            self.in_table_row = False
+            self.table_row_cells = []
+        elif tag in _BLOCKS and not (self.preserve_markdown and tag in ("td", "th")):
             self._body("\n")
         if tag in self.stack:
             del self.stack[len(self.stack) - 1 - self.stack[::-1].index(tag):]
@@ -1106,7 +1129,47 @@ class _ArticleText(HTMLParser):
                 self.page_title.append(data)
             if "h1" in self.stack and self.headings:
                 self.headings[-1].append(data)
+        if self.preserve_markdown and self.in_table_row and self.table_row_cells:
+            self.table_row_cells[-1] += data
+            return
         self._body(data)
+
+
+_HEAVY_HTML_RE = re.compile(
+    r"<(script|style|svg|noscript|template)\b[^>]*>.*?</\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def extract_article_markdown(raw_html: str) -> str:
+    """复用 _ArticleText 抽取网页快照正文：先剥巨型 SVG/CSS 防超限，保留标题与表格 Markdown 结构。"""
+    if not raw_html or not raw_html.strip():
+        return ""
+    cleaned = _HEAVY_HTML_RE.sub(" ", raw_html)
+    parser = _ArticleText(preserve_markdown=True)
+    try:
+        parser.feed(cleaned)
+        parser.close()
+    except ValueError:
+        pass
+    parts = (
+        max(parser.content, key=lambda v: len("".join(v)), default=[])
+        or parser.article
+        or parser.main
+        or parser.body
+    )
+    lines = [ln for seg in "".join(parts).splitlines() if (ln := " ".join(seg.split()))]
+    return _markdown_paragraphs(lines)
+
+
+def _markdown_paragraphs(lines: list[str]) -> str:
+    out: list[str] = []
+    for ln in lines:
+        if ln.startswith("|") and out and out[-1].startswith("|"):
+            out[-1] = out[-1] + "\n" + ln
+        else:
+            out.append(ln)
+    return "\n\n".join(out).strip()
 
 
 def _matching_title(candidate: str, heading: str) -> bool:
@@ -1129,7 +1192,7 @@ def _matching_title(candidate: str, heading: str) -> bool:
     return len(expected & actual) >= 2 and len(expected & actual) / max(len(expected), 1) >= 0.75
 
 
-def _candidate_paragraphs(value: str, title: str, requested_url: str, final_url: str) -> list[str]:
+def _candidate_paragraphs(value: str, title: str, requested_url: str, final_url: str, *, markdown: bool = False) -> list[str]:
     from urllib.parse import urljoin, urlsplit
 
     generic_paths = {"", "/", "/blog", "/blogs", "/news", "/posts", "/articles"}
@@ -1137,8 +1200,8 @@ def _candidate_paragraphs(value: str, title: str, requested_url: str, final_url:
     if not final.query and final.path.rstrip("/").lower() in generic_paths:
         reason = "候选链接跳转至主页或栏目页" if requested.path != final.path else "候选链接指向主页或栏目页"
         raise ValueError(reason + "，未取得对应文章正文")
-    parser = _ArticleText()
-    parser.feed(value)
+    parser = _ArticleText(preserve_markdown=markdown)
+    parser.feed(_HEAVY_HTML_RE.sub(" ", value) if markdown else value)
     parser.close()
     titles = ["".join(parts) for parts in parser.headings] + parser.titles + ["".join(parser.page_title)]
     if not any(_matching_title(title, heading) for heading in titles):
@@ -1169,14 +1232,15 @@ def _candidate_paragraphs(value: str, title: str, requested_url: str, final_url:
     for idx, line in enumerate(paragraphs):
         if line.casefold() in ui_noise or re.fullmatch(r"\d{1,5}", line):
             continue
-        if idx < first_body and not _matching_title(title, line):
+        if idx < first_body and not _matching_title(title, line) and not (markdown and line.startswith(("#", "|"))):
             continue
         cleaned.append(line)
     return cleaned or substantial
 
 
-def candidate_article_text(value: str, title: str, requested_url: str, final_url: str) -> str:
-    return "\n\n".join(_candidate_paragraphs(value, title, requested_url, final_url))
+def candidate_article_text(value: str, title: str, requested_url: str, final_url: str, *, markdown: bool = False) -> str:
+    lines = _candidate_paragraphs(value, title, requested_url, final_url, markdown=markdown)
+    return _markdown_paragraphs(lines) if markdown else "\n\n".join(lines)
 
 
 _METHOD_HINT = re.compile(

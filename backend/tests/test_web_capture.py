@@ -192,7 +192,7 @@ def test_direct_fallback_keeps_served_page_without_scripts(monkeypatch: pytest.M
     monkeypatch.setattr(web_capture, "_https_get", lambda url, accept, **options: (served.encode(), _URL))
     page = web_capture._http_text(_URL, _TITLE, time.monotonic() + 5)
     assert page.html.startswith(f'<html><head><base href="{_URL}"><title>') and "<script" not in page.html
-    assert page.text == f"{_TITLE}\n\n{_PARAGRAPHS}"  # 直连兜底沿用原有解析器，保留文章标题行
+    assert page.text == f"# {_TITLE}\n\n{_PARAGRAPHS}"  # 直连兜底与浏览器抽取一致，保留 Markdown 标题行
 
 
 def test_title_mismatch_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:

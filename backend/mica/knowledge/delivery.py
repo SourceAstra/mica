@@ -13,7 +13,7 @@ import os
 import re
 import secrets
 import smtplib
-import urllib.request
+from mica.ingest.http_client import build_http_client
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any, Callable
@@ -430,15 +430,15 @@ class DeliveryStore:
                 payload = {"text": f"*{title}*\n{body}"}
             else:
                 payload = {"title": title, "body": body, "idempotency_key": idempotency_key}
-            req = urllib.request.Request(
-                url,
-                data=_json(payload).encode("utf-8"),
-                method="POST",
-                headers={"Content-Type": "application/json", "User-Agent": "Mica/0.1"},
-            )
+            timeout_sec = float(get_worker_settings(self.workspace)["value"]["webhook_timeout_seconds"])
             try:
-                with urllib.request.urlopen(req, timeout=get_worker_settings(self.workspace)["value"]["webhook_timeout_seconds"]) as resp:
-                    return ("sent", f"HTTP {resp.status}") if 200 <= resp.status < 300 else ("failed", f"HTTP {resp.status}")
+                with build_http_client(timeout_sec, target_url=url, allow_proxy=True, follow_redirects=True) as client:
+                    resp = client.post(
+                        url,
+                        content=_json(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "User-Agent": "Mica/0.1"},
+                    )
+                    return ("sent", f"HTTP {resp.status_code}") if 200 <= resp.status_code < 300 else ("failed", f"HTTP {resp.status_code}")
             except Exception as exc:
                 return "failed", f"Webhook 发送失败：{type(exc).__name__}"
 

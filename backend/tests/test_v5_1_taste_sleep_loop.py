@@ -558,7 +558,9 @@ def test_03_explicit_reading_override_reverses_kept_to_vault(
     monkeypatch.setattr(
         web_capture,
         "capture",
-        lambda *_a, **_kw: (_ for _ in ()).throw(WorkspaceError("offline stub", 422)),
+        lambda *_a, **_kw: web_capture.Page(
+            "Speculative decoding accelerates autoregressive inference across batch sizes.", ""
+        ),
     )
 
     env = _make_env(tmp_path)
@@ -580,6 +582,7 @@ def test_03_explicit_reading_override_reverses_kept_to_vault(
         signal_type="deep_dive",
     )
 
+    env.reading_sources.prepare("candidate", cand_id)  # 桌面端入库不联网：原件先取回到本地
     kept = env.briefing.keep_candidate_l2(src["id"], cand_id, request_id="keep-cand-override")
     assert kept["already_kept"] is False
 

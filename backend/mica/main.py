@@ -31,6 +31,8 @@ from mica.api.knowledge import knowledge_routes
 from mica.api.mcp import mcp_routes
 from mica.api.packs import pack_routes
 from mica.api.questions import question_routes
+from mica.api.search import search_routes
+from mica.api.skills import skill_routes
 from mica.api.settings import settings_routes
 from mica.api.sources import source_routes
 from mica.api.storage import storage_routes
@@ -337,25 +339,46 @@ def create_app() -> Starlette:
         await run_in_threadpool(deep_intel.open)
         reader = DocumentReaderService(store, knowledge, settings, taste_context=taste.public_prompt_context)
         await run_in_threadpool(reader.open)
-        chat = ResearchChatService(store, knowledge, settings, usage=usage)
+        from mica.search.manager import get_plugin_manager
+
+        search_manager = get_plugin_manager(store)
+        search_runtime = await run_in_threadpool(search_manager.ensure_runtime)
+        from mica.core.events import EventBus
+
+        events = EventBus()
+        from mica.skills import SkillRegistry
+
+        skills = SkillRegistry(data_root)
+        chat = ResearchChatService(
+            store, knowledge, settings, usage=usage, retrieval_getter=lambda: app.state.search.pipeline
+        )
         await run_in_threadpool(chat.open)
-        discovery.add_screen_hook(lambda synthesize: briefing.build_due(force=True, synthesize=synthesize))
-        sleep_tuning.on_applied = lambda: briefing.build_due(force=True, synthesize=False)
         connectors = ConnectorStore(store, knowledge)
         await run_in_threadpool(connectors.open)
         packs = PackStore(store, sources, branches)
         storage = StorageService(store)
         await run_in_threadpool(storage.open)
-        mcp = MicaMCPService(store, knowledge, usage)
+        mcp = MicaMCPService(store, knowledge, usage, skills=skills)
 
-        # 绑定跨支柱事件联动（均在提交后触发，互不阻断核心提交）
-        knowledge.add_publish_hook(studio.detect_impact_from_delta)
-        knowledge.add_publish_hook(delivery.on_knowledge_published)
-        knowledge.add_publish_hook(lambda _e: questions.refresh_due())
-        store.add_withdraw_hook(studio.detect_impact_from_withdrawal)
-        questions.add_satisfied_hook(delivery.on_question_satisfied)
-        studio.add_impact_hook(delivery.on_impact_detected)
+        # 绑定跨支柱事件联动（统一经 EventBus 广播，单订阅者异常隔离，互不阻断核心提交）
+        events.subscribe("discovery.screened", lambda p: briefing.build_due(force=True, synthesize=bool(p.get("synthesize"))))
+        events.subscribe("sleep.applied", lambda _p: briefing.build_due(force=True, synthesize=False))
+        events.subscribe("knowledge.published", lambda p: studio.detect_impact_from_delta(p["event"]))
+        events.subscribe("knowledge.published", lambda p: delivery.on_knowledge_published(p["event"]))
+        events.subscribe("knowledge.published", lambda _p: questions.refresh_due())
+        events.subscribe("item.withdrawn", lambda p: studio.detect_impact_from_withdrawal(p["event"]))
+        events.subscribe("question.satisfied", lambda p: delivery.on_question_satisfied(p["event"]))
+        events.subscribe("studio.impact_detected", lambda p: delivery.on_impact_detected(p["event"]))
 
+        discovery.add_screen_hook(lambda synthesize: events.emit("discovery.screened", {"synthesize": synthesize}))
+        sleep_tuning.on_applied = lambda: events.emit("sleep.applied")
+        knowledge.add_publish_hook(lambda event: events.emit("knowledge.published", {"event": event}))
+        store.add_withdraw_hook(lambda event: events.emit("item.withdrawn", {"event": event}))
+        questions.add_satisfied_hook(lambda event: events.emit("question.satisfied", {"event": event}))
+        studio.add_impact_hook(lambda event: events.emit("studio.impact_detected", {"event": event}))
+
+        app.state.events = events
+        app.state.skills = skills
         app.state.workspace = store
         app.state.materials = materials
         app.state.profiles = profiles
@@ -378,6 +401,8 @@ def create_app() -> Starlette:
         app.state.reader = reader
         app.state.reading_sources = reading_sources
         app.state.reading_reports = reading_reports
+        app.state.search = search_runtime
+        app.state.search_manager = search_manager
         app.state.chat = chat
         app.state.connectors = connectors
         app.state.packs = packs
@@ -401,6 +426,7 @@ def create_app() -> Starlette:
                 ("跨源聚簇与合成每日简报", lambda _: briefing.build_due()),
                 ("网页封面", lambda _: reading_sources.backfill_web_covers()),
                 ("整理本机资料", lambda _: materials.process_pending()),
+                ("检索索引维护", lambda _: app.state.search.coordinator.drain_relation_queue()),
                 ("刷新问题探针", lambda _: questions.refresh_due()),
                 ("处理送达队列", lambda _: delivery.process_outbox(get_worker_settings(store)["value"]["delivery_background_batch_size"])),
                 ("手机主动推送", lambda _: channel_hub.run_push_tick()),
@@ -431,6 +457,8 @@ def create_app() -> Starlette:
         *studio_routes(),
         *delivery_routes(),
         *inbox_routes(),
+        *search_routes(),
+        *skill_routes(),
         *settings_routes(),
         *connector_routes(),
         *pack_routes(),

@@ -39,10 +39,10 @@ export function OnboardingIdentity({ profile, onChange, catalog, roles, hasModel
 
   function applyRole(index: number) {
     const role = availableRoles[index];
+    if (!role) return;
     const firstDomain = catalog.find((d) => d.id === role.topics[0]?.[0]);
     const nextCat = firstDomain?.parent || firstDomain?.group || "";
     if (nextCat) setFocusState((prev) => ({ cat: nextCat, n: prev.n + 1 }));
-    if (!role) return;
     onChange((current) => {
       // 切换预设角色时，替换上一个预设角色自动带入的主题与方向，保留用户手动自选的主题。
       const prevRole = availableRoles.find((item) => item.occupation === current.occupation && item.id !== role.id);

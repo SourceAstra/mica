@@ -17,7 +17,7 @@ from mica.packs.catalog import KINDS as CATALOG_SOURCE_KINDS, MAX_SOURCE_CANDIDA
 from .domain_policy import domain_key
 from .discovery_preferences import MAX_DIRECTIONS, normalize_directions, public_queries
 from .licensed_sources import PROVIDERS
-from .sources import ADAPTERS, public_url
+from .sources import ADAPTERS, list_source_adapters, public_url
 from .web_list import normalize_web_list
 from .workspace import KINDS, WorkspaceError, _now
 
@@ -163,7 +163,7 @@ def _normalize_sources(
             if strict:
                 raise WorkspaceError("授权数据库需在知识源设置中单独登记和试采", 422)
             continue
-        if adapter not in ADAPTERS:
+        if adapter not in list_source_adapters():
             if strict:
                 raise WorkspaceError(f"不支持的知识源协议：{adapter}", 422)
             adapter = "rss"

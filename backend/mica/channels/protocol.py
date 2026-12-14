@@ -43,6 +43,7 @@ class ChannelCapabilities:
     typing_indicator: bool = False
     max_text_len: int = 3800
     max_tables_per_card: int = 0  # 单条消息内 Markdown 表格数上限；0 表示不限制
+    nav_list_cards: bool = False  # 渲染器能把简报与信号列表完整放进单张导航卡（飞书）
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -53,6 +54,7 @@ class ChannelCapabilities:
             "typing_indicator": self.typing_indicator,
             "max_text_len": self.max_text_len,
             "max_tables_per_card": self.max_tables_per_card,
+            "nav_list_cards": self.nav_list_cards,
         }
 
 

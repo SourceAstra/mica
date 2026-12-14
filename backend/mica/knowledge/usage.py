@@ -135,6 +135,36 @@ def evaluation_from_feedback(verdict: str, reason: str = "") -> tuple[str, str]:
     return rating, clean_reason
 
 
+def canonical_signal_url(url: str) -> str:
+    """将公开 URL 归一化为去噪后的跨源/跨版本唯一地址（统一 http/https arXiv v1/v2 与 abs/pdf，去除追踪参数）。"""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    probe_url = raw
+    try:
+        parts = urlsplit(raw)
+        if parts.scheme.lower() == "http" and (parts.hostname or "").lower() in (
+            "arxiv.org",
+            "www.arxiv.org",
+            "export.arxiv.org",
+        ):
+            probe_url = urlunsplit(("https", parts.netloc.lower(), parts.path, parts.query, ""))
+    except ValueError:
+        parts = None
+    aid = arxiv_id(probe_url)
+    if aid:
+        return f"https://arxiv.org/abs/{_ARXIV_VERSION.sub('', aid)}"
+    if parts is None or not parts.scheme or not parts.netloc:
+        return raw
+    kept_q = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() not in _TRACKING_PARAMS and not k.lower().startswith("utm_")
+    ]
+    path = re.sub(r"/+$", "", parts.path) or "/"
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, urlencode(kept_q), ""))
+
+
 def canonical_article_key(
     *,
     url: str = "",
@@ -149,28 +179,9 @@ def canonical_article_key(
         return key or f"{target_type}:{target_id}"
     raw_url = (url or "").strip()
     if raw_url:
-        probe_url = raw_url
-        try:
-            parts = urlsplit(raw_url)
-            if parts.scheme.lower() == "http" and (parts.hostname or "").lower() in (
-                "arxiv.org",
-                "www.arxiv.org",
-                "export.arxiv.org",
-            ):
-                probe_url = urlunsplit(("https", parts.netloc.lower(), parts.path, parts.query, ""))
-        except ValueError:
-            parts = None
-        aid = arxiv_id(probe_url)
-        if aid:
-            return f"https://arxiv.org/abs/{_ARXIV_VERSION.sub('', aid)}"
-        if parts is not None and parts.scheme and parts.netloc:
-            kept_q = [
-                (k, v)
-                for k, v in parse_qsl(parts.query, keep_blank_values=True)
-                if k.lower() not in _TRACKING_PARAMS and not k.lower().startswith("utm_")
-            ]
-            path = re.sub(r"/+$", "", parts.path) or "/"
-            return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, urlencode(kept_q), ""))
+        canon = canonical_signal_url(raw_url)
+        if canon and "://" in canon:
+            return canon
     return f"{target_type}:{target_id}"
 
 

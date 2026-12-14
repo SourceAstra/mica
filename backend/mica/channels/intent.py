@@ -19,7 +19,7 @@ _SLOT_VERDICT_MAP: list[tuple[tuple[str, ...], str]] = [
     (("有用", "不错", "ok", "好", "useful"), "useful"),
     (("已知", "看过了", "知道", "known"), "known"),
     (("太浅", "浅", "水", "shallow"), "too_shallow"),
-    (("过滤", "无关", "跳过", "不看", "屏蔽", "mute", "bad"), "irrelevant"),
+    (("没用", "过滤", "无关", "跳过", "不看", "屏蔽", "mute", "bad"), "irrelevant"),
 ]
 
 

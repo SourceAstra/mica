@@ -9,6 +9,7 @@ from mica.channels.cards import (
     CardButton,
     CardDoc,
     CardListRow,
+    CardSelect,
     CardTag,
     build_briefing_header_card,
     build_clip_receipt_card,
@@ -83,6 +84,20 @@ def _render_button(btn: CardButton) -> dict[str, Any]:
     }
 
 
+def _render_select(sel: CardSelect) -> dict[str, Any]:
+    # 回调里 action.value 取 behaviors 的 value，action.option 取所选选项的 value
+    comp: dict[str, Any] = {
+        "tag": "select_static",
+        "placeholder": {"tag": "plain_text", "content": sel.placeholder},
+        "width": "fill",
+        "options": [{"text": {"tag": "plain_text", "content": label}, "value": value} for value, label in sel.options],
+        "behaviors": [{"type": "callback", "value": sel.action}],
+    }
+    if sel.initial:
+        comp["initial_option"] = sel.initial
+    return comp
+
+
 def _column_row(components: list[dict[str, Any]], *, weights: list[int] | None = None) -> dict[str, Any]:
     return {
         "tag": "column_set",
@@ -130,7 +145,10 @@ def render_card(doc: CardDoc) -> dict[str, Any]:
         elements.append({"tag": "hr"})
         for row_btns in doc.button_rows:
             if row_btns:
-                elements.append(_column_row([_render_button(b) for b in row_btns]))
+                elements.append(_column_row(
+                    [_render_button(b) if isinstance(b, CardButton) else _render_select(b) for b in row_btns],
+                    weights=[3 if isinstance(b, CardSelect) else 2 for b in row_btns],
+                ))
     if doc.footer:
         elements.append({"tag": "markdown", "content": doc.footer, "text_size": "notation"})
 

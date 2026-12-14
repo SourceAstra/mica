@@ -10,7 +10,11 @@ from typing import Any
 
 from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.usage import UsageStore
+from mica.core.ext import PluginRegistry
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore
+from mica.skills import SkillRegistry, VALID_SKILL_SLOTS
+
+_GROUNDING_PUNCT = "。．.！!？?；;，,、：:“”\"'()"  # 接地比较时忽略的边缘标点：句尾有没有句号不改变事实
 
 
 def _is_public_visible(obj: dict[str, Any]) -> bool:
@@ -133,6 +137,28 @@ TOOLS = [
             "required": ["statement"],
         },
     },
+    {
+        "name": "list_skills",
+        "description": "列出当前工作区可用的声明式技能（SKILL.md），可按槽位 reader/studio/ppt 过滤。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slot": {"type": "string", "enum": list(VALID_SKILL_SLOTS)},
+            },
+        },
+    },
+    {
+        "name": "get_skill",
+        "description": "读取指定声明式技能（SKILL.md）的完整元信息与指令正文。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slot": {"type": "string", "enum": list(VALID_SKILL_SLOTS)},
+                "name": {"type": "string"},
+            },
+            "required": ["slot", "name"],
+        },
+    },
 ]
 
 
@@ -142,10 +168,40 @@ class MicaMCPService:
         workspace: WorkspaceStore,
         knowledge: KnowledgeStore,
         usage: UsageStore,
+        *,
+        skills: SkillRegistry | None = None,
     ):
         self.workspace = workspace
         self.knowledge = knowledge
         self.usage = usage
+        self.skills = skills if skills is not None else SkillRegistry(workspace.root)
+        self._tool_registry: PluginRegistry[tuple[dict[str, Any], Any]] = PluginRegistry("mcp.tool")
+        self._register_default_tools()
+
+    def register_tool(self, schema: dict[str, Any], handler: Any, *, override: bool = True) -> None:
+        name = str(schema.get("name") or "").strip()
+        if not name:
+            raise WorkspaceError("MCP 工具定义缺少 name 字段", 422)
+        self._tool_registry.register(name, (schema, handler), override=override)
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        schemas: list[dict[str, Any]] = []
+        for name in self._tool_registry.names():
+            entry = self._tool_registry.get(name)
+            if entry is not None:
+                schemas.append(entry[0])
+        return schemas
+
+    def list_skills(self, *, slot: str = "") -> dict[str, Any]:
+        return self.skills.list_skills(slot)
+
+    def get_skill(self, *, slot: str, name: str) -> dict[str, Any]:
+        spec = self.skills.resolve(slot, name)
+        return {
+            **spec.to_meta_dict(),
+            "body": spec.body,
+            "raw_markdown": spec.raw_markdown,
+        }
 
     def search_knowledge(
         self,
@@ -327,10 +383,10 @@ class MicaMCPService:
         domain: str = "",
         as_of_release: str | None = None,
     ) -> dict[str, Any]:
-        statement = statement.strip()
+        statement = statement.strip().strip(_GROUNDING_PUNCT)
         if not statement:
             raise WorkspaceError("待核验陈述不能为空", 422)
-        terms = [t.lower() for t in statement.split() if len(t) >= 2] or [statement.lower()]
+        terms = [t for t in (word.strip(_GROUNDING_PUNCT) for word in statement.lower().split()) if len(t) >= 2] or [statement.lower()]
         supporting = []
         contradicting = []
         offset = 0
@@ -345,7 +401,7 @@ class MicaMCPService:
                 if as_of_release and e["revision_id"] != as_of_release:
                     continue
                 hay = (e.get("title", "") + " " + e.get("excerpt", "") + " " + e.get("conditions", "")).lower()
-                if sum(1 for t in terms if t in hay) >= max(1, len(terms) // 2):
+                if all(t in hay for t in terms):  # 词项须全部落地：半个命中就把否定句判成 supported
                     item_ref = {
                         "page_id": e["id"],
                         "revision_id": e["revision_id"],
@@ -385,8 +441,9 @@ class MicaMCPService:
             "scope": "authorized_workspace_only",
         }
 
-    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        dispatch = {
+    def _register_default_tools(self) -> None:
+        schemas = {item["name"]: item for item in TOOLS}
+        handlers = {
             "search_knowledge": lambda a: self.search_knowledge(
                 query=str(a.get("query", "")),
                 domain=str(a.get("domain", "")),
@@ -418,10 +475,20 @@ class MicaMCPService:
                 domain=str(a.get("domain", "")),
                 as_of_release=a.get("as_of_release"),
             ),
+            "list_skills": lambda a: self.list_skills(slot=str(a.get("slot", ""))),
+            "get_skill": lambda a: self.get_skill(
+                slot=str(a.get("slot", "")),
+                name=str(a.get("name", "")),
+            ),
         }
-        if name not in dispatch:
+        for name, fn in handlers.items():
+            self.register_tool(schemas[name], fn)
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        entry = self._tool_registry.get(name)
+        if entry is None:
             raise WorkspaceError(f"未知 MCP 工具：{name}", 404)
-        return dispatch[name](arguments or {})
+        return entry[1](arguments or {})
 
     def handle_jsonrpc(self, payload: dict[str, Any]) -> dict[str, Any]:
         req_id = payload.get("id")
@@ -438,7 +505,7 @@ class MicaMCPService:
                 },
             }
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self.list_tools()}}
         if method == "tools/call":
             name = str(params.get("name", ""))
             args = params.get("arguments") or {}

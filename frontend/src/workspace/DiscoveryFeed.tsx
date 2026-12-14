@@ -4,6 +4,7 @@ import { api, message } from "./api";
 import { formatRelativeDay } from "./discoveryDisplay";
 import { UnratedFilter } from "./EvaluationBadge";
 import { IntelligenceCard } from "./IntelligenceCard";
+import { prepareCandidateOriginal } from "./ReadingOriginalPane";
 import { KeepTopicsModal } from "./TopicTagsModal";
 import type { DiscoveryCandidate, DiscoveryDateRange, FeedSource, IntelligenceView, Item, KnowledgeEntry } from "./types";
 import { Empty } from "./ui";
@@ -73,6 +74,7 @@ export function DiscoveryFeed({
   const [saving, setSaving] = useState("");
   const [keepTarget, setKeepTarget] = useState<DiscoveryCandidate | null>(null);
   const [keptMap, setKeptMap] = useState<Record<string, { itemId: string; pageId?: string }>>({});
+  const [fetchedOriginals, setFetchedOriginals] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState("");
   const request = useRef<AbortController | null>(null);
   const lastQuery = useRef<{ filters: string; refreshKey: number } | null>(null);
@@ -153,6 +155,20 @@ export function DiscoveryFeed({
       markKept(entry.id, res.item.id, res.knowledge_page?.id);
       setKeepTarget(null);
       onKept(entry, "snapshot");
+    } finally {
+      setSaving("");
+    }
+  };
+
+  // 入库不联网：原件没在本地时先取回，取回后按钮才变成「收入智库」
+  const fetchOriginal = async (entry: DiscoveryCandidate) => {
+    setError("");
+    setSaving(entry.id);
+    try {
+      await prepareCandidateOriginal(entry.id);
+      setFetchedOriginals((prev) => new Set(prev).add(entry.id));
+    } catch (e) {
+      setError(`取回原文失败：${message(e)}。可点「AI 伴读」用浏览器取回后再入库。`);
     } finally {
       setSaving("");
     }
@@ -274,6 +290,7 @@ export function DiscoveryFeed({
           <div className="intelligence-group-items">
             {group.map((entry) => {
               const kept = keptMap[entry.id];
+              const needsOriginal = entry.original_ready === false && !fetchedOriginals.has(entry.id);
               return (
                 <IntelligenceCard
                   key={entry.id}
@@ -284,7 +301,8 @@ export function DiscoveryFeed({
                   busy={Boolean(saving)}
                   keptItemId={kept?.itemId || entry.kept_item_id}
                   keptPageId={kept?.pageId}
-                  onKeep={() => setKeepTarget(entry)}
+                  needsOriginal={needsOriginal}
+                  onKeep={() => (needsOriginal ? void fetchOriginal(entry) : setKeepTarget(entry))}
                   onReadingKept={(itemId, kind) => {
                     markKept(entry.id, itemId);
                     onKept(entry, kind);

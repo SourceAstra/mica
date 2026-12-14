@@ -357,15 +357,21 @@ class StorageService:
         elif cid == "db_bloat":
             before = self.workspace.db_path.stat().st_size
             try:
-                db.execute("INSERT INTO item_search(item_search) VALUES ('rebuild')")
+                db.execute("DROP TABLE IF EXISTS item_search")
                 db.commit()
             except sqlite3.Error:
                 pass
             db.execute("VACUUM")
             after = self.workspace.db_path.stat().st_size
+            try:
+                from mica.search.pipeline import get_search_runtime
+
+                get_search_runtime(self.workspace).coordinator.maintenance("optimize")
+            except Exception:
+                pass
             size = max(0, before - after)
             count = 1
-            detail = f"数据库 {before / 1024 / 1024:.1f} MB → {after / 1024 / 1024:.1f} MB"
+            detail = f"数据库 {before / 1024 / 1024:.1f} MB → {after / 1024 / 1024:.1f} MB（已优化独立检索索引）"
         elif cid == "filtered_candidates":
             rows = self._scan_filtered_candidates(db, older_than_days=filtered_days)
             if only_keys:
@@ -733,17 +739,20 @@ class StorageService:
             return 0
         fts_bloat = 0
         try:
-            # FTS5 表定义为 (item_id UNINDEXED, content)：c0 是 32 字符 id，c1 才是正文
+            # 旧版遗留的 item_search 表若仍存在于主库，计入可回收空间
             row = db.execute(
-                "SELECT COALESCE(SUM(pgsize),0) FROM dbstat WHERE name LIKE 'item_search_%'"
+                "SELECT COALESCE(SUM(pgsize),0) FROM dbstat WHERE name LIKE 'item_search%'"
             ).fetchone()
-            content = db.execute(
-                "SELECT COALESCE(SUM(LENGTH(c1)),0) FROM item_search_content"
-            ).fetchone()[0]
-            if row and content:
-                # trigram 索引约为正文 3 倍属正常开销，超出部分才是碎片
-                fts_bloat = max(0, int(row[0]) - int(content) * 3)
+            if row and row[0]:
+                fts_bloat += int(row[0])
         except sqlite3.Error:
+            pass
+        try:
+            from mica.search.pipeline import get_search_runtime
+
+            est = get_search_runtime(self.workspace).coordinator.maintenance("estimate")
+            fts_bloat += int(est.get("reclaimable_bytes") or 0)
+        except Exception:
             pass
         return free * page + fts_bloat
 

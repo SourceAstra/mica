@@ -23,590 +23,34 @@ from mica.knowledge.source_excerpt import (
 from mica.knowledge.usage import ARTICLE_VERDICTS, UsageStore, canonical_article_key, canonical_verdict, is_primary_source
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now, utc_now
 
-HALF_LIFE_DAYS = 30.0
-DECAY_LAMBDA = math.log(2.0) / HALF_LIFE_DAYS
-TASTE_PROJECTION_VERSION = 6
-KNOWN_FEEDBACK_REVISION_SOURCE = "known_feedback"
-# 方向 topic 的唯一基线亲和度：从未评价、评过又撤销、改评后三个状态共用同一默认值。
-DIRECTION_TOPIC_BASELINE_AFFINITY = 0.55
-KEYWORD_MIN_ARTICLES = 3
-KEYWORD_MAX_PENALTY = 0.35
-SLEEP_CONCEPT_WEIGHT = 0.45
-
-DEPTH_LABELS = {
-    1: "L1 概览与新闻",
-    2: "L2 工程实践与特性",
-    3: "L3 架构权衡与复盘",
-    4: "L4 源码/论文实证与边界",
-}
-
-_EN_STOPWORDS = frozenset({
-    "the", "and", "for", "with", "from", "that", "this", "using", "based", "paper",
-    "model", "models", "results", "show", "shows", "study", "analysis", "via", "into",
-    "over", "more", "than", "also", "such", "between", "under", "method", "methods",
-    "approach", "framework", "system", "systems", "performance", "data", "task", "tasks",
-    "new", "high", "low", "large", "small", "first", "two", "three", "one", "time",
-    "cost", "rate", "mean", "test", "tests", "code", "edit", "edits", "extra", "best",
-    "can", "are", "was", "were", "been", "have", "has", "not", "its", "our", "their",
-    "which", "where", "when", "while", "what", "both", "each", "some", "many", "most",
-    "very", "only", "well", "even", "still", "after", "before", "about", "other",
-    "these", "those", "onto", "upon", "within", "without", "across", "through", "propose",
-    "proposed", "evaluate", "evaluated", "evaluation", "improve", "improved", "improves",
-    "present", "achieve", "achieves", "existing", "recent", "work", "use", "used",
-    "of", "to", "in", "on", "at", "by", "as", "is", "it", "be", "or", "an",
-    "we", "us", "no", "so", "up", "do", "if", "my", "he", "vs", "et", "al",
-    "http", "https", "www", "com", "org", "net", "edu", "io", "gov", "pdf",
-    "html", "htm", "php", "asp", "arxiv", "abs", "cs", "ni", "cl", "lg", "cv",
-    "se", "dc", "ar", "github", "gitlab", "medium", "zhihu", "weixin", "qq",
-    "mp", "blog", "news", "post", "docs", "doc", "url", "link", "ref", "src",
-    "general", "evidence", "source", "level", "confidence", "score", "tier",
-    "id", "key", "tag", "tags", "title", "summary", "note", "notes", "file",
-    "md", "txt", "json", "png", "jpg", "svg", "api", "v1", "v2", "v3", "v4",
-    "v5", "release", "releases", "trunk", "main", "master", "issue", "issues",
-    "pull", "pr", "mica", "awiki", "topic", "topics", "chatgpt", "deep",
-    "update", "updates", "diverse", "alternative", "brief", "report", "reports",
-    "overview", "survey", "review", "benchmark", "benchmarks", "towards", "toward",
-})
-
-_ZH_STOPWORDS = frozenset({
-    "研究", "方法", "模型", "系统", "框架", "实验", "结果", "性能", "提升", "降低",
-    "通过", "基于", "提出", "针对", "表明", "显示", "进行", "实现", "以及", "可以",
-    "相比", "平均", "问题", "论文", "文章", "动态", "技术", "方案", "能力", "效果",
-    "支持", "同时", "其中", "包括", "关于", "目前", "显著", "主要", "利用", "不同",
-})
-
-# 通用词形归一化（不含任何领域/硬件/光模块同义词硬编码）
-
-# 实时回响与账本回放共用五态权重。
-_VERDICT_WEIGHTS: dict[str, dict[str, Any]] = {
-    "high_value": {
-        "c_pos": 1.5, "c_neg": 0.0, "t_pos": 1.0, "t_neg": 0.0,
-        "aff": 0.04, "depth": 0.0, "known_inc": 0, "streak_aff": False,
-    },
-    "verify_l3": {
-        "c_pos": 1.5, "c_neg": 0.0, "t_pos": 1.0, "t_neg": 0.0,
-        "aff": 0.04, "depth": 0.0, "known_inc": 0, "streak_aff": False,
-    },
-    "deep_intel_keep": {
-        "c_pos": 1.5, "c_neg": 0.0, "t_pos": 1.0, "t_neg": 0.0,
-        "aff": 0.04, "depth": 0.0, "known_inc": 0, "streak_aff": False,
-    },
-    "wechat_pushed": {
-        "c_pos": 1.5, "c_neg": 0.0, "t_pos": 1.0, "t_neg": 0.0,
-        "aff": 0.04, "depth": 0.0, "known_inc": 0, "streak_aff": False,
-    },
-    "mcp_fetched": {
-        "c_pos": 1.2, "c_neg": 0.0, "t_pos": 0.8, "t_neg": 0.0,
-        "aff": 0.04, "depth": 0.0, "known_inc": 0, "streak_aff": False,
-    },
-    "cited_in_output": {
-        "c_pos": 2.0, "c_neg": 0.0, "t_pos": 1.2, "t_neg": 0.0,
-        "aff": 0.06, "depth": 0.0, "known_inc": 0, "streak_aff": False,
-    },
-    "kept_to_vault": {
-        "c_pos": 0.6, "c_neg": 0.0, "t_pos": 0.4, "t_neg": 0.0,
-        "aff": 0.02, "depth": 0.0, "known_inc": 0, "streak_aff": False,
-    },
-    "useful": {
-        "c_pos": 0.6, "c_neg": 0.0, "t_pos": 0.4, "t_neg": 0.0,
-        "aff": 0.02, "depth": 0.0, "known_inc": 0, "streak_aff": False,
-    },
-    "cited_in_answer": {
-        "c_pos": 0.6, "c_neg": 0.0, "t_pos": 0.4, "t_neg": 0.0,
-        "aff": 0.02, "depth": 0.0, "known_inc": 0, "streak_aff": False,
-    },
-    "opened_original": {
-        "c_pos": 0.3, "c_neg": 0.0, "t_pos": 0.2, "t_neg": 0.0,
-        "aff": 0.01, "depth": 0.0, "known_inc": 0, "streak_aff": False,
-    },
-    "idea_adopted": {
-        "c_pos": 0.8, "c_neg": 0.0, "t_pos": 0.0, "t_neg": 0.0,
-        "aff": 0.03, "depth": 0.0, "known_inc": 0, "streak_aff": False,
-    },
-    "irrelevant": {
-        "c_pos": 0.0, "c_neg": 0.0, "t_pos": 0.0, "t_neg": 0.6,
-        "aff": -0.03, "depth": 0.0, "known_inc": 0, "streak_aff": True,
-    },
-    "retract": {
-        "c_pos": 0.0, "c_neg": 1.2, "t_pos": 0.0, "t_neg": 0.8,
-        "aff": -0.03, "depth": 0.0, "known_inc": 0, "streak_aff": True,
-    },
-    "archive_cleanup": {
-        "c_pos": 0.0, "c_neg": 1.0, "t_pos": 0.0, "t_neg": 0.6,
-        "aff": -0.03, "depth": 0.0, "known_inc": 0, "streak_aff": True,
-    },
-    "deep_intel_dismiss": {
-        "c_pos": 0.0, "c_neg": 1.0, "t_pos": 0.0, "t_neg": 0.6,
-        "aff": -0.03, "depth": 0.0, "known_inc": 0, "streak_aff": True,
-    },
-    "question_dismiss": {
-        "c_pos": 0.0, "c_neg": 0.8, "t_pos": 0.0, "t_neg": 0.0,
-        "aff": -0.03, "depth": 0.0, "known_inc": 0, "streak_aff": True,
-    },
-    "idea_dismissed": {
-        "c_pos": 0.0, "c_neg": 0.4, "t_pos": 0.0, "t_neg": 0.0,
-        "aff": 0.0, "depth": 0.0, "known_inc": 0, "streak_aff": False,
-    },
-    "too_shallow": {
-        "c_pos": 0.0, "c_neg": 0.0, "t_pos": 0.0, "t_neg": 0.0,
-        "aff": 0.0, "depth": 0.5, "known_inc": 0, "streak_aff": False,
-    },
-    "insufficient": {
-        "c_pos": 0.0, "c_neg": 0.0, "t_pos": 0.0, "t_neg": 0.4,
-        "aff": 0.0, "depth": 0.3, "known_inc": 0, "streak_aff": False,
-    },
-    "question_insufficient": {
-        "c_pos": 0.0, "c_neg": 0.0, "t_pos": 0.0, "t_neg": 0.4,
-        "aff": 0.0, "depth": 0.3, "known_inc": 0, "streak_aff": False,
-    },
-}
-
-_VALUE_EVENT_TO_VERDICT: dict[str, str] = {
-    "cited_in_output": "cited_in_output",
-    "kept_to_vault": "kept_to_vault",
-    "cited_in_answer": "cited_in_answer",
-    "opened_original": "opened_original",
-    "mcp_fetched": "mcp_fetched",
-    "verify_l3": "verify_l3",
-    "retract": "retract",
-    "archive_cleanup": "archive_cleanup",
-    "deep_intel_keep": "deep_intel_keep",
-    "deep_intel_dismiss": "deep_intel_dismiss",
-    "question_insufficient": "question_insufficient",
-    "question_dismiss": "question_dismiss",
-    "idea_adopted": "idea_adopted",
-    "idea_dismissed": "idea_dismissed",
-    "wechat_pushed": "wechat_pushed",
-}
-
-
-def normalize_concept(term: str) -> str:
-    """标准化概念词：小写、空白/下划线转连字符、去首尾标点、同义词归一，长度 2–40。"""
-    if not isinstance(term, str):
-        return ""
-    cleaned = term.strip().strip(".,;:!?'\"`()[]{}、。，；：！？【】（）“”‘’-_/+*#@")
-    if not cleaned:
-        return ""
-    cleaned = re.sub(r"[\s_]+", "-", cleaned.lower())
-    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
-    cleaned = cleaned.replace("_", "-")
-    if cleaned.isascii() and "-" not in cleaned and len(cleaned) >= 5:
-        if cleaned.endswith("ies") and not cleaned.endswith(("series", "species")):
-            cleaned = cleaned[:-3] + "y"
-        elif cleaned.endswith(("tches", "shes", "xes", "zes", "sses")):
-            cleaned = cleaned[:-2]
-        elif cleaned.endswith("s") and not cleaned.endswith(("ss", "us", "is", "os", "ics", "series", "species")):
-            cleaned = cleaned[:-1]
-    if len(cleaned) > 40:
-        cleaned = cleaned[:40].rstrip("-")
-    if len(cleaned) < 2 or cleaned.isdigit():
-        return ""
-    return cleaned
-
-
-def extract_concepts(text: str, *, limit: int | None = 8) -> list[str]:
-    """从标题与摘要中提取去停用词后的高区分度英文/中文技术概念，保留出现顺序。"""
-    if not text:
-        return []
-    cleaned = re.sub(r"https?://\S+", " ", text)
-    cleaned = re.sub(r"\]\([^)]+\)", " ", cleaned)
-    cleaned = re.sub(r"\b\d{4}\.\d{4,6}(?:v\d+)?\b", " ", cleaned)
-    seen: set[str] = set()
-    out: list[str] = []
-    # 数字开头的技术规格/速率/频段词（如 448G、224G、1.6T、102.4T、90GHz、5G、3D）
-    for raw in re.findall(
-        r"(?<![a-zA-Z0-9.])\d+(?:\.\d+)?(?:gbps|tbps|mbps|ghz|mhz|khz|gb|tb|mb|gt|nm|kw|mw|mv|ms|us|ns|g|t|w|v|d|k)(?![a-zA-Z0-9])",
-        cleaned,
-        flags=re.IGNORECASE,
-    ):
-        token = raw.lower()
-        if token not in seen:
-            seen.add(token)
-            out.append(token)
-            if limit is not None and len(out) >= limit:
-                return out
-    # 英文技术词/缩写与带连字符术语
-    for raw in re.findall(r"[a-zA-Z][a-zA-Z0-9_+-]{1,24}", cleaned):
-        token = raw.strip("+-_").lower()
-        if len(token) < 2 or token.isdigit() or token in _EN_STOPWORDS:
-            continue
-        if token not in seen:
-            seen.add(token)
-            out.append(token)
-            if limit is not None and len(out) >= limit:
-                return out
-    # 中文技术片段：仅在连续汉字中提取有区分度的实词，先去掉首尾单字连接虚词而不是把常用动词/介词一刀切
-    zh_chunks = re.findall(r"[\u4e00-\u9fff]{2,12}", cleaned)
-    for chunk in zh_chunks:
-        parts = re.split(r"[的了与和及把从向为中上下等或并而其于且]+", chunk)
-        for p in parts:
-            term = re.sub(r"^(?:基于|针对|通过|使用|利用|采用|从|对|将|在|用|让|使|较)+", "", p.strip())
-            term = re.sub(r"(?:进行|实现|得到|取得|带来|多|少|高|低|快|慢)+$", "", term)
-            if len(term) < 2 or term in _ZH_STOPWORDS:
-                continue
-            if len(term) > 6:
-                term = term[:6]
-            if term not in seen:
-                seen.add(term)
-                out.append(term)
-            if limit is not None and len(out) >= limit:
-                    return out
-    return out
-
-
-def _bayesian_score(pos: float, neg: float) -> float:
-    return round((pos - neg) / (pos + neg + 2.0), 3)
-
-
-_UTILITY_SCORE = {"high_value": 1.0, "useful": 0.55, "too_shallow": -0.35, "irrelevant": -1.0}
-
-
-def _matching_sleep_matches(item: dict[str, Any], lookup: dict[str, Any], *, shadow: bool = False) -> list[tuple[str, str]]:
-    domain, direction = item.get("domain"), (item.get("confirmed_direction_id") or item.get("evidence_direction_id"))
-    if (not direction or item.get("evidence_level") != "primary" or item.get("known_penalty")
-            or item.get("excl_hits") or item.get("evidence_preference_blocked")):
-        return []
-    branch = str(item.get("topic_branch") or "")
-    quotes = item.get("grounded_quotes") or ()
-    verified_claims = item.get("verified_claims") or ()
-    bucket = "shadow_sleep_criteria" if shadow else "sleep_criteria"
-    criteria = lookup.get(bucket, {}).get((domain, direction), ())
-    matches: list[tuple[str, str]] = []
-    for required_branch, name, conditions, rule_id in criteria:
-        if required_branch and required_branch != branch:
-            continue
-        hit_quote = ""
-        if name == "quantitative_comparison" and verified_claims:
-            extra_conds = set(conditions) - {"comparison_target"}
-            hit_quote = next(
-                (
-                    c["verbatim_quote"] for c in verified_claims
-                    if _is_verified_claim_record(c)
-                    and (not extra_conds or extra_conds <= _evidence_conditions(c["verbatim_quote"]).keys())
-                ),
-                "",
-            )
-        if not hit_quote:
-            hit_quote = next(
-                (q for q in quotes if isinstance(q, str) and _grounded_criterion_matches(name, q, conditions)),
-                "",
-            )
-        if hit_quote:
-            matches.append((rule_id, hit_quote))
-    return matches
-
-
-def _matching_sleep_rules(item: dict[str, Any], lookup: dict[str, Any]) -> list[str]:
-    return [rule_id for rule_id, _ in _matching_sleep_matches(item, lookup)]
-
-
-def prepare_taste_lookup(taste_state: dict[str, Any]) -> dict[str, Any]:
-    """预构建供简报排序与睡梦反事实回放复用的品味索引。"""
-    learning = taste_state.get("sleep_learning") or {}
-    scoped_pos: dict[tuple[str, str, str], float] = {}
-    scoped_neg: dict[tuple[str, str, str], float] = {}
-    for entry in TasteModelService.scoped_concepts(taste_state):
-        skey = (entry["domain"], entry.get("direction_id", ""), entry["term"])
-        weight = float(entry["weight"])
-        if weight >= 0:
-            scoped_pos[skey] = min(0.65, scoped_pos.get(skey, 0.0) + weight)
-        else:
-            scoped_neg[skey] = max(-0.65, scoped_neg.get(skey, 0.0) + weight)
-    topics = taste_state.get("topics") or []
-    source_signals = taste_state.get("source_signals") or {}
-    criteria: dict[tuple[str, str], list[tuple[str, str, tuple[str, ...], str]]] = defaultdict(list)
-    shadow_criteria: dict[tuple[str, str], list[tuple[str, str, tuple[str, ...], str]]] = defaultdict(list)
-    today = utc_now().date().isoformat()
-    for rule in (taste_state.get("editorial_rules") or []):
-        direction, name = rule.get("direction_id"), rule.get("criterion")
-        replay_status = (rule.get("replay") or {}).get("status", "pending")
-        if (direction and rule.get("origin") == "sleep" and rule.get("polarity") == "prefer"
-                and name in SCREENING_CRITERIA and replay_status != "rejected"
-                and rule.get("expires_on", today) >= today
-                and len(set(rule.get("feedback_ids") or ())) >= 2):
-            conditions = tuple(rule.get("conditions") or ())
-            if set(conditions) <= EVIDENCE_CONDITIONS.keys():
-                entry = (rule.get("topic_branch") or "", name, conditions, rule.get("id", ""))
-                if replay_status == "improved":
-                    criteria[(rule["domain"], direction)].append(entry)
-                else:
-                    shadow_criteria[(rule["domain"], direction)].append(entry)
-    return {
-        "sleep_criteria": criteria,
-        "shadow_sleep_criteria": shadow_criteria,
-        "scoped_pos": scoped_pos,
-        "scoped_neg": scoped_neg,
-        "topic_map": {(t.get("parent_domain") or t["name"], t["name"].casefold()): t for t in topics if not t.get("direction_id")},
-        "direction_topics": {t["direction_id"]: t for t in topics if t.get("direction_id") and not t.get("hidden")},
-        "manual_concepts": {term: w for term, w in (taste_state.get("concept_weights") or {}).items() if w.get("manual")},
-        "ranking_weights": taste_state.get("ranking_weights") or {},
-        "calibration": learning.get("calibration") or {},
-        "proven_hosts": {str(h).lower() for h in (source_signals.get("proven_hosts") or []) if h},
-        "noisy_hosts": {str(h).lower() for h in (source_signals.get("noisy_hosts") or []) if h},
-    }
-
-
-def score_cluster_with_taste(item: dict[str, Any], lookup: dict[str, Any]) -> dict[str, Any]:
-    """统一执行五因子与睡梦校准参数打分，保障生产排序与离线回放严格同源。"""
-    domain = item.get("domain") or ""
-    confirmed_dir = item.get("confirmed_direction_id") or item.get("direction_id") or ""
-    topic_branch = (item.get("topic_branch") or "").strip()
-    branch_key = topic_branch.casefold()
-    topic_label = (item.get("topic") or topic_branch or domain).casefold()
-    topic_entry = (
-        lookup["direction_topics"].get(confirmed_dir)
-        or (lookup["topic_map"].get((domain, branch_key)) if branch_key else None)
-        or lookup["topic_map"].get((domain, topic_label))
-        or lookup["topic_map"].get((domain, domain.casefold()))
-    )
-    affinity = float(topic_entry.get("affinity", 0.65)) if topic_entry else float(
-        item.get("baseline_affinity", DIRECTION_TOPIC_BASELINE_AFFINITY)
-    )
-    depth_floor = float(topic_entry.get("depth_floor", 2.0)) if topic_entry else 2.0
-
-    adapter = item.get("adapter") or ""
-    source_tier = item.get("source_tier") or ""
-    title = item.get("title") or ""
-    summary = item.get("summary") or ""
-    depth = float(item.get("depth", 2.0))
-    metrics = item.get("metrics") or []
-    sig_type = item.get("signal_type") or "trend"
-    ev_level = item.get("evidence_level") or "secondary"
-    is_auth = is_primary_source(adapter, source_tier)
-    is_minor_patch = bool(adapter == "git_releases" and re.search(r"\bv?\d+\.\d+\.\d+\.\d+\b", title))
-    detail_bonus = min(0.35, max(0.0, (len(summary) - 80) / 400.0))
-    ev_adj = 0.45 if ev_level == "primary" else (-1.2 if ev_level == "noise" else 0.0)
-    unique_sources = list(item.get("unique_sources") or ([item["source_id"]] if item.get("source_id") else []))
-    quality_score = round(max(0.4, min(
-        4.0,
-        0.55 * depth
-        + (0.55 if metrics else 0.0)
-        + (0.35 if (is_auth and not is_minor_patch) else 0.0)
-        + (-0.45 if is_minor_patch else 0.0)
-        + (0.25 if sig_type in ("benchmark", "contradiction") else 0.0)
-        + ev_adj + detail_bonus
-        + 0.55 * min(2, max(0, len(unique_sources) - 1))
-        - 0.7 * max(0.0, depth_floor - depth),
-    )), 2)
-
-    scope_weights = lookup["ranking_weights"].get(domain, {}).get(confirmed_dir, {})
-    concept_weights = scope_weights.get("concept_weights", {})
-    type_weights = scope_weights.get("signal_type_weights", {})
-    manual_concepts = lookup["manual_concepts"]
-    scoped_pos, scoped_neg = lookup["scoped_pos"], lookup["scoped_neg"]
-    card_concepts = list(item.get("concepts") or [])
-    card_set = set(card_concepts)
-    text_terms = [normalize_concept(t) or t.lower() for t in extract_concepts(f"{title} {summary[:200]}", limit=10)]
-    all_terms = list(dict.fromkeys([*card_concepts, *(t for t in text_terms if t)]))
-    matched_concepts: list[str] = []
-    suppressed_concepts: list[str] = []
-    pos_scores: list[float] = []
-    neg_scores: list[float] = []
-    for term in all_terms:
-        in_card = term in card_set
-        manual = manual_concepts.get(term) if in_card else None
-        base_score = float((manual or concept_weights.get(term) or {}).get("score", 0.0)) if in_card else 0.0
-        learned_p = scoped_pos.get((domain, confirmed_dir, term), 0.0) if confirmed_dir else 0.0
-        learned_n = scoped_neg.get((domain, confirmed_dir, term), 0.0)
-        if not learned_n and confirmed_dir:
-            learned_n = scoped_neg.get((domain, "", term), 0.0)
-        if manual:
-            sc = base_score
-        elif learned_p > 0 and base_score > 0:
-            # 确认方向正偏好与实时正权重取较大值，避免重复叠加。
-            sc = max(base_score, learned_p) + learned_n
-        else:
-            sc = base_score + learned_p + learned_n
-        if sc >= 0.08:
-            pos_scores.append(sc)
-            if sc >= 0.12:
-                matched_concepts.append(term)
-        elif sc <= -0.08:
-            neg_scores.append(sc)
-            if sc <= -0.12:
-                suppressed_concepts.append(term)
-    pos_top = sorted(pos_scores, reverse=True)[:3]
-    neg_top = sorted(neg_scores)[:3]
-    pos_adj = (sum(pos_top) / len(pos_top) * 2.2) if pos_top else 0.0
-    concept_adj = max(-1.8, min(2.0, pos_adj + sum(neg_top) * 2.2))
-    kw_adj = min(1.0, 0.45 * len(item.get("kw_hits") or ())) - 1.2 * len(item.get("excl_hits") or ())
-    st_score = float((type_weights.get(sig_type) or {}).get("score", 0.0))
-    st_adj = max(-0.5, min(0.6, st_score * 0.8))
-    domain_adj = max(-0.3, min(0.5, (affinity - 0.5) * 1.0))
-    fit_weight = float(item.get("fit_weight", 0.0))
-    taste_score = round(max(-2.5, min(3.2, concept_adj + st_adj + domain_adj + kw_adj + fit_weight)), 2)
-
-    age_hours = float(item.get("age_hours", 24.0))
-    time_adj = 0.3 if age_hours <= 24 else (0.1 if age_hours <= 72 else (-0.3 if age_hours > 168 else 0.0))
-    trust_counts = item.get("src_trust_counts")
-    if trust_counts is not None and unique_sources:
-        tvals = [(trust_counts.get(sid, [0, 0])[0] + 2.0) / (sum(trust_counts.get(sid, [0, 0])) + 4.0) for sid in unique_sources]
-        avg_trust = sum(tvals) / len(tvals)
-    else:
-        avg_trust = 0.5
-    snr_adj = ((float(item.get("avg_snr", 65.0)) - 50.0) / 100.0) * 0.25
-    proven_hosts = item.get("proven_hosts", lookup["proven_hosts"])
-    noisy_hosts = item.get("noisy_hosts", lookup["noisy_hosts"])
-    primary_host = (urlsplit(item.get("url") or "").hostname or "").lower()
-    host_signal_adj = 0.35 if primary_host in proven_hosts else (-0.45 if primary_host in noisy_hosts else 0.0)
-    freshness_score = round(max(-0.6, min(0.6, time_adj + (avg_trust - 0.5) * 0.7 + snr_adj)) + host_signal_adj, 2)
-
-    cal = lookup["calibration"]
-    sb = cal.get("source_biases") or {}
-    db_map = cal.get("domain_biases") or {}
-    fw = cal.get("feature_weights") or {}
-    src_vals = [float((sb.get(sid) or {}).get("weight", 0.0)) for sid in unique_sources if sid in sb]
-    src_bias = max(-0.75, min(0.75, sum(src_vals) / len(src_vals))) if src_vals else 0.0
-    subscope = confirmed_dir or topic_branch
-    dom_entry = (db_map.get(f"{domain}|{subscope}") if subscope else None) or db_map.get(f"{domain}|")
-    dom_bias = max(-0.55, min(0.55, float((dom_entry or {}).get("weight", 0.0))))
-    feat_adj = max(-0.45, min(
-        0.45,
-        float(fw.get("metrics", 0.0)) * (1.0 if metrics else 0.0)
-        + float(fw.get("primary_source", 0.0)) * (1.0 if (is_auth and not is_minor_patch) else 0.0)
-        + float(fw.get("depth", 0.0)) * (depth - 2.5) * 0.5,
-    ))
-    calibration_adj = round(max(-1.2, min(1.2, src_bias + dom_bias + feat_adj)), 2)
-
-    vault_score = float(item.get("vault_score", 0.0))
-    anchor_score = float(item.get("anchor_score", 0.0))
-    known_penalty = float(item.get("known_penalty", 0.0))
-    matched_sleep = _matching_sleep_matches(item, lookup)
-    matched_sleep_rules = [rule_id for rule_id, _ in matched_sleep]
-    matched_sleep_quote = next((q for _, q in matched_sleep if q), "")
-    matched_shadow = _matching_sleep_matches(item, lookup, shadow=True)
-    shadow_sleep_rules = [rule_id for rule_id, _ in matched_shadow]
-    shadow_sleep_quote = next((q for _, q in matched_shadow if q), "")
-    sleep_scale = max(0.0, min(1.0, float(item.get("sleep_evidence_scale", 1.0))))
-    evidence_bonus = round(0.35 * sleep_scale, 2) if matched_sleep_rules else 0.0
-    score = round(
-        max(1.0, min(9.9, 2.7 + quality_score + taste_score + vault_score + anchor_score + freshness_score
-                     + calibration_adj + evidence_bonus) - known_penalty),
-        2,
-    )
-    return {
-        "score": score,
-        "quality": quality_score,
-        "taste": taste_score,
-        "freshness": freshness_score,
-        "calibration": calibration_adj,
-        "sleep_evidence": evidence_bonus,
-        "sleep_rule_ids": [rule_id for rule_id in matched_sleep_rules if rule_id],
-        "sleep_evidence_quote": matched_sleep_quote,
-        "shadow_sleep_rule_ids": [rule_id for rule_id in shadow_sleep_rules if rule_id],
-        "shadow_sleep_evidence_quote": shadow_sleep_quote,
-        "host_signal_adj": host_signal_adj,
-        "matched_concepts": matched_concepts,
-        "suppressed_concepts": suppressed_concepts,
-        "topic_entry": topic_entry,
-        "is_auth": is_auth,
-    }
-
-
-_HOLDOUT_REL = {"high_value": 3.0, "useful": 2.0, "too_shallow": 1.0, "irrelevant": 0.0}
-
-
-def _score_evals(evals: list[dict[str, Any]], state: dict[str, Any]) -> list[tuple[float, float, float]]:
-    lookup = prepare_taste_lookup(state)
-    return [
-        (
-            score_cluster_with_taste(
-                {**ev, "concepts": [normalize_concept(c) or c.lower() for c in (ev.get("concepts") or ())], "baseline_affinity": 0.65},
-                lookup,
-            )["score"],
-            _UTILITY_SCORE.get(ev.get("verdict", ""), 0.0),
-            _HOLDOUT_REL.get(ev.get("verdict", ""), 0.0),
-        )
-        for ev in evals
-    ]
-
-
-def _eval_ranking_objective(evals: list[dict[str, Any]], state: dict[str, Any]) -> float:
-    """基于近 30 日人工裁决计算成对排序分离度与 Top-K 效用，作反事实门禁目标函数。"""
-    if len(evals) < 4:
-        return 0.0
-    scored = _score_evals(evals, state)
-    pair_sum = 0.0
-    pairs = 0
-    for i, (si, ui, _) in enumerate(scored):
-        for sj, uj, _ in scored[i + 1:]:
-            if abs(ui - uj) < 0.25:
-                continue
-            diff = (si - sj) if ui > uj else (sj - si)
-            win = 1.0 if diff > 0.02 else (0.5 if abs(diff) <= 0.02 else 0.0)
-            pair_sum += 0.65 * win + 0.35 * max(-1.0, min(1.0, diff / 1.5))
-            pairs += 1
-    if not pairs:
-        return 0.0
-    top_k = min(5, len(scored))
-    ranked = sorted(scored, key=lambda x: x[0], reverse=True)[:top_k]
-    top_util = sum(u for _, u, _ in ranked) / top_k
-    return 0.7 * (pair_sum / pairs) + 0.3 * top_util
-
-
-def _eval_holdout_ranking(evals: list[dict[str, Any]], state: dict[str, Any]) -> tuple[float, float]:
-    """计算留出集上的纯排序质量 (成对胜率, 同分期望 NDCG@5)，不受同序分差拉大干扰。"""
-    if len(evals) < 4:
-        return 0.0, 0.0
-    scored = _score_evals(evals, state)
-    wins = 0.0
-    pairs = 0
-    for i, (si, ui, _) in enumerate(scored):
-        for sj, uj, _ in scored[i + 1:]:
-            if abs(ui - uj) < 0.25:
-                continue
-            diff = (si - sj) if ui > uj else (sj - si)
-            wins += 1.0 if diff > 0.02 else (0.5 if abs(diff) <= 0.02 else 0.0)
-            pairs += 1
-    win_rate = (wins / pairs) if pairs else 0.0
-
-    # 同分期望 DCG@5：把分差 <= 0.02 的同分桶按桶内平均增益分摊到对应名次，避免假同分或 URL 破平制造伪增益
-    ordered = sorted(scored, key=lambda x: x[0], reverse=True)
-    k = min(5, len(ordered))
-    dcg = 0.0
-    idx = 0
-    while idx < len(ordered) and idx < k:
-        end = idx + 1
-        while end < len(ordered) and abs(ordered[end][0] - ordered[idx][0]) <= 0.02:
-            end += 1
-        avg_gain = sum((2.0 ** r - 1.0) for _, _, r in ordered[idx:end]) / (end - idx)
-        for rank in range(idx, min(end, k)):
-            dcg += avg_gain / math.log2(rank + 2)
-        idx = end
-    ideal_rels = sorted((r for _, _, r in scored), reverse=True)[:k]
-    idcg = sum((2.0 ** r - 1.0) / math.log2(rank + 2) for rank, r in enumerate(ideal_rels))
-    ndcg = (dcg / idcg) if idcg > 0 else 0.0
-    return round(win_rate, 6), round(ndcg, 6)
-
-
-def _normalize_terms(raw_terms: list[str] | None, *, fallback_text: str = "", limit: int = 6) -> list[str]:
-    source = list(raw_terms) if raw_terms else extract_concepts(fallback_text, limit=limit)
-    seen: set[str] = set()
-    out: list[str] = []
-    for raw in source:
-        norm = normalize_concept(str(raw))
-        if not norm:
-            low = str(raw).strip().lower()
-            norm = low if 2 <= len(low) <= 40 and not low.isdigit() else ""
-        if norm and norm not in seen:
-            seen.add(norm)
-            out.append(norm)
-        if len(out) >= limit:
-            break
-    return out
-
-
-def _json_obj(raw: Any) -> dict[str, Any]:
-    if isinstance(raw, dict):
-        return raw
-    if not raw:
-        return {}
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
-    except (ValueError, TypeError):
-        return {}
-
+from mica.knowledge.taste_scoring import (
+    DECAY_LAMBDA,
+    DEPTH_LABELS,
+    DIRECTION_TOPIC_BASELINE_AFFINITY,
+    HALF_LIFE_DAYS,
+    KEYWORD_MAX_PENALTY,
+    KEYWORD_MIN_ARTICLES,
+    KNOWN_FEEDBACK_REVISION_SOURCE,
+    SLEEP_CONCEPT_WEIGHT,
+    TASTE_PROJECTION_VERSION,
+    _EN_STOPWORDS,
+    _UTILITY_SCORE,
+    _VALUE_EVENT_TO_VERDICT,
+    _VERDICT_WEIGHTS,
+    _ZH_STOPWORDS,
+    _bayesian_score,
+    _json_obj,
+    _normalize_terms,
+    _eval_holdout_ranking,
+    _eval_ranking_objective,
+    _matching_sleep_matches,
+    _matching_sleep_rules,
+    extract_concepts,
+    normalize_concept,
+    prepare_taste_lookup,
+    scoped_concepts,
+    score_cluster_with_taste,
+)
 
 class TasteModelService:
     def __init__(
@@ -1957,6 +1401,435 @@ class TasteModelService:
             return self._commit_new_revision(payload, signal_count_30d=count, source="manual_edit",
                                              expected_revision=state["revision"], connection=db)
 
+    def sync_static_profile(self) -> dict[str, Any]:
+        """Use the same projection after confirmed profile or branch changes."""
+        return self.recompute_local()
+
+    sync_profile_and_branches = sync_static_profile
+
+    def update_preferences(
+        self,
+        *,
+        revision: int,
+        topic_updates: list[dict[str, Any]] | None = None,
+        exploration_quota: float | None = None,
+        add_concepts: list[dict[str, Any]] | None = None,
+        flip_concept: str | None = None,
+        forget_signal_type: str | None = None,
+        undo_sleep_item: dict[str, Any] | None = None,
+        patch: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """白盒偏好控制：深度底线、置顶/隐藏主题、探索槽配额、手动增翻概念、遗忘形态与撤销睡梦条款。"""
+        state = self.current()
+        if revision != state["revision"]:
+            raise WorkspaceError("认知画像已更新，请刷新后再操作", 409)
+        if patch:
+            if exploration_quota is None and "exploration_quota" in patch:
+                exploration_quota = patch["exploration_quota"]
+            if topic_updates is None and "topic_updates" in patch:
+                topic_updates = patch["topic_updates"]
+            if add_concepts is None:
+                if isinstance(patch.get("add_concepts"), list):
+                    add_concepts = patch["add_concepts"]
+                elif isinstance(patch.get("add_concept"), dict):
+                    add_concepts = [patch["add_concept"]]
+            if flip_concept is None and "flip_concept" in patch:
+                flip_concept = patch["flip_concept"]
+            if forget_signal_type is None and "forget_signal_type" in patch:
+                forget_signal_type = patch["forget_signal_type"]
+            if undo_sleep_item is None and "undo_sleep_item" in patch:
+                undo_sleep_item = patch["undo_sleep_item"]
+
+        base = self._base_payload_from_state(state)
+        ts_now = _now()
+        effects: list[str] = []
+
+        if exploration_quota is not None:
+            try:
+                q_val = round(float(exploration_quota), 2)
+            except (TypeError, ValueError) as exc:
+                raise WorkspaceError("探索槽配额无效", 422) from exc
+            if q_val not in (0.0, 0.1, 0.2, 0.3):
+                raise WorkspaceError("探索槽配额须为 0.0 / 0.1 / 0.2 / 0.3", 422)
+            base["exploration_quota"] = q_val
+            effects.append(f"探索槽配额调为 {int(round(q_val * 100))}%")
+
+        if topic_updates is not None:
+            if not isinstance(topic_updates, list):
+                raise WorkspaceError("topic_updates 须为列表", 422)
+            for tu in topic_updates:
+                if not isinstance(tu, dict) or not str(tu.get("name") or "").strip():
+                    raise WorkspaceError("主题更新项缺少有效 name", 422)
+                tname = str(tu["name"]).strip()[:120]
+                ident = tu.get("direction_id")
+                matched = next((t for t in base["topics"] if
+                                (t.get("direction_id") == ident if ident else t["name"].casefold() == tname.casefold())), None)
+                if ident and matched is None:
+                    raise WorkspaceError("该画像方向已变更，请刷新后再调整", 409)
+                if matched is None:
+                    matched = {
+                        "name": tname,
+                        "parent_domain": tname,
+                        "affinity": 0.65,
+                        "depth_floor": 2.5,
+                        "depth_label": self.depth_label(2.5),
+                        "trend": "flat",
+                        "known_count": 0,
+                        "neg_streak": 0,
+                    }
+                    base["topics"].append(matched)
+                key = "direction:" + str(matched["direction_id"]) if matched.get("direction_id") else matched["name"]
+                ov = dict(base["manual_overrides"]["topics"].get(key) or {})
+                if "depth_floor" in tu and tu["depth_floor"] is not None:
+                    try:
+                        df = round(float(tu["depth_floor"]), 1)
+                    except (TypeError, ValueError) as exc:
+                        raise WorkspaceError("深度底线须为 1–4 数值", 422) from exc
+                    if not 1.0 <= df <= 4.0:
+                        raise WorkspaceError("深度底线须在 1.0 至 4.0 之间", 422)
+                    matched["depth_floor"] = df
+                    matched["depth_label"] = self.depth_label(df)
+                    matched["manual_depth"] = True
+                    ov["depth_floor"] = df
+                if "hidden" in tu:
+                    matched["hidden"] = bool(tu["hidden"])
+                    ov["hidden"] = bool(tu["hidden"])
+                if "pinned" in tu:
+                    matched["pinned"] = bool(tu["pinned"])
+                    ov["pinned"] = bool(tu["pinned"])
+                base["manual_overrides"]["topics"][key] = ov
+            base["topics"].sort(key=lambda item: (bool(item.get("pinned")), float(item.get("affinity", 0))), reverse=True)
+            effects.append("已更新主题偏好设置")
+
+        if add_concepts is not None:
+            items = add_concepts if isinstance(add_concepts, list) else [add_concepts]
+            for item in items:
+                if not isinstance(item, dict):
+                    raise WorkspaceError("概念配置项无效", 422)
+                raw_term = str(item.get("term") or "").strip()
+                polarity = str(item.get("polarity") or "prefer")
+                if polarity not in ("prefer", "suppress"):
+                    raise WorkspaceError("概念极性须为 prefer 或 suppress", 422)
+                norm = normalize_concept(raw_term) or (raw_term.lower() if 2 <= len(raw_term) <= 40 else "")
+                if not norm:
+                    raise WorkspaceError("概念词长度须为 2–40 字符", 422)
+                entry = dict(base["concept_weights"].get(norm) or {"pos": 0.0, "neg": 0.0})
+                if polarity == "prefer":
+                    entry["pos"] = max(float(entry.get("pos", 0.0)), 1.5)
+                    entry["neg"] = 0.0
+                else:
+                    entry["pos"] = 0.0
+                    entry["neg"] = max(float(entry.get("neg", 0.0)), 1.5)
+                entry["score"] = _bayesian_score(entry["pos"], entry["neg"])
+                entry["manual"] = True
+                entry["updated_at"] = ts_now
+                base["concept_weights"][norm] = entry
+                base["manual_overrides"]["concepts"][norm] = {
+                    "polarity": polarity,
+                    "pos": entry["pos"],
+                    "neg": entry["neg"],
+                    "updated_at": ts_now,
+                }
+                base["manual_overrides"]["forgotten_concepts"].pop(norm, None)
+                effects.append(f"手动标记{'偏好' if polarity == 'prefer' else '降噪'}概念「{norm}」")
+
+        if flip_concept:
+            raw_key = flip_concept.strip().lower()
+            norm_key = normalize_concept(flip_concept) or raw_key
+            target_key = next(
+                (k for k in base["concept_weights"] if k.lower() == raw_key or normalize_concept(k) == norm_key),
+                None,
+            )
+            if target_key is None:
+                raise WorkspaceError("待翻转极性的概念不存在", 404)
+            entry = dict(base["concept_weights"][target_key])
+            old_score = float(entry.get("score", 0.0))
+            if old_score >= 0:
+                entry["neg"] = max(float(entry.get("pos", 0.0)), 1.5)
+                entry["pos"] = 0.0
+                new_pol = "suppress"
+            else:
+                entry["pos"] = max(float(entry.get("neg", 0.0)), 1.5)
+                entry["neg"] = 0.0
+                new_pol = "prefer"
+            entry["score"] = _bayesian_score(entry["pos"], entry["neg"])
+            entry["manual"] = True
+            entry["updated_at"] = ts_now
+            base["concept_weights"][target_key] = entry
+            base["manual_overrides"]["concepts"][target_key] = {
+                "polarity": new_pol,
+                "pos": entry["pos"],
+                "neg": entry["neg"],
+                "updated_at": ts_now,
+            }
+            effects.append(f"翻转概念「{target_key}」为{'偏好' if new_pol == 'prefer' else '降噪'}")
+
+        if forget_signal_type:
+            st = forget_signal_type.strip()
+            base["signal_type_weights"].pop(st, None)
+            self._forget_ranking_weight(base, "signal_type_weights", st)
+            base["manual_overrides"]["forgotten_signal_types"][st] = ts_now
+            effects.append(f"已遗忘信息形态「{st}」权重")
+
+        if undo_sleep_item:
+            kind = str(undo_sleep_item.get("kind") or "")
+            val = str(undo_sleep_item.get("value") or "").strip()
+            if kind not in ("concept", "rule", "depth") or not val:
+                raise WorkspaceError("撤销项格式无效", 422)
+            if kind == "concept":
+                norm = normalize_concept(val) or val.lower()
+                contributions = base["sleep_learning"].get("concepts") or {}
+                base["sleep_learning"]["concepts"] = {
+                    key: entry for key, entry in contributions.items() if entry.get("term", key) != norm
+                }
+                if len(base["sleep_learning"]["concepts"]) == len(contributions) and norm not in base["manual_overrides"]["concepts"]:
+                    base["concept_weights"].pop(norm, None)
+                    self._forget_ranking_weight(base, "concept_weights", norm)
+                    base["manual_overrides"]["forgotten_concepts"][norm] = ts_now
+                effects.append(f"已撤销睡梦概念「{val}」")
+            elif kind == "rule":
+                base["editorial_rules"] = [
+                    r for r in base["editorial_rules"] if r.get("id") != val and r.get("text") != val
+                ]
+                effects.append("已撤销睡梦筛选条款")
+            else:
+                matched = next((t for t in base["topics"] if val in (t.get("direction_id"), t["name"])), None)
+                if matched is None:
+                    raise WorkspaceError("该画像方向已变更，请刷新后再调整", 409)
+                scope = matched.get("direction_id") or matched["name"]
+                base["sleep_learning"]["depth"] = {
+                    key: entry for key, entry in (base["sleep_learning"].get("depth") or {}).items()
+                    if key not in (scope, matched["name"].casefold())
+                }
+                base, _ = self._recompute_from_ledger({**state, **base})
+                base.pop("_depth_reasons", None)
+                effects.append(f"已依据有效反馈重算「{matched['name']}」深度")
+        if effects:
+            base["recent_deltas"] = [
+                {"action": "manual_edit", "target": "白盒调节", "effect": "；".join(effects)[:120], "at": ts_now},
+                *base["recent_deltas"],
+            ][:10]
+
+        return self._commit_new_revision(
+            base,
+            signal_count_30d=int(state.get("signal_count_30d", 0)),
+            source="manual_edit", expected_revision=state["revision"],
+        )
+
+    def history(self, limit: int = 10) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 50))
+        with self.workspace.connection() as db:
+            rows = db.execute(
+                """SELECT revision, payload_json, signal_count_30d, is_active, source, change_log_json, acknowledged_at, created_at
+                   FROM taste_models ORDER BY revision DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            payload = _json_obj(r["payload_json"])
+            log = _json_obj(r["change_log_json"])
+            deltas = payload.get("recent_deltas") or []
+            summary = ""
+            if r["source"] == "sleep_consolidation":
+                summary = f"睡梦巩固（{log.get('sleep_day', '')}）"
+            elif r["source"] == "rollback":
+                summary = f"回滚至 v{log.get('rolled_back_to', '?')}"
+            elif r["source"] == "bootstrap":
+                summary = "初始画像建立"
+            elif r["source"] in (KNOWN_FEEDBACK_REVISION_SOURCE, "feedback_replay"):
+                summary = str(log.get("effect") or "")[:120]
+            elif deltas:
+                summary = str(deltas[0].get("effect") or deltas[0].get("action") or "")[:120]
+            out.append(
+                {
+                    "revision": r["revision"],
+                    "source": r["source"],
+                    "is_active": bool(r["is_active"]),
+                    "signal_count_30d": r["signal_count_30d"],
+                    "created_at": r["created_at"],
+                    "acknowledged_at": r["acknowledged_at"],
+                    "change_log": log,
+                    "summary": summary,
+                }
+            )
+        return out
+
+    def rollback(self, *, target_revision: int, revision: int | None = None) -> dict[str, Any]:
+        with self.workspace.connection(write=True) as db:
+            state = self.current(connection=db)
+            if revision is not None and revision != state["revision"]:
+                raise WorkspaceError("认知画像已更新，请刷新后再回滚", 409)
+            row = db.execute("SELECT payload_json FROM taste_models WHERE revision=?", (target_revision,)).fetchone()
+            if row is None:
+                raise WorkspaceError("目标历史版本不存在", 404)
+            seed = json.loads(row["payload_json"])
+            ts = _now()
+            payload, count = self._recompute_from_ledger(
+                seed, connection=db, source_signals=self.usage.public_host_signals(db, ts),
+                as_of=datetime.fromisoformat(ts),
+            )
+            payload.pop("_depth_reasons", None)
+            payload["recent_deltas"] = [
+                {"action": "rollback", "target": f"rev.{target_revision}",
+                 "effect": f"已恢复 v{target_revision} 的画像设置并重放有效反馈", "at": ts},
+                *(payload.get("recent_deltas") or []),
+            ][:10]
+            db.execute(
+                """UPDATE taste_models SET acknowledged_at=? WHERE source='sleep_consolidation'
+                   AND acknowledged_at IS NULL AND revision>?""", (ts, target_revision),
+            )
+            return self._commit_new_revision(
+                payload, signal_count_30d=count, source="rollback", connection=db, expected_revision=state["revision"],
+                change_log={"rolled_back_to": target_revision, "from_revision": state["revision"]},
+            )
+
+    scoped_concepts = staticmethod(scoped_concepts)
+    def feedback_references(self, *, connection: Any = None) -> list[dict[str, Any]]:
+        now = utc_now()
+        with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
+            rows = self.usage.public_article_signals(db, (now - timedelta(days=30)).isoformat(), now.isoformat())
+        refs = []
+        for item in sorted(rows.values(), key=lambda row: row.get("updated_at", ""), reverse=True):
+            ev = item.get("evidence") or {}
+            if item.get("feedback_id") and ev.get("candidate_id") and ev.get("domain"):
+                refs.append({"id": item["feedback_id"], "candidate_id": ev["candidate_id"], "title": ev.get("title", "")[:120],
+                             "direction_id": ev.get("direction_id") or "", "domain": ev["domain"],
+                             "verdict": item["verdict"], "url": ev.get("url"), "concepts": _normalize_terms(
+                                 ev.get("concepts"), fallback_text=f"{ev.get('title', '')} {ev.get('excerpt', '')}", limit=6)})
+        return refs[:120]
+
+    def public_prompt_context(self, *, state: dict[str, Any] | None = None, connection: Any = None) -> dict[str, Any]:
+        """返回严格脱敏的公开筛选上下文。"""
+        state = state or self.current(connection=connection)
+        concepts = list((state.get("concept_weights") or {}).items())
+        preferred_concepts = [
+            k
+            for k, v in sorted(concepts, key=lambda kv: float(kv[1].get("score", 0.0)), reverse=True)
+            if float(v.get("score", 0.0)) >= 0.18
+        ][:12]
+        suppressed_concepts = [
+            k
+            for k, v in sorted(concepts, key=lambda kv: float(kv[1].get("score", 0.0)))
+            if float(v.get("score", 0.0)) <= -0.18
+        ][:10]
+        with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            branch_rows = (
+                db.execute(
+                    "SELECT id, domain, name, locked FROM domain_branches ORDER BY locked DESC, created_at ASC LIMIT 30"
+                ).fetchall()
+                if "domain_branches" in tables
+                else []
+            )
+            feed_rows = (
+                db.execute("SELECT id, domain, title FROM feed_sources WHERE status='active'").fetchall()
+                if "feed_sources" in tables
+                else []
+            )
+        branches = [
+            {
+                "id": r["id"],
+                "domain": r["domain"],
+                "name": r["name"],
+                "locked": bool(r["locked"]),
+            }
+            for r in branch_rows
+        ]
+        seen_branch = {(b["domain"], b["name"]) for b in branches}
+        for sr in feed_rows:
+            if " · " in sr["title"]:
+                sub = sr["title"].split(" · ", 1)[1].strip()
+                if sub and (sr["domain"], sub) not in seen_branch:
+                    seen_branch.add((sr["domain"], sub))
+                    branches.append({"id": sr["id"], "domain": sr["domain"], "name": sub, "locked": False})
+        visible_topics = [t for t in (state.get("topics") or []) if not t.get("hidden") and not t.get("local_only")]
+        # 每领域保留至多 2 条高分代表后再按亲和度补齐全局，避免单域占满截断窗口。
+        picked: list[dict[str, Any]] = []
+        per_domain_count: dict[str, int] = defaultdict(int)
+        for t in visible_topics:
+            dom = t.get("parent_domain") or t["name"]
+            if per_domain_count[dom] < 2:
+                picked.append(t)
+                per_domain_count[dom] += 1
+        for t in visible_topics:
+            if len(picked) >= 12:
+                break
+            if t not in picked:
+                picked.append(t)
+        return {
+            "revision": state["revision"],
+            "topics": [
+                {"name": t["name"], "domain": t.get("parent_domain") or t["name"],
+                 "affinity": t["affinity"], "depth_floor": t["depth_floor"]}
+                for t in picked[:12]
+            ],
+            "branches": branches,
+            "preferred_concepts": preferred_concepts,
+            "suppressed_concepts": suppressed_concepts,
+            "prefer_rules": [
+                r["text"] for r in (state.get("editorial_rules") or []) if r.get("polarity") == "prefer" and not r.get("domain")
+            ][:6],
+            "suppress_rules": [
+                r["text"] for r in (state.get("editorial_rules") or []) if r.get("polarity") == "suppress" and not r.get("domain")
+            ][:6],
+            "active_anchors": self._collect_active_anchors((self.profiles.current() or {}).get("profile") or {}),
+            "source_signals": state.get("source_signals") or {"proven_hosts": [], "noisy_hosts": []},
+        }
+
+
+    def screening_context(self, connection: Any = None) -> dict[str, Any]:
+        state = self.current(connection=connection)
+        manual_concepts = state["manual_overrides"].get("concepts") or {}
+        today = utc_now().date().isoformat()
+        sleep_rule_refs = {
+            ref for r in state.get("editorial_rules", [])
+            if not (r.get("origin") == "manual" or r.get("locked"))
+            for ref in (r.get("feedback_ids") or []) if isinstance(ref, str)
+        }
+        valid_rule_refs = set()
+        if sleep_rule_refs:
+            with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
+                valid_rule_refs = self.usage.valid_public_feedback_ids(db, sleep_rule_refs)
+        approved_rules = [
+            rule for rule in state.get("editorial_rules", [])
+            if rule.get("origin") == "manual" or rule.get("locked") or (
+                len(rule.get("feedback_ids") or []) >= 2
+                and (rule.get("replay") or {}).get("status") == "improved"
+                and rule.get("expires_on", "9999-12-31") >= today
+                and set(rule["feedback_ids"]) <= valid_rule_refs
+            )
+        ]
+        public = self.public_prompt_context(state={**state, "editorial_rules": approved_rules}, connection=connection)
+        feedback_refs = self.feedback_references(connection=connection)
+        feedback_scopes = {ref["id"]: (ref["domain"], ref["direction_id"]) for ref in feedback_refs}
+        learned_terms = set(public["preferred_concepts"]) - manual_concepts.keys()
+        learned_concepts: dict[tuple[str, str], set[str]] = defaultdict(set)
+        for ref in feedback_refs:
+            if ref["verdict"] in ("high_value", "useful"):
+                learned_concepts[feedback_scopes[ref["id"]]].update(learned_terms.intersection(ref["concepts"]))
+        for entry in self.scoped_concepts(state):
+            if entry.get("polarity") != "prefer" or entry["term"] in manual_concepts:
+                continue
+            scope = (entry["domain"], entry.get("direction_id") or "")
+            refs = entry.get("feedback_ids") or []
+            if refs and all(feedback_scopes.get(ref) == scope for ref in refs):
+                learned_concepts[scope].add(entry["term"])
+        topics = [topic for topic in (state.get("topics") or []) if not topic.get("hidden")]
+        return {
+            **public,
+            "preferred_concepts": [term for term, rule in manual_concepts.items() if rule.get("polarity") == "prefer"],
+            "learned_concepts": {scope: sorted(terms)[:6] for scope, terms in learned_concepts.items() if terms},
+            "direction_depths": {topic["direction_id"]: topic["depth_floor"] for topic in topics if topic.get("direction_id")},
+            "domain_depths": {topic["name"]: topic["depth_floor"] for topic in topics
+                              if not topic.get("local_only") and topic["name"] == topic.get("parent_domain")},
+            "hard_suppressions": [{"term": term, "manual": True} for term, rule in manual_concepts.items()
+                                  if rule.get("polarity") == "suppress"],
+            "scoped_rules": [rule for rule in approved_rules if rule.get("domain")],
+            "feedback_refs": feedback_refs,
+        }
+
+    # --- 睡梦偏好固化、留出集校准与规则回放门控 ---
+
     @staticmethod
     def _fit_sleep_calibration(evals: list[dict[str, Any]], sleep_day: str) -> dict[str, Any]:
         """用 L2 正则化经验残差从近 30 日人工裁决拟合来源/领域/特征校准参数。"""
@@ -2331,440 +2204,3 @@ class TasteModelService:
             acknowledged_at=None,
             expected_revision=prev["revision"], connection=connection,
         )
-
-    def sync_static_profile(self) -> dict[str, Any]:
-        """Use the same projection after confirmed profile or branch changes."""
-        return self.recompute_local()
-
-    sync_profile_and_branches = sync_static_profile
-
-    def update_preferences(
-        self,
-        *,
-        revision: int,
-        topic_updates: list[dict[str, Any]] | None = None,
-        exploration_quota: float | None = None,
-        add_concepts: list[dict[str, Any]] | None = None,
-        flip_concept: str | None = None,
-        forget_signal_type: str | None = None,
-        undo_sleep_item: dict[str, Any] | None = None,
-        patch: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """白盒偏好控制：深度底线、置顶/隐藏主题、探索槽配额、手动增翻概念、遗忘形态与撤销睡梦条款。"""
-        state = self.current()
-        if revision != state["revision"]:
-            raise WorkspaceError("认知画像已更新，请刷新后再操作", 409)
-        if patch:
-            if exploration_quota is None and "exploration_quota" in patch:
-                exploration_quota = patch["exploration_quota"]
-            if topic_updates is None and "topic_updates" in patch:
-                topic_updates = patch["topic_updates"]
-            if add_concepts is None:
-                if isinstance(patch.get("add_concepts"), list):
-                    add_concepts = patch["add_concepts"]
-                elif isinstance(patch.get("add_concept"), dict):
-                    add_concepts = [patch["add_concept"]]
-            if flip_concept is None and "flip_concept" in patch:
-                flip_concept = patch["flip_concept"]
-            if forget_signal_type is None and "forget_signal_type" in patch:
-                forget_signal_type = patch["forget_signal_type"]
-            if undo_sleep_item is None and "undo_sleep_item" in patch:
-                undo_sleep_item = patch["undo_sleep_item"]
-
-        base = self._base_payload_from_state(state)
-        ts_now = _now()
-        effects: list[str] = []
-
-        if exploration_quota is not None:
-            try:
-                q_val = round(float(exploration_quota), 2)
-            except (TypeError, ValueError) as exc:
-                raise WorkspaceError("探索槽配额无效", 422) from exc
-            if q_val not in (0.0, 0.1, 0.2, 0.3):
-                raise WorkspaceError("探索槽配额须为 0.0 / 0.1 / 0.2 / 0.3", 422)
-            base["exploration_quota"] = q_val
-            effects.append(f"探索槽配额调为 {int(round(q_val * 100))}%")
-
-        if topic_updates is not None:
-            if not isinstance(topic_updates, list):
-                raise WorkspaceError("topic_updates 须为列表", 422)
-            for tu in topic_updates:
-                if not isinstance(tu, dict) or not str(tu.get("name") or "").strip():
-                    raise WorkspaceError("主题更新项缺少有效 name", 422)
-                tname = str(tu["name"]).strip()[:120]
-                ident = tu.get("direction_id")
-                matched = next((t for t in base["topics"] if
-                                (t.get("direction_id") == ident if ident else t["name"].casefold() == tname.casefold())), None)
-                if ident and matched is None:
-                    raise WorkspaceError("该画像方向已变更，请刷新后再调整", 409)
-                if matched is None:
-                    matched = {
-                        "name": tname,
-                        "parent_domain": tname,
-                        "affinity": 0.65,
-                        "depth_floor": 2.5,
-                        "depth_label": self.depth_label(2.5),
-                        "trend": "flat",
-                        "known_count": 0,
-                        "neg_streak": 0,
-                    }
-                    base["topics"].append(matched)
-                key = "direction:" + str(matched["direction_id"]) if matched.get("direction_id") else matched["name"]
-                ov = dict(base["manual_overrides"]["topics"].get(key) or {})
-                if "depth_floor" in tu and tu["depth_floor"] is not None:
-                    try:
-                        df = round(float(tu["depth_floor"]), 1)
-                    except (TypeError, ValueError) as exc:
-                        raise WorkspaceError("深度底线须为 1–4 数值", 422) from exc
-                    if not 1.0 <= df <= 4.0:
-                        raise WorkspaceError("深度底线须在 1.0 至 4.0 之间", 422)
-                    matched["depth_floor"] = df
-                    matched["depth_label"] = self.depth_label(df)
-                    matched["manual_depth"] = True
-                    ov["depth_floor"] = df
-                if "hidden" in tu:
-                    matched["hidden"] = bool(tu["hidden"])
-                    ov["hidden"] = bool(tu["hidden"])
-                if "pinned" in tu:
-                    matched["pinned"] = bool(tu["pinned"])
-                    ov["pinned"] = bool(tu["pinned"])
-                base["manual_overrides"]["topics"][key] = ov
-            base["topics"].sort(key=lambda item: (bool(item.get("pinned")), float(item.get("affinity", 0))), reverse=True)
-            effects.append("已更新主题偏好设置")
-
-        if add_concepts is not None:
-            items = add_concepts if isinstance(add_concepts, list) else [add_concepts]
-            for item in items:
-                if not isinstance(item, dict):
-                    raise WorkspaceError("概念配置项无效", 422)
-                raw_term = str(item.get("term") or "").strip()
-                polarity = str(item.get("polarity") or "prefer")
-                if polarity not in ("prefer", "suppress"):
-                    raise WorkspaceError("概念极性须为 prefer 或 suppress", 422)
-                norm = normalize_concept(raw_term) or (raw_term.lower() if 2 <= len(raw_term) <= 40 else "")
-                if not norm:
-                    raise WorkspaceError("概念词长度须为 2–40 字符", 422)
-                entry = dict(base["concept_weights"].get(norm) or {"pos": 0.0, "neg": 0.0})
-                if polarity == "prefer":
-                    entry["pos"] = max(float(entry.get("pos", 0.0)), 1.5)
-                    entry["neg"] = 0.0
-                else:
-                    entry["pos"] = 0.0
-                    entry["neg"] = max(float(entry.get("neg", 0.0)), 1.5)
-                entry["score"] = _bayesian_score(entry["pos"], entry["neg"])
-                entry["manual"] = True
-                entry["updated_at"] = ts_now
-                base["concept_weights"][norm] = entry
-                base["manual_overrides"]["concepts"][norm] = {
-                    "polarity": polarity,
-                    "pos": entry["pos"],
-                    "neg": entry["neg"],
-                    "updated_at": ts_now,
-                }
-                base["manual_overrides"]["forgotten_concepts"].pop(norm, None)
-                effects.append(f"手动标记{'偏好' if polarity == 'prefer' else '降噪'}概念「{norm}」")
-
-        if flip_concept:
-            raw_key = flip_concept.strip().lower()
-            norm_key = normalize_concept(flip_concept) or raw_key
-            target_key = next(
-                (k for k in base["concept_weights"] if k.lower() == raw_key or normalize_concept(k) == norm_key),
-                None,
-            )
-            if target_key is None:
-                raise WorkspaceError("待翻转极性的概念不存在", 404)
-            entry = dict(base["concept_weights"][target_key])
-            old_score = float(entry.get("score", 0.0))
-            if old_score >= 0:
-                entry["neg"] = max(float(entry.get("pos", 0.0)), 1.5)
-                entry["pos"] = 0.0
-                new_pol = "suppress"
-            else:
-                entry["pos"] = max(float(entry.get("neg", 0.0)), 1.5)
-                entry["neg"] = 0.0
-                new_pol = "prefer"
-            entry["score"] = _bayesian_score(entry["pos"], entry["neg"])
-            entry["manual"] = True
-            entry["updated_at"] = ts_now
-            base["concept_weights"][target_key] = entry
-            base["manual_overrides"]["concepts"][target_key] = {
-                "polarity": new_pol,
-                "pos": entry["pos"],
-                "neg": entry["neg"],
-                "updated_at": ts_now,
-            }
-            effects.append(f"翻转概念「{target_key}」为{'偏好' if new_pol == 'prefer' else '降噪'}")
-
-        if forget_signal_type:
-            st = forget_signal_type.strip()
-            base["signal_type_weights"].pop(st, None)
-            self._forget_ranking_weight(base, "signal_type_weights", st)
-            base["manual_overrides"]["forgotten_signal_types"][st] = ts_now
-            effects.append(f"已遗忘信息形态「{st}」权重")
-
-        if undo_sleep_item:
-            kind = str(undo_sleep_item.get("kind") or "")
-            val = str(undo_sleep_item.get("value") or "").strip()
-            if kind not in ("concept", "rule", "depth") or not val:
-                raise WorkspaceError("撤销项格式无效", 422)
-            if kind == "concept":
-                norm = normalize_concept(val) or val.lower()
-                contributions = base["sleep_learning"].get("concepts") or {}
-                base["sleep_learning"]["concepts"] = {
-                    key: entry for key, entry in contributions.items() if entry.get("term", key) != norm
-                }
-                if len(base["sleep_learning"]["concepts"]) == len(contributions) and norm not in base["manual_overrides"]["concepts"]:
-                    base["concept_weights"].pop(norm, None)
-                    self._forget_ranking_weight(base, "concept_weights", norm)
-                    base["manual_overrides"]["forgotten_concepts"][norm] = ts_now
-                effects.append(f"已撤销睡梦概念「{val}」")
-            elif kind == "rule":
-                base["editorial_rules"] = [
-                    r for r in base["editorial_rules"] if r.get("id") != val and r.get("text") != val
-                ]
-                effects.append("已撤销睡梦筛选条款")
-            else:
-                matched = next((t for t in base["topics"] if val in (t.get("direction_id"), t["name"])), None)
-                if matched is None:
-                    raise WorkspaceError("该画像方向已变更，请刷新后再调整", 409)
-                scope = matched.get("direction_id") or matched["name"]
-                base["sleep_learning"]["depth"] = {
-                    key: entry for key, entry in (base["sleep_learning"].get("depth") or {}).items()
-                    if key not in (scope, matched["name"].casefold())
-                }
-                base, _ = self._recompute_from_ledger({**state, **base})
-                base.pop("_depth_reasons", None)
-                effects.append(f"已依据有效反馈重算「{matched['name']}」深度")
-        if effects:
-            base["recent_deltas"] = [
-                {"action": "manual_edit", "target": "白盒调节", "effect": "；".join(effects)[:120], "at": ts_now},
-                *base["recent_deltas"],
-            ][:10]
-
-        return self._commit_new_revision(
-            base,
-            signal_count_30d=int(state.get("signal_count_30d", 0)),
-            source="manual_edit", expected_revision=state["revision"],
-        )
-
-    def history(self, limit: int = 10) -> list[dict[str, Any]]:
-        limit = max(1, min(int(limit), 50))
-        with self.workspace.connection() as db:
-            rows = db.execute(
-                """SELECT revision, payload_json, signal_count_30d, is_active, source, change_log_json, acknowledged_at, created_at
-                   FROM taste_models ORDER BY revision DESC LIMIT ?""",
-                (limit,),
-            ).fetchall()
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            payload = _json_obj(r["payload_json"])
-            log = _json_obj(r["change_log_json"])
-            deltas = payload.get("recent_deltas") or []
-            summary = ""
-            if r["source"] == "sleep_consolidation":
-                summary = f"睡梦巩固（{log.get('sleep_day', '')}）"
-            elif r["source"] == "rollback":
-                summary = f"回滚至 v{log.get('rolled_back_to', '?')}"
-            elif r["source"] == "bootstrap":
-                summary = "初始画像建立"
-            elif r["source"] in (KNOWN_FEEDBACK_REVISION_SOURCE, "feedback_replay"):
-                summary = str(log.get("effect") or "")[:120]
-            elif deltas:
-                summary = str(deltas[0].get("effect") or deltas[0].get("action") or "")[:120]
-            out.append(
-                {
-                    "revision": r["revision"],
-                    "source": r["source"],
-                    "is_active": bool(r["is_active"]),
-                    "signal_count_30d": r["signal_count_30d"],
-                    "created_at": r["created_at"],
-                    "acknowledged_at": r["acknowledged_at"],
-                    "change_log": log,
-                    "summary": summary,
-                }
-            )
-        return out
-
-    def rollback(self, *, target_revision: int, revision: int | None = None) -> dict[str, Any]:
-        with self.workspace.connection(write=True) as db:
-            state = self.current(connection=db)
-            if revision is not None and revision != state["revision"]:
-                raise WorkspaceError("认知画像已更新，请刷新后再回滚", 409)
-            row = db.execute("SELECT payload_json FROM taste_models WHERE revision=?", (target_revision,)).fetchone()
-            if row is None:
-                raise WorkspaceError("目标历史版本不存在", 404)
-            seed = json.loads(row["payload_json"])
-            ts = _now()
-            payload, count = self._recompute_from_ledger(
-                seed, connection=db, source_signals=self.usage.public_host_signals(db, ts),
-                as_of=datetime.fromisoformat(ts),
-            )
-            payload.pop("_depth_reasons", None)
-            payload["recent_deltas"] = [
-                {"action": "rollback", "target": f"rev.{target_revision}",
-                 "effect": f"已恢复 v{target_revision} 的画像设置并重放有效反馈", "at": ts},
-                *(payload.get("recent_deltas") or []),
-            ][:10]
-            db.execute(
-                """UPDATE taste_models SET acknowledged_at=? WHERE source='sleep_consolidation'
-                   AND acknowledged_at IS NULL AND revision>?""", (ts, target_revision),
-            )
-            return self._commit_new_revision(
-                payload, signal_count_30d=count, source="rollback", connection=db, expected_revision=state["revision"],
-                change_log={"rolled_back_to": target_revision, "from_revision": state["revision"]},
-            )
-
-    @staticmethod
-    def scoped_concepts(state: dict[str, Any]) -> list[dict[str, Any]]:
-        forbidden = (state.get("manual_overrides") or {}).get("forgotten_concepts") or {}
-        learning = state.get("sleep_learning") or {}
-        learned = [entry for entry in (learning.get("concepts") or {}).values()
-                   if entry.get("polarity") in ("prefer", "suppress") and entry.get("weight")
-                   and entry.get("day", "") > forbidden.get(entry["term"], "")[:10]]
-        rank_penalties = [entry for entry in learning.get("keyword_feedback") or [] if entry["weight"] < 0
-                          and entry["latest_vote_at"] > forbidden.get(entry["term"], "")]
-        return [*learned, *rank_penalties]
-
-    def feedback_references(self, *, connection: Any = None) -> list[dict[str, Any]]:
-        now = utc_now()
-        with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
-            rows = self.usage.public_article_signals(db, (now - timedelta(days=30)).isoformat(), now.isoformat())
-        refs = []
-        for item in sorted(rows.values(), key=lambda row: row.get("updated_at", ""), reverse=True):
-            ev = item.get("evidence") or {}
-            if item.get("feedback_id") and ev.get("candidate_id") and ev.get("domain"):
-                refs.append({"id": item["feedback_id"], "candidate_id": ev["candidate_id"], "title": ev.get("title", "")[:120],
-                             "direction_id": ev.get("direction_id") or "", "domain": ev["domain"],
-                             "verdict": item["verdict"], "url": ev.get("url"), "concepts": _normalize_terms(
-                                 ev.get("concepts"), fallback_text=f"{ev.get('title', '')} {ev.get('excerpt', '')}", limit=6)})
-        return refs[:120]
-
-    def public_prompt_context(self, *, state: dict[str, Any] | None = None, connection: Any = None) -> dict[str, Any]:
-        """返回严格脱敏的公开筛选上下文。"""
-        state = state or self.current(connection=connection)
-        concepts = list((state.get("concept_weights") or {}).items())
-        preferred_concepts = [
-            k
-            for k, v in sorted(concepts, key=lambda kv: float(kv[1].get("score", 0.0)), reverse=True)
-            if float(v.get("score", 0.0)) >= 0.18
-        ][:12]
-        suppressed_concepts = [
-            k
-            for k, v in sorted(concepts, key=lambda kv: float(kv[1].get("score", 0.0)))
-            if float(v.get("score", 0.0)) <= -0.18
-        ][:10]
-        with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            branch_rows = (
-                db.execute(
-                    "SELECT id, domain, name, locked FROM domain_branches ORDER BY locked DESC, created_at ASC LIMIT 30"
-                ).fetchall()
-                if "domain_branches" in tables
-                else []
-            )
-            feed_rows = (
-                db.execute("SELECT id, domain, title FROM feed_sources WHERE status='active'").fetchall()
-                if "feed_sources" in tables
-                else []
-            )
-        branches = [
-            {
-                "id": r["id"],
-                "domain": r["domain"],
-                "name": r["name"],
-                "locked": bool(r["locked"]),
-            }
-            for r in branch_rows
-        ]
-        seen_branch = {(b["domain"], b["name"]) for b in branches}
-        for sr in feed_rows:
-            if " · " in sr["title"]:
-                sub = sr["title"].split(" · ", 1)[1].strip()
-                if sub and (sr["domain"], sub) not in seen_branch:
-                    seen_branch.add((sr["domain"], sub))
-                    branches.append({"id": sr["id"], "domain": sr["domain"], "name": sub, "locked": False})
-        visible_topics = [t for t in (state.get("topics") or []) if not t.get("hidden") and not t.get("local_only")]
-        # 每领域保留至多 2 条高分代表后再按亲和度补齐全局，避免单域占满截断窗口。
-        picked: list[dict[str, Any]] = []
-        per_domain_count: dict[str, int] = defaultdict(int)
-        for t in visible_topics:
-            dom = t.get("parent_domain") or t["name"]
-            if per_domain_count[dom] < 2:
-                picked.append(t)
-                per_domain_count[dom] += 1
-        for t in visible_topics:
-            if len(picked) >= 12:
-                break
-            if t not in picked:
-                picked.append(t)
-        return {
-            "revision": state["revision"],
-            "topics": [
-                {"name": t["name"], "domain": t.get("parent_domain") or t["name"],
-                 "affinity": t["affinity"], "depth_floor": t["depth_floor"]}
-                for t in picked[:12]
-            ],
-            "branches": branches,
-            "preferred_concepts": preferred_concepts,
-            "suppressed_concepts": suppressed_concepts,
-            "prefer_rules": [
-                r["text"] for r in (state.get("editorial_rules") or []) if r.get("polarity") == "prefer" and not r.get("domain")
-            ][:6],
-            "suppress_rules": [
-                r["text"] for r in (state.get("editorial_rules") or []) if r.get("polarity") == "suppress" and not r.get("domain")
-            ][:6],
-            "active_anchors": self._collect_active_anchors((self.profiles.current() or {}).get("profile") or {}),
-            "source_signals": state.get("source_signals") or {"proven_hosts": [], "noisy_hosts": []},
-        }
-
-
-    def screening_context(self, connection: Any = None) -> dict[str, Any]:
-        state = self.current(connection=connection)
-        manual_concepts = state["manual_overrides"].get("concepts") or {}
-        today = utc_now().date().isoformat()
-        sleep_rule_refs = {
-            ref for r in state.get("editorial_rules", [])
-            if not (r.get("origin") == "manual" or r.get("locked"))
-            for ref in (r.get("feedback_ids") or []) if isinstance(ref, str)
-        }
-        valid_rule_refs = set()
-        if sleep_rule_refs:
-            with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
-                valid_rule_refs = self.usage.valid_public_feedback_ids(db, sleep_rule_refs)
-        approved_rules = [
-            rule for rule in state.get("editorial_rules", [])
-            if rule.get("origin") == "manual" or rule.get("locked") or (
-                len(rule.get("feedback_ids") or []) >= 2
-                and (rule.get("replay") or {}).get("status") == "improved"
-                and rule.get("expires_on", "9999-12-31") >= today
-                and set(rule["feedback_ids"]) <= valid_rule_refs
-            )
-        ]
-        public = self.public_prompt_context(state={**state, "editorial_rules": approved_rules}, connection=connection)
-        feedback_refs = self.feedback_references(connection=connection)
-        feedback_scopes = {ref["id"]: (ref["domain"], ref["direction_id"]) for ref in feedback_refs}
-        learned_terms = set(public["preferred_concepts"]) - manual_concepts.keys()
-        learned_concepts: dict[tuple[str, str], set[str]] = defaultdict(set)
-        for ref in feedback_refs:
-            if ref["verdict"] in ("high_value", "useful"):
-                learned_concepts[feedback_scopes[ref["id"]]].update(learned_terms.intersection(ref["concepts"]))
-        for entry in self.scoped_concepts(state):
-            if entry.get("polarity") != "prefer" or entry["term"] in manual_concepts:
-                continue
-            scope = (entry["domain"], entry.get("direction_id") or "")
-            refs = entry.get("feedback_ids") or []
-            if refs and all(feedback_scopes.get(ref) == scope for ref in refs):
-                learned_concepts[scope].add(entry["term"])
-        topics = [topic for topic in (state.get("topics") or []) if not topic.get("hidden")]
-        return {
-            **public,
-            "preferred_concepts": [term for term, rule in manual_concepts.items() if rule.get("polarity") == "prefer"],
-            "learned_concepts": {scope: sorted(terms)[:6] for scope, terms in learned_concepts.items() if terms},
-            "direction_depths": {topic["direction_id"]: topic["depth_floor"] for topic in topics if topic.get("direction_id")},
-            "domain_depths": {topic["name"]: topic["depth_floor"] for topic in topics
-                              if not topic.get("local_only") and topic["name"] == topic.get("parent_domain")},
-            "hard_suppressions": [{"term": term, "manual": True} for term, rule in manual_concepts.items()
-                                  if rule.get("polarity") == "suppress"],
-            "scoped_rules": [rule for rule in approved_rules if rule.get("domain")],
-            "feedback_refs": feedback_refs,
-        }

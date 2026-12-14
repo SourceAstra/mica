@@ -191,11 +191,23 @@ export interface MarkdownBlock {
   imagePath?: string;
 }
 
-function safeHref(raw: string): string | null {
+export function safeHref(raw: string): string | null {
   const href = raw.trim();
   if (/[\\\u0000-\u001f\u007f]/.test(href)) return null;
   if (/^https?:\/\//i.test(href) || (href.startsWith("/") && !href.startsWith("//"))) return href;
   return null;
+}
+
+/** 外链统一出口：地址过不了 safeHref 就降级为纯文本（防 javascript: 等协议注入）。 */
+export function SafeLink({ href, className, title, children }: {
+  href?: string | null; className?: string; title?: string; children: ReactNode;
+}) {
+  const safe = safeHref(href ?? "");
+  return safe ? (
+    <a href={safe} target="_blank" rel="noreferrer" className={className} title={title}>{children}</a>
+  ) : (
+    <span className={className} title={title}>{children}</span>
+  );
 }
 
 function safeImageSrc(raw: string, allowRemoteImages: boolean): string | null {

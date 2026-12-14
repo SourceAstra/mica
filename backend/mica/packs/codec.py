@@ -64,7 +64,7 @@ def assert_safe_text(text: str) -> None:
         raise WorkspaceError("知识包禁止包含明文密钥字段，请改用 key_provider 引用", 422)
 
 
-def assert_no_forbidden_keys(pack: dict[str, Any]) -> None:
+def assert_no_forbidden_keys(pack: dict[str, Any], *, status_code: int = 500) -> None:
     leaked: set[str] = set()
 
     def _walk(node: Any) -> None:
@@ -80,7 +80,7 @@ def assert_no_forbidden_keys(pack: dict[str, Any]) -> None:
 
     _walk(pack)
     if leaked:
-        raise WorkspaceError(f"配置包脱敏校验失败，存在敏感字段：{sorted(leaked)}", 500)
+        raise WorkspaceError(f"配置包脱敏校验失败，存在敏感字段：{sorted(leaked)}", status_code)
 
 
 def _toml_str(value: str) -> str:
@@ -209,7 +209,7 @@ def render_pack_toml(
                 lines.append("")
                 lines.append("[domain.sources.web_list]")
                 for k, v in src["web_list"].items():
-                    lines.append(f"{k} = {_toml_str(str(v))}")
+                    lines.append(f"{_toml_str(str(k))} = {_toml_str(str(v))}")
             lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -267,6 +267,8 @@ def parse_pack_text(
 
     # 2. OPML / XML
     if lower_name.endswith((".opml", ".xml")) or text.startswith("<"):
+        if re.search(r"<!(?:DOCTYPE|ENTITY)\b", text, re.I):
+            raise WorkspaceError("OPML/XML 禁止包含 DOCTYPE 或实体声明", 422)
         try:
             root = ET.fromstring(text)
         except ET.ParseError as exc:

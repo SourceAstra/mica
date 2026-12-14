@@ -490,6 +490,7 @@ def preprocess_batch(
     policy_record: dict[str, Any] | None = None,
     domain_anchors: dict[str, list[str]] | None = None,
     l1_admitted_ids: set[str] | None = None,
+    protected_ids: set[str] | None = None,
     renew_lease: Callable[[], bool] | None = None,
 ) -> list[PreprocessedEntry]:
     taste_context = taste_context or {}
@@ -540,7 +541,7 @@ def preprocess_batch(
         verdict, fit = l1_checks[index]
         l1_reason = verdict.reason if verdict else None
         row_id = str(row["id"]) if hasattr(row, "keys") and "id" in row.keys() else ""
-        if verdict and index not in admitted_l1 and not (send_model and row_id in admitted_id_set and l1_reason == L1_UNMATCHED_TOPIC_REASON):
+        if verdict and row_id not in (protected_ids or ()) and index not in admitted_l1 and not (send_model and row_id in admitted_id_set and l1_reason == L1_UNMATCHED_TOPIC_REASON):
             entries.append(PreprocessedEntry("filtered", verdict.reason, None, rule_id=verdict.rule_id))
             continue
         scoped_taste = {

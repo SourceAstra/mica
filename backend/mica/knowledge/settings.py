@@ -31,6 +31,24 @@ from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json,
 from mica.knowledge.licensed_sources import Credentials, provider_for
 
 from . import budgets, model_pricing, model_reasoning, model_usage
+from .settings_ops import (
+    DEFAULT_AUTONOMY,
+    DEFAULT_STUDIO_CHANNELS,
+    DEFAULT_WECHAT_MP,
+    AutonomyAndChannelsMixin,
+)
+from .settings_prompts import (
+    DEFAULT_DOMAIN_PROMPTS,
+    DomainPromptsMixin,
+)
+from .settings_tavily import (
+    DEFAULT_SEARCH,
+    TavilyPoolMixin,
+    _key_fingerprint,
+    _shanghai_month_bounds,
+    _split_key_list,
+    _tavily_failover_reason,
+)
 from . import runlog
 from .domain_policy import (
     DEFAULT_DOMAIN_POLICY,
@@ -246,121 +264,9 @@ DEFAULT_MODEL = {
     "is_private_boundary": False,
     "daily_requests_cap": budgets.DAILY_DEFAULTS["model"],
 }
-DEFAULT_SEARCH = {
-    "version": 2,
-    "enabled": False,
-    "provider": "tavily",
-    "endpoint": "https://api.tavily.com/search",
-    "public_terms_only": True,
-    "daily_search_cap": budgets.DAILY_DEFAULTS["search"],
-    "active_fingerprint": "",
-}
-
-try:
-    _TAVILY_TZ = ZoneInfo("Asia/Shanghai")
-except ZoneInfoNotFoundError:
-    _TAVILY_TZ = timezone.utc
-
-
-def _shanghai_month_bounds() -> tuple[str, str]:
-    now = datetime.now(_TAVILY_TZ)
-    month = now.strftime("%Y-%m")
-    if now.month == 12:
-        nxt = now.replace(year=now.year + 1, month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
-    else:
-        nxt = now.replace(month=now.month + 1, day=1, hour=0, minute=0, second=0, microsecond=0)
-    return month, nxt.isoformat(timespec="seconds")
-
-
-def _key_fingerprint(raw: str) -> str:
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-
-
-def _split_key_list(raw: str) -> list[str]:
-    out: list[str] = []
-    for tok in re.split(r"[\s,;]+", raw or ""):
-        k = tok.strip().strip("\"'")
-        if k and k not in out:
-            out.append(k)
-    return out
-
-
-def _tavily_failover_reason(status_code: int, body_text: str) -> tuple[bool, bool, str]:
-    """返回 (是否顺延切换下一组, 是否关入本月小黑屋, 人类可读原因)。"""
-    if status_code == 432:
-        return True, True, "HTTP 432 本月额度已耗尽"
-    if status_code == 429:
-        return True, True, "HTTP 429 配额/限流耗尽"
-    if status_code in (401, 403):
-        return True, True, f"HTTP {status_code} 密钥无效或无权限"
-    low = (body_text or "").lower()
-    if status_code >= 400 and any(
-        tok in low
-        for tok in ("quota", "usage limit", "plan limit", "credit", "exhausted", "exceeded", "rate limit")
-    ):
-        return True, True, f"HTTP {status_code} 额度耗尽"
-    if status_code >= 500:
-        return True, False, f"HTTP {status_code} 服务端临时异常"
-    return False, False, f"Tavily HTTP {status_code}: {(body_text or '')[:180]}"
-DEFAULT_AUTONOMY = {
-    "mode": "auto_default",
-    "forbid_local_external": False,
-}
-# 创作台专属渠道配置：演讲 PPT 经 NotebookLM（notebooklm-py CLI）按需生成，不改写正文。
-DEFAULT_STUDIO_CHANNELS = {
-    "ppt": {
-        "enabled": False,
-        "format": "pptx",  # pptx | pdf
-        "style": "detailed",  # detailed | presenter
-        "prompt": "",  # 自定义生成提示词；留空用 NotebookLM 默认
-        "auto_delete_notebook": True,
-        "cli_path": "",  # 可选：自定义 notebooklm 可执行文件路径，留空自动探测
-    },
-}
-DEFAULT_WECHAT_MP = {
-    "enabled": False,
-    "app_id": "",
-    "author": "",
-    "default_thumb_media_id": "",
-    "need_open_comment": 1,
-    "only_fans_can_comment": 0,
-}
 DEFAULT_POOL = {
     "models": [],
     "active_model_uid": "",
-}
-DEFAULT_DOMAIN_PROMPTS = {
-    "high_keywords": [],
-    "exclude_keywords": [],
-    "generated_for_domains": [],
-    "prompts": {
-        "source_discovery": (
-            "根据人物画像所属行业与学科范式匹配高信噪比一手来源（如医学领域用 PubMed/NEJM/ClinicalTrials RSS + Tavily 定向搜索，"
-            "工程领域用官方发布/论文检索 RSS + Tavily 定向搜索，金融/法务用监管公告/官方研究 + Tavily 定向搜索）。"
-            "每个关注领域优先配置稳定可解析的 RSS/API 与至少 1 条 Tavily 联网检索源，避免推荐无列表的纯首页链接。"
-        ),
-        "digest_filter": (
-            "按当前领域核心决策口径提炼严谨要点，优先抽取可核对的量化指标、条件边界、实验/临床样本或版本发布变化，"
-            "主动过滤八卦、营销软文、无实据情绪帖与非相关行业噪音。"
-        ),
-        "deep_intel": (
-            "围绕目标专题核心问题与待补证缺口筛选真正构成知识增量的一手证据（规范/指南/同行评审论文/官方发布/可核验实测或临床样本/反例纠偏），"
-            "严禁凑数，无实质增量返回空列表。"
-        ),
-        "studio_coauthor": (
-            "你是 Mica 创作台的深度共创编辑助手，兼顾逻辑严谨性、结构节奏与可读性。"
-            "严格依据已知证据与设定受众展开分析，不编造未经核实的指标、引用或文献编号；明确区分事实结论与条件推演。"
-        ),
-        "audit_rubric": (
-            "核查核心判断是否具备可核验的一手/二级来源支撑，论证因果是否成立，边界条件、适用范围与限制假设是否明确披露，"
-            "确认无残留占位符或与已知资料矛盾的断言。"
-        ),
-        "visual_director": (
-            "从读者认知卡点出发，诊断最需要图表降维解释的 2 至 4 个节点（如机制通路、诊疗/工作决策流、系统架构、时序交互或状态演进），"
-            "输出规范 Mermaid 代码，不编造数据、不插入占位符。"
-        ),
-    },
-    "policy": DEFAULT_DOMAIN_POLICY,
 }
 
 
@@ -404,23 +310,7 @@ def _extract_env_name(raw: str) -> str:
 
 
 
-def _build_http_client(timeout: float, *, target_url: str = "", allow_proxy: bool = True,
-                       client_type: Any = httpx.Client) -> Any:
-    """统一构造安全客户端：禁止跟随重定向，仅在允许代理且非环回地址时透传 HTTP(S) 代理。"""
-    host = (urlsplit(target_url).hostname or "").lower() if target_url else ""
-    proxy: str | None = None
-    if allow_proxy and host not in ("127.0.0.1", "localhost", "::1"):
-        for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
-            raw = (os.environ.get(key) or "").strip()
-            if raw.startswith(("http://", "https://")):
-                proxy = raw
-                break
-    return client_type(
-        proxy=proxy,
-        trust_env=False,
-        timeout=float(timeout),
-        follow_redirects=False,
-    )
+from mica.ingest.http_client import build_http_client as _build_http_client
 
 
 def _post_before_deadline(url: str, endpoint: str, headers: dict[str, str],
@@ -577,67 +467,31 @@ def _extract_model_ids(
     return sorted(out)
 
 
-def estimate_text_tokens(text: str) -> int:
-    """保守估算中英混排文本 Token，避免 ASCII 转义字节误杀中文。"""
-    if not text:
-        return 0
-    non_ascii = sum(1 for ch in text if ord(ch) > 127)
-    return max(1, int(non_ascii * 1.25 + (len(text) - non_ascii) * 0.3) + 1)
+from mica.llm.runtime import (
+    estimate_payload_tokens,
+    estimate_text_tokens,
+    input_budget_for,
+    pack_units,
+)
+from mica.llm.providers import (
+    list_provider_presets,
+    register_provider_spec,
+    sync_provider_directory,
+)
+from mica.llm.runtime import (
+    PoolRouteContext,
+    list_pool_strategies,
+    route_pool_candidates,
+)
+
+for _builtin_preset in PROVIDER_PRESETS:
+    register_provider_spec(_builtin_preset, builtin=True)
 
 
-def estimate_payload_tokens(payload: dict[str, Any]) -> int:
-    """发送前复验的输入估算：按消息正文逐段估算，避免嵌套 JSON 二次转义高估 Token。"""
-    total = 64
-    has_structured = False
-    if isinstance(payload.get("system"), str):
-        total += estimate_text_tokens(payload["system"])
-        has_structured = True
-    msgs = payload.get("messages")
-    if isinstance(msgs, list):
-        has_structured = True
-        for m in msgs:
-            if isinstance(m, dict):
-                total += estimate_text_tokens(str(m.get("content") or "")) + 8
-            else:
-                total += estimate_text_tokens(str(m))
-    if not has_structured:
-        total += estimate_text_tokens(_json(payload))
-    return total
-
-
-def input_budget_for(chosen: dict[str, Any], requested_input: int, request_max_tokens: int) -> int:
-    """候选模型声明了上下文窗口时按「窗口−输出余量」收紧预算，保证输入+输出不超过窗口。"""
-    window = int(chosen.get("context_window") or 0)
-    if window <= 0:
-        return requested_input
-    out_reserve = min(int(request_max_tokens or 0), window // 2)
-    return max(256, min(requested_input, window - out_reserve))
-
-
-def pack_units(
-    units: list[Any], *, fixed_tokens: int, input_budget: int, output_budget: int,
-    est_out: int, measure: Callable[[Any, list[Any]], int], max_units: int = 0,
-) -> list[list[Any]]:
-    """双预算装箱：输入按逐条实测累加、输出按 est_out 从 64 起算；单条装不下也独立成片。"""
-    shards: list[list[Any]] = []
-    batch: list[Any] = []
-    used_in, used_out = fixed_tokens, 64
-    for unit in units:
-        cost = measure(unit, batch)
-        if batch and (used_in + cost > input_budget or used_out + est_out > output_budget
-                      or (max_units and len(batch) >= max_units)):
-            shards.append(batch)
-            batch, used_in, used_out = [], fixed_tokens, 64
-            cost = measure(unit, batch)  # 换新批后按空批重测：批内开销（如逐域口径）消失
-        batch.append(unit)
-        used_in += cost
-        used_out += est_out
-    if batch:
-        shards.append(batch)
-    return shards
-
-
-class SettingsStore:
+class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixin):
+    _build_http_client = staticmethod(_build_http_client)
+    _mask_secret_value = staticmethod(mask_secret_value)
+    _detect_protocol = staticmethod(detect_protocol)
     # 应用模型路由：每个应用可绑定一组有序模型池与独立推理/装箱参数；未配置的应用沿用全局默认模型。
     MODEL_APPS = {
         "collection": "信息采集（AI 寻源推荐与知识源拓展）",
@@ -729,7 +583,7 @@ class SettingsStore:
                 effort = defaults["reasoning_effort"]
             default_strategy = "pool" if (legacy_routes or {}).get(app) else defaults["strategy"]
             strategy = str(src.get("strategy") or default_strategy).strip().lower()
-            if strategy not in cls.APP_STRATEGIES:
+            if strategy not in cls.APP_STRATEGIES and strategy not in list_pool_strategies():
                 strategy = defaults["strategy"]
 
             def _clamp_int(val: Any, fallback: int, lo: int, hi: int, *, allow_zero: bool = False) -> int:
@@ -799,14 +653,8 @@ class SettingsStore:
     def open(self) -> None:
         self._load_env_file()
         with self.workspace.connection(write=True) as db:
-            db.execute(
-                """CREATE TABLE IF NOT EXISTS workspace_settings (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL,
-                    revision_id TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )"""
-            )
+            from mica.core.schema import ensure_shared_schema
+            ensure_shared_schema(db)
             db.execute(
                 """CREATE TABLE IF NOT EXISTS autonomy_logs (
                     id TEXT PRIMARY KEY,
@@ -1005,7 +853,8 @@ class SettingsStore:
     def available_env_keys(self) -> list[dict[str, Any]]:
         """返回已检测到值的环境变量名称列表（脱敏显示，不返回明文）。"""
         self._load_env_file()
-        candidates = {p["default_env"] for p in PROVIDER_PRESETS if p["default_env"]}
+        sync_provider_directory(self.workspace.root)
+        candidates = {p["default_env"] for p in list_provider_presets() if p.get("default_env")}
         candidates.update(
             {
                 "BIGMODEL_API_KEY",
@@ -1198,7 +1047,7 @@ class SettingsStore:
             },
             "app_workers": {"screening": app_configs["screening"]["workers"]},
             "revision_id": record["revision_id"],
-            "presets": PROVIDER_PRESETS,
+            "presets": (sync_provider_directory(self.workspace.root), list_provider_presets())[1],
             "available_envs": self.available_env_keys(),
             "env_base_url": os.environ.get("OPENAI_COMPAT_BASE_URL", "").strip(),
         }
@@ -1877,19 +1726,29 @@ class SettingsStore:
             )
 
     def _app_pool(self, pool: dict[str, Any], app: str, enabled: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """解析应用绑定的模型池；主备策略保持用户排序，模型池策略轮询起点递进并按在途请求数均衡。"""
+        """解析应用绑定的模型池并委托给 mica.llm.runtime 可插拔策略注册表调度。"""
         uids = (pool.get("apps") or {}).get(app) or []
         by_uid = {m["uid"]: m for m in enabled}
         models = [by_uid[u] for u in uids if u in by_uid]
         if len(models) <= 1:
             return models
-        if (pool.get("app_configs") or {}).get(app, {}).get("strategy") != "pool":
-            return models
+        app_cfg = (pool.get("app_configs") or {}).get(app) or {}
+        strategy = str(app_cfg.get("strategy") or "primary_backup").strip().lower()
         with self._pool_lock:
-            offset = self._pool_rr.get(app, 0) % len(models)
-            self._pool_rr[app] = self._pool_rr.get(app, 0) + 1
-            rotated = models[offset:] + models[:offset]
-            return sorted(rotated, key=lambda m: self._pool_inflight.get(m["uid"], 0))
+            cursor = self._pool_rr.get(app, 0)
+            if strategy == "pool":
+                self._pool_rr[app] = cursor + 1
+            inflight_snap = dict(self._pool_inflight)
+        return route_pool_candidates(
+            strategy,
+            PoolRouteContext(
+                app=app,
+                models=models,
+                rr_cursor=cursor,
+                inflight=inflight_snap,
+                app_config=app_cfg,
+            ),
+        )
 
     def _resolve_pool_candidates(
         self,
@@ -2011,7 +1870,7 @@ class SettingsStore:
             raise WorkspaceError(f"估算输入 {est_in} Token 超过候选模型预算 {effective_input}", 422)
         window = int(chosen.get("context_window") or 0)
         if window > 0 and est_in + chosen["request_max_tokens"] > window:
-            chosen = {**chosen, "request_max_tokens": max(1, window - est_in)}
+            chosen["request_max_tokens"] = max(1, window - est_in)
         return attempt_messages, batch_ctx, est_in, effective_input
 
     def invoke_bounded_review(
@@ -2430,940 +2289,3 @@ class SettingsStore:
                 (_json(payload), _id(), _now()),
             )
         return self.get_setting("model")
-
-    def _raw_search_setting(self) -> dict[str, Any]:
-        from .search_providers import normalize
-        with self.workspace.connection() as db:
-            row = db.execute("SELECT value FROM workspace_settings WHERE key='search'").fetchone()
-        config = normalize(json.loads(row["value"]) if row else dict(DEFAULT_SEARCH))
-        return {**config, "endpoint": config["providers"]["tavily"]["endpoint"], "api_key_env": config["providers"]["tavily"].get("api_key_env", "")}
-
-    def search_query(self, query: str, **options: Any) -> dict[str, Any]:
-        from .search_providers import SearchProviders
-        return SearchProviders(self).query(query, **options)
-
-    def search_key_configured(self, provider: str) -> bool:
-        """目录源按 provider 名引用密钥；此处只回答是否已配置，不返回密钥值。"""
-        provider = (provider or "").strip().lower()
-        if provider == "tavily":
-            return bool(self._collect_tavily_keys())
-        from .search_providers import DEFAULTS
-        meta = DEFAULTS.get(provider) or {}
-        self._load_env_file()
-        env_name = str(meta.get("api_key_env") or f"SEARCH_{provider.upper()}_API_KEY")
-        if os.environ.get(env_name, "").strip():
-            return True
-        if provider == "searxng":
-            endpoint = str((self._raw_search_setting().get("providers") or {}).get("searxng", {}).get("endpoint") or "").strip()
-            return bool(endpoint)
-        return bool(self._read_secrets().get(f"search_{provider}_api_key", "").strip())
-
-    def _collect_tavily_keys(self) -> list[dict[str, str]]:
-        """汇总工作区多Key/单Key及 config/secrets.env 环境变量中的 Tavily 资源池（保序去重）。"""
-        self._load_env_file()
-        secrets = self._read_secrets()
-        candidates: list[tuple[str, str]] = []
-        configured_env = self._raw_search_setting().get("api_key_env", "")
-        if configured_env:
-            for k in _split_key_list(os.environ.get(configured_env, "")):
-                candidates.append((k, f"env:{configured_env}"))
-        for k in _split_key_list(secrets.get("search_api_keys", "")):
-            candidates.append((k, "工作区密钥池"))
-        for k in _split_key_list(secrets.get("search_api_key", "")):
-            candidates.append((k, "工作区单密钥"))
-        for k in _split_key_list(os.environ.get("TAVILY_API_KEYS", "")):
-            candidates.append((k, "env:TAVILY_API_KEYS"))
-        for k in _split_key_list(os.environ.get("TAVILY_API_KEY", "")):
-            candidates.append((k, "env:TAVILY_API_KEY"))
-        for idx in range(2, 11):
-            env_name = f"TAVILY_API_KEY_{idx}"
-            for k in _split_key_list(os.environ.get(env_name, "")):
-                candidates.append((k, f"env:{env_name}"))
-
-        entries: list[dict[str, str]] = []
-        seen: set[str] = set()
-        for raw, source in candidates:
-            if raw in seen:
-                continue
-            seen.add(raw)
-            entries.append(
-                {
-                    "key": raw,
-                    "fingerprint": _key_fingerprint(raw),
-                    "masked": mask_secret_value(raw),
-                    "source": source,
-                }
-            )
-        return entries
-
-    def _set_active_tavily_fp(self, fp: str) -> None:
-        # 资源池状态不回写配置快照，避免搜索期间覆盖新选中的提供方/地址。
-        with self.workspace.connection(write=True) as db:
-            db.execute("UPDATE workspace_settings SET value=json_set(value,'$.active_fingerprint',?) WHERE key='search'", (fp,))
-
-    def get_tavily_pool_status(self) -> dict[str, Any]:
-        cfg = self._raw_search_setting()
-        entries = self._collect_tavily_keys()
-        month, next_reset = _shanghai_month_bounds()
-        with self.workspace.connection() as db:
-            rows = {
-                r["fingerprint"]: dict(r)
-                for r in db.execute("SELECT * FROM tavily_key_pool_state").fetchall()
-            }
-        active_fp = str(cfg.get("active_fingerprint") or "")
-        slots: list[dict[str, Any]] = []
-        avail = 0
-        jailed = 0
-        for idx, item in enumerate(entries, start=1):
-            fp = item["fingerprint"]
-            st = rows.get(fp) or {}
-            in_jail = bool(st.get("jailed_month")) and st.get("jailed_month") == month
-            if in_jail:
-                jailed += 1
-            else:
-                avail += 1
-            slots.append(
-                {
-                    "index": idx,
-                    "fingerprint": fp,
-                    "masked": item["masked"],
-                    "source": item["source"],
-                    "status": "jailed" if in_jail else "available",
-                    "is_active": bool(active_fp and active_fp == fp and not in_jail),
-                    "jailed_month": month if in_jail else "",
-                    "jailed_until": (st.get("jailed_until") or next_reset) if in_jail else "",
-                    "reason": (st.get("reason") or "") if in_jail else "",
-                    "last_used_at": st.get("last_used_at") or "",
-                }
-            )
-        if not any(s["is_active"] for s in slots):
-            first_ok = next((s for s in slots if s["status"] == "available"), None)
-            if first_ok:
-                first_ok["is_active"] = True
-                active_fp = first_ok["fingerprint"]
-        return {
-            "current_month": month,
-            "next_reset_at": next_reset,
-            "total_keys": len(entries),
-            "available_keys": avail,
-            "jailed_keys": jailed,
-            "active_fingerprint": active_fp,
-            "endpoint": cfg.get("endpoint") or "https://api.tavily.com/search",
-            "enabled": bool(cfg.get("enabled", False)),
-            "daily_search_cap": int(cfg.get("daily_search_cap", budgets.DAILY_DEFAULTS["search"])),
-            "keys": slots,
-        }
-
-    def jail_tavily_key(
-        self, fingerprint: str, *, reason: str = "手动移入本月小黑屋", last_status: int = 0
-    ) -> dict[str, Any]:
-        fp = (fingerprint or "").strip()
-        entries = self._collect_tavily_keys()
-        if not fp or not any(e["fingerprint"] == fp for e in entries):
-            raise WorkspaceError("未找到对应的 Tavily Key 槽位", 404)
-        month, next_reset = _shanghai_month_bounds()
-        now = _now()
-        with self.workspace.connection(write=True) as db:
-            prev = db.execute(
-                "SELECT last_used_at FROM tavily_key_pool_state WHERE fingerprint=?",
-                (fp,),
-            ).fetchone()
-            last_used = prev["last_used_at"] if prev else ""
-            db.execute(
-                """INSERT OR REPLACE INTO tavily_key_pool_state
-                   (fingerprint, jailed_month, jailed_until, reason, last_status, last_used_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?)""",
-                (fp, month, next_reset, reason[:240], int(last_status), last_used, now),
-            )
-        return self.get_tavily_pool_status()
-
-    def release_tavily_keys(
-        self, *, fingerprint: str = "", release_all: bool = False
-    ) -> dict[str, Any]:
-        fp = (fingerprint or "").strip()
-        with self.workspace.connection(write=True) as db:
-            if release_all or not fp:
-                db.execute(
-                    "UPDATE tavily_key_pool_state SET jailed_month='', jailed_until='', reason='', updated_at=?",
-                    (_now(),),
-                )
-            else:
-                db.execute(
-                    "UPDATE tavily_key_pool_state SET jailed_month='', jailed_until='', reason='', updated_at=? WHERE fingerprint=?",
-                    (_now(), fp),
-                )
-        return self.get_tavily_pool_status()
-
-    def _mark_tavily_success(self, fp: str) -> None:
-        now = _now()
-        with self.workspace.connection(write=True) as db:
-            db.execute(
-                """INSERT OR REPLACE INTO tavily_key_pool_state
-                   (fingerprint, jailed_month, jailed_until, reason, last_status, last_used_at, updated_at)
-                   VALUES (?,'','','',200,?,?)""",
-                (fp, now, now),
-            )
-        self._set_active_tavily_fp(fp)
-
-    def tavily_search(
-        self,
-        query: str,
-        *,
-        max_results: int | None = None,
-        topic: str = "general",
-        search_depth: str = "basic",
-        days: int | None = None,
-        consume_budget: bool = True,
-        only_fingerprint: str = "",
-    ) -> dict[str, Any]:
-        """执行 Tavily 检索；配额耗尽(429/432)或鉴权失效时关入本月小黑屋并无缝切换下一组 Key。"""
-        if not isinstance(query, str) or not query.strip() or len(query) > 1000:
-            raise WorkspaceError("请提供不超过1000字符的公开搜索关键词", 422)
-        q = query.strip()
-        cfg = self._raw_search_setting()
-        parameters = cfg["parameters"]
-        endpoint = str(cfg.get("endpoint") or "https://api.tavily.com/search").strip()
-        parts = urlsplit(endpoint)
-        if parts.scheme != "https" or not parts.netloc:
-            raise WorkspaceError("Tavily 搜索接口必须使用合法 HTTPS 地址", 422)
-
-        entries = self._collect_tavily_keys()
-        if not entries:
-            raise WorkspaceError("尚未配置任何 Tavily API Key（请在工作区或 config/secrets.env 中配置）", 409)
-
-        pool = self.get_tavily_pool_status()
-        status_map = {s["fingerprint"]: s for s in pool["keys"]}
-        fp_only = (only_fingerprint or "").strip()
-        if fp_only:
-            target = next((e for e in entries if e["fingerprint"] == fp_only), None)
-            if target is None:
-                raise WorkspaceError("指定的 Tavily Key 不存在", 404)
-            ordered = [(i + 1, e) for i, e in enumerate(entries) if e["fingerprint"] == fp_only]
-        else:
-            healthy = [
-                (i + 1, e)
-                for i, e in enumerate(entries)
-                if status_map[e["fingerprint"]]["status"] == "available"
-            ]
-            if not healthy:
-                raise WorkspaceError(
-                    f"本月（{pool['current_month']}）全部 {len(entries)} 组 Tavily Key 均已耗尽并关入小黑屋，将于 {pool['next_reset_at'][:10]} 自动重置，或点击「移出小黑屋」/补充新 Key。",
-                    429,
-                )
-            active_fp = pool["active_fingerprint"]
-            start = next((idx for idx, (_, e) in enumerate(healthy) if e["fingerprint"] == active_fp), 0)
-            ordered = healthy[start:] + healthy[:start]
-
-        req_payload: dict[str, Any] = {
-            "query": q,
-            "topic": topic if topic in ("general", "news", "finance") else "general",
-            "search_depth": "advanced" if search_depth == "advanced" else "basic",
-            "max_results": max(1, min(int(max_results or parameters["default_results"]), 10)),
-            "include_answer": True,
-            "days": max(1, min(int(days or parameters["tavily_days"]), 30)),
-        }
-
-        if consume_budget:
-            self.consume_budget("search", 1)
-        client = _build_http_client(parameters["http_timeout_seconds"], target_url=endpoint)
-        failover_events: list[str] = []
-        last_err = "Tavily 请求失败"
-        try:
-            for slot_idx, item in ordered:
-                api_key = item["key"]
-                fp = item["fingerprint"]
-                masked = item["masked"]
-                try:
-                    resp = client.post(
-                        endpoint,
-                        headers={
-                            "Content-Type": "application/json",
-                            "Authorization": f"Bearer {api_key}",
-                        },
-                        json={**req_payload, "api_key": api_key},
-                    )
-                except httpx.HTTPError as exc:
-                    msg = f"Key#{slot_idx}({masked}) 网络异常: {type(exc).__name__}"
-                    failover_events.append(msg)
-                    last_err = msg
-                    continue
-
-                if resp.status_code >= 400:
-                    should_failover, should_jail, reason = _tavily_failover_reason(
-                        resp.status_code, resp.text[:260]
-                    )
-                    if should_jail:
-                        self.jail_tavily_key(fp, reason=reason, last_status=resp.status_code)
-                        msg = f"Key#{slot_idx}({masked}) {reason}，已关入本月小黑屋"
-                        failover_events.append(msg)
-                        last_err = msg
-                        continue
-                    if should_failover:
-                        msg = f"Key#{slot_idx}({masked}) {reason}，已顺延下一组"
-                        failover_events.append(msg)
-                        last_err = msg
-                        continue
-                    raise WorkspaceError(reason, 502)
-
-                try:
-                    data = resp.json()
-                except ValueError as exc:
-                    raise WorkspaceError("Tavily 返回内容不是合法 JSON", 502) from exc
-
-                self._mark_tavily_success(fp)
-                results = [
-                    {
-                        "title": str(r.get("title") or "").strip(),
-                        "url": str(r.get("url") or "").strip(),
-                        "content": str(r.get("content") or "")[:900],
-                        "score": r.get("score") or 0,
-                        "published_date": str(r.get("published_date") or "")[:40],
-                    }
-                    for r in (data.get("results") or [])
-                    if isinstance(r, dict)
-                ]
-                return {
-                    "ok": True,
-                    "query": q,
-                    "answer": str(data.get("answer") or ""),
-                    "results": results,
-                    "used_key_index": slot_idx,
-                    "used_key_fingerprint": fp,
-                    "used_key_masked": masked,
-                    "failover_events": failover_events,
-                    "pool": self.get_tavily_pool_status(),
-                }
-        finally:
-            client.close()
-
-        raise WorkspaceError(
-            f"{last_err}（已尝试 {len(ordered)} 组 Key；可用池请检查小黑屋状态）",
-            429,
-        )
-
-    def test_tavily_pool(
-        self, *, fingerprint: str = "", query: str = "open source knowledge base"
-    ) -> dict[str, Any]:
-        try:
-            res = self.tavily_search(
-                query,
-                max_results=2,
-                topic="general",
-                search_depth="basic",
-                consume_budget=False,
-                only_fingerprint=fingerprint,
-            )
-            switch_tip = (
-                f"（期间自动切换：{' -> '.join(res['failover_events'])}）"
-                if res["failover_events"]
-                else ""
-            )
-            return {
-                "ok": True,
-                "used_key_index": res["used_key_index"],
-                "used_key_fingerprint": res["used_key_fingerprint"],
-                "used_key_masked": res["used_key_masked"],
-                "result_count": len(res["results"]),
-                "failover_events": res["failover_events"],
-                "pool": res["pool"],
-                "message": f"Key#{res['used_key_index']}（{res['used_key_masked']}）检索成功，返回 {len(res['results'])} 条结果{switch_tip}",
-            }
-        except WorkspaceError as exc:
-            return {
-                "ok": False,
-                "error": exc.message,
-                "failover_events": [],
-                "pool": self.get_tavily_pool_status(),
-                "message": exc.message,
-            }
-
-    def update_search(self, body: dict[str, Any]) -> dict[str, Any]:
-        from .search_providers import SearchProviders
-        return SearchProviders(self).update(body)
-
-    @staticmethod
-    def _clean_kw_list(raw: Any) -> list[str]:
-        items: list[str] = []
-        if isinstance(raw, str):
-            seq = re.split(r"[,，、\n]+", raw)
-        elif isinstance(raw, list):
-            seq = [str(x) for x in raw]
-        else:
-            seq = []
-        for s in seq:
-            t = s.strip()[:100]
-            if t and t not in items:
-                items.append(t)
-            if len(items) >= 50:
-                break
-        return items
-
-    @staticmethod
-    def _domain_prompt_record(row: sqlite3.Row | None) -> dict[str, Any]:
-        raw = json.loads(row["value"]) if row else {}
-        merged_prompts = dict(DEFAULT_DOMAIN_PROMPTS["prompts"])
-        if isinstance(raw.get("prompts"), dict):
-            for key in merged_prompts:
-                value = raw["prompts"].get(key)
-                if isinstance(value, str) and value.strip():
-                    merged_prompts[key] = value.strip()[:4000]
-        overrides = raw.get("overrides")
-        raw_term_revs = raw.get("exclude_term_revisions")
-        term_revs = (
-            {
-                str(dk): {str(tw): str(rv) for tw, rv in rev_map.items() if str(tw).strip() and str(rv).strip()}
-                for dk, rev_map in raw_term_revs.items()
-                if isinstance(rev_map, dict)
-            }
-            if isinstance(raw_term_revs, dict) else {}
-        )
-        return {
-            "key": "domain_prompts",
-            "value": {
-                "high_keywords": SettingsStore._clean_kw_list(raw.get("high_keywords")),
-                "exclude_keywords": SettingsStore._clean_kw_list(raw.get("exclude_keywords")),
-                "generated_for_domains": [
-                    str(value)[:120] for value in (raw.get("generated_for_domains") or []) if str(value).strip()
-                ][:30],
-                "prompts": merged_prompts,
-                "policy": _normalize_domain_policy(raw.get("policy")),
-            },
-            "overrides": overrides if isinstance(overrides, dict) else {},
-            "exclude_term_revisions": term_revs,
-            "revision_id": row["revision_id"] if row else "",
-            "updated_at": row["updated_at"] if row else _now(),
-        }
-
-    def get_domain_prompts(self) -> dict[str, Any]:
-        with self.workspace.connection() as db:
-            row = db.execute(
-                "SELECT value, revision_id, updated_at FROM workspace_settings WHERE key='domain_prompts'"
-            ).fetchone()
-        record = self._domain_prompt_record(row)
-        active = self.profile_provider() if self.profile_provider else None
-        domains = ((active or {}).get("profile") or {}).get("domains") or []
-        record["confirmed_domains"] = {domain_key(domain) for domain in domains}
-        return record
-
-    def _patch_domain_prompts(
-        self, current: dict[str, Any], body: dict[str, Any], fallback: dict[str, Any],
-    ) -> dict[str, Any]:
-        if body.get("reset_default") is True:
-            return fallback
-        raw_prompts = body.get("prompts")
-        if raw_prompts is None:
-            raw_prompts = {}
-        if not isinstance(raw_prompts, dict):
-            raise WorkspaceError("领域提示词 prompts 必须为对象", 422)
-        prompts = dict(current["prompts"])
-        for key in prompts.keys() & raw_prompts.keys():
-            value = raw_prompts[key]
-            if not isinstance(value, str) or len(value) > 4000:
-                raise WorkspaceError(f"提示词 {key} 须为不超过 4000 字符的文本", 422)
-            prompts[key] = value.strip() or fallback["prompts"][key]
-        policy = (
-            merge_policy_dicts(current["policy"], body["policy"], explicit_override=True)
-            if isinstance(body.get("policy"), dict)
-            else dict(current["policy"])
-        )
-        generated = body.get("generated_for_domains")
-        return {
-            **current,
-            **{key: self._clean_kw_list(body[key]) for key in ("high_keywords", "exclude_keywords") if key in body},
-            "generated_for_domains": (
-                [str(value)[:120] for value in generated if str(value).strip()][:30]
-                if isinstance(generated, list) else current["generated_for_domains"]
-            ),
-            "prompts": prompts,
-            "policy": _normalize_domain_policy(policy, fallback=current["policy"]),
-        }
-
-    def update_domain_prompts(self, body: dict[str, Any], domain: str = "", *, db: Any | None = None) -> dict[str, Any]:
-        key = domain_key(domain)
-
-        def _apply(conn: Any) -> dict[str, Any]:
-            row = conn.execute(
-                "SELECT value, revision_id, updated_at FROM workspace_settings WHERE key='domain_prompts'"
-            ).fetchone()
-            record = self._domain_prompt_record(row)
-            expected = body.get("revision_id")
-            if expected is not None and expected != record["revision_id"]:
-                raise WorkspaceError("领域策略已在其他窗口修改，请重新加载", 409)
-            shared = record["value"]
-            overrides = dict(record["overrides"])
-            term_revs = {dk: dict(rmap) for dk, rmap in (record.get("exclude_term_revisions") or {}).items()}
-            new_rev = _id()
-            now_iso = _now()
-
-            def _sync_term_revs(dk: str, prev_words: list[Any], next_words: list[Any]) -> None:
-                prev_low = {str(w).strip().casefold() for w in (prev_words or []) if str(w).strip()}
-                next_low = {str(w).strip().casefold() for w in (next_words or []) if str(w).strip()}
-                dmap = {w: r for w, r in (term_revs.get(dk) or {}).items() if w in next_low}
-                for w in next_low - prev_low:
-                    dmap[w] = new_rev
-                if dmap:
-                    term_revs[dk] = dmap
-                else:
-                    term_revs.pop(dk, None)
-
-            if key:
-                prev_eff = policy_for(record, domain)
-                effective = self._patch_domain_prompts(prev_eff, body, shared)
-                difference = policy_difference(shared, effective)
-                if difference:
-                    overrides[key] = difference
-                else:
-                    overrides.pop(key, None)
-                _sync_term_revs(key, prev_eff.get("exclude_keywords") or [], effective.get("exclude_keywords") or [])
-            else:
-                prev_shared_exc = list(shared.get("exclude_keywords") or [])
-                tracked_domains = set(overrides) | (set(term_revs) - {""})
-                prev_by_dk = {dk: list(policy_for(record, dk).get("exclude_keywords") or []) for dk in tracked_domains}
-                shared = self._patch_domain_prompts(shared, body, DEFAULT_DOMAIN_PROMPTS)
-                _sync_term_revs("", prev_shared_exc, shared.get("exclude_keywords") or [])
-                next_rec = {"value": shared, "overrides": overrides}
-                for dk in tracked_domains:
-                    _sync_term_revs(dk, prev_by_dk[dk], policy_for(next_rec, dk).get("exclude_keywords") or [])
-            conn.execute(
-                "INSERT OR REPLACE INTO workspace_settings VALUES ('domain_prompts',?,?,?)",
-                (_json({**shared, "version": 2, "overrides": overrides, "exclude_term_revisions": term_revs}), new_rev, now_iso),
-            )
-            return {
-                "key": "domain_prompts",
-                "value": shared,
-                "overrides": overrides,
-                "exclude_term_revisions": term_revs,
-                "revision_id": new_rev,
-                "updated_at": now_iso,
-            }
-
-        if db is not None:
-            return _apply(db)
-        with self.workspace.connection(write=True) as conn:
-            _apply(conn)
-        return self.get_domain_prompts()
-
-    def generate_domain_prompts(self, profile: dict[str, Any]) -> dict[str, Any]:
-        """根据公开人物画像维度（剥离 private_constraints）用领域无关元提示词生成专属提示词与全套策略包。"""
-        domains = profile.get("domains") or []
-        if not isinstance(domains, list) or not domains:
-            raise WorkspaceError("请先配置人物画像及关注领域，再生成专属提示词", 409)
-        public_persona = {
-            "occupation": profile.get("occupation", ""),
-            "goal": profile.get("goal", ""),
-            "domains": domains,
-            "depth": profile.get("depth", "practical"),
-            "languages": profile.get("languages", ["zh"]),
-            "task_title": profile.get("task_title", ""),
-        }
-        system = (
-            "你是跨学科知识工程与主动情报架构师。"
-            "请根据给定的人物画像，为其生成完全贴合所属行业/学科范式（例如临床医学、生物医药、芯片硬件、AI工程、金融研究、法务合规等）的搜索词、提示词与采集/审计策略包。\n"
-            "严格只输出单个 JSON 对象（不要额外解释）：\n"
-            "{\n"
-            '  "high_keywords": ["8至15个该领域高精度核心关键词或术语（中英文结合）"],\n'
-            '  "exclude_keywords": ["5至12个该领域常见低质量/营销/消费级/无关噪声排除词（中英文结合）"],\n'
-            '  "prompts": {\n'
-            '    "source_discovery": "该领域寻找权威一手来源的指令（说明优先采用哪些学科主流 RSS/API/机构源与检索词风格）",\n'
-            '    "digest_filter": "该领域每日情报去噪与核心参数/证据提纯口径",\n'
-            '    "deep_intel": "针对该领域专题缺口做定向深挖时的严苛增量筛选标准",\n'
-            '    "studio_coauthor": "该领域创作台 AI 共创编辑的人设、行文风格与核证规则",\n'
-            '    "audit_rubric": "该领域成稿独立审计的硬核核查准绳与反例边界",\n'
-            '    "visual_director": "该领域最常见的可视化认知图谱类型（如医学为病理通路/诊疗决策树/试验设计流程；工程为架构图/时序图）"\n'
-            "  },\n"
-            '  "policy": {\n'
-            '    "academic_engine": "临床医学/生物医药填 pubmed；计算机/理工填 arxiv；医学AI交叉填 both；纯商业/法务填 none",\n'
-            '    "broad_source_patterns": ["至多4个该领域偏泛的综合站点或分类标识，如 medrxiv.org 或 huggingface.co"],\n'
-            '    "evidence_rubric": {\n'
-            '      "primary_examples": "该领域最权威的一手来源与实证形态（<=120字）",\n'
-            '      "depth_scale": "该领域 1=快讯 2=观点 3=机制/条款拆解 4=一线实证/定量分析 的判别刻度（<=160字）",\n'
-            '      "pseudo_evidence": "该领域常见的伪实证、公关软文或空洞二手转述特征（<=120字）"\n'
-            '    },\n'
-            '    "empirical_hints": {\n'
-            '      "cues": ["6至12个该领域高质量实证/一手研究常见标志词（中英文结合，同时供实证放行与睡梦检索补强）"]\n'
-            '    },\n'
-            '    "term_synonyms": {"高频缩写小写": ["对应全称1", "对应全称2"]},\n'
-            '    "doc_types": [\n'
-            '      {"id": "tech_doc", "label": "贴合该行业的专业文档/综述名", "rubric": "针对该文体的审计侧重点"},\n'
-            '      {"id": "architecture_rfc", "label": "贴合该行业的深度方案/指南路径名", "rubric": "针对该文体的审计侧重点"},\n'
-            '      {"id": "paper_review", "label": "贴合该行业的文献/论文精读名", "rubric": "针对该文体的审计侧重点"},\n'
-            '      {"id": "comparison", "label": "贴合该行业的多方案/疗法/器件对比名", "rubric": "针对该文体的审计侧重点"},\n'
-            '      {"id": "wechat_article", "label": "贴合该行业的深度长文/科普名", "rubric": "针对该文体的审计侧重点"}\n'
-            "    ]\n"
-            "  }\n"
-            "}"
-        )
-        res = self.invoke_pool_model(
-            app="writing",
-            usage_app="domain_policy",
-            model_uid="",
-            system=system,
-            messages=[
-                {
-                    "role": "user",
-                    "content": f"人物画像（已脱敏）：\n{json.dumps(public_persona, ensure_ascii=False)}",
-                }
-            ],
-            has_local_only=False,
-        )
-        raw_reply = (res["reply"] or "").strip()
-        if raw_reply.startswith("```"):
-            raw_reply = re.sub(r"^```[a-zA-Z0-9_-]*\n?", "", raw_reply)
-            raw_reply = re.sub(r"\n?```$", "", raw_reply).strip()
-        try:
-            parsed = json.loads(raw_reply)
-        except ValueError:
-            m = re.search(r"\{[\s\S]*\}", raw_reply)
-            if not m:
-                raise WorkspaceError("大模型返回的提示词策略不是有效 JSON", 502)
-            parsed = json.loads(m.group(0))
-        if not isinstance(parsed, dict):
-            raise WorkspaceError("大模型返回的提示词策略格式无效", 502)
-
-        raw_prompts = parsed.get("prompts") if isinstance(parsed.get("prompts"), dict) else {}
-        merged_prompts = dict(DEFAULT_DOMAIN_PROMPTS["prompts"])
-        for k in merged_prompts:
-            v = raw_prompts.get(k)
-            if isinstance(v, str) and v.strip():
-                merged_prompts[k] = v.strip()[:4000]
-        raw_policy = parsed.get("policy") if isinstance(parsed.get("policy"), dict) else {}
-        return {
-            "model_uid": res["model_uid"],
-            "value": {
-                "high_keywords": self._clean_kw_list(parsed.get("high_keywords")),
-                "exclude_keywords": self._clean_kw_list(parsed.get("exclude_keywords")),
-                "generated_for_domains": [str(d)[:120] for d in domains],
-                "prompts": merged_prompts,
-                "policy": _normalize_domain_policy(raw_policy),
-            },
-        }
-
-    def get_autonomy(self) -> dict[str, Any]:
-        raw = self.get_setting("autonomy")
-        val = {**DEFAULT_AUTONOMY, **(raw.get("value") or {})}
-        return {**raw, "value": val}
-
-    def is_local_external_forbidden(self) -> bool:
-        try:
-            return bool(self.get_autonomy()["value"].get("forbid_local_external", False))
-        except WorkspaceError:
-            return False
-
-    def set_autonomy(
-        self,
-        *,
-        mode: str = "",
-        forbid_local_external: bool | None = None,
-        revision_id: str | None = None,
-    ) -> dict[str, Any]:
-        cur = self.get_autonomy()["value"]
-        next_mode = mode or str(cur.get("mode") or "auto_default")
-        if next_mode not in ("auto_default", "manual_strict"):
-            raise WorkspaceError("自治模式仅支持 auto_default 或 manual_strict", 422)
-        next_forbid = bool(forbid_local_external) if forbid_local_external is not None else bool(cur.get("forbid_local_external", False))
-        with self.workspace.connection(write=True) as db:
-            row = db.execute(
-                "SELECT revision_id, value FROM workspace_settings WHERE key='autonomy'"
-            ).fetchone()
-            if revision_id and row and row["revision_id"] != revision_id:
-                raise WorkspaceError("自治配置已在其他窗口变更，请刷新", 409)
-            db.execute(
-                "INSERT OR REPLACE INTO workspace_settings VALUES ('autonomy',?,?,?)",
-                (_json({"mode": next_mode, "forbid_local_external": next_forbid}), _id(), _now()),
-            )
-        return self.get_autonomy()
-
-    def log_auto_action(
-        self,
-        *,
-        action_type: str,
-        target_ref: str,
-        summary: str,
-        before_state: dict[str, Any],
-        after_state: dict[str, Any],
-    ) -> dict[str, Any]:
-        entry = {
-            "id": _id(),
-            "action_type": action_type,
-            "target_ref": target_ref,
-            "summary": summary,
-            "before_state": before_state,
-            "after_state": after_state,
-            "undone": False,
-            "created_at": _now(),
-        }
-        with self.workspace.connection(write=True) as db:
-            db.execute(
-                "INSERT INTO autonomy_logs VALUES (?,?,?,?,?,?,0,?)",
-                (
-                    entry["id"],
-                    action_type,
-                    target_ref,
-                    summary,
-                    _json(before_state),
-                    _json(after_state),
-                    entry["created_at"],
-                ),
-            )
-        return entry
-
-    def list_autonomy_logs(self, limit: int = 30) -> list[dict[str, Any]]:
-        with self.workspace.connection() as db:
-            rows = db.execute(
-                "SELECT * FROM autonomy_logs ORDER BY created_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-        return [
-            {
-                "id": r["id"],
-                "action_type": r["action_type"],
-                "target_ref": r["target_ref"],
-                "summary": r["summary"],
-                "before_state": json.loads(r["before_state"]),
-                "after_state": json.loads(r["after_state"]),
-                "undone": bool(r["undone"]),
-                "created_at": r["created_at"],
-            }
-            for r in rows
-        ]
-
-    def undo_autonomy_log(self, log_id: str) -> dict[str, Any]:
-        with self.workspace.connection(write=True) as db:
-            row = db.execute(
-                "SELECT * FROM autonomy_logs WHERE id=?", (log_id,)
-            ).fetchone()
-            if row is None:
-                raise WorkspaceError("自动处理日志不存在", 404)
-            if row["undone"]:
-                raise WorkspaceError("该自动处理记录已撤销", 409)
-            before = json.loads(row["before_state"])
-            action_type = row["action_type"]
-            target_ref = row["target_ref"]
-            if action_type == "source_interval_adjust":
-                interval = int(before.get("interval_hours", 24))
-                db.execute(
-                    "UPDATE feed_sources SET interval_hours=?, revision_id=? WHERE id=?",
-                    (interval, _id(), target_ref),
-                )
-            elif action_type == "source_auto_probation":
-                db.execute(
-                    "UPDATE feed_sources SET status='paused', next_run_at=NULL, revision_id=? WHERE id=?",
-                    (_id(), target_ref),
-                )
-            elif action_type == "delivery_rule_update":
-                db.execute(
-                    "INSERT OR REPLACE INTO workspace_settings VALUES ('delivery_rules',?,?,?)",
-                    (_json(before), _id(), _now()),
-                )
-            db.execute("UPDATE autonomy_logs SET undone=1 WHERE id=?", (log_id,))
-        return {
-            "id": log_id,
-            "undone": True,
-            "action_type": action_type,
-            "target_ref": target_ref,
-        }
-
-    def _custom_pricing_map(self, db: sqlite3.Connection) -> dict[tuple[str, str], dict[str, Any]]:
-        try:
-            row = db.execute("SELECT value FROM workspace_settings WHERE key='model_pool'").fetchone()
-        except sqlite3.OperationalError:
-            return {}
-        if not row:
-            return {}
-        pool = json.loads(row[0])
-        mapping: dict[tuple[str, str], dict[str, Any]] = {}
-        for item in pool.get("models", []):
-            if not isinstance(item, dict):
-                continue
-            pricing = item.get("pricing")
-            model_id = str(item.get("model_id") or "").strip()
-            if isinstance(pricing, dict) and model_id:
-                proto = detect_protocol(str(item.get("base_url") or ""), str(item.get("protocol") or ""))
-                mapping[(model_id, proto)] = pricing
-        return mapping
-
-    def consume_budget(
-        self,
-        kind: str,
-        amount: int = 1,
-        *,
-        model: dict[str, Any] | None = None,
-        estimated_input_tokens: int = 0,
-        before_send: Callable[[sqlite3.Connection], None] | None = None,
-    ) -> dict[str, Any]:
-        with self.workspace.connection(write=True) as db:
-            pricing_map = self._custom_pricing_map(db) if kind == "model" else None
-            kwargs: dict[str, Any] = {}
-            if kind == "model" and model is not None:
-                kwargs["model_id"] = str(model.get("model_id") or "").strip()
-                kwargs["protocol"] = detect_protocol(
-                    str(model.get("base_url") or ""), str(model.get("protocol") or ""),
-                )
-                kwargs["custom_pricing"] = model.get("pricing") if isinstance(model.get("pricing"), dict) else None
-                kwargs["estimated_input_tokens"] = estimated_input_tokens
-            if before_send is not None:
-                before_send(db)
-            return budgets.reserve(db, kind, amount, custom_pricing_map=pricing_map, **kwargs)
-
-    def budget_summary(self) -> dict[str, Any]:
-        with self.workspace.connection() as db:
-            db.execute("BEGIN")
-            return budgets.summary(db, custom_pricing_map=self._custom_pricing_map(db))
-
-    def get_budgets(self) -> dict[str, Any]:
-        with self.workspace.connection() as db:
-            db.execute("BEGIN")
-            return budgets.record(db, custom_pricing_map=self._custom_pricing_map(db))
-
-    def model_usage_summary(self, days: int) -> dict[str, Any]:
-        with self.workspace.connection() as db:
-            return model_usage.summary(
-                db,
-                days,
-                custom_pricing_map=self._custom_pricing_map(db),
-                daily_cost_cap_cny=budgets.read_cost_limit(db),
-            )
-
-    def update_budgets(self, body: dict[str, Any]) -> dict[str, Any]:
-        with self.workspace.connection() as db:
-            pricing_map = self._custom_pricing_map(db)
-        return budgets.configure(self.workspace, body, custom_pricing_map=pricing_map)
-
-    def test_connection(self, kind: str) -> dict[str, Any]:
-        if kind not in ("model", "search"):
-            raise WorkspaceError("连接测试类型仅支持 model 或 search", 422)
-        if kind == "model":
-            pool = self.get_model_pool()
-            active = next(
-                (m for m in pool["models"] if m["uid"] == pool.get("active_model_uid")),
-                None,
-            )
-            if active:
-                res = self.test_model_entry(active)
-                return {
-                    "ok": res["ok"],
-                    "status": res.get("category", "ok"),
-                    "message": (
-                        f"模型 {active['uid']} 连通正常（{res['latency_ms']}ms · {res.get('reply', 'OK')}）"
-                        if res["ok"]
-                        else res.get("error", "测试失败")
-                    ),
-                }
-        if kind == "search":
-            res = self.search_query("Mica public search connectivity", max_results=1, diagnostic=True)
-            return {"ok": True, "status": "ok", "message": f"{res['provider']} 搜索连接正常"}
-        setting = self.get_setting(kind)["value"]
-        endpoint = setting.get("endpoint", "")
-        if not endpoint:
-            return {"ok": False, "status": "unconfigured", "message": "尚未配置 Endpoint"}
-        res = self.discover_models(
-            base_url=endpoint,
-            protocol=setting.get("provider", ""),
-            api_key=self._read_secrets().get(
-                "model_api_key" if kind == "model" else "search_api_key", ""
-            ),
-        )
-        return {
-            "ok": res["ok"],
-            "status": "ok" if res["ok"] else "error",
-            "message": f"发现 {len(res['models'])} 个模型" if res["ok"] else res.get("error", "连接失败"),
-        }
-
-    def get_wechat_mp(self) -> dict[str, Any]:
-        self._load_env_file()
-        raw = self.get_setting("wechat_mp")
-        cfg = {**DEFAULT_WECHAT_MP, **(raw.get("value") or {})}
-        secret = (
-            self._read_secrets().get("wechat_mp_app_secret")
-            or os.environ.get("WECHAT_MP_APP_SECRET")
-            or ""
-        ).strip()
-        return {
-            **cfg,
-            "secret_configured": bool(secret),
-            "secret_masked": mask_secret_value(secret) if secret else "",
-            "revision_id": raw.get("revision_id", ""),
-            "updated_at": raw.get("updated_at"),
-        }
-
-    def update_wechat_mp(self, body: dict[str, Any]) -> dict[str, Any]:
-        cur = self.get_wechat_mp()
-        app_id = str(body.get("app_id") if body.get("app_id") is not None else cur["app_id"]).strip()[:120]
-        author = str(body.get("author") if body.get("author") is not None else cur["author"]).strip()[:60]
-        thumb_id = str(
-            body.get("default_thumb_media_id")
-            if body.get("default_thumb_media_id") is not None
-            else cur["default_thumb_media_id"]
-        ).strip()[:200]
-        enabled = bool(body.get("enabled")) if "enabled" in body else bool(cur["enabled"])
-        need_comment = 1 if body.get("need_open_comment", cur["need_open_comment"]) else 0
-        only_fans = 1 if body.get("only_fans_can_comment", cur["only_fans_can_comment"]) else 0
-
-        if isinstance(body.get("app_secret"), str) and body["app_secret"].strip():
-            self._write_secret("wechat_mp_app_secret", body["app_secret"].strip())
-        elif body.get("clear_secret") is True:
-            self._write_secret("wechat_mp_app_secret", "")
-
-        value = {
-            "enabled": enabled,
-            "app_id": app_id,
-            "author": author,
-            "default_thumb_media_id": thumb_id,
-            "need_open_comment": need_comment,
-            "only_fans_can_comment": only_fans,
-        }
-        with self.workspace.connection(write=True) as db:
-            db.execute(
-                "INSERT OR REPLACE INTO workspace_settings VALUES ('wechat_mp',?,?,?)",
-                (_json(value), _id(), _now()),
-            )
-        return self.get_wechat_mp()
-
-    def get_studio_channels(self) -> dict[str, Any]:
-        from mica.knowledge.notebooklm_cli import find_notebooklm_cli
-        from mica.knowledge.studio_ppt import _libreoffice
-
-        raw = self.get_setting("studio_channels")
-        stored = (raw.get("value") or {}).get("ppt") or {}
-        ppt = {key: stored.get(key, default) for key, default in DEFAULT_STUDIO_CHANNELS["ppt"].items()}
-        cli = find_notebooklm_cli(str(ppt.get("cli_path") or ""))
-        cli_err = f"自定义 notebooklm CLI 路径无效：{ppt['cli_path']}" if str(ppt.get("cli_path") or "").strip() and not cli else ""
-        return {
-            "ppt": ppt,
-            "ppt_cli_available": bool(cli),
-            "ppt_cli_path": cli,
-            "ppt_cli_error": cli_err,
-            "libreoffice_available": _libreoffice() is not None,
-            "revision_id": raw.get("revision_id", ""),
-            "updated_at": raw.get("updated_at"),
-        }
-
-    def update_studio_channels(self, body: dict[str, Any]) -> dict[str, Any]:
-        cur = self.get_studio_channels()["ppt"]
-        raw_prompt = body.get("prompt") if body.get("prompt") is not None else cur.get("prompt", "")
-        raw_cli = body.get("cli_path") if body.get("cli_path") is not None else cur.get("cli_path", "")
-        ppt = {
-            "enabled": bool(body.get("enabled")) if "enabled" in body else bool(cur["enabled"]),
-            "format": body.get("format") if body.get("format") in ("pptx", "pdf") else cur["format"],
-            "style": body.get("style") if body.get("style") in ("detailed", "presenter") else cur["style"],
-            "prompt": str(raw_prompt).strip()[:4000],
-            "auto_delete_notebook": bool(body.get("auto_delete_notebook"))
-            if "auto_delete_notebook" in body else bool(cur["auto_delete_notebook"]),
-            "cli_path": str(raw_cli).strip()[:500],
-        }
-        with self.workspace.connection(write=True) as db:
-            db.execute(
-                "INSERT OR REPLACE INTO workspace_settings VALUES ('studio_channels',?,?,?)",
-                (_json({"ppt": ppt}), _id(), _now()),
-            )
-        return self.get_studio_channels()
-
-    def resolve_wechat_credentials(self) -> tuple[str, str, dict[str, Any]]:
-        self._load_env_file()
-        cfg = self.get_wechat_mp()
-        secret = (
-            self._read_secrets().get("wechat_mp_app_secret")
-            or os.environ.get("WECHAT_MP_APP_SECRET")
-            or ""
-        ).strip()
-        return cfg.get("app_id", ""), secret, cfg

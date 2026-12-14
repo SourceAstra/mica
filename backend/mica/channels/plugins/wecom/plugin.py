@@ -13,7 +13,9 @@ from uuid import uuid4
 
 from mica.channels.base import JsonWsPlugin, QrBootstrapManager
 from mica.channels.cards import (
+    CardButton,
     CardDoc,
+    CardSelect,
     clip_text,
     decode_action_key,
     encode_action_key,
@@ -78,27 +80,47 @@ def _req_id(prefix: str) -> str:
     return f"{prefix}_{uuid4().hex[:12]}"
 
 
+_WECOM_MAX_ROWS = 5
+
+
+def _wecom_buttons(doc: CardDoc) -> list[tuple[str, CardButton]]:
+    """企微按钮是扁平列表且至多 6 个：行内按钮（如信号「详情」）没有文本指令可替代，排在导航按钮之前。
+    企微的下拉选择器选中不回调、要再点按钮才提交，所以评价下拉退回它自带的按钮组。"""
+    flat: list[tuple[str, CardButton]] = [
+        (f"[{idx}] {row.button.label}", row.button)
+        for idx, row in enumerate(doc.rows[:_WECOM_MAX_ROWS], start=1)
+        if row.button is not None
+    ]
+    flat.extend(
+        (b.label, b)
+        for row in doc.button_rows
+        for btn in row
+        for b in (btn.fallback if isinstance(btn, CardSelect) else (btn,))
+    )
+    return flat
+
+
 def _card_to_wecom_template(doc: CardDoc, *, task_id: str = "") -> dict[str, Any]:
     """将统一 CardDoc IR 映射为企业微信 button_interaction 模板卡片（复用编码后的短 key）。"""
     buttons: list[dict[str, Any]] = []
     jump_url = ""
-    for row in doc.button_rows:
-        for btn in row:
-            if btn.url and not jump_url:
-                jump_url = btn.url
-            elif btn.action and len(buttons) < 6:
-                buttons.append(
-                    {
-                        "text": clip_text(btn.label, 12),
-                        "style": 1 if (btn.solid or btn.primary) else 2,
-                        "key": encode_action_key(btn.action),
-                    }
-                )
+    for label, btn in _wecom_buttons(doc):
+        if btn.url and not jump_url:
+            jump_url = btn.url
+        elif btn.action and len(buttons) < 6:
+            buttons.append(
+                {
+                    "text": clip_text(label, 12),
+                    "style": 1 if (btn.solid or btn.primary) else 2,
+                    "key": encode_action_key(btn.action),
+                }
+            )
 
-    sub_parts = [markdown_to_plain_text(doc.markdown)]
+    sub_parts = [" ".join(t.text for t in doc.tags), markdown_to_plain_text(doc.markdown)]
     if doc.rows:
-        sub_parts.append("\n".join(f"{r.title}（{r.subtitle}）" for r in doc.rows[:5]))
-    desc = clip_text("\n\n".join(p for p in sub_parts if p), 160)
+        sub_parts.append("\n".join(f"{r.title}（{r.subtitle}）" for r in doc.rows[:_WECOM_MAX_ROWS]))
+    sub_parts += [*doc.notes, doc.footer]
+    desc = clip_text("\n\n".join(p for p in sub_parts if p), 512)
 
     card: dict[str, Any] = {
         "card_type": "button_interaction" if buttons else "text_notice",
@@ -161,13 +183,17 @@ def _decrypt_wecom_file(encrypted: bytes, aes_key: str) -> bytes:
     norm = aes_key.strip().replace("-", "+").replace("_", "/")
     if len(norm) % 4:
         norm += "=" * (4 - len(norm) % 4)
-    key = base64.b64decode(norm)
+    try:
+        key = base64.b64decode(norm)
+    except ValueError as exc:  # binascii.Error 继承自 ValueError
+        raise WorkspaceError("企业微信附件 aeskey Base64 解码失败", 502) from exc
     if len(key) not in (16, 24, 32):
         raise WorkspaceError("企业微信附件 aeskey 长度无效", 502)
+    if len(encrypted) % 16:
+        raise WorkspaceError("企业微信加密附件长度不是 AES 块大小的整数倍", 502)
     iv = key[:16]
-    buf = encrypted + (b"\x00" * (16 - len(encrypted) % 16) if len(encrypted) % 16 else b"")
     dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
-    plain = dec.update(buf) + dec.finalize()
+    plain = dec.update(encrypted) + dec.finalize()
     if not plain:
         raise WorkspaceError("企业微信附件解密结果为空", 502)
     pad = plain[-1]
@@ -389,7 +415,7 @@ class WecomPlugin(JsonWsPlugin):
         return rid
 
     def send_card(self, peer_id: str, card: CardDoc, *, reply_to: str = "") -> str:
-        has_callback_btn = any(btn.action for row in card.button_rows for btn in row)
+        has_callback_btn = any(btn.action for _, btn in _wecom_buttons(card))
         if not has_callback_btn:
             return self.send_text(peer_id, render_card_markdown(card), reply_to=reply_to)
         rid = _req_id("aibot_send_msg")

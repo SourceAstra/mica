@@ -21,6 +21,7 @@ from mica.knowledge.source_recommendations import parse_model_object
 from mica.knowledge.wechat_mp import WeChatRequestRejected
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 from mica.platform_compat import file_lock
+from mica.skills.spec import validate_skill_name
 
 RULE_VERSION = "mica.studio-audit/v0.3"
 DEFAULT_CREATOR_PROFILE = {
@@ -270,6 +271,7 @@ class StudioStore:
                 "falsifier_and_gaps": str(parsed.get("falsifier_and_gaps") or ""),
                 "instructions": str(parsed.get("instructions") or ""),
                 "model_uid": str(parsed.get("model_uid") or ""),
+                "skill_name": str(parsed.get("skill_name") or ""),
                 "use_primary_as_draft": bool(parsed.get("use_primary_as_draft", False)),
                 "primary_ref_id": str(parsed.get("primary_ref_id") or ""),
                 "target_length": str(parsed.get("target_length") or ""),
@@ -289,6 +291,9 @@ class StudioStore:
         doc_type = str(body.get("doc_type") or existing.get("doc_type") or "tech_doc").strip()
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", doc_type):
             raise WorkspaceError("文档类型无效", 422)
+        skill_name = str(body.get("skill_name") if "skill_name" in body else existing.get("skill_name", "")).strip()
+        if skill_name:
+            validate_skill_name(skill_name)
         payload = {
             "doc_type": doc_type,
             "question": str(body.get("question") if "question" in body else existing.get("question", "")).strip()[:500],
@@ -296,6 +301,7 @@ class StudioStore:
             "falsifier_and_gaps": str(body.get("falsifier_and_gaps") if "falsifier_and_gaps" in body else existing.get("falsifier_and_gaps", "")).strip()[:800],
             "instructions": str(body.get("instructions") if "instructions" in body else existing.get("instructions", "")).strip()[:2000],
             "model_uid": str(body.get("model_uid") if "model_uid" in body else existing.get("model_uid", "")).strip()[:120],
+            "skill_name": skill_name,
             "use_primary_as_draft": bool(body["use_primary_as_draft"]) if "use_primary_as_draft" in body else bool(existing.get("use_primary_as_draft", False)),
             "primary_ref_id": str(body.get("primary_ref_id") if "primary_ref_id" in body else existing.get("primary_ref_id", "")).strip()[:120],
             "target_length": str(body.get("target_length") if "target_length" in body else existing.get("target_length", "")).strip()[:16],
@@ -1473,9 +1479,9 @@ class StudioStore:
         target_count = max(1, min(5, int(count or 3)))
 
         from mica.knowledge.relations import (
-            _build_column_subtopics,
-            _is_near_dup_title,
-            _load_active_pages,
+            build_column_subtopics as _build_column_subtopics,
+            is_near_dup_title as _is_near_dup_title,
+            load_active_pages as _load_active_pages,
         )
 
         with self.workspace.connection() as db:
@@ -1499,17 +1505,9 @@ class StudioStore:
                 else {}
             )
 
-        page_by_source: dict[str, dict[str, Any]] = {}
-        for p in pages_by_id.values():
-            sid = p.get("source_item_id")
-            if not sid:
-                continue
-            prev = page_by_source.get(sid)
-            if prev is None or (
-                p.get("trust_tier") == "human_verified"
-                and prev.get("trust_tier") != "human_verified"
-            ):
-                page_by_source[sid] = p
+        from .relations import index_pages_by_source
+
+        page_by_source = index_pages_by_source(pages_by_id)
 
         tier_rank = {"human_verified": 3, "ai_anchored": 2, "archived_vault": 1}
         raw_entries: list[tuple[dict[str, Any], dict[str, Any] | None, str, bool]] = []

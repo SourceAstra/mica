@@ -16,9 +16,11 @@ import {
   UNIFIED_VERDICT_LABELS,
 } from "./EvaluationBadge";
 import { LearningEvidence } from "./LearningEvidence";
+import { SafeLink } from "./MarkdownView";
 import { CardVisualCover, hasCardVisualCover } from "./MetricCover";
 import { ReadingClaimSummary, TechnicalReadingAction, readingClaimLabel } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
+import { prepareCandidateOriginal } from "./ReadingOriginalPane";
 import { KeepTopicsModal } from "./TopicTagsModal";
 import { formatPublishedDate, formatShortDayChip, publicationDateLabel, isPlaceholderTitle } from "./discoveryDisplay";
 import { libraryLocation, libraryTopicLabel, libraryTopicsTitle } from "./routes";
@@ -69,6 +71,9 @@ export function SignalCard({
   const paperSource = paper && signal.members.find((member) => member.candidate_id === paper.candidate_id);
   const keptItemId = signal.kept_item_id || kept?.itemId;
   const canSwipeKeep = !paper && !keptItemId;
+  const [originalFetched, setOriginalFetched] = useState(false);
+  // 入库不联网：原件没在本地时先取回，取回后按钮才变成「收入智库」
+  const needsOriginal = canSwipeKeep && signal.original_ready === false && !originalFetched;
 
   useEffect(() => {
     setEvalState(signal.evaluation ?? null);
@@ -86,7 +91,25 @@ export function SignalCard({
 
   const openKeep = () => {
     if (busy || !canSwipeKeep) return;
+    if (needsOriginal) {
+      void fetchOriginal();
+      return;
+    }
     setPickingTopics(true);
+  };
+
+  const fetchOriginal = async () => {
+    if (!primarySource) return;
+    setBusy("keep");
+    setLocalError("");
+    try {
+      await prepareCandidateOriginal(primarySource.candidate_id);
+      setOriginalFetched(true);
+    } catch (e) {
+      setLocalError(`取回原文失败：${message(e)}。可点「AI 伴读」用浏览器取回后再入库。`);
+    } finally {
+      setBusy("");
+    }
   };
 
   const handleKeep = async (topics: string[]) => {
@@ -255,13 +278,13 @@ export function SignalCard({
               </time>
             )}
             {published && publicationMember?.publication_date_source && (
-              <a href={publicationMember.publication_date_source} target="_blank" rel="noreferrer" className="v5-signal-source">日期依据</a>
+              <SafeLink href={publicationMember.publication_date_source} className="v5-signal-source">日期依据</SafeLink>
             )}
             {collectedDay && <time dateTime={collectedDay}>收录于 {formatShortDayChip(collectedDay)}</time>}
             {signal.members.map((member) => (
-              <a key={member.candidate_id} href={member.url} target="_blank" rel="noreferrer" className="v5-signal-source" title="打开来源原文">
+              <SafeLink key={member.candidate_id} href={member.url} className="v5-signal-source" title="打开来源原文">
                 {member.source_title} <ArrowUpRight size={12} aria-hidden="true" />
-              </a>
+              </SafeLink>
             ))}
           </div>
         </header>
@@ -350,9 +373,12 @@ export function SignalCard({
                 <Check size={14} aria-hidden="true" /> {libraryTopicLabel(signal.kept_topics)}
               </a>
             ) : (
-              <button type="button" className="v5-btn" disabled={busy !== ""} onClick={openKeep}>
+              <button type="button" className="v5-btn" disabled={busy !== ""} onClick={openKeep}
+                title={needsOriginal ? "入库前先取回原文" : undefined}>
                 <Bookmark size={14} aria-hidden="true" />
-                {busy === "keep" ? "正在锚定入库…" : "收入智库"}
+                {busy === "keep"
+                  ? needsOriginal ? "正在取回原文…" : "正在锚定入库…"
+                  : needsOriginal ? "先取回原文" : "收入智库"}
               </button>
             )}
             {conflictId && onOpenKnowledge && (

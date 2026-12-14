@@ -102,13 +102,17 @@ def _clean_domain_list(raw: Any) -> list[str]:
     return hosts
 
 
+# 拒绝反向引用、分组内含无界量词再被无界重复、过大重复上限（灾难性回溯来源）。
+_UNSAFE_REGEX_RE = re.compile(r"\\[1-9]|\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)(?:[+*]|\{\d+,\})|\{\d{3,}")
+
+
 def _clean_regex_list(raw: Any) -> list[str]:
     items = raw if isinstance(raw, list) else ([raw] if isinstance(raw, str) else [])
     out: list[str] = []
     seen: set[str] = set()
     for item in items:
         pat = str(item or "").strip()
-        if not pat or len(pat) > 160 or pat in seen:
+        if not pat or len(pat) > 160 or pat in seen or _UNSAFE_REGEX_RE.search(pat):
             continue
         try:
             re.compile(pat, re.I)

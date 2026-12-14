@@ -58,7 +58,7 @@ export function MaterialProcessing({ refreshKey, onChanged }: { refreshKey: numb
 
   return (
     <div className={`material-processing-inline${hasWork ? " is-active" : ""}`} role="region" aria-label="本地资料整理">
-      {!counts && <span className="material-processing-status">整理状态读取中…</span>}
+      {!counts && !error && <span className="material-processing-status">整理状态读取中…</span>}
       {counts && !hasWork && (
         <span className="material-processing-status is-done v5-tabular" aria-live="polite" title={breakdown}>
           <CheckCircle2 size={14} aria-hidden="true" />

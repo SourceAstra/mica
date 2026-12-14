@@ -107,7 +107,7 @@ def _iter_toml_files(base: Path | None) -> list[Path]:
     return files
 
 
-def _validate_source(domain_id: str, raw: Any, errors: list[str]) -> dict[str, Any] | None:
+def _validate_source(domain_id: str, raw: Any, errors: list[str], layer: str = "builtin") -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         errors.append(f"{domain_id}: 源条目必须是表")
         return None
@@ -123,6 +123,14 @@ def _validate_source(domain_id: str, raw: Any, errors: list[str]) -> dict[str, A
     if not url.startswith(("http://", "https://")):
         errors.append(f"{domain_id}/{sid}: url 必须是 http(s)")
         return None
+    if layer == "user":
+        from mica.knowledge.sources import public_url
+
+        try:
+            public_url(url)
+        except WorkspaceError as exc:
+            errors.append(f"{domain_id}/{sid}: {exc}")
+            return None
     if str(raw["adapter"]) not in _adapters():
         errors.append(f"{domain_id}/{sid}: 不支持的适配器 {raw['adapter']}")
         return None
@@ -166,7 +174,7 @@ def _validate_source(domain_id: str, raw: Any, errors: list[str]) -> dict[str, A
     return out
 
 
-def _parse_domain(data: Any, errors: list[str]) -> dict[str, Any] | None:
+def _parse_domain(data: Any, errors: list[str], layer: str = "builtin") -> dict[str, Any] | None:
     if not isinstance(data, dict):
         errors.append("领域条目必须是表")
         return None
@@ -210,7 +218,7 @@ def _parse_domain(data: Any, errors: list[str]) -> dict[str, Any] | None:
         domain["policy"] = dict(data["policy"])
     seen_ids: set[str] = set()
     for raw in data.get("sources") or []:
-        src = _validate_source(did, raw, errors)
+        src = _validate_source(did, raw, errors, layer)
         if src is None:
             continue
         if src["id"] in seen_ids:
@@ -340,7 +348,7 @@ def _parse_file(path: Path, errors: list[str], layer: str = "builtin") -> tuple[
     seen_in_file: set[str] = set()
     if has_domains:
         for raw in raw_domains:
-            domain = _parse_domain(raw, errors)
+            domain = _parse_domain(raw, errors, layer)
             if domain is None:
                 continue
             if domain["id"] in seen_in_file:
@@ -837,7 +845,7 @@ def match_workspace_catalog(
         user_dir=_user_catalog_dir(_db_workspace_root(db)), key_status=key_status)
 
 
-_POLICY_BASELINE_CACHE: dict[int, dict[str, dict[str, Any]]] = {}
+_POLICY_BASELINE_CACHE: dict[int, tuple[dict[str, Any], dict[str, dict[str, Any]]]] = {}  # 持有 bundle 引用防止 id 复用命中陈旧索引
 
 
 def domain_policy_baseline(domain: str | None, *, workspace_root: Any = None) -> dict[str, Any]:
@@ -850,7 +858,8 @@ def domain_policy_baseline(domain: str | None, *, workspace_root: Any = None) ->
     bundle = load_catalog_bundle(user_dir=user_dir)
     sig = id(bundle)
     with _CACHE_LOCK:
-        index = _POLICY_BASELINE_CACHE.get(sig)
+        entry = _POLICY_BASELINE_CACHE.get(sig)
+    index = entry[1] if entry is not None and entry[0] is bundle else None
     if index is None:
         index = {}
         for dom in bundle.get("domains") or ():
@@ -866,6 +875,6 @@ def domain_policy_baseline(domain: str | None, *, workspace_root: Any = None) ->
         with _CACHE_LOCK:
             if len(_POLICY_BASELINE_CACHE) > 16:
                 _POLICY_BASELINE_CACHE.clear()
-            _POLICY_BASELINE_CACHE[sig] = index
+            _POLICY_BASELINE_CACHE[sig] = (bundle, index)
     hit = index.get(norm)
     return dict(hit) if hit else {}

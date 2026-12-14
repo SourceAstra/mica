@@ -127,6 +127,9 @@ def _compress_image_bytes(raw: bytes, *, min_w: int, min_h: int, min_ratio: floa
     try:
         import fitz  # type: ignore[import-not-found]
 
+        dims = _image_size(raw)
+        if dims and (dims[0] > 16384 or dims[1] > 16384 or dims[0] * dims[1] > 32_000_000):
+            return b""  # Pixmap 解码前拦截超高分辨率图，防 OOM。
         pix = fitz.Pixmap(raw)
         w, h = pix.width, pix.height
         if w < min_w or h < min_h or not (min_ratio <= (w / float(h)) <= max_ratio):
@@ -402,8 +405,9 @@ def fetch_web_cover_for_url(workspace: Any, candidate_id: str, page_url: str) ->
                 return "", "", ""
         fetched = _https_get(
             clean_url,
-            accept="text/html,application/xhtml+xml,*/*;q=0.8",
-            timeout=5.0,
+            "text/html,application/xhtml+xml,*/*;q=0.8",
+            deadline_seconds=5.0,
+            check_dns=True,
             max_bytes=1_500_000,
         )
         if not fetched:

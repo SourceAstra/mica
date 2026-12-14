@@ -11,6 +11,13 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
+from mica.channels.commands import (
+    ChannelCommandRegistry,
+    IntentContext,
+    SlotContext,
+    handle_skill_command,
+    parse_skill_command,
+)
 from mica.channels.control import ChannelController
 from mica.channels.ingest import MOBILE_SUBMIT_SOURCE_ID, extract_urls, ingest_mobile_file, ingest_mobile_url
 from mica.channels.intent import classify_intent
@@ -39,7 +46,7 @@ VERDICT_LABELS: dict[str, str] = {
     "useful": "有用",
     "known": "已知",
     "too_shallow": "太浅",
-    "irrelevant": "已过滤",
+    "irrelevant": "没用",
 }
 
 _P01_RESTRICTED_INBOX_CATEGORIES = frozenset(
@@ -170,9 +177,11 @@ class ChannelEngine:
         self.state = app_state
         self.store = store
         self.hub = hub
-        self.control = ChannelController(app_state, store, hub)
+        self.commands = ChannelCommandRegistry()
+        self.control = ChannelController(app_state, store, hub, commands=self.commands)
         self._reading_lock = threading.Lock()
         self._reading_inflight: set[tuple[str, str, str]] = set()
+        self._register_default_intents()
 
     def _active_domains(self) -> list[str]:
         try:
@@ -390,9 +399,9 @@ class ChannelEngine:
         cfg = self.store.get_public_config(plugin.manifest)
         target = self.resolve_target_peer(plugin, peer_id)
         limit = max(1, min(10, int(cfg.get("briefing_card_limit", 5))))
-        self.send_feed_batch(plugin, target, scope="today", domain="", unrated_only=False, offset=0, limit=limit)
+        sent = self.send_feed_batch(plugin, target, scope="today", domain="", unrated_only=False, offset=0, limit=limit)
         self.store.log_delivery(plugin.manifest.id, target, "push_today", ref_id=f"limit={limit}")
-        return {"ok": True, "channel_id": plugin.manifest.id, "peer_id": target, "limit": limit, "pushed_at": _now()}
+        return {"ok": True, "channel_id": plugin.manifest.id, "peer_id": target, "limit": limit, "delivered": len(sent), "pushed_at": _now()}
 
     def send_feed_batch(
         self,
@@ -409,7 +418,7 @@ class ChannelEngine:
         """下发一页信号并返回已展示的信号簇 ID，供主动推送去重。"""
         domains = self._active_domains()
         cid = plugin.manifest.id
-        nav_only = plugin.manifest.capabilities.interactive_cards
+        nav_only = plugin.manifest.capabilities.nav_list_cards
         header_view: BriefingHeaderView | None = None
 
         if scope == "today":
@@ -815,7 +824,8 @@ class ChannelEngine:
         return "已撤销评价", view
 
     def _apply_keep(self, cluster_id: str, *, llm_enabled: bool = False) -> tuple[str, SignalCardView | None]:
-        res = self.state.briefing.keep_signal(cluster_id)
+        # IM 端没有「先下载」入口，入库时自动取件
+        res = self.state.briefing.keep_signal(cluster_id, require_original=False)
         self.state.reading_sources.link_kept_item("signal_cluster", cluster_id, res["item"])
         cand_id = res.pop("reading_candidate_id", None)
         mat_rev = res.pop("reading_material_revision", None)
@@ -1087,6 +1097,153 @@ class ChannelEngine:
             LOGGER.exception("通道 %s 消息处理异常", plugin.manifest.id)
             plugin.send_text(msg.peer_id, f"处理异常：{type(exc).__name__}", reply_to=msg.message_id)
 
+    def _register_default_intents(self) -> None:
+        self.commands.register_intent("help", self._cmd_help, pre_control=True)
+        self.commands.register_intent("inbox", self._cmd_inbox, pre_control=True)
+        self.commands.register_intent("today", self._cmd_today)
+        self.commands.register_intent("feed", self._cmd_feed)
+        self.commands.register_intent("page_next", self._cmd_page_next)
+        self.commands.register_intent("read", self._cmd_read)
+        self.commands.register_slot_intent("slot_snooze", self._slot_snooze, inbox=True)
+        self.commands.register_slot_intent("slot_url", self._slot_url)
+        self.commands.register_slot_intent("slot_feedback", self._slot_feedback)
+        self.commands.register_slot_intent("slot_restore", self._slot_restore)
+        self.commands.register_slot_intent("slot_keep", self._slot_keep)
+        self.commands.register_slot_intent("slot_read", self._slot_read)
+        self.commands.register_slot_intent("slot_ask", self._slot_ask)
+
+    def _cmd_help(self, ctx: IntentContext) -> None:
+        ctx.plugin.render_and_send_help(
+            ctx.msg.peer_id, self._build_help_view(ctx.plugin, ctx.cfg), reply_to=ctx.msg.message_id
+        )
+
+    def _cmd_inbox(self, ctx: IntentContext) -> None:
+        self.send_inbox(ctx.plugin, ctx.msg.peer_id)
+
+    def _cmd_today(self, ctx: IntentContext) -> None:
+        self.send_feed_batch(
+            ctx.plugin,
+            ctx.msg.peer_id,
+            scope="today",
+            domain=str(ctx.params.get("domain") or ""),
+            unrated_only=False,
+            offset=0,
+            limit=ctx.limit,
+        )
+
+    def _cmd_feed(self, ctx: IntentContext) -> None:
+        self.send_feed_batch(
+            ctx.plugin,
+            ctx.msg.peer_id,
+            scope="radar",
+            domain=str(ctx.params.get("domain") or ""),
+            unrated_only=bool(ctx.params.get("unrated_only")),
+            offset=0,
+            limit=ctx.limit,
+        )
+
+    def _cmd_page_next(self, ctx: IntentContext) -> None:
+        peer_state = self.store.get_peer_state(ctx.cid, ctx.msg.peer_id)
+        feed = peer_state.get("feed") or {}
+        next_offset = int(feed.get("next_offset") or 0)
+        total = int(feed.get("total") or 0)
+        if total and next_offset >= total:
+            ctx.plugin.send_text(
+                ctx.msg.peer_id,
+                "已经是最后一批了，发送「今日简报」或「信息流」重新查看。",
+                reply_to=ctx.msg.message_id,
+            )
+            return
+        self.send_feed_batch(
+            ctx.plugin,
+            ctx.msg.peer_id,
+            scope=str(feed.get("scope") or "radar"),
+            domain=str(feed.get("domain") or ""),
+            unrated_only=bool(feed.get("unrated_only")),
+            offset=next_offset,
+            limit=ctx.limit,
+        )
+
+    def _cmd_read(self, ctx: IntentContext) -> None:
+        ctx.plugin.send_text(ctx.msg.peer_id, "正在准备原文并生成 AI 精读报告…", reply_to=ctx.msg.message_id)
+        self._toggle_typing(ctx.plugin, ctx.msg.peer_id, True)
+        try:
+            self._run_reading_job(ctx.plugin, ctx.msg.peer_id, "", str(ctx.params.get("candidate_id") or ""))
+        finally:
+            self._toggle_typing(ctx.plugin, ctx.msg.peer_id, False)
+
+    def _slot_snooze(self, ctx: SlotContext) -> None:
+        if ctx.entry.get("restricted"):
+            ctx.plugin.send_text(
+                ctx.msg.peer_id,
+                "受限本地待审事项请直接在 Mica 网页工作区处理。",
+                reply_to=ctx.msg.message_id,
+            )
+            return
+        notice, _ = self._apply_snooze(str(ctx.entry.get("item_ref") or ""))
+        ctx.plugin.send_text(ctx.msg.peer_id, f"[{ctx.slot_num}] {notice}", reply_to=ctx.msg.message_id)
+
+    def _slot_url(self, ctx: SlotContext) -> None:
+        title = str(ctx.entry.get("title") or "")
+        url = str(ctx.entry.get("source_url") or "")
+        reply = f"[{ctx.slot_num}] {title}\n原文链接：{url}" if url else f"[{ctx.slot_num}] {title}\n暂无可用原文链接。"
+        ctx.plugin.send_text(ctx.msg.peer_id, reply, reply_to=ctx.msg.message_id)
+
+    def _slot_feedback(self, ctx: SlotContext) -> None:
+        cluster_id = str(ctx.entry.get("cluster_id") or "")
+        title = str(ctx.entry.get("title") or "")
+        notice, _ = self._apply_feedback(cluster_id, str(ctx.params.get("verdict") or ""))
+        ctx.plugin.send_text(ctx.msg.peer_id, f"[{ctx.slot_num}] {notice}（{title}）", reply_to=ctx.msg.message_id)
+
+    def _slot_restore(self, ctx: SlotContext) -> None:
+        cluster_id = str(ctx.entry.get("cluster_id") or "")
+        title = str(ctx.entry.get("title") or "")
+        notice, _ = self._apply_restore(cluster_id)
+        ctx.plugin.send_text(ctx.msg.peer_id, f"[{ctx.slot_num}] {notice}（{title}）", reply_to=ctx.msg.message_id)
+
+    def _slot_keep(self, ctx: SlotContext) -> None:
+        cluster_id = str(ctx.entry.get("cluster_id") or "")
+        title = str(ctx.entry.get("title") or "")
+        notice, _ = self._apply_keep(cluster_id)
+        ctx.plugin.send_text(ctx.msg.peer_id, f"[{ctx.slot_num}] {notice}（{title}）", reply_to=ctx.msg.message_id)
+
+    def _slot_read(self, ctx: SlotContext) -> None:
+        cluster_id = str(ctx.entry.get("cluster_id") or "")
+        candidate_id = str(ctx.entry.get("candidate_id") or "")
+        title = str(ctx.entry.get("title") or "")
+        ctx.plugin.send_text(
+            ctx.msg.peer_id,
+            f"正在为 [{ctx.slot_num}]《{title}》生成 AI 精读报告…",
+            reply_to=ctx.msg.message_id,
+        )
+        self._toggle_typing(ctx.plugin, ctx.msg.peer_id, True)
+        try:
+            self._run_reading_job(ctx.plugin, ctx.msg.peer_id, cluster_id, candidate_id, slot=ctx.slot_num)
+        finally:
+            self._toggle_typing(ctx.plugin, ctx.msg.peer_id, False)
+
+    def _slot_ask(self, ctx: SlotContext) -> None:
+        if not ctx.llm_on:
+            ctx.plugin.send_text(ctx.msg.peer_id, _LLM_DISABLED_ASK_TIP, reply_to=ctx.msg.message_id)
+            return
+        cluster_id = str(ctx.entry.get("cluster_id") or "")
+        title = str(ctx.entry.get("title") or "")
+        self._toggle_typing(ctx.plugin, ctx.msg.peer_id, True)
+        try:
+            self._ask_single_target(
+                ctx.plugin,
+                ctx.msg.peer_id,
+                target_type=str(ctx.entry.get("target_type") or "signal_cluster"),
+                target_id=str(ctx.entry.get("target_id") or cluster_id),
+                visibility=str(ctx.entry.get("visibility") or "public_source"),
+                title=title,
+                root_id=ctx.msg.message_id,
+                question=str(ctx.params.get("question") or ""),
+                reply_to=ctx.msg.message_id,
+            )
+        finally:
+            self._toggle_typing(ctx.plugin, ctx.msg.peer_id, False)
+
     def _run_control(self, plugin: ChannelPlugin, msg: InboundMessage, cmd: tuple[str, dict[str, Any]]) -> None:
         reply = self.control.execute(cmd[0], cmd[1], current_channel_id=plugin.manifest.id, peer_id=msg.peer_id)
         self._send_text_split(plugin, msg.peer_id, reply, reply_to=msg.message_id)
@@ -1138,68 +1295,30 @@ class ChannelEngine:
                 self._toggle_typing(plugin, msg.peer_id, False)
             return
 
-        if intent == "help":
-            plugin.render_and_send_help(msg.peer_id, self._build_help_view(plugin, cfg), reply_to=msg.message_id)
+        # 3.5 /skill 声明式技能查询命令（0-Token）
+        skill_cmd = parse_skill_command(msg.text)
+        if skill_cmd is not None:
+            reply = handle_skill_command(self.state, skill_cmd)
+            self._send_text_split(plugin, msg.peer_id, reply, reply_to=msg.message_id)
             return
 
-        if intent == "inbox":
-            self.send_inbox(plugin, msg.peer_id)
+        intent_ctx = IntentContext(
+            plugin=plugin,
+            msg=msg,
+            cfg=cfg,
+            cid=cid,
+            limit=limit,
+            llm_on=llm_on,
+            params=params,
+        )
+        if self.commands.dispatch_pre_control_intent(intent, intent_ctx):
             return
 
         if fast_cmd is not None:
             self._run_control(plugin, msg, fast_cmd)
             return
 
-        if intent == "today":
-            self.send_feed_batch(
-                plugin,
-                msg.peer_id,
-                scope="today",
-                domain=str(params.get("domain") or ""),
-                unrated_only=False,
-                offset=0,
-                limit=limit,
-            )
-            return
-
-        if intent == "feed":
-            self.send_feed_batch(
-                plugin,
-                msg.peer_id,
-                scope="radar",
-                domain=str(params.get("domain") or ""),
-                unrated_only=bool(params.get("unrated_only")),
-                offset=0,
-                limit=limit,
-            )
-            return
-
-        if intent == "page_next":
-            peer_state = self.store.get_peer_state(cid, msg.peer_id)
-            feed = peer_state.get("feed") or {}
-            next_offset = int(feed.get("next_offset") or 0)
-            total = int(feed.get("total") or 0)
-            if total and next_offset >= total:
-                plugin.send_text(msg.peer_id, "已经是最后一批了，发送「今日简报」或「信息流」重新查看。", reply_to=msg.message_id)
-                return
-            self.send_feed_batch(
-                plugin,
-                msg.peer_id,
-                scope=str(feed.get("scope") or "radar"),
-                domain=str(feed.get("domain") or ""),
-                unrated_only=bool(feed.get("unrated_only")),
-                offset=next_offset,
-                limit=limit,
-            )
-            return
-
-        if intent == "read":
-            plugin.send_text(msg.peer_id, "正在准备原文并生成 AI 精读报告…", reply_to=msg.message_id)
-            self._toggle_typing(plugin, msg.peer_id, True)
-            try:
-                self._run_reading_job(plugin, msg.peer_id, "", str(params.get("candidate_id") or ""))
-            finally:
-                self._toggle_typing(plugin, msg.peer_id, False)
+        if self.commands.dispatch_intent(intent, intent_ctx):
             return
 
         # 编号槽位操作（适用于微信等纯文本端，亦兼容飞书）
@@ -1214,64 +1333,25 @@ class ChannelEngine:
                 )
                 return
 
+            slot_ctx = SlotContext(
+                plugin=plugin,
+                msg=msg,
+                cid=cid,
+                llm_on=llm_on,
+                slot_num=slot_num,
+                entry=entry,
+                params=params,
+            )
             if entry.get("kind") == "inbox":
-                if intent == "slot_snooze":
-                    if entry.get("restricted"):
-                        plugin.send_text(msg.peer_id, "受限本地待审事项请直接在 Mica 网页工作区处理。", reply_to=msg.message_id)
-                        return
-                    notice, _ = self._apply_snooze(str(entry.get("item_ref") or ""))
-                    plugin.send_text(msg.peer_id, f"[{slot_num}] {notice}", reply_to=msg.message_id)
-                else:
-                    plugin.send_text(msg.peer_id, f"[{slot_num}] 为待审收件箱条目，支持指令：「{slot_num} 延后」。", reply_to=msg.message_id)
-                return
-
-            cluster_id = str(entry.get("cluster_id") or "")
-            candidate_id = str(entry.get("candidate_id") or "")
-            title = str(entry.get("title") or "")
-            if intent == "slot_url":
-                url = str(entry.get("source_url") or "")
-                reply = f"[{slot_num}] {title}\n原文链接：{url}" if url else f"[{slot_num}] {title}\n暂无可用原文链接。"
-                plugin.send_text(msg.peer_id, reply, reply_to=msg.message_id)
-                return
-            if intent == "slot_feedback":
-                notice, _ = self._apply_feedback(cluster_id, str(params.get("verdict") or ""))
-                plugin.send_text(msg.peer_id, f"[{slot_num}] {notice}（{title}）", reply_to=msg.message_id)
-                return
-            if intent == "slot_restore":
-                notice, _ = self._apply_restore(cluster_id)
-                plugin.send_text(msg.peer_id, f"[{slot_num}] {notice}（{title}）", reply_to=msg.message_id)
-                return
-            if intent == "slot_keep":
-                notice, _ = self._apply_keep(cluster_id)
-                plugin.send_text(msg.peer_id, f"[{slot_num}] {notice}（{title}）", reply_to=msg.message_id)
-                return
-            if intent == "slot_read":
-                plugin.send_text(msg.peer_id, f"正在为 [{slot_num}]《{title}》生成 AI 精读报告…", reply_to=msg.message_id)
-                self._toggle_typing(plugin, msg.peer_id, True)
-                try:
-                    self._run_reading_job(plugin, msg.peer_id, cluster_id, candidate_id, slot=slot_num)
-                finally:
-                    self._toggle_typing(plugin, msg.peer_id, False)
-                return
-            if intent == "slot_ask":
-                if not llm_on:
-                    plugin.send_text(msg.peer_id, _LLM_DISABLED_ASK_TIP, reply_to=msg.message_id)
-                    return
-                self._toggle_typing(plugin, msg.peer_id, True)
-                try:
-                    self._ask_single_target(
-                        plugin,
+                if not self.commands.dispatch_inbox_slot(intent, slot_ctx):
+                    plugin.send_text(
                         msg.peer_id,
-                        target_type=str(entry.get("target_type") or "signal_cluster"),
-                        target_id=str(entry.get("target_id") or cluster_id),
-                        visibility=str(entry.get("visibility") or "public_source"),
-                        title=title,
-                        root_id=msg.message_id,
-                        question=str(params.get("question") or ""),
+                        f"[{slot_num}] 为待审收件箱条目，支持指令：「{slot_num} 延后」。",
                         reply_to=msg.message_id,
                     )
-                finally:
-                    self._toggle_typing(plugin, msg.peer_id, False)
+                return
+
+            if self.commands.dispatch_slot_intent(intent, slot_ctx):
                 return
 
         # 未开启内置大模型时：纯文本不进收件箱，直接做 0-Token 本地公开库检索（严守 P01，不查私有资料）

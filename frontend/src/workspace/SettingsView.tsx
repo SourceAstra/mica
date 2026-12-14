@@ -76,14 +76,9 @@ const autonomyOptions = [
   { id: "manual_strict", title: "严格手动", description: "由你确认配置变更。" },
 ] as const;
 
-const mcpTools = [
-  { id: "search_knowledge", label: "检索知识", field: "query", input: "检索词" },
-  { id: "get_knowledge", label: "读取知识", field: "id", input: "知识条目 ID" },
-  { id: "get_evidence", label: "读取证据", field: "evidence_id", input: "证据 ID" },
-  { id: "list_changes", label: "列出变化", field: null, input: "" },
-  { id: "get_domain_brief", label: "读取领域摘要", field: "domain", input: "领域名称" },
-  { id: "verify_statement", label: "核对陈述", field: "statement", input: "待核对的陈述" },
-] as const;
+type McpTool = { name: string; description: string; inputSchema: { required?: string[] } };
+
+const EMPTY_WX_CFG = { app_id: "", author: "", default_thumb_media_id: "" };
 
 
 function TimezoneSettings({ onChanged }: { onChanged: () => void }) {
@@ -223,9 +218,18 @@ export function SettingsView({
   >([]);
 
   // MCP
+  const [mcpTools, setMcpTools] = useState<McpTool[]>([]);
   const [mcpQuery, setMcpQuery] = useState("verify_statement");
-  const [mcpArg, setMcpArg] = useState("");
+  const [mcpArgs, setMcpArgs] = useState<Record<string, string>>({});
   const [mcpResult, setMcpResult] = useState("");
+  useEffect(() => {
+    if (tab !== "mcp") return;
+    const controller = new AbortController();
+    void api<{ tools: McpTool[] }>("/mcp/tools", { signal: controller.signal })
+      .then((data) => { if (!controller.signal.aborted) setMcpTools(data.tools); })
+      .catch((e) => { if (!controller.signal.aborted) setError(message(e)); });
+    return () => controller.abort();
+  }, [tab]);
   const [textScalePct, setTextScalePct] = useState<number>(() => loadTextScalePct());
   const updateTextScale = (pct: number) => {
     setTextScalePct(applyTextScalePct(pct));
@@ -282,7 +286,8 @@ export function SettingsView({
   };
   const [studioBusy, setStudioBusy] = useState(false);
   const [backupBusy, setBackupBusy] = useState(false);
-  const [wxCfg, setWxCfg] = useState<{ app_id: string; author: string; default_thumb_media_id: string; secret_configured?: boolean } | null>(null);
+  const [storageBusy, setStorageBusy] = useState(false);
+  const [wxCfg, setWxCfg] = useState<(typeof EMPTY_WX_CFG & { secret_configured?: boolean }) | null>(null);
   const [wxSecretInput, setWxSecretInput] = useState("");
   const loadAll = () => {
     setError("");
@@ -326,10 +331,11 @@ export function SettingsView({
     setNotice("");
     onTabChange(section, subtab, app);
   };
-  const mcpTool = mcpTools.find((tool) => tool.id === mcpQuery) ?? mcpTools[0];
+  const mcpTool = mcpTools.find((tool) => tool.name === mcpQuery) ?? mcpTools[0];
   const runMcp = async (event: FormEvent) => {
     event.preventDefault();
-    if (mcpTool.field && !mcpArg.trim()) return;
+    const args = Object.fromEntries((mcpTool?.inputSchema.required ?? []).map((name) => [name, (mcpArgs[name] ?? "").trim()]));
+    if (!mcpTool || Object.values(args).some((value) => !value)) return;
     setBusy(true);
     setError("");
     setMcpResult("");
@@ -338,7 +344,7 @@ export function SettingsView({
         method: "POST",
         body: JSON.stringify({
           jsonrpc: "2.0", id: 1, method: "tools/call",
-          params: { name: mcpTool.id, arguments: mcpTool.field ? { [mcpTool.field]: mcpArg.trim() } : { since_cursor: 0 } },
+          params: { name: mcpTool.name, arguments: args },
         }),
       });
       setMcpResult(JSON.stringify(response, null, 2));
@@ -636,7 +642,7 @@ export function SettingsView({
             <div className="workspace-two">
               <label>
                 公众号 AppID
-                <input value={wxCfg?.app_id ?? ""} onChange={(e) => setWxCfg((c) => (c ? { ...c, app_id: e.target.value } : c))} placeholder="wx..." />
+                <input value={wxCfg?.app_id ?? ""} onChange={(e) => setWxCfg((c) => ({ ...EMPTY_WX_CFG, ...c, app_id: e.target.value }))} placeholder="wx..." />
               </label>
               <label>
                 AppSecret {wxCfg?.secret_configured ? "（已配置，留空不改）" : ""}
@@ -646,11 +652,11 @@ export function SettingsView({
             <div className="workspace-two">
               <label>
                 作者署名
-                <input value={wxCfg?.author ?? ""} onChange={(e) => setWxCfg((c) => (c ? { ...c, author: e.target.value } : c))} />
+                <input value={wxCfg?.author ?? ""} onChange={(e) => setWxCfg((c) => ({ ...EMPTY_WX_CFG, ...c, author: e.target.value }))} />
               </label>
               <label>
                 默认封面 thumb_media_id（可选）
-                <input value={wxCfg?.default_thumb_media_id ?? ""} onChange={(e) => setWxCfg((c) => (c ? { ...c, default_thumb_media_id: e.target.value } : c))} />
+                <input value={wxCfg?.default_thumb_media_id ?? ""} onChange={(e) => setWxCfg((c) => ({ ...EMPTY_WX_CFG, ...c, default_thumb_media_id: e.target.value }))} />
               </label>
             </div>
             <div className="workspace-actions">
@@ -920,13 +926,14 @@ export function SettingsView({
             <form className="settings-panel workspace-form" onSubmit={runMcp}>
               <h2>调用只读工具</h2>
               <label>工具
-                <select value={mcpQuery} onChange={(e) => { setMcpQuery(e.target.value); setMcpArg(""); setMcpResult(""); }}>
-                  {mcpTools.map((tool) => <option key={tool.id} value={tool.id}>{tool.label} · {tool.id}</option>)}
+                <select value={mcpQuery} onChange={(e) => { setMcpQuery(e.target.value); setMcpArgs({}); setMcpResult(""); }}>
+                  {mcpTools.map((tool) => <option key={tool.name} value={tool.name}>{tool.name}</option>)}
                 </select>
+                <small>{mcpTool?.description}</small>
               </label>
-              {mcpTool.field && <label>{mcpTool.input}
-                <input required value={mcpArg} onChange={(e) => setMcpArg(e.target.value)} />
-              </label>}
+              {mcpTool?.inputSchema.required?.map((name) => <label key={name}>{name}
+                <input required value={mcpArgs[name] ?? ""} onChange={(e) => setMcpArgs({ ...mcpArgs, [name]: e.target.value })} />
+              </label>)}
               <button className="workspace-primary" disabled={busy}>{busy ? "调用中…" : "调用工具"}</button>
             </form>
           </div>
@@ -966,12 +973,21 @@ export function SettingsView({
               <div className="workspace-actions" style={{ marginBottom: 0 }}>
                 <button
                   className="workspace-btn"
+                  disabled={storageBusy}
                   onClick={async () => {
-                    const plan = await api<NonNullable<typeof gcPlan>>(
-                      "/storage/gc/preview",
-                      { method: "POST", body: JSON.stringify({}) },
-                    );
-                    setGcPlan(plan);
+                    setStorageBusy(true);
+                    setError("");
+                    try {
+                      const plan = await api<NonNullable<typeof gcPlan>>(
+                        "/storage/gc/preview",
+                        { method: "POST", body: JSON.stringify({}) },
+                      );
+                      setGcPlan(plan);
+                    } catch (err) {
+                      setError(message(err));
+                    } finally {
+                      setStorageBusy(false);
+                    }
                   }}
                 >
                   预览安全 GC（只读 Dry-Run）
@@ -1048,16 +1064,25 @@ export function SettingsView({
                   </span>
                   <button
                     className="workspace-btn"
+                    disabled={storageBusy}
                     onClick={async () => {
-                      const r = await api<{ verified: { files: number } }>(
-                        "/storage/backups/verify",
-                        {
-                          method: "POST",
-                          body: JSON.stringify({ filename: b.name }),
-                          timeoutMs: 600000,
-                        },
-                      );
-                      setNotice(`备份校验通过：共 ${r.verified.files} 个文件完整无损。`);
+                      setStorageBusy(true);
+                      setError("");
+                      try {
+                        const r = await api<{ verified: { files: number } }>(
+                          "/storage/backups/verify",
+                          {
+                            method: "POST",
+                            body: JSON.stringify({ filename: b.name }),
+                            timeoutMs: 600000,
+                          },
+                        );
+                        setNotice(`备份校验通过：共 ${r.verified.files} 个文件完整无损。`);
+                      } catch (err) {
+                        setError(message(err));
+                      } finally {
+                        setStorageBusy(false);
+                      }
                     }}
                   >
                     校验完整性

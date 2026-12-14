@@ -690,11 +690,11 @@ export function TechnicalReadingWorkbench({
           editor={editor}
           onReportChange={(external_report, revision, reading_claim, title) => {
             editedExternalRevision.current = revision;
+            // updater 须保持纯函数（StrictMode 会重复调用），通知父级放在外面。
+            if (ws.external_revision === revision && title && title !== ws.title) onSummaryChangedRef.current?.("", title);
             setWs((current) => {
               if (!current || current.external_revision !== revision) return current;
-              const nextTitle = title || current.title;
-              if (nextTitle !== current.title) onSummaryChangedRef.current?.("", nextTitle);
-              return { ...current, external_report, reading_claim, title: nextTitle };
+              return { ...current, external_report, reading_claim, title: title || current.title };
             });
             onClaimChanged?.(reading_claim ?? null);
             setSavedNotes((current) => ({ ...current, gemini: false }));

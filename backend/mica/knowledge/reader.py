@@ -8,8 +8,12 @@ from __future__ import annotations
 
 from typing import Any, Callable, Iterator
 
-from mica.knowledge.reader_prompts import prompts_for, render_prompt, render_system_prompt
-from mica.knowledge.reader_prompts_builtin import TASTE_PROFILE_LABELS
+from mica.knowledge.reader_prompts import (
+    TASTE_PROFILE_LABELS,
+    prompts_for,
+    render_prompt,
+    render_system_prompt,
+)
 from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.settings import SettingsStore
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _now
@@ -67,7 +71,7 @@ class DocumentReaderService:
             )
         return {"cleared": True}
 
-    def _load_context(self, target_type: str, target_id: str) -> dict[str, Any]:
+    def _load_context(self, target_type: str, target_id: str, query: str = "") -> dict[str, Any]:
         from mica.knowledge.reading_sources import ReadingSources
 
         rs = ReadingSources(self.workspace)
@@ -96,28 +100,49 @@ class DocumentReaderService:
                 "body_text": body[:28000],
                 "doc_kind": doc_kind,
             }
+        def focused_text(doc_key: str, text: str, budget: int) -> str:
+            if not query.strip() or len(text) <= budget:
+                return text[:budget]
+            from mica.search.pipeline import get_search_runtime
+            from mica.search.port import RetrievalFilter
+            rt = get_search_runtime(self.workspace)
+            rt.coordinator.ensure_indexed(sync_relations=False)
+            result = rt.pipeline.search_chunks(
+                query, RetrievalFilter(doc_keys=(doc_key,), scope="all"), limit=3, max_excerpt_chars=2200,
+            )
+            excerpts = list(dict.fromkeys(h.excerpt for h in result.hits if h.doc_key == doc_key and h.excerpt))
+            if not excerpts:
+                return text[:budget]
+            tail = "\n\n原文相关段落\n" + "\n\n".join(excerpts)
+            return text[:max(0, budget - len(tail))] + tail[:budget]
+
         if target_type == "item":
             doc = self.workspace.get_item(target_id)
             item = doc["item"]
+            if item.get("withdrawn") or item.get("status") == "withdrawn":
+                raise WorkspaceError("资料已撤回授权", 409)
             text = (doc.get("text") or "").strip()
             return {
                 "title": item.get("title") or target_id,
                 "domain": item.get("domain") or "",
                 "visibility": item.get("visibility", "local_only"),
                 "conditions": "",
-                "body_text": text[:24000] if text else (item.get("summary") or item.get("excerpt") or ""),
+                "body_text": focused_text(f"item:{target_id}", text, 24000) if text else (item.get("summary") or item.get("excerpt") or ""),
                 "doc_kind": doc_kind,
             }
         detail = self.knowledge.get(target_id)
         entry = detail["entry"]
-        parts = [detail.get("markdown") or ""]
+        if entry.get("evidence_status") == "unavailable" or entry.get("status") == "retracted":
+            raise WorkspaceError("知识页已撤回或证据失效", 409)
         source_id = entry.get("source_item_id")
+        parts = [focused_text(f"page:{target_id}", detail.get("markdown") or "", 12500 if source_id else 25000)]
         if source_id:
             try:
                 src = self.workspace.get_item(source_id)
                 raw_text = (src.get("text") or "").strip()
-                if raw_text:
-                    parts.append(f"\n--- 绑定原始资料全文节选 ---\n{raw_text[:20000]}")
+                if raw_text and src["item"].get("status") != "withdrawn":
+                    budget = min(20000, 24950 - len(parts[0]))
+                    parts.append("\n--- 绑定原始资料全文节选 ---\n" + focused_text(f"item:{source_id}", raw_text, budget))
             except WorkspaceError:
                 pass
         return {
@@ -174,7 +199,7 @@ class DocumentReaderService:
         if not prompt_text:
             raise WorkspaceError("请输入你想向 AI 追问的文档问题", 422)
 
-        ctx = self._load_context(target_type, target_id)
+        ctx = self._load_context(target_type, target_id, message)
         has_local_only = ctx["visibility"] != "public_source"
         prof = (active_profile or {}).get("profile") or {}
         role_hint = str(prof.get("role") or "资深技术研发工程师").strip()

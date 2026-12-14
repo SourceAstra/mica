@@ -1129,6 +1129,8 @@ build_native() {
         --specpath "$work_dir" \
         --paths "$BACKEND_DIR" \
         --add-data "${FRONTEND_DIST}${sep}frontend/build" \
+        --add-data "${BACKEND_DIR}/mica/packs/catalog.d${sep}mica/packs/catalog.d" \
+        --add-data "${BACKEND_DIR}/mica/skills/builtin${sep}mica/skills/builtin" \
         --collect-data tzdata \
         --hidden-import uvicorn.logging \
         --hidden-import uvicorn.loops.auto \

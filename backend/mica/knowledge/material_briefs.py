@@ -139,7 +139,7 @@ class MaterialBriefStore:
         self.workspace = workspace
 
     def localize(self, item_id: str, *, revision_id: str, settings: Any) -> dict[str, Any]:
-        from .workspace import WorkspaceError, _json, _now
+        from mica.core.primitives import WorkspaceError, json_dumps as _json, now_iso as _now
         from .source_recommendations import parse_json_block
 
         config = settings.get_output_language()
@@ -198,7 +198,7 @@ class MaterialBriefStore:
         return {"pending": 0, "ready": 0, "no_text": 0, "failed": 0, **dict(rows)}
 
     def process_pending(self, *, retry_failed: bool = False) -> dict[str, Any]:
-        from .workspace import WorkspaceError
+        from mica.core.primitives import WorkspaceError
 
         batch_size = get_worker_settings(self.workspace)["value"]["material_batch_size"]
         with self.workspace.connection() as db:

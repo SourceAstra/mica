@@ -21,14 +21,6 @@ SCHEMA = (
     )""",
     "CREATE INDEX IF NOT EXISTS library_curation_batch ON library_curation(batch_id)",
     "CREATE INDEX IF NOT EXISTS library_curation_canonical ON library_curation(canonical_item_id)",
-    """CREATE TABLE IF NOT EXISTS item_topics (
-        item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
-        topic TEXT NOT NULL,
-        is_primary INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY (item_id, topic)
-    )""",
-    "CREATE INDEX IF NOT EXISTS item_topics_topic ON item_topics(topic, item_id)",
 )
 JOIN = " LEFT JOIN library_curation c ON c.item_id=i.id AND c.revision_id=i.revision_id "
 COLUMNS = "c.disposition AS catalog_disposition,c.reason AS catalog_reason,c.canonical_item_id AS catalog_canonical,c.batch_id AS catalog_batch,c.evidence AS catalog_evidence,c.curated_at AS catalog_at"

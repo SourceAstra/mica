@@ -159,6 +159,8 @@ export function WorkspaceEntry({
   children: (entry: WorkspaceEntryState) => ReactNode;
 }) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  // 首屏状态都没读到时不能落到新手引导表单：老用户会误以为数据丢了
+  const [bootFailed, setBootFailed] = useState(false);
   const WELCOME_STAGE_VERSION = "v0.2-crystal";
   const WELCOME_VER_KEY = "mica_welcome_stage_ver";
   const [helpOpen, setHelpOpen] = useState(() => window.location.hash.startsWith("#help"));
@@ -335,8 +337,10 @@ export function WorkspaceEntry({
       setCollectionTime(onb.collection_schedule?.time || "01:30");
       setCollectionTimezone(onb.collection_schedule?.timezone || "");
       adopt(onb);
+      setBootFailed(false);
     } catch (e) {
       setError(message(e));
+      setBootFailed(true);
     } finally {
       setBusy(false);
     }
@@ -683,6 +687,24 @@ export function WorkspaceEntry({
   }
 
   if (helpOpen && !snapshot?.active) return <HelpView standalone />;
+
+  if (!snapshot && bootFailed) {
+    return (
+      <div className="mica-onboarding">
+        <main className="onb-main">
+          <section className="onb-card" style={{ maxWidth: 560, margin: "12vh auto 0" }}>
+            <div className="onb-error" role="alert">
+              <strong>连接不上本地服务</strong>
+              <p>{error}。你的数据仍在本地，服务恢复后重新连接即可。</p>
+              <button type="button" disabled={busy} onClick={() => void load()}>
+                重新连接
+              </button>
+            </div>
+          </section>
+        </main>
+      </div>
+    );
+  }
 
   if (snapshot?.active && !editing && !upgradeWelcomeSeen && !helpOpen) {
     return <OnboardingWelcome mode="upgrade" onStart={markWelcomeStageSeen} />;

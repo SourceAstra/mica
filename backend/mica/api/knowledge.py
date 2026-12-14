@@ -387,7 +387,7 @@ async def unified_library_endpoint(request: Request) -> JSONResponse:
 
 async def related_documents_endpoint(request: Request) -> JSONResponse:
     q = request.query_params
-    lim = min(50, max(1, int(q.get("limit", "24")))) if q.get("limit", "24").isdigit() else 24
+    lim = min(10, max(1, int(q.get("limit", "8")))) if q.get("limit", "8").isdigit() else 8
     docs = await run_in_threadpool(
         related_documents,
         request.app.state.workspace,

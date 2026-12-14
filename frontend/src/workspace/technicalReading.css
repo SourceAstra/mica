@@ -1368,14 +1368,14 @@
 }
 
 /* === 阅读工作台正文资讯级字号基准 === */
-.tr-workbench .workspace-markdown,
-.tr-workbench .tr-source-prose,
-.tr-workbench .tr-ai-scroll .workspace-markdown {
+.tr-shell .workspace-markdown,
+.tr-shell .tr-source-scroll,
+.tr-shell .tr-ai-scroll .workspace-markdown {
   font-size: 15.5px;
   line-height: 1.78;
 }
-.tr-workbench .workspace-markdown p,
-.tr-workbench .workspace-markdown li {
+.tr-shell .workspace-markdown p,
+.tr-shell .workspace-markdown li {
   font-size: 15.5px;
   line-height: 1.78;
 }

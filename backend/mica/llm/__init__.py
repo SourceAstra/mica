@@ -1,0 +1,81 @@
+"""L1 LLM 运行时公共底座（结构化输出 / Token 估算与装箱 / 多模型池路由 / 推理思考三层插槽）。"""
+
+from mica.knowledge.model_reasoning import (
+    Control,
+    ReasoningError,
+    WIRE_TRANSLATORS,
+    clear_custom_reasoning_rules,
+    register_reasoning_host,
+    register_reasoning_rule,
+    register_wire_translator,
+    request_fields,
+    unregister_reasoning_host,
+)
+from .runtime import (
+    PACKER_REGISTRY,
+    estimate_payload_tokens,
+    estimate_text_tokens,
+    input_budget_for,
+    pack_units,
+    register_packer,
+    set_token_estimator,
+)
+from .providers import (
+    LLMProviderSpec,
+    clear_custom_providers,
+    list_provider_presets,
+    parse_provider_config_file,
+    register_provider_spec,
+    sync_provider_directory,
+    unregister_custom_provider,
+)
+from .runtime import (
+    POOL_STRATEGY_REGISTRY,
+    PoolRouteContext,
+    list_pool_strategies,
+    register_pool_strategy,
+    route_pool_candidates,
+)
+from .runtime import (
+    invoke_json,
+    parse_json_block,
+    parse_model_object,
+    repair_json_text,
+    set_json_parser,
+)
+
+__all__ = [
+    "Control",
+    "unregister_custom_provider",
+    "sync_provider_directory",
+    "register_provider_spec",
+    "parse_provider_config_file",
+    "list_provider_presets",
+    "clear_custom_providers",
+    "LLMProviderSpec",
+    "PACKER_REGISTRY",
+    "POOL_STRATEGY_REGISTRY",
+    "PoolRouteContext",
+    "ReasoningError",
+    "WIRE_TRANSLATORS",
+    "clear_custom_reasoning_rules",
+    "estimate_payload_tokens",
+    "estimate_text_tokens",
+    "input_budget_for",
+    "invoke_json",
+    "list_pool_strategies",
+    "pack_units",
+    "parse_json_block",
+    "parse_model_object",
+    "register_packer",
+    "register_pool_strategy",
+    "register_reasoning_host",
+    "register_reasoning_rule",
+    "register_wire_translator",
+    "repair_json_text",
+    "request_fields",
+    "route_pool_candidates",
+    "set_json_parser",
+    "set_token_estimator",
+    "unregister_reasoning_host",
+]

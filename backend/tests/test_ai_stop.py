@@ -60,6 +60,14 @@ def _make_stub_server(mode: str = "chat") -> tuple[ThreadingHTTPServer, dict[str
         def do_POST(self) -> None:
             length = int(self.headers.get("content-length", "0"))
             self.rfile.read(length)
+            if self.path.rstrip("/").endswith("/api/show"):
+                body = json.dumps({"capabilities": ["completion"]}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             state["requests"] += 1
             if mode == "chat":
                 hold = state["hold"]

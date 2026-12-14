@@ -1,0 +1,63 @@
+"""脉格（Mica）插件化检索与强关联微内核。"""
+
+from mica.search.manager import (
+    DEFAULT_PLUGIN_CONFIG,
+    PluginConfigError,
+    SearchPluginManager,
+    get_plugin_manager,
+)
+from mica.search.pipeline import (
+    IndexCoordinator,
+    RetrievalPipeline,
+    SearchRuntime,
+    get_search_runtime,
+    reset_search_runtime,
+)
+from mica.search.port import (
+    ChunkHit,
+    ChunkSpec,
+    DEFAULT_REGISTRY,
+    DocumentProcessor,
+    IndexDocument,
+    LexicalIndexPlugin,
+    ParsedQuery,
+    PluginCapabilities,
+    RankerPlugin,
+    RelatedWork,
+    RelationEnginePlugin,
+    RetrievalFilter,
+    RetrievalResult,
+    ScoredCandidate,
+    SearchPluginRegistry,
+    VectorIndexPlugin,
+    WeightedConcept,
+)
+
+__all__ = [
+    "ChunkHit",
+    "ChunkSpec",
+    "DEFAULT_PLUGIN_CONFIG",
+    "DEFAULT_REGISTRY",
+    "DocumentProcessor",
+    "IndexCoordinator",
+    "IndexDocument",
+    "LexicalIndexPlugin",
+    "ParsedQuery",
+    "PluginCapabilities",
+    "PluginConfigError",
+    "RankerPlugin",
+    "RelatedWork",
+    "RelationEnginePlugin",
+    "RetrievalFilter",
+    "RetrievalPipeline",
+    "RetrievalResult",
+    "ScoredCandidate",
+    "SearchPluginManager",
+    "SearchPluginRegistry",
+    "SearchRuntime",
+    "VectorIndexPlugin",
+    "WeightedConcept",
+    "get_plugin_manager",
+    "get_search_runtime",
+    "reset_search_runtime",
+]

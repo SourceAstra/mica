@@ -39,8 +39,8 @@ export function DiscoveryPaperActions({ paper, title, suggestedTopic, disabled, 
     }
   };
 
+  // 入库不再顺带下载：未下载时提示先点「下载原件」，入库本身不等待网络
   const keep = async (topics: string[]) => {
-    if (!downloaded) await downloadPdf();
     const result = await api<DiscoveryPaper>(`${path}/keep`, {
       method: "POST",
       body: JSON.stringify({ topics }),
@@ -68,7 +68,12 @@ export function DiscoveryPaperActions({ paper, title, suggestedTopic, disabled, 
           type="button"
           className="v5-btn"
           disabled={disabled || busy}
-          onClick={() => setPickingTopics(true)}
+          title={downloaded ? undefined : "入库前请先下载原件"}
+          onClick={() =>
+            downloaded
+              ? setPickingTopics(true)
+              : setError("入库前请先下载原件：点「下载原件」，下载完成后即可存入智库。")
+          }
         >
           <Bookmark size={14} aria-hidden="true" /> 存入智库
         </button>

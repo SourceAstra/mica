@@ -11,7 +11,7 @@ from mica.api.workspace import WORKSPACE_API, _docx_text, _object_body, _pdf_tex
 from mica.channels.ingest import _upsert_feed_candidate, normalize_url
 from mica.knowledge.workspace import WorkspaceError
 
-_CHANNEL_SOURCES = {"feishu": "来自飞书投喂", "weixin": "来自微信投喂"}
+_CHANNEL_SOURCES = {"feishu": "来自飞书投喂", "weixin": "来自微信投喂", "wecom": "来自企业微信投喂", "dingtalk": "来自钉钉投喂"}
 _MEDIA_EXT = {
     "application/pdf": ".pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
@@ -61,17 +61,11 @@ async def _extract_full_text_from_original(raw_bytes: bytes, media_type: str, fa
             extracted = (await run_in_threadpool(_docx_text, raw_bytes)).strip()
             return extracted or fallback
         if media_type == "text/html":
-            from mica.knowledge.source_excerpt import _ArticleText
+            from mica.knowledge.source_excerpt import extract_article_markdown
 
-            def _html_full() -> str:
-                parser = _ArticleText()
-                parser.feed(raw_bytes.decode("utf-8", errors="ignore"))
-                parser.close()
-                parts = max(parser.content, key=lambda v: len("".join(v)), default=[]) or parser.article or parser.main or parser.body
-                lines = [ln for seg in "".join(parts).splitlines() if (ln := " ".join(seg.split()))]
-                return "\n\n".join(lines).strip()
-
-            extracted = await run_in_threadpool(_html_full)
+            extracted = await run_in_threadpool(
+                extract_article_markdown, raw_bytes.decode("utf-8", errors="ignore")
+            )
             return extracted if len(extracted) > len(fallback) else (extracted or fallback)
         if media_type in ("text/markdown", "text/plain", "text/x-rst", "text/asciidoc"):
             extracted = raw_bytes.decode("utf-8", errors="ignore").strip()
@@ -143,12 +137,7 @@ async def mobile_clip_accept(request: Request) -> JSONResponse:
             excerpt = preview_content or full_text[:1200] or note or f"{origin}（待打开伴读取回原文）"
             cand_id, _ = _upsert_feed_candidate(ws, url=url, title=title, excerpt=excerpt, note=note if (preview_content or full_text) else "")
             if is_pdf and orig_hash:
-                with ws.connection(write=True) as db:
-                    db.execute(
-                        """INSERT INTO paper_downloads(candidate_id, source_hash) VALUES(?,?)
-                           ON CONFLICT(candidate_id) DO UPDATE SET source_hash=excluded.source_hash""",
-                        (cand_id, orig_hash),
-                    )
+                ws.record_paper_download(cand_id, orig_hash)
             rs = getattr(request.app.state, "reading_sources", None)
             if rs is not None and (full_text or orig_hash):
                 rs.capture(rs.candidate(cand_id), full_text, original_hash=orig_hash, force=True)
@@ -171,7 +160,9 @@ async def mobile_clip_accept(request: Request) -> JSONResponse:
 
         return JSONResponse(await run_in_threadpool(_run))
     except Exception:
-        await run_in_threadpool(store.update_mobile_inbox_status, clip_id, prev_status)
+        await run_in_threadpool(
+            lambda: store.update_mobile_inbox_status(clip_id, prev_status, expected_status="importing")
+        )
         raise
 
 

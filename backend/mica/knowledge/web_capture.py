@@ -54,10 +54,28 @@ if (__DENIED_DOM__) return JSON.stringify({accessDenied: true});
 const clean = (root) => {
   root.querySelectorAll("script,style,noscript,template,nav,footer,header,aside,form,svg,#mica-capture-bar").forEach((node) => node.remove());
   root.querySelectorAll(".katex").forEach((node) => node.replaceWith(node.querySelector("annotation")?.textContent || node.textContent));
-  root.querySelectorAll("td,th").forEach((node) => node.append(node.nextElementSibling ? " | " : " "));
+  root.querySelectorAll("table").forEach((tbl) => {
+    const rows = [...tbl.querySelectorAll("tr")].map((tr) =>
+      [...tr.querySelectorAll("th,td")].map((c) => (c.textContent || "").replace(/\s+/g, " ").trim().replace(/\|/g, "\\|"))
+    ).filter((r) => r.some(Boolean));
+    if (!rows.length) return;
+    const cols = Math.max(...rows.map((r) => r.length));
+    const md = [];
+    rows.forEach((r, idx) => {
+      const pad = r.concat(Array(Math.max(0, cols - r.length)).fill(""));
+      md.push("| " + pad.join(" | ") + " |");
+      if (idx === 0) md.push("| " + Array(cols).fill("---").join(" | ") + " |");
+    });
+    tbl.replaceWith("\n\n" + md.join("\u0001") + "\n\n");
+  });
   root.querySelectorAll("br").forEach((node) => node.replaceWith("\n"));
   root.querySelectorAll("pre").forEach((node) => { node.textContent = node.textContent.replace(/\n/g, "\u0001"); });
-  root.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,pre,blockquote,tr,figcaption,div,hr,section,article")
+  root.querySelectorAll("h1,h2,h3,h4,h5,h6").forEach((node) => {
+    const lvl = parseInt(node.tagName.slice(1), 10) || 2;
+    const txt = (node.textContent || "").replace(/\s+/g, " ").trim();
+    if (txt) node.textContent = "#".repeat(lvl) + " " + txt;
+  });
+  root.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,pre,blockquote,figcaption,div,hr,section,article")
     .forEach((node) => { node.prepend("\n\n"); node.append("\n\n"); });
   return root.textContent;
 };
@@ -682,7 +700,7 @@ def _http_text(url: str, title: str, deadline: float) -> Page:
         return Page("")
     html = body.decode("utf-8", errors="replace")
     original = _SCRIPT.sub("", _HEAD.sub(lambda match: match[0] + f'<base href="{final_url}">', html, count=1))
-    return Page(candidate_article_text(html, title, url, final_url), original, final_url, url, final_url)
+    return Page(candidate_article_text(html, title, url, final_url, markdown=True), original, final_url, url, final_url)
 
 
 def _browser_text(url: str, title: str, deadline: float) -> Page:

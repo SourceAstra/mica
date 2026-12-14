@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import math
+import threading
 from typing import Any
 
 from .workspace import WorkspaceError
@@ -115,6 +116,45 @@ _BUILTIN_RULES: tuple[tuple[str, float, float, float, float], ...] = tuple(
 )
 
 
+_PRICING_LOCK = threading.RLock()
+_CUSTOM_PRICING_RULES: dict[str, tuple[float, float, float, float]] = {}
+_PROVIDER_PRICING_RULES: dict[str, dict[str, tuple[float, float, float, float]]] = {}
+
+
+def register_pricing_rule(
+    prefix: str,
+    input_per_1m: float,
+    output_per_1m: float,
+    cache_read_per_1m: float | None = None,
+    cache_write_per_1m: float | None = None,
+) -> None:
+    """动态注册或覆盖模型计费规则（供声明式厂商配置文件或插件调用）。"""
+    key = (prefix or "").strip().lower()
+    if not key:
+        raise ValueError("pricing prefix 不能为空")
+    inp = float(input_per_1m)
+    out = float(output_per_1m)
+    cr = inp if cache_read_per_1m is None else float(cache_read_per_1m)
+    cw = inp if cache_write_per_1m is None else float(cache_write_per_1m)
+    with _PRICING_LOCK:
+        _CUSTOM_PRICING_RULES[key] = (inp, out, cr, cw)
+
+
+def clear_custom_pricing_rules() -> None:
+    with _PRICING_LOCK:
+        _CUSTOM_PRICING_RULES.clear()
+        _PROVIDER_PRICING_RULES.clear()
+
+
+def set_provider_pricing(provider_id: str, rules: dict[str, tuple[float, float, float, float]]) -> None:
+    """替换厂商文件所属费率；手工注册的覆盖项独立保留。"""
+    with _PRICING_LOCK:
+        if rules:
+            _PROVIDER_PRICING_RULES[provider_id] = rules
+        else:
+            _PROVIDER_PRICING_RULES.pop(provider_id, None)
+
+
 def _strip_relay_prefixes(model_id: str) -> str:
     norm = model_id.strip().lower()
     changed = True
@@ -191,7 +231,25 @@ def resolve_pricing(
     if "/" in norm:
         candidates.append(norm.rsplit("/", 1)[-1])
 
+    with _PRICING_LOCK:
+        merged_rules = {k: v for rules in _PROVIDER_PRICING_RULES.values() for k, v in rules.items()}
+        merged_rules.update(_CUSTOM_PRICING_RULES)
+        custom_rules = sorted(
+            ((k, *v) for k, v in merged_rules.items()),
+            key=lambda item: len(item[0]),
+            reverse=True,
+        )
     for cand in candidates:
+        for prefix, inp, out, cache_r, cache_w in custom_rules:
+            if cand == prefix or cand.startswith(prefix):
+                return ModelPricing(
+                    input_per_1m=inp,
+                    output_per_1m=out,
+                    cache_read_per_1m=cache_r,
+                    cache_write_per_1m=cache_w,
+                    source="registered",
+                    matched_rule=prefix,
+                )
         for prefix, inp, out, cache_r, cache_w in _BUILTIN_RULES:
             if cand == prefix or cand.startswith(prefix):
                 return ModelPricing(

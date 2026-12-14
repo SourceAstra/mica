@@ -88,11 +88,8 @@ def _detect_adapter(canonical_url: str, adapter: str) -> tuple[str, str]:
 
 
 def _extract_html_title(html: str) -> str:
-    m = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
-    if not m:
-        return ""
-    text = re.sub(r"<[^>]+>", "", m.group(1))
-    return re.sub(r"\s+", " ", text).strip()[:160]
+    from mica.ingest.html_clean import extract_html_title
+    return extract_html_title(html, max_len=160)
 
 
 def _sniff_html_feed(canonical: str) -> tuple[str, str, str]:
@@ -150,14 +147,11 @@ def sniff_and_probe_url(
     resolved_url, resolved_adapter = _detect_adapter(canonical, adapter)
     suggested_title = ""
     if adapters is None:
-        from .sources import ArxivAdapter, GitReleasesAdapter, OpenAlexAdapter, PublicWebAdapter, PubMedEutilsAdapter
+        from .sources import SOURCE_ADAPTER_REGISTRY
         adapters = {
-            "rss": PublicFeedAdapter(),
-            "web": PublicWebAdapter(),
-            "academic_arxiv": ArxivAdapter(),
-            "openalex": OpenAlexAdapter(),
-            "pubmed_eutils": PubMedEutilsAdapter(),
-            "git_releases": GitReleasesAdapter(),
+            name: factory(None)
+            for name, factory in SOURCE_ADAPTER_REGISTRY.items()
+            if name != "tavily_search"
         }
 
     options_token = _COLLECTION_OPTIONS.set({

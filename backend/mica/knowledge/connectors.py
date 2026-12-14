@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import re
-import urllib.request
+from mica.ingest.http_client import build_http_client
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -164,14 +164,11 @@ class ConnectorStore:
                 status, err = "unavailable", str(exc)
         else:
             try:
-                req = urllib.request.Request(
-                    row["scope_ref"] + "/api/v1/health",
-                    method="GET",
-                    headers={"User-Agent": "Mica/0.1"},
-                )
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    if resp.status >= 400:
-                        status, err = "unavailable", f"HTTP {resp.status}"
+                health_url = row["scope_ref"] + "/api/v1/health"
+                with build_http_client(5.0, target_url=health_url, allow_proxy=False, follow_redirects=True) as client:
+                    resp = client.get(health_url, headers={"User-Agent": "Mica/0.1"})
+                    if resp.status_code >= 400:
+                        status, err = "unavailable", f"HTTP {resp.status_code}"
             except Exception as exc:
                 status, err = "unavailable", f"连接不可达：{type(exc).__name__}（不影响 Mica 核心库）"
 
@@ -227,13 +224,11 @@ class ConnectorStore:
         else:
             # AstraWiki 可选只读接口探测
             try:
-                req = urllib.request.Request(
-                    row["scope_ref"] + "/api/v1/topics",
-                    method="GET",
-                    headers={"User-Agent": "Mica/0.1"},
-                )
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
+                topics_url = row["scope_ref"] + "/api/v1/topics"
+                with build_http_client(5.0, target_url=topics_url, allow_proxy=False, follow_redirects=True) as client:
+                    resp = client.get(topics_url, headers={"User-Agent": "Mica/0.1"})
+                    resp.raise_for_status()
+                    payload = resp.json()
                 topics = payload if isinstance(payload, list) else payload.get("topics", [])
                 for t in topics[:limit]:
                     tid = str(t.get("id") or t.get("slug") or "")

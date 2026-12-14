@@ -282,12 +282,15 @@ def _workspace_state(state: Any, target_type: str, target_id: str) -> tuple[dict
     }, doc_kind
 
 
-def _build_workspace_payload(state: Any, target_type: str, target_id: str) -> dict[str, Any]:
+def _build_workspace_payload(
+    state: Any, target_type: str, target_id: str, *, skill_name: str = ""
+) -> dict[str, Any]:
     payload, doc_kind = _workspace_state(state, target_type, target_id)
     prompt = render_markdown_prompt(
         state.workspace, doc_kind=doc_kind,
         source_reference="当前共享的 PDF 标签页或本轮添加的 PDF 文件" if doc_kind == "paper" else "当前标签页的原文",
         coverage_hint="按实际可见的内容如实标注，无法读取全文时注明缺失",
+        skill_name=skill_name,
     )
     url = payload["url"]
     if doc_kind == "web" and payload["visibility"] == "public_source" and url.lower().startswith(("http://", "https://")):
@@ -366,7 +369,7 @@ async def reading_workspace(request: Request) -> JSONResponse:
     state = request.app.state
     target_type = request.path_params["target_type"]
     target_id = request.path_params["target_id"]
-    payload = await run_in_threadpool(_build_workspace_payload, state, target_type, target_id)
+    payload = await run_in_threadpool(_build_workspace_payload, state, target_type, target_id, skill_name=str(request.query_params.get("skill_name") or ""))
     report = payload.get("report") or {}
     if request.query_params.get("opened") == "1" and report.get("status") == "ready" and report.get("markdown"):
         mat_rev = payload.get("material_revision")
@@ -388,8 +391,9 @@ async def reading_external_report(request: Request) -> JSONResponse:
     target_id = request.path_params["target_id"]
     body = await _object_body(request)
     markdown = None if request.method == "DELETE" else _field(body, "markdown")
-    if await run_in_threadpool(state.reading_sources.has_saved_reading, target_type, target_id):
-        raise WorkspaceError("已保存伴读结果，不可再次伴读或删除", 409)
+    # 防覆盖只约束导入：删除已导入的结果必须放行，否则这条 DELETE 只能在无物可删时空转
+    if request.method != "DELETE" and await run_in_threadpool(state.reading_sources.has_saved_reading, target_type, target_id):
+        raise WorkspaceError("已保存伴读结果，不可再次伴读", 409)
     result = await run_in_threadpool(
         state.reading_sources.save_external_report, target_type, target_id,
         revision=_field(body, "revision"), markdown=markdown,
@@ -487,11 +491,7 @@ def _maybe_promote(state: Any, target_type: str, target_id: str, result: dict[st
                     pass
         elif target_type == "item":
             try:
-                with state.workspace.connection(write=True) as db:
-                    db.execute(
-                        "UPDATE items SET trust_tier='human_verified' WHERE id=? AND trust_tier!='human_verified'",
-                        (target_id,),
-                    )
+                state.workspace.mark_item_verified(target_id)
             except Exception:
                 pass
     return result
@@ -582,7 +582,7 @@ async def reading_prepare(request: Request) -> JSONResponse:
     else:
         await _prepare(request, target_type, target_id, strict=strict, visible=mode == "visible_save",
                        refresh=body.get("refresh") is True)
-    payload = await run_in_threadpool(_build_workspace_payload, state, target_type, target_id)
+    payload = await run_in_threadpool(_build_workspace_payload, state, target_type, target_id, skill_name=_field(body, "skill_name"))
     return JSONResponse(payload)
 
 
@@ -614,7 +614,7 @@ async def reading_stream(request: Request) -> StreamingResponse:
             target_type, target_id, visibility=source.visibility, release_id=str(source.id)
         )
     return _sse_stream(
-        lambda: state.reading_reports.stream_markdown(source, model_uid=model_uid, force=force, doc_kind=doc_kind),
+        lambda: state.reading_reports.stream_markdown(source, model_uid=model_uid, force=force, doc_kind=doc_kind, skill_name=_field(body, "skill_name")),
         on_read=on_read,
     )
 

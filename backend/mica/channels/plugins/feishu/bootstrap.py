@@ -12,7 +12,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from uuid import uuid4
 
-import httpx
+from mica.ingest.http_client import build_http_client
 
 from mica.channels.base import qr_svg_data_url as _qr_svg_data_url
 from mica.channels.protocol import QrLoginState
@@ -71,6 +71,7 @@ class _RegSession:
     interval: float = 5.0
     expires_at: float = field(default_factory=lambda: time.monotonic() + _DEFAULT_TTL_SEC)
     last_poll_at: float = 0.0
+    polling: bool = False
     status: str = "wait"
     app_id: str = ""
     open_id: str = ""
@@ -89,7 +90,7 @@ class _RegSession:
 
 
 def _post_registration(reg_url: str, data: dict[str, str], timeout: float = 15.0) -> tuple[int, dict[str, Any]]:
-    with httpx.Client(trust_env=False, timeout=timeout, follow_redirects=True) as client:
+    with build_http_client(timeout, target_url=reg_url, allow_proxy=False, follow_redirects=True) as client:
         resp = client.post(
             reg_url,
             data=data,
@@ -158,6 +159,21 @@ class FeishuBootstrapManager:
         return sess.to_state()
 
     def poll(self, qr_id: str) -> QrLoginState:
+        # 同一会话任一时刻仅允许一个在途轮询，慢网下不会并发重复回调凭证。
+        with self._lock:
+            sess = self._sessions.get(qr_id)
+            if sess is not None:
+                if sess.polling:
+                    return sess.to_state()
+                sess.polling = True
+        try:
+            return self._poll_once(qr_id)
+        finally:
+            if sess is not None:
+                with self._lock:
+                    sess.polling = False
+
+    def _poll_once(self, qr_id: str) -> QrLoginState:
         with self._lock:
             sess = self._sessions.get(qr_id)
             if sess is None:

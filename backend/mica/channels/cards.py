@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import base64
 import re
 from typing import Any
 
@@ -22,8 +23,10 @@ CARD_VERDICT_LABELS: dict[str, str] = {
     "useful": "👌 有用",
     "known": "✓ 已知",
     "too_shallow": "📉 太浅",
-    "irrelevant": "✕ 已过滤",
+    "irrelevant": "✕ 没用",
 }
+# 信号卡评价档位与桌面端反馈条同一套词
+CARD_RATING_LABELS: dict[str, str] = {"high_value": "高价值", "useful": "有用", "irrelevant": "没用"}
 
 _REPORT_BODY_CAP = 20000  # 仅防异常超大正文撑爆卡片；正常精读由引擎分段
 _FENCE_RE = re.compile(r"```[^\n]*\n?([\s\S]*?)```")
@@ -47,6 +50,16 @@ class CardButton:
 
 
 @dataclass(frozen=True, slots=True)
+class CardSelect:
+    """单选下拉：选项值即回调值；没有下拉能力（或选中不回调）的通道退回 fallback 这组按钮。"""
+    placeholder: str
+    action: dict[str, Any]
+    options: tuple[tuple[str, str], ...] = ()  # (回调值, 文案)
+    initial: str = ""
+    fallback: tuple[CardButton, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class CardListRow:
     title: str
     subtitle: str
@@ -58,10 +71,11 @@ class CardDoc:
     title: str
     markdown: str
     subtitle: str = ""
-    tone: str = "info"  # info | accent | warning | success | muted | indigo
+    tone: str = "info"  # info | accent | warning | success | purple | muted | teal
     tags: tuple[CardTag, ...] = ()
     rows: tuple[CardListRow, ...] = ()
-    button_rows: tuple[tuple[CardButton, ...], ...] = ()
+    # 每行一排控件，下拉与按钮可混排
+    button_rows: tuple[tuple[CardButton | CardSelect, ...], ...] = ()
     notes: tuple[str, ...] = ()
     footer: str = ""
     # 非交互卡片通道（纯文本 / Markdown）专用提示字段
@@ -185,31 +199,32 @@ def build_signal_card(view: SignalCardView) -> CardDoc:
 
     cid = view.cluster_id
     verdict = view.user_verdict
-    is_high = verdict == "high_value"
-    is_filtered = verdict == "irrelevant"
-    controls: list[CardButton] = [
-        CardButton(
-            "✓ 高价值" if is_high else "高价值",
-            action={"action": "restore" if is_high else "feedback", "cluster_id": cid, "verdict": "high_value"},
-            primary=is_high,
-        ),
-    ]
-    if not view.has_pdf:
-        controls.append(
+    options = [(key, label) for key, label in CARD_RATING_LABELS.items()]
+    if verdict:
+        options.append(("__restore__", "撤销评价"))
+    rating = CardSelect(
+        placeholder="评价这条信号",
+        action={"action": "rate", "cluster_id": cid},
+        options=tuple(options),
+        initial=verdict if verdict in CARD_RATING_LABELS else "",
+        fallback=tuple(
             CardButton(
-                "↩ 已过滤" if is_filtered else "过滤",
-                action={"action": "restore" if is_filtered else "feedback", "cluster_id": cid, "verdict": "irrelevant"},
+                f"✓ {label}" if verdict == key else label,
+                action={"action": "restore" if verdict == key else "feedback", "cluster_id": cid, "verdict": key},
+                primary=verdict == key,
             )
-        )
-    controls.append(
+            for key, label in CARD_RATING_LABELS.items()
+        ),
+    )
+    actions: list[CardButton] = [
         CardButton(
             "已入库" if view.kept else "入库",
             action={"action": "keep", "cluster_id": cid},
             solid=not (view.kept or view.has_pdf),
         )
-    )
+    ]
     if view.has_pdf:
-        controls.append(
+        actions.append(
             CardButton(
                 "发 PDF",
                 action={"action": "send_pdf", "cluster_id": cid, "candidate_id": view.candidate_id},
@@ -217,7 +232,7 @@ def build_signal_card(view: SignalCardView) -> CardDoc:
             )
         )
     if view.can_read:
-        controls.append(
+        actions.append(
             CardButton(
                 "精读",
                 action={"action": "read", "cluster_id": cid, "candidate_id": view.candidate_id},
@@ -226,7 +241,7 @@ def build_signal_card(view: SignalCardView) -> CardDoc:
 
     slot_hint = ""
     if view.slot:
-        ops = ["高价值", "过滤", "入库"]
+        ops = [*CARD_RATING_LABELS.values(), "入库"]
         if view.can_read:
             ops.append("精读")
         if view.llm_enabled:
@@ -251,7 +266,7 @@ def build_signal_card(view: SignalCardView) -> CardDoc:
         tone=tone,
         tags=tuple(tags),
         markdown="\n\n".join(md_lines),
-        button_rows=(tuple(controls),),
+        button_rows=((rating, *actions),),
         footer="长按引用本卡片直接回复即可向 AI 追问" if view.llm_enabled else "",
         text_meta=f"评分 {view.score:.1f} | {view.domain} | {tier_tag}·L{view.depth}{status_bit}",
         slot_hint=slot_hint,
@@ -542,7 +557,7 @@ def build_help_card(view: HelpView) -> CardDoc:
         "常用操作（0-Token 直达）：",
         "• 直接发网页 / PDF / 公众号链接 — 0 Token 存入电脑「待办」收件箱（暂不支持原生文件附件）",
         "• 「今日简报」/「信息流」/「未审」/「下一批」— 浏览与筛选信号",
-        "• 「1 高价值」「1 过滤」「1 入库」「1 原文」— 按编号快速处理对应信号",
+        "• 「1 高价值」「1 有用」「1 没用」「1 入库」「1 原文」— 按编号快速处理对应信号",
         "• 「待审」— 查看收件箱待决策事项（严格执行 P01 隐私脱敏）",
     ]
     if view.llm_enabled:
@@ -651,6 +666,20 @@ _ACTION_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 )
 _ACT_TO_SPEC = {act: (code, fields) for act, code, fields in _ACTION_SPECS}
 _CODE_TO_SPEC = {code: (act, fields) for act, code, fields in _ACTION_SPECS}
+_HEX32_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def _pack_field(value: str) -> str:
+    """32 位 hex ID 无损压至 23 字符；其余值转义分隔符与前缀标记。"""
+    if _HEX32_RE.fullmatch(value):
+        return "~" + base64.urlsafe_b64encode(bytes.fromhex(value)).rstrip(b"=").decode("ascii")
+    return value.replace("%", "%25").replace("|", "%7C").replace("~", "%7E")
+
+
+def _unpack_field(value: str) -> str:
+    if len(value) == 23 and value[0] == "~":
+        return base64.urlsafe_b64decode(value[1:] + "==").hex()
+    return value.replace("%7C", "|").replace("%7E", "~").replace("%25", "%")
 
 
 def encode_action_key(payload: dict[str, Any]) -> str:
@@ -668,7 +697,7 @@ def encode_action_key(payload: dict[str, Any]) -> str:
         elif f == "offset":
             vals.append(str(int(v or 0)))
         else:
-            vals.append(str(v or ""))
+            vals.append(_pack_field(str(v or "")))
     return "|".join(vals)
 
 
@@ -686,7 +715,7 @@ def decode_action_key(key: str) -> tuple[str, dict[str, Any]]:
         if f == "unrated_only":
             out[f] = raw == "1"
         elif f == "offset":
-            out[f] = int(raw or 0)
+            out[f] = int(raw) if raw.isdigit() else 0
         else:
-            out[f] = raw
+            out[f] = _unpack_field(raw)
     return act, out

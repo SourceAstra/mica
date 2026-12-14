@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import unittest
+from dataclasses import replace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -18,6 +19,7 @@ from mica.channels.cards import (
     render_card_markdown,
     render_card_plain_text,
 )
+from mica.channels.intent import classify_intent
 from mica.channels.plugins.dingtalk import DingtalkPlugin
 from mica.channels.plugins.wecom import WecomPlugin
 from mica.channels.plugins.wecom.plugin import _card_to_wecom_template
@@ -90,6 +92,15 @@ class _MarkdownStubPlugin(BaseChannelPlugin):
         return f"m_{len(self.sent)}"
 
 
+def _fake_stream(body: bytes) -> MagicMock:
+    """替代 httpx.Client.stream：下载走流式限长读取，桩只需 status_code/headers/iter_bytes。"""
+    resp = MagicMock(status_code=200, headers={})
+    resp.iter_bytes.return_value = iter([body])
+    ctx = MagicMock()
+    ctx.__enter__.return_value = resp
+    return ctx
+
+
 class _FakeWs:
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
@@ -134,6 +145,15 @@ class SharedChannelBaseTests(unittest.TestCase):
             self.assertEqual(act, p["action"])
             self.assertEqual(decoded, p)
 
+    def test_signal_card_rating_dropdown_falls_back_to_buttons(self) -> None:
+        # 企微不渲染下拉：评价退回三档按钮，已选档位带 ✓ 且动作变为撤销
+        rated = _card_to_wecom_template(build_signal_card(replace(_sample_signal(), user_verdict="useful")), task_id="t")
+        self.assertEqual([b["text"] for b in rated["button_list"]],
+                         ["高价值", "✓ 有用", "没用", "入库", "发 PDF", "精读"])
+        self.assertEqual(decode_action_key(rated["button_list"][1]["key"]),
+                         ("restore", {"action": "restore", "cluster_id": "cl1", "verdict": "useful"}))
+        self.assertEqual(classify_intent("1 没用", []), ("slot_feedback", {"slot": 1, "verdict": "irrelevant"}))
+
     def test_markdown_and_plain_renderers_cover_all_views(self) -> None:
         sig = _sample_signal()
         plugin = _MarkdownStubPlugin()
@@ -151,7 +171,7 @@ class SharedChannelBaseTests(unittest.TestCase):
         self.assertEqual(len(plugin.sent), 7)
         self.assertIn("### 📰 Mica 今日简报", plugin.sent[0][1])
         self.assertIn("**核心结论**：功耗降 35%", plugin.sent[1][1])
-        self.assertIn("操作：回复「1 高价值 / 过滤 / 入库 / 精读 / 追问问题」", plugin.sent[1][1])
+        self.assertIn("操作：回复「1 高价值 / 有用 / 没用 / 入库 / 精读 / 追问问题」", plugin.sent[1][1])
         self.assertIn("手机投喂 · Paper", plugin.sent[5][1])
 
         plain = render_card_plain_text(build_signal_card(sig))
@@ -220,7 +240,8 @@ class SharedChannelBaseTests(unittest.TestCase):
         tpl = _card_to_wecom_template(build_signal_card(sig), task_id="task_99")
         self.assertEqual(tpl["card_type"], "button_interaction")
         self.assertEqual(tpl["task_id"], "task_99")
-        self.assertEqual([b["text"] for b in tpl["button_list"]], ["高价值", "入库", "发 PDF", "精读"])
+        # 六个按钮（评价三档 + 入库 + 发 PDF + 精读）正好是企微模板卡片上限，一个都不能被截掉
+        self.assertEqual([b["text"] for b in tpl["button_list"]], ["高价值", "有用", "没用", "入库", "发 PDF", "精读"])
 
         # Inbound DM message + template_card_event in-place update
         ws = _FakeWs()
@@ -377,8 +398,7 @@ class SharedChannelBaseTests(unittest.TestCase):
         enc = Cipher(algorithms.AES(key), modes.CBC(key[:16])).encryptor()
         ciphertext = enc.update(padded) + enc.finalize()
 
-        fake_get = MagicMock(status_code=200, content=ciphertext)
-        with patch("httpx.Client.get", return_value=fake_get):
+        with patch("httpx.Client.stream", return_value=_fake_stream(ciphertext)):
             got = plugin.download_file("m_file", f"https://wecom.example/f1\n{aes_b64}")
         self.assertEqual(got, plain)
 
@@ -455,8 +475,8 @@ class SharedChannelBaseTests(unittest.TestCase):
                 resp.json.return_value = {"processQueryKey": "pqk_file_1"}
             return resp
 
-        fake_get = MagicMock(status_code=200, content=b"%PDF-dingtalk")
-        with patch("httpx.Client.post", side_effect=_fake_post), patch("httpx.Client.get", return_value=fake_get):
+        fake_stream = _fake_stream(b"%PDF-dingtalk")
+        with patch("httpx.Client.post", side_effect=_fake_post), patch("httpx.Client.stream", return_value=fake_stream):
             got = plugin.download_file("dt_f1", "dl_code_1")
             mid = plugin.send_file("staff_1", "report.pdf", b"%PDF-out")
 
@@ -529,6 +549,9 @@ class SharedChannelBaseTests(unittest.TestCase):
                 "excerpt": "ECN 阈值建议",
                 "body_snippet": "ECN 阈值建议",
                 "visibility": "public_source",
+                "doc_key": "item:s1",
+                "revision_id": "r1",
+                "evidence_kind": "item",
             }
         ]
         svc.send_message("im:dingtalk", text="RoCEv2 ECN 怎么配", public_only=True)

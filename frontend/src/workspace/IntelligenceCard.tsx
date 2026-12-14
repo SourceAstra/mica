@@ -8,6 +8,7 @@ import {
   UNIFIED_VERDICT_LABELS,
 } from "./EvaluationBadge";
 import { LearningEvidence } from "./LearningEvidence";
+import { SafeLink } from "./MarkdownView";
 import { ReadingClaimSummary, TechnicalReadingAction } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
 import { adapterLabels, discoveryDate, formatPublishedDate, publicationDateLabel, isPlaceholderTitle } from "./discoveryDisplay";
@@ -27,6 +28,7 @@ export function IntelligenceCard({
   busy,
   keptItemId,
   keptPageId,
+  needsOriginal,
   onKeep,
   onReadingKept,
   onPaperKept,
@@ -42,6 +44,7 @@ export function IntelligenceCard({
   busy: boolean;
   keptItemId?: string | null;
   keptPageId?: string;
+  needsOriginal: boolean;
   onKeep: () => void;
   onReadingKept: (itemId: string, kind: "snapshot" | "paper") => void;
   onPaperKept: () => void;
@@ -182,12 +185,12 @@ export function IntelligenceCard({
             </time>
           )}
           {published && entry.publication_date_source && (
-            <a href={entry.publication_date_source} target="_blank" rel="noreferrer" className="v5-signal-source">日期依据</a>
+            <SafeLink href={entry.publication_date_source} className="v5-signal-source">日期依据</SafeLink>
           )}
           <time className="v5-tabular" dateTime={entry.seen_at}>收录于 {entry.collected_day}</time>
-          <a href={entry.url} target="_blank" rel="noreferrer" className="v5-signal-source" title="打开来源原文">
+          <SafeLink href={entry.url} className="v5-signal-source" title="打开来源原文">
             {entry.source_title} <ArrowUpRight size={12} aria-hidden="true" />
-          </a>
+          </SafeLink>
         </div>
       </header>
 
@@ -299,9 +302,13 @@ export function IntelligenceCard({
               </a>
             )
           ) : (
-            <button type="button" className="v5-btn" disabled={busy || fbBusy} onClick={onKeep}>
+            <button type="button" className="v5-btn" disabled={busy || fbBusy} onClick={onKeep}
+              title={needsOriginal ? "入库前先取回原文" : undefined}>
               <Bookmark size={14} aria-hidden="true" />
-              {saving ? "锚定入库中…" : stage === "filtered" ? "手动捞回并入库" : "收入智库"}
+              {saving
+                ? needsOriginal ? "正在取回原文…" : "锚定入库中…"
+                : needsOriginal ? "先取回原文"
+                : stage === "filtered" ? "手动捞回并入库" : "收入智库"}
             </button>
           )}
         </div>

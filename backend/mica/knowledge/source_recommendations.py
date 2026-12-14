@@ -32,54 +32,11 @@ class DiscoveryModels(Protocol):
     ) -> dict[str, Any]: ...
 
 
-def _repair_json_text(text: str) -> str:
-    cleaned = re.sub(r",(\s*[}\]])", r"\1", text)
-    return re.sub(
-        r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})?',
-        lambda m: m.group(0) if m.group(1) else r"\\\\",
-        cleaned,
-    )
-
-
-def parse_json_block(raw: str) -> Any:
-    text = (raw or "").strip()
-    fence = re.search(r"```(?:[a-zA-Z0-9_-]+)?\s*\n?([\s\S]*?)\n?```", text)
-    if fence:
-        text = fence.group(1).strip()
-    candidates = [text]
-    m = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", text)
-    if m and m.group(1) != text:
-        candidates.append(m.group(1))
-    last_exc: ValueError | None = None
-    decoder = json.JSONDecoder()
-    for cand in candidates:
-        for variant in (cand, _repair_json_text(cand)):
-            try:
-                return json.loads(variant)
-            except ValueError as exc:
-                last_exc = exc
-        for start_ch in ("{", "["):
-            pos = cand.find(start_ch)
-            if pos >= 0:
-                for variant in (cand[pos:], _repair_json_text(cand[pos:])):
-                    try:
-                        obj, _ = decoder.raw_decode(variant)
-                        return obj
-                    except ValueError as exc:
-                        last_exc = exc
-    raise last_exc or ValueError("empty JSON response")
-
-
-def parse_model_object(raw: str, **required: type) -> dict[str, Any]:
-    try:
-        data = parse_json_block(raw)
-    except ValueError as exc:
-        raise WorkspaceError("模型返回的 JSON 格式无效", 502) from exc
-    if not isinstance(data, dict) or any(not isinstance(data.get(key), kind) for key, kind in required.items()):
-        raise WorkspaceError("模型返回的 JSON 缺少所需字段", 502)
-    if any(not data[key].strip() for key, kind in required.items() if kind is str):
-        raise WorkspaceError("模型返回的 JSON 正文为空", 502)
-    return data
+from mica.llm.runtime import (
+    parse_json_block,
+    parse_model_object,
+    repair_json_text as _repair_json_text,
+)
 
 
 def recommend_sources_for_profile(

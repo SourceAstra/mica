@@ -138,6 +138,10 @@ class ChannelHub:
         plugin = self._require_plugin(channel_id)
         return self.store.get_public_config(plugin.manifest)
 
+    def get_config_raw(self, channel_id: str) -> dict[str, Any]:
+        plugin = self._require_plugin(channel_id)
+        return self.store.get_config_raw(channel_id, plugin.manifest.default_config)
+
     def get_secret(self, channel_id: str, field_name: str) -> str:
         return self.store.get_secret(channel_id, field_name)
 

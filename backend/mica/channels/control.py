@@ -7,6 +7,7 @@ import logging
 import re
 from typing import Any
 
+from mica.channels.commands import ActionContext, ChannelCommandRegistry
 from mica.channels.ops import (
     PendingConfirmStore,
     collect_health_report,
@@ -53,6 +54,8 @@ _CHANNEL_SAFE_FIELDS = frozenset(
 )
 
 _WEEKDAY_NAMES = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+# 长词在前：「企业微信」必须先于「微信」匹配。
+_CHANNEL_NAME_HINTS = (("企业微信", "wecom"), ("企微", "wecom"), ("钉钉", "dingtalk"), ("飞书", "feishu"), ("微信", "weixin"))
 
 _LLM_SYSTEM_PROMPT = """你是 Mica 个人知识系统的 IM 配置与运维指令解析器。
 当用户要求查看/修改 Mica 配置或执行合法手机运维动作时，仅输出严格 JSON，不要输出任何额外解释或 Markdown。
@@ -64,7 +67,7 @@ _LLM_SYSTEM_PROMPT = """你是 Mica 个人知识系统的 IM 配置与运维指�
 4. {"action": "model.switch", "params": {"query": "模型名或序号"}} — 切换默认主模型
 5. {"action": "push.update", "params": {"enabled": bool, "daily_time": "HH:MM", "skip_empty_daily": bool, "t0_min_score": float(6.0-10.0), "t0_include_conflict": bool, "t0_daily_cap": int(0-20), "inbox_time": "HH:MM", "weekly_weekday": int(0-6,0=周一), "weekly_time": "HH:MM", "quiet_start": "HH:MM", "quiet_end": "HH:MM"}} — 修改全局主动推送日程与防打扰规则
 6. {"action": "push.run_now", "params": {}} — 立即检查并推送一次
-7. {"action": "channel.update", "params": {"channel_id": "feishu或weixin(不提则留空)", "push_daily_briefing": bool, "push_t0_signals": bool, "push_inbox_digest": bool, "push_weekly_review": bool, "briefing_card_limit": int(1-10)}} — 修改某 IM 通道推送订阅项
+7. {"action": "channel.update", "params": {"channel_id": "feishu/wecom/dingtalk/weixin(不提则留空)", "push_daily_briefing": bool, "push_t0_signals": bool, "push_inbox_digest": bool, "push_weekly_review": bool, "briefing_card_limit": int(1-10)}} — 修改某 IM 通道推送订阅项
 8. {"action": "autonomy.set", "params": {"mode": "auto_default"|"manual_strict"}} — 切换自治模式
 9. {"action": "language.set", "params": {"language": "zh-CN"|"zh-TW"|"en"|"ja"|"ko"|"source"}} — 修改输出语言
 10. {"action": "briefing.refresh", "params": {}} — 刷新今日简报
@@ -90,11 +93,20 @@ def _has_any(text: str, words: tuple[str, ...]) -> bool:
 
 
 class ChannelController:
-    def __init__(self, app_state: Any, store: Any, hub: Any):
+    def __init__(
+        self,
+        app_state: Any,
+        store: Any,
+        hub: Any,
+        *,
+        commands: ChannelCommandRegistry | None = None,
+    ):
         self.state = app_state
         self.store = store
         self.hub = hub
         self.confirm = PendingConfirmStore()
+        self.commands = commands if commands is not None else ChannelCommandRegistry()
+        self._register_default_actions()
 
     @staticmethod
     def looks_like_control(text: str) -> bool:
@@ -152,7 +164,7 @@ class ChannelController:
 
         # 分通道订阅项（明确提到推送类别 + 开/关）
         sub_patch: dict[str, Any] = {}
-        target_cid = "weixin" if "微信" in clean else ("feishu" if "飞书" in clean else current_channel_id)
+        target_cid = next((cid for kw, cid in _CHANNEL_NAME_HINTS if kw in clean), current_channel_id)
         is_enable = _has_any(low, _ENABLE_VERBS)
         is_disable = _has_any(low, _DISABLE_VERBS)
         if is_enable ^ is_disable:
@@ -217,15 +229,9 @@ class ChannelController:
                 system=sys_prompt,
                 messages=[{"role": "user", "content": text}],
             )
-            raw = str(res.get("reply") or "").strip()
-            if raw.startswith("```"):
-                raw = re.sub(r"^```[^\n]*\n?", "", raw)
-                raw = re.sub(r"\n?```$", "", raw).strip()
-            start = raw.find("{")
-            end = raw.rfind("}")
-            if start == -1 or end == -1 or end <= start:
-                return None
-            parsed = json.loads(raw[start : end + 1])
+            from mica.llm.runtime import parse_json_block
+
+            parsed = parse_json_block(str(res.get("reply") or ""))
             if not isinstance(parsed, dict):
                 return None
             action = str(parsed.get("action") or "").strip()
@@ -297,6 +303,186 @@ class ChannelController:
 
         return "未定义的高危确认动作。"
 
+    def _register_default_actions(self) -> None:
+        handlers = {
+            "ops.confirm": self._act_ops_confirm,
+            "ops.cancel": self._act_ops_cancel,
+            "status": self._act_status,
+            "ops.health": self._act_ops_health,
+            "model.list": self._act_model_list,
+            "model.switch": self._act_model_switch,
+            "ops.reboot": self._act_ops_reboot,
+            "ops.service": self._act_ops_service,
+            "push.update": self._act_push_update,
+            "push.run_now": self._act_push_run_now,
+            "channel.update": self._act_channel_update,
+            "autonomy.set": self._act_autonomy_set,
+            "language.set": self._act_language_set,
+            "briefing.refresh": self._act_briefing_refresh,
+            "discovery.collect": self._act_discovery_collect,
+        }
+        for name, fn in handlers.items():
+            self.commands.register_action(name, fn)
+
+    def _act_ops_confirm(self, ctx: ActionContext) -> str:
+        op, err = self.confirm.consume(ctx.current_channel_id, ctx.peer_id, str(ctx.params.get("code") or ""))
+        if op is None:
+            return err
+        self.store.log_delivery(ctx.current_channel_id, ctx.peer_id, "ops_confirm", ref_id=op.action, status="ok")
+        return self._execute_confirmed(
+            op.action,
+            op.params,
+            current_channel_id=ctx.current_channel_id,
+            peer_id=ctx.peer_id,
+        )
+
+    def _act_ops_cancel(self, ctx: ActionContext) -> str:
+        cancelled = self.confirm.cancel(ctx.current_channel_id, ctx.peer_id)
+        return "已取消待确认的高危操作。" if cancelled else "当前没有待取消的操作。"
+
+    def _act_status(self, _ctx: ActionContext) -> str:
+        return self._format_status()
+
+    def _act_ops_health(self, _ctx: ActionContext) -> str:
+        if not get_ops_policy(self.state.workspace)["enabled"]:
+            return "手机远程运维总开关当前已关闭；请先在本机 Mica「设置 → 手机 → 远程运维」中开启。"
+        return collect_health_report(self.state, self.hub)
+
+    def _act_model_list(self, _ctx: ActionContext) -> str:
+        return list_models_text(self.state)
+
+    def _act_model_switch(self, ctx: ActionContext) -> str:
+        return switch_active_model(self.state, str(ctx.params.get("query") or ""))
+
+    def _act_ops_reboot(self, ctx: ActionContext) -> str:
+        ops_cfg = get_ops_policy(self.state.workspace)
+        if not ops_cfg["enabled"]:
+            return "手机远程运维总开关当前已关闭；请先在本机 Mica「设置 → 手机 → 远程运维」中开启。"
+        if not ops_cfg["allow_reboot"]:
+            return "本机尚未授权通过手机重启电脑；请先在本机 Mica「设置 → 手机 → 远程运维」开启授权。"
+        pending = self.confirm.issue(
+            ctx.current_channel_id,
+            ctx.peer_id,
+            action="ops.reboot",
+            params={},
+            summary="重启宿主机电脑",
+        )
+        return (
+            "⚠️ 高危确认：即将【重启宿主机电脑】\n"
+            f"请在 60 秒内回复「确认 {pending.code}」执行重启，或回复「取消」放弃。"
+        )
+
+    def _act_ops_service(self, ctx: ActionContext) -> str:
+        ops_cfg = get_ops_policy(self.state.workspace)
+        if not ops_cfg["enabled"]:
+            return "手机远程运维总开关当前已关闭；请先在本机 Mica「设置 → 手机 → 远程运维」中开启。"
+        name = str(ctx.params.get("name") or "").strip()
+        op_kind = str(ctx.params.get("op") or "status").strip().lower()
+        if op_kind not in ("status", "start", "restart", "stop"):
+            return "不支持的服务操作（仅支持 status/start/restart/stop）。"
+        svc = find_registered_service(self.state.workspace, name)
+        if svc is None:
+            return f"未找到已登记的运维服务「{name}」；请在本地 Mica「设置 → 手机 → 远程运维」先勾选授权。"
+        if op_kind == "status":
+            return execute_service_op(self.state, name=svc["name"], op="status")
+        pending = self.confirm.issue(
+            ctx.current_channel_id,
+            ctx.peer_id,
+            action="ops.service",
+            params={"name": svc["name"], "op": op_kind},
+            summary=f"{op_kind} {svc['label']} ({svc['unit']})",
+        )
+        return (
+            f"⚠️ 二次确认：即将对服务「{svc['label']}」（`{svc['unit']}`）执行 `{op_kind}`\n"
+            f"请在 60 秒内回复「确认 {pending.code}」执行，或回复「取消」放弃。"
+        )
+
+    def _act_push_update(self, ctx: ActionContext) -> str:
+        allowed = {
+            "enabled",
+            "daily_time",
+            "skip_empty_daily",
+            "t0_min_score",
+            "t0_include_conflict",
+            "t0_daily_cap",
+            "inbox_time",
+            "weekly_weekday",
+            "weekly_time",
+            "quiet_start",
+            "quiet_end",
+        }
+        patch = {k: v for k, v in ctx.params.items() if k in allowed}
+        if not patch:
+            return "未识别到需要修改的推送规则参数；可发送「查看配置」确认当前设置。"
+        updated = update_push_policy(self.state.workspace, patch)
+        quiet_desc = (
+            "已关闭"
+            if updated["quiet_start"] == updated["quiet_end"]
+            else f"{updated['quiet_start']}–{updated['quiet_end']}"
+        )
+        return (
+            f"✅ 已更新全局主动推送规则\n"
+            f"• 状态：{'启用' if updated['enabled'] else '暂停'}\n"
+            f"• 每日简报：{updated['daily_time']} | 收件箱：{updated['inbox_time']}\n"
+            f"• T0 高优：评分 >= {updated['t0_min_score']}，每日上限 {updated['t0_daily_cap']} 条\n"
+            f"• 安静时段：{quiet_desc}"
+        )
+
+    def _act_push_run_now(self, _ctx: ActionContext) -> str:
+        res = self.hub.run_push_tick(force=True)
+        return f"✅ 已执行主动推送检查：发送 {res.get('sent', 0)} 条，失败 {res.get('errors', 0)} 条。"
+
+    def _act_channel_update(self, ctx: ActionContext) -> str:
+        target_cid = str(ctx.params.get("channel_id") or ctx.current_channel_id).strip()
+        plugin = self.hub.get_plugin(target_cid)
+        if plugin is None:
+            return f"未找到通道插件：{target_cid}"
+        patch = {k: v for k, v in ctx.params.items() if k in _CHANNEL_SAFE_FIELDS}
+        if not patch:
+            return "未识别到可修改的推送订阅字段（仅支持简报/T0/待审/周报开关与条数上限）。"
+        cfg = self.store.update_config(plugin.manifest, patch, validator=plugin.validate_config)
+        subs = [
+            label
+            for key, label in (
+                ("push_daily_briefing", "每日简报"),
+                ("push_t0_signals", "T0 高优信号"),
+                ("push_inbox_digest", "待审收件箱"),
+                ("push_weekly_review", "每周复盘"),
+            )
+            if cfg.get(key)
+        ]
+        return (
+            f"✅ 已更新「{plugin.manifest.name}」主动推送内容\n"
+            f"• 当前开启：{('、'.join(subs) or '全部关闭')}\n"
+            f"• 简报条数上限：{cfg.get('briefing_card_limit', 5)} 条"
+        )
+
+    def _act_autonomy_set(self, ctx: ActionContext) -> str:
+        mode = str(ctx.params.get("mode") or "")
+        self.state.settings.set_autonomy(mode=mode)
+        return f"✅ 已将自治模式切换为：{'默认自动演进' if mode == 'auto_default' else '严格手动'}。"
+
+    def _act_language_set(self, ctx: ActionContext) -> str:
+        lang = str(ctx.params.get("language") or "")
+        cur = self.state.settings.get_output_language()
+        self.state.settings.update_output_language(
+            {
+                "language": lang,
+                "private_model_uid": cur["value"].get("private_model_uid", ""),
+                "revision_id": cur["revision_id"],
+            }
+        )
+        return f"✅ 已将全局输出语言切换为：{lang}。"
+
+    def _act_briefing_refresh(self, _ctx: ActionContext) -> str:
+        res = self.state.briefing.build_due(force=True, synthesize=True)
+        cnt = len(res.get("signals") or [])
+        return f"✅ 今日简报已重新聚簇与合成，当前共 {cnt} 条精选信号；发送「今日简报」即可查看。"
+
+    def _act_discovery_collect(self, _ctx: ActionContext) -> str:
+        self.hub.submit(self.state.discovery.collect_due)
+        return "✅ 已在后台启动订阅源采集，新信号经筛选后会加入今日简报（若开启 T0 推送将自动下发）。"
+
     def execute(
         self,
         action: str,
@@ -305,158 +491,10 @@ class ChannelController:
         current_channel_id: str,
         peer_id: str = "",
     ) -> str:
-        if action == "ops.confirm":
-            op, err = self.confirm.consume(current_channel_id, peer_id, str(params.get("code") or ""))
-            if op is None:
-                return err
-            self.store.log_delivery(current_channel_id, peer_id, "ops_confirm", ref_id=op.action, status="ok")
-            return self._execute_confirmed(op.action, op.params, current_channel_id=current_channel_id, peer_id=peer_id)
-
-        if action == "ops.cancel":
-            cancelled = self.confirm.cancel(current_channel_id, peer_id)
-            return "已取消待确认的高危操作。" if cancelled else "当前没有待取消的操作。"
-
-        if action == "status":
-            return self._format_status()
-
-        if action == "ops.health":
-            if not get_ops_policy(self.state.workspace)["enabled"]:
-                return "手机远程运维总开关当前已关闭；请先在本机 Mica「设置 → 手机 → 远程运维」中开启。"
-            return collect_health_report(self.state, self.hub)
-
-        if action == "model.list":
-            return list_models_text(self.state)
-
-        if action == "model.switch":
-            return switch_active_model(self.state, str(params.get("query") or ""))
-
-        if action == "ops.reboot":
-            ops_cfg = get_ops_policy(self.state.workspace)
-            if not ops_cfg["enabled"]:
-                return "手机远程运维总开关当前已关闭；请先在本机 Mica「设置 → 手机 → 远程运维」中开启。"
-            if not ops_cfg["allow_reboot"]:
-                return "本机尚未授权通过手机重启电脑；请先在本机 Mica「设置 → 手机 → 远程运维」开启授权。"
-            pending = self.confirm.issue(
-                current_channel_id,
-                peer_id,
-                action="ops.reboot",
-                params={},
-                summary="重启宿主机电脑",
-            )
-            return (
-                "⚠️ 高危确认：即将【重启宿主机电脑】\n"
-                f"请在 60 秒内回复「确认 {pending.code}」执行重启，或回复「取消」放弃。"
-            )
-
-        if action == "ops.service":
-            ops_cfg = get_ops_policy(self.state.workspace)
-            if not ops_cfg["enabled"]:
-                return "手机远程运维总开关当前已关闭；请先在本机 Mica「设置 → 手机 → 远程运维」中开启。"
-            name = str(params.get("name") or "").strip()
-            op_kind = str(params.get("op") or "status").strip().lower()
-            if op_kind not in ("status", "start", "restart", "stop"):
-                return "不支持的服务操作（仅支持 status/start/restart/stop）。"
-            svc = find_registered_service(self.state.workspace, name)
-            if svc is None:
-                return f"未找到已登记的运维服务「{name}」；请在本地 Mica「设置 → 手机 → 远程运维」先勾选授权。"
-            if op_kind == "status":
-                return execute_service_op(self.state, name=svc["name"], op="status")
-            pending = self.confirm.issue(
-                current_channel_id,
-                peer_id,
-                action="ops.service",
-                params={"name": svc["name"], "op": op_kind},
-                summary=f"{op_kind} {svc['label']} ({svc['unit']})",
-            )
-            return (
-                f"⚠️ 二次确认：即将对服务「{svc['label']}」（`{svc['unit']}`）执行 `{op_kind}`\n"
-                f"请在 60 秒内回复「确认 {pending.code}」执行，或回复「取消」放弃。"
-            )
-
-        if action == "push.update":
-            allowed = {
-                "enabled",
-                "daily_time",
-                "skip_empty_daily",
-                "t0_min_score",
-                "t0_include_conflict",
-                "t0_daily_cap",
-                "inbox_time",
-                "weekly_weekday",
-                "weekly_time",
-                "quiet_start",
-                "quiet_end",
-            }
-            patch = {k: v for k, v in params.items() if k in allowed}
-            if not patch:
-                return "未识别到需要修改的推送规则参数；可发送「查看配置」确认当前设置。"
-            updated = update_push_policy(self.state.workspace, patch)
-            quiet_desc = (
-                "已关闭"
-                if updated["quiet_start"] == updated["quiet_end"]
-                else f"{updated['quiet_start']}–{updated['quiet_end']}"
-            )
-            return (
-                f"✅ 已更新全局主动推送规则\n"
-                f"• 状态：{'启用' if updated['enabled'] else '暂停'}\n"
-                f"• 每日简报：{updated['daily_time']} | 收件箱：{updated['inbox_time']}\n"
-                f"• T0 高优：评分 >= {updated['t0_min_score']}，每日上限 {updated['t0_daily_cap']} 条\n"
-                f"• 安静时段：{quiet_desc}"
-            )
-
-        if action == "push.run_now":
-            res = self.hub.run_push_tick(force=True)
-            return f"✅ 已执行主动推送检查：发送 {res.get('sent', 0)} 条，失败 {res.get('errors', 0)} 条。"
-
-        if action == "channel.update":
-            target_cid = str(params.get("channel_id") or current_channel_id).strip()
-            plugin = self.hub.get_plugin(target_cid)
-            if plugin is None:
-                return f"未找到通道插件：{target_cid}"
-            patch = {k: v for k, v in params.items() if k in _CHANNEL_SAFE_FIELDS}
-            if not patch:
-                return "未识别到可修改的推送订阅字段（仅支持简报/T0/待审/周报开关与条数上限）。"
-            cfg = self.store.update_config(plugin.manifest, patch, validator=plugin.validate_config)
-            subs = [
-                label
-                for key, label in (
-                    ("push_daily_briefing", "每日简报"),
-                    ("push_t0_signals", "T0 高优信号"),
-                    ("push_inbox_digest", "待审收件箱"),
-                    ("push_weekly_review", "每周复盘"),
-                )
-                if cfg.get(key)
-            ]
-            return (
-                f"✅ 已更新「{plugin.manifest.name}」主动推送内容\n"
-                f"• 当前开启：{('、'.join(subs) or '全部关闭')}\n"
-                f"• 简报条数上限：{cfg.get('briefing_card_limit', 5)} 条"
-            )
-
-        if action == "autonomy.set":
-            mode = str(params.get("mode") or "")
-            self.state.settings.set_autonomy(mode=mode)
-            return f"✅ 已将自治模式切换为：{'默认自动演进' if mode == 'auto_default' else '严格手动'}。"
-
-        if action == "language.set":
-            lang = str(params.get("language") or "")
-            cur = self.state.settings.get_output_language()
-            self.state.settings.update_output_language(
-                {
-                    "language": lang,
-                    "private_model_uid": cur["value"].get("private_model_uid", ""),
-                    "revision_id": cur["revision_id"],
-                }
-            )
-            return f"✅ 已将全局输出语言切换为：{lang}。"
-
-        if action == "briefing.refresh":
-            res = self.state.briefing.build_due(force=True, synthesize=True)
-            cnt = len(res.get("signals") or [])
-            return f"✅ 今日简报已重新聚簇与合成，当前共 {cnt} 条精选信号；发送「今日简报」即可查看。"
-
-        if action == "discovery.collect":
-            self.hub.submit(self.state.discovery.collect_due)
-            return "✅ 已在后台启动订阅源采集，新信号经筛选后会加入今日简报（若开启 T0 推送将自动下发）。"
-
+        result = self.commands.dispatch_action(
+            action,
+            ActionContext(params=params, current_channel_id=current_channel_id, peer_id=peer_id),
+        )
+        if result is not None:
+            return result
         return "暂不支持通过对话执行该操作（安全白名单已拦截）。"

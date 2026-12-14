@@ -9,14 +9,18 @@ from starlette.responses import JSONResponse
 from mica.api import Route
 from mica.api.workspace import WORKSPACE_API, _field, _object_body
 from mica.knowledge.workspace import WorkspaceError
-from mica.packs.codec import parse_pack_text
+from mica.packs.codec import MAX_PACK_BYTES, parse_pack_text
+
+_BODY_LIMIT = MAX_PACK_BYTES * 3  # pack 与 raw_toml 可能同时随请求体回传
 
 
 def _resolve_pack_input(packs_store: Any, body: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    raw_toml = body.get("raw_toml")
+    if isinstance(raw_toml, str) and raw_toml.strip():
+        return parse_pack_text(raw_toml, filename="pack.toml")  # 以原文为准，忽略可能被篡改的分离 pack
     pack = body.get("pack")
     if isinstance(pack, dict):
-        raw_toml = body.get("raw_toml")
-        return pack, raw_toml if isinstance(raw_toml, str) and raw_toml.strip() else None
+        return pack, None
     raw_text = body.get("raw_text")
     if isinstance(raw_text, str) and raw_text.strip():
         return parse_pack_text(
@@ -49,7 +53,7 @@ async def export_pack(request: Request) -> JSONResponse:
 
 
 async def preview_import(request: Request) -> JSONResponse:
-    body = await _object_body(request)
+    body = await _object_body(request, _BODY_LIMIT)
 
     def _run() -> dict[str, Any]:
         pack, raw_toml = _resolve_pack_input(request.app.state.packs, body)
@@ -63,7 +67,7 @@ async def preview_import(request: Request) -> JSONResponse:
 
 
 async def apply_import(request: Request) -> JSONResponse:
-    body = await _object_body(request)
+    body = await _object_body(request, _BODY_LIMIT)
 
     def _run() -> dict[str, Any]:
         pack, raw_toml = _resolve_pack_input(request.app.state.packs, body)

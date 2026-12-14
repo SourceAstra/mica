@@ -1477,6 +1477,8 @@ class SleepTuningService:
             "budget_deferred" if budget_state["exhausted"]
             else ("partial_retried" if prev_same_fp else ("partial" if plan["partial_retry_pending"] else "refreshed"))
         )
+        with self.workspace.connection() as db:  # 响应须与 get_plan 同口径：前端整体替换 plan，撤销按钮靠 recent_batches
+            plan["recent_batches"] = self._load_recent_batches(db)
         return {"status": final_status, "plan": plan, "budget": budget_state.get("budget")}
 
     def run_if_due(self, *, use_model: bool = False) -> dict[str, Any]:

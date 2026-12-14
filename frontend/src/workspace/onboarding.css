@@ -302,6 +302,9 @@
 @media (max-width: 960px) {
   .onb-role-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+@media (max-width: 760px) {
+  .onb-steps { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 @media (max-width: 520px) {
   .onb-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .onb-model-modes { grid-template-columns: minmax(0, 1fr); }
@@ -1596,9 +1599,6 @@ body.theme-light .onb-schedule-time input[type="time"] {
 /* Step 5: 连接手机 */
 .onb-channels { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .onb-channels-actions { justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding-top: 14px; border-top: 1px solid var(--onb-line, #e2e8e4); margin-top: 2px; }
-@media (max-width: 760px) {
-  .onb-steps { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
 
 /* ---------- 初始化引导页整体视觉精修（大气、克制、易上手） ---------- */
 .mica-onboarding {
@@ -1984,9 +1984,13 @@ body.theme-light .onb-schedule-time input[type="time"] {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
     align-items: start;
+    border: none;
+    background: transparent;
   }
   .onb-src-main .onb-sourcelist .onb-sourceitem {
     margin: 0;
+    border: 1px solid var(--onb-line);
+    border-radius: 10px;
   }
 }
 

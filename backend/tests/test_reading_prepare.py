@@ -12,10 +12,12 @@ _BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(_BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(_BACKEND_ROOT))
 
-from tests.test_v5_1_taste_sleep_loop import _make_env, _seed_candidate
+from tests.test_v5_1_taste_sleep_loop import _make_env, _seed_candidate, _seed_cluster
 from mica.knowledge import web_capture
 from mica.knowledge.reading_reports import ReadingSource
+from mica.knowledge.reading_sources import ExternalReadingBound
 from mica.knowledge.workspace import WorkspaceError
+from mica.search.pipeline import get_search_runtime
 
 _TITLE = "Evidence on Dynamic Batching"
 _URL = "https://example.org/article"
@@ -83,10 +85,12 @@ def test_prepare_item_reuses_the_candidate_capture(tmp_path: Path, monkeypatch: 
 
 
 def test_keep_candidate_l2_stores_html_original_with_verbatim_anchor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    env = _make_env(tmp_path)
+    env, calls = _make_env(tmp_path), []
     cid = _candidate(env, tmp_path)
-    monkeypatch.setattr(web_capture, "capture", lambda url, **_kw: _page())
+    monkeypatch.setattr(web_capture, "capture", lambda url, **_kw: calls.append(url) or _page())
+    env.reading_sources.prepare("candidate", cid)  # 桌面端入库不联网：原件先取回到本地
     kept = env.briefing.keep_candidate_l2(env.sources.list()[0]["id"], cid, request_id="keep-original")
+    assert len(calls) == 1  # 入库不再抓取
     item, page = kept["item"], kept["knowledge_page"]
     assert item["media_type"] == "text/html" and item["filename"].endswith(".html")
     view = env.workspace.get_item(item["id"])
@@ -99,15 +103,39 @@ def test_keep_candidate_l2_stores_html_original_with_verbatim_anchor(tmp_path: P
     assert link["source_id"] == revision.removeprefix("source:") and digest
 
 
-def test_keep_candidate_l2_falls_back_to_snapshot_without_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    env = _make_env(tmp_path)
-    cid = _candidate(env, tmp_path)
-    monkeypatch.setattr(web_capture, "capture", lambda url, **_kw: (_ for _ in ()).throw(WorkspaceError("offline", 422)))
-    kept = env.briefing.keep_candidate_l2(env.sources.list()[0]["id"], cid, request_id="keep-snapshot")
+def test_keep_requires_fetched_original_on_desktop_and_im_fetches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """桌面端入库不联网：没取回原件就提示先取回；IM 端没有「先下载」入口，入库时自动取件，取不到退回摘要快照。"""
+    env, calls = _make_env(tmp_path), []
+    src = env.sources.add(title="Public feed", domain="AI算力", url="https://example.org/rss", adapter="rss")
+    cluster_id, cid = _seed_cluster(env, source_id=src["id"], title=_TITLE, url=_URL, excerpt=_EXCERPT, domain="AI算力")
+    monkeypatch.setattr(web_capture, "capture", lambda url, **_kw: calls.append(url) or (_ for _ in ()).throw(WorkspaceError("offline", 422)))
+    with pytest.raises(WorkspaceError, match="入库前请先取回"):
+        env.briefing.keep_signal(cluster_id, request_id="keep-desktop")
+    assert calls == []
+    kept = env.briefing.keep_signal(cluster_id, request_id="keep-im", require_original=False)
+    assert calls == [_URL]
     item = kept["item"]
     assert item["media_type"] == "text/plain" and item["filename"].endswith(".txt")
     assert "核心增量" in env.workspace.get_item(item["id"])["text"]  # 退回摘要快照
     assert env.reading_sources.html_original("item", item["id"]) == ("", "")
+
+
+def test_original_ready_follows_the_fetched_original(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """信号簇与信息流载荷带 original_ready：取回原文后由假变真，前端据此先出「先取回原文」。"""
+    env = _make_env(tmp_path)
+    src = env.sources.add(title="Public feed", domain="AI算力", url="https://example.org/rss", adapter="rss")
+    cluster_id, cid = _seed_cluster(env, source_id=src["id"], title=_TITLE, url=_URL, excerpt=_EXCERPT, domain="AI算力")
+
+    def cluster() -> dict[str, Any]:
+        return next(c for c in env.briefing.radar_clusters(tier="T1")["clusters"] if c["id"] == cluster_id)
+
+    def entry() -> dict[str, Any]:
+        return next(c for c in env.discovery.candidates(status="all", domain="", source_id=src["id"], offset=0)["candidates"] if c["id"] == cid)
+
+    assert cluster()["original_ready"] is False and entry()["original_ready"] is False
+    monkeypatch.setattr(web_capture, "capture", lambda url, **_kw: _page())
+    env.reading_sources.prepare("candidate", cid)
+    assert cluster()["original_ready"] is True and entry()["original_ready"] is True
 
 
 def test_keep_pdf_candidate_keeps_the_pdf_original(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -116,14 +144,7 @@ def test_keep_pdf_candidate_keeps_the_pdf_original(tmp_path: Path, monkeypatch: 
     pdf_hash = env.workspace.write_object(b"%PDF-1.4 stub")
     with env.workspace.connection(write=True) as db:
         db.execute("INSERT INTO paper_downloads(candidate_id,source_hash) VALUES (?,?)", (cid, pdf_hash))
-    text_hash = env.workspace.write_object(_FULL.encode())
-
-    def fake_prepare(target_type: str, target_id: str, **_kw: Any) -> ReadingSource:
-        return ReadingSource("pdf-source", _TITLE, "https://arxiv.org/pdf/2401.12345", "full_text", text_hash, "public_source", pdf_hash)
-
-    monkeypatch.setattr(env.reading_sources, "prepare", fake_prepare)
-    with env.workspace.connection(write=True) as db:  # 真实流程里 prepare 会登记版本，假替身要补上
-        env.reading_sources._insert(db, fake_prepare("candidate", cid), pdf_hash)
+    env.reading_sources.capture(env.reading_sources.candidate(cid), _FULL, original_hash=pdf_hash)  # 如同取文时登记原件
     kept = env.briefing.keep_candidate_l2(env.sources.list()[0]["id"], cid, request_id="keep-pdf")
     item = kept["item"]
     assert item["media_type"] == "application/pdf"
@@ -257,3 +278,106 @@ def test_card_claim_thesis_extracts_both_doc_kinds() -> None:
     assert "448G SerDi 已流片" in report_card_thesis({"markdown": web_new})
     assert "448G SerDes 已完成硅验证" in report_card_thesis({"markdown": legacy_web_gemini})
     assert report_card_thesis({"markdown": "## 可信度与存疑点\n无论点节"}) == ""
+
+
+# ---------- 外部伴读报告的绑定：原文版本前移不得让报告失联 ----------
+
+def _keep(env: Any, cid: str) -> dict[str, Any]:
+    """与 keep_candidate 处理器同序：原件先取回到本地，收藏后把已有伴读绑到条目上。"""
+    env.reading_sources.prepare("candidate", cid)
+    kept = env.briefing.keep_candidate_l2(env.sources.list()[0]["id"], cid, request_id=f"keep-{cid[:8]}")
+    env.reading_sources.link_kept_item("candidate", cid, kept["item"], reading_candidate_id=kept["reading_candidate_id"],
+                                       material_revision=kept["reading_material_revision"])
+    return kept["item"]
+
+
+def _save(env: Any, cid: str, revision: str, tail: str) -> None:
+    env.reading_sources.save_external_report("candidate", cid, revision=revision, markdown=f"# 伴读\n\n{tail}")
+
+
+def test_keep_after_external_report_keeps_it_reachable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """先导入报告再收藏：报告跟随新取到的全文，发现页与智库条目都可见且可检索。"""
+    env = _make_env(tmp_path)
+    cid = _candidate(env, tmp_path)
+    rs = env.reading_sources
+    _save(env, cid, rs.external_report("candidate", cid)["external_revision"], "先导入后收藏 gyjhk。")
+    monkeypatch.setattr(web_capture, "capture", lambda url, **_kw: _page())
+    item = _keep(env, cid)
+    for target_type, target_id in (("candidate", cid), ("item", item["id"])):
+        assert rs.external_report(target_type, target_id)["external_report"]["markdown"].endswith("gyjhk。")
+    rt = get_search_runtime(env.workspace)
+    rt.coordinator.ensure_indexed()
+    assert rt.coordinator.read_document(f"report:{item['id']}") is not None
+
+
+def test_keep_never_shadows_report_when_refetched_text_changed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """旧壳全文上绑了报告，收藏时站点正文已变：宁可退回摘要快照，也不让报告失联。"""
+    env = _make_env(tmp_path)
+    cid = _candidate(env, tmp_path)
+    pages = iter([web_capture.Page(_FULL, ""), web_capture.Page(_FULL + "\n\nUpdated body.", _SNAPSHOT)])
+    monkeypatch.setattr(web_capture, "capture", lambda url, **_kw: next(pages))
+    rs = env.reading_sources
+    shell = rs.prepare("candidate", cid)
+    _save(env, cid, "source:" + shell.id, "正文变了也不丢 tkwv。")
+    item = _keep(env, cid)
+    assert rs.external_report("candidate", cid)["external_revision"] == "source:" + shell.id
+    assert rs.external_report("item", item["id"])["external_report"]["markdown"].endswith("tkwv。")
+
+
+def test_recapture_carries_report_only_when_text_is_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """文本未变的重抓（如旧壳补原件）报告跟着走；正文变了的，报告留在原版本并尊重「保留已绑定版本」。"""
+    env = _make_env(tmp_path)
+    cid = _candidate(env, tmp_path)
+    pages = iter([web_capture.Page(_FULL, ""), _page(), web_capture.Page(_FULL + " Site updated.", _SNAPSHOT)])
+    monkeypatch.setattr(web_capture, "capture", lambda url, **_kw: next(pages))
+    rs = env.reading_sources
+    shell = rs.prepare("candidate", cid)
+    _save(env, cid, "source:" + shell.id, "补原件后仍在 ukjm。")
+    fresh = rs.prepare("candidate", cid, refresh=True)
+    assert rs.external_report("candidate", cid)["external_revision"] == "source:" + fresh.id
+    with pytest.raises(ExternalReadingBound):
+        rs.prepare("candidate", cid, refresh=True, preserve_external=True)
+    assert rs.external_report("candidate", cid)["external_report"]["markdown"].endswith("ukjm。")
+
+
+def test_candidate_report_stays_indexed_after_item_recapture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """先收藏后在发现页导入报告，再打开智库详情页触发重抓：报告仍可见、仍可检索。"""
+    env = _make_env(tmp_path)
+    cid = _candidate(env, tmp_path)
+    monkeypatch.setattr(web_capture, "capture", lambda url, **_kw: _page())
+    item = _keep(env, cid)
+    rs = env.reading_sources
+    _save(env, cid, rs.external_report("candidate", cid)["external_revision"], "先收藏后报告 plmq。")
+    rt = get_search_runtime(env.workspace)
+    rt.coordinator.ensure_indexed()
+    assert rt.coordinator.read_document(f"report:{item['id']}") is not None
+    rs.prepare("item", item["id"], refresh=True)
+    rt.coordinator.ensure_indexed()
+    assert rt.coordinator.read_document(f"report:{item['id']}") is not None, "条目改挂新原文版本后报告应仍在索引里"
+    assert rs.external_report("item", item["id"])["external_report"]["markdown"].endswith("plmq。")
+
+
+def test_saved_external_report_can_be_deleted_over_http(tmp_path: Path) -> None:
+    """防覆盖守卫只约束导入：DELETE 必须删得掉已导入的结果，而不是恒 409 或空转。"""
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from mica.api.reading_reports import reading_external_report
+    from mica.main import workspace_error
+
+    env = _make_env(tmp_path)
+    cid = _candidate(env, tmp_path)
+    revision = env.reading_sources.external_report("candidate", cid)["external_revision"]
+    app = Starlette(
+        routes=[Route("/api/v1/reader/{target_type}/{target_id}/external-report", reading_external_report, methods=["PUT", "DELETE"])],
+        exception_handlers={WorkspaceError: workspace_error},
+    )
+    for name in ("workspace", "usage", "reading_sources"):
+        setattr(app.state, name, getattr(env, name))
+    client = TestClient(app)
+    path = f"/api/v1/reader/candidate/{cid}/external-report"
+    assert client.put(path, json={"revision": revision, "markdown": "# 伴读\n\n可删除 zqxd。"}).status_code == 200
+    assert client.put(path, json={"revision": revision, "markdown": "再导入"}).status_code == 409, "已保存后仍不得覆盖导入"
+    assert client.request("DELETE", path, json={"revision": revision}).status_code == 200
+    assert env.reading_sources.external_report("candidate", cid)["external_report"] is None

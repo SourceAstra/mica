@@ -13,6 +13,7 @@ from datetime import timedelta
 from typing import Any
 
 from .discovery_papers import DiscoveryPapers, arxiv_id, has_pdf_attachment
+from mica.core.schema import track_search_changes
 from . import runlog, web_capture
 from .cover_extract import save_candidate_cover
 from .output_language import read_value
@@ -111,6 +112,8 @@ class ReadingSources:
                 external_revision TEXT NOT NULL,
                 PRIMARY KEY (item_id,item_source_hash)
             )""")
+            track_search_changes(db, "reading_item_sources", "reading_source_revisions",
+                                 "external_reading_reports", "reading_item_external_revisions")
 
     @staticmethod
     def _source_from_row(row: sqlite3.Row, visibility: str) -> ReadingSource:
@@ -307,6 +310,24 @@ class ReadingSources:
             raise WorkspaceError("绑定的原件不是有效 PDF", 422)
         return data
 
+    def _sync_search_target(self, target_type: str, target_id: str) -> None:
+        if target_type == "candidate":
+            self.workspace.sync_search(reconcile=True, sync_relations=False)
+            return
+        if target_type not in ("item", "knowledge_page"):
+            return
+        try:
+            item_id = target_id
+            if target_type == "knowledge_page":
+                with self.workspace.connection() as db:
+                    entry = KnowledgeStore._entry(KnowledgeStore._current(db, target_id))
+                    item_id = str(entry.get("source_item_id") or "")
+            if not item_id:
+                return
+            self.workspace.sync_search(item_id=item_id, sync_relations=False)
+        except Exception as exc:
+            runlog.log("SEARCH", "target", "deferred", target=target_id, error=type(exc).__name__)
+
     def save_external_report(self, target_type: str, target_id: str, *, revision: str, markdown: str | None) -> dict[str, Any]:
         if markdown is not None and (not markdown.strip() or len(markdown.encode("utf-8")) > MAX_TEXT_BYTES):
             raise WorkspaceError("外部报告不能为空且不能超过正文大小上限", 422)
@@ -326,6 +347,22 @@ class ReadingSources:
                     self._backfill_candidate_summary(
                         db, target_id, page_title=report_card_title(report["markdown"]), title_origin="reading_inferred",
                     )
+                    rows = db.execute(  # 已收藏的同地址条目一并锚定，之后重抓原文报告也不失联
+                        """SELECT i.id, i.source_hash FROM items i JOIN item_revisions ir ON ir.revision_id=i.revision_id
+                           WHERE json_extract(ir.metadata,'$.origin_url')=? AND json_extract(ir.metadata,'$.visibility')='public_source'
+                             AND COALESCE(json_extract(ir.metadata,'$.status'),'')!='withdrawn'""",
+                        (self._candidate(db, target_id).url,),
+                    ).fetchall()
+                else:
+                    iid = target_id if target_type == "item" else str(KnowledgeStore._entry(KnowledgeStore._current(db, target_id)).get("source_item_id") or "")
+                    rows = db.execute("SELECT id, source_hash FROM items WHERE id=?", (iid,)).fetchall() if iid else []
+                for row in rows:  # 报告锚定在条目上：条目改挂别的原文版本后仍可见、可检索
+                    db.execute(
+                        """INSERT INTO reading_item_external_revisions(item_id,item_source_hash,external_revision)
+                           VALUES(?,?,?) ON CONFLICT(item_id,item_source_hash) DO UPDATE SET external_revision=excluded.external_revision""",
+                        (row["id"], row["source_hash"], revision),
+                    )
+        self._sync_search_target(target_type, target_id)
         return {"external_report": report}
 
     def edit_report(self, target_type: str, target_id: str, *, kind: str, revision: str, version: str, markdown: str) -> None:
@@ -371,6 +408,7 @@ class ReadingSources:
                     db, target_id, page_title=report_card_title(markdown),
                     title_origin="reading_inferred", replaceable_title=prev_report_title,
                 )
+        self._sync_search_target(target_type, target_id)
 
     @staticmethod
     def _captured_by_origin(db: sqlite3.Connection, origin: str, excerpt_hash: str, *,
@@ -381,13 +419,14 @@ class ReadingSources:
             (origin, excerpt_hash, match_full_text)).fetchone()
         return ReadingSources._source_from_row(row, "public_source") if row else None
 
-    def _captured(self, db: sqlite3.Connection, candidate: ReadingCandidate) -> ReadingSource | None:
+    @classmethod
+    def _captured(cls, db: sqlite3.Connection, candidate: ReadingCandidate) -> ReadingSource | None:
         if has_pdf_attachment(candidate.url):
             paper = db.execute("SELECT source_hash FROM paper_downloads WHERE candidate_id=?", (candidate.id,)).fetchone()
             if paper and paper["source_hash"]:
-                return self._pdf_source(db, candidate, paper["source_hash"])
-        direct = self._captured_by_origin(db, candidate.origin, candidate.capture_key,
-                                          match_full_text=not candidate.feed_content_revision)
+                return cls._pdf_source(db, candidate, paper["source_hash"])
+        direct = cls._captured_by_origin(db, candidate.origin, candidate.capture_key,
+                                         match_full_text=not candidate.feed_content_revision)
         if direct or candidate.feed_content_revision:
             return direct
         # 对称复用同源智库资料已生成的内置伴读原件，避免跨端重复伴读。
@@ -406,11 +445,20 @@ class ReadingSources:
                ORDER BY (r.coverage='full_text') DESC, rr.created_at DESC LIMIT 1""",
             (origin,),
         ).fetchone()
-        return self._source_from_row(row, "public_source") if row else None
+        return cls._source_from_row(row, "public_source") if row else None
 
     def captured_candidate(self, candidate_id: str) -> ReadingSource | None:
         with self.workspace.connection() as db:
             return self._captured(db, self._candidate(db, candidate_id))
+
+    @classmethod
+    def ready_for_keep(cls, db: sqlite3.Connection, candidate_id: str) -> bool:
+        """桌面端入库不联网：网页须已取回全文；PDF 另走论文下载/快照路径，入库本身不联网。"""
+        candidate = cls._candidate(db, candidate_id)
+        if has_pdf_attachment(candidate.url):
+            return True
+        source = cls._captured(db, candidate)
+        return bool(source and source.coverage == "full_text")
 
     def page_url(self, target_type: str, target_id: str) -> str:
         """目标对应的公开网页地址，供可见窗口打开。"""
@@ -440,7 +488,7 @@ class ReadingSources:
                 if has_pdf_attachment(candidate.url):
                     if preserve_external:
                         raise WorkspaceError("请先手动下载 PDF 原件", 409)
-                    from mica.api.workspace import _pdf_text_python  # 知识层不静态依赖 API 层，沿用 IM 引擎既有做法
+                    from mica.ingest.doc_extract import extract_pdf_text as _pdf_text_python
 
                     papers = DiscoveryPapers(self.workspace)
                     papers.download(target_id)
@@ -625,8 +673,8 @@ class ReadingSources:
 
     @staticmethod
     def _html_title(raw_html: str) -> str:
-        m = re.search(r"<title[^>]*>(.*?)</title>", raw_html or "", re.I | re.S)
-        return " ".join(html.unescape(m.group(1)).split())[:300] if m else ""
+        from mica.ingest.html_clean import extract_html_title
+        return extract_html_title(raw_html, max_len=300)
 
     @staticmethod
     def _merge_summary(cur: str, snippet: str, title: str, url: str, is_mobile: bool) -> str:
@@ -634,7 +682,7 @@ class ReadingSources:
         is_ph = (
             not s
             or s.endswith("（待打开伴读取回原文）")
-            or s in ("来自飞书投喂", "来自微信投喂", "来自其他来源", title.strip(), url.strip())
+            or s in ("来自飞书投喂", "来自微信投喂", "来自企业微信投喂", "来自钉钉投喂", "来自其他来源", title.strip(), url.strip())
             or s.startswith(("http://", "https://"))
         )
         if is_ph:
@@ -755,14 +803,19 @@ class ReadingSources:
             existing = self._captured(db, current)
             if not force and existing and (existing.coverage == "full_text" or coverage == "excerpt"):
                 return existing
-            if preserve_external and db.execute(
-                "SELECT 1 FROM external_reading_reports WHERE revision=?",
-                (self._external_revision(db, "candidate", current.id),),
-            ).fetchone():
+            text_hash = hashlib.sha256(encoded).hexdigest()
+            bound = db.execute("SELECT revision FROM external_reading_reports WHERE revision=?",
+                               (self._external_revision(db, "candidate", current.id),)).fetchone()
+            old = db.execute("SELECT text_hash FROM reading_source_revisions WHERE id=?",
+                             (bound["revision"].removeprefix("source:"),)).fetchone() if bound else None
+            # 版本即将前移：首次取到全文是同一篇文章、文本未变（如旧壳补原件）时报告跟着走，正文变了则留在原版本
+            carry = bool(bound) and (bound["revision"].startswith("candidate:")
+                                      or (old is not None and old["text_hash"] == text_hash))
+            if bound and not carry and preserve_external:
                 raise ExternalReadingBound()
             if original_hash:
                 self.workspace.read_object(original_hash)
-            text_hash = self.workspace.write_object(encoded)
+            self.workspace.write_object(encoded)
             source_hash = original_hash or text_hash
             url = _public_origin(candidate.origin)
             title = self._backfill_candidate_summary(db, candidate.id, text, page_title=page_title) if coverage == "full_text" else ""
@@ -773,6 +826,11 @@ class ReadingSources:
             db.execute("""INSERT INTO reading_source_captures(origin,excerpt_hash,source_id) VALUES(?,?,?)
                 ON CONFLICT(origin,excerpt_hash) DO UPDATE SET source_id=excluded.source_id""",
                 (candidate.origin, excerpt_hash, source.id))
+            if carry:
+                new_revision = self._external_revision(db, "candidate", current.id)
+                db.execute("UPDATE external_reading_reports SET revision=? WHERE revision=?", (new_revision, bound["revision"]))
+                db.execute("UPDATE reading_item_external_revisions SET external_revision=? WHERE external_revision=?",
+                           (new_revision, bound["revision"]))
         return source
 
     @staticmethod
@@ -822,13 +880,14 @@ class ReadingSources:
                            reading_linked=captured.id[:12], coverage=captured.coverage)
             if reading_candidate_id and material_revision is not None:
                 revision = self._external_revision(db, "candidate", candidate_id)
-                if revision.startswith("candidate:") and db.execute(
+                if db.execute(
                     "SELECT 1 FROM external_reading_reports WHERE revision=?", (revision,),
                 ).fetchone():
                     db.execute("""INSERT INTO reading_item_external_revisions
                         (item_id,item_source_hash,external_revision) VALUES(?,?,?)
                         ON CONFLICT(item_id,item_source_hash) DO NOTHING""",
                         (item["id"], item["source_sha256"], revision))
+        self._sync_search_target("item", str(item["id"]))
 
     def extracted_pdf_text(self, source_hash: str) -> str | None:
         with self.workspace.connection() as db:

@@ -29,7 +29,7 @@ from .intelligence import (
 from .screening_rules import (
     L1_UNMATCHED_TOPIC_REASON, TASTE_SUPPRESSION_REASON,
     empirical_l1_admission_score, evaluate_l1_noise, evaluate_l1_verdict,
-    evaluate_l2_gate, evaluate_l2_verdict, l1_can_reopen, select_l1_empirical_admissions,
+    evaluate_l2_verdict, l1_can_reopen, select_l1_empirical_admissions,
 )
 from .discovery_preferences import PROFILE_EXCLUDED_REASON
 from .discovery_lineage import set_source_decision, source_decision_allows, version_of
@@ -1405,6 +1405,7 @@ class DiscoveryService:
                         policy_record=policy_record,
                         domain_anchors=domain_anchors,
                         l1_admitted_ids=l1_admitted_ids,
+                        protected_ids=chunk_protected_ids,
                         renew_lease=lambda: self._renew_job_lease(token),
                     )
                 except PartialScreeningFailure as exc:
@@ -1451,15 +1452,17 @@ class DiscoveryService:
                                 continue  # 旧裁决缺少可供本地复判的简报。
                             if entry.brief is not None:
                                 config = policy_for(policy_record, row["domain"])
-                                reason, fit = evaluate_l1_noise(row, config, taste_context=taste_context,
-                                                                discovery_profile=active.get("profile"))
-                                if reason == L1_UNMATCHED_TOPIC_REASON and row["id"] in l1_admitted_ids:
-                                    reason = None
-                                if not reason and entry.brief.method == "model":
-                                    reason = evaluate_l2_gate(asdict(entry.brief), config.get("policy") or {},
-                                                              confirmed_focus=bool(fit.confirmed_direction_id))
+                                verdict, fit = evaluate_l1_verdict(row, config, taste_context=taste_context,
+                                                                   discovery_profile=active.get("profile"))
+                                if verdict and verdict.reason == L1_UNMATCHED_TOPIC_REASON and row["id"] in l1_admitted_ids:
+                                    verdict = None
+                                if not verdict and entry.brief.method == "model":
+                                    verdict = evaluate_l2_verdict(asdict(entry.brief), config.get("policy") or {},
+                                                                  confirmed_focus=bool(fit.confirmed_direction_id))
+                                reason = verdict.reason if verdict else None
                                 entry = PreprocessedEntry("filtered" if reason else "selected", reason or (
-                                    entry.reason if entry.decision == "selected" else ""), entry.brief, entry.model_uid)
+                                    entry.reason if entry.decision == "selected" else ""), entry.brief, entry.model_uid,
+                                    verdict.rule_id if verdict else "")
                         needs_retry = entry.decision == "selected" and entry.brief is None
                         if needs_retry and not entry.model_uid:
                             continue
@@ -1473,8 +1476,8 @@ class DiscoveryService:
                         cluster_key = entry.brief.cluster_key if entry.brief else None
                         changed = db.execute(
                             f"""INSERT INTO discovery_screenings
-                               (candidate_id,decision,reason,model_uid,screened_at,material_revision,brief_json,score_json,cluster_key,profile_revision_id,taste_revision)
-                           SELECT c.id,?,?,?,?,c.material_revision,?,?,?,?,? FROM feed_candidates c
+                               (candidate_id,decision,reason,model_uid,screened_at,material_revision,brief_json,score_json,cluster_key,profile_revision_id,taste_revision,policy_revision_id)
+                           SELECT c.id,?,?,?,?,c.material_revision,?,?,?,?,?,? FROM feed_candidates c
                            JOIN discovery_jobs j ON j.stage='screening' AND j.token=?
                            WHERE c.id=? AND c.seen_at=? AND c.material_revision=? AND j.lease_until>?
                              AND EXISTS(SELECT 1 FROM feed_sources s WHERE s.id=c.source_id AND s.status<>'paused')
@@ -1483,7 +1486,8 @@ class DiscoveryService:
                                decision=excluded.decision,reason=excluded.reason,model_uid=excluded.model_uid,
                                screened_at=excluded.screened_at,material_revision=excluded.material_revision,
                                brief_json=excluded.brief_json,score_json=excluded.score_json,cluster_key=excluded.cluster_key,
-                               profile_revision_id=excluded.profile_revision_id,taste_revision=excluded.taste_revision
+                               profile_revision_id=excluded.profile_revision_id,taste_revision=excluded.taste_revision,
+                               policy_revision_id=excluded.policy_revision_id
                            WHERE discovery_screenings.material_revision IS NOT excluded.material_revision
                               OR discovery_screenings.decision='selected'
                               OR discovery_screenings.reason LIKE '{LEGACY_TASTE_FILTER_PATTERN}'
@@ -1494,7 +1498,7 @@ class DiscoveryService:
                         (
                             entry.decision, entry.reason, entry.model_uid, finished,
                             _json(brief) if entry.brief else None,
-                            score_json, cluster_key, profile_revision, taste_revision,
+                            score_json, cluster_key, profile_revision, taste_revision, policy_revision,
                             token, row["id"], row["seen_at"], row["material_revision"], finished,
                         ),
                         ).rowcount

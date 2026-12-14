@@ -29,7 +29,7 @@ def _representative_references(db: sqlite3.Connection, item_ids: set[str]) -> se
         if r["item_id"] in item_ids
     }
     protected = set()
-    excluded = {"items", "item_revisions", "material_briefs", "library_curation"}
+    excluded = {"items", "item_revisions", "item_topics", "material_briefs", "library_curation"}
     for (table,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table'"):
         if table in excluded or table.startswith(("item_search", "sqlite_")):
             continue
@@ -106,7 +106,8 @@ def apply(store: WorkspaceStore, plan: dict, batch: str) -> dict:
                VALUES (?,?,?,?,?,?,?,?)""",
             ((item_id, *record, curated_at) for item_id, record in values.items()),
         )
-        return {"batch": batch, "applied": len(values), "dispositions": dict(Counter(row["disposition"] for row in decisions.values()))}
+    store.sync_search(reconcile=True)
+    return {"batch": batch, "applied": len(values), "dispositions": dict(Counter(row["disposition"] for row in decisions.values()))}
 
 
 def restore(store: WorkspaceStore, batch: str) -> dict:
@@ -114,6 +115,7 @@ def restore(store: WorkspaceStore, batch: str) -> dict:
         for statement in SCHEMA:
             db.execute(statement)
         count = db.execute("DELETE FROM library_curation WHERE batch_id=?", (batch,)).rowcount
+    store.sync_search(reconcile=True)
     return {"batch": batch, "restored_records": count}
 
 

@@ -16,7 +16,9 @@ import tempfile
 import time
 import zipfile
 from contextlib import closing
+from dataclasses import asdict
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .platform_compat import fsync_file, sync_dir
 
@@ -25,7 +27,7 @@ LEGACY_FORMAT = "mica.workspace-backup/1"
 FORMAT = "mica.workspace-backup/2"
 SUPPORTED_FORMATS = (LEGACY_FORMAT, FORMAT)
 V1_EXCLUDED = ("catalog.d", "figures")
-V2_INCLUDES = ("runtime.sqlite", "objects/sha256", "catalog.d", "figures")
+V2_INCLUDES = ("runtime.sqlite", "objects/sha256", "catalog.d", "figures", "skills", "llm_providers")
 MAX_FILES = 100_000
 MAX_BYTES = 20 * 1024**3
 MAX_MANIFEST = 32 * 1024**2
@@ -36,6 +38,13 @@ FIGURE_FILE = re.compile(
     r"figures/(?:_shared/)?[0-9a-f]{32}/(?!\.)[^/\\\x00]+\.(?:png|jpe?g|webp|svg|gif)\Z",
     re.IGNORECASE,
 )
+from .skills.spec import VALID_SKILL_SLOTS
+
+_BACKUP_SKILL_SLOTS = "|".join((*VALID_SKILL_SLOTS, "briefing"))
+SKILL_FILE = re.compile(
+    rf"skills/(?:{_BACKUP_SKILL_SLOTS})/[a-z0-9][a-z0-9_-]{{0,63}}/(?:SKILL\.md|references/(?!\.)[^/\\:\x00]+\.md)\Z"
+)
+PROVIDER_FILE = "llm_providers/providers.json"
 REFERENCES = {
     "items": ("source_hash",),
     "paper_downloads": ("source_hash",),
@@ -135,8 +144,48 @@ def _is_safe_archive_path(name: str, fmt: str) -> bool:
     if name == "runtime.sqlite" or OBJECT.fullmatch(name) is not None:
         return True
     if fmt == FORMAT:
-        return CATALOG_FILE.fullmatch(name) is not None or FIGURE_FILE.fullmatch(name) is not None
+        return CATALOG_FILE.fullmatch(name) is not None or FIGURE_FILE.fullmatch(name) is not None or SKILL_FILE.fullmatch(name) is not None or name == PROVIDER_FILE
     return False
+
+
+def _provider_backup_payload(spec) -> dict:
+    from .packs.codec import assert_no_forbidden_keys
+
+    def check(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
+                if re.search(r"apikey|secret|password|authorization|credential|cookie|token$", normalized) or normalized == "auth":
+                    raise ValueError("厂商声明包含敏感字段")
+                check(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                check(child)
+        elif isinstance(value, str) and re.search(r"(?i)(?:bearer\s+\S+|sk-[a-z0-9_-]{8,}|(?:api[_-]?key|secret|password|token)\s*[:=]\s*\S+)", value):
+            raise ValueError("厂商声明包含明文凭据")
+        elif isinstance(value, str) and value.startswith(("http://", "https://")):
+            parts = urlsplit(value)
+            if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+                raise ValueError("厂商声明地址含凭据或额外参数")
+
+    payload = asdict(spec)
+    for key in ("source", "extra"):
+        payload.pop(key)
+    payload["reasoning_rules"] = [{k: v for k, v in rule.items() if k in (
+        "pattern", "wire", "levels", "mandatory", "min_budget", "default_level", "payload_map",
+    )} for rule in spec.reasoning_rules]
+    payload["pricing"] = [{k: v for k, v in price.items() if k in (
+        "prefix", "input_per_1m", "output_per_1m", "cache_read_per_1m", "cache_write_per_1m",
+        "input_per_m", "output_per_m", "cache_read_per_m", "cache_write_per_m",
+    )} for price in spec.pricing]
+    endpoint = urlsplit(spec.base_url)
+    if endpoint.username is not None or endpoint.password is not None or endpoint.query or endpoint.fragment:
+        raise ValueError("厂商地址包含凭据或额外参数")
+    if spec.default_env and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", spec.default_env):
+        raise ValueError("厂商环境变量名无效")
+    assert_no_forbidden_keys(payload, status_code=422)
+    check(payload)
+    return payload
 
 
 def _collect_optional_assets(data: Path, files: dict[str, Path]) -> None:
@@ -202,6 +251,45 @@ def _collect_optional_assets(data: Path, files: dict[str, Path]) -> None:
                     if len(files) >= MAX_FILES:
                         raise BackupError("归档对象数量超过上限")
 
+    skills_root = data / "skills"
+    if skills_root.exists() or skills_root.is_symlink():
+        skills_root = _safe_path(skills_root)
+        if not skills_root.is_dir():
+            raise BackupError("skills 路径无效")
+        for slot_dir in sorted(skills_root.iterdir()):
+            if slot_dir.is_symlink():
+                raise BackupError("技能目录不得包含符号链接")
+            if not slot_dir.is_dir():
+                continue
+            for skill_dir in sorted(slot_dir.iterdir()):
+                if skill_dir.is_symlink():
+                    raise BackupError("技能目录不得包含符号链接")
+                if not skill_dir.is_dir():
+                    continue
+                skill_md = skill_dir / "SKILL.md"
+                if skill_md.is_symlink():
+                    raise BackupError("技能文件不得为符号链接")
+                if skill_md.is_file():
+                    rel = skill_md.relative_to(data).as_posix()
+                    if SKILL_FILE.fullmatch(rel):
+                        files[rel] = skill_md
+                        if len(files) >= MAX_FILES:
+                            raise BackupError("归档对象数量超过上限")
+                refs_dir = skill_dir / "references"
+                if refs_dir.is_symlink():
+                    raise BackupError("技能参考目录不得为符号链接")
+                if refs_dir.is_dir():
+                    for ref_file in sorted(refs_dir.iterdir()):
+                        if ref_file.is_symlink():
+                            raise BackupError("技能参考文件不得为符号链接")
+                        if not ref_file.is_file():
+                            continue
+                        rel_ref = ref_file.relative_to(data).as_posix()
+                        if SKILL_FILE.fullmatch(rel_ref):
+                            files[rel_ref] = ref_file
+                            if len(files) >= MAX_FILES:
+                                raise BackupError("归档对象数量超过上限")
+
 
 def create(archive: Path, data_dir: Path = DEFAULT_DATA) -> dict:
     data, archive = _safe_path(data_dir), _safe_path(archive)
@@ -224,6 +312,31 @@ def create(archive: Path, data_dir: Path = DEFAULT_DATA) -> dict:
             target_db.close()
             source_db.close()
         files = {"runtime.sqlite": snapshot, **_inventory(data)}
+        from .llm.providers import parse_provider_config_file
+
+        provider_root, providers, excluded = data / "llm_providers", [], []
+        if provider_root.is_dir() and not provider_root.is_symlink():
+            for path in sorted(provider_root.iterdir(), key=lambda p: (p.suffix == ".json", p.name)):
+                if path.name.startswith("_") or path.suffix not in (".toml", ".json"):
+                    continue
+                try:
+                    if path.is_symlink() or not path.is_file():
+                        raise ValueError("厂商配置路径无效")
+                    specs = parse_provider_config_file(path)
+                except Exception:
+                    excluded.append(path.relative_to(data).as_posix())
+                    continue
+                for index, spec in enumerate(specs):
+                    try:
+                        providers.append(_provider_backup_payload(spec))
+                    except Exception:
+                        excluded.append(f"{path.relative_to(data).as_posix()}#{index + 1}")
+        elif provider_root.exists() or provider_root.is_symlink():
+            excluded.append("llm_providers")
+        if providers:
+            provider_copy = temp / "providers.json"
+            provider_copy.write_text(json.dumps({"providers": providers}, ensure_ascii=False), encoding="utf-8")
+            files[PROVIDER_FILE] = provider_copy
         manifest_files = {}
         total = 0
         for name, path in files.items():
@@ -242,6 +355,7 @@ def create(archive: Path, data_dir: Path = DEFAULT_DATA) -> dict:
             "scope": "sqlite-snapshot-cas-packs-and-figures",
             "includes": list(V2_INCLUDES),
             "private": True,
+            "excluded": excluded,
         }
         encoded = json.dumps(manifest, ensure_ascii=False, sort_keys=True).encode("utf-8")
         if len(encoded) > MAX_MANIFEST:
@@ -256,7 +370,7 @@ def create(archive: Path, data_dir: Path = DEFAULT_DATA) -> dict:
         fsync_file(staged)
         os.link(staged, archive)  # 排他发布，拒绝覆盖既有归档。
         _sync(archive.parent)
-    return {"archive": str(archive), "format": FORMAT, "files": len(files), "bytes": total, "includes": list(V2_INCLUDES)}
+    return {"archive": str(archive), "format": FORMAT, "files": len(files), "bytes": total, "includes": list(V2_INCLUDES), "excluded": excluded}
 
 
 def _sync(path: Path) -> None:
@@ -271,9 +385,11 @@ def _validate(archive: Path, stage: Path) -> dict:
             names = [entry.filename for entry in entries]
             if len(names) != len(set(names)) or len(names) > MAX_FILES + 1 or "manifest.json" not in names:
                 raise BackupError("归档文件清单重复、缺失或超过上限")
-            if bundle.getinfo("manifest.json").file_size > MAX_MANIFEST:
+            with bundle.open("manifest.json") as source:
+                raw_manifest = source.read(MAX_MANIFEST + 1)
+            if len(raw_manifest) > MAX_MANIFEST:
                 raise BackupError("归档清单超过上限")
-            manifest = json.loads(bundle.read("manifest.json"))
+            manifest = json.loads(raw_manifest)
             fmt = manifest.get("format") if isinstance(manifest, dict) else None
             if not isinstance(manifest, dict) or fmt not in SUPPORTED_FORMATS or not isinstance(manifest.get("files"), dict):
                 raise BackupError("归档格式或版本不受支持")
@@ -313,6 +429,14 @@ def _validate(archive: Path, stage: Path) -> dict:
                     os.fsync(output.fileno())
                 if size != record["size"] or digest.hexdigest() != record["sha256"]:
                     raise BackupError("归档文件摘要校验失败")
+                if name == PROVIDER_FILE:
+                    from .llm.providers import parse_provider_config_file
+                    try:
+                        projected = {"providers": [_provider_backup_payload(spec) for spec in parse_provider_config_file(target)]}
+                        if json.loads(target.read_text(encoding="utf-8")) != json.loads(json.dumps(projected)):
+                            raise ValueError("厂商声明未规范化")
+                    except Exception as exc:
+                        raise BackupError("归档厂商声明无效或包含敏感字段") from exc
                 if match:
                     if digest.hexdigest() != "".join(match.groups()):
                         raise BackupError("CAS 路径与对象摘要不一致")
@@ -325,6 +449,7 @@ def _validate(archive: Path, stage: Path) -> dict:
                 "files": len(files),
                 "bytes": total,
                 "includes": list(V2_INCLUDES) if fmt == FORMAT else ["runtime.sqlite", "objects/sha256"],
+                "excluded": manifest.get("excluded", []),
             }
             if fmt == LEGACY_FORMAT:
                 result["excluded"] = list(V1_EXCLUDED)
@@ -347,12 +472,20 @@ def restore(archive: Path, new_dir: Path) -> dict:
     with tempfile.TemporaryDirectory(prefix=".mica-restore-", dir=target.parent) as directory:
         stage = Path(directory) / "verified"
         result = _validate(archive, stage)
-        target.mkdir(mode=0o700)  # 全部校验通过后才排他占用目标。
-        try:
-            os.replace(stage, target)
-        except BaseException:
-            target.rmdir()
-            raise
+        if os.name == "nt":
+            os.rename(stage, target)  # Windows 的 MoveFileEx 不能以目录替换已存在目录；rename 对不存在目标本身排他。
+        else:
+            target.mkdir(mode=0o700)  # 全部校验通过后才排他占用目标。
+            try:
+                os.replace(stage, target)
+            except BaseException:
+                target.rmdir()
+                raise
+        # 独立检索索引可由恢复后的主库与 CAS 自动再生，确保不携带脏索引文件
+        for stale in ("search_index.db", "search_index.db-wal", "search_index.db-shm"):
+            sp = target / stale
+            if sp.exists():
+                sp.unlink()
         _sync(target.parent)
     return {**result, "data_dir": str(target)}
 

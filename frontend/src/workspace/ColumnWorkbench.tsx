@@ -22,7 +22,7 @@ import {
 import { api, date, message } from "./api";
 import { normalizeUnifiedVerdict, SignalFeedbackBar, submitUnifiedFeedback } from "./EvaluationBadge";
 import type { EvaluateResponse } from "./EvaluationBadge";
-import { MarkdownView } from "./MarkdownView";
+import { MarkdownView, SafeLink } from "./MarkdownView";
 import { buildThemeSynthesis, type ThemeSynthesisPayload } from "./RelatedDocsPanel";
 import { CardVisualCover, hasCardVisualCover } from "./MetricCover";
 import { stripInlineMd, TechnicalReadingWorkbench } from "./TechnicalReading";
@@ -169,16 +169,10 @@ function RelatedHoverButton({
                     {doc.title}
                   </button>
                   {doc.origin_url ? (
-                    <a
-                      className="v5-rel-pop-url"
-                      href={doc.origin_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      title={doc.origin_url}
-                    >
+                    <SafeLink className="v5-rel-pop-url" href={doc.origin_url} title={doc.origin_url}>
                       <ExternalLink size={11} style={{ flex: "none" }} aria-hidden="true" />
                       <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{doc.origin_url}</span>
-                    </a>
+                    </SafeLink>
                   ) : (
                     <span className="v5-rel-pop-url">{doc.domain} · 仅本地资料</span>
                   )}

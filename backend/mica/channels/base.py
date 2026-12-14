@@ -16,6 +16,8 @@ from typing import Any, Callable
 
 import httpx
 
+from mica.ingest.http_client import build_http_client
+
 from mica.channels.cards import (
     CardDoc,
     build_briefing_header_card,
@@ -44,7 +46,8 @@ from mica.channels.protocol import (
     ReadingReportView,
     SignalCardView,
 )
-from mica.knowledge.workspace import WorkspaceError
+from mica.knowledge.sources import public_url
+from mica.knowledge.workspace import MAX_SOURCE_BYTES, WorkspaceError
 
 LOGGER = logging.getLogger(__name__)
 
@@ -375,7 +378,7 @@ class QrBootstrapManager:
             self._sessions.pop(k, None)
 
     def start(self) -> QrLoginState:
-        now = time.time()
+        now = time.monotonic()
         with self._lock:
             self._prune(now)
         token, qr_url, ttl = self._begin_fn()
@@ -399,7 +402,7 @@ class QrBootstrapManager:
         )
 
     def poll(self, qr_id: str) -> QrLoginState:
-        now = time.time()
+        now = time.monotonic()
         with self._lock:
             self._prune(now)
             sess = self._sessions.get(qr_id)
@@ -416,7 +419,7 @@ class QrBootstrapManager:
 
         try:
             status, payload = self._poll_fn(token)
-        except (httpx.HTTPError, OSError):
+        except (httpx.HTTPError, OSError, ValueError):
             return QrLoginState(qr_id=qr_id, qr_url=sess["qr_url"], qr_data_url=sess["qr_data_url"], status="wait", message=self._wait_message)
 
         if status == "confirmed" and isinstance(payload, dict):
@@ -526,9 +529,11 @@ class AsyncLoopRunner:
                             if asyncio.iscoroutine(res):
                                 await res
                     current = asyncio.current_task()
-                    for task in asyncio.all_tasks(loop):
-                        if task is not current:
-                            task.cancel()
+                    pending = [task for task in asyncio.all_tasks(loop) if task is not current]
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
                     loop.stop()
 
                 asyncio.ensure_future(_close(), loop=loop)
@@ -599,13 +604,18 @@ class BaseChannelPlugin:
                 return False
             self._auto_bind_until = 0.0
         rt = self._rt()
-        cfg = dict(rt.get_config(self.manifest.id) or {})
+        cfg = self._raw_config()
         peers = [str(p).strip() for p in (cfg.get("allowed_peers") or []) if str(p).strip()]
         if clean not in peers:
             peers.append(clean)
             cfg["allowed_peers"] = peers
             rt.save_config_raw(self.manifest.id, cfg)
         return True
+
+    def _raw_config(self) -> dict[str, Any]:
+        """读取未经 Schema 投影的原始配置，避免把 *_configured 合成字段写回库。"""
+        rt = self._rt()
+        return dict(getattr(rt, "get_config_raw", rt.get_config)(self.manifest.id) or {})
 
     def _validate_enabled_peers(self, config: dict[str, Any], peer_label: str) -> None:
         peers = config.get("allowed_peers") or []
@@ -640,7 +650,7 @@ class BaseChannelPlugin:
     def _http_client(self) -> httpx.Client:
         with self._lock:
             if self._http is None or self._http.is_closed:
-                self._http = httpx.Client(trust_env=False, timeout=20.0, follow_redirects=True)
+                self._http = build_http_client(20.0, allow_proxy=False, follow_redirects=True)
             return self._http
 
     def _close_http(self) -> None:
@@ -674,10 +684,19 @@ class BaseChannelPlugin:
         clean = (url or "").strip()
         if not clean.startswith(("http://", "https://")):
             raise WorkspaceError(f"{self.manifest.name}文件缺少有效下载地址", 422)
-        resp = self._http_client().get(clean)
-        if resp.status_code != 200:
-            raise WorkspaceError(f"{self.manifest.name}下载文件失败 ({resp.status_code})", 502)
-        return resp.content
+        too_large = f"{self.manifest.name}文件超过 {MAX_SOURCE_BYTES // 1024 // 1024} MiB 限制"
+        with self._http_client().stream("GET", public_url(clean)) as resp:
+            if resp.status_code != 200:
+                raise WorkspaceError(f"{self.manifest.name}下载文件失败 ({resp.status_code})", 502)
+            length = resp.headers.get("content-length")
+            if length is not None and (not length.isdecimal() or int(length) > MAX_SOURCE_BYTES):
+                raise WorkspaceError(too_large, 413)
+            buf = bytearray()
+            for chunk in resp.iter_bytes(65536):  # 逐块限长：对端文件大小不可信，不能整包读入
+                buf.extend(chunk)
+                if len(buf) > MAX_SOURCE_BYTES:
+                    raise WorkspaceError(too_large, 413)
+        return bytes(buf)
 
     def _prepare_outbound_file(
         self,
@@ -777,7 +796,7 @@ class BaseChannelPlugin:
     ) -> list[str]:
         rt = self._rt()
         rt.save_secret(self.manifest.id, secret_field, secret_value)
-        cfg = dict(rt.get_config(self.manifest.id) or {})
+        cfg = self._raw_config()
         cfg.update(config_patch)
         peers = [str(p).strip() for p in (cfg.get("allowed_peers") or []) if str(p).strip()]
         clean_peer = peer_id.strip()

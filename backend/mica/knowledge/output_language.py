@@ -21,7 +21,7 @@ def read_value(db):
         return dict(DEFAULT)
     value = json.loads(row[0]) if row else dict(DEFAULT)
     if not isinstance(value, dict) or value.get('version') != 1 or not isinstance(value.get('language'), str) or value.get('language') not in {item['id'] for item in OPTIONS} or not isinstance(value.get('private_model_uid'), str):
-        from .workspace import WorkspaceError
+        from mica.core.primitives import WorkspaceError
         raise WorkspaceError('输出语言配置版本超出当前支持范围', 409)
     return value
 

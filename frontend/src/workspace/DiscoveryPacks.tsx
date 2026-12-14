@@ -93,7 +93,9 @@ export function DiscoveryPacks({ domains, onChanged }: Props) {
   const [busyPreview, setBusyPreview] = useState(false);
   const [busyProbe, setBusyProbe] = useState(false);
   const [busyApply, setBusyApply] = useState(false);
+  const [busyUninstall, setBusyUninstall] = useState(false);
   const [preview, setPreview] = useState<PackPreview | null>(null);
+  const previewReqIdRef = useRef(0);
 
   // 3. 已生效扩展包（用户安装 + 官方内置）
   const [installed, setInstalled] = useState<InstalledPack[]>([]);
@@ -152,6 +154,7 @@ export function DiscoveryPacks({ domains, onChanged }: Props) {
   async function handlePreview(override?: { raw_text?: string; filename?: string; url?: string }) {
     setError("");
     setNotice("");
+    const reqId = ++previewReqIdRef.current;
     setBusyPreview(true);
     try {
       const payload: Record<string, unknown> = {};
@@ -170,14 +173,16 @@ export function DiscoveryPacks({ domains, onChanged }: Props) {
         method: "POST",
         body: JSON.stringify(payload),
       });
+      if (reqId !== previewReqIdRef.current) return; // 已被后发的预览请求取代
       setPreview(res);
       setSyncSources(true);
       requestAnimationFrame(() => previewRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }));
     } catch (err) {
+      if (reqId !== previewReqIdRef.current) return;
       setPreview(null);
       setError(message(err));
     } finally {
-      setBusyPreview(false);
+      if (reqId === previewReqIdRef.current) setBusyPreview(false);
     }
   }
 
@@ -186,11 +191,18 @@ export function DiscoveryPacks({ domains, onChanged }: Props) {
     setError("");
     setBusyProbe(true);
     try {
+      // 探针会把 url 规范化（重定向/嗅探），结果须按下标回填而非按 url 匹配。
+      const targets = preview.add_sources.slice(0, 20);
       const res = await api<{ results: PackSourceCandidate[] }>("/sources/probe", {
         method: "POST",
-        body: JSON.stringify({ sources: preview.add_sources.slice(0, 20) }),
+        body: JSON.stringify({ sources: targets }),
+        timeoutMs: 90000,
       });
-      const probeByUrl = new Map(res.results.map((item) => [item.url, item.probe]));
+      const probeByUrl = new Map<string, PackSourceCandidate["probe"]>();
+      targets.forEach((orig, idx) => {
+        const item = res.results[idx];
+        if (item) probeByUrl.set(orig.url, item.probe);
+      });
       setPreview((cur) =>
         cur
           ? {
@@ -203,7 +215,8 @@ export function DiscoveryPacks({ domains, onChanged }: Props) {
           : cur,
       );
       const okCount = res.results.filter((r) => r.probe?.ok).length;
-      setNotice(`试采体检完成：${okCount}/${res.results.length} 个来源当前可正常读取。`);
+      const capped = preview.add_sources.length > targets.length ? `（仅体检前 ${targets.length} 个，共 ${preview.add_sources.length} 个）` : "";
+      setNotice(`试采体检完成：${okCount}/${res.results.length} 个来源当前可正常读取${capped}。`);
     } catch (err) {
       setError(message(err));
     } finally {
@@ -249,6 +262,8 @@ export function DiscoveryPacks({ domains, onChanged }: Props) {
       onChanged();
     } catch (err) {
       setError(message(err));
+      await loadInstalled(); // 半失败（包已落盘但来源同步出错）时列表不能失步
+      onChanged();
     } finally {
       setBusyApply(false);
     }
@@ -273,7 +288,9 @@ export function DiscoveryPacks({ domains, onChanged }: Props) {
   }
 
   async function handleUninstall(targetFilename: string) {
+    if (!window.confirm(`确定卸载扩展包「${targetFilename}」吗？（已启用的本地订阅源不受影响）`)) return;
     setError("");
+    setBusyUninstall(true);
     try {
       await api(`/packs/installed/${encodeURIComponent(targetFilename)}`, { method: "DELETE" });
       setNotice(`已卸载扩展包 ${targetFilename}（已启用的本地订阅源不受影响）。`);
@@ -281,6 +298,8 @@ export function DiscoveryPacks({ domains, onChanged }: Props) {
       onChanged();
     } catch (err) {
       setError(message(err));
+    } finally {
+      setBusyUninstall(false);
     }
   }
 
@@ -346,9 +365,13 @@ export function DiscoveryPacks({ domains, onChanged }: Props) {
                   <button
                     className="workspace-btn"
                     type="button"
-                    onClick={() => {
-                      void navigator.clipboard?.writeText(exported.content);
-                      setNotice(`已复制 ${exported.filename} 内容到剪贴板。`);
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(exported.content);
+                        setNotice(`已复制 ${exported.filename} 内容到剪贴板。`);
+                      } catch {
+                        setError("复制失败，请在下方展开内容后手动选中复制。");
+                      }
                     }}
                   >
                     <Copy size={14} aria-hidden="true" /> 复制
@@ -594,6 +617,7 @@ export function DiscoveryPacks({ domains, onChanged }: Props) {
                           <button
                             className="workspace-btn"
                             type="button"
+                            disabled={busyUninstall}
                             onClick={() => void handleUninstall(item.filename)}
                           >
                             <Trash2 size={14} aria-hidden="true" /> 卸载

@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from . import material_catalog as catalog
 from .output_language import QA, read_value as read_output_language, workspace_words, template_words
+from mica.core.schema import track_search_changes
 from mica.knowledge.gate import VerificationGate
 from mica.knowledge.workspace import PAGE_SIZE, WorkspaceError, WorkspaceStore, _id, _json, _now
 
@@ -83,6 +85,8 @@ class KnowledgeStore:
                 db.execute(
                     "ALTER TABLE knowledge_pages ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'human_verified'"
                 )
+            track_search_changes(db, "knowledge_pages", "knowledge_revisions")
+        self.workspace.search_page_entry = self._read_entry
 
     @staticmethod
     def _current(db: Any, page_id: str) -> Any:
@@ -115,13 +119,14 @@ class KnowledgeStore:
                 self.workspace.rename_item_title(meta["source_item_id"], title)
             except WorkspaceError:
                 pass
+        self.workspace.sync_search(page_id=page_id)
         return {"entry": meta}
 
-    def _read_entry(self, row: Any) -> dict[str, Any]:
+    def _read_entry(self, row: Any, *, source_db: Any = None) -> dict[str, Any]:
         entry = self._entry(row)
         try:
             self.workspace.read_object(row["body_hash"])
-            with self.workspace.connection() as db:
+            with (nullcontext(source_db) if source_db is not None else self.workspace.connection()) as db:
                 item = self._evidence(
                     db, entry["source_item_id"], entry["source_revision_id"]
                 )
@@ -517,6 +522,7 @@ class KnowledgeStore:
             )
             saved_entry = self._entry(self._current(db, entry["id"]))
 
+        self.workspace.sync_search(page_id=saved_entry["id"])
         for hook in self._publish_hooks:
             hook(saved_entry)
         return saved_entry
@@ -600,18 +606,9 @@ class KnowledgeStore:
             self._evidence(db, entry["source_item_id"], entry["source_revision_id"])
             item_row = WorkspaceStore._item(db, entry["source_item_id"])
             item_meta = json.loads(item_row["metadata"])
-            if item_meta.get("trust_tier") != "human_verified" or item_meta.get("status") == "ai_anchored":
-                item_meta["trust_tier"] = "human_verified"
-                item_meta["status"] = "excerpt_reviewed"
-                item_meta["updated_at"] = _now()
-                db.execute(
-                    "UPDATE item_revisions SET metadata=? WHERE revision_id=?",
-                    (_json(item_meta), item_row["revision_id"]),
-                )
-                db.execute(
-                    "UPDATE items SET trust_tier='human_verified', updated_at=? WHERE id=?",
-                    (item_meta["updated_at"], item_meta["id"]),
-                )
+            self.workspace.mark_item_verified(
+                item_meta["id"], db=db, update_status=True, sync_index=False
+            )
             entry["trust_tier"] = "human_verified"
             entry["updated_at"] = _now()
             db.execute(
@@ -622,7 +619,9 @@ class KnowledgeStore:
                 "UPDATE knowledge_pages SET trust_tier='human_verified' WHERE id=?",
                 (page_id,),
             )
-            return self._read_entry(self._current(db, page_id))
+            verified = self._read_entry(self._current(db, page_id))
+        self.workspace.sync_search(item_id=entry.get("source_item_id") or "", page_id=page_id)
+        return verified
 
     def diff(
         self,
@@ -762,21 +761,29 @@ class KnowledgeStore:
         if len(scored) < 5 and terms:
             need = 5 - len(scored)
             covered_sources = {e.get("source_item_id") for _, e in scored if e.get("source_item_id")}
-            fts_terms = ['"' + re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff_-]+", "", t) + '"' for t in terms if len(t) >= 3]
+            from mica.search.pipeline import get_search_runtime
+            from mica.search.port import RetrievalFilter
+
+            rt = get_search_runtime(self.workspace)
+            rt.coordinator.ensure_indexed()
+            flt = RetrievalFilter(domains=(domain,) if domain else (), scope="active")
+            doc_res = rt.pipeline.search_docs(query, flt, limit=24)
+            cand_item_ids = [
+                str(c.meta.get("source_id") or "")
+                for c in doc_res.hits
+                if c.meta.get("source_type") == "item" and c.meta.get("source_id")
+            ]
             cand_rows: list[Any] = []
             with self.workspace.connection() as db:
-                if fts_terms:
-                    try:
-                        cand_rows = db.execute(
-                            f"""SELECT ir.metadata FROM item_search s
-                               JOIN items i ON i.id=s.item_id
-                               JOIN item_revisions ir ON ir.revision_id=i.revision_id
-                               {catalog.JOIN}
-                               WHERE item_search MATCH ? AND {catalog.SCOPES['active']} LIMIT 24""",
-                            (" OR ".join(fts_terms[:5]),),
-                        ).fetchall()
-                    except Exception:
-                        cand_rows = []
+                if cand_item_ids:
+                    ph = ",".join("?" for _ in cand_item_ids)
+                    cand_rows = db.execute(
+                        f"""SELECT ir.metadata FROM items i
+                           JOIN item_revisions ir ON ir.revision_id=i.revision_id
+                           {catalog.JOIN}
+                           WHERE i.id IN ({ph}) AND {catalog.SCOPES['active']}""",
+                        cand_item_ids,
+                    ).fetchall()
                 if not cand_rows:
                     cand_rows = db.execute(
                         f"""SELECT ir.metadata FROM items i
@@ -963,6 +970,7 @@ class KnowledgeStore:
                 (request_id, digest, entry["revision_id"]),
             )
             retracted = self._entry(self._current(db, page_id))
+        self.workspace.sync_search(page_id=page_id)
         for hook in self._publish_hooks:
             hook(retracted)
         return retracted
@@ -999,6 +1007,7 @@ class KnowledgeStore:
             )
             updated = self._entry(self._current(db, page_id))
             updated["topics"] = clean
+        self.workspace.sync_search(page_id=page_id)
         return updated
 
     def delete_page(
@@ -1023,6 +1032,7 @@ class KnowledgeStore:
             except WorkspaceError as exc:
                 if exc.status != 404:
                     raise
+        self.workspace.sync_search(page_id=page_id)
         return {
             "deleted": page_id,
             "deleted_source_item_id": deleted_source_item_id,

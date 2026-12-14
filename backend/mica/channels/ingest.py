@@ -65,9 +65,7 @@ def is_restricted_url(url: str) -> bool:
     return host in RESTRICTED_DOMAINS or any(host.endswith(f".{d}") for d in RESTRICTED_DOMAINS)
 
 
-def _extract_html_title(raw_html: str) -> str:
-    m = _TITLE_RE.search(raw_html or "")
-    return re.sub(r"\s+", " ", html_lib.unescape(m.group(1))).strip()[:300] if m else ""
+from mica.ingest.html_clean import extract_html_title as _extract_html_title
 
 
 def ensure_mobile_submit_source(workspace: WorkspaceStore) -> str:
@@ -127,7 +125,7 @@ def ingest_mobile_url(
     raw_url: str, title_hint: str = "", note: str = "", channel_id: str = "feishu",
 ) -> dict[str, Any]:
     """统一将手机投喂的网页 / 公开 PDF / 受限链接落入收件箱，0-Token 顺手预抓取原件。"""
-    from mica.api.workspace import _pdf_text_python
+    from mica.ingest.doc_extract import extract_pdf_text as _pdf_text_python
 
     norm_url = normalize_url(raw_url)
     try:
@@ -196,7 +194,7 @@ def ingest_mobile_file(
     file_name: str, data: bytes, channel_id: str = "feishu", note: str = "",
 ) -> dict[str, Any]:
     """统一将手机上传的文件附件暂存至本地 CAS + 收件箱（默认勾选私密）。"""
-    from mica.api.workspace import MEDIA_TYPES, _docx_text, _pdf_text_python
+    from mica.ingest.doc_extract import MEDIA_TYPES, extract_docx_text as _docx_text, extract_pdf_text as _pdf_text_python
 
     clean_name = (file_name or "mobile_file").replace("\\", "/").rsplit("/", 1)[-1].strip()
     ext = Path(clean_name).suffix.lower()

@@ -549,6 +549,8 @@ export type DiscoveryCandidate = SourceCandidate & {
   evaluation?: EvaluationSummary | null;
   user_verdict?: SignalCluster["user_verdict"];
   paper?: DiscoveryPaper | null;
+  /** 原件是否已在本地；false 时入库前要先取回（缺省视为已就绪） */
+  original_ready?: boolean;
   excerpt_processing?: {
     attempts: number; next_attempt_at: string | null; last_attempt_at: string | null;
     error: string | null; exhausted: number | boolean;
@@ -1190,6 +1192,8 @@ export type SignalCluster = {
   cover_kind?: "web_image" | "pdf_figure" | "pdf_page1" | "";
   cover_meta?: string;
   paper?: DiscoveryPaper | null;
+  /** 原件是否已在本地；false 时入库前要先取回（缺省视为已就绪） */
+  original_ready?: boolean;
   evaluation?: EvaluationSummary | null;
   user_verdict:
     | "high_value"

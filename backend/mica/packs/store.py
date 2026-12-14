@@ -9,10 +9,12 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from mica.knowledge.licensed_sources import PROVIDERS
 from mica.knowledge.sources import DomainBranchStore, SourceStore, _https_get, public_url
@@ -160,6 +162,8 @@ class PackStore:
             url,
             "application/toml, application/json, text/plain, application/xml, text/xml",
             deadline_seconds=8.0,
+            check_dns=True,
+            max_bytes=MAX_PACK_BYTES + 1,
         )
         if len(body) > MAX_PACK_BYTES:
             raise WorkspaceError("远程知识包体积超过 512KB 上限", 422)
@@ -199,6 +203,7 @@ class PackStore:
         if not isinstance(pack, dict) or pack.get("schema_version") not in (1, PACK_SCHEMA_VERSION):
             raise WorkspaceError("配置包格式或 schema_version 不受支持", 422)
         assert_safe_text(json.dumps(pack, ensure_ascii=False))
+        assert_no_forbidden_keys(pack, status_code=422)
 
         source_format = str(pack.get("source_format") or "json")
         pack_id, pack_name, version = self._pack_identity(pack)
@@ -312,7 +317,18 @@ class PackStore:
 
         self.user_catalog_dir.mkdir(parents=True, exist_ok=True)
         target = self.user_catalog_dir / filename
-        target.write_text(toml_text + "\n", encoding="utf-8")
+        stale = [
+            item["filename"] for item in catalog.inspect_user_catalog_files(self.user_catalog_dir)
+            if item["pack_id"] == parsed["pack"]["id"] and item["filename"] != filename
+        ]
+        tmp = self.user_catalog_dir / f".pending-{uuid4().hex[:8]}-{filename}.tmp"
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(toml_text + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+        for name in stale:
+            (self.user_catalog_dir / name).unlink(missing_ok=True)
         catalog.load_catalog_bundle(self.user_catalog_dir)
         return {
             "installed": True,

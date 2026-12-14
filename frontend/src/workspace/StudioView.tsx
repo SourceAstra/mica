@@ -1338,6 +1338,16 @@ export function StudioView({
                   <button type="button" className="workspace-primary" onClick={() => openOutput(o)}>
                     <PenLine size={14} aria-hidden="true" /> 继续创作
                   </button>
+                  <button
+                    type="button"
+                    className="v5-card-delete"
+                    aria-label={`删除草稿 ${o.title || "（未命名草稿）"}`}
+                    title="删除此草稿"
+                    disabled={deletingId === o.id}
+                    onClick={() => setDeleteTarget(o)}
+                  >
+                    <Trash2 size={15} aria-hidden="true" />
+                  </button>
                 </div>
               ))}
             </div>

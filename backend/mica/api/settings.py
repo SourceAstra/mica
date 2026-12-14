@@ -72,23 +72,36 @@ def _version_tuple(text: str) -> tuple[int, ...]:
     return tuple(map(int, match.groups())) if match else ()
 
 
+def _asset_key() -> str:
+    """本机安装包标识，与 publish.sh 写进 latest.json assets 的键一致。"""
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine().lower(), platform.machine().lower())
+    return f"{sys.platform}-{'x64' if arch == 'amd64' and sys.platform == 'win32' else arch}"
+
+
+def _platform_download(assets: object) -> tuple[str, str]:
+    """按本机系统与架构挑安装包直链；清单里没有对应包时为空，前端改指发布页。"""
+    url = str((assets.get(_asset_key()) if isinstance(assets, dict) else "") or "")
+    label = {"linux": "Linux 版", "win32": "Windows 版"}.get(sys.platform, platform.system())
+    return url, f"下载 {label}" if url else ""
+
+
 def _extract_release_highlights(raw: object, *, limit: int = 5) -> list[str]:
     """从 release body 或 notes 列表中提取最多 limit 条简洁更新亮点。"""
     if isinstance(raw, list):
         return [str(x).strip()[:160] for x in raw if str(x).strip()][:limit]
-    text = str(raw or "").strip()
+    # 只取本次更新，不带「历史版本」节；保留 **标题** 供前端分出「标题 + 说明」
+    text = str(raw or "").split("## 历史版本", 1)[0].strip()
     if not text:
         return []
     out: list[str] = []
     for line in text.splitlines():
         s = line.strip()
-        if not s or s.startswith("#") or s.startswith("<!--"):
+        if not s or s.startswith(("#", "<!--", ">")):
             continue
         if re.match(r"^[-*•]\s+", s):
             s = re.sub(r"^[-*•]\s+", "", s).strip()
         elif out:
             continue
-        s = re.sub(r"\*\*(.+?)\*\*", r"\1", s)
         if s:
             out.append(s[:160])
         if len(out) >= limit:
@@ -98,19 +111,20 @@ def _extract_release_highlights(raw: object, *, limit: int = 5) -> list[str]:
 
 def _check_github_release() -> dict[str, object]:
     """镜像有更新时直接返回，否则向 GitHub 核对。"""
-    import httpx
+    from mica.ingest.http_client import build_http_client
 
     err_gitee = ""
     try:
         # Gitee 是国内站：必须禁用环境代理直连——trust_env=True 会吃终端里的
         # HTTP(S)_PROXY，请求绕道代理后拿到的非 JSON 会被误报成网络故障。
-        with httpx.Client(timeout=5.0, follow_redirects=True, trust_env=False) as client:
+        with build_http_client(5.0, target_url=GITEE_LATEST_JSON, allow_proxy=False, follow_redirects=True) as client:
             resp = client.get(GITEE_LATEST_JSON, headers={"User-Agent": "mica-updates"})
         if resp.status_code == 200:
             data = resp.json()
             tag = str(data.get("version") or "").strip()
             if (version := _version_tuple(tag)) > _version_tuple(__version__):
                 latest = tag.lstrip("vV")
+                download_url, download_label = _platform_download(data.get("assets"))
                 return {
                     "state": "ok",
                     "latest": latest,
@@ -118,6 +132,8 @@ def _check_github_release() -> dict[str, object]:
                     "release_url": GITEE_RELEASES_PAGE,
                     "gitee_url": GITEE_RELEASES_PAGE,
                     "github_url": RELEASES_PAGE,
+                    "download_url": download_url,
+                    "download_label": download_label,
                     "published_at": str(data.get("date") or data.get("published_at") or "").strip()[:10],
                     "highlights": _extract_release_highlights(data.get("highlights") or data.get("notes") or data.get("summary")),
                     "source": "gitee",
@@ -129,7 +145,7 @@ def _check_github_release() -> dict[str, object]:
         err_gitee = f"{type(exc).__name__}: {exc}"
 
     try:
-        with httpx.Client(timeout=6.0, follow_redirects=True) as client:
+        with build_http_client(6.0, target_url=RELEASES_API, allow_proxy=True, follow_redirects=True) as client:
             resp = client.get(RELEASES_API, headers={"Accept": "application/vnd.github+json", "User-Agent": "mica-updates"})
         if resp.status_code != 200:
             return {
@@ -155,6 +171,8 @@ def _check_github_release() -> dict[str, object]:
         "release_url": RELEASES_PAGE,
         "gitee_url": GITEE_RELEASES_PAGE,
         "github_url": RELEASES_PAGE,
+        "download_url": "",  # GitHub 兜底链路不带分平台清单，前端改指发布页
+        "download_label": "",
         "published_at": str(rel.get("published_at") or "").strip()[:10],
         "highlights": _extract_release_highlights(rel.get("body")),
         "source": "github",

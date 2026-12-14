@@ -240,7 +240,7 @@ def test_fetch_web_cover_for_url_backfills_tavily_or_web_candidate(tmp_path: Pat
     good_png = _make_png(640, 400)
     page_html = '<html><head><meta property="og:image" content="https://cdn.example.com/harness-hero.png" /></head><body><p>hi</p></body></html>'
 
-    def fake_get(url, accept, **kwargs):
+    def fake_get(url, accept, *, deadline_seconds=None, check_dns=False, max_bytes=0, extra_headers=None):
         if url == "https://blog.example.com/agent-harness":
             return page_html.encode("utf-8"), url
         if url == "https://cdn.example.com/harness-hero.png":

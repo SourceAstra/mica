@@ -167,9 +167,9 @@ def _title_tokens(text: str) -> set[str]:
 
 
 def _jaccard(a: set[str], b: set[str]) -> float:
-    if not a or not b:
-        return 0.0
-    return len(a & b) / len(a | b)
+    from mica.search.primitives import jaccard
+
+    return jaccard(a, b)
 
 
 def _source_tier_from_row(row: Any) -> str:
@@ -783,11 +783,12 @@ class BriefingService:
             existing_cids = {m["candidate_id"] for m in members}
             existing_urls = {m["url"] for m in members}
             attached_dups: list[dict[str, Any]] = []
+            dedup_threshold = float(((domain_configs.get(primary["domain"]) or {}).get("policy") or {}).get("dedup_threshold", 0.78))
             if p_sig is not None and dedup_indexed:
                 for dr, d_sig in dedup_indexed:
                     if dr["domain"] != primary["domain"] or dr["id"] in existing_cids or dr["url"] in existing_urls:
                         continue
-                    if _is_duplicate_title(*d_sig, *p_sig, 0.78):
+                    if _is_duplicate_title(*d_sig, *p_sig, dedup_threshold):
                         attached_dups.append({
                             "candidate_id": dr["id"],
                             "source_id": dr["source_id"],
@@ -1308,6 +1309,7 @@ class BriefingService:
         primary_material: dict[str, tuple[str | None, int | None]] = {}
         paper_by_cluster: dict[str, dict[str, Any]] = {}
         core_by_cluster: dict[str, dict[str, str]] = {}
+        original_ready: dict[str, bool] = {}
         cover_attempts = 0
         web_cover_missing: list[tuple[str, str]] = []
         for m in member_rows:
@@ -1320,6 +1322,7 @@ class BriefingService:
                     key: brief[key] for key in ("core_claim", "core_result", "core_claim_evidence", "core_result_evidence")
                     if isinstance(brief.get(key), str) and brief[key]
                 }
+                original_ready[m["cluster_id"]] = self.reading_sources.ready_for_keep(db, m["candidate_id"])
             paper_hash = member.pop("paper_hash")
             paper_item_id = member.pop("paper_item_id")
             if m["is_primary"] and paper_hash and not member["cover_hash"] and cover_attempts < 6:
@@ -1392,6 +1395,8 @@ class BriefingService:
                     "cover_kind": (primary_m or {}).get("cover_kind") or "",
                     "cover_meta": (primary_m or {}).get("cover_meta") or "",
                     "paper": paper_by_cluster.get(r["id"]),
+                    # 没有出处的聚合信号没有原件可取，视为已就绪
+                    "original_ready": not (primary_m and primary_m.get("url")) or original_ready.get(r["id"], False),
                     "user_verdict": evaluation.get("verdict") if evaluation else None,
                     "evaluation": evaluation,
                     "members": members,
@@ -1591,14 +1596,22 @@ class BriefingService:
 
     def _keep_original(
         self, *, candidate_id: str, url: str, filename: str, title: str, domain: str,
-        raw_excerpt: str, key_points: list[str], topics: list[str] | None,
+        raw_excerpt: str, key_points: list[str], topics: list[str] | None, require_original: bool = True,
     ) -> tuple[dict[str, Any] | None, str]:
         """收藏即原件：PDF/网页快照直接入库并锚定原文逐字片段；只有全文入库全文快照；取不到退回摘要快照。"""
         text, source = "", None
         if candidate_id and url:
+            if require_original:
+                with self.workspace.connection() as db:
+                    ready = self.reading_sources.ready_for_keep(db, candidate_id)
+                if not ready:
+                    raise WorkspaceError("入库前请先取回网页原文或下载 PDF 原件", 409)
             try:
-                source = self.reading_sources.prepare("candidate", candidate_id, upgrade_excerpt=True, budget=15)
-                if source.coverage == "full_text":
+                # 桌面端只认已取回到本地的原件；IM 端没有「先下载」入口，保留入库时自动取件。
+                # 重抓到的正文若与已绑定外部报告的版本不同，宁可退回摘要快照，也不让报告失联
+                source = (self.reading_sources.captured_candidate(candidate_id) if require_original
+                          else self.reading_sources.prepare("candidate", candidate_id, upgrade_excerpt=True, budget=15, preserve_external=True))
+                if source is not None and source.coverage == "full_text":
                     text = self.workspace.read_object(source.text_hash).decode("utf-8")
             except WorkspaceError:
                 source = None
@@ -1652,10 +1665,12 @@ class BriefingService:
         request_id: str,
         topics: list[str] | None = None,
         candidate_id: str = "",
+        require_original: bool = True,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         item, fetched_text = self._keep_original(
             candidate_id=candidate_id, url=url, filename=filename, title=title, domain=domain,
             raw_excerpt=raw_excerpt, key_points=key_points, topics=topics,
+            require_original=require_original,
         )
         if item is not None and item["media_type"] == "application/pdf":
             return item, None  # PDF 原件沿用论文收藏语义：入库不自动发布知识页
@@ -1736,8 +1751,9 @@ class BriefingService:
 
     def keep_signal(
         self, cluster_id: str, *, request_id: str = "", topics: list[str] | None = None,
+        require_original: bool = True,
     ) -> dict[str, Any]:
-        """一键 L2 沉淀：自动抓文、自动定位精确摘录行号并发布为 ai_anchored 知识页。"""
+        """一键 L2 沉淀：定位精确摘录行号并发布为 ai_anchored 知识页；桌面端不联网（原件须已取回），IM 端自动取件。"""
         with self.workspace.connection() as db:
             row = db.execute("SELECT * FROM signal_clusters WHERE id=?", (cluster_id,)).fetchone()
             if row is None:
@@ -1783,6 +1799,7 @@ class BriefingService:
             request_id=request_id or f"keep-signal:{cluster_id}",
             topics=topics,
             candidate_id=primary["id"] if primary else "",
+            require_original=require_original,
         )
         with self.workspace.connection(write=True) as db:
             sibling_ids = self._sibling_cluster_ids(db, cluster_id)

@@ -69,6 +69,7 @@ while [[ $# -gt 0 ]]; do
         --dry-run) DRY_RUN=true ;;
         --skip-release) SKIP_RELEASE=true ;;
         --repush-only) REPUSH_ONLY=true ;;
+        --snapshot) SNAPSHOT_ONLY=true ;;
         v[0-9]*|[0-9]*) TAG="$1" ;;
         *) printf '未知参数: %s\n用法: ./publish.sh [vX.Y.Z]\n' "$1" >&2; exit 1 ;;
     esac
@@ -109,13 +110,24 @@ gitee_token() {
 }
 
 write_latest_json() {
-    # 关于页「检查更新」Gitee 优先读 raw/master/latest.json。
+    # 「检查更新」与右下角更新弹窗读 raw/master/latest.json：分平台安装包直链 + 本次更新说明。
     local download_url="https://gitee.com/$GITEE_OWNER_REPO/releases/download/${TAG}/Mica-Setup-${VERSION}-x64.zip"
-    python3 - "$MICA_ROOT/latest.json" "$VERSION" "$download_url" <<'PY'
+    python3 - "$MICA_ROOT/latest.json" "$VERSION" "$download_url" \
+        "https://github.com/$GITHUB_OWNER_REPO/releases/download/${TAG}" "$(notes_file || true)" \
+        "$ASSET_DIR"/mica_${VERSION}_*.deb <<'PY'
 import json, sys
 from datetime import date
-path, version, url = sys.argv[1], sys.argv[2], sys.argv[3]
-payload = {"version": version, "date": date.today().isoformat(), "download_url": url}
+from pathlib import Path
+path, version, win_url, github_base, notes, *debs = sys.argv[1:]
+assets = {"win32-x64": win_url}
+for deb in debs:
+    if Path(deb).is_file():  # 按 dist 实际产物登记，没出的架构不给直链
+        assets[f"linux-{Path(deb).stem.rsplit('_', 1)[1]}"] = f"{github_base}/{Path(deb).name}"
+notes_path = Path(notes) if notes else None
+payload = {
+    "version": version, "date": date.today().isoformat(), "download_url": win_url,
+    "assets": assets, "notes": notes_path.read_text(encoding="utf-8") if notes_path and notes_path.is_file() else "",
+}
 with open(path, "w", encoding="utf-8") as fh:
     json.dump(payload, fh, ensure_ascii=False, indent=2)
     fh.write("\n")
@@ -299,6 +311,18 @@ EOF
 }
 
 ensure_remotes
+
+# ---- 快照同步：本地 master 过滤快照推上 GitHub master（不打 tag/不发版/不产资产/Gitee 不动） ----
+if [[ "${SNAPSHOT_ONLY:-false}" == true ]]; then
+    git -C "$MICA_ROOT" diff --quiet && git -C "$MICA_ROOT" diff --cached --quiet \
+        || { printf '✗ 拒同步：工作区有未提交改动，快照源=已提交内容，请先提交\n' >&2; exit 1; }
+    printf '==> 构造公共快照（滤私有 + 泄漏断言）...\n'
+    snap="$(build_public_snapshot)"
+    printf '==> 推送 GitHub master（未发版）：%s\n' "$(git -C "$MICA_ROOT" rev-parse --short "$snap")"
+    MICA_ALLOW_PUBLIC_PUSH=1 git -C "$MICA_ROOT" push origin "$snap:refs/heads/master"
+    printf '完成：GitHub master 已前移至过滤快照；latest.json/tag/Release/Gitee 均未动。\n'
+    exit 0
+fi
 
 # ---- 前置守卫 ----
 if [[ "$REPUSH_ONLY" == true ]]; then

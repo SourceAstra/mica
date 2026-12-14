@@ -4,14 +4,18 @@ import { api, date, message } from "./api";
 import type { InboxEntry } from "./types";
 import { Empty, StatusPill, Tabs, WorkspacePageHeader } from "./ui";
 
-type InboxTab = "all" | "feishu" | "weixin" | "other";
+const CHANNEL_LABELS = { feishu: "飞书", weixin: "微信", wecom: "企业微信", dingtalk: "钉钉" } as const;
+type ChannelTab = keyof typeof CHANNEL_LABELS;
+type InboxTab = "all" | ChannelTab | "other";
 const tabOf = (e: InboxEntry): Exclude<InboxTab, "all"> =>
-  e.category === "mobile_clip" && (e.channel_id === "feishu" || e.channel_id === "weixin") ? e.channel_id : "other";
+  e.category === "mobile_clip" && e.channel_id && e.channel_id in CHANNEL_LABELS ? (e.channel_id as ChannelTab) : "other";
 
 export function InboxView({
   navigate,
+  onChanged,
 }: {
   navigate: (route: "today" | "library" | "discover" | "outputs", entry: InboxEntry) => void;
+  onChanged?: () => void;
 }) {
   const [items, setItems] = useState<InboxEntry[]>([]);
   const [total, setTotal] = useState(0);
@@ -41,7 +45,7 @@ export function InboxView({
   }, []);
 
   const counts = useMemo(() => {
-    const c = { all: items.length, feishu: 0, weixin: 0, other: 0 };
+    const c: Record<InboxTab, number> = { all: items.length, feishu: 0, weixin: 0, wecom: 0, dingtalk: 0, other: 0 };
     for (const e of items) c[tabOf(e)] += 1;
     return c;
   }, [items]);
@@ -54,6 +58,7 @@ export function InboxView({
         body: JSON.stringify({ hours: 24 }),
       });
       load();
+      onChanged?.();
     } catch (e) {
       setError(message(e));
     }
@@ -74,6 +79,7 @@ export function InboxView({
       );
       setNotice(res.destination === "library" ? "已仅存本机智库（私密，不外发）。" : "已送入「发现」精选信号。");
       load();
+      onChanged?.();
     } catch (e) {
       setError(message(e));
     } finally {
@@ -89,6 +95,7 @@ export function InboxView({
       await api(`/inbox/mobile/${encodeURIComponent(entry.target_id)}/dismiss`, { method: "POST" });
       setNotice("已丢弃该条手机待办。");
       load();
+      onChanged?.();
     } catch (e) {
       setError(message(e));
     } finally {
@@ -110,8 +117,7 @@ export function InboxView({
             onChange={setTab}
             items={[
               { id: "all", label: "全部", count: counts.all },
-              { id: "feishu", label: "飞书", count: counts.feishu },
-              { id: "weixin", label: "微信", count: counts.weixin },
+              ...(Object.entries(CHANNEL_LABELS) as [ChannelTab, string][]).map(([id, label]) => ({ id, label, count: counts[id] })),
               { id: "other", label: "其他", count: counts.other },
             ]}
           />
@@ -141,7 +147,7 @@ export function InboxView({
           const isCaptured = isMobile && entry.mobile_status === "captured";
           const isPrivate = isMobile && isPrivateOf(entry);
           const busy = busyRef === entry.item_ref;
-          const chLabel = entry.channel_id === "weixin" ? "微信" : entry.channel_id === "feishu" ? "飞书" : "其他";
+          const chLabel = (entry.channel_id && entry.channel_id in CHANNEL_LABELS ? CHANNEL_LABELS[entry.channel_id as ChannelTab] : "") || "其他";
           return (
             <article key={entry.item_ref} className="workspace-noteitem">
               <div className="workspace-cardhead">

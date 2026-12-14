@@ -14,33 +14,18 @@ from mica.knowledge.usage import canonical_article_key
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore
 
 
-_GENERIC_CONCEPTS = frozenset({
-    "ai", "gpu", "cpu", "llm", "chip", "lane", "link", "data", "network", "cloud", "model",
-})
+from mica.search.pipeline import get_search_runtime
+from mica.search.port import RetrievalFilter
+from mica.search.primitives import (
+    GENERIC_CONCEPTS as _GENERIC_CONCEPTS,
+    jaccard as _jaccard,
+    norm_title_key as _norm_title_key,
+    title_tokens as _title_tokens,
+)
 
 
 def _fmt_concept(c: str) -> str:
     return c.upper() if c.isascii() and len(c) <= 6 else c
-
-
-def _title_tokens(text: str) -> set[str]:
-    return set(re.findall(r"[a-z0-9]{2,}|[\u4e00-\u9fff]{2,}", (text or "").lower()))
-
-
-def _jaccard(a: set[str], b: set[str]) -> float:
-    if not a or not b:
-        return 0.0
-    return len(a & b) / len(a | b)
-
-
-def _fts_or_query(terms: list[str]) -> str:
-    safe_terms: list[str] = []
-    for t in terms:
-        clean = re.sub(r'["\'\*\(\):^]+', " ", t).strip()
-        # FTS5 trigram 需要长度 >= 3 才能命中索引
-        if len(clean) >= 3:
-            safe_terms.append(f'"{clean}"')
-    return " OR ".join(safe_terms[:8])
 
 
 def _load_active_pages(db: Any) -> dict[str, dict[str, Any]]:
@@ -48,6 +33,11 @@ def _load_active_pages(db: Any) -> dict[str, dict[str, Any]]:
         """SELECT kr.metadata FROM knowledge_pages kp
            JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id
            WHERE kp.status IN ('active','disputed')
+             AND (COALESCE(json_extract(kr.metadata,'$.source_item_id'),'')='' OR EXISTS (
+                 SELECT 1 FROM items i JOIN item_revisions ir ON ir.revision_id=i.revision_id
+                 WHERE i.id=json_extract(kr.metadata,'$.source_item_id')
+                   AND COALESCE(json_extract(ir.metadata,'$.status'),'') NOT IN ('withdrawn','revoked','deleted')
+                   AND NOT COALESCE(json_extract(ir.metadata,'$.withdrawn'),0)))
            ORDER BY kr.seq DESC"""
     ).fetchall()
     out: dict[str, dict[str, Any]] = {}
@@ -65,312 +55,88 @@ def related_documents(
     target_id: str = "",
     query: str = "",
     domain: str = "",
-    limit: int = 24,
+    limit: int = 8,
 ) -> list[dict[str, Any]]:
-    limit = max(1, min(50, int(limit or 24)))
-    seed_title = ""
-    seed_domain = domain.strip()
-    seed_body = ""
-    exclude_page_ids: set[str] = set()
-    exclude_item_ids: set[str] = set()
-
-    if target_type == "knowledge_page" and target_id:
-        detail = knowledge.get(target_id)
-        entry = detail["entry"]
-        exclude_page_ids.add(entry["id"])
-        if entry.get("source_item_id"):
-            exclude_item_ids.add(entry["source_item_id"])
-        seed_title = entry.get("title") or ""
-        seed_domain = seed_domain or entry.get("domain") or ""
-        seed_body = f"{entry.get('conditions', '')} {entry.get('excerpt', '')}"
-    elif target_type == "item" and target_id:
-        with workspace.connection() as db:
-            row = WorkspaceStore._item(db, target_id)
-        item = json.loads(row["metadata"])
-        exclude_item_ids.add(item["id"])
-        seed_title = item.get("title") or ""
-        seed_domain = seed_domain or item.get("domain") or ""
-        seed_body = f"{item.get('summary', '')} {item.get('excerpt', '')}"
-        try:
-            doc_text = workspace.read_object(row["text_hash"]).decode("utf-8", errors="ignore")[:500]
-            seed_body = f"{seed_body} {doc_text}"
-        except WorkspaceError:
-            pass
-    else:
-        seed_title = query.strip()[:500]
-        seed_body = query.strip()[500:1500]
-
-    seed_text = f"{seed_title} {seed_body}".strip()
-    if not seed_text:
-        return []
-
-    title_concepts = extract_concepts(seed_title, limit=8)
-    body_concepts = [c for c in extract_concepts(seed_body, limit=12) if c not in title_concepts]
-    seed_tokens = _title_tokens(seed_title)
-    seed_norm_key = _norm_title_key(seed_title)
-
-    with workspace.connection() as db:
-        pages_by_id = _load_active_pages(db)
-        pages_by_source: dict[str, dict[str, Any]] = {
-            p["source_item_id"]: p for p in pages_by_id.values() if p.get("source_item_id")
-        }
-        if target_type == "item" and target_id in pages_by_source:
-            exclude_page_ids.add(pages_by_source[target_id]["id"])
-
-        fts_hits: dict[str, int] = {}
-        anchor_fts_hits: dict[str, list[str]] = {}
-
-        # 第一层：针对主文标题核心概念逐个精准 FTS5/短词召回，保证不因 OR 截断漏掉关键文档
-        for anchor in title_concepts[:5]:
-            clean = re.sub(r'["\'\*\(\):^]+', " ", anchor).strip()
-            if len(clean) >= 3:
-                try:
-                    rows = db.execute(
-                        f"SELECT item_search.item_id FROM item_search JOIN items i ON i.id=item_search.item_id {catalog.JOIN} WHERE item_search MATCH ? AND {catalog.SCOPES['active']} LIMIT 120",
-                        (f'"{clean}"',),
-                    ).fetchall()
-                    for idx, row in enumerate(rows):
-                        iid = row["item_id"]
-                        rank = max(1, 120 - idx)
-                        if rank > fts_hits.get(iid, 0):
-                            fts_hits[iid] = rank
-                        anchor_fts_hits.setdefault(iid, [])
-                        if anchor not in anchor_fts_hits[iid]:
-                            anchor_fts_hits[iid].append(anchor)
-                except Exception:
-                    pass
-            elif len(clean) == 2:
-                try:
-                    rows = db.execute(
-                        f"""SELECT i.id AS item_id FROM items i
-                            JOIN item_revisions ir ON ir.revision_id=i.revision_id
-                            {catalog.JOIN}
-                            WHERE {catalog.SCOPES['active']} AND LOWER(ir.metadata) LIKE ?
-                            ORDER BY i.updated_at DESC LIMIT 60""",
-                        (f"%{clean.lower()}%",),
-                    ).fetchall()
-                    for idx, row in enumerate(rows):
-                        iid = row["item_id"]
-                        rank = max(1, 90 - idx)
-                        if rank > fts_hits.get(iid, 0):
-                            fts_hits[iid] = rank
-                        anchor_fts_hits.setdefault(iid, [])
-                        if anchor not in anchor_fts_hits[iid]:
-                            anchor_fts_hits[iid].append(anchor)
-                except Exception:
-                    pass
-
-        # 第二层：正文概念 OR 补充召回
-        fts_expr = _fts_or_query(body_concepts[:6])
-        if fts_expr:
-            try:
-                for idx, row in enumerate(
-                    db.execute(
-                        f"SELECT item_search.item_id FROM item_search JOIN items i ON i.id=item_search.item_id {catalog.JOIN} WHERE item_search MATCH ? AND {catalog.SCOPES['active']} LIMIT 60",
-                        (fts_expr,),
-                    ).fetchall()
-                ):
-                    iid = row["item_id"]
-                    fts_hits.setdefault(iid, max(1, 60 - idx))
-            except Exception:
-                pass
-
-        # 加载全部 FTS 命中候选，并补充同领域最近文档
-        cand_items: dict[str, dict[str, Any]] = {}
-        if fts_hits:
-            placeholders = ",".join("?" for _ in fts_hits)
-            for row in db.execute(
-                f"""SELECT ir.metadata FROM items i
-                    JOIN item_revisions ir ON ir.revision_id=i.revision_id
-                    {catalog.JOIN}
-                    WHERE {catalog.SCOPES['active']} AND i.id IN ({placeholders})""",
-                list(fts_hits.keys()),
-            ).fetchall():
-                meta = json.loads(row["metadata"])
-                if meta.get("status") not in ("withdrawn", "revoked", "deleted"):
-                    cand_items[meta["id"]] = meta
-
-        if seed_domain:
-            for row in db.execute(
-                f"""SELECT ir.metadata FROM items i
-                   JOIN item_revisions ir ON ir.revision_id=i.revision_id
-                   {catalog.JOIN}
-                   WHERE {catalog.SCOPES['active']} AND {catalog.DOMAIN} ORDER BY i.updated_at DESC LIMIT 36""",
-                catalog.domain_args(seed_domain),
-            ).fetchall():
-                meta = json.loads(row["metadata"])
-                if meta.get("status") not in ("withdrawn", "revoked", "deleted"):
-                    cand_items.setdefault(meta["id"], meta)
-
-        if len(cand_items) < 24:
-            for row in db.execute(
-                f"""SELECT ir.metadata FROM items i
-                   JOIN item_revisions ir ON ir.revision_id=i.revision_id
-                   {catalog.JOIN}
-                   WHERE {catalog.SCOPES['active']} ORDER BY i.updated_at DESC LIMIT 36"""
-            ).fetchall():
-                meta = json.loads(row["metadata"])
-                if meta.get("status") not in ("withdrawn", "revoked", "deleted"):
-                    cand_items.setdefault(meta["id"], meta)
+    """全库强关联推荐（严格 5-10 篇封顶、强门槛宁缺毋滥，委托至检索微内核）。"""
+    limit = max(1, min(10, int(limit or 8)))
+    dom = (domain or "").strip()
+    rt = get_search_runtime(workspace)
+    rt.coordinator.ensure_indexed()
+    flt = RetrievalFilter(domains=(dom,) if dom else (), scope="active")
 
     results: list[dict[str, Any]] = []
-    seen_doc_keys: set[str] = set()
+    tid = (target_id or "").strip()
+    ttype = (target_type or "").strip()
+    q_clean = (query or "").strip()
 
-    def _score_and_add(
-        *,
-        doc_id: str,
-        doc_type: str,
-        source_item_id: str | None,
-        title: str,
-        dom: str,
-        summary: str,
-        trust_tier: str,
-        visibility: str,
-        updated_at: str,
-        fts_rank: int,
-    ) -> None:
-        if doc_type == "knowledge_page" and doc_id in exclude_page_ids:
-            return
-        if source_item_id and source_item_id in exclude_item_ids:
-            return
-        if doc_type == "item" and doc_id in exclude_item_ids:
-            return
-        if seed_norm_key and _norm_title_key(title) == seed_norm_key:
-            return
-        dedup_key = f"{doc_type}:{doc_id}"
-        if dedup_key in seen_doc_keys:
-            return
-        seen_doc_keys.add(dedup_key)
+    if tid:
+        work_key = tid
+        if ttype == "knowledge_page":
+            with rt.catalog.connection() as idx_db:
+                row = idx_db.execute(
+                    "SELECT work_key FROM indexed_docs WHERE doc_key=?", (f"page:{tid}",)
+                ).fetchone()
+                if row:
+                    work_key = str(row["work_key"])
+                else:
+                    work_key = f"page:{tid}"
+        rel_res = rt.pipeline.related_works(work_key, flt, limit=limit)
+        for rw in rel_res.hits:
+            shared = list(rw.shared_concepts[:6])
+            if shared:
+                reason = f"强概念共现：{'、'.join(_fmt_concept(c) for c in shared[:3])}"
+            elif rw.relation_kind == "counter_evidence":
+                reason = "反证/对照视角"
+            elif rw.relation_kind == "cross_domain":
+                reason = "跨专题强关联"
+            else:
+                reason = "高相关主题沉淀"
+            results.append(
+                {
+                    "id": rw.source_id,
+                    "target_type": rw.source_type,
+                    "source_item_id": rw.work_key if not rw.work_key.startswith("page:") else "",
+                    "title": rw.title,
+                    "domain": rw.domain or "未分类",
+                    "summary": (rw.summary or "")[:280],
+                    "trust_tier": rw.trust_tier or "archived_vault",
+                    "visibility": rw.visibility or "local_only",
+                    "score": round(rw.score, 2),
+                    "relation_kind": rw.relation_kind,
+                    "shared_concepts": shared,
+                    "evidence_sections": list(rw.evidence_sections[:2]),
+                    "reason": reason,
+                    "updated_at": rw.updated_at or "",
+                }
+            )
+    elif q_clean:
+        doc_res = rt.pipeline.search_docs(q_clean, flt, limit=limit)
+        for cand in doc_res.hits:
+            m = cand.meta
+            sid = str(m.get("source_id") or "")
+            stype = str(m.get("source_type") or "item")
+            src_item_id = str(m.get("source_item_id") or (sid if stype == "item" else ""))
+            results.append(
+                {
+                    "id": sid,
+                    "target_type": stype,
+                    "source_item_id": src_item_id,
+                    "title": str(m.get("title") or ""),
+                    "domain": str(m.get("primary_domain") or m.get("domain") or "未分类"),
+                    "summary": str(m.get("summary") or "")[:280],
+                    "trust_tier": str(m.get("trust_tier") or "archived_vault"),
+                    "visibility": str(m.get("visibility") or "local_only"),
+                    "score": round(cand.score, 2),
+                    "relation_kind": "same_topic",
+                    "shared_concepts": [],
+                    "evidence_sections": [],
+                    "reason": "语义词法高相关匹配",
+                    "updated_at": str(m.get("updated_at") or ""),
+                }
+            )
 
-        title_lower = title.lower()
-        doc_title_concepts = set(extract_concepts(title, limit=10))
-        doc_all_concepts = doc_title_concepts | set(extract_concepts(summary[:260], limit=10))
-
-        title_anchor_in_title = [
-            c
-            for c in title_concepts
-            if c in doc_title_concepts or (c.isascii() and len(c) >= 3 and c in title_lower)
-        ]
-        fts_matched_anchors = anchor_fts_hits.get(source_item_id or doc_id, [])
-        title_anchor_in_body = [
-            c
-            for c in title_concepts
-            if c not in title_anchor_in_title
-            and (c in doc_all_concepts or c in fts_matched_anchors)
-        ]
-        shared_other = [
-            c
-            for c in body_concepts
-            if c in doc_all_concepts
-            and c not in title_anchor_in_title
-            and c not in title_anchor_in_body
-        ]
-
-        jac = _jaccard(seed_tokens, _title_tokens(title))
-        same_dom = bool(seed_domain and dom == seed_domain)
-        is_page = doc_type == "knowledge_page"
-        body_concept_score = sum(
-            0.45 if c in _GENERIC_CONCEPTS else 1.3 for c in shared_other
-        )
-
-        score = (
-            len(title_anchor_in_title) * 6.0
-            + len(title_anchor_in_body) * 2.0
-            + body_concept_score
-            + (min(1.6, fts_rank / 60.0) if fts_rank > 0 else 0.0)
-            + jac * 2.5
-            + (0.45 if same_dom else 0.0)
-            + (0.35 if is_page else 0.0)
-            + (0.15 if len(summary) > 60 else 0.0)
-        )
-        if score <= 0.45 and not same_dom:
-            return
-
-        shared = list(
-            dict.fromkeys(title_anchor_in_title + title_anchor_in_body + shared_other)
-        )[:6]
-        if title_anchor_in_title:
-            reason = f"标题直击：{'、'.join(_fmt_concept(c) for c in title_anchor_in_title[:3])}"
-        elif title_anchor_in_body:
-            reason = f"正文涉及：{'、'.join(_fmt_concept(c) for c in title_anchor_in_body[:3])}"
-        elif shared_other:
-            reason = f"共同概念：{'、'.join(_fmt_concept(c) for c in shared_other[:3])}"
-        elif same_dom and jac >= 0.12:
-            reason = f"同属「{dom}」高相关主题"
-        elif same_dom:
-            reason = f"同专栏沉淀：{dom}"
-        else:
-            reason = "跨领域技术关联"
-
-        results.append(
-            {
-                "id": doc_id,
-                "target_type": doc_type,
-                "source_item_id": source_item_id,
-                "title": title,
-                "domain": dom or "未分类",
-                "summary": summary[:280],
-                "trust_tier": trust_tier,
-                "visibility": visibility,
-                "score": round(score, 2),
-                "shared_concepts": shared,
-                "reason": reason,
-                "updated_at": updated_at,
-            }
-        )
-
-    for page in pages_by_id.values():
-        sid = page.get("source_item_id")
-        _score_and_add(
-            doc_id=page["id"],
-            doc_type="knowledge_page",
-            source_item_id=sid,
-            title=page["title"],
-            dom=page.get("domain") or "",
-            summary=f"{page.get('conditions', '')} · {page.get('excerpt', '')}".strip(" ·"),
-            trust_tier=page.get("trust_tier") or "human_verified",
-            visibility=page.get("visibility") or "local_only",
-            updated_at=page.get("updated_at") or "",
-            fts_rank=fts_hits.get(sid or "", 0),
-        )
-
-    for item in cand_items.values():
-        if item["id"] in pages_by_source:
-            continue
-        _score_and_add(
-            doc_id=item["id"],
-            doc_type="item",
-            source_item_id=item["id"],
-            title=item["title"],
-            dom=item.get("domain") or "",
-            summary=item.get("summary") or item.get("excerpt") or "",
-            trust_tier=item.get("trust_tier") or "archived_vault",
-            visibility=item.get("visibility") or "local_only",
-            updated_at=item.get("updated_at") or "",
-            fts_rank=fts_hits.get(item["id"], 0),
-        )
-
-    results.sort(
-        key=lambda x: (
-            x["score"],
-            1 if x["target_type"] == "knowledge_page" else 0,
-            x["updated_at"],
-        ),
-        reverse=True,
-    )
-    deduped: list[dict[str, Any]] = []
-    seen_norm_titles: set[str] = set()
-    for r in results:
-        nk = _norm_title_key(r["title"])
-        if nk and nk in seen_norm_titles:
-            continue
-        if nk:
-            seen_norm_titles.add(nk)
-        deduped.append(r)
-        if len(deduped) >= limit:
-            break
-    if deduped:
-        sids = sorted({str(r.get("source_item_id") or "") for r in deduped if r.get("source_item_id")})
+    if results:
+        sids = sorted({str(r.get("source_item_id") or "") for r in results if r.get("source_item_id")})
         url_by_sid: dict[str, str] = {}
         if sids:
             ph = ",".join("?" for _ in sids)
@@ -387,11 +153,11 @@ def related_documents(
                             url_by_sid[str(row["id"])] = u
                 except Exception:
                     pass
-        for r in deduped:
+        for r in results:
             u = url_by_sid.get(str(r.get("source_item_id") or ""), "")
             if u:
                 r["origin_url"] = u
-    return deduped
+    return results
 
 
 def unified_library(
@@ -419,20 +185,27 @@ def unified_library(
             p["source_item_id"] for p in pages_by_id.values() if p.get("source_item_id")
         }
         fts_matched_ids: set[str] | None = None
+        search_rank: dict[str, int] = {}
         if q_clean:
-            concepts = extract_concepts(q_clean, limit=5) or [q_clean]
-            fts_expr = _fts_or_query(concepts)
-            if fts_expr:
-                try:
-                    fts_matched_ids = {
-                        r["item_id"]
-                        for r in db.execute(
-                            f"SELECT item_search.item_id FROM item_search JOIN items i ON i.id=item_search.item_id {catalog.JOIN} WHERE item_search MATCH ? AND {catalog.SCOPES[scope]} LIMIT 240",
-                            (fts_expr,),
-                        ).fetchall()
-                    }
-                except Exception:
-                    fts_matched_ids = None
+            try:
+                rt = get_search_runtime(workspace)
+                rt.coordinator.ensure_indexed()
+                doc_res = rt.pipeline.search_docs(
+                    q_clean,
+                    RetrievalFilter(domains=(domain.strip(),) if domain.strip() else (), scope=scope),
+                    limit=240,
+                )
+                # 保留命中名次：转集合会丢弃检索内核的相关性排序
+                for pos, cand in enumerate(doc_res.hits):
+                    keys = (cand.meta.get("source_item_id"), cand.meta.get("source_id"))
+                    for key in keys:
+                        if key:
+                            search_rank.setdefault(str(key), pos)
+                fts_matched_ids = set(search_rank)
+            except Exception as exc:
+                from . import runlog
+                runlog.log("SEARCH", "library", "metadata_only", error=type(exc).__name__)
+                fts_matched_ids = None
 
         raw_item_rows = db.execute(
             f"""SELECT ir.metadata, i.group_id, {catalog.COLUMNS} FROM items i
@@ -577,6 +350,12 @@ def unified_library(
     # 同 tier 内按 updated_at 倒序
     filtered.sort(key=lambda d: d["updated_at"], reverse=True)
     filtered.sort(key=lambda d: tier_rank.get(d["trust_tier"], 3))
+    if q_clean and search_rank:
+        # 搜索态按相关性名次靠前；仅文案兜底命中（无名次）的排在其后
+        tail = len(search_rank)
+        filtered.sort(
+            key=lambda d: min(search_rank.get(d.get("source_item_id") or "", tail), search_rank.get(d["id"], tail))
+        )
 
     sliced = filtered[offset : offset + limit]
     if sliced:
@@ -882,12 +661,6 @@ def _attach_reading_and_covers(workspace: Any, db: Any, docs: list[dict[str, Any
             d["cover_hash"], d["cover_kind"] = cover_by_url[u]
 
 
-def _norm_title_key(title: str) -> str:
-    cleaned = re.sub(r"[—\-–·•:：|/\\]+", " ", title or "")
-    cleaned = re.sub(r"(?:情报归类流|归档|摘要)$", "", cleaned.strip())
-    return re.sub(r"[\s\W_]+", "", cleaned.lower())
-
-
 def _is_near_dup_title(title: str, seen_keys: list[str], seen_tokens: list[set[str]]) -> bool:
     key = _norm_title_key(title)
     if key and (key in seen_keys or (len(key) >= 16 and any(key[:16] == k[:16] for k in seen_keys if len(k) >= 16))):
@@ -1123,17 +896,7 @@ def topic_clusters(
         )
         topics_map = catalog.load_item_topics_map(db)
 
-    page_by_source: dict[str, dict[str, Any]] = {}
-    for p in pages_by_id.values():
-        sid = p.get("source_item_id")
-        if not sid:
-            continue
-        prev = page_by_source.get(sid)
-        if prev is None or (
-            p.get("trust_tier") == "human_verified"
-            and prev.get("trust_tier") != "human_verified"
-        ):
-            page_by_source[sid] = p
+    page_by_source = index_pages_by_source(pages_by_id)
 
     recent_cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
     by_domain: dict[str, list[tuple[dict[str, Any], dict[str, Any] | None, str, bool]]] = {}
@@ -1241,3 +1004,24 @@ def topic_clusters(
             }
         )
     return clusters
+
+
+# 供 knowledge/studio.py 等上层模块消费的公共接口别名（替代跨模块导入私有符号）
+load_active_pages = _load_active_pages
+is_near_dup_title = _is_near_dup_title
+build_column_subtopics = _build_column_subtopics
+
+def index_pages_by_source(pages_by_id: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """按 source_item_id 索引最高可信知识页（human_verified 优先）。"""
+    page_by_source: dict[str, dict[str, Any]] = {}
+    for p in pages_by_id.values():
+        sid = p.get("source_item_id")
+        if not sid:
+            continue
+        prev = page_by_source.get(sid)
+        if prev is None or (
+            p.get("trust_tier") == "human_verified"
+            and prev.get("trust_tier") != "human_verified"
+        ):
+            page_by_source[sid] = p
+    return page_by_source

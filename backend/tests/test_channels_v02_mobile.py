@@ -40,10 +40,11 @@ from mica.channels.ingest import (
     normalize_url,
 )
 from mica.channels.plugins.feishu import renderer as feishu_renderer
-from mica.channels.plugins.feishu.plugin import FEISHU_MANIFEST, _extract_feishu_content
+from mica.channels.plugins.feishu.plugin import FEISHU_MANIFEST, FeishuPlugin, _extract_feishu_content
 from mica.channels.plugins.weixin import renderer as weixin_renderer
 from mica.channels.plugins.weixin.plugin import WEIXIN_MANIFEST
 from mica.channels.protocol import (
+    ActionResult,
     BriefingHeaderView,
     ClipReceiptView,
     HelpView,
@@ -681,11 +682,32 @@ class MobileV02Tests(unittest.TestCase):
         remaining = [x for x in client.get("/api/v1/inbox?all=1").json()["items"] if x["category"] == "mobile_clip"]
         self.assertEqual(remaining, [])
 
+    def test_feishu_rating_dropdown_callback_maps_to_feedback(self) -> None:
+        """飞书 select_static 回调：action.value 带 rate 动作，action.option 是所选档位；__restore__ 即撤销。"""
+        plugin = FeishuPlugin()
+        calls: list[dict[str, Any]] = []
+
+        def dispatch(**kwargs: Any) -> tuple[ActionResult, None]:
+            calls.append(kwargs)
+            return ActionResult("success", "ok"), None
+
+        with patch.object(plugin, "_dispatch_card_action", dispatch):
+            for option, expected in (("useful", ("feedback", "useful")), ("irrelevant", ("feedback", "irrelevant")),
+                                     ("__restore__", ("restore", None))):
+                action = SimpleNamespace(value={"action": "rate", "cluster_id": "c1"}, option=option)
+                resp = plugin._on_ws_card_action(SimpleNamespace(
+                    event=SimpleNamespace(operator=SimpleNamespace(open_id="ou_1"), action=action)))
+                self.assertEqual(
+                    (calls[-1]["peer_id"], calls[-1]["action"], calls[-1]["payload"].get("verdict")),
+                    ("ou_1", *expected),
+                )
+                self.assertEqual((resp.toast.type, resp.toast.content), ("success", "ok"))
+
     # ------------------------------------------------------------------
     # 9. 飞书 & 微信全量渲染矩阵 + 睡眠反思一行摘要
     # ------------------------------------------------------------------
     def test_feishu_and_weixin_renderer_matrix_and_sleep_note(self) -> None:
-        # 按钮精简矩阵（飞书无 select_static）
+        # 评价下拉 + 操作按钮矩阵
         base_kw = dict(
             cluster_id="cl1", candidate_id="c1", title="T", domain="AI", topic_branch="光互连",
             latest_day="2026-12-09", score=8.5, tier="T0", depth="deep", is_exploration=False,
@@ -693,16 +715,23 @@ class MobileV02Tests(unittest.TestCase):
             member_count=1, core_claim="c", summary="s", metrics="", core_result="",
             why_you="", matched_probes=[], conflict_summary="", user_verdict="", kept=False,
         )
+        # 评价走下拉（飞书 select_static），按钮只留操作
         cases = [
-            (dict(has_pdf=False, can_read=False, llm_enabled=False), ["高价值", "过滤", "入库"]),
-            (dict(has_pdf=True, can_read=False, llm_enabled=False), ["高价值", "入库", "发 PDF"]),
-            (dict(has_pdf=True, can_read=True, llm_enabled=True), ["高价值", "入库", "发 PDF", "精读"]),
-            (dict(has_pdf=False, can_read=True, llm_enabled=False), ["高价值", "过滤", "入库", "精读"]),
+            (dict(has_pdf=False, can_read=False, llm_enabled=False), ["入库"]),
+            (dict(has_pdf=True, can_read=False, llm_enabled=False), ["入库", "发 PDF"]),
+            (dict(has_pdf=True, can_read=True, llm_enabled=True), ["入库", "发 PDF", "精读"]),
+            (dict(has_pdf=False, can_read=True, llm_enabled=False), ["入库", "精读"]),
         ]
         for extra, expected in cases:
             card = feishu_renderer.render_signal(SignalCardView(**base_kw, **extra))
-            self.assertEqual(_selects(card), [])
+            (sel,) = _selects(card)
+            self.assertEqual([o["value"] for o in sel["options"]], ["high_value", "useful", "irrelevant"])
+            self.assertEqual(sel["behaviors"][0]["value"]["action"], "rate")
             self.assertEqual([b["text"]["content"] for b in _buttons(card)], expected)
+
+        # 已评价的卡片：下拉停在所选档位，并多出「撤销评价」
+        (sel,) = _selects(feishu_renderer.render_signal(SignalCardView(**{**base_kw, "user_verdict": "useful"})))
+        self.assertEqual((sel["initial_option"], sel["options"][-1]["value"]), ("useful", "__restore__"))
 
         # ClipReceiptView: pdf 卡片带「把 PDF 发我手机」按钮
         pdf_card = feishu_renderer.render_clip_receipt(ClipReceiptView(kind="pdf", title="Paper", detail="已下载公开 PDF", candidate_id="c1", has_pdf=True))

@@ -13,33 +13,8 @@ from zoneinfo import ZoneInfo
 from .discovery_papers import _ARXIV_VERSION, arxiv_id, paper_state
 from .intelligence import BRIEF_READY_SQL, LEGACY_TASTE_FILTER_SQL, SCREENING_FILTERED_SQL
 from .material_catalog import load_item_topics_map
-from .usage import UsageStore, canonical_article_key
+from .usage import UsageStore, canonical_article_key, canonical_signal_url
 from .workspace import WorkspaceError, WorkspaceStore, _json
-
-_TRACKING_PARAMS = frozenset({"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid", "ref", "spm"})
-
-
-def canonical_signal_url(url: str) -> str:
-    """将信号 URL 归一化为去噪后的跨源/跨版本唯一地址（如统一 arXiv v1/v2 与 abs/pdf）。"""
-    raw = (url or "").strip()
-    if not raw:
-        return ""
-    aid = arxiv_id(raw)
-    if aid:
-        return f"https://arxiv.org/abs/{_ARXIV_VERSION.sub('', aid)}"
-    try:
-        parts = urlsplit(raw)
-    except ValueError:
-        return raw
-    if not parts.scheme or not parts.netloc:
-        return raw
-    kept_q = [
-        (k, v)
-        for k, v in parse_qsl(parts.query, keep_blank_values=True)
-        if k.lower() not in _TRACKING_PARAMS and not k.lower().startswith("utm_")
-    ]
-    path = re.sub(r"/+$", "", parts.path) or "/"
-    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, urlencode(kept_q), ""))
 
 
 def cluster_identity_key(cluster_id: str, candidate_id: str | None, url: str | None) -> str:
@@ -338,6 +313,7 @@ def read_intelligence_feed(
 ) -> dict[str, Any]:
     if status not in (*_VIEWS, "unprocessed", "current", "all", "selected"):
         raise WorkspaceError("未知的情报状态", 422)
+    from .reading_sources import ReadingSources  # 延迟导入：原件模块的依赖会走回本模块
     timezone_info = ZoneInfo(zone)
     today_local = datetime.now(timezone.utc).astimezone(timezone_info).date().isoformat()
     start, end = collection_bounds(zone, day=day, date_range=date_range)
@@ -433,6 +409,8 @@ def read_intelligence_feed(
         entry["kept_item_id"] = paper_item_id or kept_items.get(entry["url"])
         entry["kept_topics"] = kept_topics.get(entry["kept_item_id"] or "", [])
         entry["paper"] = paper_state(entry["id"], paper_hash, paper_item_id) if arxiv_id(entry["url"]) else None
+        # 没有出处的条目没有原件可取，视为已就绪
+        entry["original_ready"] = not entry["url"] or ReadingSources.ready_for_keep(db, entry["id"])
         attempts = entry.pop("excerpt_attempts")
         attempt = {
             "attempts": attempts,

@@ -78,12 +78,16 @@ export async function api<T>(
       !init?.signal?.aborted
     )
       throw new Error("请求超时，请重试");
-    throw e;
+    throw unreachableError(e);
   } finally {
     window.clearTimeout(timer);
     init?.signal?.removeEventListener("abort", cancel);
   }
 }
+
+/** 网络层被拒（服务未启动/连接中断）时 fetch 抛的是 TypeError，浏览器原文是英文，统一转成可读提示。 */
+const unreachableError = (e: unknown): unknown =>
+  e instanceof TypeError ? new Error("无法连接本地服务，请确认 Mica 正在运行后重试") : e;
 
 export async function streamSse(
   path: string,
@@ -105,7 +109,7 @@ export async function streamSse(
       ...operationHeader(opts.operation),
     },
     body: JSON.stringify(body),
-  });
+  }).catch((e: unknown) => Promise.reject(unreachableError(e)));
   if (!res.ok) {
     const err = await res.json().catch(() => null);
     throw new Error(err?.error || `请求失败 (${res.status})`);

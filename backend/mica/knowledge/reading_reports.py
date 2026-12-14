@@ -7,9 +7,10 @@ import time
 from dataclasses import dataclass
 from typing import Any, Iterator
 
+from mica.core.schema import track_search_changes
 from .output_language import read_value
 from . import runlog
-from .reader_prompts import DOC_KINDS, prompts_for, render_markdown_prompt
+from .reader_prompts import DOC_KINDS, prompts_for, reader_skill_name, render_markdown_prompt, resolve_reader_skill_prompt
 from .source_excerpt import check_text_relations_against_quote
 from .source_recommendations import parse_model_object
 from .taste import extract_concepts, normalize_concept
@@ -46,7 +47,7 @@ _MISSING_REPORT_TITLES = frozenset({
     "原文未提供", "未提供", "未知", "无", "无标题", "n/a", "none", "unknown",
     "手机投喂", "微信公众号文章", "微信公众平台", "飞书投喂", "微信投喂",
 })
-_PASSAGE_REFS = re.compile(r"\[(p\d+(?:\s*[,，]\s*p\d+)*)\]", re.I)
+_PASSAGE_REFS = re.compile(r"\[p\d+(?:\s*[,，]\s*p\d+)*\](?:\s*[-–—~]\s*\[p\d+\])?", re.I)
 _INLINE_QUOTE = re.compile(r'“([^”]+)”|"([^"]+)"|「([^」]+)」')
 _PREFERRED_THESIS_HEADINGS = {"核心论点", "核心論點", "core thesis"}
 _THESIS_HEADINGS = {
@@ -176,18 +177,32 @@ def report_review_sections(report: dict[str, Any], *, doc_kind: str) -> tuple[st
     return claim, result
 
 
+def _cited_ids(text: str) -> list[str]:
+    """文本里引用的段落号；`[p7]-[p12]` 这类区间写法展开为逐段。"""
+    ids: list[str] = []
+    for group in _PASSAGE_REFS.findall(text):
+        ends = [int(ref[1:]) for ref in re.findall(r"p\d+", group, re.I)]
+        ids += [f"p{n}" for n in (range(min(ends), max(ends) + 1) if "]-[" in group else ends)]
+    return ids
+
+
+def _quote_body(body: str) -> str:
+    """引文块正文：先剥模型照抄提示词样例的「原文逐字引文」标签，再做逐字比对。"""
+    return " ".join(re.sub(r"^<?原文逐字引文>?\s*[:：]?", "", body.lstrip(" >")).strip(" *\"“”「」").split())
+
+
 def _markdown_section_evidence(markdown: str, passages: list[dict[str, str]], section: str) -> list[dict[str, str]]:
-    refs = {ref.casefold() for group in _PASSAGE_REFS.findall(section) for ref in re.findall(r"p\d+", group, re.I)}
+    refs = set(_cited_ids(section))
     by_id = {p["id"]: p for p in passages if p["id"] in refs}
     if not by_id:
         return []
     evidence = []
     for line in section.splitlines():
         body = _PASSAGE_REFS.sub("", line).strip()
-        quoted = ([body.lstrip(" >").strip(" *\"“”「」")] if body.startswith(">")
+        quoted = ([_quote_body(body)] if body.startswith(">")
                   else [q for match in _INLINE_QUOTE.finditer(body)
                         if (q := next((part for part in match.groups() if part), "")) and len(q.strip()) >= 12])
-        ids = [ref.casefold() for group in _PASSAGE_REFS.findall(line) for ref in re.findall(r"p\d+", group, re.I)]
+        ids = _cited_ids(line)
         for ident in ids:
             passage = by_id.get(ident)
             if not passage:
@@ -223,32 +238,35 @@ def _verify_markdown_evidence(
 ) -> list[dict[str, str]]:
     by_id = {p["id"]: " ".join(p["quote"].split()) for p in passages}
     for section in (_level_two_sections(markdown) or list(report_review_sections({"markdown": markdown, "format": "markdown"}, doc_kind=doc_kind))):
+        # 基线关系只约束核心论点与核心结果：检视节点评的是原文缺什么对照，提到的基线不是断言
+        guarded = any(part and part in section for part in report_review_sections({"markdown": markdown, "format": "markdown"}, doc_kind=doc_kind))
         prev_claim = ""
         for line in section.splitlines():
-            ids = [ref.casefold() for group in _PASSAGE_REFS.findall(line) for ref in re.findall(r"p\d+", group, re.I)]
+            ids = _cited_ids(line)
             body = _PASSAGE_REFS.sub("", line).strip()
             clean = re.sub(r"^(?:\s*(?:>+|#{1,6}|[-+*]|\*{0,2}\d+(?:\.\d+)*[.)、]?\*{0,2})\s+)+", "", body)
+            claim = "" if clean.startswith("|") else clean  # 表格行不是其后续引文块的论点
             if not ids:
-                if clean and not body.startswith(">") and not body.startswith("#"):
-                    prev_claim = clean
+                if claim and not body.startswith(">") and not body.startswith("#"):
+                    prev_claim = claim
                 continue
             if any(ident not in by_id for ident in ids):
                 raise WorkspaceError("伴读报告引用了不存在的原文段落，结果未保存", 502)
             cited = [by_id[ident] for ident in ids]
             cited_text = "\n".join(cited)
             if body.startswith(">"):
-                quote = " ".join(body.lstrip(" >").strip(" *\"“”「」").split())
+                quote = _quote_body(body)
                 if not quote or not any(quote in orig for orig in cited):
                     raise WorkspaceError("伴读引文与所指原文段落不一致，结果未保存", 502)
-                if prev_claim and check_text_relations_against_quote(prev_claim, cited_text) == "contradiction":
+                if guarded and prev_claim and check_text_relations_against_quote(prev_claim, cited_text) == "contradiction":
                     raise WorkspaceError("伴读论点与对应引文的数值、条件或基线关系不符，结果未保存", 502)
                 prev_claim = ""
             else:
                 if (nums := _norm_nums(clean, _CLAIM_NUMBERS)) and not (nums <= _norm_nums(cited_text)):
                     raise WorkspaceError("伴读核心结论或结果中的数值与对应原文不一致，结果未保存", 502)
-                if clean and check_text_relations_against_quote(clean, cited_text) == "contradiction":
+                if guarded and clean and check_text_relations_against_quote(clean, cited_text) == "contradiction":
                     raise WorkspaceError("伴读论点与对应引文的数值、条件或基线关系不符，结果未保存", 502)
-                prev_claim = clean
+                prev_claim = claim
     evidence = _markdown_review_evidence(markdown, passages, doc_kind=doc_kind)
     if had_verified and not evidence:
         raise WorkspaceError("重生成的伴读缺少可核验原文证据，已保留原报告", 502)
@@ -437,6 +455,28 @@ class ReadingReports:
         self.workspace = workspace
         self.settings = settings
 
+    def _sync_search_for_source(self, source_id: str) -> None:
+        """伴读报告就绪后同步刷新关联原文的检索索引，使英文原文立即可用中文伴读词搜到。"""
+        try:
+            with self.workspace.connection() as db:
+                rows = db.execute(
+                    """SELECT DISTINCT item_id FROM (
+                           SELECT item_id FROM reading_item_sources WHERE source_id=?
+                           UNION
+                           SELECT i.id AS item_id FROM items i
+                           JOIN item_revisions ir ON ir.revision_id = i.revision_id
+                           JOIN reading_source_revisions r ON r.source_hash = i.source_hash AND r.text_hash = ir.text_hash
+                           WHERE r.id = ?
+                       )""",
+                    (source_id, source_id),
+                ).fetchall()
+            if not rows:
+                return
+            for r in rows:
+                self.workspace.sync_search(item_id=str(r["item_id"]), sync_relations=False)
+        except Exception as exc:
+            runlog.log("SEARCH", "report", "deferred", source=source_id, error=type(exc).__name__)
+
     def open(self) -> None:
         with self.workspace.connection(write=True) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS reading_reports (
@@ -451,6 +491,7 @@ class ReadingReports:
                 created_at TEXT NOT NULL,
                 UNIQUE(source_id,language,processor_version)
             )""")
+            track_search_changes(db, "reading_reports")
 
     @staticmethod
     def _key(source: ReadingSource, language: str) -> tuple[Any, ...]:
@@ -546,6 +587,7 @@ class ReadingReports:
                     (_json(report), *key, token, time.time()))
                 if updated.rowcount != 1:
                     raise WorkspaceError("精读生成租约已失效，请重新读取结果", 409)
+            self._sync_search_for_source(source.id)
             runlog.log("READ", "REPORT", "ok", mode=mode, model=report.get("model_uid", "?"),
                        claims=1 + sum(len(report.get(k) or []) for k in SECTIONS),
                        evidence=len(report.get("evidence") or []),
@@ -619,10 +661,12 @@ class ReadingReports:
         model_uid: str = "",
         force: bool = False,
         doc_kind: str,
+        skill_name: str = "",
     ) -> Iterator[dict[str, Any]]:
         """以 SSE 结构化 Markdown 流式生成并持久化技术伴读报告（命中缓存时 0 Token 瞬开）。"""
         if doc_kind not in DOC_KINDS:
             raise WorkspaceError("伴读文档类型无效", 422)
+        skill_name = (skill_name or "").strip()
         if source.coverage not in {"full_text", "excerpt"}:
             raise WorkspaceError("精读来源正文覆盖范围无效", 422)
 
@@ -637,6 +681,13 @@ class ReadingReports:
                 "SELECT * FROM reading_reports WHERE source_id=? AND language=? AND processor_version=?",
                 key,
             ).fetchone()
+            saved_report = json.loads(existing["report_json"]) if existing and existing["report_json"] else {}
+            saved_skill = reader_skill_name(doc_kind, str(saved_report.get("skill_name") or ""))
+            chosen_skill = reader_skill_name(doc_kind, skill_name or saved_skill)
+            if skill_name:
+                resolve_reader_skill_prompt(self.workspace, skill_name=chosen_skill)
+            if saved_report and chosen_skill != saved_skill and not force:
+                raise WorkspaceError("当前原文已保存其他技能的伴读，请设置 force=true 强制重新生成", 409)
             had_verified = bool(existing and existing["report_json"] and json.loads(existing["report_json"]).get("review_evidence"))
             cached_json = existing["report_json"] if existing is not None and not force else None
             if not cached_json:
@@ -648,6 +699,7 @@ class ReadingReports:
             parsed = json.loads(cached_json)
             yield {
                 "type": "cached",
+                "skill_name": chosen_skill,
                 "markdown": report_to_markdown(parsed),
                 "model_uid": parsed.get("model_uid", ""),
                 "created_at": parsed.get("created_at", ""),
@@ -679,17 +731,17 @@ class ReadingReports:
                 )
             )
             system = render_markdown_prompt(
-                self.workspace, doc_kind=doc_kind, source_reference="提供的原文片段", coverage_hint=coverage_hint,
+                self.workspace, doc_kind=doc_kind, source_reference="提供的原文片段", coverage_hint=coverage_hint, skill_name=chosen_skill,
             )
             system += (
                 "\n报告须包含五个非空的二级标题章节。"
-                "在「核心论点」和结果所在章节引用对应原文段落 ID（如 [p3]），并另起一行用 Markdown 引用"
-                "按 `> 原文逐字引文 [p3]` 的格式各附至多两条可核验引文，保留完整适用条件。\n"
+                "在「核心论点」和结果所在章节引用对应原文段落 ID（如 [p3]，连续多段写 [p7]-[p12]），并另起一行用 Markdown 引用"
+                "按 `> <原文逐字引文> [p3]` 的格式各附至多两条可核验引文，保留完整适用条件。\n"
                 "事实忠实要求（严格遵守）：\n"
                 "1. 指标名与统计口径必须与原文完全一致，严禁替换或混淆（例如不得把尾延迟写成能耗、把 p50/中位数写成 p99/尾延迟、把带宽利用率写成吞吐量、把容量差距写成延迟差距，也不得凭空引入原文未出现的指标）。\n"
                 "2. 数值、单位、增减方向及范围表述必须忠于原文，严禁把区间或上限夸大为全称（例如不得把 30%–67% 或「最高 67%」改写为「每个负载都降 67%」）。\n"
                 "3. 多组结果或「分别」对应的数值、对照组（基线系统）与适用条件（如冷/热缓存、负载、数据集）必须逐条绑定，严禁跨句拼接或互换对照组。\n"
-                "4. 每条核心定量结论后紧跟对应的 `> 原文逐字引文 [pN]` 逐字摘录，以便读者直接对照原文核验。"
+                "4. 每条核心定量结论后紧跟对应的 `> <原文逐字引文> [pN]` 逐字摘录，以便读者直接对照原文核验。"
             )
             user_msg = (
                 f"标题：{source.title}\n"
@@ -723,17 +775,22 @@ class ReadingReports:
                     full_reply = ev["reply"]
                     active_model = ev["model_uid"]
 
-            sections = _level_two_sections(full_reply)
-            if len(sections) != 5 or not all(re.search(r"[^\W_]", _MARKDOWN_HEADING.sub("", section)) for section in sections):
-                raise WorkspaceError("伴读报告缺少核心结论或五节正文，结果未保存", 502)
-
-            review_evidence = _verify_markdown_evidence(
-                full_reply, passages, doc_kind=doc_kind, had_verified=had_verified,
-            )
+            try:
+                sections = _level_two_sections(full_reply)
+                if len(sections) != 5 or not all(re.search(r"[^\W_]", _MARKDOWN_HEADING.sub("", section)) for section in sections):
+                    raise WorkspaceError("伴读报告缺少核心结论或五节正文，结果未保存", 502)
+                review_evidence = _verify_markdown_evidence(
+                    full_reply, passages, doc_kind=doc_kind, had_verified=had_verified,
+                )
+            except WorkspaceError as exc:  # 流已成功收尾却被拒收：必须留痕，否则日志里只有 stream ✓
+                runlog.log("READ", "REPORT", "✗", model=active_model, title=source.title[:60],
+                           error=f"{type(exc).__name__}: {exc}"[:140])
+                raise
             created_at = _now()
             stored = {
                 "id": _id(),
                 "format": "markdown",
+                "skill_name": chosen_skill,
                 "markdown": full_reply.strip(),
                 "review_evidence": review_evidence,
                 "evidence_status": "verified" if review_evidence else "unverified",
@@ -756,9 +813,11 @@ class ReadingReports:
                 if updated.rowcount != 1:
                     raise WorkspaceError("伴读生成租约已失效，请重新生成", 409)
             saved = True
+            self._sync_search_for_source(source.id)
             yield {
                 "type": "done",
                 "markdown": stored["markdown"],
+                "skill_name": chosen_skill,
                 "model_uid": active_model,
                 "created_at": created_at,
                 "coverage": source.coverage,

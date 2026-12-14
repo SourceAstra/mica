@@ -22,6 +22,7 @@ import { Modal, WorkspaceDetail } from "./ui";
 import { libraryLocation, outputLocation, readWorkspaceLocation, settingsLocation } from "./routes";
 import type { SettingsSubtab, SettingsTab, WorkspaceRoute } from "./routes";
 import { WorkspaceShell } from "./WorkspaceShell";
+import { UpdateNotice } from "./UpdateNotice";
 import "./styles.css";
 import "./v5.css";
 
@@ -32,6 +33,9 @@ export type UpdateBannerInfo = {
   release_url?: string;
   gitee_url?: string;
   github_url?: string;
+  /** 本机平台安装包直链；清单没有对应包时为空 */
+  download_url?: string;
+  download_label?: string;
   published_at?: string;
   highlights?: string[];
 };
@@ -114,6 +118,14 @@ export function WorkspaceApp({
     load();
     return () => workspaceRequest.current?.abort();
   }, [load]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = window.setInterval(() => {
+      void api<{ total: number }>("/inbox", { signal: controller.signal }).then((ib) => setInboxCount(ib.total)).catch(() => undefined);
+    }, 60_000);
+    return () => { window.clearInterval(timer); controller.abort(); };
+  }, []);
 
   useEffect(() => {
     const listener = () => {
@@ -235,6 +247,8 @@ export function WorkspaceApp({
             release_url: data.release_url,
             gitee_url: data.gitee_url,
             github_url: data.github_url,
+            download_url: data.download_url,
+            download_label: data.download_label,
             published_at: data.published_at,
             highlights: Array.isArray(data.highlights) ? data.highlights : [],
           });
@@ -274,8 +288,6 @@ export function WorkspaceApp({
         tasteRevision={tasteRevision}
         unseenSleepUpdate={unseenSleepUpdate}
         updateInfo={updateInfo}
-        snoozeUpdate={snoozeUpdate}
-        dismissUpdate={dismissUpdate}
         openAboutUpdates={() => openSettings("about")}
         openSearch={() => {
           go("search");
@@ -421,7 +433,7 @@ export function WorkspaceApp({
           domains={domains} profileDomains={profile.domains} onChanged={() => { refresh(); setSettingsVersion((value) => value + 1); }}
           openProfile={openProfile}
           openTaste={() => { setTasteInitialTab("consolidation"); setTasteOpen(true); }} />}
-        {route === "inbox" && <InboxView navigate={(target, entry) => {
+        {route === "inbox" && <InboxView onChanged={refresh} navigate={(target, entry) => {
           if (entry.category === "pending_review_item") navigate(libraryLocation("materials", entry.target_id));
           else if (entry.category === "disputed_knowledge") openKnowledge(entry.target_id);
           else if (entry.category === "source_ready" || entry.category === "locked_source_failed") {
@@ -439,6 +451,15 @@ export function WorkspaceApp({
         )}
         {screen.page === "help" && <HelpView section={screen.section} />}
       </WorkspaceShell>
+
+      {updateInfo && (
+        <UpdateNotice
+          info={updateInfo}
+          onSnooze={snoozeUpdate}
+          onDismiss={dismissUpdate}
+          onOpenAbout={() => openSettings("about")}
+        />
+      )}
 
       {tasteOpen && (
         <TasteModelDrawer

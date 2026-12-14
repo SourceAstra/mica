@@ -293,11 +293,19 @@ class V018FixListTests(unittest.TestCase):
             resp = client.post(f"/api/v1/inbox/mobile/{ing['clip_id']}/accept", json={"is_private": True})
         self.assertEqual(resp.status_code, 200)
         item_id = resp.json()["item_id"]
-        with self.workspace.connection() as db:
-            row = db.execute("SELECT content FROM item_search WHERE item_id=?", (item_id,)).fetchone()
-        self.assertIsNotNone(row)
-        self.assertIn(tail_marker, row["content"], "入智库后的全文末尾不得被截断")
-        self.assertGreater(len(row["content"]), 20000)
+        from mica.search.pipeline import get_search_runtime
+        from mica.search.port import RetrievalFilter
+
+        full_text = self.workspace.get_item(item_id)["text"]
+        self.assertIn(tail_marker, full_text, "入智库后的全文末尾不得被截断")
+        self.assertGreater(len(full_text), 20000)
+        res = get_search_runtime(self.workspace).pipeline.search_chunks(
+            tail_marker, RetrievalFilter(scope="active")
+        )
+        self.assertTrue(
+            any(h.source_id == item_id and tail_marker in h.excerpt for h in res.hits),
+            "长文末尾标记应被独立分块索引命中并通过偏移窗口回读",
+        )
 
     def test_p2_undo_clip_blocks_already_imported_item(self) -> None:
         from mica.channels.protocol import InboundAction

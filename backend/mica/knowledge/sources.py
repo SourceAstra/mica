@@ -24,6 +24,9 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, quote, urljoin, urlspli
 
 import httpx
 
+from mica.core.ext import PluginRegistry
+from mica.core.primitives import now_iso as _now
+from mica.ingest.http_client import build_http_client as _build_http_client
 from .adapters import get_adapter_cap, supplemental_adapter_names
 from .budgets import BudgetExhausted, usage as budget_usage
 from .discovery_limits import read_stage_limits
@@ -57,8 +60,7 @@ logging.getLogger("httpx").addFilter(lambda _: not _AUTHENTICATED_FEED_REQUEST.g
 _UNCHANGED = object()
 
 
-def _now() -> str:
-    return utc_now().isoformat(timespec="microseconds")
+# _now 统一复用 mica.core.primitives.now_iso
 
 
 def _later(hours: float) -> str:
@@ -78,39 +80,11 @@ def _next_collection(base: str, interval: int, failures: int, limits=None) -> st
 _LOCAL_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
 # 基准测试段（RFC 2544 / RFC 5180）：Clash/mihomo 类 TUN 的 fake-ip 模式会把域名解析到这两段
 # （IPv6 段仅在代理开启 ipv6 时出现；回环/RFC1918/链路本地/ULA 仍严格拦截）。
-_FAKE_IP_NET_V4 = ipaddress.ip_network("198.18.0.0/15")
-_FAKE_IP_NET_V6 = ipaddress.ip_network("2001:2::/48")
-
-
-def _public_address(value: str) -> bool:
-    address = ipaddress.ip_address(value)
-    return (
-        address.is_global
-        and not address.is_multicast
-        and not address.is_reserved
-        and not getattr(address, "sixtofour", None)
-        and not getattr(address, "teredo", None)
-        and "%" not in value
-    )
-
-
-def _is_fake_ip_tun(value: str) -> bool:
-    if "%" in value:
-        return False
-    try:
-        addr = ipaddress.ip_address(value)
-    except ValueError:
-        return False
-    net = _FAKE_IP_NET_V4 if isinstance(addr, ipaddress.IPv4Address) else _FAKE_IP_NET_V6
-    return addr in net
-
-
-def _configured_http_proxy() -> str | None:
-    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
-        raw = (os.environ.get(key) or "").strip()
-        if raw.startswith(("http://", "https://")):
-            return raw
-    return None
+from mica.ingest.http_client import (
+    configured_http_proxy as _configured_http_proxy,
+    is_fake_ip_tun as _is_fake_ip_tun,
+    is_public_address as _public_address,
+)
 
 
 def public_url(value: str) -> str:
@@ -223,11 +197,11 @@ def _https_get(
     }
     tls_context = httpx.create_ssl_context(trust_env=False)
     tls_context.load_default_certs()
-    client = httpx.Client(
+    client = _build_http_client(
+        float(timeout_seconds),
+        target_url=current,
         proxy=proxy,
         verify=tls_context,
-        trust_env=False,
-        timeout=float(timeout_seconds),
         follow_redirects=False,
     )
     auth_log_token = _AUTHENTICATED_FEED_REQUEST.set(authenticated)
@@ -1113,6 +1087,37 @@ def _classify_collect_outcome(failure: str | None, exc: BaseException | None, en
     return "error"
 
 
+SourceAdapterFactory = Callable[[Any], FeedAdapter]
+SOURCE_ADAPTER_REGISTRY: PluginRegistry[SourceAdapterFactory] = PluginRegistry("source_adapter")
+
+
+def _register_builtin_source_adapters() -> None:
+    builtins: dict[str, SourceAdapterFactory] = {
+        "rss": lambda _settings: PublicFeedAdapter(),
+        "web": lambda _settings: PublicWebAdapter(),
+        "academic_arxiv": lambda _settings: ArxivAdapter(),
+        "openalex": lambda _settings: OpenAlexAdapter(),
+        "pubmed_eutils": lambda _settings: PubMedEutilsAdapter(),
+        "git_releases": lambda _settings: GitReleasesAdapter(),
+        "tavily_search": lambda settings: TavilySearchAdapter(settings),
+    }
+    for name, factory in builtins.items():
+        if name not in SOURCE_ADAPTER_REGISTRY:
+            SOURCE_ADAPTER_REGISTRY.register(name, factory)
+
+
+_register_builtin_source_adapters()
+
+
+def register_source_adapter(name: str, factory: SourceAdapterFactory, *, replace: bool = False) -> None:
+    """向全局源采集适配器注册表注册自定义协议适配器（热扩展无需修改 sources.py）。"""
+    SOURCE_ADAPTER_REGISTRY.register(name, factory, override=replace)
+
+
+def list_source_adapters() -> list[str]:
+    return [*SOURCE_ADAPTER_REGISTRY.names(), *PROVIDERS.keys()]
+
+
 class SourceStore:
     def __init__(
         self,
@@ -1124,16 +1129,23 @@ class SourceStore:
         self.custom_adapter = adapter
         self.settings = settings
         self._adapters: dict[str, FeedAdapter] = {
-            "rss": adapter or PublicFeedAdapter(),
-            "web": adapter or PublicWebAdapter(),
-            "academic_arxiv": adapter or ArxivAdapter(),
-            "openalex": adapter or OpenAlexAdapter(),
-            "pubmed_eutils": adapter or PubMedEutilsAdapter(),
-            "git_releases": adapter or GitReleasesAdapter(),
-            "tavily_search": adapter or TavilySearchAdapter(settings),
-            **{name: LicensedAdapter(provider, _https_get, public_url) for name, provider in PROVIDERS.items()},
+            name: (adapter or factory(settings))
+            for name, factory in SOURCE_ADAPTER_REGISTRY.items()
         }
+        for name, provider in PROVIDERS.items():
+            self._adapters[name] = LicensedAdapter(provider, _https_get, public_url)
         self._collect_hooks: list[Callable[[dict[str, Any]], None]] = []
+
+    def register_adapter(self, name: str, adapter: FeedAdapter, *, replace: bool = True) -> None:
+        key = name.strip()
+        if not key:
+            raise WorkspaceError("适配器名称不能为空", 422)
+        if not replace and key in self._adapters:
+            raise WorkspaceError(f"采集适配器已存在：{key}", 409)
+        self._adapters[key] = adapter
+
+    def list_adapter_names(self) -> list[str]:
+        return list(self._adapters.keys())
 
     def get_adapters(self) -> dict[str, FeedAdapter]:
         return {name: adapter for name, adapter in self._adapters.items() if name not in PROVIDERS}
@@ -1240,14 +1252,8 @@ class SourceStore:
             db.execute("CREATE INDEX IF NOT EXISTS source_startup_source ON source_startups(source_id)")
             db.execute("CREATE INDEX IF NOT EXISTS feed_due ON feed_sources(status,next_run_at)")
             db.execute("CREATE INDEX IF NOT EXISTS feed_candidate_url ON feed_candidates(url)")
-            db.execute(
-                """CREATE TABLE IF NOT EXISTS paper_downloads (
-                    candidate_id TEXT PRIMARY KEY REFERENCES feed_candidates(id) ON DELETE CASCADE,
-                    source_hash TEXT NOT NULL,
-                    item_id TEXT REFERENCES items(id) ON DELETE SET NULL
-                )"""
-            )
-            db.execute("CREATE INDEX IF NOT EXISTS paper_downloads_item ON paper_downloads(item_id)")
+            from mica.core.schema import ensure_shared_schema
+            ensure_shared_schema(db)
             open_lineage(db)
             db.execute(
                 """CREATE TABLE IF NOT EXISTS supplemental_searches (
@@ -1405,8 +1411,8 @@ class SourceStore:
             raise WorkspaceError("来源标题与领域必须为1至500字符", 422)
         if type(interval_hours) is not int or not 1 <= interval_hours <= 720:
             raise WorkspaceError("采集间隔须为1至720小时", 422)
-        if adapter not in ADAPTERS:
-            raise WorkspaceError(f"不支持的采集适配器（支持：{', '.join(ADAPTERS)}）", 422)
+        if adapter not in self._adapters:
+            raise WorkspaceError(f"不支持的采集适配器（支持：{', '.join(self._adapters)}）", 422)
         rules = normalize_web_list(web_list, adapter)
         url = public_url(url)
         if adapter in PROVIDERS:

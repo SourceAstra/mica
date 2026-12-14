@@ -328,3 +328,17 @@ def test_cleanup_cluster_feedback_sql_join_and_draft_reuse(tmp_path: Path):
         r2 = tuning.refresh(use_model=False, force=False)
         assert r2["status"] == "unchanged"
         assert r1["plan"]["evidence_fingerprint"] == r2["plan"]["evidence_fingerprint"]
+
+
+def test_refresh_plan_carries_recent_batches(tmp_path: Path):
+    """立即重算返回的 plan 会被前端整体替换，须与 get_plan 同口径带上 recent_batches，否则撤销按钮消失。"""
+    app = _boot(tmp_path)
+    with TestClient(app):
+        ws = app.state.workspace
+        tuning = app.state.sleep_tuning
+        _seed_basic_domain(ws)
+        assert tuning.apply({"screening_updates": [{"domain": "AI Systems", "add_exclude": ["PromoBlast"]}]})["applied"]
+        batch_id = tuning.get_plan()["recent_batches"][0]["batch_id"]
+        refreshed = tuning.refresh(use_model=False, force=True)
+        assert refreshed["status"] == "refreshed"
+        assert [batch["batch_id"] for batch in refreshed["plan"]["recent_batches"]] == [batch_id]
