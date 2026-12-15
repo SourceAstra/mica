@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -45,6 +46,8 @@ from mica.search.primitives import _TABLE_SEP_RE
 
 
 _RECALL_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mica-recall")
+LOGGER = logging.getLogger(__name__)
+CHANGELOG_RETENTION = 1000  # search_changelog 只保留最近这么多条，更早的已消费记录在增量同步后裁剪
 
 
 def _parse_json(raw: Any, default: Any) -> Any:
@@ -128,8 +131,9 @@ class RetrievalPipeline:
             merged.sort(key=lambda c: c.score, reverse=True)
             return merged[:limit]
         current = chain[0].rank(pq, channels, flt, limit=max(limit * 2, limit))
-        for r in chain[1:]:
-            current = r.rank(pq, {"ranked": current}, flt, limit=max(limit * 2, limit))
+        # 中间级留 2×limit 余量供后级剔除后补位；末级只需产出 limit 条（贪心选择的前缀与多选一致）
+        for pos, r in enumerate(chain[1:], 2):
+            current = r.rank(pq, {"ranked": current}, flt, limit=limit if pos == len(chain) else max(limit * 2, limit))
         return current[:limit]
 
     def _hydrate_excerpt(
@@ -1081,6 +1085,7 @@ class IndexCoordinator:
                     self.catalog.set_meta("index_signature", self.index_signature)
                     self.catalog.set_meta("backfill_status", "ready")
                     self._synced_watermark = wm
+                    self._trim_changelog(src_db, cur_max_seq)
                     return {"indexed": 0, "deleted": 0, "relations_updated": 0}
 
                 def _delete_with_cascade(dk: str) -> None:
@@ -1144,11 +1149,23 @@ class IndexCoordinator:
                 self.catalog.set_meta("index_signature", self.index_signature)
                 self.catalog.set_meta("backfill_status", "ready")
                 self._synced_watermark = self._compute_watermark(src_db)
+                self._trim_changelog(src_db, cur_max_seq)
                 return {
                     "indexed": len(touched_works),
                     "deleted": len(del_done),
                     "relations_updated": rel_updated,
                 }
+
+    def _trim_changelog(self, db: sqlite3.Connection, synced_seq: int) -> None:
+        """增量同步后裁剪已消费的旧变更记录，只保留最近 CHANGELOG_RETENTION 条；写锁被占则留待下轮。"""
+        row = db.execute("SELECT seq FROM search_changelog ORDER BY seq DESC LIMIT 1 OFFSET ?", (CHANGELOG_RETENTION,)).fetchone()
+        if row is None or row[0] > synced_seq:
+            return
+        try:
+            with self.workspace.connection(write=True) as wdb:
+                wdb.execute("DELETE FROM search_changelog WHERE seq<=?", (row[0],))
+        except sqlite3.OperationalError as exc:
+            LOGGER.warning("search_changelog 裁剪未执行，留待下次同步：%s", exc)
 
     def maintenance(self, action: str) -> dict[str, Any]:
         if action == "invalidate":

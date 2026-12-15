@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from sqlite3 import Connection
 from typing import Any, Callable, Literal, Sequence
 from urllib.parse import quote
@@ -171,6 +172,7 @@ class DeepIntelService:
         self.settings = settings
         self.sources = sources
         self.knowledge = knowledge
+        self._keep_locks: dict[str, threading.Lock] = {}  # 按条目 id 串行化暂存
 
     def open(self) -> None:
         with self.workspace.connection(write=True) as db:
@@ -751,17 +753,44 @@ class DeepIntelService:
         return [dict(r) for r in rows]
 
     def keep_finding(
+        self, finding_id: str, *, topics: list[str] | None = None, on_action: _FindingActionHook | None = None
+    ) -> dict[str, Any]:
+        # 同条目暂存串行化（dict.setdefault 原子，无需保护锁）：并发双击/超时重试只下载一次、只记一次用量
+        with self._keep_locks.setdefault(finding_id, threading.Lock()):
+            return self._keep_finding(finding_id, topics=topics, on_action=on_action)
+
+    def _keep_finding(
         self,
         finding_id: str,
         *,
         topics: list[str] | None = None,
         on_action: _FindingActionHook | None = None,
     ) -> dict[str, Any]:
+        def result(item: dict[str, Any], *, already_kept: bool) -> dict[str, Any]:
+            return {
+                "item": item,
+                "finding_id": finding_id,
+                "kept_item_id": item["id"],
+                "status": "kept",
+                "domain": finding["domain"],
+                "already_kept": already_kept,
+            }
+
         with self.workspace.connection() as db:
             row = db.execute("SELECT * FROM deep_intel_findings WHERE id=?", (finding_id,)).fetchone()
             if row is None:
                 raise WorkspaceError("深挖条目不存在", 404)
             finding = dict(row)
+            kept = None
+            if finding["status"] == "kept" and finding["kept_item_id"]:
+                try:
+                    kept = json.loads(self.workspace._item(db, finding["kept_item_id"])["metadata"])
+                except WorkspaceError:
+                    pass  # 已暂存的资料已被删除：照常重新入库
+        if kept is not None:
+            if topics and kept.get("topics") != topics:
+                kept = self.workspace.update_item_topics(kept["id"], topics=topics)  # 超时后改专题重试：补挂到已有资料
+            return result(kept, already_kept=True)
         text = "\n".join(
             (
                 f"专题主动深挖证据（{finding['impact']} · {finding['evidence_level']}）。",
@@ -816,13 +845,7 @@ class DeepIntelService:
             on_imported=mark_kept,
             extraction=extraction,
         )
-        return {
-            "item": item,
-            "finding_id": finding_id,
-            "kept_item_id": item["id"],
-            "status": "kept",
-            "domain": finding["domain"],
-        }
+        return result(item, already_kept=False)
 
     def dismiss_finding(self, finding_id: str, *, on_action: _FindingActionHook | None = None) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from mica.search.plugins.lexical.sqlite_catalog import SqliteCatalogStore
+from mica.search.plugins.lexical.sqlite_catalog import PRIMARY_DOMAIN_SQL, SqliteCatalogStore
 from mica.search.port import (
     ChunkSpec,
     DEFAULT_REGISTRY,
@@ -196,8 +196,7 @@ class SqliteFts5LexicalPlugin:
                                d.title, d.trust_tier, d.visibility, d.disposition, d.updated_at,
                                d.norm_title_key, d.summary, d.source_item_id, d.revision_id,
                                bm25(doc_fts, 5.0, 2.5, 1.5, 3.0) AS fts_rank,
-                               (SELECT domain FROM doc_domains dd
-                                WHERE dd.namespace=d.namespace AND dd.doc_key=d.doc_key LIMIT 1) AS primary_domain
+                               {PRIMARY_DOMAIN_SQL} AS primary_domain
                         FROM doc_fts JOIN indexed_docs d ON d.doc_rowid=doc_fts.rowid
                         WHERE doc_fts MATCH ? AND {where_extra}
                         ORDER BY fts_rank LIMIT ?""",
@@ -271,8 +270,7 @@ class SqliteFts5LexicalPlugin:
                                d.revision_id, d.text_hash, d.title, d.norm_title_key,
                                d.trust_tier, d.visibility, d.disposition, d.updated_at, d.summary,
                                bm25(chunk_fts, 2.0, 1.0) AS fts_rank,
-                               (SELECT domain FROM doc_domains dd
-                                WHERE dd.namespace=d.namespace AND dd.doc_key=d.doc_key LIMIT 1) AS primary_domain
+                               {PRIMARY_DOMAIN_SQL} AS primary_domain
                         FROM chunk_fts JOIN chunks c ON c.chunk_id=chunk_fts.rowid
                         JOIN indexed_docs d ON d.doc_key=c.doc_key
                         WHERE chunk_fts MATCH ? AND {where_extra}{exclusion}

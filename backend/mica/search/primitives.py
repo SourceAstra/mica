@@ -88,6 +88,22 @@ def jaccard(a: set[str], b: set[str]) -> float:
     return inter / len(a | b)
 
 
+# 同题通稿的正文佐证阈值，由真实库校准：同域异文摘要 Jaccard 最高 0.475；同篇转载变体（电头/署名/译名差异）中位 0.74-1.00。
+# 宁可多留一篇转载，也不误杀同名异文，故取偏保守的一侧。
+SAME_STORY_SIMILARITY = 0.7
+
+
+def same_story(a: dict[str, Any], b: dict[str, Any], cache: dict[str, set[str]]) -> bool:
+    """两候选正文摘要是否高度重合；词元按 doc_key 记忆化，只在标题近似时调用，不给普通候选加切分开销。"""
+    def tokens(meta: dict[str, Any]) -> set[str]:
+        key = str(meta.get("doc_key") or id(meta))
+        if key not in cache:
+            cache[key] = title_tokens(str(meta.get("summary") or ""))
+        return cache[key]
+
+    return jaccard(tokens(a), tokens(b)) >= SAME_STORY_SIMILARITY
+
+
 def tokenize_for_fts(text: str) -> str:
     """零依赖双语 FTS5 预处理：英文/数字完整词元 + 连续中文 2-gram。"""
     if not text:

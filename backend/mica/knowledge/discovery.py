@@ -578,10 +578,10 @@ class DiscoveryService:
                 "imported_count": new_total, "failed_sources": failed, "results": results}
 
     def collect_now(self, *, background: bool = True, screen: bool = False) -> dict[str, Any]:
-        """手动立即采集：默认后台异步并发推进最多 100 个启用信源，可选采完立即衔接 AI 萃取。"""
+        """手动立即采集：默认后台异步并发推进至多 manual_round_limit 个启用信源，可选采完立即衔接 AI 萃取。"""
         policy = self._policy()["value"]
         stage = policy["collection"]
-        limit = min(max(int(stage["manual_round_limit"]), 1), 100)
+        limit = max(1, int(stage["manual_round_limit"]))  # 上限由 runtime_config SCHEMA 校验，此处不再另设硬顶
         concurrency = max(1, int(stage["concurrency"]))
         run_screen_only = False
         with self._collect_lock:

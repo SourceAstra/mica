@@ -457,6 +457,11 @@ class WorkspaceStore:
         return row
 
     @staticmethod
+    def _inert(meta: dict[str, Any]) -> bool:
+        """撤回/吊销/已删条目一律惰性：不升级、不对账，也不当作导入成功返回。"""
+        return meta.get("status") in ("withdrawn", "revoked", "deleted") or bool(meta.get("withdrawn"))
+
+    @staticmethod
     def _output(db: sqlite3.Connection, output_id: str) -> sqlite3.Row:
         row = db.execute(
             "SELECT r.* FROM outputs o JOIN output_revisions r ON r.revision_id=o.revision_id WHERE o.id=?",
@@ -621,6 +626,7 @@ class WorkspaceStore:
         topics: list[str] | None = None,
         on_imported: Callable[[sqlite3.Connection, dict[str, Any]], None] | None = None,
         extraction: dict[str, Any] | None = None,
+        reject_withdrawn: bool = False,
     ) -> dict[str, Any]:
         selected = self.clean_topics(topics) if topics is not None else []
         filename = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
@@ -648,6 +654,7 @@ class WorkspaceStore:
             result = extract_pdf_structured(data)
             text, extraction = result.text, result.metadata
         extraction = self._store_extraction(extraction)
+        text = text if text.strip() else ""  # 纯空白正文归一为空串：空正文哈希是各处「无可读正文」守卫的判据
         text_bytes = text.encode("utf-8")
         if legacy is not None:
             if legacy.get("schema") != 1 or not legacy.get("path"):
@@ -702,8 +709,10 @@ class WorkspaceStore:
                 (source_hash, domain),
             ).fetchone()
             if existing:
-                item = self._imported_item(db, existing[0], selected)
                 current = self._item(db, existing[0])
+                if reject_withdrawn and self._inert(json.loads(current["metadata"])):
+                    raise WorkspaceError("这份资料此前已撤回授权，未重新入库；如需重新使用，请先在资料列表删除原记录", 409)
+                item = self._imported_item(db, existing[0], selected)
                 if text.strip() and current["text_hash"] == hashlib.sha256(b"").hexdigest():
                     item = self.upgrade_item_text(existing[0], text_hash=text_hash, text=text,
                                                   source_hash=source_hash, extraction=extraction, db=db) or item
@@ -807,7 +816,7 @@ class WorkspaceStore:
             if expected_revision and row["revision_id"] != expected_revision:
                 raise WorkspaceError("资料版本已变更，请重试", 409)
             meta = json.loads(row["metadata"])
-            if meta.get("status") in ("withdrawn", "revoked", "deleted") or meta.get("withdrawn"):
+            if self._inert(meta):
                 return None
             if not body.strip() and text_hash != row["text_hash"]:
                 return None
@@ -881,7 +890,7 @@ class WorkspaceStore:
             for row in rows:
                 after = row["id"]
                 meta = json.loads(row["metadata"])
-                if meta.get("status") in ("withdrawn", "revoked", "deleted") or meta.get("withdrawn"):
+                if self._inert(meta):
                     continue
                 try:
                     text_hash, source_hash = row["text_hash"], meta.get("source_sha256")

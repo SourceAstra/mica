@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from mica.search.port import (
     DEFAULT_REGISTRY,
     ParsedQuery,
@@ -9,7 +11,7 @@ from mica.search.port import (
     RetrievalFilter,
     ScoredCandidate,
 )
-from mica.search.primitives import GENERIC_CONCEPTS, jaccard, norm_title_key, title_tokens
+from mica.search.primitives import GENERIC_CONCEPTS, jaccard, norm_title_key, same_story, title_tokens
 
 
 class Bm25BusinessRanker:
@@ -94,17 +96,19 @@ class Bm25BusinessRanker:
         # 单作品出块上限（Per-doc Cap）防单篇长文刷屏
         picked: list[ScoredCandidate] = []
         per_work: dict[str, int] = {}
-        seen_norm: dict[str, str] = {}
+        seen_norm: dict[str, list[tuple[str, dict[str, Any]]]] = {}  # 归一标题 → 已保留的 (作品, meta)
+        bodies: dict[str, set[str]] = {}
         for cand in scored:
             wk = cand.work_key or cand.doc_key
             nk = str(cand.meta.get("norm_title_key") or norm_title_key(str(cand.meta.get("title") or "")))
-            if nk and nk in seen_norm and seen_norm[nk] != wk:
+            # 同题只是线索：正文摘要也高度重合才按通稿折叠，同名不同文的作品必须各自保留
+            if nk and any(swk != wk and same_story(cand.meta, smeta, bodies) for swk, smeta in seen_norm.get(nk, ())):
                 continue
             if per_work.get(wk, 0) >= self.max_chunks_per_work:
                 continue
             per_work[wk] = per_work.get(wk, 0) + 1
             if nk:
-                seen_norm[nk] = wk
+                seen_norm.setdefault(nk, []).append((wk, cand.meta))
             picked.append(cand)
             if len(picked) >= limit:
                 break
@@ -134,20 +138,20 @@ class MmrDiversityRanker:
             return list(cands[:limit])
 
         selected: list[ScoredCandidate] = []
-        selected_titles: list[tuple[str, set[str]]] = []
+        selected_titles: list[tuple[str, set[str], dict[str, Any]]] = []
+        bodies: dict[str, set[str]] = {}
         for cand in cands:
             wk = cand.work_key
-            t = str(cand.meta.get("title") or "")
-            ttoks = title_tokens(t)
-            # 不同作品但标题高度近似（同事件通稿复读）跳过
+            ttoks = title_tokens(str(cand.meta.get("title") or ""))
+            # 不同作品且标题高度近似只是线索：正文摘要也高度重合才判为同事件通稿复读
             is_dup_event = any(
-                swk != wk and jaccard(ttoks, stoks) >= 0.72
-                for swk, stoks in selected_titles
+                swk != wk and jaccard(ttoks, sttoks) >= 0.72 and same_story(cand.meta, smeta, bodies)
+                for swk, sttoks, smeta in selected_titles
             )
             if is_dup_event:
                 continue
             selected.append(cand)
-            selected_titles.append((wk, ttoks))
+            selected_titles.append((wk, ttoks, cand.meta))
             if len(selected) >= limit:
                 break
         return selected

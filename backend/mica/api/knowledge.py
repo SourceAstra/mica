@@ -331,7 +331,6 @@ async def item_group_item_endpoint(request: Request) -> JSONResponse:
         return JSONResponse(
             await run_in_threadpool(store.rename_item_group, gid, _field(body, "name"))
         )
-    await _object_body(request)
     return JSONResponse(await run_in_threadpool(store.delete_item_group, gid))
 
 

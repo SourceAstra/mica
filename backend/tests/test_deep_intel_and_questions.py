@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -283,6 +286,60 @@ def test_keep_downloads_non_arxiv_pdf_attachment(tmp_path: Path, monkeypatch: py
     kept = env.deep_intel.keep_finding(res["items"][0]["id"])
     assert fetched == [url] and kept["item"]["media_type"] == "application/pdf"
     assert env.workspace.get_item(kept["item"]["id"])["text"] == "448G full PDF text"
+
+
+def test_keep_finding_is_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """重复暂存（慢网重试/并发双击）直接返回已有资料：不重复下载、不重复记用量；已暂存资料被删则重新入库。"""
+    env = _setup(tmp_path)
+
+    def add_finding(fid: str, url: str) -> None:
+        with env.workspace.connection(write=True) as db:
+            db.execute(
+                "INSERT INTO deep_intel_findings (id,target_type,target_id,target_title,domain,title,url,source,"
+                "published_at,impact,summary,why_relevant,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (fid, "branch", "b1", "SRv6", "路由与网络织构", "讲义", url, "web", "2026-01-01",
+                 "new_evidence", "摘要", "补证", "2026-01-01"),
+            )
+
+    downloads: list[str] = []
+    actions: list[str] = []
+
+    def slow_download(url: str, _t: str = "") -> tuple[bytes, str]:
+        downloads.append(url)
+        time.sleep(0.2)  # 拉长并发窗口：没有串行化时两个请求都会走到这里
+        return f"%PDF-1.4 {url} %%EOF".encode(), "original.pdf"
+
+    monkeypatch.setattr(deep_intel_mod, "download_arxiv_pdf_bytes", slow_download)
+    monkeypatch.setattr(deep_intel_mod, "extract_pdf_structured", lambda _b: _collect_pdf_pages(["PDF full text"], 2 ** 21, "test"))
+    keep = partial(env.deep_intel.keep_finding, on_action=lambda _db, _f: actions.append("keep"))
+
+    url1 = "https://example.com/a.pdf"
+    add_finding("f1", url1)
+    first, second = keep("f1"), keep("f1")
+    assert first["already_kept"] is False and second["already_kept"] is True
+    assert second["kept_item_id"] == first["kept_item_id"] == second["item"]["id"]
+    assert downloads == [url1] and actions == ["keep"]
+
+    retoped = env.deep_intel.keep_finding("f1", topics=["SRv6"])  # 超时后改专题重试：补挂到已有资料，不重新下载
+    assert retoped["already_kept"] is True and retoped["item"]["topics"] == ["SRv6"]
+    assert downloads == [url1]
+
+    url2 = "https://example.com/b.pdf"
+    add_finding("f2", url2)
+    outcomes: list[dict[str, Any]] = []
+    workers = [threading.Thread(target=lambda: outcomes.append(keep("f2"))) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(5)
+    assert sorted(o["already_kept"] for o in outcomes) == [False, True]
+    assert len({o["kept_item_id"] for o in outcomes}) == 1
+    assert downloads == [url1, url2] and actions == ["keep", "keep"]
+
+    env.workspace.delete_item(first["kept_item_id"])
+    again = keep("f1")
+    assert again["already_kept"] is False and again["kept_item_id"] != first["kept_item_id"]
+    assert downloads == [url1, url2, url1]
 
 
 def test_branch_extra_keywords_run_verbatim_after_baseline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

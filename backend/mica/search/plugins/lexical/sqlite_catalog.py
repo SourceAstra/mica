@@ -30,6 +30,10 @@ _DERIVED_TABLES = (
     "doc_domains",
     "indexed_docs",
 )
+PRIMARY_DOMAIN_SQL = (  # 强制走 doc_key 索引：主键是 (namespace, domain, doc_key)，按主键前缀查会退化成逐行扫描
+    "(SELECT domain FROM doc_domains dd INDEXED BY idx_doc_domains_doc "
+    "WHERE dd.doc_key=d.doc_key AND dd.namespace=d.namespace ORDER BY domain LIMIT 1)"
+)
 
 
 from mica.core.primitives import now_iso as _now

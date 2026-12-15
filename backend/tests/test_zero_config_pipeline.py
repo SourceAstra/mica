@@ -177,6 +177,23 @@ def test_manual_collect_keeps_scheduled_rhythm(tmp_path: Path, monkeypatch: pyte
     assert row["next_run_at"] > "2026-01-01T00:00:00.000000+00:00"
 
 
+def test_manual_collect_limit_follows_runtime_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """「立即采集」的来源上限以 runtime.toml 为准：超过旧硬顶 100 的合法配置不再被静默截断。"""
+    ws, _profiles, _settings, _sources, discovery = _boot_env(tmp_path)
+    (tmp_path / "runtime.toml").write_text("[collection]\nmanual_round_limit = 150\n", encoding="utf-8")
+    runtime_config.reset_cache()
+    with ws.connection(write=True) as db:
+        for i in range(120):
+            db.execute(
+                "INSERT INTO feed_sources(id,revision_id,title,url,domain,status,interval_hours) VALUES (?,?,?,?,?,'active',24)",
+                (f"s{i}", f"r{i}", f"S{i}", f"https://example.com/{i}.xml", "AI"),
+            )
+    picked: list[list[str]] = []
+    monkeypatch.setattr(discovery, "_run_collect_batch", lambda ids, *_a, **_kw: picked.append(ids) or {"sources": len(ids)})
+    assert discovery.collect_now(background=False)["sources"] == 120
+    assert len(picked[0]) == 120
+
+
 def test_two_stage_relay_watermark_and_model_ready_wake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ws, _profiles, _settings, sources, discovery = _boot_env(tmp_path)
     src = sources.add(title="A", domain="AI", url="https://example.com/a.xml")

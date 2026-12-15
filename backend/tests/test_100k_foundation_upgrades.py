@@ -14,7 +14,7 @@ import pytest
 
 from mica import backup
 from mica.api.reading_reports import _maybe_promote
-from mica.core.schema import get_workspace_epoch
+from mica.core.schema import get_workspace_epoch, record_search_change
 from mica.ingest.doc_extract import _collect_pdf_pages
 from mica.knowledge.chat import ResearchChatService
 from mica.knowledge.gate import VerificationGate
@@ -27,6 +27,7 @@ from mica.knowledge.settings import SettingsStore
 from mica.knowledge.storage import StorageService
 from mica.knowledge.usage import UsageStore
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore
+from mica.search import pipeline as pipeline_mod
 from mica.search.pipeline import get_search_runtime
 from mica.search.plugins.relation.sqlite_idf_graph import SqliteIdfRelationPlugin
 from mica.search.port import ChunkSpec, IndexDocument, RetrievalFilter, WeightedConcept
@@ -330,6 +331,40 @@ def test_p05_report_changes_target_the_work_but_are_not_qa_evidence(tmp_path: Pa
     assert env.knowledge.qa(query="reportonly928")["answer_status"] == "unknown"
 
 
+def test_p05_changelog_trimmed_after_sync_below_safe_watermark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """增量同步后 search_changelog 只留最近 N 条；高于已同步水位的未消费记录不删，裁剪后增量同步照常可用。"""
+    env = _setup(tmp_path)
+    ws, rt = env.workspace, get_search_runtime(env.workspace)
+    monkeypatch.setattr(pipeline_mod, "CHANGELOG_RETENTION", 5)
+    with ws.connection(write=True) as db:
+        for i in range(12):
+            record_search_change(db, f"item:x{i}", "upsert")
+    def remaining() -> list[int]:
+        with ws.connection() as db:  # 新连接读：已 BEGIN 的读连接停在旧快照，看不到裁剪结果
+            return [r[0] for r in db.execute("SELECT seq FROM search_changelog ORDER BY seq").fetchall()]
+
+    def trim(synced_seq: int) -> None:
+        with ws.connection() as db:
+            db.execute("BEGIN")  # 与生产一致：裁剪时读事务仍开着
+            rt.coordinator._trim_changelog(db, synced_seq)
+
+    seqs = remaining()
+    trim(seqs[5])  # 超出保留量但尚未消费（高于水位）：不删
+    assert remaining() == seqs
+    trim(seqs[7])
+    assert remaining() == seqs[7:]
+    with ws.connection(write=True) as db:
+        for i in range(8):
+            record_search_change(db, f"item:y{i}", "upsert")
+        newest = [r[0] for r in db.execute("SELECT seq FROM search_changelog ORDER BY seq DESC LIMIT 5").fetchall()]
+    rt.coordinator.ensure_indexed()  # 真实同步收尾同样收敛到保留量
+    assert remaining() == newest[::-1]
+    doc = _import_doc(ws, title="After trim", text="aftertrim928 body")
+    rt.coordinator.ensure_indexed()  # 裁剪后增量同步照常消费新记录
+    hits = rt.pipeline.search_chunks("aftertrim928", RetrievalFilter(), limit=5).hits
+    assert hits and {hit.doc_key for hit in hits} == {f"item:{doc['id']}"}
+
+
 def test_p1_9_sibling_doc_concepts_isolated_and_strict_evidence_chunks(tmp_path: Path):
     env = _setup(tmp_path)
     rt = get_search_runtime(env.workspace)
@@ -436,3 +471,110 @@ def test_p06_sharded_backup_and_gc_hold_barrier(tmp_path: Path):
     part1.write_bytes(part1.read_bytes() + b"corrupt")
     with pytest.raises(backup.BackupError):
         backup.verify(archive)
+
+
+def test_same_title_distinct_docs_recalled_while_wire_reprint_collapsed(tmp_path: Path):
+    """同题只是通稿线索：正文不同的同名/系列文档必须各自可召回，正文相同的转载仍折叠。"""
+    ws = _setup(tmp_path).workspace
+    reports = [
+        "研发部门本季聚焦芯片验证，流片回片后两天内完成基础功能冒烟，缺陷主要集中在时钟树与电源时序两个模块。",
+        "市场团队走访了七家区域客户，反馈显示交付周期与配套工具链是采购决策的首要因素，价格敏感度低于预期。",
+        "供应链完成了两家备份供应商的现场审核，关键物料的二次来源已经通过小批量试产验证，切换周期约六周。",
+    ]
+    same = [_import_doc(ws, title="季度经营分析", text=f"{body}\n\n内部代号 ecntmark9 请勿外传。") for body in reports]
+    specs = [
+        "寄存器位域按字节对齐，复位值在掉电与热复位两种条件下保持一致，保留位读写行为需要逐项写明。",
+        "中断聚合采用两级阈值，高优先级队列不允许被低优先级流量饿死，退避时间以微秒为单位配置。",
+        "错误注入分为链路层与事务层，计数器饱和后停止累加并通过状态寄存器上报告警。",
+    ]
+    series = [_import_doc(ws, title=f"接口规范 第{no}部分", text=f"{body}联调记录 xlpmacro7-{no}。") for no, body in enumerate(specs, 1)]
+    wire = "某公司今日宣布光互连平台进入量产，首年度产能规划为五十万只，主要面向超大规模数据中心客户。"
+    reprints = [_import_doc(ws, title="光互连平台进入量产", text=f"{outlet}讯　{wire}") for outlet in ("科技日报", "行业快报", "前沿观察")]
+    rt = get_search_runtime(ws)
+    rt.coordinator.ensure_indexed()
+
+    def works(query: str) -> set[str]:
+        return {h.work_key for h in rt.pipeline.search_docs(query, RetrievalFilter(scope="active"), limit=10).hits}
+
+    assert works("ecntmark9") == {it["id"] for it in same}
+    assert works("xlpmacro7") == {it["id"] for it in series}
+    assert len(works("光互连平台")) == 1 and works("光互连平台") <= {it["id"] for it in reprints}
+    chunk_works = {h.work_key for h in rt.pipeline.search_chunks("xlpmacro7", RetrievalFilter(), limit=10).hits}
+    assert chunk_works == {it["id"] for it in series}
+
+
+def test_explicit_reimport_of_withdrawn_item_is_rejected_not_silent(tmp_path: Path):
+    """撤回过的内容：自动链路去重保持惰性；用户显式重导必须明确 409，而不是 200 返回已撤回条目。"""
+    ws = _setup(tmp_path).workspace
+    upload = dict(filename="note.txt", title="撤回件", domain="Ops", media_type="text/plain", data=b"body", text="body")
+    it = ws.import_item(**upload)
+    ws.withdraw_item(it["id"], revision_id=it["revision_id"], reason="授权到期")
+    assert ws.import_item(**upload)["status"] == "withdrawn"
+    with pytest.raises(WorkspaceError) as rejected:
+        ws.import_item(**upload, reject_withdrawn=True)
+    assert rejected.value.status == 409
+    ws.delete_item(it["id"])
+    assert ws.import_item(**upload, reject_withdrawn=True)["status"] == "pending_review"
+
+
+def test_blank_text_import_keeps_empty_hash_so_reading_guard_holds(tmp_path: Path):
+    """纯空白正文归一为空串：空正文哈希是「无可读正文」守卫的判据，不能被空白字符绕过。"""
+    env = _setup(tmp_path)
+    it = _import_doc(env.workspace, title="空白稿", text="  \n\t\n")
+    assert it["status"] == "text_unavailable" and env.workspace.get_item(it["id"])["text"] == ""
+    with env.workspace.connection() as db:
+        text_hash = db.execute("SELECT text_hash FROM item_revisions WHERE revision_id=?", (it["revision_id"],)).fetchone()[0]
+    assert text_hash == hashlib.sha256(b"").hexdigest()
+    with pytest.raises(WorkspaceError) as guard:
+        ReadingSources(env.workspace).item_source("item", it["id"])
+    assert guard.value.status == 409
+
+
+@pytest.fixture()
+def _client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    data_dir = tmp_path / "app"
+    data_dir.mkdir()
+    monkeypatch.setenv("MICA_DATA_DIR", str(data_dir))
+    from mica.main import create_app
+    from starlette.testclient import TestClient
+
+    with TestClient(create_app(), base_url="http://127.0.0.1:8793", client=("127.0.0.1", 50002)) as client:
+        yield client
+
+
+def test_group_delete_needs_no_body_and_reimport_reports_withdrawn(_client):
+    """DELETE 与其他接口一致不要求 JSON 体；用户显式重导已撤回资料必须 409 而非假成功。"""
+    profiles = _client.app.state.profiles
+    profile = {"task_title": "测试", "goal": "验证", "occupation": "工程师", "domains": ["Ops"], "depth": "practical",
+               "languages": ["zh"], "task_question": "检索", "private_constraints": ""}
+    draft = profiles.save(profile=profile, revision_id=None)["draft"]["revision_id"]
+    profiles.activate(revision_id=profiles.review(revision_id=draft)["draft"]["revision_id"])
+    gid = _client.post("/api/v1/library/item-groups", json={"name": "分组", "domain": "Ops"}).json()["id"]
+    assert _client.delete(f"/api/v1/library/item-groups/{gid}").status_code == 200
+    upload = {"file": ("a.txt", b"body", "text/plain")}
+    it = _client.post("/api/v1/library/import", files=upload, data={"domain": "Ops"}).json()["item"]
+    _client.post(f"/api/v1/library/{it['id']}/withdraw", json={"revision_id": it["revision_id"], "reason": "授权到期"})
+    again = _client.post("/api/v1/library/import", files=upload, data={"domain": "Ops"})
+    assert again.status_code == 409 and "已撤回授权" in again.json()["error"]
+
+
+def test_primary_domain_lookup_seeks_by_doc_key(tmp_path: Path):
+    """取主域的关联子查询必须走 doc_key 索引：按主键前缀查会退化成每行扫整张 doc_domains，代价 ∝ 返回行数 × 库容。"""
+    env = _setup(tmp_path)
+    _import_doc(env.workspace, title="域索引探针", text="domainseek5 正文内容。")
+    rt = get_search_runtime(env.workspace)
+    rt.coordinator.ensure_indexed()
+    stmts: list[str] = []
+    connect = rt.lexical.catalog._connect
+
+    def traced():
+        conn = connect()  # catalog.connection() 每次新建连接，trace 只能挂在建连处
+        conn.set_trace_callback(stmts.append)
+        return conn
+
+    with patch.object(rt.lexical.catalog, "_connect", traced):
+        rt.pipeline.search_chunks("domainseek5", RetrievalFilter(), limit=5)
+        rt.pipeline.search_docs("domainseek5", RetrievalFilter(), limit=5)
+    with rt.lexical.catalog.connection() as db:
+        plans = [" ".join(row[3] for row in db.execute("EXPLAIN QUERY PLAN " + stmt)) for stmt in set(stmts) if "doc_domains dd" in stmt]
+    assert plans and all("idx_doc_domains_doc" in plan for plan in plans), plans

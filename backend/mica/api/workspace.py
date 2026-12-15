@@ -394,7 +394,7 @@ async def _import_document(
     origin = dict(origin="external_readonly", origin_url=origin_url, visibility="public_source") if origin_url else {}
     return await run_in_threadpool(
         _store(request).import_item, filename=filename, title=title, domain=domain, media_type=MEDIA_TYPES[suffix],
-        data=source, text=text, extraction=extraction, **origin,
+        data=source, text=text, extraction=extraction, reject_withdrawn=True, **origin,
     )
 
 

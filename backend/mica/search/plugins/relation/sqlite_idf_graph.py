@@ -7,7 +7,7 @@ import math
 from datetime import datetime, timezone
 from typing import Any
 
-from mica.search.plugins.lexical.sqlite_catalog import SqliteCatalogStore
+from mica.search.plugins.lexical.sqlite_catalog import PRIMARY_DOMAIN_SQL, SqliteCatalogStore
 from mica.search.port import (
     DEFAULT_REGISTRY,
     PluginCapabilities,
@@ -63,8 +63,8 @@ class SqliteIdfRelationPlugin:
                     ),
                 )
             src_doc = db.execute(
-                """SELECT doc_key, title, norm_title_key, knowledge_delta,
-                          (SELECT domain FROM doc_domains dd WHERE dd.namespace=d.namespace AND dd.doc_key=d.doc_key LIMIT 1) AS domain
+                f"""SELECT doc_key, title, norm_title_key, knowledge_delta,
+                          {PRIMARY_DOMAIN_SQL} AS domain
                    FROM indexed_docs d
                    WHERE namespace=? AND work_key=? AND disposition NOT IN ('archive','merge')
                    ORDER BY CASE WHEN source_type='knowledge_page' THEN 0 ELSE 1 END, updated_at DESC
@@ -151,7 +151,7 @@ class SqliteIdfRelationPlugin:
             meta_rows = db.execute(
                 f"""SELECT d.work_key, d.doc_key, d.title, d.norm_title_key, d.knowledge_delta,
                            d.source_type, d.trust_tier,
-                           (SELECT domain FROM doc_domains dd WHERE dd.namespace=d.namespace AND dd.doc_key=d.doc_key LIMIT 1) AS domain
+                           {PRIMARY_DOMAIN_SQL} AS domain
                     FROM indexed_docs d
                     WHERE d.namespace=? AND d.work_key IN ({cph}) AND d.disposition NOT IN ('archive','merge')
                     ORDER BY CASE WHEN d.source_type='knowledge_page' THEN 0 ELSE 1 END, d.updated_at DESC""",
@@ -392,7 +392,7 @@ class SqliteIdfRelationPlugin:
         doc_rows = db.execute(
             f"""SELECT d.work_key, d.doc_key, d.source_type, d.source_id, d.title,
                        d.trust_tier, d.visibility, d.updated_at, d.summary,
-                       (SELECT domain FROM doc_domains dd WHERE dd.namespace=d.namespace AND dd.doc_key=d.doc_key LIMIT 1) AS domain
+                       {PRIMARY_DOMAIN_SQL} AS domain
                 FROM indexed_docs d
                 WHERE d.namespace=? AND d.work_key IN ({ph})
                   AND d.disposition NOT IN ('archive','merge') AND d.doc_key NOT LIKE 'report:%'{vis_sql}

@@ -122,6 +122,7 @@ async def mobile_clip_accept(request: Request) -> JSONResponse:
                     filename=fname, title=title, domain="未分类",
                     media_type=mtype, data=data_bytes, text=text,
                     origin=item_origin, origin_url=url_str or None, visibility="local_only", extraction=extraction,
+                    reject_withdrawn=True,
                 )
                 result = {"ok": True, "clip_id": clip_id, "destination": "library", "item_id": imported["id"], "status": "imported"}
                 store.update_mobile_inbox_status(clip_id, "imported", result=result)
