@@ -76,7 +76,7 @@ def _greedy_dual_budget_pack(
     fixed_tokens: int,
     input_budget: int,
     output_budget: int,
-    est_out: int,
+    est_out: int | Callable[[Any], int],
     measure: Callable[[Any, list[Any]], int],
     max_units: int = 0,
 ) -> list[list[Any]]:
@@ -86,9 +86,10 @@ def _greedy_dual_budget_pack(
     used_in, used_out = fixed_tokens, 64
     for unit in units:
         cost = measure(unit, batch)
+        output_cost = est_out(unit) if callable(est_out) else est_out
         if batch and (
             used_in + cost > input_budget
-            or used_out + est_out > output_budget
+            or used_out + output_cost > output_budget
             or (max_units and len(batch) >= max_units)
         ):
             shards.append(batch)
@@ -96,7 +97,7 @@ def _greedy_dual_budget_pack(
             cost = measure(unit, batch)
         batch.append(unit)
         used_in += cost
-        used_out += est_out
+        used_out += output_cost
     if batch:
         shards.append(batch)
     return shards
@@ -116,7 +117,7 @@ def pack_units(
     fixed_tokens: int,
     input_budget: int,
     output_budget: int,
-    est_out: int,
+    est_out: int | Callable[[Any], int],
     measure: Callable[[Any, list[Any]], int],
     max_units: int = 0,
     strategy: str = "greedy_dual_budget",

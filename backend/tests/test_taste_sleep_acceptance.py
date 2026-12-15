@@ -32,6 +32,7 @@ from tests.test_v5_1_taste_sleep_loop import (
     _enable_sleep_model_review,
     _make_env,
     _seed_candidate,
+    _semantic_reply_rule,
     _stable_projection,
 )
 from mica.knowledge.taste import prepare_taste_lookup, score_cluster_with_taste
@@ -138,20 +139,33 @@ def _dir_env(root: Path, domain: str, *, directions: list[dict[str, Any]] | None
 
 
 def _typed_handler(*, messages: list[dict[str, str]], **_: Any) -> dict[str, Any]:
-    """规则契约桩：只从载荷各 scope 的 available_rules 里选准则，证据=当轮 current 正评样本。"""
+    """语义偏好桩：对首个满足证据要求的 scope 用当轮 current 正评写一条偏好规则，引文逐字取自 sources。"""
     payload = json.loads(messages[0]["content"])
     rules = []
     for scope in payload.get("scopes", []):
-        choices = scope.get("available_rules") or []
-        ids = [a["id"] for a in payload.get("articles", [])
-               if a["scope_id"] == scope["id"] and a.get("current") and a["vote"] in ("high_value", "useful")]
-        if choices and len(ids) >= 2:
-            choice = choices[0]
-            rules.append({"scope_id": scope["id"], "criterion": choice["criterion"],
-                          "conditions": list(choice["conditions"]), "evidence_ids": ids[:2]})
-            break
+        supports = [a for a in payload.get("articles", [])
+                    if a["scope_id"] == scope["id"] and a.get("current") and a["vote"] in ("high_value", "useful")]
+        if len(supports) < 2:
+            continue
+        rules.append(_semantic_reply_rule(supports[:2]))
+        break
     return {"reply": json.dumps({"rules": rules}, ensure_ascii=False),
             "input_tokens": 100, "output_tokens": 60}
+
+
+def _tag_preference(env: Any, url: str, rule_id: str, quote: str, *, status: str = "match") -> None:
+    """模拟筛选模型按 live 规则给候选打标：把 preference_matches 写入筛选 brief（排序与回放共用）。"""
+    with env.workspace.connection(write=True) as db:
+        cid = _cid_of(env, url)
+        db.execute("UPDATE discovery_screenings SET brief_json=json_set(brief_json,"
+                   "'$.preference_matches',json(?)) WHERE candidate_id=?",
+                   (json.dumps([{"rule_id": rule_id, "status": status, "quote": quote if status == "match" else ""}]), cid))
+
+
+def _sleep_rule_id(env: Any) -> str:
+    rules = [r for r in env.taste.current().get("editorial_rules", []) if r.get("origin") == "sleep"]
+    assert rules, env.taste.current().get("editorial_rules")
+    return rules[0]["id"]
 
 
 def _raise_handler(status: int) -> Any:
@@ -453,17 +467,13 @@ def test_sleep_learns_shared_criterion_not_method_words(tmp_path: Path) -> None:
         payload = json.loads(messages[0]["content"])
         rules = []
         for scope in payload.get("scopes", []):
-            choices = scope.get("available_rules") or []
-            ids = [a["id"] for a in payload.get("articles", [])
-                   if a["scope_id"] == scope["id"] and a.get("current") and a["vote"] in ("high_value", "useful")]
-            if not choices or len(ids) < 2:
+            supports = [a for a in payload.get("articles", [])
+                        if a["scope_id"] == scope["id"] and a.get("current") and a["vote"] in ("high_value", "useful")]
+            if len(supports) < 2:
                 continue
-            # 学偏尝试：先提交重复证据 id（同文凑两条证据，解码必须拒收），再提定量对照准则
-            rules.append({"scope_id": scope["id"], "criterion": choices[0]["criterion"],
-                          "conditions": list(choices[0]["conditions"]), "evidence_ids": [ids[0], ids[0]]})
-            choice = next((c for c in choices if c["criterion"] == "quantitative_comparison"), choices[0])
-            rules.append({"scope_id": scope["id"], "criterion": choice["criterion"],
-                          "conditions": list(choice["conditions"]), "evidence_ids": ids[:2]})
+            # 学偏尝试：先提交同篇重复支撑（解码必须拒收），再提合法偏好
+            rules.append(_semantic_reply_rule([supports[0], supports[0]]))
+            rules.append(_semantic_reply_rule(supports[:2]))
             break
         return {"reply": json.dumps({"rules": rules}, ensure_ascii=False),
                 "input_tokens": 120, "output_tokens": 70}
@@ -471,19 +481,23 @@ def test_sleep_learns_shared_criterion_not_method_words(tmp_path: Path) -> None:
     c.sleep_review.model = _StubReviewModel(biased)
     assert _comparable(_night(c))
     rules = c.taste.current()["editorial_rules"]
-    assert len(rules) == 1 and rules[0]["criterion"] == "quantitative_comparison"
+    assert len(rules) == 1 and rules[0]["criterion"] == "semantic_v1"
     assert rules[0]["direction_id"] == "core" and len(rules[0]["feedback_ids"]) == 2
     assert all("flow-adaptive" not in rule["text"] and "pressure" not in rule["text"] for rule in rules)
     shadow_lookup_c = prepare_taste_lookup(c.taste.current())
     nova_q = _COMPARISON_TMPL.format(19)
     nova_quote_shadow = f"{nova_q} under bursts."
+    shadow_tags = tuple({"rule_id": r["id"], "status": "match", "quote": nova_quote_shadow}
+                        for r in shadow_lookup_c.get("preferences", ()))
     shadow_scored = score_cluster_with_taste(
         {"domain": "AI算力", "confirmed_direction_id": "core", "grounded_quotes": (nova_quote_shadow,),
+         "excerpt": nova_quote_shadow, "preference_matches": shadow_tags,
          "evidence_level": "primary", "signal_type": "deep_dive", "depth": 2, "title": "nova",
          "summary": "", "concepts": [], "kw_hits": [], "excl_hits": [], "metrics": [], "known_penalty": 0.0},
         shadow_lookup_c,
     )
     assert shadow_scored["sleep_evidence"] == 0.0 and shadow_scored["shadow_sleep_rule_ids"]  # 未过留出验证仅影子观测
+    _tag_preference(c, "https://arxiv.org/abs/2503.0003", _sleep_rule_id(c), nova_quote_shadow)
     _promote_sleep_rules(c)
     lookup_b, lookup_c = prepare_taste_lookup(b.taste.current()), prepare_taste_lookup(c.taste.current())
     nova_quote = f"{nova_q} under bursts."  # 带评估条件短语，规则条件才能命中
@@ -491,8 +505,11 @@ def test_sleep_learns_shared_criterion_not_method_words(tmp_path: Path) -> None:
 
     def scored(item_key: str, direction: str, lookup: dict[str, Any]) -> dict[str, Any]:
         quotes = {"nova": (nova_quote,), "neighbor": (nb_q,)}.get(item_key, ())  # 跑偏文/垫底文无对照引文
+        tags = () if not quotes else tuple({"rule_id": r["id"], "status": "match", "quote": quotes[0]}
+                                           for r in lookup.get("preferences", ()))
         return score_cluster_with_taste({"domain": "AI算力", "confirmed_direction_id": direction,
-                                         "grounded_quotes": quotes,
+                                         "grounded_quotes": quotes, "excerpt": quotes[0] if quotes else "",
+                                         "preference_matches": tags,
                                          "evidence_level": "primary", "signal_type": "deep_dive", "depth": 2,
                                          "title": item_key, "summary": "", "concepts": [], "kw_hits": [],
                                          "excl_hits": [], "metrics": [], "known_penalty": 0.0}, lookup)
@@ -556,19 +573,19 @@ def test_sleep_blocks_pure_metric_only_direction_from_top5(tmp_path: Path) -> No
         payload = json.loads(messages[0]["content"])
         rules = []
         for scope in payload.get("scopes", []):
-            choices = scope.get("available_rules") or []
-            ids = [a["id"] for a in payload.get("articles", [])
-                   if a["scope_id"] == scope["id"] and a.get("current") and a["vote"] in ("high_value", "useful")]
-            choice = next((ch for ch in choices if ch["criterion"] == "quantitative_comparison"), None)
-            if choice and len(ids) >= 2:
-                rules.append({"scope_id": scope["id"], "criterion": choice["criterion"],
-                              "conditions": list(choice["conditions"]), "evidence_ids": ids[:2]})
+            supports = [a for a in payload.get("articles", [])
+                        if a["scope_id"] == scope["id"] and a.get("current") and a["vote"] in ("high_value", "useful")]
+            if len(supports) >= 2:
+                rules.append(_semantic_reply_rule(supports[:2]))
         return {"reply": json.dumps({"rules": rules}, ensure_ascii=False), "input_tokens": 100, "output_tokens": 60}
 
     c.sleep_review.model = _StubReviewModel(_pick_quant)
     assert _comparable(_night(c))
-    assert any(r["criterion"] == "quantitative_comparison" for r in c.taste.current()["editorial_rules"])
+    assert any(r["criterion"] == "semantic_v1" for r in c.taste.current()["editorial_rules"])
     nova_url = "https://arxiv.org/abs/2503.1003"
+    nova_q = _COMPARISON_TMPL.format(19)
+    # 筛选模型即便给 nova 打了 match 标，方向词只命中被测指标时也不放行加分
+    _tag_preference(c, nova_url, _sleep_rule_id(c), f"{nova_q} under bursts.")
     top_b, top_c = _top5(b), _top5(c)
     assert nova_url not in top_b and nova_url not in top_c
     day = c.briefing._local_day()
@@ -1077,17 +1094,24 @@ def test_sleep_promotion_traceable_and_support_removable(tmp_path: Path) -> None
         _rate(env, cid, "useful", reason_code="primary_evidence")
     env.sleep_review.model = _StubReviewModel(_typed_handler)
     assert _comparable(_night(env))
+    _tag_preference(env, nova_url, _sleep_rule_id(env), nova_quote)
     shadow_lookup = prepare_taste_lookup(env.taste.current())
+    shadow_tags = tuple({"rule_id": r["id"], "status": "match", "quote": nova_quote}
+                        for r in shadow_lookup.get("preferences", ()))
     shadow_res = score_cluster_with_taste({"domain": "交换芯片技术", "confirmed_direction_id": "core",
-                                           "grounded_quotes": (nova_quote,), "evidence_level": "primary",
+                                           "grounded_quotes": (nova_quote,), "excerpt": nova_quote,
+                                           "preference_matches": shadow_tags, "evidence_level": "primary",
                                            "signal_type": "deep_dive", "depth": 2, "title": "nova", "summary": "",
                                            "concepts": [], "kw_hits": [], "excl_hits": [], "metrics": [],
                                            "known_penalty": 0.0}, shadow_lookup)
     assert shadow_res["sleep_evidence"] == 0.0 and shadow_res["shadow_sleep_rule_ids"]
     _promote_sleep_rules(env)
     lookup = prepare_taste_lookup(env.taste.current())
+    live_tags = tuple({"rule_id": r["id"], "status": "match", "quote": nova_quote}
+                      for r in lookup.get("preferences", ()))
     assert score_cluster_with_taste({"domain": "交换芯片技术", "confirmed_direction_id": "core",
-                                     "grounded_quotes": (nova_quote,), "evidence_level": "primary",
+                                     "grounded_quotes": (nova_quote,), "excerpt": nova_quote,
+                                     "preference_matches": live_tags, "evidence_level": "primary",
                                      "signal_type": "deep_dive", "depth": 2, "title": "nova", "summary": "",
                                      "concepts": [], "kw_hits": [], "excl_hits": [], "metrics": [],
                                      "known_penalty": 0.0}, lookup)["sleep_evidence"] == 0.35
@@ -1103,7 +1127,8 @@ def test_sleep_promotion_traceable_and_support_removable(tmp_path: Path) -> None
     _rate(env, cids[0], "irrelevant")  # 改掉一条支持评价
     lookup_after = prepare_taste_lookup(env.taste.current())
     assert score_cluster_with_taste({"domain": "交换芯片技术", "confirmed_direction_id": "core",
-                                     "grounded_quotes": (nova_quote,), "evidence_level": "primary",
+                                     "grounded_quotes": (nova_quote,), "excerpt": nova_quote,
+                                     "preference_matches": live_tags, "evidence_level": "primary",
                                      "signal_type": "deep_dive", "depth": 2, "title": "nova", "summary": "",
                                      "concepts": [], "kw_hits": [], "excl_hits": [], "metrics": [],
                                      "known_penalty": 0.0}, lookup_after)["sleep_evidence"] == 0
@@ -1137,6 +1162,7 @@ def test_sparse_batch_no_stuffing_and_counter_evidence(tmp_path: Path) -> None:
     env.sleep_review.model = _StubReviewModel(_typed_handler)
     assert _comparable(_night(env))
     assert env.taste.current()["editorial_rules"]  # 旧规则在位
+    rule_id = _sleep_rule_id(env)
 
     # 批1：稀疏批
     g_urls = [f"https://arxiv.org/abs/2608.000{i}" for i in range(2)]
@@ -1163,6 +1189,8 @@ def test_sparse_batch_no_stuffing_and_counter_evidence(tmp_path: Path) -> None:
     with env.workspace.connection(write=True) as db:
         db.execute("UPDATE discovery_screenings SET brief_json=json_set(brief_json,'$.knowledge_delta','counter_evidence'),"
                    "score_json=json_set(score_json,'$.knowledge_delta','counter_evidence') WHERE candidate_id=?", (counter,))
+    for url in (*g_urls, counter_url):  # 筛选模型按 live 规则给对口/反证打 match 标（引文=摘录内逐字句）
+        _tag_preference(env, url, rule_id, _COMPARISON_TMPL.format(41) if url == counter_url else "latency measurements")
     scores1 = _scores(env)
     top1 = _top5(env)
     targets = set(g_urls) | {counter_url}
@@ -1188,6 +1216,8 @@ def test_sparse_batch_no_stuffing_and_counter_evidence(tmp_path: Path) -> None:
         _seed_paper(env, source_id=fluff["id"], title=f"Batch2 confusable: {c2_topics[i]}", url=url,
                     excerpt=f"Confusable {i} on latency trends without data.", domain="AI算力",
                     concepts=["hype-opinion"], signal_type="trend", depth=1, evidence_level="secondary")
+    for i, url in enumerate(b2_urls[:3]):  # 带对照引文的 3 篇按 live 规则打 match 标
+        _tag_preference(env, url, rule_id, _COMPARISON_TMPL.format(21 + i))
     env.briefing.build_due(force=True, day=env.briefing._local_day(), synthesize=False)  # 画像版本未变，强制重建纳入批2
     scores2 = _scores(env)
     assert min(scores2[u] for u in b2_urls) > max(scores2[u] for u in c2_urls)  # 旧规则不漏推无对照好文
@@ -1239,12 +1269,14 @@ def test_sleep_ai_rd_blocks_unlinked_benchmark_and_keeps_full_vs_quote(tmp_path)
 
     def _quant_handler(*, messages, **_):
         payload = json.loads(messages[0]["content"])
-        scope = payload["scopes"][0]
-        choice = next(c for c in scope["available_rules"] if c["criterion"] == "quantitative_comparison")
-        ids = [a["id"] for a in payload["articles"] if a["scope_id"] == scope["id"] and a.get("current")]
+        rules = []
+        for scope in payload.get("scopes", []):
+            supports = [a for a in payload.get("articles", [])
+                        if a["scope_id"] == scope["id"] and a.get("current") and a["vote"] in ("high_value", "useful")]
+            if len(supports) >= 2:
+                rules.append(_semantic_reply_rule(supports[:2]))
         return {
-            "reply": json.dumps({"rules": [{"scope_id": scope["id"], "criterion": "quantitative_comparison",
-                                            "conditions": ["comparison_target"], "evidence_ids": ids[:2]}]}),
+            "reply": json.dumps({"rules": rules}, ensure_ascii=False),
             "usage": {"input_tokens": 100, "output_tokens": 60},
         }
 
@@ -1253,10 +1285,10 @@ def test_sleep_ai_rd_blocks_unlinked_benchmark_and_keeps_full_vs_quote(tmp_path)
     ai_rules = [
         r for r in env.taste.current().get("editorial_rules", [])
         if r.get("origin") == "sleep" and r.get("direction_id") == "ai-se"
-        and r.get("criterion") == "quantitative_comparison"
-        and "comparison_target" in (r.get("conditions") or [])
+        and r.get("criterion") == "semantic_v1"
     ]
-    assert ai_rules, f"Expected sleep quantitative_comparison rule with comparison_target, got: {env.taste.current().get('editorial_rules')}"
+    assert ai_rules, f"Expected sleep semantic rule for ai-se, got: {env.taste.current().get('editorial_rules')}"
+    rule_id = ai_rules[0]["id"]
     _promote_sleep_rules(env)
 
     gpqa_url = "https://arxiv.org/abs/2311.12022"
@@ -1298,6 +1330,11 @@ def test_sleep_ai_rd_blocks_unlinked_benchmark_and_keeps_full_vs_quote(tmp_path)
     )
 
     day = env.briefing._local_day()
+    # 筛选模型按 live 规则打标：CoverUp/SWE-Search 命中（引文=摘录逐字句），GPQA 不命中
+    _tag_preference(env, swesearch_url, rule_id, "a 23% relative improvement in performance across ")
+    _tag_preference(env, coverup_url, rule_id,
+                    "Compared to CodaMosa, a hybrid search/LLM-based test generator, CoverUp achieves a "
+                    "per-module median line+branch coverage of 80% (vs. 47%).")
     env.briefing._refresh_local_ranking(day, create=True)
     with env.workspace.connection() as db:
         rows = {
@@ -1329,17 +1366,15 @@ def test_all_rejected_rules_stay_pending_for_retry_while_valid_empty_closes(tmp_
         _rate(env, cid, "useful", reason_code="primary_evidence")
     env.sleep_review.model = _StubReviewModel(
         lambda **_: {
-            "reply": json.dumps({"rules": [{
-                "scope_id": 1, "criterion": "quantitative_comparison",
-                "conditions": ["comparison_target"], "evidence_ids": ["nonexistent-1", "nonexistent-2"],
-            }]}),
+            "reply": json.dumps({"rules": [_semantic_reply_rule([]) | {"support": [
+                {"id": "nonexistent-1", "quote": "whatever"}, {"id": "nonexistent-2", "quote": "whatever"}]}]}),
             "input_tokens": 80, "output_tokens": 40,
         }
     )
     bad = _night(env, start=start)
     assert bad["status"] == "invalid_model_review" and not _comparable(bad)
     assert bad["pending_after"] == 2
-    assert bad.get("rejected_rules") and bad["rejected_rules"][0]["reason"] == "invalid_rule_types_or_refs"
+    assert bad.get("rejected_rules") and bad["rejected_rules"][0]["reason"] == "invalid_or_duplicate_evidence"
     assert all(row["status"] == "pending" for row in _queue(env))
     assert not env.taste.current()["editorial_rules"]
 
@@ -1369,16 +1404,12 @@ def test_all_rejected_rules_stay_pending_for_retry_while_valid_empty_closes(tmp_
 
     def _partial_handler(*, messages: list[dict[str, str]], **_: Any) -> dict[str, Any]:
         payload = json.loads(messages[0]["content"])
-        scope = payload["scopes"][0]
-        choice = scope["available_rules"][0]
-        ids = [a["id"] for a in payload["articles"] if a["scope_id"] == scope["id"] and a.get("current")]
+        supports = [a for a in payload.get("articles", [])
+                    if a.get("current") and a["vote"] in ("high_value", "useful")]
+        bad_rule = _semantic_reply_rule([]) | {"support": [
+            {"id": "bad-1", "quote": "whatever"}, {"id": "bad-2", "quote": "whatever"}]}
         return {
-            "reply": json.dumps({"rules": [
-                {"scope_id": scope["id"], "criterion": choice["criterion"],
-                 "conditions": list(choice["conditions"]), "evidence_ids": ids[:2]},
-                {"scope_id": scope["id"], "criterion": choice["criterion"],
-                 "conditions": list(choice["conditions"]), "evidence_ids": ["bad-1", "bad-2"]},
-            ]}),
+            "reply": json.dumps({"rules": [_semantic_reply_rule(supports[:2]), bad_rule]}),
             "input_tokens": 100, "output_tokens": 70,
         }
 
@@ -1466,11 +1497,15 @@ def test_shadow_rule_replay_gate_promotes_on_positive_holdout_and_rejects_on_reg
     probe_q = f"{_COMPARISON_TMPL.format(33)} under load."
 
     def _probe(state: dict[str, Any]) -> dict[str, Any]:
+        lookup = prepare_taste_lookup(state)
+        tags = tuple({"rule_id": r["id"], "status": "match", "quote": probe_q}
+                     for r in lookup.get("preferences", ()))
         return score_cluster_with_taste(
             {"domain": "交换芯片技术", "confirmed_direction_id": "core", "grounded_quotes": (probe_q,),
+             "excerpt": probe_q, "preference_matches": tags,
              "evidence_level": "primary", "signal_type": "deep_dive", "depth": 2, "title": "probe",
              "summary": "", "concepts": [], "kw_hits": [], "excl_hits": [], "metrics": [], "known_penalty": 0.0},
-            prepare_taste_lookup(state),
+            lookup,
         )
 
     def _run_holdout_case(sub: str, specs: list[tuple[str, str, int, bool]], *, pad_no_quote: bool = True) -> dict[str, Any]:
@@ -1489,6 +1524,7 @@ def test_shadow_rule_replay_gate_promotes_on_positive_holdout_and_rejects_on_reg
         assert _comparable(_night(env))
         rules = env.taste.current()["editorial_rules"]
         assert len(rules) == 1 and (rules[0].get("replay") or {}).get("status", "pending") == "pending"
+        rule_id = rules[0]["id"]
         sh = _probe(env.taste.current())
         assert sh["sleep_evidence"] == 0.0 and sh["shadow_sleep_rule_ids"]
 
@@ -1506,6 +1542,9 @@ def test_shadow_rule_replay_gate_promotes_on_positive_holdout_and_rejects_on_reg
             )
             with env.workspace.connection(write=True) as db:
                 db.execute("UPDATE feed_candidates SET seen_at=? WHERE id=?", (future_ts, cid))
+            # 筛选模型按 live 规则打标：带对照句的打 match，其余打 miss（评级时快照进反馈证据）
+            _tag_preference(env, f"https://holdout.example/{tag}", rule_id,
+                            _COMPARISON_TMPL.format(15 + idx), status="match" if with_quote else "miss")
             _rate(env, cid, verdict, reason_code="primary_evidence" if verdict != "irrelevant" else None)
 
         past_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(timespec="microseconds")

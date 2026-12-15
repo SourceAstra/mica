@@ -1036,7 +1036,7 @@ export function TasteModelDrawer({
                   const isEditing = editingRuleId === rule.id;
                   const replay = rule.replay;
                   const stage = replay && ({
-                    pending: "观察中，未加分", improved: "验证通过", no_gain: "暂无增益，未加分", rejected: "已停用",
+                    pending: "试用中，待验证", improved: "验证通过", no_gain: "暂无增益，未加分", rejected: "已停用",
                   })[replay.status];
                   return (
                     <div key={rule.id} className="v5-rule-item" style={{ flexWrap: isEditing ? "wrap" : undefined }}>

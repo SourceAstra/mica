@@ -1,4 +1,5 @@
-"""睡梦规则接地核验：同篇多引只算一篇、未接地的引用（含子句编号回落到所属文章）剔除而非整条作废；接地不足两篇或本轮样本未接地仍拒。"""
+"""语义偏好协议 v4 解码契约：支撑引文必须逐字出自该篇 sources（同篇只算一篇），
+任一证据不实整条作废；支撑不足两篇、无当轮样本、字段违规均拒。"""
 
 from __future__ import annotations
 
@@ -7,58 +8,109 @@ import json
 from mica.knowledge.sleep_review import SleepReview
 
 GROUNDED = "(a) Score gains over the same model answering directly, by requirement type, with 95% confidence intervals."
-GROUNDED_2 = ("With only the rubric swapped, the instrument transfers to persuasion for charitable donation, where the outcome is a "
-              "human's decision to donate, cutting prediction error by 27.0% in the final quartile while the generic rubric under that same judge does no better than the base rate.")
-UNGROUNDED = "Experiments on edits to actions show that our method improves edit accuracy and preservation compared with open video editors and commercial video generation models."
+GROUNDED_2 = ("With only the rubric swapped, the instrument transfers to persuasion for charitable donation, "
+              "cutting prediction error by 27.0% in the final quartile.")
+UNGROUNDED = "Experiments on edits to actions show that our method improves edit accuracy and preservation."
 
 
-def _batch(quotes: dict[str, str | list[str]], current: set[str] | None = None) -> dict:
-    articles, rows, samples = [], {}, {}
-    for ident, quote in quotes.items():
-        parts = [quote] if isinstance(quote, str) else quote
-        articles.append({"id": ident, "scope_id": 1, "vote": "useful", "current": ident in (current or quotes), "conclusion": parts[0],
-                         **({"evidence_items": [{"id": f"{ident}.{i}", "quote": q} for i, q in enumerate(parts, 1)]} if len(parts) > 1 else {})})
-        rows[ident] = {"id": f"fb-{ident}", "article_key": f"key-{ident}", "title": f"Title {ident}",
-                       "url": f"https://example.org/{ident}", "material_revision": 1,
-                       "domain": "AI Systems", "direction_id": "", "topic_branch": ""}
-        if ident in (current or quotes):
-            samples[ident] = rows[ident]
-    scope = {"id": 1, "available_rules": [{"criterion": "quantitative_comparison", "conditions": ["comparison_target"]}]}
-    return {"content": json.dumps({"scopes": [scope], "articles": articles}), "rows": rows, "samples": samples, "keys": list(rows)}
+def _batch(articles: list[dict], *, existing: list[str] | None = None) -> dict:
+    rows, samples = {}, {}
+    for spec in articles:
+        row = {"id": f"fb-{spec['id']}", "article_key": f"key-{spec['id']}", "title": f"Title {spec['id']}",
+               "url": f"https://example.org/{spec['id']}", "material_revision": 1,
+               "domain": "AI Systems", "direction_id": "d1", "topic_branch": "", "vote": spec["vote"]}
+        rows[spec["id"]] = row
+        if spec.get("current"):
+            samples[spec["id"]] = row
+    content = json.dumps({"scopes": [{"id": 1, "name": "公开方向", "goal": None, "existing": list(existing or [])}],
+                          "articles": [{"id": a["id"], "scope_id": 1, "vote": a["vote"], "branch": None,
+                                        "current": a.get("current", False), "sources": list(a["sources"])}
+                                       for a in articles]})
+    return {"content": content, "rows": rows, "samples": samples, "keys": list(samples),
+            "outgoing": sorted(r["id"] for r in rows.values()), "deferred_groups": [], "minimum_input": None}
 
 
-def _reply(*refs: str) -> str:
-    return json.dumps({"rules": [{"scope_id": 1, "criterion": "quantitative_comparison",
-                                  "conditions": ["comparison_target"], "evidence_ids": list(refs)}]})
+def _rule(support: list[tuple[str, str]], *, contrast: list[str] | None = None,
+          counter: list[str] | None = None, **overrides) -> dict:
+    rule = {"preference": "优先收录给出定量对照的可核验结果", "match_when": "新材料逐字原文给出与明确基线的对照数字",
+            "not_enough": "仅复述数字而无对照对象或评估边界",
+            "support": [{"id": aid, "quote": quote} for aid, quote in support],
+            "contrast_ids": list(contrast or []), "counterexample_ids": list(counter or [])}
+    return {**rule, **overrides}
 
 
-def test_extra_ungrounded_ref_is_dropped_not_fatal():
+def _decode(rules: list[dict], batch: dict, rejected: list[dict]) -> list[dict]:
+    return SleepReview._decode(json.dumps({"rules": rules}), batch, rejected=rejected)
+
+
+def test_valid_rule_keeps_verbatim_support_and_traceability():
     rejected: list[dict] = []
-    batch = _batch({"E1": UNGROUNDED, "E2": GROUNDED, "E3": GROUNDED_2})
-    kept = SleepReview._decode(_reply("E1", "E2", "E3"), batch, rejected=rejected)
-    assert [ref["id"] for ref in kept[0]["evidence_refs"]] == ["E2", "E3"] and not rejected
+    batch = _batch([{"id": "E1", "sources": [GROUNDED], "vote": "high_value", "current": True},
+                    {"id": "E2", "sources": [GROUNDED_2], "vote": "useful", "current": True},
+                    {"id": "E3", "sources": ["Shallow overview without any measurement."], "vote": "too_shallow"}])
+    kept = _decode([_rule([("E1", GROUNDED), ("E2", GROUNDED_2)], contrast=["E3"])], batch, rejected)
+    assert not rejected
+    rule, = kept
+    assert (rule["criterion"], rule["polarity"]) == ("semantic_v1", "prefer")
+    assert rule["text"] == "优先收录给出定量对照的可核验结果" and rule["direction_id"] == "d1"
+    assert rule["feedback_ids"] == ["fb-E1", "fb-E2", "fb-E3"]
+    refs = rule["evidence_refs"]
+    assert [(r["id"], r["role"], r["excerpt"]) for r in refs[:2]] == [("E1", "support", GROUNDED), ("E2", "support", GROUNDED_2)]
+    assert refs[2]["role"] == "contrast" and refs[2]["excerpt"] == ""
 
 
-def test_fewer_than_two_grounded_refs_is_rejected():
+def test_ungrounded_support_kills_whole_rule():
     rejected: list[dict] = []
-    kept = SleepReview._decode(_reply("E1", "E2"), _batch({"E1": UNGROUNDED, "E2": GROUNDED}), rejected=rejected)
-    assert kept == [] and [r["reason"] for r in rejected] == ["ungrounded_evidence_or_scope_mismatch"]
+    batch = _batch([{"id": "E1", "sources": [GROUNDED], "vote": "useful", "current": True},
+                    {"id": "E2", "sources": [GROUNDED_2], "vote": "useful", "current": True}])
+    assert _decode([_rule([("E1", GROUNDED), ("E2", UNGROUNDED)])], batch, rejected) == []
+    assert [r["reason"] for r in rejected] == ["invalid_or_duplicate_evidence"]
 
 
-def test_rule_resting_only_on_old_anchors_is_rejected():
+def test_fewer_than_two_supports_is_rejected():
     rejected: list[dict] = []
-    batch = _batch({"E1": GROUNDED, "E2": GROUNDED_2, "E3": UNGROUNDED}, current={"E3"})
-    kept = SleepReview._decode(_reply("E1", "E2", "E3"), batch, rejected=rejected)
-    assert kept == [] and rejected[0]["reason"] == "rule_not_in_available_scope_or_missing_current"
+    batch = _batch([{"id": "E1", "sources": [GROUNDED], "vote": "useful", "current": True}])
+    assert _decode([_rule([("E1", GROUNDED)])], batch, rejected) == []
+    assert [r["reason"] for r in rejected] == ["missing_support"]
 
 
-def test_sub_quote_ref_falls_back_to_its_article_and_same_article_counts_once():
+def test_support_resting_only_on_old_anchors_is_rejected():
     rejected: list[dict] = []
-    kept = SleepReview._decode(_reply("E1.1", "E1.2", "E2"), _batch({"E1": [UNGROUNDED, GROUNDED], "E2": GROUNDED_2}), rejected=rejected)
-    assert not rejected and [(r["id"], r["excerpt"]) for r in kept[0]["evidence_refs"]] == [("E1", GROUNDED), ("E2", GROUNDED_2)]
+    batch = _batch([{"id": "E1", "sources": [GROUNDED], "vote": "useful"},
+                    {"id": "E2", "sources": [GROUNDED_2], "vote": "useful"}])
+    assert _decode([_rule([("E1", GROUNDED), ("E2", GROUNDED_2)])], batch, rejected) == []
+    assert [r["reason"] for r in rejected] == ["missing_current_independent_pair"]
 
 
-def test_article_without_any_grounded_quote_is_still_rejected():
+def test_identity_field_and_scope_violations():
+    batch = _batch([{"id": "E1", "sources": [GROUNDED], "vote": "high_value", "current": True},
+                    {"id": "E2", "sources": [GROUNDED_2], "vote": "useful", "current": True},
+                    {"id": "E3", "sources": ["Shallow overview without any measurement."], "vote": "too_shallow"}])
+    # 同篇凑两条支撑
     rejected: list[dict] = []
-    kept = SleepReview._decode(_reply("E1.1", "E2"), _batch({"E1": [UNGROUNDED, "No benchmark appears in training."], "E2": GROUNDED}), rejected=rejected)
-    assert kept == [] and [r["reason"] for r in rejected] == ["ungrounded_evidence_or_scope_mismatch"]
+    assert _decode([_rule([("E1", GROUNDED), ("E1", GROUNDED)])], batch, rejected) == []
+    assert rejected[0]["reason"] == "invalid_or_duplicate_evidence"
+    # 对照引到正评
+    rejected.clear()
+    assert _decode([_rule([("E1", GROUNDED), ("E2", GROUNDED_2)], contrast=["E2"])], batch, rejected) == []
+    assert rejected[0]["reason"] == "invalid_or_duplicate_evidence"
+    # 字段超长
+    rejected.clear()
+    assert _decode([_rule([("E1", GROUNDED), ("E2", GROUNDED_2)], preference="长" * 121)], batch, rejected) == []
+    assert rejected[0]["reason"] == "invalid_rule_fields"
+    # 与已有偏好重复则静默跳过
+    seen_batch = _batch([{"id": "E1", "sources": [GROUNDED], "vote": "useful", "current": True},
+                         {"id": "E2", "sources": [GROUNDED_2], "vote": "useful", "current": True}],
+                        existing=["优先收录给出定量对照的可核验结果"])
+    rejected.clear()
+    assert _decode([_rule([("E1", GROUNDED), ("E2", GROUNDED_2)])], seen_batch, rejected) == []
+    assert not rejected
+    # 顶层多余键 / 规则超过两条 → 整包无效
+    for reply in (json.dumps({"rules": [], "searches": []}), json.dumps({"rules": [{}, {}, {}]})):
+        rejected.clear()
+        try:
+            SleepReview._decode(reply, batch, rejected=rejected)
+            raised = False
+        except ValueError:
+            raised = True
+        assert raised

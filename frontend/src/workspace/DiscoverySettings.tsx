@@ -297,7 +297,7 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openPrompts, op
             onToggle={(enabled) => patchDraft((value) => ({ ...value, sleep: { ...sleep, enabled } }))}
           >
             <p className="workspace-note">
-              睡梦模型会读取公开材料的评价、标题、短摘、内置伴读原稿中的论点与结果及原文片段。筛选模型会核对偏好，验证有收益后才用于排序。
+              睡梦模型会读取公开材料的评价、标题、短摘、内置伴读原稿中的论点与结果及原文片段。新偏好先小幅调整排序，再根据后续评价验证效果。
             </p>
             <div className="settings-fields">
               <label>每日开始时间

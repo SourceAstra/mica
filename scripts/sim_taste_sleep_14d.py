@@ -42,7 +42,9 @@ from mica.knowledge.settings import SettingsStore
 from mica.knowledge.sleep_review import SleepReview
 from mica.knowledge.sleep_tuning import SleepTuningService
 from mica.knowledge.sources import DomainBranchStore, SourceStore
+from mica.knowledge.source_excerpt import grounded_criterion_matches, source_ranking_quotes
 from mica.knowledge.taste import TasteModelService, extract_concepts, normalize_concept
+from mica.knowledge.taste_scoring import verified_preference_quote
 from mica.knowledge.usage import ARTICLE_VERDICTS, UsageStore, canonical_article_key
 from mica.knowledge.worker_settings import DEFAULT as DEFAULT_WORKER_SETTINGS
 from mica.knowledge.workspace import WorkspaceStore, _json, _now, workspace_clock
@@ -266,6 +268,97 @@ def build_day_candidates(day_idx: int, rng: random.Random, drift_day: int) -> li
 # 2. 离线确定性桩（仅在未开启 --real-llm 时使用）
 # ==============================================================================
 
+_STUB_SEMANTIC_PREF = "优先保留包含实测基线对照与测试条件的深度材料"
+_STUB_SEMANTIC_MATCH_WHEN = "文章给出与基线方案的定量实测对比结果及明确测试条件或负载范围"
+_STUB_SEMANTIC_NOT_ENOUGH = "仅有单点指标宣称、定性架构概述或厂商路线图宣传，缺乏基线对照实验"
+
+
+def extract_semantic_quote(sources: list[str]) -> str:
+    """盲标（不看任何真值标签）从原文片段中提取符合基线实测对照的连续逐字引文（12–240字符）。"""
+    for src in sources:
+        if not isinstance(src, str) or len(src.strip()) < 12:
+            continue
+        for q in source_ranking_quotes(src, max_sentence_chars=240, all_matches=True):
+            if grounded_criterion_matches("quantitative_comparison", q):
+                verified = verified_preference_quote(q, [src])
+                if verified:
+                    return verified
+    return ""
+
+
+def stub_observe_preferences(excerpt: str, observations: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """离线盲标观测器：仅依据原文 excerpt 判断每条 semantic_v1 观测规则并摘录逐字引文。"""
+    if not observations:
+        return []
+    quote = extract_semantic_quote([excerpt])
+    matches: list[dict[str, str]] = []
+    for obs in observations:
+        if quote:
+            matches.append({"id": obs["id"], "status": "match", "quote": quote})
+        else:
+            matches.append({"id": obs["id"], "status": "miss", "quote": ""})
+    return matches
+
+
+def build_stub_semantic_rules(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """对齐 semantic_v1（_REVIEW_SCHEMA=4）协议的离线盲标睡梦归纳桩。"""
+    rules: list[dict[str, Any]] = []
+    articles = payload.get("articles") or []
+    for scope in payload.get("scopes") or []:
+        if len(rules) >= 2:
+            break
+        existing = set(scope.get("existing") or [])
+        if _STUB_SEMANTIC_PREF in existing:
+            continue
+        sid = scope["id"]
+        scoped = [a for a in articles if a.get("scope_id") == sid]
+        positives = []
+        for a in scoped:
+            if a.get("vote") not in ("high_value", "useful"):
+                continue
+            q = extract_semantic_quote(a.get("sources") or [])
+            if q:
+                positives.append((a, q))
+        if len(positives) < 2:
+            continue
+        # 优先选含本轮样本且满足同分支或至少两个非空分支的独立正评对
+        chosen: list[tuple[dict[str, Any], str]] = []
+        used_norms: set[str] = set()
+        positives.sort(key=lambda item: (not bool(item[0].get("current")), item[0]["id"]))
+        for a, q in positives:
+            norm = " ".join(q.split()).casefold()
+            if norm in used_norms:
+                continue
+            if chosen:
+                branches = {chosen[0][0].get("branch"), a.get("branch")}
+                if len(branches) > 1 and None in branches:
+                    continue
+            chosen.append((a, q))
+            used_norms.add(norm)
+            if len(chosen) == 2:
+                break
+        if len(chosen) < 2:
+            continue
+        contrasts = [
+            a["id"] for a in scoped
+            if a.get("vote") in ("too_shallow", "irrelevant")
+        ][:2]
+        cited_current = any(a.get("current") for a, _ in chosen) or any(
+            a.get("current") and a["id"] in contrasts for a in scoped
+        )
+        if not cited_current:
+            continue
+        rules.append({
+            "preference": _STUB_SEMANTIC_PREF,
+            "match_when": _STUB_SEMANTIC_MATCH_WHEN,
+            "not_enough": _STUB_SEMANTIC_NOT_ENOUGH,
+            "support": [{"id": a["id"], "quote": q} for a, q in chosen],
+            "contrast_ids": contrasts,
+            "counterexample_ids": [],
+        })
+    return rules
+
+
 class _ReplaySettings(SettingsStore):
     def get_model_pool(self) -> dict[str, Any]:
         return {
@@ -287,7 +380,7 @@ class _ReplaySettings(SettingsStore):
             sig_type = "trend" if overview else (
                 "deep_dive" if (deep_dive or not measured) else "benchmark"
             )
-            result.append({
+            item: dict[str, Any] = {
                 "index": row["index"], "keep": True, "reason": "离线短摘", "title": row["title"][:180],
                 "summary": summary, "topic": row["domain"][:60],
                 "relevance": 4.0, "novelty": 3.5,
@@ -297,12 +390,15 @@ class _ReplaySettings(SettingsStore):
                 "concepts": extract_concepts(f"{row['title']} {summary}", limit=6),
                 "core_result": summary[:160] if measured else "",
                 "core_result_evidence": summary if measured else "",
-            })
+            }
+            if row.get("observations"):
+                item["preference_matches"] = stub_observe_preferences(row["excerpt"], row["observations"])
+            result.append(item)
         return {"reply": _json(result), "output_language": "source"}
 
 
 class _SimReviewModel:
-    """对齐现行 SleepReview 协议（scopes/articles -> rules）的离线确定性桩。"""
+    """对齐现行 SleepReview semantic_v1 协议（_REVIEW_SCHEMA=4）的离线确定性桩。"""
 
     def invoke_bounded_review(
         self,
@@ -318,27 +414,7 @@ class _SimReviewModel:
         timeout_override: int = 0,
     ) -> dict[str, Any]:
         payload = json.loads(messages[0]["content"])
-        rules = []
-        for scope in payload.get("scopes", []):
-            choices = scope.get("available_rules") or []
-            pos_ids = [
-                a["id"] for a in payload.get("articles", [])
-                if a.get("scope_id") == scope["id"] and a.get("vote") in ("high_value", "useful")
-            ]
-            current_pos = [
-                a["id"] for a in payload.get("articles", [])
-                if a.get("scope_id") == scope["id"] and a.get("current") and a.get("vote") in ("high_value", "useful")
-            ]
-            if not choices or not current_pos or len(pos_ids) < 2:
-                continue
-            choice = next((c for c in choices if c.get("criterion") == "quantitative_comparison"), choices[0])
-            refs = list(dict.fromkeys([*current_pos[:2], *pos_ids]))[:2]
-            rules.append({
-                "scope_id": scope["id"],
-                "criterion": choice["criterion"],
-                "conditions": list(choice.get("conditions") or []),
-                "evidence_ids": refs,
-            })
+        rules = build_stub_semantic_rules(payload)
         reply = json.dumps({"rules": rules}, ensure_ascii=False)
         if validate_reply:
             validate_reply(reply)

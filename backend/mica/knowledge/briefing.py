@@ -935,7 +935,10 @@ class BriefingService:
             score = scored["score"]
 
             matched_ids = scored["sleep_rule_ids"] or scored["shadow_sleep_rule_ids"]
-            preference_text = next((r["text"] for r in preferences if r["id"] in matched_ids), "")
+            preference = next((r for r in preferences if matched_ids and r["id"] == matched_ids[0]), None)
+            preference_text = preference["text"] if preference else ""
+            if preference and scored["sleep_evidence"] > 0 and preference["replay"]["status"] == "pending":
+                preference_text = f"试用中 · {preference_text}"
             breakdown = {
                 "quality": quality_score,
                 "taste": taste_score,

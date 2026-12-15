@@ -979,27 +979,21 @@ class V018FixListTests(unittest.TestCase):
         self.assertLessEqual(s_out, 512)
         self.assertLessEqual(s_in + s_out, 2000)
 
-        # 低输出备模重装：output_budget=512 时不会把 8 条全塞进一批
+        # 低输出备模重装：output_budget=512 时每批只装一个范围，8 组不会全塞进一批
         fake_groups = [
             {
-                "public": {"name": f"topic-{i}"},
-                "rows": [{"id": f"r{i}", "article_key": f"k{i}"}],
+                "public": {"name": f"topic-{i}", "existing": []},
+                "rows": [{"id": f"r{i}", "article_key": f"k{i}", "vote": "useful",
+                          "domain": f"domain-{i}", "direction_id": "", "topic_branch": "",
+                          "evidences": [f"Source quote {i} with measured comparison data."]}],
                 "current_ids": {f"r{i}"},
+                "existing_refs": [],
             }
             for i in range(8)
         ]
-        with patch.object(
-            SleepReview,
-            "_fit_group_to_budget",
-            side_effect=lambda g, **kw: {
-                "fit": True, "needed": 100, "scope": g["public"],
-                "articles": [{"id": g["rows"][0]["id"], "current": True}],
-                "rows": g["rows"], "partial_keys": set(), "sent_hashes": {}, "packed": "ok",
-            },
-        ):
-            packed = SleepReview._pack_batch(fake_groups, input_budget=8000, output_budget=512)
+        packed = SleepReview._pack_batch(fake_groups, input_budget=8000, output_budget=512)
         self.assertLess(len(packed["samples"]), 8)
-        self.assertGreater(len(packed["deferred_groups"]), 0)
+        self.assertEqual(len(json.loads(packed["content"])["scopes"]), 1)
 
     def test_f02_rename_model_preserves_daily_cost_cap(self) -> None:
         from mica.knowledge import budgets

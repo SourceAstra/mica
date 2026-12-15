@@ -48,6 +48,7 @@ from mica.knowledge.taste_scoring import (
     extract_concepts,
     normalize_concept,
     prepare_taste_lookup,
+    preference_bonus,
     preference_observation,
     semantic_preference,
     scoped_concepts,
@@ -1163,7 +1164,7 @@ class TasteModelService:
         learned_concepts = learned.get("concepts") or {}
         learned_depth = learned.get("depth") or {}
         prev_cal = learned.get("calibration") or {}
-        previous_rules = state.get("editorial_rules") or []
+        previous_rules = [dict(r) for r in state.get("editorial_rules") or []]
         incoming = sleep_updates or {}
         refs = {
             ref for entry in (*learned_concepts.values(), *learned_depth.values(), *previous_rules,
@@ -1177,10 +1178,19 @@ class TasteModelService:
         with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
             valid_refs = self.usage.valid_public_feedback_ids(db, refs)
 
+        for rule in previous_rules:
+            if not set((rule.get("replay") or {}).get("feedback_ids", [])) <= valid_refs:
+                rule["replay"] = {"status": "pending", "evaluated": 0}
+                if rule.get("criterion") == "semantic_v1":
+                    rule["expires_on"] = (datetime.fromisoformat(rule["day"]).date() + timedelta(days=30)).isoformat()
+
         def effective(entry: dict[str, Any]) -> bool:
             ids = entry.get("feedback_ids") or []
             scope = entry.get("direction_id") or ""
-            return bool(ids and set(ids) <= valid_refs and entry.get("day", "") >= min_day
+            fresh = entry.get("day", "") >= min_day
+            if entry.get("criterion") == "semantic_v1":
+                fresh = entry.get("expires_on", "") >= now_utc.date().isoformat()
+            return bool(ids and set(ids) <= valid_refs and fresh
                         and (not scope or scope in directions))
 
         def valid_concept(entry: dict[str, Any]) -> bool:
@@ -1379,9 +1389,6 @@ class TasteModelService:
         # 锁定保留排序优先级，不绕过语义偏好的有效证据门槛。
         locked_rules = [dict(r) for r in previous_rules if r.get("locked")
                         and (r.get("criterion") != "semantic_v1" or effective(r))]
-        for rule in (*locked_rules, *rules_by_text.values()):
-            if not set((rule.get("replay") or {}).get("feedback_ids", [])) <= valid_refs:
-                rule["replay"] = {"status": "pending", "evaluated": 0}
         locked_sigs = {
             (r.get("polarity"), r.get("text"), r.get("direction_id") or r.get("domain", ""), r.get("topic_branch") or "")
             for r in locked_rules
@@ -2082,7 +2089,9 @@ class TasteModelService:
                 result["false_matches"] = sum(row["verdict"] in ("irrelevant", "too_shallow") for row in matched)
                 # 本轮只使用上次已观察到的反例调权，避免用本轮新标签选择回放分值。
                 previous = rule.get("replay") or {}
-                result["strength"] = 1 - previous.get("false_matches", 0) / (1 + previous.get("matched", 0))
+                hits, errors = previous.get("matched", 0), previous.get("false_matches", 0)
+                ceiling = (0.35, 0.6, 0.9, 1.2)[min(3, max(0, hits - errors))]
+                result["bonus"] = ceiling * (1 - errors / (1 + hits))
                 result["feedback_ids"] = [row["feedback_id"] for row in holdout]
             if positive >= 2 and len(holdout) - positive >= 2:
                 base_state = {**payload, "editorial_rules": [r for r in rules if r["id"] != rule["id"]]}
@@ -2104,6 +2113,12 @@ class TasteModelService:
                     gain=round(0.5 * win_delta + 0.5 * ndcg_delta, 4), win_delta=win_delta, ndcg_delta=ndcg_delta,
                     status=status,
                 )
+            if semantic and result["status"] in ("pending", "improved"):
+                support = max((row["feedback_at"] for row in matched
+                               if row["verdict"] in ("useful", "high_value")), default="")
+                if support and len(matched) > 2 * result["false_matches"]:
+                    expiry = datetime.fromisoformat(support).date() + timedelta(days=30)
+                    rule["expires_on"] = max(rule["expires_on"], expiry.isoformat())
             results[rule["id"]] = result
         for rule in candidates:
             rule["replay"] = results[rule["id"]]
@@ -2232,10 +2247,11 @@ class TasteModelService:
                 + len(new_cal.get("domain_biases") or {})
                 + len(new_cal.get("feature_weights") or {})
             )
-        def active_ids(items: list[dict[str, Any]]) -> set[str]:
-            return {r["id"] for r in items if (r.get("replay") or {}).get("status") == "improved"}
+        def active_weights(items: list[dict[str, Any]]) -> dict[str, float]:
+            return {r["id"]: weight for r in items if (weight := preference_bonus(r))}
 
-        changed_rules = active_ids(old_rules) ^ active_ids(new_rules)
+        before, after = active_weights(old_rules), active_weights(new_rules)
+        changed_rules = {rid for rid in before.keys() | after.keys() if before.get(rid) != after.get(rid)}
         changed_domains.update(r["domain"] for r in (*old_rules, *new_rules) if r["id"] in changed_rules)
         effective_changes = (
             len(concepts_added_prefer) + len(concepts_added_suppress)

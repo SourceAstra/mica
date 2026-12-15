@@ -259,12 +259,22 @@ def preference_observation(rule: dict[str, Any], item: dict[str, Any]) -> tuple[
     return None
 
 
+def preference_bonus(rule: dict[str, Any]) -> float:
+    replay = rule.get("replay") or {}
+    if replay.get("status") == "improved":
+        return min(1.2, max(0.0, replay.get("bonus", 0.35)))
+    if replay.get("status") == "pending" and rule.get("criterion") == "semantic_v1":
+        net = replay.get("matched", 0) - 2 * replay.get("false_matches", 0)
+        return min(0.3, max(0, 1 + net) * 0.1)
+    return 0.0
+
+
 def _semantic_matches(item: dict[str, Any], lookup: dict[str, Any], shadow: bool) -> list[tuple[str, str]]:
     if (item.get("known_penalty") or item.get("excl_hits") or item.get("evidence_preference_blocked")
             or item.get("evidence_level") not in ("primary", "secondary")):
         return []
     return [(rule["id"], obs[1]) for rule in lookup.get("preferences", ())
-            if ((rule.get("replay") or {}).get("status") == "improved") != shadow
+            if (preference_bonus(rule) > 0) != shadow
             and (obs := preference_observation(rule, item)) and obs[0] == "match"]
 
 
@@ -485,15 +495,15 @@ def score_cluster_with_taste(item: dict[str, Any], lookup: dict[str, Any]) -> di
     anchor_score = float(item.get("anchor_score", 0.0))
     known_penalty = float(item.get("known_penalty", 0.0))
     matched_sleep = _matching_sleep_matches(item, lookup)
+    bonuses = {r["id"]: preference_bonus(r) for r in lookup.get("preferences", ())}
+    matched_sleep.sort(key=lambda hit: bonuses.get(hit[0], 0.35), reverse=True)
     matched_sleep_rules = [rule_id for rule_id, _ in matched_sleep]
     matched_sleep_quote = next((q for _, q in matched_sleep if q), "")
     matched_shadow = _matching_sleep_matches(item, lookup, shadow=True)
     shadow_sleep_rules = [rule_id for rule_id, _ in matched_shadow]
     shadow_sleep_quote = next((q for _, q in matched_shadow if q), "")
     sleep_scale = max(0.0, min(1.0, float(item.get("sleep_evidence_scale", 1.0))))
-    strengths = {r["id"]: (r.get("replay") or {}).get("strength", 1.0) for r in lookup.get("preferences", ())}
-    strength = max((strengths.get(rid, 1.0) for rid in matched_sleep_rules), default=0.0)
-    evidence_bonus = round(0.35 * sleep_scale * max(0.0, min(1.0, strength)), 2)
+    evidence_bonus = round(sleep_scale * bonuses.get(matched_sleep_rules[0], 0.35), 2) if matched_sleep_rules else 0.0
     score = round(
         max(1.0, min(9.9, 2.7 + quality_score + taste_score + vault_score + anchor_score + freshness_score
                      + calibration_adj + evidence_bonus) - known_penalty),

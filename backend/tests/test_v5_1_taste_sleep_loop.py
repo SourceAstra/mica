@@ -989,11 +989,22 @@ def _seed_sleep_pair(env: SimpleNamespace, source: dict[str, Any], term: str, ke
         _sleep_vote(env, cid)
 
 
+def _semantic_reply_rule(supports: list[dict[str, Any]]) -> dict[str, Any]:
+    """按 v4 回执契约从正评样本构造一条偏好规则；引文取最长 source 的前 200 字符保证逐字可核验。"""
+    return {
+        "preference": "优先收录给出定量对照的可核验结果",
+        "match_when": "新材料逐字原文给出与明确基线的对照数字",
+        "not_enough": "仅复述数字而无对照对象或评估边界",
+        "support": [{"id": a["id"], "quote": max(a["sources"], key=len)[:200]} for a in supports],
+        "contrast_ids": [], "counterexample_ids": [],
+    }
+
+
 def _typed_sleep_reply(payload: dict[str, Any]) -> dict[str, Any]:
-    scope = payload["scopes"][0]
-    choice = next(c for c in scope["available_rules"] if c["criterion"] == "quantitative_comparison")
-    refs = [a["id"] for a in payload["articles"] if a["scope_id"] == scope["id"] and a["vote"] in ("high_value", "useful")]
-    rule = {"scope_id": scope["id"], **choice, "evidence_ids": refs}
+    """语义偏好桩：用载荷内正评样本（含只读锚点）写一条偏好规则，太浅/没兴趣文作对照。"""
+    supports = [a for a in payload["articles"] if a["vote"] in ("high_value", "useful")]
+    contrast = next((a["id"] for a in payload["articles"] if a["vote"] in ("too_shallow", "irrelevant")), None)
+    rule = {**_semantic_reply_rule(supports[:2]), "contrast_ids": [contrast] if contrast else []}
     return {"reply": _json({"rules": [rule]}), "input_tokens": 120, "output_tokens": 80}
 
 
@@ -1130,7 +1141,7 @@ def test_07_sleep_review_rules_protection_changelog_and_ack(tmp_path: Path) -> N
     assert rule_texts["锁定条款：必须保留一手硬件测试数据"]["locked"] is True
     assert rule_texts["手工添加的未锁定条款"]["origin"] == "manual"
     learned = rule_texts[added["text"]]
-    assert learned["criterion"] == "quantitative_comparison" and learned["direction_id"] == "pam4"
+    assert learned["criterion"] == "semantic_v1" and learned["direction_id"] == "pam4"
     assert {r["excerpt"] for r in learned["evidence_refs"]} == {_sleep_comparison(21), _sleep_comparison(15)}
 
     # 未读睡梦更新摘要非空，确认后清空
@@ -2306,7 +2317,9 @@ def test_sleep_cross_night_citations_verdict_boundaries_and_known(tmp_path: Path
         good, = json.loads(reply["reply"])["rules"]
         shallow = next(a for a in payload["articles"] if a["vote"] == "too_shallow")
         fresh = next(a for a in payload["articles"] if a["vote"] == "high_value" and a["current"])
-        invalid = {**good, "evidence_ids": [fresh["id"], shallow["id"]]}
+        # 学偏尝试：拿太浅文当支撑（非正评，解码必须拒收整条），合法规则仍应入库
+        invalid = {**good, "support": [{"id": fresh["id"], "quote": fresh["sources"][0][:200]},
+                                       {"id": shallow["id"], "quote": shallow["sources"][0][:200]}]}
         return {**reply, "reply": _json({"rules": [invalid, good]})}
 
     model = _StubReviewModel(_joint_handler)
@@ -2355,38 +2368,20 @@ def test_sleep_cross_night_citations_verdict_boundaries_and_known(tmp_path: Path
     assert r2["status"] == "reviewed" and len(model.calls) == 1
     request = json.loads(model.calls[0]["messages"][0]["content"])
     anchor, = (row for row in request["articles"] if not row["current"])
-    assert anchor["conclusion"] == _sleep_comparison(9) and anchor["vote"] == "high_value"
+    assert anchor["sources"] and all(s in _sleep_comparison(9) for s in anchor["sources"])
+    assert anchor["vote"] == "high_value"
     rule, = env.taste.current()["editorial_rules"]
-    assert rule["criterion"] == "quantitative_comparison"
-    assert {ref["article_key"] for ref in rule["evidence_refs"]} == {"https://optics.org/n1", "https://optics.org/n2"}
+    assert rule["criterion"] == "semantic_v1" and rule["direction_id"] == "optical"
+    assert {ref["article_key"] for ref in rule["evidence_refs"] if ref["role"] == "support"} == {
+        "https://optics.org/n1", "https://optics.org/n2"}
     assert sum(row["deeper"] for row in r2["reviews"]) == 2
 
 
 def test_sleep_replay_gate_calibration_gain_on_held_out_articles(tmp_path: Path) -> None:
-    """验收 4：反事实门禁拦截误杀正例词、拟合校准参数并提升未评价新文前五对比排序增益。"""
+    """验收 4：首夜无筛选标注时反事实门禁保持 pending、拟合校准参数并提升未评价新文前五对比排序增益。"""
     def _noisy_sleep_handler(*, messages: list[dict[str, str]], **_kw: Any) -> dict[str, Any]:
-        payload = json.loads(messages[0]["content"])
-        reviews = []
-        pos_keys = []
-        neg_keys = []
-        for row in payload["rows"]:
-            key, _sec, vote, _eng, title, _claim, _exc = row
-            if vote == "high_value":
-                pos_keys.append(key)
-                reviews.append([key, "high_value", False])
-            else:
-                neg_keys.append(key)
-                reviews.append([key, "no_value", False])
-        # 模型错误提出把正例与负例共同出现词 "study" 当成 suppress_concept，门禁/grounding 应阻止负增益
-        return {
-            "reply": json.dumps({
-                "reviews": reviews, "searches": [],
-                "taste_updates": {
-                    "suppress_concepts": [{"term": "benchmark", "refs": neg_keys[:2]}] if len(neg_keys) >= 2 else [],
-                },
-            }, ensure_ascii=False),
-            "input_tokens": 300, "output_tokens": 120,
-        }
+        # v4 契约：模型只回偏好规则；留出集尚无筛选标注，首夜合法空回执
+        return {"reply": _json({"rules": []}), "input_tokens": 300, "output_tokens": 120}
 
     env = _make_env(tmp_path, review_model=_StubReviewModel(_noisy_sleep_handler))
     _activate_profile(env, domains=["AI算力"])
@@ -2416,7 +2411,8 @@ def test_sleep_replay_gate_calibration_gain_on_held_out_articles(tmp_path: Path)
     with env.workspace.connection() as db:
         run_res = json.loads(db.execute("SELECT result_json FROM sleep_review_runs WHERE day=?", (today,)).fetchone()[0])
     assert run_res["ingested"] == 6 and run_res["articles"] == 6 and run_res["pending_after"] == 0
-    assert run_res["effective_changes"] > 0 and run_res["replay_gate"]["evaluated"] == 6
+    assert run_res["effective_changes"] > 0
+    assert run_res.get("replay_gate", {}).get("evaluated", 0) == 6  # 本地巩固反事实重放 6 条裁决
     state_after_sleep = env.taste.current()
     cal = state_after_sleep["sleep_learning"].get("calibration") or {}
     assert cal.get("source_biases", {}).get(good_src["id"], {}).get("weight", 0) > 0
@@ -2535,7 +2531,9 @@ def test_sleep_anchor_reuses_source_evidence_and_ignores_legacy_model_takeaway(t
     content = request["messages"][0]["content"]
     assert "UNVERIFIED_MODEL_TEXT" not in content and "只留本机的备注" not in content
     old, = (row for row in json.loads(content)["articles"] if not row["current"])
-    assert old["conclusion"] == _sleep_comparison(18)
+    # 锚点只外发原文逐字引文（含全文），不外发旧模型结论
+    assert old["sources"] and all(s in _sleep_comparison(18) for s in old["sources"])
+    assert _sleep_comparison(18) in old["sources"]
     with env.workspace.connection() as db:
         saved = db.execute("SELECT status,attempts,feedback_id FROM sleep_review_items WHERE article_key='https://lab.optics/t1'").fetchone()
         receipt = json.loads(db.execute("SELECT result_json FROM sleep_review_runs WHERE day=?", (day2,)).fetchone()[0])

@@ -11,7 +11,15 @@ def _row(n, *, vote="useful", reason_code=None, direction_id="public-direction",
     return dict(article_key=f"article-{n}", id=f"vote-{n}", material_revision=3, actor="user",
                 domain="private-domain", direction_id=direction_id, topic_branch="", vote=vote,
                 reason="private-reason", reason_code=reason_code, engagement=2, title=f"private-title-{n}",
-                proof=_review_proof(source))
+                proof=_review_proof(source), evidences=[source])
+
+
+def _semantic_rule(support: list[tuple[str, str]], *, contrast: list[str] | None = None, **overrides) -> dict:
+    rule = {"preference": "优先收录给出定量对照的可核验结果", "match_when": "新材料逐字原文给出与明确基线的对照数字",
+            "not_enough": "仅复述数字而无对照对象或评估边界",
+            "support": [{"id": aid, "quote": quote} for aid, quote in support],
+            "contrast_ids": list(contrast or []), "counterexample_ids": []}
+    return {**rule, **overrides}
 
 
 def _pack(rows, *, anchors=None):
@@ -21,35 +29,36 @@ def _pack(rows, *, anchors=None):
 
 
 def test_prompt_keeps_public_evidence_and_drops_freeform_context():
-    source = "Background context. " * 26 + "The prototype measured 23.2% lower tail latency than the baseline at equal throughput."
+    source = "The prototype measured 23.2% lower tail latency than the baseline at equal throughput."
     rows = [_row(1, excerpt=source, reason_code="primary_evidence"), _row(2),
-            {**_row(3, vote="too_shallow", reason_code="missing_metrics", excerpt=""), "summary": "Describes a prototype without measured results."},
+            {**_row(3, vote="too_shallow", reason_code="missing_metrics",
+                    excerpt="Shallow overview mentions the prototype without measured results."),
+             "summary": "Describes a prototype without measured results."},
             _row(4, direction_id="unapproved")]
     body = _pack(rows)["content"]
     p = json.loads(body)
     assert [(s["name"], s["goal"]) for s in p["scopes"]] == [("数据中心交换实现", "可核验的时延对照")]
-    assert "private-" not in body and "Background context" not in body and "article-" not in body
+    assert "private-" not in body and "article-" not in body
     assert len(p["articles"]) == 3
     assert [a["vote"] for a in p["articles"]] == ["useful", "useful", "too_shallow"]
     assert "reason_code" not in body and "primary_evidence" not in body and "missing_metrics" not in body
     first, _, shallow = p["articles"]
-    assert first["conclusion"] == source.rsplit(". ", 1)[1]
-    assert set(first["conditions"]) == {"comparison_target", "evaluation_scope"}
-    assert shallow["conclusion"] is shallow["conditions"] is None
+    assert first["sources"] == [source]
+    assert shallow["sources"] == ["Shallow overview mentions the prototype without measured results."]
+    assert shallow["summary"] == "Describes a prototype without measured results."  # 背景字段只供理解
     assert not _pack([_row(4, direction_id="unapproved"), _row(5, direction_id="unapproved")])["content"]
 
 
-def test_reading_result_only_adds_grounded_conditions_missing_from_the_claim_and_proof():
+def test_reading_background_fields_only_when_absent_from_sources():
     proof = "The test compared the prototype against the baseline and found 24% lower tail latency."
-    scope_quote = "The experiment measured the same system under a mixed transactional workload."
-    claim = "The prototype lowers tail latency. " * 40
+    claim = "The prototype lowers tail latency."
     result = "The result applies under a mixed transactional workload."
-    first = {**_row(1, excerpt=proof), "core_claim": claim, "core_result": result, "review_quotes": [scope_quote]}
-    second = {**_row(2), "core_claim": claim, "core_result": result, "review_quotes": [scope_quote]}
+    first = {**_row(1, excerpt=proof), "core_claim": claim, "core_result": result, "evidences": [proof, result]}
+    second = {**_row(2), "core_claim": claim, "core_result": result}
     articles = json.loads(_pack([first, second])["content"])["articles"]
-    assert [a["core_claim"] for a in articles] == [claim, claim]
-    assert articles[0]["core_result"] == result
-    assert "core_result" not in articles[1]
+    assert [a["core_claim"] for a in articles] == [claim, claim]  # 背景字段不与 sources 重复时外发
+    assert "core_result" not in articles[0]  # 已含在 sources 中，不再重复
+    assert articles[1]["core_result"] == result
 
 
 def test_model_cannot_regrade_retire_rules_or_request_searches():
@@ -67,28 +76,30 @@ def test_model_cannot_regrade_retire_rules_or_request_searches():
         SleepReview._decode('{"rules":[{},{},{}]}', batch)
 
 
-def test_only_shared_grounded_soft_rule_can_enter_same_confirmed_direction():
+def test_only_shared_grounded_semantic_rule_can_enter_same_confirmed_direction():
     a, b = _row(1, vote="high_value"), _row(2, vote="useful")
-    batch = _pack([a, b, _row(3, vote="too_shallow", reason_code="missing_metrics", excerpt="")])
-    valid = {"scope_id": 1, "evidence_ids": ["E1", "E2"], "criterion": "quantitative_comparison",
-             "conditions": ["comparison_target", "evaluation_scope"]}
+    batch = _pack([a, b, _row(3, vote="too_shallow", reason_code="missing_metrics")])
+    quote_a, quote_b = a["evidences"][0], b["evidences"][0]
 
     def decode(rule, packed=batch):
         return SleepReview._decode(json.dumps({"rules": [rule]}), packed)
 
-    applied, = decode(valid)
+    applied, = decode(_semantic_rule([("E1", quote_a), ("E2", quote_b)], contrast=["E3"]))
     assert (applied["polarity"], applied["direction_id"]) == ("prefer", "public-direction")
-    assert "21%" not in applied["text"] and "22%" not in applied["text"]
-    assert applied["feedback_ids"] == ["vote-1", "vote-2"]
-    assert [ref["excerpt"] for ref in applied["evidence_refs"]] == [a["proof"], b["proof"]]
-    assert [ref["material_revision"] for ref in applied["evidence_refs"]] == [3, 3]
-    for changed in ({"scope_id": 2}, {"conditions": ["nonexistent"]}, {"evidence_ids": ["E1", "E1"]},
-                    {"evidence_ids": ["E1", "E3"]}, {"evidence_ids": ["E1", "E9"]},
-                    {"quotes": [a["proof"], "95% lower latency (not in article)"]}):
-        assert not decode({**valid, **changed})
-    assert not decode(valid, {**batch, "samples": {}})
+    assert applied["feedback_ids"] == ["vote-1", "vote-2", "vote-3"]
+    refs = applied["evidence_refs"]
+    assert [r["excerpt"] for r in refs if r["role"] == "support"] == [quote_a, quote_b]
+    assert [r["material_revision"] for r in refs if r["role"] == "support"] == [3, 3]
+    # 引文不是逐字原文 / 同篇凑两条 / 未知 id / 对照引到正评 / 字段违规 → 整条拒
+    for changed in (_semantic_rule([("E1", quote_a), ("E2", "95% lower latency (not in article)")]),
+                    _semantic_rule([("E1", quote_a), ("E1", quote_a)]),
+                    _semantic_rule([("E1", quote_a), ("E9", quote_b)]),
+                    _semantic_rule([("E1", quote_a), ("E2", quote_b)], contrast=["E2"]),
+                    _semantic_rule([("E1", quote_a), ("E2", quote_b)], preference="x" * 121)):
+        assert not decode(changed)
+    assert not decode(_semantic_rule([("E1", quote_a), ("E2", quote_b)]), {**batch, "samples": {}})
     assert not _pack([a, {**b, "direction_id": "neighbor"}])["content"]
-    assert not _pack([a, {**b, "proof": a["proof"]}])["content"]
+    assert not _pack([a, {**b, "article_key": a["article_key"]}])["content"]  # 同篇判重后凑不满两条
 
 
 def test_native_screening_guidance_reaches_only_the_confirmed_direction():

@@ -1,5 +1,6 @@
-"""伴读 → 睡梦 v6 契约门禁（scripts/verify_reading_to_sleep_v6.py 平移）：
-提示词事实忠实四条款、确定性底线校验零误杀、睡梦仅消费逐字引文的对抗隔离、定性引文兜底。"""
+"""伴读 → 睡梦 v4 语义偏好契约门禁：
+改写/杜撰的伴读句只能以背景字段（summary/core_claim/core_result）外发，支撑引文只能逐字出自 sources；
+sources 仅由伴读逐字引文与筛选证据句构成；定性引文也是合法逐字证据。"""
 from __future__ import annotations
 
 import inspect
@@ -60,37 +61,55 @@ def test_evidence_floor_blocks_fabricated_number_and_tampered_quote() -> None:
         _evidence(tampered)
 
 
+def _review_row(ident: str, vote: str, *, evidences: list[str], summary: str = "") -> dict[str, Any]:
+    return {"id": f"fb-{ident}", "article_key": f"key-{ident}", "actor": "user", "material_revision": 1,
+            "domain": "网络", "direction_id": "", "topic_branch": "", "vote": vote,
+            "evidences": evidences, "summary": summary}
+
+
+def _pack(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    return sr.SleepReview._pack_batch(sr._review_groups(rows, {}, {}, []), input_budget=8192)
+
+
 @pytest.mark.parametrize("doc_kind,bad_claim", _ADVERSARIAL)
-def test_sleep_entry_consumes_verbatim_quotes_only(doc_kind: str, bad_claim: str) -> None:
-    quotes = [_ORIG_QUOTE]
-    evidences = sr._review_evidences(*quotes)
-    ev_norms = {sr._norm_evidence(q) for q in evidences}
-    extra_quotes = [q for q in quotes if sr._norm_evidence(q) not in ev_norms]
-    row: dict[str, Any] = {
-        "id": f"fb-{doc_kind}", "vote": "high_value", "doc_kind": doc_kind,
-        "evidences": evidences, "proof": evidences[0] if evidences else "", "review_quotes": quotes,
-    }
-    if extra_quotes:
-        row["summary"] = "\n".join(extra_quotes)
-    entry = sr.SleepReview._build_article_entry("A1", 1, row, {row["id"]}, ev_list=evidences)
-    payload = json.dumps(entry, ensure_ascii=False)
-    assert bad_claim not in payload, f"[{doc_kind}] 错误伴读句穿透进睡梦: {bad_claim}"
-    assert "core_claim" not in entry and "core_result" not in entry
-    assert _ORIG_QUOTE in payload
+def test_rewritten_claims_never_become_rule_evidence(doc_kind: str, bad_claim: str) -> None:
+    rows = [_review_row(f"{doc_kind}-1", "high_value", evidences=[_ORIG_QUOTE], summary=bad_claim),
+            _review_row(f"{doc_kind}-2", "useful", evidences=[_POWERTCP])]
+    packed = _pack(rows)
+    entry = next(a for a in json.loads(packed["content"])["articles"] if a.get("summary") == bad_claim)
+    assert entry["sources"] == [_ORIG_QUOTE], f"[{doc_kind}] sources 混入非逐字引文"
+    assert bad_claim not in json.dumps(entry["sources"]), f"[{doc_kind}] 改写句穿透进 sources"
+    # 即使作为背景外发，也不能成为规则支撑：引文核验必须逐字命中 sources
+    rejected: list[dict] = []
+    reply = json.dumps({"rules": [{"preference": "p", "match_when": "m", "not_enough": "n",
+                                   "support": [{"id": entry["id"], "quote": bad_claim},
+                                               {"id": "E2", "quote": _POWERTCP[:60]}],
+                                   "contrast_ids": [], "counterexample_ids": []}]})
+    assert sr.SleepReview._decode(reply, packed, rejected=rejected) == []
+    assert rejected[0]["reason"] == "invalid_or_duplicate_evidence"
 
 
-def test_sleep_review_source_stops_reading_rewritten_claims() -> None:
-    assert rr.CLAIM_VERIFICATION_VERSION == 6  # 版本不符的旧库回执整体隔离
+def test_reading_claims_outbound_only_as_background() -> None:
+    assert rr.CLAIM_VERIFICATION_VERSION == 6  # 版本不符的旧库回执整体隔离（quotes 刷新门）
     sr_src = Path(inspect.getfile(sr)).read_text(encoding="utf-8")
-    assert "evidence_claim" not in sr_src, "sleep_review.py 仍存在 evidence_claim 读取"
-    assert 'reading.get("core_result")' not in sr_src, "sleep_review.py 仍存在 reading.core_result 读取"
+    # v4 契约反转：伴读论点/结果作为背景字段外发，但支撑只经 sources 逐字核验
+    assert 'core_claim=reading.get("evidence_claim")' in sr_src
+    assert 'verified_preference_quote(raw, article["sources"])' in sr_src
 
 
-def test_qualitative_quote_falls_back_to_verbatim_summary() -> None:
+def test_qualitative_quote_counts_as_verbatim_evidence() -> None:
     qual_quote = "We introduce a lock-free zero-copy IPC mechanism for microkernels."
-    assert sr._review_evidences(qual_quote) == []
-    row = {"id": "fb-qual", "vote": "high_value", "doc_kind": "web",
-           "evidences": [], "proof": "", "review_quotes": [qual_quote], "summary": qual_quote}
-    entry = sr.SleepReview._build_article_entry("A2", 1, row, {"fb-qual"}, ev_list=[])
-    assert entry.get("summary") == qual_quote
-    assert "core_claim" not in entry and "core_result" not in entry
+    assert sr._review_evidences(qual_quote) == [qual_quote]
+    rows = [_review_row("qual-1", "high_value", evidences=[qual_quote], summary=qual_quote),
+            _review_row("qual-2", "useful", evidences=[_POWERTCP])]
+    packed = _pack(rows)
+    entry = next(a for a in json.loads(packed["content"])["articles"] if a["id"] == "E1")
+    assert entry["sources"] == [qual_quote]
+    assert "summary" not in entry  # 与 sources 重复的背景字段被剔除
+    rejected: list[dict] = []
+    reply = json.dumps({"rules": [{"preference": "p", "match_when": "m", "not_enough": "n",
+                                   "support": [{"id": "E1", "quote": qual_quote},
+                                               {"id": "E2", "quote": _POWERTCP[:60]}],
+                                   "contrast_ids": [], "counterexample_ids": []}]})
+    kept = sr.SleepReview._decode(reply, packed, rejected=rejected)
+    assert not rejected and kept[0]["evidence_refs"][0]["excerpt"] == qual_quote
