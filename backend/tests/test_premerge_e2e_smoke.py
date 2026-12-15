@@ -211,8 +211,7 @@ output_per_m = 10.0
         loaded3 = sync_provider_directory(tmp_path)
         assert loaded3 == []
         assert not any(p["id"] == "demo_vendor" for p in list_provider_presets())
-        with pytest.raises(model_reasoning.ReasoningError):
-            model_reasoning.request_fields(*request)
+        assert model_reasoning.request_fields(*request) == {}  # 规则反注册后跟随模型，不再淘汰
         assert model_pricing.resolve_pricing("demo-r1-preview").source == "unpriced"
     finally:
         clear_custom_providers()

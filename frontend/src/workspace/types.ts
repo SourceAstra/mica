@@ -591,6 +591,7 @@ export type DiscoveryPolicy = {
     use_model?: boolean;
     auto_search?: boolean;
     tuning_enabled?: boolean;
+    domain_search?: string[];
   };
 };
 
@@ -713,15 +714,21 @@ export type SleepLearning = {
         name: string;
         domain: string;
         query: string;
-        status: "unbound" | "ambiguous" | "inactive" | "insufficient" | "observed" | "shortfall";
+        status: "unbound" | "ambiguous" | "inactive" | "insufficient" | "observed" | "shortfall" | "collection_failure" | "insufficient_feedback" | "healthy" | string;
+        classification?: string;
+        collected_unique?: number;
+        screened_unique?: number;
+        evaluated_unique?: number;
+        positive_unique?: number;
+        collection_errors?: number;
         suggestion: string;
         proposed_query?: string;
         source_error?: string;
         action_id?: string;
         action_status?: string;
-        windows: DirectionYieldWindow[];
+        windows?: DirectionYieldWindow[];
         previous?: { query: string; windows: DirectionYieldWindow[] };
-        samples: LearningReference[];
+        samples?: LearningReference[];
       }>;
     };
     source_diagnostics?: Array<{
@@ -929,6 +936,7 @@ export type ModelPoolEntry = {
   api_key_configured?: boolean;
   api_key_masked?: string;
   new_api_key?: string;
+  copy_key_from_uid?: string;
   is_private_boundary: boolean;
   max_output_tokens: number;
   timeout_seconds: number;

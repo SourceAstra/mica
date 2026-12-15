@@ -1989,8 +1989,10 @@ class TasteModelService:
                 "core_result_evidence": quotes[0] if quotes else "",
             }
             fit = assess_candidate(cand_row, active_profile, brief)
+            has_dom_dirs = any(d.get("domain") == cand_row["domain"] for d in (active_profile.get("discovery_directions") or []))
             allowed, _, _, scale = evaluate_sleep_evidence(
                 fit, title=cand_row["title"], excerpt=cand_row["excerpt"], quotes=quotes, metrics=row.get("metrics") or (),
+                allow_domain_scope=not has_dom_dirs,
             )
             out = {**row, "grounded_quotes": quotes, "verified_claims": verified, "evidence_preference_blocked": not allowed, "sleep_evidence_scale": scale}
             enriched_cache[cache_key] = out
@@ -1998,13 +2000,17 @@ class TasteModelService:
 
         results = {}
         for rule in candidates:
-            scope = rule["domain"], rule["direction_id"]
+            rule_dir = str(rule.get("direction_id") or "")
+            rule_branch = str(rule.get("topic_branch") or "")
             cited = {ref["article_key"] for ref in rule["evidence_refs"]}
             accepted_at = rule["accepted_at"]
             holdout = [
                 _enrich_holdout(row)
-                for row in evals if (row["domain"], row["confirmed_direction_id"]) == scope
-                and (not rule.get("topic_branch") or row["topic_branch"] == rule["topic_branch"])
+                for row in evals if row["domain"] == rule["domain"]
+                and (
+                    (rule_dir and row["confirmed_direction_id"] == rule_dir and (not rule_branch or row["topic_branch"] == rule_branch))
+                    or (not rule_dir and (row.get("topic_branch") or "") == rule_branch)
+                )
                 and row["seen_at"] > accepted_at and row["feedback_at"] > accepted_at and row["article_key"] not in cited
             ]
             positive = sum(row["verdict"] in ("useful", "high_value") for row in holdout)

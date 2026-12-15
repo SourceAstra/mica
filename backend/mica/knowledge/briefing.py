@@ -870,6 +870,7 @@ class BriefingService:
                 anchor_score += 0.35
             anchor_score = round(min(1.8, anchor_score), 2)
 
+            has_dom_dirs = any(d.get("domain") == domain for d in (prof.get("discovery_directions") or []))
             sleep_allowed, sleep_reason, sleep_dir_evidence, sleep_scale = evaluate_sleep_evidence(
                 fit,
                 title=primary["title"],
@@ -877,6 +878,7 @@ class BriefingService:
                 quotes=primary.get("ranking_quotes") or (),
                 metrics=primary["metrics"],
                 evidence_direction_id=primary.get("evidence_direction_id") or "",
+                allow_domain_scope=not has_dom_dirs,
             )
             scored = score_cluster_with_taste(
                 {

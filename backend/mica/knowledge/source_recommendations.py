@@ -7,6 +7,7 @@ import re
 from typing import Any, Callable, Protocol
 from urllib.parse import urlsplit
 
+from .discovery_lineage import gap_scope
 from .discovery_preferences import academic_direction_sources, public_queries, query_sources
 from .domain_policy import domain_override, policy_for
 from .profile import _normalize_sources
@@ -29,6 +30,7 @@ class DiscoveryModels(Protocol):
         strict_model: bool = False,
         validate_reply: Callable[[str], Any] | None = None,
         require_pool: bool = False,
+        before_send: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -49,6 +51,7 @@ def recommend_sources_for_profile(
     source_signals: dict[str, Any] | None = None,
     probe_fn: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
     feedback_sources: list[dict[str, Any]] | None = None,
+    before_send: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
     """根据公开人物画像维度（剥离 private_constraints）多路发现并探针验真高价值公开知识源。"""
     domains = profile.get("domains") or []
@@ -180,6 +183,7 @@ def recommend_sources_for_profile(
         ],
         has_local_only=False,
         validate_reply=validate_reply,
+        **({"before_send": before_send} if before_send is not None else {}),
     )
     raw_items = res["validated"] if "validated" in res else validate_reply(res["reply"])
 
@@ -208,9 +212,9 @@ def recommend_sources_for_profile(
                 for noisy in noisy_hosts
             )
         ]
-    gaps = {focus["direction_id"]: focus for focus in review_focus or [] if focus.get("suggestion")}
-    for source in [*academic_sources, *recommended]:
-        gap = gaps.get(source.get("direction_id")) or gaps.get(source["id"].removeprefix("focus-"))
+    gaps = {gap_scope(focus): focus for focus in review_focus or [] if focus.get("suggestion")}
+    for source in [*academic_sources, *direct_sources, *recommended]:
+        gap = gaps.get(gap_scope(source)) or gaps.get(gap_scope({"domain": source["domain"]}))
         if gap:
             source["direction_id"] = gap["direction_id"]
             source["query_version"] = gap["query_version"]

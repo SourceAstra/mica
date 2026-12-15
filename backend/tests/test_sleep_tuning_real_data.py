@@ -70,7 +70,11 @@ def test_real_world_bilingual_e2e_closed_loop(tmp_path: Path):
         real_noise = [
             ("n1", "src-tavily-ai", "某大模型创企完成 5 亿元 B 轮融资，估值翻倍"),
             ("n2", "src-tavily-ai", "一文看懂大模型推理部署：小白入门必看"),
+            ("n2b", "src-tavily-ai", "一文看懂 GPU 集群组网：零基础科普"),
+            ("n2c", "src-tavily-ai", "一文看懂 Transformer 注意力机制入门"),
             ("n3", "src-tavily-ai", "Weekly AI Hiring & Sponsorship Roundup #42"),
+            ("n3b", "src-tavily-ai", "AI Infra Team Hiring Digest Q2"),
+            ("n3c", "src-tavily-ai", "Remote Systems Hiring Board & Career Newsletter"),
             ("n4", "src-tavily-ai", "高薪诚聘大模型推理架构师，招聘内推通道开启"),
             ("n5", "src-arxiv-ai", "A Comprehensive Survey on LLM Inference Systems in 2026"),
             ("n6", "src-arxiv-ai", "A Survey of Prompt Engineering and Chatbot Wrappers"),
@@ -80,6 +84,7 @@ def test_real_world_bilingual_e2e_closed_loop(tmp_path: Path):
             ("n8", "src-openalex-bio", "Startup Funding Roundup for AI Drug Discovery Q4"),
             ("n8b", "src-openalex-bio", "Pharma Press Release: Q4 Earnings and Hiring Update"),
             ("n8c", "src-openalex-bio", "Biotech Funding Roundup and Conference Sponsorship"),
+            ("n8d", "src-openalex-bio", "Q2 Life Sciences Funding Roundup & Press Release Digest"),
         ]
         pr_noise = [
             (f"pr{i}", "src-rss-pr", f"AI 快讯：某某科技发布新品并宣布完成融资招聘第 {i} 期")

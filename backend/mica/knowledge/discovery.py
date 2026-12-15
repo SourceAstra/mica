@@ -34,7 +34,7 @@ from .screening_rules import (
     evaluate_l2_verdict, l1_can_reopen, select_l1_empirical_admissions,
 )
 from .discovery_preferences import PROFILE_EXCLUDED_REASON
-from .discovery_lineage import set_source_decision, source_decision_allows, version_of
+from .discovery_lineage import approved_recommendation_scope, gap_scope, set_source_decision, source_decision_allows, version_of
 from .sources import public_url
 from .usage import UsageStore, canonical_article_key
 from .intelligence_feed import candidate_visibility_sql, collection_bounds, read_intelligence_feed, read_pipeline_funnel
@@ -89,7 +89,8 @@ def _is_duplicate_title(
 
 
 DEFAULT_COLLECTION_TIMES = ["06:30", "18:30"]
-DEFAULT_SLEEP = {"enabled": True, "time": "00:30", "use_model": True, "auto_search": True, "tuning_enabled": True}
+DEFAULT_SLEEP = {"enabled": True, "time": "00:30", "use_model": True, "auto_search": True, "tuning_enabled": True,
+                 "domain_search": []}  # domain_search：逐领域明确授权夜间联网找新信源（会把领域名发给模型）
 
 DEFAULT_POLICY = {
     "version": 1,
@@ -441,6 +442,10 @@ class DiscoveryService:
                 if type(flag) is not bool:
                     raise WorkspaceError("睡梦授权开关无效", 422)
                 value["sleep"][field] = flag
+            granted = sleep.get("domain_search", old["value"]["sleep"].get("domain_search") or [])
+            if not isinstance(granted, list):
+                raise WorkspaceError("睡梦寻源授权领域无效", 422)
+            value["sleep"]["domain_search"] = sorted({d.strip() for d in granted if isinstance(d, str) and d.strip()})
             old_persisted = {
                 "version": 1,
                 "timezone": old["value"]["timezone"],
@@ -467,6 +472,15 @@ class DiscoveryService:
             return
         self.sources.run_due(limit=stage["round_limit"], daily_slot=slot)
 
+    def sleep_day(self) -> str:
+        """当前工作区睡梦档位对应的本地日期（用于巩固与调优统一预算桶与运行身份）。"""
+        policy = self._policy()["value"]
+        stage, zone = policy["sleep"], policy["timezone"]
+        slot = _daily_slot(stage["time"], zone)
+        if slot:
+            return datetime.fromisoformat(slot).astimezone(ZoneInfo(zone)).date().isoformat()
+        return datetime.now(ZoneInfo(zone)).date().isoformat()
+
     def sleep_due(self) -> None:
         policy = self._policy()["value"]
         stage, zone = policy["sleep"], policy["timezone"]
@@ -475,14 +489,18 @@ class DiscoveryService:
         slot = _daily_slot(stage["time"], zone)
         if slot:
             day = datetime.fromisoformat(slot).astimezone(ZoneInfo(zone)).date()
+            day_str = day.isoformat()
             start, end = collection_bounds(zone, day=(day - timedelta(days=1)).isoformat())
-            self.sleep_review.run(day=day.isoformat(), start=start, cutoff=end,
-                                  use_model=stage["use_model"], auto_search=stage["auto_search"])
-            if stage["auto_search"]:
-                self.sleep_review.collect_due(day.isoformat())
+            try:
+                self.sleep_review.run(day=day_str, start=start, cutoff=end,
+                                      use_model=stage["use_model"], auto_search=stage["auto_search"])
+                if stage["auto_search"]:
+                    self.sleep_review.collect_due(day_str)
+            except Exception:
+                LOGGER.exception("睡梦巩固执行失败（已隔离，不影响下游睡梦调优与 AI 寻源）")
             if self.sleep_tuning is not None and stage.get("tuning_enabled", True):
                 try:
-                    self.sleep_tuning.run_if_due(use_model=stage["use_model"])
+                    self.sleep_tuning.run_if_due(use_model=stage["use_model"], day=day_str)
                 except Exception:
                     LOGGER.exception("睡梦调优下游执行失败（已隔离，不影响睡梦巩固）")
             active = (self.profile_provider() if self.profile_provider else None) or {}
@@ -666,16 +684,12 @@ class DiscoveryService:
 
     @staticmethod
     def _proposal_current(db: Any, source: dict[str, Any]) -> bool:
-        from .discovery_lineage import approved_search_scope
-
         refs = source.get("learning_refs") or []
         ids = {ref.get("id") or ref.get("feedback_id") for ref in refs} - {None}
+        ids.update(source.get("feedback_ids") or [])
         if ids and UsageStore.valid_public_feedback_ids(db, ids) != ids:
             return False
-        baseline = source.get("query_version")
-        if baseline:
-            return approved_search_scope(db, source.get("direction_id", ""), baseline) is not None
-        return True
+        return approved_recommendation_scope(db, source)
 
     @classmethod
     def pending_recommendations(cls, db: Any) -> list[dict[str, Any]]:
@@ -687,9 +701,10 @@ class DiscoveryService:
             if cls._proposal_current(db, source := json.loads(row[0]))
         ]
 
-    def _store_recommendations(self, result: dict[str, Any], *, gap_ids: list[str] | None = None,
+    def _store_recommendations(self, result: dict[str, Any], *, gap_ids: dict[str, Any] | None = None,
                                lease: str | None = None) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:
+            self._authorize_recommendations(db, (gap_ids or {}).values())
             if lease and not db.execute("SELECT 1 FROM discovery_jobs WHERE stage='recommend' AND token=? AND lease_until>?",
                                         (lease, _now())).fetchone():
                 raise WorkspaceError("寻源任务租约已失效", 409)
@@ -699,7 +714,11 @@ class DiscoveryService:
                 basis = source.get("basis_keys") or []
                 if db.execute("SELECT 1 FROM feed_sources WHERE url=?", (url,)).fetchone():
                     continue
-                if not self._proposal_current(db, source) or not source_decision_allows(db, url, basis):
+                if not self._proposal_current(db, source):
+                    if gap_ids:
+                        raise WorkspaceError("寻源依据或授权已变化，缺口保留待重试", 409)
+                    continue
+                if not source_decision_allows(db, url, basis):
                     continue
                 set_source_decision(db, url, "proposed", evidence=basis)
                 db.execute("UPDATE discovery_source_decisions SET proposal_json=? WHERE url=?", (_json(source), url))
@@ -707,6 +726,16 @@ class DiscoveryService:
             db.executemany("INSERT OR IGNORE INTO discovery_source_gap_runs VALUES(?,?)",
                            [(gap_id, _now()) for gap_id in gap_ids or []])
         return {**result, "sources": accepted, "accepted_count": len(accepted)}
+
+    @classmethod
+    def _authorize_recommendations(cls, db: Any, gaps: Any) -> None:
+        gaps = tuple(gaps)
+        if not gaps:
+            return
+        policy = cls._read(db)["value"]
+        if (not policy["sleep"]["enabled"] or not policy["collection"].get("auto_recommend", True)
+                or any(not cls._proposal_current(db, gap) for gap in gaps)):
+            raise WorkspaceError("寻源依据或授权已变化，缺口保留待重试", 403)
 
     def dismiss_recommendations(self, keep_urls: list[str] | None = None, *, dismiss_urls: list[str] | None = None,
                                 restore_url: str = "") -> dict[str, Any]:
@@ -760,7 +789,7 @@ class DiscoveryService:
                 fresh = {}
                 with self.workspace.connection() as db:
                     for gap in (item for item in focus if item.get("suggestion")):
-                        ident = version_of(gap["direction_id"], gap["query_version"],
+                        ident = version_of(gap_scope(gap), gap["query_version"],
                                            sorted(s["article_key"] for s in gap.get("samples", []) if s.get("article_key")))
                         if not db.execute("SELECT 1 FROM discovery_source_gap_runs WHERE gap_id=?", (ident,)).fetchone():
                             fresh[ident] = gap
@@ -779,7 +808,10 @@ class DiscoveryService:
                         self.models, restricted, existing_urls=existing, model_uid="",
                         review_focus=list(fresh.values()), source_signals=self._source_signals(),
                         probe_fn=probe_fn, feedback_sources=feedback_sources,
+                        before_send=lambda db: self._authorize_recommendations(db, fresh.values()),
                     )
+                    if result.get("dropped_unverified_count") or (result.get("raw_count") and not result.get("verified_count")):
+                        raise WorkspaceError("推荐来源未通过验证，缺口保留待重试", 502)
                 else:
                     result = {"sources": feedback_sources, "model_uid": "", "raw_count": 0, "verified_count": len(feedback_sources)}
                 with self.workspace.connection() as db:
@@ -792,7 +824,7 @@ class DiscoveryService:
                 result["sources"] = list(by_url.values())
                 return self._store_recommendations(
                     {**result, "generated_at": started_at, "profile_revision_id": active.get("revision_id")},
-                    gap_ids=list(fresh), lease=token,
+                    gap_ids=fresh, lease=token,
                 )
 
             self._run("recommend", slot, config["revision_id"], recommend)

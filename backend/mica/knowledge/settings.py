@@ -69,6 +69,8 @@ LOGGER = logging.getLogger(__name__)
 class ReviewAttemptBudget:
     reserve: Callable[[sqlite3.Connection, int], None]
     settle: Callable[[int], None]
+    on_provider_reject: Callable[[], None] | None = None
+    on_unknown_usage: Callable[[int], None] | None = None
 
 
 class ModelProviderError(WorkspaceError):
@@ -935,6 +937,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
         raw_key: str = "",
         api_key_env: str = "",
         existing_uid: str = "",
+        expected_base_url: str = "",
     ) -> str:
         self._load_env_file()
         rk = (raw_key or "").strip()
@@ -945,7 +948,10 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
         if not env_name and existing_uid:
             pool = self.get_setting("model_pool")["value"]
             existing = next((m for m in pool.get("models", []) if m["uid"] == existing_uid), None)
-            if existing is not None:
+            if existing is not None and (
+                not expected_base_url
+                or _normalize_base_url(existing.get("base_url", "")) == _normalize_base_url(expected_base_url)
+            ):
                 env_name = existing.get("api_key_env", "")
                 if not env_name:
                     return self._read_secrets().get(f"pool_model_{existing_uid}", "").strip()
@@ -1018,7 +1024,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
         if not isinstance(raw_models, list) or len(raw_models) > 100:
             raise WorkspaceError("模型池列表格式无效", 422)
         active_uid = str(body.get("active_model_uid") or "").strip()
-        candidates: list[tuple[dict[str, Any], str]] = []
+        candidates: list[tuple[dict[str, Any], str, str]] = []
         seen: set[str] = set()
         for item in raw_models:
             if not isinstance(item, dict):
@@ -1049,6 +1055,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                 new_key = ""
             if new_key:
                 env_name = ""
+            copy_key_from_uid = "" if (new_key or env_name) else str(item.get("copy_key_from_uid") or "").strip()
             is_private = bool(item.get("is_private_boundary", False))
             if parts.hostname in ("127.0.0.1", "localhost", "::1"):
                 is_private = bool(item.get("is_private_boundary", True))
@@ -1076,7 +1083,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                 entry_dict["user_agent"] = user_agent
             if custom_pricing is not None:
                 entry_dict["pricing"] = custom_pricing
-            candidates.append((entry_dict, new_key))
+            candidates.append((entry_dict, new_key, copy_key_from_uid))
 
         with self.workspace.connection(write=True) as db:
             old = db.execute("SELECT value, revision_id FROM workspace_settings WHERE key='model_pool'").fetchone()
@@ -1084,8 +1091,23 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
             if expected is not None and (old is None or old["revision_id"] != expected):
                 raise WorkspaceError("模型池已变化，请刷新后重新编辑", 409)
             previous_pool = json.loads(old["value"]) if old else {}
-            existing_ids = {m["uid"] for m in previous_pool.get("models", [])}
+            prev_by_uid = {m["uid"]: m for m in previous_pool.get("models", [])}
+            existing_ids = set(prev_by_uid)
             secrets = self._read_secrets()
+            draft_by_uid = {m["uid"]: (m, k) for m, k, _ in candidates}
+            resolved_candidates: list[tuple[dict[str, Any], str]] = []
+            for model, key, src_uid in candidates:
+                if src_uid and not key and not model["api_key_env"]:
+                    src_model = prev_by_uid.get(src_uid) or (draft_by_uid.get(src_uid) or (None, ""))[0]
+                    if src_model is not None and _normalize_base_url(src_model.get("base_url", "")) == _normalize_base_url(model["base_url"]):
+                        src_env = str(src_model.get("api_key_env") or "").strip()
+                        if src_env:
+                            model["api_key_env"] = src_env[:120]
+                        else:
+                            src_secret = secrets.get(f"pool_model_{src_uid}", "").strip() or (draft_by_uid.get(src_uid) or (None, ""))[1]
+                            if src_secret:
+                                key = src_secret
+                resolved_candidates.append((model, key))
             changes: dict[str, str] = {}
             cleaned: list[dict[str, Any]] = []
 
@@ -1096,10 +1118,10 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
 
             # 保留已有 ID 的外部引用，只合并新导入的同账户条目。
             accounts: dict[tuple[str, ...], dict[str, Any]] = {}
-            for model, key in candidates:
+            for model, key in resolved_candidates:
                 if model["uid"] in existing_ids:
                     accounts.setdefault(account(model, key), model)
-            for model, key in candidates:
+            for model, key in resolved_candidates:
                 uid = model["uid"]
                 identity = account(model, key)
                 if uid not in existing_ids and identity in accounts:
@@ -1196,7 +1218,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
         include = _is_openrouter_free_text_model if public_catalog and model_filter == "free" else None
         keyword = keyword.strip().casefold()
         key = "" if public_catalog else self._resolve_key(
-            raw_key=api_key, api_key_env=api_key_env, existing_uid=existing_uid
+            raw_key=api_key, api_key_env=api_key_env, existing_uid=existing_uid, expected_base_url=raw_url
         )
         proto = detect_protocol(raw_url, protocol)
         if proto == "ollama":
@@ -1297,7 +1319,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
 
     def test_model_entry(self, body: dict[str, Any]) -> dict[str, Any]:
         t0 = time.monotonic()
-        uid = str(body.get("uid") or "").strip()
+        uid = str(body.get("uid") or body.get("existing_uid") or "").strip()
         model_id = str(body.get("model_id") or "").strip()
         base_url = _normalize_base_url(str(body.get("base_url") or ""))
         proto = detect_protocol(base_url, str(body.get("protocol") or ""))
@@ -1315,6 +1337,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
             raw_key=str(body.get("new_api_key") or body.get("api_key") or ""),
             api_key_env=str(body.get("api_key_env") or ""),
             existing_uid=uid,
+            expected_base_url=base_url,
         )
         if proto != "ollama" and not key:
             return {
@@ -1797,6 +1820,8 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                 rejected.append(f"{model_name}（{exc}）")
                 continue
             eligible.append({**model, "request_max_tokens": max_tokens, "reasoning_fields": fields})
+        if rejected:  # 被跳过的候选必须可见，否则用户选的主模型会被静默换成备模
+            LOGGER.warning("模型候选被跳过 app=%s：%s", app, "；".join(rejected))
         if not eligible:
             raise WorkspaceError("候选模型不可用：" + "、".join(rejected), 409)
         if use_route:
@@ -1903,6 +1928,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
             totals["requests"] += 1
             totals["estimated_input_tokens"] += est_in
             result: dict[str, Any] = {"model_uid": chosen["uid"], "input_tokens": None, "output_tokens": None}
+            attempt_exc: Exception | None = None
             t0 = time.monotonic()
             attempt_deadline = deadline if deadline is not None else t0 + req_timeout
             with self._pool_lock:
@@ -1924,6 +1950,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                 if time.monotonic() >= attempt_deadline:
                     raise WorkspaceError("睡梦复盘已达整次请求截止时间", 504)
             except (httpx.HTTPError, WorkspaceError) as exc:
+                attempt_exc = exc
                 last_error = exc if isinstance(exc, WorkspaceError) else WorkspaceError(str(exc), 502)
                 expired = deadline is not None and time.monotonic() >= deadline
                 if expired:
@@ -1941,9 +1968,21 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                 with self._pool_lock:
                     self._pool_inflight[chosen["uid"]] = max(0, self._pool_inflight.get(chosen["uid"], 1) - 1)
                 if attempt_budget is not None:
-                    used_in = result["input_tokens"] if result["input_tokens"] is not None else est_in
-                    used_out = result["output_tokens"] if result["output_tokens"] is not None else max_tokens
-                    attempt_budget.settle(used_in + used_out - est_in - max_tokens)
+                    reserved_total = est_in + max_tokens
+                    has_usage = result["input_tokens"] is not None or result["output_tokens"] is not None
+                    if has_usage:
+                        used_in = result["input_tokens"] if result["input_tokens"] is not None else est_in
+                        used_out = result["output_tokens"] if result["output_tokens"] is not None else max_tokens
+                        attempt_budget.settle(used_in + used_out - reserved_total)
+                    elif isinstance(attempt_exc, ModelProviderError) and attempt_exc.provider_status == 429:
+                        # 供应商明确限流拒单且无生成用量：释放生成预留，不扣虚拟 Token（物理尝试数仍保留）
+                        attempt_budget.settle(-reserved_total)
+                        if attempt_budget.on_provider_reject is not None:
+                            attempt_budget.on_provider_reject()
+                    else:
+                        # 超时/断连等无用量读数失败：保守保留预留，并显式记入未知用量账目，不假定零费用
+                        if attempt_budget.on_unknown_usage is not None:
+                            attempt_budget.on_unknown_usage(reserved_total)
             runlog.log("LLM", "sleep", "✓", model=chosen["uid"],
                        dur=f"{time.monotonic() - t0:.1f}s", reply_chars=len(result["reply"]))
             out = {**result, **totals}
@@ -1966,6 +2005,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
         validate_reply: Callable[[str], Any] | None = None,
         require_pool: bool = False,
         max_input_tokens: int = 0,
+        before_send: Callable[[sqlite3.Connection], None] | None = None,
     ) -> dict[str, Any]:
         candidates, policy, app_cfg = self._resolve_pool_candidates(
             model_uid=model_uid,
@@ -2004,7 +2044,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                         last_error = str(exc)
                         continue
                 try:
-                    self.consume_budget("model", 1, model=chosen, estimated_input_tokens=est_in)
+                    self.consume_budget("model", 1, model=chosen, estimated_input_tokens=est_in, before_send=before_send)
                 except WorkspaceError as exc:
                     if getattr(exc, "status", 0) == 409 and index < len(candidates) - 1:
                         last_error = str(exc)

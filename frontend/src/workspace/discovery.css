@@ -49,6 +49,8 @@
 .radar-strip-chip:hover, .radar-strip-chip:focus-visible { color: var(--v5-text); background: var(--v5-subtle); }
 
 .radar-strip-chip strong { font-size: 12.5px; color: var(--v5-strong); font-variant-numeric: tabular-nums; }
+.radar-strip-chip .radar-strip-unit { font-size: 11px; color: var(--v5-muted); margin-left: -2px; }
+.radar-strip-sep { width: 1px; height: 16px; background: var(--v5-line); margin: 0 2px; flex-shrink: 0; }
 
 .radar-strip-chip .radar-strip-step { font-size: 10.5px; color: var(--v5-muted); }
 
@@ -143,6 +145,17 @@
 .radar-stream-search button:hover { color: var(--v5-mica-strong); background: var(--v5-subtle); }
 
 .workspace-app .radar-source-select { min-height: 34px; max-width: 190px; padding: 5px 10px; border-radius: 8px; font-size: 12.5px; }
+
+.workspace-app .radar-rail-select { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 30px; margin-top: 2px; padding: 5px 9px; border: 1px solid var(--v5-line); border-radius: 8px; background: var(--v5-field); color: var(--v5-text); font-size: 12.5px; text-align: left; cursor: pointer; }
+.workspace-app .radar-rail-select.is-active { border-color: var(--v5-mica-strong); background: var(--v5-mica-soft); color: var(--v5-mica-strong); font-weight: 600; }
+.workspace-app .radar-rail-select-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workspace-app .radar-rail-select-chev { flex: none; margin-left: auto; color: var(--v5-muted); transition: transform 0.15s ease; }
+.workspace-app .radar-rail-select-chev.open { transform: rotate(180deg); }
+
+.workspace-app .radar-domain-menu { position: fixed; z-index: 60; box-sizing: border-box; max-height: 272px; overflow-y: auto; padding: 4px; border: 1px solid var(--v5-line); border-radius: 10px; background: var(--v5-surface); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14); }
+.workspace-app .radar-domain-menu-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 6px 9px; border: 0; border-radius: 7px; background: transparent; color: var(--v5-text); font-size: 12.5px; text-align: left; cursor: pointer; }
+.workspace-app .radar-domain-menu-item:hover { background: var(--v5-subtle); }
+.workspace-app .radar-domain-menu-item.active { background: var(--v5-mica-soft); color: var(--v5-mica-strong); font-weight: 600; }
 
 .radar-scope-switch { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 8px; border: 1px solid var(--v5-line); background: var(--v5-field); }
 

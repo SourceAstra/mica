@@ -37,13 +37,15 @@ backoff_max_minutes = 60                  # 作业失败退避上限
 continuation_minutes = 1                  # 分轮续跑的调度间隔
 
 [budget]
-daily_requests_cap = 500                  # 每日模型请求次数兜底（原 100，仅读 TOML）；费用上限在界面上设
+daily_requests_cap = 500                  # 每日模型请求次数兜底；费用上限在界面上设
 
 [sleep]                                   # 睡梦数值参数；开关类授权存 SQLite
-max_calls_per_night = 4                   # 每晚模型调用封顶
-max_item_attempts = 5                     # 单条复盘项最大重试次数
+max_calls_per_night = 4                   # 每晚睡梦巩固模型调用封顶
+max_item_attempts = 5                     # 单条睡梦巩固复盘项最大重试次数
 tuning_window_days = 7                    # 调优观察窗口，7 或 14 天
 tuning_cooldown_days = 14                 # 同一建议被拒或执行后的冷却天数
+tuning_max_calls_per_night = 12           # 睡梦调优每晚模型调用封顶
+tuning_max_tokens_per_night = 200000      # 睡梦调优每晚总 Token 安全帽（输入+输出）
 
 [workers]                                 # 后台轮询与批次
 question_batch_size = 6                   # 问题追踪每批刷新数量（原 4）

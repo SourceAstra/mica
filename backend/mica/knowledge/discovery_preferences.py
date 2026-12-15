@@ -581,6 +581,7 @@ def evaluate_sleep_evidence(
     quotes: Sequence[str] = (),
     metrics: Sequence[str] = (),
     evidence_direction_id: str = "",
+    allow_domain_scope: bool = False,
 ) -> tuple[bool, str, str, float]:
     """方向门与子任务覆盖度调制合二为一：返回 (是否通过, 简明原因, 对口依据句, 加分比例 0.0~1.0)。"""
     if fit.status == "excluded":
@@ -622,6 +623,8 @@ def evaluate_sleep_evidence(
         return False, f"方向词「{'、'.join(non_metric[:3])}」仅在背景或基线中顺带提及", "", 0.0
     if evidence_direction_id:
         return True, "命中方向正样本复现短语", (title or "").strip(), 1.0
+    if allow_domain_scope:
+        return True, "领域/专题证据准入", (title or "").strip(), 1.0
     return False, "未命中规则方向", "", 0.0
 
 

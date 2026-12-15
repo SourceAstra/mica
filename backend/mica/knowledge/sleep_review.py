@@ -17,11 +17,12 @@ from urllib.parse import parse_qs, urlsplit
 from . import runlog
 from .adapters import CI_BUILD_TAG_REASON, get_adapter_cap, search_budget_adapter_names
 from .domain_policy import policy_for
-from .discovery_lineage import approved_search_scope, profile_query, query_version, search_route, version_of
+from .discovery_lineage import approved_recommendation_scope, approved_search_scope, domain_gap_version, profile_query, query_version, search_route, version_of
 from .discovery_preferences import assess_candidate
 from .intelligence import LEGACY_TASTE_FILTER_SQL
 from .profile import ProfileStore
 from .reading_reports import CLAIM_VERIFICATION_VERSION
+from .screening_rules import _match_term
 from mica.config import runtime_config
 from .settings import SettingsStore, estimate_text_tokens
 from .source_excerpt import EVIDENCE_CONDITIONS, SCREENING_CRITERIA, evidence_conditions, grounded_criterion_matches, source_ranking_quotes
@@ -34,7 +35,7 @@ from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 LOGGER = logging.getLogger(__name__)
 VOTES = ("high_value", "useful", "too_shallow", "known", "irrelevant")
 DEFAULT_SLEEP_INPUT_TOKENS = SettingsStore.DEFAULT_APP_CONFIGS["sleep"]["max_input_tokens"]
-_LEGACY_MISSED_SEND_MIGRATION = "v1_backfill_zero_call_reviewed"
+_LEGACY_MISSED_SEND_MIGRATION = "v2_domain_scope_zero_call_reviewed"
 _RETRYABLE_REVIEWS = ("model_interrupted", "invalid_model_review")
 _LEASE_TIMEOUT = timedelta(minutes=20)
 _PROMPT = (
@@ -302,9 +303,16 @@ def _review_groups(
             )
     groups = []
     for scope, current in pending.items():
-        direction = directions.get(scope[1]) or {}
-        if direction.get("domain") != scope[0] or not direction.get("sleep_public_name"):
-            continue
+        if scope[1]:
+            direction = directions.get(scope[1]) or {}
+            if direction.get("domain") != scope[0] or not direction.get("sleep_public_name"):
+                continue
+            public_meta = {"name": direction["sleep_public_name"], "goal": direction.get("sleep_public_goal") or None}
+        else:
+            if not scope[0]:
+                continue
+            # 无方向配置时按 (domain, topic_branch) 匿名编号成组：不向外发领域名或专题名，守住隐私底线
+            public_meta = {}
         current_ids = {row["id"] for row in current}
         rows = sorted(
             (row for row in (*current, *anchors.get(scope, ())) if row.get("actor") == "user" and _review_scope(row) == scope),
@@ -338,7 +346,7 @@ def _review_groups(
                 selected.update((row["id"], row) for row in (first, second, contrast) if row)
                 break
         if choices:
-            groups.append({"public": {"name": direction["sleep_public_name"], "goal": direction.get("sleep_public_goal") or None},
+            groups.append({"public": public_meta,
                            "choices": choices, "rows": list(selected.values()),
                            "current_ids": current_ids.intersection(selected)})
     return groups
@@ -438,7 +446,7 @@ class SleepReview:
         """只读统计旧版已标 reviewed 但可证实零送模且按新规则仍符合送模条件的反馈。"""
         with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            if not {"sleep_review_items", "feedback_records"} <= tables:
+            if not {"sleep_review_items", "feedback_records", "feed_candidates", "profile_active"} <= tables:
                 return {
                     "migration_version": _LEGACY_MISSED_SEND_MIGRATION,
                     "eligible_count": 0, "skipped_ambiguous": 0,
@@ -489,7 +497,8 @@ class SleepReview:
                     skipped_ambiguous += 1
                     continue
                 if (
-                    (isinstance(run_res.get("review_schema"), int) and run_res["review_schema"] >= 2)
+                    (isinstance(run_res.get("review_schema"), int) and (
+                        run_res["review_schema"] >= 3 or (run_res["review_schema"] == 2 and r["direction_id"])))
                     or run_res.get("use_model") is False
                 ):
                     skipped_ineligible += 1
@@ -514,6 +523,9 @@ class SleepReview:
                     continue
                 payload = json.loads(r["payload_json"] or "{}")
                 ev_json = json.loads(r["evidence_json"] or "{}")
+                if ev_json.get("material_revision") is None:
+                    skipped_ineligible += 1
+                    continue
                 excerpt = payload.get("source_excerpt") or ev_json.get("excerpt") or ""
                 reading = ev_json.get("observed_reading") or {}
                 quotes = reading.get("review_quotes", reading.get("quotes")) or []
@@ -531,6 +543,30 @@ class SleepReview:
                     "reviewed_day": day,
                     "idempotency_key": idem_key,
                 })
+            cfg = self._sleep_runtime_config(db)
+            active = ProfileStore._active(db) or {}
+            day = _now()[:10]
+            _, anchors = self._load_queue_and_anchors(db, day, refresh_quotes=False, anchor_since="")
+            eligible_ids = {item["feedback_id"] for item in eligible} if cfg["enabled"] and cfg["use_model"] else set()
+            candidates = [item for group in anchors.values() for item in group if item["id"] in eligible_ids
+                          and item["domain"] in (active.get("profile") or {}).get("domains", [])]
+            since = (datetime.fromisoformat(day) - timedelta(days=30)).date().isoformat()
+            other_anchors = {scope: [item for item in group if item["id"] not in eligible_ids and (item.get("reviewed_day") or "") >= since]
+                             for scope, group in anchors.items()}
+            snapshot = db.execute("SELECT payload_json FROM taste_models WHERE is_active=1").fetchone() if self.taste else None
+            rules = json.loads(snapshot[0]).get("editorial_rules", []) if snapshot else []
+            refs = {ref for rule in rules for ref in rule.get("feedback_ids", [])}
+            valid_refs = UsageStore.valid_public_feedback_ids(db, refs)
+            rules = [rule for rule in rules if rule.get("expires_on", _now()[:10]) >= _now()[:10]
+                     and set(rule.get("feedback_ids") or []) <= valid_refs]
+            groups = _review_groups(candidates, other_anchors,
+                                    {d["id"]: d for d in (active.get("profile") or {}).get("discovery_directions", [])}, rules)
+            selected: set[str] = set()
+            for group in groups:
+                if len(selected | group["current_ids"]) <= 100:
+                    selected.update(group["current_ids"])
+            skipped_ineligible += sum(item["feedback_id"] not in selected for item in eligible)
+            eligible = [item for item in eligible if item["feedback_id"] in selected]
             return {
                 "migration_version": _LEGACY_MISSED_SEND_MIGRATION,
                 "eligible_count": len(eligible),
@@ -681,7 +717,71 @@ class SleepReview:
             profile = json.loads(active["payload"]).get("profile", {}) if active else {}
             directions = profile.get("discovery_directions", [])
             if not directions:
-                return {"profile_revision": active["revision_id"] if active else None, "items": []}
+                domains = [str(d).strip() for d in (profile.get("domains") or []) if str(d).strip()]
+                if not domains:
+                    return {"profile_revision": active["revision_id"] if active else None, "items": []}
+                day_tag = end.date().isoformat()
+                items = []
+                for dom in domains:
+                    collected = int(db.execute(
+                        """SELECT COUNT(DISTINCT fc.url) FROM feed_candidates fc
+                           JOIN feed_sources fs ON fs.id = fc.source_id
+                           WHERE fs.domain=? AND fc.seen_at>=? AND fc.seen_at<?""",
+                        (dom, since, cutoff),
+                    ).fetchone()[0] or 0)
+                    screened = int(db.execute(
+                        """SELECT COUNT(DISTINCT ds.candidate_id) FROM discovery_screenings ds
+                           JOIN feed_candidates fc ON fc.id = ds.candidate_id
+                           JOIN feed_sources fs ON fs.id = fc.source_id
+                           WHERE fs.domain=? AND ds.screened_at>=? AND ds.screened_at<?""",
+                        (dom, since, cutoff),
+                    ).fetchone()[0] or 0)
+                    err_cnt = int(db.execute(
+                        "SELECT COUNT(*) FROM feed_sources WHERE domain=? AND status='active' AND COALESCE(last_error,'')<>''",
+                        (dom,),
+                    ).fetchone()[0] or 0)
+                    eval_rows = db.execute(
+                        """SELECT fr.verdict FROM feedback_records fr
+                           JOIN feed_candidates fc ON fc.id = fr.target_id
+                           JOIN feed_sources fs ON fs.id = fc.source_id
+                           WHERE fr.target_type='candidate' AND fr.revoked_at IS NULL
+                             AND fs.domain=? AND fr.actor='user' AND fr.at>=? AND fr.at<?
+                             AND fr.verdict IN ('high_value','useful','too_shallow','irrelevant')""",
+                        (dom, since, cutoff),
+                    ).fetchall()
+                    evaluated = len(eval_rows)
+                    positive = sum(1 for r in eval_rows if r["verdict"] in ("high_value", "useful"))
+                    suggestion = ""
+                    if err_cnt >= 3 and collected == 0:
+                        classification = "collection_failure"
+                    elif collected < 5 and err_cnt == 0:
+                        classification = "supply_shortfall"
+                        suggestion = f"领域「{dom}」近 14 天公开供给偏少（仅 {collected} 篇），建议补充高质量信源。"
+                    elif evaluated >= 5 and positive < 2:
+                        classification = "low_positive_yield"
+                        suggestion = f"领域「{dom}」近 14 天已评 {evaluated} 篇仅 {positive} 篇正评，建议补充更对口信源。"
+                    elif evaluated < 5:
+                        classification = "insufficient_feedback"
+                    else:
+                        classification = "healthy"
+                    items.append({
+                        "direction_id": "",
+                        "name": dom,
+                        "domain": dom,
+                        "query": "",
+                        "query_version": domain_gap_version(active["revision_id"] if active else "", dom, classification),
+                        "status": "shortfall" if classification in ("supply_shortfall", "low_positive_yield") else classification,
+                        "classification": classification,
+                        "collected_unique": collected,
+                        "screened_unique": screened,
+                        "evaluated_unique": evaluated,
+                        "positive_unique": positive,
+                        "collection_errors": err_cnt,
+                        "suggestion": suggestion,
+                        "windows": [],
+                        "samples": [],
+                    })
+                return {"profile_revision": active["revision_id"] if active else None, "items": items}
             route = search_route(db)
             sources = defaultdict(list)
             for source in db.execute("""SELECT id,domain,url,status,last_error FROM feed_sources
@@ -1045,11 +1145,11 @@ class SleepReview:
             }
 
     def _load_queue_and_anchors(
-        self, db: Connection, day: str,
+        self, db: Connection, day: str, *, refresh_quotes: bool = True, anchor_since: str | None = None,
     ) -> tuple[list[dict[str, Any]], dict[tuple[str, str, str], list[dict[str, Any]]]]:
-        since = (datetime.fromisoformat(day) - timedelta(days=30)).date().isoformat()
+        since = anchor_since if anchor_since is not None else (datetime.fromisoformat(day) - timedelta(days=30)).date().isoformat()
         now = _now()
-        rows = db.execute("""SELECT q.*, f.actor, f.evidence_json, c.excerpt AS candidate_excerpt
+        rows = db.execute("""SELECT q.*, f.actor, f.evidence_json, c.title AS candidate_title, c.excerpt AS candidate_excerpt
             FROM sleep_review_items q JOIN feedback_records f ON f.id=q.feedback_id
             LEFT JOIN feed_candidates c ON c.id=json_extract(f.evidence_json,'$.candidate_id')
                 AND c.material_revision=json_extract(f.evidence_json,'$.material_revision')
@@ -1077,7 +1177,9 @@ class SleepReview:
                 "review_quotes" not in reading
                 or reading.get("claim_verification_version") != CLAIM_VERIFICATION_VERSION
             )
-            if needs_quotes_refresh and reading.get("id") and evidence.get("candidate_id"):
+            if needs_quotes_refresh and not refresh_quotes:
+                reading, internal = {}, False
+            elif needs_quotes_refresh and reading.get("id") and evidence.get("candidate_id"):
                 try:
                     observed = self.pdf_text.card_claim(db, evidence["candidate_id"], observed_id=reading["id"])
                 except Exception:
@@ -1103,7 +1205,8 @@ class SleepReview:
                 if fallback_summary:
                     context["summary"] = fallback_summary
             item.update(
-                actor=row["actor"], material_revision=evidence.get("material_revision"),
+                actor=row["actor"], material_revision=evidence.get("material_revision"), source_excerpt=excerpt,
+                source_title=row["candidate_title"] or "", reviewed_day=row["reviewed_day"],
                 evidences=evidences, proof=evidences[0] if evidences else "",
                 review_quotes=quotes if internal else [],
                 public_terms=list(dict.fromkeys([*extract_concepts(f"{item['title']} {excerpt}", limit=32), *(item.get("concepts") or [])])),
@@ -1403,7 +1506,8 @@ class SleepReview:
                     raise ValueError("all proposed sleep rules rejected")
                 return contributions
             except (ValueError, KeyError, TypeError) as exc:
-                raise InvalidModelReview("睡梦规则输出格式无效", 502) from exc
+                # 规则全被拒不等于格式错：对外报真实原因，状态仍走 invalid_model_review 保留下轮补跑
+                raise InvalidModelReview("模型规则未通过原文核验" if rejected else "睡梦规则输出格式无效", 502) from exc
 
         attempt_usage: dict[str, Any] = {}
         kwargs: dict[str, Any] = {
@@ -1498,6 +1602,45 @@ class SleepReview:
         return out
 
     @staticmethod
+    def _extract_positive_expansion_terms(samples: Any) -> list[dict[str, Any]]:
+        """从 >=2 篇独立高价值正评中提取共现公开术语，供睡梦调优阶段 2 改词时择优吸纳（不包含 too_shallow）。"""
+        grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+        for sample in samples:
+            if (sample.get("vote") == "high_value" and sample.get("domain") and sample.get("actor") == "user"
+                    and sample.get("material_revision") is not None):
+                grouped[(sample["domain"], sample.get("direction_id") or "", sample.get("topic_branch") or "")].append(sample)
+        terms_out: list[dict[str, Any]] = []
+        for (domain, direction, branch), items in sorted(grouped.items()):
+            deduped: list[dict[str, Any]] = []
+            for row in sorted(items, key=lambda item: item["id"]):
+                if row.get("article_key") and not any(_same_review_article(row, prior) for prior in deduped):
+                    deduped.append(row)
+            if len(deduped) < 2:
+                continue
+            dom_low = f"{domain} {branch}".casefold()
+            term_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for row in deduped:
+                for t in {str(term or "").strip().casefold() for term in row.get("public_terms") or ()}:
+                    text = f"{row.get('source_title', row.get('title')) or ''} {row.get('source_excerpt') or ''}".casefold()
+                    if len(t) >= 2 and t not in dom_low and _VALID_QUERY.fullmatch(t) and _match_term(t, text):
+                        term_rows[t].append(row)
+            picked = sorted(
+                ((t, rows) for t, rows in term_rows.items() if len(rows) >= 2),
+                key=lambda kv: (-len(kv[1]), kv[0]),
+            )[:5]
+            for term, rows in picked:
+                terms_out.append({
+                    "domain": domain,
+                    "direction_id": direction,
+                    "topic_branch": branch,
+                    "term": term,
+                    "articles": len(rows),
+                    "feedback_ids": sorted(r["id"] for r in rows),
+                    "reason": "多篇高价值正评共现公开术语，供检索源改词阶段择优吸纳",
+                })
+        return terms_out
+
+    @staticmethod
     def _local_search_plans(samples: Any, directions: dict[str, Any]) -> list[dict[str, Any]]:
         grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
         for sample in samples:
@@ -1542,6 +1685,8 @@ class SleepReview:
             cursor = ingested_info["cursor"]
             needs_reconcile = ingested_info["needs_reconcile"]
             sleep_cfg = ingested_info["sleep_cfg"]
+            with self.workspace.connection(write=True) as db:
+                self.backfill_legacy_missed_reviews(connection=db)
             with self.workspace.connection() as db:
                 pending_items, readonly_by_scope = self._load_queue_and_anchors(db, day)
                 active = ProfileStore._active(db) or {}
@@ -1655,7 +1800,7 @@ class SleepReview:
             contributions = [entry for batch in completed_batches for entry in batch["contributions"]]
             rejected_rules = [*[r for batch in completed_batches for r in (batch.get("rejected_rules") or ())], *failed_rejected]
             result: dict[str, Any] = {
-                "review_schema": 2,
+                "review_schema": 3,
                 "use_model": bool(use_model),
                 "status": terminal_status,
                 "ingested": ingested,
@@ -1792,7 +1937,10 @@ class SleepReview:
                      "expires_on": (datetime.fromisoformat(day) + timedelta(days=30)).date().isoformat()}
                     for entry in contributions if set(entry["feedback_ids"]) <= valid
                     and live_fb_ids.intersection(entry["feedback_ids"])
-                    and (scope.get(entry["direction_id"]) or {}).get("sleep_public_name")
+                    and (
+                        (entry.get("direction_id") and (scope.get(entry["direction_id"]) or {}).get("sleep_public_name"))
+                        or (not entry.get("direction_id") and bool(entry.get("domain")))
+                    )
                 ][:remaining_rule_cap]
                 direction_depths = {}
                 if self.taste is not None:
@@ -1800,6 +1948,12 @@ class SleepReview:
                     result["taste_revision"] = current["revision"]
                     direction_depths = {t["direction_id"]: t["depth_floor"] for t in current["topics"] if t.get("direction_id")}
                 result["cooled_terms"] = cooled
+                expansion_samples = [*live_samples, *(sample for group in readonly_by_scope.values() for sample in group
+                                                      if sample.get("reviewed_day") == day)]
+                expansion_valid = UsageStore.valid_public_feedback_ids(db, {sample["id"] for sample in expansion_samples})
+                result["expansion_terms"] = self._extract_positive_expansion_terms(
+                    sample for sample in expansion_samples if sample["id"] in expansion_valid
+                )
                 result["source_diagnostics"] = self._source_diagnostics(cutoff)
                 diagnostics = self._direction_diagnostics(cutoff, direction_depths)
                 result["direction_diagnostics"] = diagnostics
@@ -1915,7 +2069,8 @@ class SleepReview:
             ref_map[art["id"]] = (art, quotes)
             for item in items:
                 if item.get("id") and item.get("quote"):
-                    ref_map[item["id"]] = (art, [item["quote"]])
+                    # 子句编号先按模型所指的句子接地，未接地再回落到所属文章其余引文
+                    ref_map[item["id"]] = (art, [item["quote"], *quotes])
 
         def _reject(reason: str, rule: Any) -> None:
             if rejected is not None:
@@ -1939,34 +2094,32 @@ class SleepReview:
                     or len(set(refs)) != len(refs)):
                 _reject("invalid_rule_types_or_refs", rule)
                 continue
-            art_ids = [ref_map[ref][0]["id"] for ref in refs]
-            if len(set(art_ids)) != len(refs):
-                _reject("duplicate_article_refs", rule)
-                continue
             choice = {"criterion": name, "conditions": sorted(conditions)}
             key = scope_id, name, tuple(choice["conditions"])
-            if key in accepted or choice not in scopes.get(scope_id, []) or not any(aid in batch["samples"] for aid in art_ids):
+            if key in accepted or choice not in scopes.get(scope_id, []):
                 _reject("rule_not_in_available_scope_or_missing_current", rule)
                 continue
-            rows = [batch["rows"][aid] for aid in art_ids]
-            if any(_same_review_article(row, prior) for index, row in enumerate(rows) for prior in rows[:index]):
-                _reject("same_review_article", rule)
-                continue
-            per_ref_matches: list[list[str]] = []
-            scope_ok = True
+            # 提示词约定「至少两篇支撑」：同篇多引只算一篇、未接地的引用剔除，都不整条作废
+            kept: list[tuple[str, list[str]]] = []
+            cited: set[str] = set()
             for ref in refs:
                 art, quotes = ref_map[ref]
-                if art["scope_id"] != scope_id or art["vote"] not in _POSITIVE_VOTES:
-                    scope_ok = False
-                    break
-                matches = [q for q in quotes if grounded_criterion_matches(name, q, tuple(conditions))]
-                if not matches:
-                    scope_ok = False
-                    break
-                per_ref_matches.append(matches)
-            matched_quotes = _select_distinct_quotes(per_ref_matches) if scope_ok else None
-            if not matched_quotes or len(matched_quotes) != len(refs):
+                if art["id"] in cited or art["scope_id"] != scope_id or art["vote"] not in _POSITIVE_VOTES:
+                    continue
+                if matches := [q for q in quotes if grounded_criterion_matches(name, q, tuple(conditions))]:
+                    kept.append((art["id"], matches))
+                    cited.add(art["id"])
+            art_ids = [aid for aid, _ in kept]
+            rows = [batch["rows"][aid] for aid in art_ids]
+            matched_quotes = _select_distinct_quotes([m for _, m in kept]) if len(art_ids) >= 2 else None
+            if not matched_quotes:
                 _reject("ungrounded_evidence_or_scope_mismatch", rule)
+                continue
+            if not any(aid in batch["samples"] for aid in art_ids):
+                _reject("rule_not_in_available_scope_or_missing_current", rule)
+                continue
+            if any(_same_review_article(row, prior) for index, row in enumerate(rows) for prior in rows[:index]):
+                _reject("same_review_article", rule)
                 continue
             domain, direction, branch = _review_scope(rows[0])
             text = SCREENING_CRITERIA[name] + "，" + "、".join(EVIDENCE_CONDITIONS[c] for c in choice["conditions"]) + "。"
@@ -1975,9 +2128,9 @@ class SleepReview:
                 **choice, "kind": "rule", "polarity": "prefer", "text": text, "domain": domain,
                 "direction_id": direction, "topic_branch": branch, "feedback_ids": [row["id"] for row in rows],
                 "evidence_refs": [
-                    {"id": ref, "feedback_id": row["id"], "article_key": row["article_key"],
+                    {"id": aid, "feedback_id": row["id"], "article_key": row["article_key"],
                      "material_revision": row["material_revision"], "excerpt": quote}
-                    for ref, row, quote in zip(refs, rows, matched_quotes)
+                    for aid, row, quote in zip(art_ids, rows, matched_quotes)
                 ],
             })
         return contributions
@@ -2039,13 +2192,33 @@ class SleepReview:
                           for row in plans if self._eligible_search(db, row) and not self._cooling(db, day, row)]
             run = db.execute("""SELECT result_json FROM sleep_review_runs WHERE day>=? AND finished_at IS NOT NULL
                  AND json_type(result_json,'$.direction_diagnostics.items')='array' ORDER BY day DESC LIMIT 1""", (since,)).fetchone()
-            items = (json.loads(run[0]).get("direction_diagnostics", {}).get("items") or []) if run else []
-            gaps = [
-                {key: item.get(key) for key in ("direction_id", "domain", "query", "query_version", "suggestion", "feedback_ids", "samples")}
-                for item in items if item.get("status") == "shortfall" and
-                approved_search_scope(db, item["direction_id"], item.get("query_version", ""))
-                and set(item.get("feedback_ids", [])) <= UsageStore.valid_public_feedback_ids(db, set(item.get("feedback_ids", [])))
-            ]
+            diagnostics = json.loads(run[0]).get("direction_diagnostics", {}) if run else {}
+            items = diagnostics.get("items") or []
+            # 领域名属私有配置：只外发用户逐领域明确授权（sleep.domain_search）的缺口，不由 auto_search 推定
+            granted = self._sleep_flags(db).get("domain_search")
+            authorized = {d.strip().casefold() for d in (granted if isinstance(granted, list) else []) if isinstance(d, str) and d.strip()}
+            gaps = []
+            for item in items:
+                if item.get("direction_id"):
+                    if (
+                        item.get("status") == "shortfall"
+                        and approved_search_scope(db, item["direction_id"], item.get("query_version", ""))
+                        and set(item.get("feedback_ids", [])) <= UsageStore.valid_public_feedback_ids(db, set(item.get("feedback_ids", [])))
+                    ):
+                        gaps.append({key: item.get(key) for key in ("direction_id", "domain", "query", "query_version", "suggestion", "feedback_ids", "samples")})
+                elif item.get("domain") and item["domain"].strip().casefold() in authorized and item.get("classification") in ("supply_shortfall", "low_positive_yield"):
+                    gap = {
+                        "direction_id": "",
+                        "domain": item["domain"],
+                        "query": item.get("query") or "",
+                        "query_version": domain_gap_version(diagnostics.get("profile_revision") or "", item["domain"], item["classification"]),
+                        "suggestion": item.get("suggestion") or "",
+                        "feedback_ids": [],
+                        "samples": item.get("samples") or [],
+                        "classification": item["classification"],
+                    }
+                    if approved_recommendation_scope(db, gap):
+                        gaps.append(gap)
         return [*gaps[:4], *plan_focus[:4]]
 
     def set_action(self, action_id: str, decision: str) -> dict[str, Any]:
@@ -2116,6 +2289,8 @@ class SleepReview:
                                "trial": json.loads(trial[0]) if trial else None})
         result = json.loads(run["result_json"])
         for direction in (result.get("direction_diagnostics") or {}).get("items", []):
+            direction.setdefault("windows", [])
+            direction.setdefault("samples", [])
             item = next((row for row in searches if row["id"] == direction.get("action_id")), None)
             if item:
                 direction["action_status"] = item["status"]

@@ -78,29 +78,42 @@ export function modelConnection(
   baseUrl: string,
   key: string,
   userAgent = "",
+  copyKeyFrom?: { uid: string; api_key_masked?: string },
 ) {
   const base = baseUrl.trim().replace(/\/+$/, "");
   const url = base.toLowerCase();
   const detected: Protocol = /\/anthropic|api\.anthropic\.com|api\.kimi\.com\/coding/.test(url)
     ? "anthropic"
     : /11434|ollama/.test(url) ? "ollama" : "openai";
+  const parsed = parseApiKey(key);
+  const reuse = !parsed.api_key && !parsed.api_key_env && copyKeyFrom?.uid ? copyKeyFrom : undefined;
   return {
     provider: provider.trim() || "custom",
     protocol: protocol || detected,
     base_url: base,
     user_agent: userAgent.trim() || undefined,
-    ...parseApiKey(key),
+    ...parsed,
+    copy_key_from_uid: reuse?.uid,
+    source_api_key_masked: reuse?.api_key_masked,
   };
 }
 
 type ModelConnection = ReturnType<typeof modelConnection>;
 
 function sameCredential(entry: ModelPoolEntry, connection: ModelConnection) {
+  if (connection.copy_key_from_uid) {
+    if (entry.api_key_env || entry.new_api_key) return false;
+    return (
+      entry.uid === connection.copy_key_from_uid ||
+      entry.copy_key_from_uid === connection.copy_key_from_uid ||
+      Boolean(connection.source_api_key_masked && entry.api_key_masked === connection.source_api_key_masked)
+    );
+  }
   return (
     entry.api_key_env === connection.api_key_env &&
     (connection.api_key
       ? entry.new_api_key === connection.api_key
-      : !entry.new_api_key && (Boolean(connection.api_key_env) || !entry.api_key_masked))
+      : !entry.new_api_key && !entry.copy_key_from_uid && (Boolean(connection.api_key_env) || !entry.api_key_masked))
   );
 }
 
@@ -134,7 +147,7 @@ export function importPoolModels(
 ) {
   const next = [...models];
   const cleanIds = ids.map((id) => id.trim()).filter(Boolean);
-  const { api_key, ...config } = connection;
+  const { api_key, copy_key_from_uid, source_api_key_masked, ...config } = connection;
   let firstUid = "";
   let added = 0;
   for (const model_id of cleanIds) {
@@ -151,7 +164,9 @@ export function importPoolModels(
       label: nextUniqueAlias(next, model_id),
       model_id,
       new_api_key: api_key || undefined,
-      api_key_configured: Boolean(config.api_key_env || api_key || config.protocol === "ollama"),
+      copy_key_from_uid: copy_key_from_uid || undefined,
+      api_key_masked: copy_key_from_uid ? source_api_key_masked : undefined,
+      api_key_configured: Boolean(config.api_key_env || api_key || copy_key_from_uid || config.protocol === "ollama"),
       is_private_boundary: /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/]|$)/i.test(config.base_url),
       max_output_tokens: 32768,
       timeout_seconds: 300,

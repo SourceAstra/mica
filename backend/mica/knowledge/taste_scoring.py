@@ -214,19 +214,31 @@ def _bayesian_score(pos: float, neg: float) -> float:
 _UTILITY_SCORE = {"high_value": 1.0, "useful": 0.55, "too_shallow": -0.35, "irrelevant": -1.0}
 
 
+def rule_branch_matches(required: str, actual: str | None, *, strict: bool) -> bool:
+    """None 表示尚未判定，调用方须用条件提示承载规则。"""
+    return actual is None or required == actual or (not strict and not required)
+
+
 def _matching_sleep_matches(item: dict[str, Any], lookup: dict[str, Any], *, shadow: bool = False) -> list[tuple[str, str]]:
-    domain, direction = item.get("domain"), (item.get("confirmed_direction_id") or item.get("evidence_direction_id"))
-    if (not direction or item.get("evidence_level") != "primary" or item.get("known_penalty")
+    domain, direction = item.get("domain"), (item.get("confirmed_direction_id") or item.get("evidence_direction_id") or "")
+    if (not domain or item.get("evidence_level") != "primary" or item.get("known_penalty")
             or item.get("excl_hits") or item.get("evidence_preference_blocked")):
         return []
     branch = str(item.get("topic_branch") or "")
     quotes = item.get("grounded_quotes") or ()
     verified_claims = item.get("verified_claims") or ()
     bucket = "shadow_sleep_criteria" if shadow else "sleep_criteria"
-    criteria = lookup.get(bucket, {}).get((domain, direction), ())
+    criteria_map = lookup.get(bucket, {})
+    criteria: list[tuple[bool, str, str, tuple[str, ...], str]] = []
+    if direction:
+        criteria.extend((False, rb, name, conds, rid) for rb, name, conds, rid in criteria_map.get((domain, direction), ()))
+    # 无方向规则按 (domain, "") 索引，严格精确匹配 topic_branch（空分支只配空分支，绝不暗扩整域）
+    criteria.extend((True, rb, name, conds, rid) for rb, name, conds, rid in criteria_map.get((domain, ""), ()))
+    if not criteria:
+        return []
     matches: list[tuple[str, str]] = []
-    for required_branch, name, conditions, rule_id in criteria:
-        if required_branch and required_branch != branch:
+    for strict_branch, required_branch, name, conditions, rule_id in criteria:
+        if not rule_branch_matches(required_branch, branch, strict=strict_branch):
             continue
         hit_quote = ""
         if name == "quantitative_comparison" and verified_claims:
@@ -271,9 +283,9 @@ def prepare_taste_lookup(taste_state: dict[str, Any]) -> dict[str, Any]:
     shadow_criteria: dict[tuple[str, str], list[tuple[str, str, tuple[str, ...], str]]] = defaultdict(list)
     today = utc_now().date().isoformat()
     for rule in (taste_state.get("editorial_rules") or []):
-        direction, name = rule.get("direction_id"), rule.get("criterion")
+        direction, name = str(rule.get("direction_id") or ""), rule.get("criterion")
         replay_status = (rule.get("replay") or {}).get("status", "pending")
-        if (direction and rule.get("origin") == "sleep" and rule.get("polarity") == "prefer"
+        if (rule.get("domain") and rule.get("origin") == "sleep" and rule.get("polarity") == "prefer"
                 and name in SCREENING_CRITERIA and replay_status != "rejected"
                 and rule.get("expires_on", today) >= today
                 and len(set(rule.get("feedback_ids") or ())) >= 2):

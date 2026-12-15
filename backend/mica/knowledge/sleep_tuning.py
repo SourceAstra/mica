@@ -9,8 +9,9 @@ import logging
 import re
 import threading
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 from mica.config import runtime_config
 from mica.knowledge.adapters import get_adapter_cap
@@ -62,22 +63,23 @@ _STOP_NOISE = frozenset({
 })
 
 _STAGE1_SYSTEM = (
-    "你是情报去噪专家。为每个画像领域提炼可直接前移到 L1 0-Token 拦截的精准排除词（exclude_keywords）。\n"
+    "你是情报去噪专家。为每个匿名分组（domain 字段为匿名标识如 d1）提炼可直接前移到 L1 0-Token 拦截的精准排除词（exclude_keywords）。\n"
     "硬规则：\n"
-    "1. 绝不排除 positive_samples（爱看）或 protected_terms 中的主题词；\n"
+    "1. 绝不排除 positive_samples（爱看）中的主题词；\n"
     "2. 对 too_shallow_samples（太浅）只可提炼浅层体裁词（如“一文看懂”“入门指南”），严禁排除主题词；\n"
     "3. 禁止重复 current_exclude_keywords 或 cooldown_terms；中文>=2字、英文>=3字符；\n"
     "4. 宁缺毋滥，无把握时返回空数组 []。\n"
-    '严格只输出 JSON：{"add_exclude":[{"domain":"...","term":"...","reason":"...","evidence_ids":["..."]}]}'
+    '严格只输出 JSON：{"add_exclude":[{"domain":"输入中的匿名标识(如d1)","term":"...","reason":"...","evidence_ids":["..."]}]}'
 )
 
 _STAGE2_SYSTEM = (
     "你是学术与公开情报检索优化专家。针对给定存在噪音或内容太浅的检索源，整句重写更精准的采集 Query。\n"
     "硬规则：\n"
-    "1. 严格遵守 adapter_syntax_hint（纯英文学术源严禁中文，Tavily 最多 3 个 -term 且 <=4 组布尔子句）；\n"
+    "1. 严格遵守 adapter_syntax_hint（纯英文学术源严禁中文；Tavily 语义检索用正向聚焦短语收窄，禁止添加 -term 排除项）；\n"
     "2. 必须保留核心主题锚点，不能改跑偏，且不能与 sibling_source_queries 高度撞车；\n"
     "3. planned_domain_excludes 已由领域层兜底，不要重复塞进 Query；\n"
-    "4. 仅输出确有必要改写的源，严禁编造 URL。\n"
+    "4. 如提供 positive_expansion_terms（近期多篇高价值文章共现词），可在保持核心锚点与语法上限的前提下适度融入以扩展高质量召回；\n"
+    "5. 仅输出确有必要改写的源，严禁编造 URL。\n"
     '严格只输出 JSON：{"query_rewrites":[{"source_id":"...","diagnosis":"overbroad|too_shallow","new_query":"...","reason":"..."}]}'
 )
 
@@ -85,6 +87,10 @@ _estimate_tokens = estimate_text_tokens
 
 
 class _NightlyBudgetExceeded(WorkspaceError):
+    pass
+
+
+class _ReviewSuperseded(WorkspaceError):
     pass
 
 
@@ -171,8 +177,8 @@ class SleepTuningService:
         direction_query_updater: Callable[..., str | None] | None = None,
         protected_terms_provider: Callable[[], set[str]] | None = None,
         on_applied: Callable[[], None] | None = None,
-        nightly_max_requests: int = 12,
-        nightly_max_tokens: int = 32000,
+        nightly_max_requests: int | None = None,
+        nightly_max_tokens: int | None = None,
     ):
         self.workspace = workspace
         self.settings = settings
@@ -182,10 +188,30 @@ class SleepTuningService:
         self.direction_query_updater = direction_query_updater
         self.protected_terms_provider = protected_terms_provider
         self.on_applied = on_applied
-        self.nightly_max_requests = max(1, int(nightly_max_requests))
-        self.nightly_max_tokens = max(512, int(nightly_max_tokens))
+        self._nightly_max_requests_override = max(1, int(nightly_max_requests)) if nightly_max_requests is not None else None
+        self._nightly_max_tokens_override = max(512, int(nightly_max_tokens)) if nightly_max_tokens is not None else None
         self._refresh_lock = threading.Lock()
         self._refresh_gen = 0
+
+    @property
+    def nightly_max_requests(self) -> int:
+        if self._nightly_max_requests_override is not None:
+            return self._nightly_max_requests_override
+        return max(1, int(runtime_config.get("sleep", "tuning_max_calls_per_night")))
+
+    @nightly_max_requests.setter
+    def nightly_max_requests(self, value: int) -> None:
+        self._nightly_max_requests_override = max(1, int(value))
+
+    @property
+    def nightly_max_tokens(self) -> int:
+        if self._nightly_max_tokens_override is not None:
+            return self._nightly_max_tokens_override
+        return max(512, int(runtime_config.get("sleep", "tuning_max_tokens_per_night")))
+
+    @nightly_max_tokens.setter
+    def nightly_max_tokens(self, value: int) -> None:
+        self._nightly_max_tokens_override = max(512, int(value))
 
     def open(self) -> None:
         with self.workspace.connection(write=True) as db:
@@ -212,9 +238,64 @@ class SleepTuningService:
             db.execute(
                 """CREATE TABLE IF NOT EXISTS sleep_tuning_budget (
                     day TEXT PRIMARY KEY, requests_used INTEGER NOT NULL DEFAULT 0,
-                    tokens_used INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
+                    tokens_used INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+                    tokens_unknown INTEGER NOT NULL DEFAULT 0,
+                    provider_rejects INTEGER NOT NULL DEFAULT 0
                 )"""
             )
+            bcols = {r[1] for r in db.execute("PRAGMA table_info(sleep_tuning_budget)")}
+            if "tokens_unknown" not in bcols:
+                db.execute("ALTER TABLE sleep_tuning_budget ADD COLUMN tokens_unknown INTEGER NOT NULL DEFAULT 0")
+            if "provider_rejects" not in bcols:
+                db.execute("ALTER TABLE sleep_tuning_budget ADD COLUMN provider_rejects INTEGER NOT NULL DEFAULT 0")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS sleep_tuning_runs (
+                    schedule_key TEXT PRIMARY KEY,
+                    sleep_day TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    lease_token TEXT,
+                    lease_until TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_retry_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    finished_at TEXT
+                )"""
+            )
+            rcols = {r[1] for r in db.execute("PRAGMA table_info(sleep_tuning_runs)")}
+            if "attempts" not in rcols:
+                db.execute("ALTER TABLE sleep_tuning_runs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+            if "next_retry_at" not in rcols:
+                db.execute("ALTER TABLE sleep_tuning_runs ADD COLUMN next_retry_at TEXT")
+            self._migrate_budget_clock(db)
+
+    @staticmethod
+    def _sleep_slot(db: Any) -> datetime:
+        config = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
+        policy = json.loads(config[0]) if config else {}
+        local = datetime.fromisoformat(_now()).astimezone(ZoneInfo(policy.get("timezone") or "Asia/Shanghai"))
+        hour, minute = map(int, (policy.get("sleep", {}).get("time") or "00:30").split(":"))
+        slot = local.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
+        return slot - timedelta(days=int(slot.astimezone(timezone.utc) > local.astimezone(timezone.utc)))
+
+    @staticmethod
+    def _migrate_budget_clock(db: Any) -> None:
+        key = "sleep_tuning_budget_clock"
+        row = db.execute("SELECT value FROM workspace_settings WHERE key=?", (key,)).fetchone()
+        if row:
+            if json.loads(row[0]).get("version") != 1:
+                raise WorkspaceError("睡梦调优预算版本不受支持", 409)
+            return
+        now = _now()
+        since = (datetime.fromisoformat(now) - timedelta(days=1)).isoformat(timespec="microseconds")
+        recent = db.execute("SELECT 1 FROM sleep_tuning_budget WHERE requests_used>0 AND updated_at>=? LIMIT 1", (since,)).fetchone()
+        deferred_until = ""
+        if recent:
+            resume = SleepTuningService._sleep_slot(db) + timedelta(days=1)
+            deferred_until = resume.astimezone(timezone.utc).isoformat(timespec="microseconds")
+        # 旧账只归档一次；无法归属的切换夜暂停新调用，不复制用量也不扣第二遍。
+        db.execute("UPDATE sleep_tuning_budget SET day='legacy:'||day WHERE day NOT LIKE 'legacy:%'")
+        db.execute("INSERT INTO workspace_settings VALUES(?,?,?,?)",
+                   (key, _json({"version": 1, "deferred_until": deferred_until}), _id(), now))
 
     def _sleep_cfg(self, db: Any) -> dict[str, Any]:
         row = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
@@ -310,7 +391,85 @@ class SleepTuningService:
             protected.update(t for item in (taste.get(key) or []) if (t := str(item or "").strip().casefold()))
         protected.update(d.casefold() for d in domains)
         protected.update(v.casefold() for vals in dir_anchors.values() for v in vals if len(v) <= 32)
+        # 补齐零配置主模型保护：专题分支（domain_branches）与问题追踪（knowledge_questions）核心词
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='domain_branches'").fetchone():
+            bcols = {r[1] for r in db.execute("PRAGMA table_info(domain_branches)")}
+            sel = "SELECT name, keywords FROM domain_branches" if "keywords" in bcols else "SELECT name, '[]' AS keywords FROM domain_branches"
+            for brow in db.execute(sel):
+                bname = str(brow["name"] or "").strip()
+                if bname and len(bname) <= 32:
+                    protected.add(bname.casefold())
+                raw_kws = brow["keywords"]
+                try:
+                    kw_list = json.loads(raw_kws) if isinstance(raw_kws, str) and raw_kws.startswith("[") else []
+                except ValueError:
+                    kw_list = []
+                for kw in kw_list:
+                    ks = str(kw or "").strip()
+                    if ks and len(ks) <= 32:
+                        protected.add(ks.casefold())
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_questions'").fetchone():
+            for qrow in db.execute("SELECT metadata FROM knowledge_questions"):
+                try:
+                    qmeta = json.loads(qrow["metadata"] or "{}")
+                except ValueError:
+                    continue
+                if qmeta.get("status") in ("archived", "closed"):
+                    continue
+                qtext = f"{qmeta.get('text') or ''} {qmeta.get('keyword') or ''} {qmeta.get('public_query') or ''}".casefold()
+                for tok in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9._-]{2,24}|[一-鿿]{2,8}", qtext):
+                    protected.add(tok)
         return domains, dir_anchors, directions_by_dk, protected
+
+    @staticmethod
+    def _load_expansion_terms(db: Any) -> dict[str, list[dict[str, Any]]]:
+        """读取近 7 天睡梦巩固产出的正向共现新词，供阶段 2 检索源改词择优吸纳（并行观察期，不提前下线旧补搜）。"""
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sleep_review_runs'").fetchone():
+            return {}
+        now = _now()
+        since = (datetime.fromisoformat(now) - timedelta(days=7)).isoformat(timespec="microseconds")
+        terms: dict[str, list[dict[str, Any]]] = {}
+        for row in db.execute(
+            "SELECT finished_at,result_json FROM sleep_review_runs WHERE finished_at>=? AND finished_at<=? ORDER BY finished_at DESC", (since, now),
+        ):
+            try:
+                data = json.loads(row["result_json"] or "{}")
+            except ValueError:
+                continue
+            for item in (data.get("expansion_terms") or []):
+                if not isinstance(item, dict):
+                    continue
+                item = {**item, "expires_at": (datetime.fromisoformat(row["finished_at"]) + timedelta(days=7)).isoformat(timespec="microseconds")}
+                for fid in item.get("feedback_ids") or []:
+                    if isinstance(fid, str):
+                        terms.setdefault(fid, []).append(item)
+        valid = UsageStore.valid_public_feedback_ids(db, set(terms))
+        samples = []
+        for row in db.execute("""SELECT f.*, c.title AS source_title, c.excerpt AS source_excerpt FROM feedback_records f
+            LEFT JOIN feed_candidates c ON c.id=json_extract(f.evidence_json,'$.candidate_id')
+                AND c.material_revision=json_extract(f.evidence_json,'$.material_revision')
+            WHERE f.id IN (SELECT value FROM json_each(?))""", (_json(sorted(valid)),)):
+            ev = json.loads(row["evidence_json"] or "{}")
+            if row["actor"] != "user" or canonical_verdict(row["verdict"], row["reason"]) != "high_value" or ev.get("material_revision") is None:
+                continue
+            excerpt = ev.get("excerpt") if ev.get("excerpt_from_source") is True else row["source_excerpt"]
+            scope = (ev.get("domain") or "", ev.get("direction_id") or "", ev.get("topic_branch") or "")
+            public_terms = [item["term"] for item in terms[row["id"]] if item.get("term") and
+                            (item.get("domain") or "", item.get("direction_id") or "", item.get("topic_branch") or "") == scope]
+            samples.append({"id": row["id"], "actor": row["actor"], "vote": "high_value", "article_key": row["article_key"],
+                            "title": ev.get("title") or "", "url": ev.get("url") or "", "source_excerpt": excerpt or "",
+                            "source_title": row["source_title"] or "",
+                            "material_revision": ev["material_revision"],
+                            "domain": scope[0], "direction_id": scope[1], "topic_branch": scope[2], "public_terms": public_terms})
+        out: dict[str, list[dict[str, Any]]] = {}
+        for item in SleepReview._extract_positive_expansion_terms(samples):
+            scope = (item["domain"], item["direction_id"], item["topic_branch"])
+            item["expires_at"] = min(max(raw["expires_at"] for raw in terms[fid]
+                                        if str(raw.get("term") or "").strip().casefold() == item["term"] and
+                                        (raw.get("domain") or "", raw.get("direction_id") or "", raw.get("topic_branch") or "") == scope)
+                                     for fid in item["feedback_ids"])
+            out.setdefault(domain_key(item["domain"]), []).append(item)
+        return out
 
     def _active_cooldowns(self, db: Any, now_iso: str) -> set[str]:
         rows = db.execute(
@@ -562,8 +721,10 @@ class SleepTuningService:
 
             sample = {
                 "id": str(sig.get("feedback_id") or target_id or akey),
+                "feedback_id": str(sig.get("feedback_id") or ""),
                 "article_key": akey, "work_key": work_key, "domain": dom, "domain_key": dk,
                 "source_id": sid, "verdict": verdict, "in_window": in_window,
+                "direction_id": str(ev.get("direction_id") or ""), "topic_branch": str(ev.get("topic_branch") or ""),
                 "title": title, "excerpt": excerpt, "visibility": "public_source", "at": at_val,
             }
             if in_window:
@@ -614,6 +775,7 @@ class SleepTuningService:
                 f"{cid}\x1f{c['source_id']}\x1f{c['domain_key']}\x1f{c['title']}\x1f{c['excerpt']}\x1f"
                 f"{c['url']}\x1f{c['work_key']}\x1f{c['seen_at']}\x1f{c['decision']}\x1f{c['reason']}\x1e".encode("utf-8")
             )
+        expansion_terms = self._load_expansion_terms(db)
         fp_src = {
             "window_days": window_days, "policy_rev": policy_record.get("revision_id") or "",
             "profile_rev": active.get("revision_id", ""),
@@ -622,11 +784,13 @@ class SleepTuningService:
             "source_stats": screen["source_stats"],
             "source_revs": sorted(f"{s['id']}:{s['revision_id']}:{s['status']}" for s in sources_by_id.values()),
             "protected": sorted(protected), "cooldowns": sorted(cooldowns),
+            "expansion_terms": expansion_terms,
         }
         return {
             "now": now_iso, "window_days": window_days, "policy_record": policy_record,
             "profile_revision": active.get("revision_id", ""),
             "profile_domains": profile_domains, "domain_names_by_key": domain_names_by_key,
+            "expansion_terms_by_dk": expansion_terms,
             "dir_anchors": dir_anchors, "directions_by_dk": directions_by_dk,
             "cooldowns": cooldowns, "protected": protected,
             "sources_by_id": sources_by_id, "source_stats": screen["source_stats"],
@@ -796,23 +960,31 @@ class SleepTuningService:
         display_case: dict[str, str] = {}
         evidence_map: dict[str, list[str]] = {}
         for item in neg_pool:
+            seen_in_doc: set[str] = set()
             for p in _extract_candidate_phrases(item["title"]):
                 low = p.casefold()
-                counts[low] += 1
                 if p != low or low not in display_case:
                     display_case[low] = p
+                if low in seen_in_doc:
+                    continue
+                seen_in_doc.add(low)
+                counts[low] += 1
                 evidence_map.setdefault(low, []).append(item["id"])
 
+        irr_docs = snap["irr_by_domain"].get(dk, [])
         suggestions: list[dict[str, Any]] = []
         for low, cnt in counts.most_common(25):
-            if cnt < 2:
+            if cnt < 3:
                 continue
             term = display_case[low]
             if not self._can_suggest_exclude(snap, domain_name, dk, term, existing):
                 continue
+            human_irr_hits = len(self._replay_exclude_term(term, irr_docs))
+            if human_irr_hits < 3:
+                continue
             suggestions.append({
                 "term": term,
-                "reason": f"近 {snap['window_days']} 天在 {cnt} 篇负评/筛除噪音标题中反复出现，且对本领域正向文章 0 误杀",
+                "reason": f"近 {snap['window_days']} 天命中 {human_irr_hits} 篇人工「没用」样本（共 {cnt} 篇负评/筛除标题），且对本领域正向文章 0 误杀",
                 "evidence_ids": evidence_map[low][:5], "blocked_est": cnt, "origin": "local",
             })
             if len(suggestions) >= 6:
@@ -922,7 +1094,7 @@ class SleepTuningService:
         u = {k: (list(v) if isinstance(v, list) else v) for k, v in unit.items()}
         trim_keys = [
             "too_shallow_samples", "irrelevant_samples", "neg_samples", "pos_samples",
-            "positive_samples", "local_noise_hints", "current_exclude_keywords", "cooldown_terms", "protected_terms",
+            "positive_samples", "local_noise_hints", "positive_expansion_terms", "current_exclude_keywords", "cooldown_terms", "protected_terms",
         ]
         while _estimate_tokens(_json(u)) > max_unit_tokens:
             cands = [k for k in trim_keys if isinstance(u.get(k), list) and u[k]] or [k for k, v in u.items() if isinstance(v, list) and v]
@@ -933,33 +1105,60 @@ class SleepTuningService:
         return u
 
     @staticmethod
-    def _parse_json_reply(text: str) -> dict[str, Any]:
+    def _parse_json_reply(text: str, *, required_keys: tuple[str, ...] | None = None) -> dict[str, Any]:
         try:
             data = parse_json_block(text)
         except ValueError as exc:
             raise WorkspaceError("睡梦调优模型返回的 JSON 无效", 502) from exc
         if not isinstance(data, dict):
             raise WorkspaceError("睡梦调优模型返回必须为 JSON 对象", 502)
+        if required_keys and not any(isinstance(data.get(k), list) for k in required_keys):
+            raise WorkspaceError(f"睡梦调优模型返回缺少合法的 {'/'.join(required_keys)} 列表字段", 502)
         return data
 
-    def _read_nightly_budget(self, db: Any, day: str) -> dict[str, int]:
-        row = db.execute("SELECT requests_used, tokens_used FROM sleep_tuning_budget WHERE day=?", (day,)).fetchone()
+    def _read_nightly_budget(self, db: Any, day: str) -> dict[str, Any]:
+        row = db.execute(
+            "SELECT requests_used, tokens_used, tokens_unknown, provider_rejects FROM sleep_tuning_budget WHERE day=?",
+            (day,),
+        ).fetchone()
+        clock = db.execute("SELECT value FROM workspace_settings WHERE key='sleep_tuning_budget_clock'").fetchone()
         return {
             "requests_used": int(row["requests_used"]) if row else 0,
             "tokens_used": int(row["tokens_used"]) if row else 0,
+            "tokens_unknown": int(row["tokens_unknown"]) if row else 0,
+            "provider_rejects": int(row["provider_rejects"]) if row else 0,
             "max_requests": self.nightly_max_requests, "max_tokens": self.nightly_max_tokens,
+            "deferred_until": json.loads(clock[0]).get("deferred_until", "") if clock else "",
         }
 
     def _settle_nightly_budget(self, day: str, token_delta: int) -> None:
         if token_delta:
             with self.workspace.connection(write=True) as db:
-                db.execute("UPDATE sleep_tuning_budget SET tokens_used=tokens_used+?, updated_at=? WHERE day=?",
-                           (token_delta, _now(), day))
+                db.execute(
+                    "UPDATE sleep_tuning_budget SET tokens_used=MAX(0, tokens_used+?), updated_at=? WHERE day=?",
+                    (token_delta, _now(), day),
+                )
+
+    def _record_provider_reject(self, day: str) -> None:
+        with self.workspace.connection(write=True) as db:
+            db.execute(
+                "UPDATE sleep_tuning_budget SET provider_rejects=provider_rejects+1, updated_at=? WHERE day=?",
+                (_now(), day),
+            )
+
+    def _record_unknown_usage(self, day: str, reserved_tokens: int) -> None:
+        with self.workspace.connection(write=True) as db:
+            db.execute(
+                "UPDATE sleep_tuning_budget SET tokens_unknown=tokens_unknown+?, updated_at=? WHERE day=?",
+                (max(0, int(reserved_tokens)), _now(), day),
+            )
 
     def _reserve_nightly_budget(self, db: Any, day: str, tokens: int) -> None:
         if not self._is_tuning_enabled(db) or not self._is_sleep_model_allowed(db):
             raise WorkspaceError("睡梦调优模型授权已关闭，已中止外发", 403)
         cur = self._read_nightly_budget(db, day)
+        if cur["deferred_until"] > _now():
+            raise _NightlyBudgetExceeded("旧 UTC 预算已归档，升级当夜暂停新增模型调用", 429)
         if cur["requests_used"] >= cur["max_requests"] or cur["tokens_used"] + tokens > cur["max_tokens"]:
             raise _NightlyBudgetExceeded("睡梦调优每晚模型预算不足", 429)
         db.execute(
@@ -983,6 +1182,9 @@ class SleepTuningService:
         est_out_per_unit: int,
         stage_label: str,
         budget_state: dict[str, Any] | None = None,
+        budget_day: str | None = None,
+        required_keys: tuple[str, ...] | None = None,
+        before_send: Callable[[Any], None] | None = None,
     ) -> tuple[list[tuple[list[dict[str, Any]], dict[str, Any]]], list[list[dict[str, Any]]]]:
         fixed_tokens = _estimate_tokens(system) + 88
 
@@ -1002,17 +1204,21 @@ class SleepTuningService:
 
         results: list[tuple[list[dict[str, Any]], dict[str, Any]]] = []
         failed: list[list[dict[str, Any]]] = []
-        day = _now()[:10]
+        with self.workspace.connection() as db:
+            day = budget_day or self._sleep_slot(db).date().isoformat()
         attempt_budget = ReviewAttemptBudget(
             reserve=lambda db, tokens: self._reserve_nightly_budget(db, day, tokens),
             settle=lambda delta: self._settle_nightly_budget(day, delta),
+            on_provider_reject=lambda: self._record_provider_reject(day),
+            on_unknown_usage=lambda reserved: self._record_unknown_usage(day, reserved),
         )
+        validate = lambda text: self._parse_json_reply(text, required_keys=required_keys)
         exhausted = False
         work = pack(units, max_input_tokens)
         while work:
             with self.workspace.connection() as db:
                 cur_b = self._read_nightly_budget(db, day)
-            if cur_b["requests_used"] >= cur_b["max_requests"] or cur_b["tokens_used"] >= cur_b["max_tokens"]:
+            if cur_b["deferred_until"] > _now() or cur_b["requests_used"] >= cur_b["max_requests"] or cur_b["tokens_used"] >= cur_b["max_tokens"]:
                 exhausted = True
                 failed.extend(work)
                 break
@@ -1033,12 +1239,15 @@ class SleepTuningService:
                 resp = self.settings.invoke_bounded_review(
                     system=system, messages=[{"role": "user", "content": _json({payload_key: batch})}],
                     max_input_tokens=max_input_tokens, max_output_tokens=max_output_tokens,
-                    validate_reply=self._parse_json_reply, attempt_budget=attempt_budget,
+                    validate_reply=validate, attempt_budget=attempt_budget,
                     prepare_messages=repack,
+                    before_send=before_send,
                 )
-                parsed = resp["validated"] if "validated" in resp else self._parse_json_reply(resp["reply"])
+                parsed = resp["validated"] if "validated" in resp else validate(resp["reply"])
                 results.append((resp.pop("batch_context", None) or batch, parsed))
                 work.extend(spilled)
+            except _ReviewSuperseded:
+                raise
             except _NightlyBudgetExceeded:
                 exhausted = True
                 failed.append(batch)
@@ -1064,11 +1273,14 @@ class SleepTuningService:
         skip_domains: set[str] | None = None,
         budget_state: dict[str, Any] | None = None,
         rejected_items: list[dict[str, Any]] | None = None,
+        budget_day: str | None = None,
+        before_send: Callable[[Any], None] | None = None,
     ) -> tuple[dict[str, list[dict[str, Any]]], set[str], set[str]]:
         if snap["gold_total"] < 3 and snap["silver_total"] < 10:
             return local_excludes_by_dk, set(), set()
 
         units: list[dict[str, Any]] = []
+        anon_to_dom: dict[str, str] = {}
         for dom in (snap["profile_domains"] or list(snap["domain_names_by_key"].values())):
             dk = domain_key(dom)
             if skip_domains and dk in skip_domains:
@@ -1080,8 +1292,10 @@ class SleepTuningService:
             if not irr and not silver and not shallow:
                 continue
             eff = policy_for(snap["policy_record"], dom)
+            anon_id = f"d{len(units) + 1}"
+            anon_to_dom[anon_id] = dom
             units.append({
-                "domain": dom,
+                "domain": anon_id,
                 "current_exclude_keywords": [
                     {"term": w, "blocked": len(snap["l1_blocked_by_term"].get((dk, str(w).strip().casefold()), []))}
                     for w in (eff.get("exclude_keywords") or []) if str(w).strip()
@@ -1090,7 +1304,6 @@ class SleepTuningService:
                 "irrelevant_samples": [{"id": s["id"], "title": s["title"]} for s in (irr[:12] + silver[:12])],
                 "too_shallow_samples": [{"id": s["id"], "title": s["title"]} for s in shallow[:8]],
                 "local_noise_hints": [x["term"] for x in local_excludes_by_dk.get(dk, [])[:8]],
-                "protected_terms": sorted(snap["protected"])[:25],
                 "cooldown_terms": sorted(
                     k.split(":", 3)[-1] for k in snap["cooldowns"]
                     if k.startswith(f"tune:exclude:{dk}:") or k.startswith("tune:exclude:*:")
@@ -1102,17 +1315,18 @@ class SleepTuningService:
         succeeded, failed_batches = self._invoke_tuning_batches(
             units, system=_STAGE1_SYSTEM, payload_key="domains",
             max_input_tokens=max_input_tokens, max_output_tokens=max_output_tokens, est_out_per_unit=280,
-            stage_label="阶段 1", budget_state=budget_state,
+            stage_label="阶段 1", budget_state=budget_state, budget_day=budget_day, required_keys=("add_exclude", "domains"), before_send=before_send,
         )
         merged: dict[str, list[dict[str, Any]]] = {dk: list(v) for dk, v in local_excludes_by_dk.items()}
         done_dks: set[str] = set(skip_domains or ())
-        failed_dks: set[str] = {domain_key(u["domain"]) for b in failed_batches for u in b}
+        failed_dks: set[str] = {domain_key(anon_to_dom[u["domain"]]) for b in failed_batches for u in b}
 
         for batch, parsed in succeeded:
-            done_dks.update(domain_key(u["domain"]) for u in batch)
-            valid_domains = {domain_key(u["domain"]): u["domain"] for u in batch}
+            done_dks.update(domain_key(anon_to_dom[u["domain"]]) for u in batch)
+            batch_anon_to_dom = {u["domain"]: anon_to_dom[u["domain"]] for u in batch}
+            valid_domains = {domain_key(dom): dom for dom in batch_anon_to_dom.values()}
             valid_ev_ids = {
-                domain_key(u["domain"]): {*(x["id"] for x in u["irrelevant_samples"]), *(x["id"] for x in u["too_shallow_samples"])}
+                domain_key(anon_to_dom[u["domain"]]): {*(x["id"] for x in u["irrelevant_samples"]), *(x["id"] for x in u["too_shallow_samples"])}
                 for u in batch
             }
             model_by_dk: dict[str, list[dict[str, Any]]] = {}
@@ -1120,11 +1334,11 @@ class SleepTuningService:
                 if not isinstance(item, dict):
                     continue
                 dom_raw, term = str(item.get("domain") or "").strip(), str(item.get("term") or "").strip()
-                dk = domain_key(dom_raw)
-                if dk not in valid_domains:
+                dom = batch_anon_to_dom.get(dom_raw) or valid_domains.get(domain_key(dom_raw))
+                if not dom:
                     _reject_item(rejected_items, "stage1", "add_exclude", dom_raw, term, f"领域「{dom_raw or '(空)'}」不存在或不在本批分析范围内")
                     continue
-                dom = valid_domains[dk]
+                dk = domain_key(dom)
                 existing = {w.strip().casefold() for w in (policy_for(snap["policy_record"], dom).get("exclude_keywords") or [])}
                 if not self._can_suggest_exclude(snap, dom, dk, term, existing):
                     _reject_item(rejected_items, "stage1", "add_exclude", dom, term, f"排除词「{term}」不合规、已存在或命中正向样本")
@@ -1132,6 +1346,10 @@ class SleepTuningService:
                 ev_ids = [str(e) for e in (item.get("evidence_ids") or []) if str(e) in valid_ev_ids.get(dk, set())]
                 if not ev_ids:
                     _reject_item(rejected_items, "stage1", "add_exclude", dom, term, f"排除词「{term}」引用的 evidence_ids 无效或不属于该领域负向样本")
+                    continue
+                human_irr_hits = len(self._replay_exclude_term(term, snap["irr_by_domain"].get(dk, [])))
+                if human_irr_hits < 3:
+                    _reject_item(rejected_items, "stage1", "add_exclude", dom, term, f"排除词「{term}」仅命中 {human_irr_hits} 篇人工「没用」样本（硬排除需 ≥3 篇）")
                     continue
                 neg_pool_dom = snap["irr_by_domain"].get(dk, []) + snap["silver_by_domain"].get(dk, [])
                 real_blocked_est = len(self._replay_exclude_term(term, neg_pool_dom))
@@ -1155,33 +1373,46 @@ class SleepTuningService:
         skip_sources: set[str] | None = None,
         budget_state: dict[str, Any] | None = None,
         rejected_items: list[dict[str, Any]] | None = None,
+        budget_day: str | None = None,
+        before_send: Callable[[Any], None] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], set[str], set[str]]:
         if not problem_sources:
             return {}, set(skip_sources or ()), set()
 
         units: list[dict[str, Any]] = []
         src_lookup: dict[str, dict[str, Any]] = {}
+        dk_to_anon: dict[str, str] = {}
         for item in problem_sources:
             src, sid = item["source"], item["source"]["id"]
             src_lookup[sid] = item
             if skip_sources and sid in skip_sources:
                 continue
             dk = src["domain_key"]
+            anon_dk = dk_to_anon.setdefault(dk, f"d{len(dk_to_anon) + 1}")
             pos = [s for s in snap["pos_by_source"].get(sid, []) if s.get("visibility") == "public_source"]
             neg = [s for s in snap["neg_by_source"].get(sid, []) if s.get("visibility") == "public_source"]
             silver = snap["silver_by_source"].get(sid, [])
+            direction = src.get("profile_direction_id") or src.get("config", {}).get("learning_direction_id") or ""
+            scopes = {(direction, "")}
+            scopes.update((s.get("direction_id") or "", s.get("topic_branch") or "") for s in pos
+                          if not direction or s.get("direction_id") == direction)
             siblings = [
-                {"title": o["title"], "query": o["current_query"]}
+                {"source_id": o["id"], "query": o["current_query"]}
                 for o in snap["sources_by_id"].values()
                 if o["id"] != sid and o["status"] == "active" and o["domain_key"] == dk and o["editable_query"] and o["current_query"]
             ][:8]
             units.append({
-                "source_id": sid, "title": src["title"], "domain": src["domain"], "adapter": src["adapter"],
+                "source_id": sid, "domain": anon_dk, "adapter": src["adapter"],
                 "adapter_syntax_hint": adapter_syntax_hint(src["adapter"]), "diagnosis": item["diagnosis"],
                 "current_query": src["current_query"], "stats": item["stats"],
                 "source_pos_samples": [{"title": s["title"]} for s in pos[:6]],
                 "source_neg_samples": [{"title": s["title"]} for s in (neg[:8] + silver[:8])],
                 "planned_domain_excludes": [x["term"] for x in planned_excludes_by_dk.get(dk, [])[:10]],
+                "positive_expansion_terms": [
+                    {"term": x["term"], "support": int(x.get("articles") or 0)}
+                    for x in (snap.get("expansion_terms_by_dk") or {}).get(dk, [])[:8]
+                    if isinstance(x, dict) and x.get("term") and (x.get("direction_id") or "", x.get("topic_branch") or "") in scopes
+                ],
                 "sibling_source_queries": siblings,
             })
         if not units:
@@ -1190,7 +1421,7 @@ class SleepTuningService:
         succeeded, failed_batches = self._invoke_tuning_batches(
             units, system=_STAGE2_SYSTEM, payload_key="sources",
             max_input_tokens=max_input_tokens, max_output_tokens=max_output_tokens, est_out_per_unit=220,
-            stage_label="阶段 2", budget_state=budget_state,
+            stage_label="阶段 2", budget_state=budget_state, budget_day=budget_day, required_keys=("query_rewrites", "rewrites"), before_send=before_send,
         )
         rewrites: dict[str, dict[str, Any]] = {}
         done_sids: set[str] = set(skip_sources or ())
@@ -1252,7 +1483,7 @@ class SleepTuningService:
                 "add_exclude": proposed,
                 "protection_sample_count": pos_cnt,
                 "verification_status": ver_status,
-                "verification_label": "0 误杀通过" if ver_status == "verified" else "未验证（保护样本不足）",
+                "verification_label": f"已核对历史正评 {pos_cnt} 篇，命中 0 篇" if ver_status == "verified" else f"未验证（正评样本不足：仅 {pos_cnt} 篇，建议谨慎勾选）",
             })
 
         live_rows: list[dict[str, Any]] = []
@@ -1376,7 +1607,55 @@ class SleepTuningService:
         ).fetchone()
         return int(row[0] or 0) if row else 0
 
-    def refresh(self, *, use_model: bool = True, force: bool = False, window_days: int | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _renew_refresh_leases(db: Any, leases: list[tuple[str, str]]) -> None:
+        now = _now()
+        until = (datetime.fromisoformat(now) + timedelta(minutes=20)).isoformat(timespec="microseconds")
+        for key, token in leases:
+            if not db.execute("""UPDATE sleep_tuning_runs SET lease_until=?,updated_at=?
+                WHERE schedule_key=? AND lease_token=? AND status='running' AND lease_until>?""",
+                (until, now, key, token, now)).rowcount:
+                raise _ReviewSuperseded("睡梦调优执行租约已失效，已停止发送和发布", 403)
+
+    def _authorize_refresh(self, db: Any, leases: list[tuple[str, str]], snap: dict[str, Any] | None) -> None:
+        self._renew_refresh_leases(db, leases)
+        if snap is None:
+            return
+        active = ProfileStore._active(db) or {}
+        ids = {s["feedback_id"] for pool in ("pos_by_domain", "irr_by_domain", "shallow_by_domain")
+               for samples in snap[pool].values() for s in samples if s.get("feedback_id")}
+        ids.update(fid for terms in snap["expansion_terms_by_dk"].values() for term in terms for fid in term["feedback_ids"])
+        if (not self._is_sleep_model_allowed(db) or not self._is_tuning_enabled(db)
+                or active.get("revision_id", "") != snap["profile_revision"]
+                or any(term["expires_at"] <= _now() for terms in snap["expansion_terms_by_dk"].values() for term in terms)
+                or UsageStore.valid_public_feedback_ids(db, ids) != ids):
+            raise _ReviewSuperseded("睡梦调优依据或授权已变化，已停止发送和发布", 403)
+
+    def refresh(self, *, use_model: bool = True, force: bool = False, window_days: int | None = None,
+                budget_day: str | None = None, scheduled_lease: tuple[str, str] | None = None) -> dict[str, Any]:
+        token, now = _id(), _now()
+        until = (datetime.fromisoformat(now) + timedelta(minutes=20)).isoformat(timespec="microseconds")
+        leases = [("refresh", token), *([scheduled_lease] if scheduled_lease else [])]
+        with self.workspace.connection(write=True) as db:
+            budget_day = budget_day or self._sleep_slot(db).date().isoformat()
+            row = db.execute("SELECT lease_until FROM sleep_tuning_runs WHERE schedule_key='refresh' AND status='running'").fetchone()
+            if row and (row[0] or "") > now:
+                raise WorkspaceError("睡梦调优正在生成，请稍后重试", 409)
+            db.execute("""INSERT INTO sleep_tuning_runs(schedule_key,sleep_day,status,lease_token,lease_until,updated_at)
+                VALUES('refresh',?,'running',?,?,?) ON CONFLICT(schedule_key) DO UPDATE SET
+                sleep_day=excluded.sleep_day,status='running',lease_token=excluded.lease_token,
+                lease_until=excluded.lease_until,updated_at=excluded.updated_at,finished_at=NULL""",
+                (budget_day, token, until, now))
+            self._renew_refresh_leases(db, leases)
+        try:
+            return self._refresh_owned(use_model=use_model, force=force, window_days=window_days, budget_day=budget_day, leases=leases)
+        finally:
+            with self.workspace.connection(write=True) as db:
+                db.execute("""UPDATE sleep_tuning_runs SET status='finished',lease_until=NULL,finished_at=?,updated_at=?
+                    WHERE schedule_key='refresh' AND lease_token=?""", (_now(), _now(), token))
+
+    def _refresh_owned(self, *, use_model: bool, force: bool, window_days: int | None,
+                       budget_day: str | None, leases: list[tuple[str, str]]) -> dict[str, Any]:
         """异步/手动生成最新调优草案并缓存至 workspace_settings['sleep_tuning_draft']（持久化代次防重启旧覆盖）。"""
         with self._refresh_lock:
             with self.workspace.connection() as db:
@@ -1427,14 +1706,21 @@ class SleepTuningService:
         mode = "local"
 
         if model_allowed:
+            def authorize(db: Any) -> None:
+                self._authorize_refresh(db, leases, snap)
+
             excludes_by_dk, s1_done, s1_failed = self._run_model_stage1_excludes(
                 snap, excludes_by_dk, max_input_tokens=max_in, max_output_tokens=max_out,
                 skip_domains=s1_done if prev_same_fp else None, budget_state=budget_state, rejected_items=rejected_items,
+                budget_day=budget_day,
+                before_send=authorize,
             )
             if not budget_state["exhausted"]:
                 new_q_map, s2_done, s2_failed = self._run_model_stage2_queries(
                     snap, problem_sources, excludes_by_dk, max_input_tokens=max_in, max_output_tokens=max_out,
                     skip_sources=s2_done if prev_same_fp else None, budget_state=budget_state, rejected_items=rejected_items,
+                    budget_day=budget_day,
+                    before_send=authorize,
                 )
                 query_map.update(new_q_map)
             else:
@@ -1462,6 +1748,7 @@ class SleepTuningService:
         plan["draft_generation"] = my_gen
 
         with self._refresh_lock, self.workspace.connection(write=True) as db:
+            self._authorize_refresh(db, leases, snap if model_allowed else None)
             stale = (self._draft_generation(db) >= my_gen
                      or self._collect_snapshot(db, window_days=days)["fingerprint"] != snap["fingerprint"])
             if not stale:
@@ -1471,17 +1758,77 @@ class SleepTuningService:
 
         final_status = (
             "budget_deferred" if budget_state["exhausted"]
-            else ("partial_retried" if prev_same_fp else ("partial" if plan["partial_retry_pending"] else "refreshed"))
+            else ("partial" if plan["partial_retry_pending"] else "partial_retried" if prev_same_fp else "refreshed")
         )
         with self.workspace.connection() as db:  # 响应须与 get_plan 同口径：前端整体替换 plan，撤销按钮靠 recent_batches
             plan["recent_batches"] = self._load_recent_batches(db)
         return {"status": final_status, "plan": plan, "budget": budget_state.get("budget")}
 
-    def run_if_due(self, *, use_model: bool = False) -> dict[str, Any]:
+    def run_if_due(self, *, use_model: bool = False, day: str | None = None) -> dict[str, Any]:
         with self.workspace.connection() as db:
+            sleep_day = day or self._sleep_slot(db).date().isoformat()
+        schedule_key = f"scheduled:{sleep_day}"
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        lease_token = _id()
+        lease_until = (now_dt + timedelta(minutes=20)).isoformat()
+        terminal_statuses = ("refreshed", "unchanged", "partial_retried", "budget_deferred", "skipped")
+        retryable_statuses = ("partial", "stale_discarded", "failed")
+        max_attempts = 3
+        attempt_num = 1
+        with self.workspace.connection(write=True) as db:
             if not self._is_tuning_enabled(db):
-                return {"status": "disabled", "plan": None, "budget": None}
-        return self.refresh(use_model=use_model, force=False)
+                return {"status": "disabled", "sleep_day": sleep_day, "plan": None, "budget": None}
+            row = db.execute(
+                "SELECT status, lease_until, attempts, next_retry_at FROM sleep_tuning_runs WHERE schedule_key=?",
+                (schedule_key,),
+            ).fetchone()
+            if row is not None:
+                cur_status = str(row["status"] or "")
+                cur_attempts = int(row["attempts"] or 0)
+                if cur_status == "partial_retried":
+                    draft = db.execute("SELECT value FROM workspace_settings WHERE key=?", (DRAFT_SETTINGS_KEY,)).fetchone()
+                    if draft and json.loads(draft[0]).get("partial_retry_pending"):
+                        cur_status = "partial"
+                if cur_status in terminal_statuses:
+                    return {"status": "already_ran", "sleep_day": sleep_day, "plan": None, "budget": None}
+                if cur_status == "running" and row["lease_until"] and row["lease_until"] > now_iso:
+                    return {"status": "running", "sleep_day": sleep_day, "plan": None, "budget": None}
+                if cur_attempts >= max_attempts:
+                    return {"status": "already_ran", "sleep_day": sleep_day, "plan": None, "budget": None}
+                if cur_status in retryable_statuses:
+                    if row["next_retry_at"] and str(row["next_retry_at"]) > now_iso:
+                        return {"status": "retry_deferred", "sleep_day": sleep_day, "plan": None, "budget": None}
+                attempt_num = cur_attempts + 1
+                db.execute(
+                    "UPDATE sleep_tuning_runs SET status='running', lease_token=?, lease_until=?, attempts=?, next_retry_at=NULL, updated_at=? WHERE schedule_key=?",
+                    (lease_token, lease_until, attempt_num, now_iso, schedule_key),
+                )
+            else:
+                db.execute(
+                    "INSERT INTO sleep_tuning_runs (schedule_key, sleep_day, status, lease_token, lease_until, attempts, next_retry_at, updated_at) VALUES (?, ?, 'running', ?, ?, 1, NULL, ?)",
+                    (schedule_key, sleep_day, lease_token, lease_until, now_iso),
+                )
+        backoff_min = min(60, 10 * (1 << min(max(attempt_num - 1, 0), 3)))
+        try:
+            res = self.refresh(use_model=use_model, force=False, budget_day=sleep_day, scheduled_lease=(schedule_key, lease_token))
+        except Exception:
+            retry_iso = (datetime.now(timezone.utc) + timedelta(minutes=backoff_min)).isoformat() if attempt_num < max_attempts else None
+            with self.workspace.connection(write=True) as db:
+                db.execute(
+                    "UPDATE sleep_tuning_runs SET status='failed', lease_until=NULL, next_retry_at=?, updated_at=?, finished_at=? WHERE schedule_key=? AND lease_token=?",
+                    (retry_iso, _now(), None if retry_iso else _now(), schedule_key, lease_token),
+                )
+            raise
+        final_status = str(res.get("status") or "refreshed")
+        is_retryable = final_status in retryable_statuses and attempt_num < max_attempts
+        retry_iso = (datetime.now(timezone.utc) + timedelta(minutes=backoff_min)).isoformat() if is_retryable else None
+        with self.workspace.connection(write=True) as db:
+            db.execute(
+                "UPDATE sleep_tuning_runs SET status=?, lease_until=NULL, next_retry_at=?, updated_at=?, finished_at=? WHERE schedule_key=? AND lease_token=?",
+                (final_status, retry_iso, _now(), None if is_retryable else _now(), schedule_key, lease_token),
+            )
+        return {**res, "sleep_day": sleep_day}
 
     @staticmethod
     def _inspect_trial_semantics(adapter: str, new_query: str, meta: dict[str, Any]) -> tuple[str, str, list[str], bool]:
@@ -1504,11 +1851,16 @@ class SleepTuningService:
             for fld in sorted({f.casefold() for f in re.findall(r"\b([a-zA-Z_]+):", new_query)}):
                 if f"{fld}:" not in low_tr and f"[{fld}]" not in low_tr:
                     warnings.append(f"来源可能忽略了字段限定「{fld}:」")
+        has_special_syntax = bool(
+            re.search(r"(?:^|\s)-([^\s]+)|\b(?:ANDNOT|NOT)\b|\b[a-zA-Z_]+:", new_query, re.IGNORECASE)
+        )
         if meta.get("rewritten") or meta.get("degraded") or warnings:
             return "degraded", "语义降级", warnings or ["来源对查询进行了自动改写或语义降级，请人工核对后再决定是否替换"], False
         if meta.get("query_verified") is True or (translated and not warnings):
             return "verified", "已验证", [], True
-        return "unverified", "未验证", ["来源未返回查询解释，无法确认新检索词是否按预期语义执行，禁止默认替换"], False
+        if not has_special_syntax:
+            return "verified", "试采通过", [], True
+        return "unverified", "未验证", ["新检索词包含布尔排除或字段限定，但来源未返回查询解释，无法确认是否按预期执行"], False
 
     @staticmethod
     def _trial_receipts(db: Any) -> dict[str, dict[str, Any]]:
@@ -1559,9 +1911,9 @@ class SleepTuningService:
             if entries and isinstance(entries[0], dict) and isinstance(entries[0].get("_query_meta"), dict):
                 query_meta = dict(entries[0]["_query_meta"])
         ver_status, ver_label, ver_warnings, allow_default = self._inspect_trial_semantics(src["adapter"], q, query_meta)
-        if len(entries) == 0 and old_captured > 0:
+        if len(entries) == 0:
             ver_status, ver_label, allow_default = "degraded", "新词搜空", False
-            ver_warnings.append(f"新检索词试采返回 0 篇，而旧词近窗口已有 {old_captured} 篇结果，已阻止默认替换")
+            ver_warnings.append(f"新检索词试采返回 0 篇（旧词已有 {old_captured} 篇结果），已阻止默认替换")
         self._save_trial_receipt(sid, src["revision_id"], q, {
             "ok": allow_default,
             "allow_default_replace": allow_default,
@@ -1710,16 +2062,20 @@ class SleepTuningService:
                 prefix = "最终提交的检索词未通过语法重验：" if chk["syntax_error"] else ""
                 errors.append({"kind": "edit_query", "target_id": sid, "status": "blocked", "error": f"{prefix}{chk['error']}"})
                 continue
-            if not force_override:
-                trial_rec = self._trial_receipts(db).get(f"{sid}|{src['revision_id']}|{new_q}")
-                if trial_rec is not None and not trial_rec.get("allow_default_replace"):
-                    errors.append({
-                        "kind": "edit_query",
-                        "target_id": sid,
-                        "status": "blocked",
-                        "error": str(trial_rec.get("error") or "该检索词试采失败或返回 0 篇，已保留旧词"),
-                    })
-                    continue
+            trial_rec = self._trial_receipts(db).get(f"{sid}|{src['revision_id']}|{new_q}")
+            if (trial_rec is None or not trial_rec.get("ok") or not trial_rec.get("allow_default_replace")
+                    or type(trial_rec.get("count")) is not int or trial_rec["count"] <= 0):
+                errors.append({
+                    "kind": "edit_query",
+                    "target_id": sid,
+                    "status": "blocked",
+                    "error": (
+                        "改写检索词须先完成试采验证且通过后才能应用"
+                        if trial_rec is None
+                        else str(trial_rec.get("error") or "该检索词试采失败或返回 0 篇，已保留旧词")
+                    ),
+                })
+                continue
             edited_queries[sid] = new_q
         if errors:
             return errors

@@ -24,9 +24,10 @@ const SLEEP_RATING_LABELS: Record<string, string> = {
   no_value: "没用",
 };
 
-const DIRECTION_STATUS = {
+const DIRECTION_STATUS: Record<string, string> = {
   unbound: "待授权检索词", ambiguous: "检索词归属重叠", inactive: "来源待启用",
   insufficient: "样本不足", observed: "持续观察", shortfall: "连续两周达标偏低",
+  collection_failure: "采集异常", insufficient_feedback: "反馈样本不足", healthy: "供给健康",
 };
 
 function withRuntime(saved: DiscoveryOverview, next: DiscoveryOverview): DiscoveryOverview {
@@ -38,8 +39,8 @@ function withRuntime(saved: DiscoveryOverview, next: DiscoveryOverview): Discove
   };
 }
 
-function DirectionYield({ windows, timezone }: { windows: DirectionYieldWindow[]; timezone: string }) {
-  return windows.map((week) => (
+function DirectionYield({ windows, timezone }: { windows?: DirectionYieldWindow[]; timezone: string }) {
+  return (windows ?? []).map((week) => (
     <p className="workspace-note" key={week.start}>
       {discoveryDate(week.start, timezone)} 至 {discoveryDate(week.end, timezone)} · 达标 {week.qualified}/{week.judged} 条
       · 待筛 {week.pending} · 重复 {week.duplicates} · 正向 {week.positive} · 方向无关 {week.negative}
@@ -92,7 +93,7 @@ export function DiscoverySettings({
         active={tab} items={discoverySettingsTabs} onChange={onTabChange} />}
       <div id="discovery-settings-panel" role="tabpanel" aria-labelledby={active ? `discovery-settings-${tab}` : undefined} hidden={!active}>
         <DiscoverySchedule active={active && tab === "automation"} settingsVersion={settingsVersion} onChanged={onChanged}
-          openPrompts={openPrompts} openProfile={openProfile} openTaste={openTaste} />
+          openPrompts={openPrompts} openProfile={openProfile} openTaste={openTaste} domains={domains} />
         {active && tab === "sources" && <DiscoverySourceSettings key={sourceId} sourceId={sourceId} domains={domains} onChanged={onChanged} />}
         {active && tab === "connections" && <DiscoveryConnections domains={domains} onChanged={onChanged} />}
         {active && tab === "packs" && <DiscoveryPacks domains={domains} onChanged={onChanged} />}
@@ -101,13 +102,14 @@ export function DiscoverySettings({
   );
 }
 
-function DiscoverySchedule({ active, settingsVersion, onChanged, openPrompts, openProfile, openTaste }: {
+function DiscoverySchedule({ active, settingsVersion, onChanged, openPrompts, openProfile, openTaste, domains }: {
   active: boolean;
   settingsVersion: number;
   onChanged: () => void;
   openPrompts: () => void;
   openProfile?: (suggestion?: DiscoveryQuerySuggestion) => void;
   openTaste?: () => void;
+  domains: string[];
 }) {
   const [editor, setEditor] = useState<{ saved: DiscoveryOverview; draft: DiscoveryPolicy } | null>(null);
   const [newTime, setNewTime] = useState("12:30");
@@ -215,6 +217,7 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openPrompts, op
 
   const recommendation = saved.jobs.recommend;
   const sleep = draft.sleep;
+  const domainGrants = sleep?.domain_search ?? [];
   const sleepRun = saved.sleep_run;
   const times = draft.collection.times ?? [];
   const lastCollection = saved.last_collection;
@@ -304,6 +307,18 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openPrompts, op
                 onChange={(event) => patchDraft((value) => ({ ...value, sleep: { ...sleep, auto_search: event.target.checked } }))} />
               自动补搜已授权方向的公开材料
             </label>
+            {domains.length > 0 && (
+              <div className="settings-fields" role="group" aria-label="允许夜间联网寻找新信源的领域">
+                <p className="workspace-note">只有勾选的领域，夜间才会把领域名发给模型寻找新信源。</p>
+                {domains.map((domain) => (
+                  <label key={domain} className="onb-discovery-check">
+                    <input type="checkbox" checked={domainGrants.includes(domain)}
+                      onChange={(event) => patchDraft((value) => ({ ...value, sleep: { ...sleep, domain_search: event.target.checked ? [...domainGrants, domain] : domainGrants.filter((d) => d !== domain) } }))} />
+                    {domain}
+                  </label>
+                ))}
+              </div>
+            )}
             {sleepRun?.running && <p className="workspace-note" role="status">正在复盘文章反馈…</p>}
             {sleepRun?.error && <p className="settings-savebar-error">{sleepRun.day} · {sleepRun.error}</p>}
             {sleepRun && (
@@ -328,14 +343,20 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openPrompts, op
                       {sleepRun.direction_diagnostics.items.length === 0 && (
                         <p className="workspace-note">当前画像还没有发现方向。确认方向后，睡梦会核对其检索产出。</p>
                       )}
-                      {sleepRun.direction_diagnostics.items.map((item) => (
-                        <details key={item.direction_id} open={item.status === "shortfall" || undefined}>
-                          <summary>{item.domain} · <strong>{item.name}</strong> · {DIRECTION_STATUS[item.status]}</summary>
+                      {(sleepRun.direction_diagnostics.items ?? []).map((item, idx) => (
+                        <details key={item.direction_id || `${item.domain}-${idx}`} open={item.status === "shortfall" || undefined}>
+                          <summary>{item.domain} · <strong>{item.name}</strong> · {DIRECTION_STATUS[item.status] ?? item.status}</summary>
                           {item.query && <p className="workspace-note">当前检索词 · {item.query}</p>}
+                          {item.collected_unique != null && (
+                            <p className="workspace-note">
+                              近 14 天 · 采集 {item.collected_unique} · 筛选 {item.screened_unique ?? 0} · 已评 {item.evaluated_unique ?? 0} · 正评 {item.positive_unique ?? 0}
+                              {item.collection_errors ? ` · 异常源 ${item.collection_errors}` : ""}
+                            </p>
+                          )}
                           <DirectionYield windows={item.windows} timezone={saved.value.timezone} />
-                          <p className="workspace-note">{item.suggestion}</p>
+                          {item.suggestion && <p className="workspace-note">{item.suggestion}</p>}
                           {item.source_error && <p className="workspace-note">最近采集错误 · {item.source_error}</p>}
-                          <LearningEvidence references={item.samples} />
+                          <LearningEvidence references={item.samples ?? []} />
                           {openProfile && item.proposed_query && !["dismissed", "inactive", "adopted"].includes(item.action_status || "")
                             && sleepRun.direction_diagnostics?.profile_revision && (
                             <button type="button" className="workspace-btn" onClick={() => {

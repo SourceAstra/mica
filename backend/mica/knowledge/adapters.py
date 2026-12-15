@@ -114,7 +114,7 @@ ADAPTER_REGISTRY: dict[str, AdapterCapabilities] = {
             name="tavily_search",
             uses_search_budget=True,
             supports_supplemental=True,
-            supports_negative_query=True,
+            supports_negative_query=False,
             query_syntax="keywords",
             supplemental_priority=0,
         ),

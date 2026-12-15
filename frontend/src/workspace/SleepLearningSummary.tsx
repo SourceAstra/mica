@@ -21,7 +21,7 @@ export function sleepSearchLabel(action: SleepSearchAction) {
 
 const RUN_STATUS: Record<NonNullable<SleepLearning["status"]>, string> = {
   no_evidence: "本地巩固完成 · 暂无可归纳的公开反馈",
-  rules_only: "本地巩固完成 · 0 模型 Token",
+  rules_only: "仅本地统计 · 未触发模型归纳（无满足配对的正评或模型已关闭）",
   reviewed: "已完成模型复盘",
   partially_reviewed: "模型复盘部分完成 · 剩余证据留队",
   input_budget_insufficient: "模型输入预算不足 · 证据留队",

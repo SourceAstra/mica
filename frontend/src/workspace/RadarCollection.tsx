@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { ArrowRight, Radio } from "lucide-react";
 import { discoveryDate } from "./discoveryDisplay";
 import type { DiscoveryCollectionToday, DiscoveryDateRange, DiscoveryFunnel } from "./types";
+import { LayoutDensityToggle } from "./ui";
 
 export type RadarPipelineStage = "raw_all" | "unprocessed" | "filtered" | "signals";
 
@@ -83,11 +84,15 @@ export function RadarCollection({
   funnel,
   activeStage,
   onSelectStage,
+  dateRange,
+  onSelectRange,
   children,
 }: {
   funnel?: DiscoveryFunnel | null;
   activeStage: RadarPipelineStage | "none";
   onSelectStage: (stage: RadarPipelineStage) => void;
+  dateRange?: DiscoveryDateRange;
+  onSelectRange?: (range: DiscoveryDateRange) => void;
   children?: ReactNode;
 }) {
   const rawTotal = funnel?.raw_total ?? 0;
@@ -148,6 +153,23 @@ export function RadarCollection({
   return (
     <section className="radar-pipeline-card" aria-label="信息加工流水线">
       <div className="radar-funnel-strip" role="group" aria-label="信息加工流水线（点击切换层级）">
+        {dateRange && onSelectRange && (
+          <>
+            <LayoutDensityToggle
+              ariaLabel="漏斗统计范围"
+              value={dateRange}
+              onChange={(val) => onSelectRange(val as DiscoveryDateRange)}
+              options={[
+                { value: "today", label: "今日" },
+                { value: "7d", label: "近 7 天" },
+                ...(dateRange !== "today" && dateRange !== "7d"
+                  ? [{ value: dateRange, label: rangePresets.find((r) => r.id === dateRange)?.label || dateRange }]
+                  : []),
+              ]}
+            />
+            <span className="radar-strip-sep" aria-hidden="true" />
+          </>
+        )}
         {steps.map((item, idx) => (
           <span key={item.id} className="radar-strip-cell">
             <button
@@ -160,6 +182,7 @@ export function RadarCollection({
               <span className="radar-strip-step" aria-hidden="true">{item.step}</span>
               <span className="radar-strip-label">{item.label}</span>
               <strong className="v5-tabular">{funnel ? item.count : "–"}</strong>
+              {funnel && <span className="radar-strip-unit">{item.unit}</span>}
             </button>
             {idx < steps.length - 1 && <ArrowRight size={12} className="radar-strip-arrow" aria-hidden="true" />}
           </span>

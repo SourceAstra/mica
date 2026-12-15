@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, message } from "./api";
+import { useAnchoredPopover } from "./useAnchoredPopover";
 import type { EvaluationSummary, ReadingEvaluation, UnifiedFeedbackVerdict } from "./types";
 
 export type EvaluationTargetType = "candidate" | "signal_cluster" | "item" | "knowledge_page";
@@ -170,7 +171,6 @@ export function EvaluationBadge({
   const [reason, setReason] = useState(evaluation?.reason || "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [popoverPos, setPopoverPos] = useState<{ top: number; left: number; width: number } | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -180,58 +180,19 @@ export function EvaluationBadge({
     setReason(evaluation?.reason || "");
   }, [evaluation, targetId, targetType]);
 
-  const updatePosition = useCallback(() => {
-    const btn = btnRef.current;
-    if (!btn) return;
-    const rect = btn.getBoundingClientRect();
-    if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) {
-      setOpen(false);
-      return;
-    }
-    const width = Math.min(296, Math.max(220, window.innerWidth - 16));
-    const popHeight = popoverRef.current?.offsetHeight || (visibility === "local_only" ? 176 : 144);
-    const rawLeft = align === "right" ? rect.right - width : rect.left;
-    const left = Math.max(8, Math.min(rawLeft, window.innerWidth - width - 8));
-    const spaceBelow = window.innerHeight - rect.bottom - 8;
-    const spaceAbove = rect.top - 8;
-    const top =
-      spaceBelow >= popHeight + 6 || spaceBelow >= spaceAbove
-        ? Math.min(rect.bottom + 6, window.innerHeight - popHeight - 8)
-        : Math.max(8, rect.top - 6 - popHeight);
-    setPopoverPos({ top, left, width });
-  }, [align, visibility]);
+  const { pos: popoverPos, reposition: updatePosition } = useAnchoredPopover({
+    open,
+    anchorRef: btnRef,
+    popRef: popoverRef,
+    onClose: () => setOpen(false),
+    align,
+    width: () => Math.min(296, Math.max(220, window.innerWidth - 16)),
+    estimateH: visibility === "local_only" ? 176 : 144,
+  });
 
   useLayoutEffect(() => {
-    if (!open) {
-      setPopoverPos(null);
-      return;
-    }
-    updatePosition();
+    if (open) updatePosition();
   }, [open, updatePosition, error, current?.verdict, current?.rating, reason]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: MouseEvent) => {
-      const target = e.target;
-      if (!(target instanceof Node)) return;
-      if (wrapRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
-      setOpen(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    const onReposition = () => updatePosition();
-    document.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("resize", onReposition);
-    window.addEventListener("scroll", onReposition, true);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("resize", onReposition);
-      window.removeEventListener("scroll", onReposition, true);
-    };
-  }, [open, updatePosition]);
 
   const verdict = normalizeUnifiedVerdict(null, current);
 

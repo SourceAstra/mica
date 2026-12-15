@@ -374,7 +374,7 @@ def request_fields(
         return {}
     control = _control(base_url, protocol, model_id.lower(), catalog)
     if control is None:
-        raise ReasoningError("模型的思考控制未确认，可选择「跟随模型」或更换模型")
+        return {}  # 思考控制未登记的模型一律跟随模型默认行为，不据此淘汰候选
     if control.wire == "none":
         if thinking == "on":
             raise ReasoningError("模型不支持深度思考")

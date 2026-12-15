@@ -102,6 +102,37 @@ def search_route(db: Any) -> dict[str, Any]:
                                   params.get("source_results"), material_window)}
 
 
+def gap_scope(focus: dict[str, Any]) -> str:
+    """缺口身份：有方向用方向 id，领域级用「domain:域名」；去重与给推荐源贴标签共用。"""
+    return focus.get("direction_id") or f"domain:{str(focus.get('domain') or '').strip().casefold()}"
+
+
+def domain_gap_version(revision: str, domain: str, classification: str) -> str:
+    return f"domain-gap-v3:{revision}:{domain.strip().casefold()}:{classification}"
+
+
+def approved_recommendation_scope(db: Any, proposal: dict[str, Any]) -> bool:
+    from .profile import ProfileStore
+
+    baseline = str(proposal.get("query_version") or "")
+    if not baseline:
+        return True
+    if proposal.get("direction_id"):
+        scope = approved_search_scope(db, proposal["direction_id"], baseline)
+        return bool(scope and scope["domain"] == proposal.get("domain"))
+    active = ProfileStore._active(db) or {}
+    profile = active.get("profile") or {}
+    row = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
+    flags = (json.loads(row[0]).get("sleep") or {}) if row else {}
+    granted = flags.get("domain_search")
+    granted = granted if isinstance(granted, list) else []
+    domain = str(proposal.get("domain") or "").strip()
+    return (flags.get("enabled") is not False and domain in profile.get("domains", [])
+            and domain.casefold() in {d.strip().casefold() for d in granted if isinstance(d, str)}
+            and baseline in {domain_gap_version(active.get("revision_id", ""), domain, kind)
+                             for kind in ("supply_shortfall", "low_positive_yield")})
+
+
 def approved_search_scope(db: Any, direction_id: str, baseline_version: str) -> dict[str, Any] | None:
     from .profile import ProfileStore
 

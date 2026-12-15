@@ -94,7 +94,7 @@ export function SleepTuningPanel({ onApplied, openProfile }: {
   const [selectedSources, setSelectedSources] = useState<Record<string, boolean>>({});
   const [warnings, setWarnings] = useState<Record<string, string>>({});
   const [queryErrors, setQueryErrors] = useState<Record<string, string>>({});
-  const [trialResults, setTrialResults] = useState<Record<string, { query: string; label: string; count: number; warnings: string[]; allow: boolean }>>({});
+  const [trialResults, setTrialResults] = useState<Record<string, { query: string; label: string; count: number; warnings: string[]; allow: boolean; entries: { title: string; url: string }[] }>>({});
   const [sampleKey, setSampleKey] = useState("");
 
   function hydrateDrafts(next: SleepTuningPlan, scope?: "screening" | "collection") {
@@ -226,13 +226,20 @@ export function SleepTuningPanel({ onApplied, openProfile }: {
   });
 
   const runTrial = (sourceId: string, newQuery: string) => runAction(async () => {
-    const res = await api<{ count: number; verification_label: string; verification_warnings: string[]; allow_default_replace: boolean }>(
+    const res = await api<{ count: number; entries?: { title: string; url: string }[]; verification_label: string; verification_warnings: string[]; allow_default_replace: boolean }>(
       "/sleep/tuning/trial",
       { method: "POST", body: JSON.stringify({ source_id: sourceId, new_query: newQuery }) },
     );
     setTrialResults((prev) => ({
       ...prev,
-      [sourceId]: { query: newQuery, label: res.verification_label, count: res.count, warnings: res.verification_warnings || [], allow: Boolean(res.allow_default_replace) },
+      [sourceId]: {
+        query: newQuery,
+        label: res.verification_label,
+        count: res.count,
+        warnings: res.verification_warnings || [],
+        allow: Boolean(res.allow_default_replace),
+        entries: (res.entries || []).slice(0, 5),
+      },
     }));
   });
 
@@ -297,6 +304,7 @@ export function SleepTuningPanel({ onApplied, openProfile }: {
             policy_revision_id: plan.policy_revision_id,
             evidence_fingerprint: plan.evidence_fingerprint,
             window_days: plan.window_days,
+            require_trial: scope === "collection",
             screening_updates,
             source_actions,
           }),
@@ -569,6 +577,8 @@ export function SleepTuningPanel({ onApplied, openProfile }: {
             const isAdvisoryOnly = row.action === "reduce_frequency" || isLockedMute || useProfile;
             const editedQuery = queryEdits[row.source_id] ?? row.proposed_query ?? "";
             const trial = trialResults[row.source_id]?.query === editedQuery ? trialResults[row.source_id] : undefined;
+            const needsTrial = row.action === "edit_query" && !useProfile;
+            const trialPassed = !needsTrial || Boolean(trial?.allow);
             return (
               <div key={row.source_id} className="workspace-card" style={{ padding: 12, opacity: isLockedMute ? 0.85 : 1 }}>
                 <div style={{ ...S.between, marginBottom: 6 }}>
@@ -578,10 +588,11 @@ export function SleepTuningPanel({ onApplied, openProfile }: {
                       <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--v5-muted)" }}>{row.domain} · {row.adapter}</span>
                     </div>
                   ) : (
-                    <label style={S.checkboxRow}>
+                    <label style={{ ...S.checkboxRow, opacity: trialPassed ? 1 : 0.65, cursor: trialPassed ? "pointer" : "not-allowed" }} title={trialPassed ? undefined : "请先点击「试采验证」通过后再勾选应用"}>
                       <input
                         type="checkbox"
-                        checked={Boolean(selectedSources[row.source_id])}
+                        disabled={!trialPassed}
+                        checked={Boolean(selectedSources[row.source_id]) && trialPassed}
                         onChange={(e) => setSelectedSources((prev) => ({ ...prev, [row.source_id]: e.target.checked }))}
                       />
                       <span style={{ wordBreak: "break-word" }}>{row.title}</span>
@@ -623,7 +634,7 @@ export function SleepTuningPanel({ onApplied, openProfile }: {
                       <textarea
                         rows={2}
                         value={editedQuery}
-                        onChange={(e) => setQueryEdits((prev) => ({ ...prev, [row.source_id]: e.target.value }))}
+                        onChange={(e) => { setQueryEdits((prev) => ({ ...prev, [row.source_id]: e.target.value })); setSelectedSources((prev) => (prev[row.source_id] ? { ...prev, [row.source_id]: false } : prev)); }}
                         onBlur={(e) => void previewCheck({ query_checks: [{ source_id: row.source_id, new_query: e.target.value }] }, (res) => {
                           const chk = res.query_checks.find((c) => c.source_id === row.source_id);
                           setQueryErrors((prev) => { const n = { ...prev }; if (chk && !chk.ok) n[row.source_id] = chk.error; else delete n[row.source_id]; return n; });
@@ -634,13 +645,30 @@ export function SleepTuningPanel({ onApplied, openProfile }: {
                         <button type="button" className="v5-btn soft" disabled={busy} onClick={() => void runTrial(row.source_id, editedQuery)}>
                           试采验证
                         </button>
-                        {trial && (
+                        {trial ? (
                           <span style={{ fontSize: 11.5, color: trial.allow ? "#059669" : "#b45309" }}>
                             {trial.label}（命中 {trial.count} 篇）
+                          </span>
+                        ) : (
+                          <span style={{ fontSize: 11.5, color: "var(--v5-muted)" }}>
+                            须先试采通过才可勾选应用
                           </span>
                         )}
                       </div>
                       {trial?.warnings.map((w, idx) => <p key={idx} style={{ margin: "4px 0 0", fontSize: 11.5, color: "#b45309" }}>{w}</p>)}
+                      {trial && trial.entries.length > 0 && (
+                        <ul style={{ margin: "6px 0 0", paddingLeft: 16, fontSize: 11.5, color: "var(--v5-muted)", display: "flex", flexDirection: "column", gap: 2 }}>
+                          {trial.entries.map((entry, idx) => (
+                            <li key={idx}>
+                              {entry.url ? (
+                                <a href={entry.url} target="_blank" rel="noreferrer" style={{ color: "inherit", textDecoration: "underline" }}>
+                                  {entry.title || entry.url}
+                                </a>
+                              ) : (entry.title || "无标题")}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                       {queryErrors[row.source_id] && <p className="workspace-error" style={{ margin: "4px 0 0", fontSize: 11.5 }}>{queryErrors[row.source_id]}</p>}
                     </div>
                   </div>

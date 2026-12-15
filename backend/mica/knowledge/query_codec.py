@@ -63,7 +63,7 @@ def _param_candidates(adapter: str) -> tuple[str, ...]:
 def adapter_syntax_hint(adapter: str) -> str:
     """返回面向大模型的 1 行适配器语法约束。"""
     if adapter == "tavily_search":
-        return "Tavily 网页搜索：支持中英文短语与引号，最多 4 组布尔子句、最多 3 个 -term 排除项。"
+        return "Tavily 语义网页搜索：用更具体的中英文正向主题短语收窄范围，不要使用 -term 减号排除（去噪交由领域排除词处理）。"
     if adapter == "academic_arxiv":
         return "arXiv 学术检索：仅限英文，支持 ti:/abs:/all: 与 AND/OR/ANDNOT，禁止中文。"
     if adapter == "openalex":

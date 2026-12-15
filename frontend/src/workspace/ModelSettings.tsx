@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, ChevronDown, Plus, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowUp, ChevronDown, Plus, X } from "lucide-react";
 import { api, message } from "./api";
 import { AiStopButton } from "./AiStopButton";
 import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
@@ -168,6 +168,7 @@ export function ModelSettings({ active, mode = "main", tab = "pool", application
   const [testResults, setTestResults] = useState<Record<string, ModelTestResult>>({});
   const [usageKey, setUsageKey] = useState(0);
   const [focusModelKey, setFocusModelKey] = useState("");
+  const [reuseUid, setReuseUid] = useState("");
   const [currencyByUid, setCurrencyByUid] = useState<Record<string, PricingCurrency>>({});
   const [budget, setBudget] = useState<Record<"model" | "search", { used: number; cap: number }> | null>(null);
   const testOp = useRef<AiOperation | null>(null);
@@ -271,7 +272,7 @@ export function ModelSettings({ active, mode = "main", tab = "pool", application
         signal: op.controller.signal,
         operation: op.operation,
         body: JSON.stringify({
-          uid: model.uid, model_id: model.model_id, base_url: model.base_url, protocol: model.protocol,
+          uid: model.copy_key_from_uid || model.uid, model_id: model.model_id, base_url: model.base_url, protocol: model.protocol,
           api_key_env: model.api_key_env, api_key: model.new_api_key || "",
           user_agent: model.user_agent || "",
         }),
@@ -329,7 +330,9 @@ export function ModelSettings({ active, mode = "main", tab = "pool", application
               </button>
             </div>
           )}
-          <ModelInventory presets={editor?.saved.presets ?? []} draft={draft} patch={patch} busy={saving} add={() => onTabChange("add")}
+          <ModelInventory presets={editor?.saved.presets ?? []} draft={draft} patch={patch} busy={saving}
+            add={() => { setReuseUid(""); onTabChange("add"); }}
+            onDiscoverFrom={(uid) => { setReuseUid(uid); onTabChange("add"); }}
             testingUid={testingUid} results={testResults} test={(model) => { void test(model); }}
             stopTest={() => stopAiOperation(testOp.current)}
             focusModelKey={focusModelKey} onClearFocus={() => setFocusModelKey("")}
@@ -355,7 +358,8 @@ export function ModelSettings({ active, mode = "main", tab = "pool", application
             }} />
         </>}
         {editor && <ConnectModel active={!isRoutes && tab === "add"} presets={editor.saved.presets} models={editor.draft.models}
-          busy={saving} back={() => onTabChange("pool")} onTested={() => setUsageKey((value) => value + 1)}
+          initialReuseUid={reuseUid} onConsumedReuseUid={() => setReuseUid("")}
+          busy={saving} back={() => { setReuseUid(""); onTabChange("pool"); }} onTested={() => setUsageKey((value) => value + 1)}
           onImport={(connection, ids) => {
             const imported = importPoolModels(editor.draft.models, connection, ids);
             patch((current) => ({
@@ -465,13 +469,39 @@ function ModelRoutes({ app, labels, draft, recommendations, patch, busy }: {
             {fallback && <strong>{modelChoiceLabel(fallback, models)}</strong>}
           </div>}
           {configured.length > 0 && <ul className="settings-route-chips" aria-label="应用指定模型">
-            {configured.map((model) => (
-              <li key={model.uid}>
-                <span>{modelChoiceLabel(model, models)}{model.enabled ? "" : " · 已停用"}</span>
-                <button type="button" disabled={busy} aria-label={`从应用移除 ${modelChoiceLabel(model, models)}`}
-                  onClick={() => setRoute(route.filter((uid) => uid !== model.uid))}><X size={15} aria-hidden="true" /></button>
-              </li>
-            ))}
+            {configured.map((model, index) => {
+              const isPrimaryBackup = !(parallelScreening || config?.strategy === "pool");
+              const enabledRank = configured.slice(0, index).filter((m) => m.enabled).length;
+              const roleLabel = !model.enabled ? "" : isPrimaryBackup ? (enabledRank === 0 ? "主" : `备${enabledRank}`) : `#${enabledRank + 1}`;
+              const move = (from: number, to: number) => {
+                if (to < 0 || to >= configured.length) return;
+                const uids = configured.map((m) => m.uid);
+                const [pickedUid] = uids.splice(from, 1);
+                uids.splice(to, 0, pickedUid);
+                setRoute(uids);
+              };
+              const label = modelChoiceLabel(model, models);
+              return (
+                <li key={model.uid}>
+                  {roleLabel && <StatusPill tone={isPrimaryBackup && enabledRank === 0 ? "ok" : "neutral"}>{roleLabel}</StatusPill>}
+                  <span>{label}{model.enabled ? "" : " · 已停用"}</span>
+                  {configured.length > 1 && (
+                    <>
+                      <button type="button" disabled={busy || index === 0} title="上移（提高优先级）"
+                        aria-label={`上移 ${label}`} onClick={() => move(index, index - 1)}>
+                        <ArrowUp size={14} aria-hidden="true" />
+                      </button>
+                      <button type="button" disabled={busy || index === configured.length - 1} title="下移（降低优先级）"
+                        aria-label={`下移 ${label}`} onClick={() => move(index, index + 1)}>
+                        <ArrowDown size={14} aria-hidden="true" />
+                      </button>
+                    </>
+                  )}
+                  <button type="button" disabled={busy} aria-label={`从应用移除 ${label}`}
+                    onClick={() => setRoute(route.filter((uid) => uid !== model.uid))}><X size={15} aria-hidden="true" /></button>
+                </li>
+              );
+            })}
           </ul>}
           {available.length > 0 && (route.length < routeLimit ? (
             <div className="settings-route-add">
@@ -549,6 +579,7 @@ function ModelInventory({
   patch,
   busy,
   add,
+  onDiscoverFrom,
   testingUid,
   results,
   test,
@@ -563,6 +594,7 @@ function ModelInventory({
   patch: PatchPool;
   busy: boolean;
   add: () => void;
+  onDiscoverFrom: (uid: string) => void;
   testingUid: string;
   results: Record<string, ModelTestResult>;
   test: (model: ModelPoolEntry) => void;
@@ -673,7 +705,13 @@ function ModelInventory({
                 </summary>
                 <div className="workspace-form settings-model-detail">
                   <p className="workspace-note">{model.model_id} · {model.protocol} · {modelKeyStatusLabel(model)}</p>
-                  <p className="workspace-note">{model.base_url}</p>
+                  <div className="settings-link-row">
+                    <span className="workspace-note">{model.base_url}</span>
+                    <button type="button" className="workspace-text" disabled={busy}
+                      onClick={() => onDiscoverFrom(model.uid)}>
+                      发现同源模型
+                    </button>
+                  </div>
                   <div className="settings-fields">
                     <label>名称
                       <input maxLength={120} value={model.label} disabled={busy} placeholder={model.model_id}
@@ -807,10 +845,12 @@ function ProbeResult({ result }: { result: ModelTestResult }) {
   );
 }
 
-function ConnectModel({ active, presets, models, busy, back, onTested, onImport }: {
+function ConnectModel({ active, presets, models, initialReuseUid, onConsumedReuseUid, busy, back, onTested, onImport }: {
   active: boolean;
   presets: ProviderPreset[];
   models: ModelPoolEntry[];
+  initialReuseUid: string;
+  onConsumedReuseUid: () => void;
   busy: boolean;
   back: () => void;
   /** 测试会真实调用一次模型并记账，结束后让父级刷新用量。 */
@@ -818,6 +858,7 @@ function ConnectModel({ active, presets, models, busy, back, onTested, onImport 
   onImport: (connection: ReturnType<typeof modelConnection>, ids: string[]) => void;
 }) {
   const [preset, setPreset] = useState("");
+  const [reuseUid, setReuseUid] = useState("");
   const [provider, setProvider] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [protocol, setProtocol] = useState<ProviderPreset["protocol"] | "">("");
@@ -835,16 +876,66 @@ function ConnectModel({ active, presets, models, busy, back, onTested, onImport 
   const [probeTarget, setProbeTarget] = useState("");
   const testOp = useRef<AiOperation | null>(null);
 
+  const pickExisting = (uid: string) => {
+    const source = models.find((item) => item.uid === uid);
+    if (!source) return;
+    setPreset("");
+    setReuseUid(source.copy_key_from_uid || source.uid);
+    setProvider(source.provider);
+    setProtocol(source.protocol);
+    setBaseUrl(source.base_url);
+    setUserAgent(source.user_agent ?? "");
+    setModelId("");
+    setModelFilter("free");
+    setKey(source.api_key_env ? `$${source.api_key_env}` : (source.new_api_key ?? ""));
+    setDiscovered(null);
+    setProbeResults({});
+    setError("");
+  };
+
+  useEffect(() => {
+    if (!active || !initialReuseUid) return;
+    pickExisting(initialReuseUid);
+    onConsumedReuseUid();
+  }, [active, initialReuseUid]);
+
   if (!active) return null;
   const disabled = busy || loading;
-  const connection = modelConnection(provider, protocol || discovered?.protocol || "", baseUrl, key, userAgent || discovered?.user_agent || "");
+  const reuseSource = reuseUid ? models.find((item) => item.uid === reuseUid) : undefined;
+  const endpointSig = (item: ModelPoolEntry) => {
+    const credKey = item.api_key_env
+      ? `env:${item.api_key_env}`
+      : item.new_api_key
+        ? `raw:${item.new_api_key}`
+        : `saved:${item.copy_key_from_uid || item.api_key_masked || item.uid}`;
+    return `${item.provider}|${item.protocol}|${item.base_url}|${item.user_agent || ""}|${credKey}`;
+  };
+  const reusableEndpoints = models.filter((item, idx, arr) =>
+    item.uid === reuseUid || arr.findIndex((other) => endpointSig(other) === endpointSig(item)) === idx,
+  );
+  const normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, "");
+  const effectiveReuseUid = (
+    !key.trim() &&
+    reuseSource &&
+    !reuseSource.new_api_key &&
+    !reuseSource.api_key_env &&
+    reuseSource.base_url.trim().replace(/\/+$/, "") === normalizedBaseUrl
+  ) ? reuseSource.uid : "";
+  const connection = modelConnection(
+    provider,
+    protocol || discovered?.protocol || "",
+    baseUrl,
+    key,
+    userAgent || discovered?.user_agent || "",
+    effectiveReuseUid ? { uid: effectiveReuseUid, api_key_masked: reuseSource?.api_key_masked } : undefined,
+  );
   const openRouter = isOpenRouterEndpoint(connection.base_url);
   const freeDiscovery = openRouter && modelFilter === "free";
   const chosenPreset = presets.find((item) =>
     item.id === preset && item.base_url === connection.base_url && item.protocol === connection.protocol,
   );
   const defaultModelId = chosenPreset?.default_model_id;
-  const hasCredential = Boolean(connection.api_key || connection.api_key_env || connection.protocol === "ollama");
+  const hasCredential = Boolean(connection.api_key || connection.api_key_env || effectiveReuseUid || connection.protocol === "ollama");
   const visible = filterDiscoveredModels(discovered?.models ?? [], filter);
   // 对「即将加入的那个模型」做 50 字自我介绍探活，结果按模型 ID 记录：
   // 预设默认模型、手填 ID、发现结果里的每个模型都各自可测。
@@ -867,6 +958,7 @@ function ConnectModel({ active, presets, models, busy, back, onTested, onImport 
         body: JSON.stringify({
           model_id: target, base_url: connection.base_url, protocol: connection.protocol,
           api_key_env: connection.api_key_env, api_key: connection.api_key || "",
+          existing_uid: effectiveReuseUid || undefined,
           user_agent: connection.user_agent || "",
         }),
       });
@@ -891,6 +983,7 @@ function ConnectModel({ active, presets, models, busy, back, onTested, onImport 
         body: JSON.stringify({
           base_url: connection.base_url, protocol,
           api_key: connection.api_key, api_key_env: connection.api_key_env,
+          existing_uid: effectiveReuseUid || undefined,
           user_agent: userAgent.trim(),
           model_filter: openRouter ? modelFilter : undefined,
           keyword: discoveryKeyword.trim(),
@@ -912,6 +1005,7 @@ function ConnectModel({ active, presets, models, busy, back, onTested, onImport 
   };
   const pickPreset = (id: string) => {
     const chosen = presets.find((option) => option.id === id);
+    setReuseUid("");
     setPreset(id);
     setProvider(chosen?.provider ?? "");
     setProtocol(chosen?.protocol ?? "");
@@ -931,21 +1025,54 @@ function ConnectModel({ active, presets, models, busy, back, onTested, onImport 
         <h2>接入模型</h2>
         <button type="button" className="workspace-text" onClick={back}><ArrowLeft size={15} aria-hidden="true" /> 模型池</button>
       </header>
-      {presets.length > 0 && <label>服务商
-        <select value={preset} disabled={disabled} onChange={(event) => pickPreset(event.target.value)}>
+      {(presets.length > 0 || reusableEndpoints.length > 0) && <label>服务商 / 复用已配置连接
+        <select
+          value={reuseUid ? `reuse:${reuseUid}` : preset}
+          disabled={disabled}
+          onChange={(event) => {
+            const val = event.target.value;
+            if (val.startsWith("reuse:")) {
+              pickExisting(val.slice(6));
+            } else {
+              pickPreset(val);
+            }
+          }}
+        >
           <option value="">自定义服务</option>
-          {presets.map((item) => <option key={item.id} value={item.id}>{item.name}{item.offer_label ? ` · ${item.offer_label}` : ""}</option>)}
+          {reusableEndpoints.length > 0 && (
+            <optgroup label="复用已配置模型连接（免填 API Key）">
+              {reusableEndpoints.map((item) => (
+                <option key={item.uid} value={`reuse:${item.uid}`}>
+                  {modelChoiceLabel(item, models)} · {item.base_url}{item.api_key_masked ? ` (${item.api_key_masked})` : ""}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {presets.length > 0 && (
+            <optgroup label="新增服务商预设">
+              {presets.map((item) => <option key={item.id} value={item.id}>{item.name}{item.offer_label ? ` · ${item.offer_label}` : ""}</option>)}
+            </optgroup>
+          )}
         </select>
       </label>}
       <div className="settings-fields">
         <label>服务地址
           <input value={baseUrl} disabled={disabled} placeholder="https://…" autoComplete="url"
-            onChange={(event) => { setBaseUrl(event.target.value); setDiscovered(null); setProbeResults({}); }} />
+            onChange={(event) => {
+              const nextUrl = event.target.value;
+              setBaseUrl(nextUrl);
+              if (reuseSource && reuseSource.base_url.trim().replace(/\/+$/, "") !== nextUrl.trim().replace(/\/+$/, "")) {
+                setReuseUid("");
+              }
+              setDiscovered(null);
+              setProbeResults({});
+            }} />
         </label>
         <label>API Key
           <span className="model-keybox">
             <input type={showKey ? "text" : "password"} value={key} disabled={disabled}
-              autoComplete="off" placeholder="输入密钥或 $环境变量名"
+              autoComplete="off"
+              placeholder={effectiveReuseUid ? "已复用已保存密钥（留空即沿用，输入则覆盖）" : "输入密钥或 $环境变量名"}
               onChange={(event) => { setKey(event.target.value); setDiscovered(null); setProbeResults({}); }} />
             <button type="button" className="workspace-btn" onClick={() => setShowKey((value) => !value)}>{showKey ? "隐藏" : "显示"}</button>
           </span>

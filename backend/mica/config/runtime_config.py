@@ -50,6 +50,8 @@ SCHEMA: dict[tuple[str, str], _Spec] = {
     ("sleep", "max_item_attempts"): (int, 1, 20, None),
     ("sleep", "tuning_window_days"): (int, 7, 14, (7, 14)),
     ("sleep", "tuning_cooldown_days"): (int, 1, 90, None),
+    ("sleep", "tuning_max_calls_per_night"): (int, 1, 64, None),
+    ("sleep", "tuning_max_tokens_per_night"): (int, 512, 2_000_000, None),
     ("workers", "question_batch_size"): (int, 1, 50, None),
     ("workers", "scheduler_interval_seconds"): (int, 5, 3600, None),
     ("workers", "material_batch_size"): (int, 16, 4096, None),

@@ -40,6 +40,7 @@ from .source_excerpt import (
 )
 from .source_recommendations import DiscoveryModels, parse_json_block
 from .taste import extract_concepts, normalize_concept
+from .taste_scoring import rule_branch_matches
 from .workspace import WorkspaceError, _json
 
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
@@ -578,7 +579,7 @@ def preprocess_batch(
             learned_concepts = taste_context.get("learned_concepts", {}).get((domain, direction_id), [])
             row_keys = row.keys() if hasattr(row, "keys") else ()
             src_title = str(row["source_title"]).strip() if "source_title" in row_keys and row["source_title"] else ""
-            topic_branch = (row["topic_branch"] or "") if "topic_branch" in row_keys else ""
+            topic_branch = (row["topic_branch"] or "") if "topic_branch" in row_keys else None
             material[index] = {
                 "index": index,
                 "title": title,
@@ -589,13 +590,15 @@ def preprocess_batch(
                 **({"depth_floor": depth_floor} if depth_floor is not None else {}),
                 **({"learned_concepts": learned_concepts} if learned_concepts else {}),
                 "direction_guidance": [
-                    f"仅当独立确认分支为「{r['topic_branch']}」时优先：{r['text']}"
+                    f"仅当独立确认分支为「{r['topic_branch']}」时{'优先' if r.get('polarity') == 'prefer' else '降噪'}：{r['text']}"
                     if r.get("topic_branch") and not topic_branch
+                    else f"仅当独立确认未命中任何专题时优先：{r['text']}"
+                    if topic_branch is None and r.get("origin") == "sleep" and not r.get("direction_id") and not r.get("topic_branch")
                     else f"{'优先' if r.get('polarity') == 'prefer' else '降噪'}：{r['text']}"
                     for r in taste_context.get("scoped_rules", [])
                     if r["domain"] == domain and r.get("direction_id", "") in ("", direction_id)
-                    and (r.get("topic_branch", "") in ("", topic_branch)
-                         or (not topic_branch and direction_id and r.get("direction_id") == direction_id and r.get("criterion")))
+                    and rule_branch_matches(r.get("topic_branch") or "", topic_branch,
+                                            strict=r.get("origin") == "sleep" and not r.get("direction_id"))
                 ][:4],
             }
     if not material:

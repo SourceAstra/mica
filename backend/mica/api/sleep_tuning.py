@@ -24,11 +24,14 @@ async def refresh_sleep_tuning(request: Request) -> JSONResponse:
     force = bool(body.get("force", True))
     raw_days = body.get("window_days")
     window_days = int(raw_days) if isinstance(raw_days, int) else None
+    disc = getattr(request.app.state, "discovery", None)
+    budget_day = disc.sleep_day() if disc is not None and hasattr(disc, "sleep_day") else None
     data = await run_in_threadpool(
         request.app.state.sleep_tuning.refresh,
         use_model=use_model,
         force=force,
         window_days=window_days,
+        budget_day=budget_day,
     )
     return JSONResponse(data)
 

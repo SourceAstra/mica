@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, Plus, Search, Sparkles, X } from "lucide-react";
 import { AiStopButton } from "./AiStopButton";
 import { api, message } from "./api";
+import { useAnchoredPopover } from "./useAnchoredPopover";
 import { DiscoveryFeed } from "./DiscoveryFeed";
 import { DiscoveryFocus } from "./DiscoveryFocus";
 import { adapterLabels, discoveryDate, formatRelativeDay, SourceStatus, SourceValueBadge } from "./discoveryDisplay";
@@ -374,8 +375,29 @@ export function DiscoverView({
   const radarDomainChoices = [...new Set([...allDomains, ...clusters.map((c) => c.domain), ...(domainFilter ? [domainFilter] : [])])]
     .sort((a, b) => (domainCounts.get(b) ?? 0) - (domainCounts.get(a) ?? 0));
   const activeDomains = radarDomainChoices.filter((d) => (domainCounts.get(d) ?? 0) > 0 || d === domainFilter);
-  const shownDomains = activeDomains.length > 0 ? activeDomains.slice(0, 8) : radarDomainChoices.slice(0, 6);
+  // 选中项固定留在下拉里（触发行显示其名），不占快选行
+  const poolDomains = activeDomains.filter((d) => d !== domainFilter);
+  const shownDomains = poolDomains.length > 0
+    ? poolDomains.slice(0, 8)
+    : domainFilter ? [] : radarDomainChoices.slice(0, 6);
   const moreDomains = radarDomainChoices.filter((d) => !shownDomains.includes(d));
+  const moreAnchorRef = useRef<HTMLButtonElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const closeMore = useCallback(() => setMoreOpen(false), []);
+  const { pos: moreMenuPos } = useAnchoredPopover({
+    open: moreOpen,
+    anchorRef: moreAnchorRef,
+    popRef: moreMenuRef,
+    onClose: closeMore,
+    estimateH: Math.min(moreDomains.length, 9) * 30 + 8,
+  });
+
+  useEffect(() => {
+    // 菜单随 moreMenuPos 挂载后才滚动；只滚自身，避免 scrollIntoView 连带滚动侧栏
+    const menu = moreMenuRef.current;
+    const item = menu?.querySelector<HTMLElement>(".radar-domain-menu-item.active");
+    if (menu && item) menu.scrollTop = item.offsetTop - (menu.clientHeight - item.clientHeight) / 2;
+  }, [Boolean(moreMenuPos), domainFilter]);
   const dateRangeOptions: { id: DiscoveryDateRange; label: string }[] = [
     { id: "today", label: "今天" },
     { id: "3d", label: "近 3 天" },
@@ -459,7 +481,7 @@ export function DiscoverView({
                 <button
                   type="button"
                   className={`v5-wb-rail-item${!domainFilter ? " active" : ""}`}
-                  onClick={() => { setDomainFilter(""); setMoreOpen(false); }}
+                  onClick={() => setDomainFilter("")}
                 >
                   <span className="v5-wb-rail-label">全部领域</span>
                   {funnel && <span className="v5-wb-rail-count v5-tabular">{funnel.signal_clusters}</span>}
@@ -471,7 +493,7 @@ export function DiscoverView({
                       type="button"
                       key={d}
                       className={`v5-wb-rail-item${domainFilter === d ? " active" : ""}`}
-                      onClick={() => { setDomainFilter(d); setMoreOpen(false); }}
+                      onClick={() => setDomainFilter(d)}
                     >
                       <span className="v5-wb-rail-label">{d}</span>
                       {cnt ? <span className="v5-wb-rail-count v5-tabular">{cnt}</span> : null}
@@ -480,25 +502,40 @@ export function DiscoverView({
                 })}
                 {moreDomains.length > 0 && (
                   <>
-                    {moreOpen && moreDomains.map((d) => (
-                      <button
-                        type="button"
-                        key={d}
-                        className={`v5-wb-rail-item${domainFilter === d ? " active" : ""}`}
-                        onClick={() => setDomainFilter(d)}
-                      >
-                        <span className="v5-wb-rail-label">{d}</span>
-                      </button>
-                    ))}
                     <button
                       type="button"
-                      className="v5-wb-rail-act"
-                      style={{ alignSelf: "flex-start", marginTop: 2 }}
+                      ref={moreAnchorRef}
+                      className={`radar-rail-select${moreDomains.includes(domainFilter) ? " is-active" : ""}`}
+                      aria-haspopup="listbox"
                       aria-expanded={moreOpen}
                       onClick={() => setMoreOpen((v) => !v)}
                     >
-                      {moreOpen ? "收起更多领域 ▴" : `展开其余 ${moreDomains.length} 个领域 ▾`}
+                      <span className="radar-rail-select-label">
+                        {moreDomains.includes(domainFilter) ? domainFilter : `更多 ${moreDomains.length} 个领域`}
+                      </span>
+                      <ChevronDown size={13} aria-hidden="true" className={`radar-rail-select-chev${moreOpen ? " open" : ""}`} />
                     </button>
+                    {moreOpen && moreMenuPos && (
+                      <div className="radar-domain-menu" role="listbox" ref={moreMenuRef} style={moreMenuPos}>
+                        {moreDomains.map((d) => {
+                          const cnt = domainCounts.get(d);
+                          const active = domainFilter === d;
+                          return (
+                            <button
+                              type="button"
+                              key={d}
+                              role="option"
+                              aria-selected={active}
+                              className={`radar-domain-menu-item${active ? " active" : ""}`}
+                              onClick={() => { setDomainFilter(d); setMoreOpen(false); }}
+                            >
+                              <span className="radar-domain-menu-name">{d}</span>
+                              {cnt ? <span className="v5-wb-rail-count v5-tabular">{cnt}</span> : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </>
                 )}
               </div>
@@ -565,7 +602,7 @@ export function DiscoverView({
                   onClick={() => setPipelineOpen((open) => !open)}
                 >
                   <span className="v5-tabular">
-                    采集与萃取漏斗 · 待筛 {funnel ? funnel.unprocessed : "–"} / 精选 {funnel ? funnel.signal_clusters : "–"}
+                    采集与萃取漏斗（{dateRange === "today" ? "今日" : dateRange === "3d" ? "近 3 天" : dateRange === "7d" ? "近 7 天" : dateRange === "30d" ? "近 30 天" : "全部"}）· 待筛 {funnel ? funnel.unprocessed : "–"} / 精选 {funnel ? funnel.signal_clusters : "–"}
                   </span>
                   <ChevronDown size={13} aria-hidden="true" style={pipelineOpen || stage !== "signals" ? { transform: "rotate(180deg)" } : undefined} />
                 </button>
@@ -744,7 +781,7 @@ export function DiscoverView({
       })()}
 
       {tab === "stream" && (pipelineOpen || stage !== "signals" || screening.busy || screeningAttention) && (
-        <RadarCollection funnel={funnel} activeStage={stage} onSelectStage={chooseStage}>
+        <RadarCollection funnel={funnel} activeStage={stage} onSelectStage={chooseStage} dateRange={dateRange} onSelectRange={selectDateRange}>
           {(pipelineOpen || screening.busy || screeningAttention) && <ScreeningStatus {...screening} />}
         </RadarCollection>
       )}
