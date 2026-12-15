@@ -1254,6 +1254,7 @@ class UsageStore:
         days: int = 30,
         limit: int = 120,
         as_of: str | None = None,
+        observation_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """返回近 N 天公开已评候选的特征与裁决，供睡梦参数拟合与反事实回放门禁复用。"""
         cutoff = as_of or _now()
@@ -1263,6 +1264,9 @@ class UsageStore:
             since = ""
         items = sorted(
             ((k, s, v) for k, s in cls.public_article_signals(db, since, cutoff).items()
+             if not observation_ids or any(
+                 isinstance(m, dict) and m.get("rule_id") in observation_ids and m.get("status") in ("match", "miss")
+                 for m in ((s.get("evidence") or {}).get("screening") or {}).get("preference_matches") or ())
              if (v := canonical_verdict(s.get("verdict") or s.get("rating"), s.get("reason"))) in ("high_value", "useful", "too_shallow", "irrelevant")),
             key=lambda x: (str(x[1].get("updated_at") or ""), x[0]),
             reverse=True,
@@ -1291,23 +1295,24 @@ class UsageStore:
         out: list[dict[str, Any]] = []
         for key, sig, verdict in items:
             ev = sig.get("evidence") or {}
-            screening, card = ev.get("screening") or {}, ev.get("card") or {}
+            brief, card = ev.get("screening") or {}, ev.get("card") or {}
             cid = str(ev.get("candidate_id") or (sig.get("target_id") if sig.get("target_type") == "candidate" else "") or cluster_to_cand.get(str(sig.get("target_id") or ""), ""))
             cand = cand_rows.get(cid)
-            brief, score_meta = (_json_dict(cand["brief_json"]), _json_dict(cand["score_json"])) if cand else ({}, {})
-            adapter = str((cand["adapter"] if cand else "") or ev.get("adapter") or "").strip()
-            source_tier = parse_source_tier(cand["source_config_json"]) if cand else str(ev.get("source_tier") or "").strip()
-            metrics = [str(x).strip() for x in (score_meta.get("metrics") or brief.get("metrics") or []) if str(x).strip()][:3]
-            ev_level = str(score_meta.get("evidence_level") or brief.get("evidence_level") or ("primary" if is_primary_source(adapter, source_tier) else "secondary")).strip().lower()
-            raw_concepts = score_meta.get("concepts") or brief.get("concepts") or ev.get("concepts") or sig.get("concepts") or []
-            raw_depth = score_meta.get("depth") if "depth" in score_meta else brief.get("depth")
+            cand = cand if cand and cand["material_revision"] == ev.get("material_revision") else None
+            adapter = str(ev.get("adapter") or (cand["adapter"] if cand else "") or "").strip()
+            source_tier = str(ev.get("source_tier") or (parse_source_tier(cand["source_config_json"]) if cand else "")).strip()
+            metrics = [str(x).strip() for x in (brief.get("metrics") or []) if str(x).strip()][:3]
+            ev_level = str(brief.get("evidence_level") or ("primary" if is_primary_source(adapter, source_tier) else "secondary")).strip().lower()
+            raw_concepts = brief.get("concepts") or ev.get("concepts") or sig.get("concepts") or []
+            raw_depth = brief.get("depth")
             out.append({
                 "article_key": key,
                 "feedback_id": str(sig.get("feedback_id") or ""),
                 "feedback_at": str(sig.get("updated_at") or "") if not sig.get("adopted") else "",
-                "seen_at": str(cand["seen_at"] or "") if cand else "",
+                "seen_at": str(ev.get("seen_at") or (cand["seen_at"] if cand else "") or ""),
+                "material_revision": ev.get("material_revision"),
                 "excerpt": str((ev.get("excerpt") if ev.get("excerpt_from_source") is True else
-                               cand["excerpt"] if cand and cand["material_revision"] == ev.get("material_revision") else "") or ""),
+                               cand["excerpt"] if cand else "") or ""),
                 "verdict": verdict,
                 "candidate_id": cid,
                 "source_id": str(ev.get("source_id") or (cand["source_id"] if cand else "") or "").strip(),
@@ -1315,16 +1320,19 @@ class UsageStore:
                 "source_tier": source_tier,
                 "domain": str(ev.get("domain") or (cand["source_domain"] if cand else "") or card.get("domain") or "").strip(),
                 "confirmed_direction_id": str(ev.get("direction_id") or "").strip(),
-                "topic_branch": str(score_meta.get("topic_branch") or brief.get("topic_branch") or ev.get("topic_branch") or "").strip(),
-                "title": str(score_meta.get("title") or brief.get("title") or screening.get("title") or card.get("title") or ev.get("title") or (cand["title"] if cand else "") or "").strip(),
-                "summary": str(brief.get("summary") or screening.get("summary") or card.get("summary") or ev.get("excerpt") or (cand["excerpt"] if cand else "") or "").strip(),
+                "topic_branch": str(ev.get("topic_branch") or "").strip(),
+                "cluster_key": str(brief.get("cluster_key") or ""),
+                "title": str(brief.get("title") or card.get("title") or ev.get("title") or (cand["title"] if cand else "") or "").strip(),
+                "summary": str(brief.get("summary") or card.get("summary") or ev.get("excerpt") or (cand["excerpt"] if cand else "") or "").strip(),
                 "url": str(ev.get("url") or (cand["url"] if cand else "") or "").strip(),
                 "concepts": [str(c).strip().lower() for c in raw_concepts if str(c).strip()][:10],
                 "metrics": metrics,
                 "depth": float(raw_depth) if raw_depth is not None else (3.0 if metrics else 2.0),
-                "signal_type": str(score_meta.get("signal_type") or brief.get("signal_type") or screening.get("signal_type") or card.get("signal_type") or "trend").strip(),
+                "signal_type": str(brief.get("signal_type") or card.get("signal_type") or "trend").strip(),
                 "evidence_level": ev_level if ev_level in ("primary", "secondary", "noise") else "secondary",
                 "verified_claims": brief.get("verified_claims") or brief.get("quantitative_claims") or [],
+                "preference_matches": [dict(match) for match in (brief.get("preference_matches") or [])
+                                       if isinstance(match, dict)] if not sig.get("adopted") else [],
             })
         return out
 
@@ -1544,6 +1552,8 @@ class UsageStore:
         return {
             "version": 1, "candidate_id": candidate["id"], "source_id": candidate["source_id"],
             "material_revision": candidate["material_revision"], "url": candidate["url"],
+            "seen_at": candidate["seen_at"], "excerpt_from_source": True,
+            "adapter": candidate["adapter"], "source_tier": parse_source_tier(candidate["source_config_json"]),
             "title": candidate["title"][:500], "excerpt": candidate["excerpt"] or "",
             "source_title": candidate["source_title"][:300], "domain": candidate["source_domain"],
             "topic": str(brief.get("topic") or candidate["source_domain"])[:300],
@@ -1551,9 +1561,13 @@ class UsageStore:
             "direction_id": direction.get("id", ""),
             "direction_name": direction.get("name", ""), "batches": batches,
             "concepts": [str(x).strip() for x in (brief.get("concepts") or []) if str(x).strip()][:8],
-            "screening": {key: str(brief.get(key) or "")
+            "screening": {**{key: str(brief.get(key) or "")
                           for key in ("title", "summary", "signal_type", "core_claim", "core_claim_evidence",
-                                      "core_result", "core_result_evidence")},
+                                      "core_result", "core_result_evidence", "cluster_key")},
+                          **{key: brief.get(key) for key in ("depth", "metrics", "evidence_level", "verified_claims")},
+                          "key_points": [str(point) for point in (brief.get("key_points") or [])],
+                          "preference_matches": [dict(match) for match in (brief.get("preference_matches") or [])
+                                                 if isinstance(match, dict)]},
             "card": {key: str(context.get(key) or "")[:1500]
                      for key in ("title", "summary", "domain", "signal_type")},
         }

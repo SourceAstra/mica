@@ -50,6 +50,7 @@ export function SleepLearningSummary({
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const log = run?.change_log;
+  const observations = Object.values(log?.rule_replay ?? {});
   const actions = run?.searches || [];
   const searched = actions.filter((action) => action.run_day === run?.day)
     .reduce((total, action) => total + action.imported, 0);
@@ -100,6 +101,12 @@ export function SleepLearningSummary({
           {run.taste_revision != null && <>画像 {log?.from_revision != null ? `v${log.from_revision} → ` : ""}v{run.taste_revision}{" · "}</>}
           读入 {run.ingested ?? run.changed ?? 0} · 复盘完成 {run.articles ?? 0} · 待补跑 {run.pending_after ?? 0} · 实际生效 {run.effective_changes ?? log?.effective_changes ?? 0}
           {Boolean(log?.depth_changes?.length) && ` · ${log?.depth_changes?.length} 个方向深度变化`}
+        </p>}
+        {observations.length > 0 && <p>
+          选材偏好 · 验证通过 {observations.filter(r => r.status === "improved").length}
+          {" · "}待验证 {observations.filter(r => r.status === "pending").length}
+          {" · "}暂无增益 {observations.filter(r => r.status === "no_gain").length}
+          {" · "}已停用 {observations.filter(r => r.status === "rejected").length}
         </p>}
         {Boolean(log?.depth_changes?.length) && <ul>
           {log?.depth_changes?.map((change) => <li key={change.topic}>

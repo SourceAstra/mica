@@ -94,7 +94,14 @@ export type SleepSearchAction = {
   trial?: { independent: number; judged: number; qualified: number; error?: string } | null;
 };
 
+type PreferenceReplay = {
+  status: "pending" | "no_gain" | "improved" | "rejected";
+  evaluated: number;
+  matched?: number;
+};
+
 export type SleepChangeLog = {
+  rule_replay?: Record<string, PreferenceReplay>;
   sleep_day?: string;
   from_revision?: number;
   to_revision?: number;
@@ -1269,6 +1276,11 @@ export type TasteTopic = {
 };
 
 export type EditorialRule = {
+  replay?: PreferenceReplay;
+  match_when?: string;
+  not_enough?: string;
+  domain?: string;
+  topic_branch?: string;
   id: string;
   polarity: "prefer" | "suppress";
   text: string;

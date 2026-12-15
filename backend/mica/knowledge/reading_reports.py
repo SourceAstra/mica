@@ -30,7 +30,7 @@ _CLAIM_NUMBERS = re.compile(
 )
 _METRICS = re.compile(r"[-+]?\d+(?:[.,]\d+)*(?:[ \t]*(?:[%％‰]|(?:ns|us|µs|μs|ms|s|Hz|kHz|MHz|GHz|B|KB|MB|GB|TB|KiB|MiB|GiB|W|kW|J|kJ|FLOPS|TFLOPS|tokens/s)\b|毫秒|微秒|纳秒|秒|分钟|小时|倍|亿|万))?")
 _PRIORITY = re.compile(r"method|result|limitation|evaluation|experiment|discussion|conclusion|方法|结果|限制|实验|评估|结论", re.I)
-# 伴读证据协议版本：v6 起睡梦学习仅消费经原文子串校验的逐字引文（review_quotes），不再接收伴读模型改写句。
+# 伴读证据协议版本：逐字引文用于事实核验，内置报告原稿仅提供语义上下文。
 CLAIM_VERIFICATION_VERSION = 6
 
 _MARKDOWN_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+([^\r\n]+)\r?$", re.M)

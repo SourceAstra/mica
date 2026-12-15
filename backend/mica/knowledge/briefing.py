@@ -46,6 +46,7 @@ from mica.knowledge.taste import (
     extract_concepts,
     normalize_concept,
     prepare_taste_lookup,
+    live_preferences,
     score_cluster_with_taste,
 )
 from mica.knowledge.usage import UsageStore, canonical_article_key, is_primary_source as _is_primary_source, parse_source_tier
@@ -397,8 +398,10 @@ class BriefingService:
                 and (is_historical_day or existing_row["ranking_version"] == _RANKING_VERSION)):
                 return {"day": target_day, "cached": True}
 
+            preferences = live_preferences(db, taste_state)
         config = get_worker_settings(self.workspace)["value"]
         taste_lookup = prepare_taste_lookup(taste_state)
+        taste_lookup["preferences"] = preferences
         direction_topics = taste_lookup["direction_topics"]
         direction_depths = {key: t["depth_floor"] for key, t in direction_topics.items()}
         learning_refs = self.taste.feedback_references()
@@ -729,6 +732,7 @@ class BriefingService:
                 "grounded_quotes": quotes,
                 "ranking_quotes": source_quotes,
                 "verified_claims": verified_claims,
+                "preference_matches": brief.get("preference_matches") or (),
                 "evidence_direction_id": soft_direction,
                 "evidence_text": excerpt,
                 "direction_fit": direction_fit,
@@ -893,6 +897,8 @@ class BriefingService:
                     "metrics": primary["metrics"],
                     "grounded_quotes": primary.get("ranking_quotes") or (),
                     "verified_claims": primary.get("verified_claims") or (),
+                    "preference_matches": primary["preference_matches"],
+                    "excerpt": primary["excerpt"],
                     "evidence_direction_id": primary.get("evidence_direction_id") or "",
                     "evidence_preference_blocked": not sleep_allowed,
                     "sleep_evidence_scale": sleep_scale,
@@ -928,6 +934,8 @@ class BriefingService:
             is_auth = scored["is_auth"]
             score = scored["score"]
 
+            matched_ids = scored["sleep_rule_ids"] or scored["shadow_sleep_rule_ids"]
+            preference_text = next((r["text"] for r in preferences if r["id"] in matched_ids), "")
             breakdown = {
                 "quality": quality_score,
                 "taste": taste_score,
@@ -939,12 +947,12 @@ class BriefingService:
                 "sleep_direction_evidence": sleep_dir_evidence,
                 "sleep_evidence_quote": scored.get("sleep_evidence_quote") or "",
                 "sleep_evidence_reason": (
-                    f"{sleep_reason}｜对口依据：「{sleep_dir_evidence}」｜加分依据：「{scored.get('sleep_evidence_quote') or ''}」"
+                    f"{preference_text or sleep_reason}｜对口依据：「{sleep_dir_evidence}」｜加分依据：「{scored.get('sleep_evidence_quote') or ''}」"
                     if scored["sleep_evidence"] > 0
                     else (
-                        f"影子观测中（待留出验证通过后放权）｜对口依据：「{sleep_dir_evidence}」｜候选依据：「{scored.get('shadow_sleep_evidence_quote') or ''}」"
+                        f"观察中，未加分 · {preference_text or sleep_reason}｜对口依据：「{sleep_dir_evidence}」｜候选依据：「{scored.get('shadow_sleep_evidence_quote') or ''}」"
                         if scored.get("shadow_sleep_rule_ids")
-                        else (sleep_reason if not sleep_allowed else f"{sleep_reason}，但未命中可核验定量对照")
+                        else (sleep_reason if not sleep_allowed else f"{sleep_reason}，未命中已验证偏好")
                     )
                 ),
                 "taste_revision": taste_state["revision"],
@@ -969,6 +977,8 @@ class BriefingService:
                 why_you = f"与智库《{conflict_summary[5:35]}》存在边界冲突"
             elif matched_probes:
                 why_you = f"命中探针：{matched_probes[0]['text'][:32]}"
+            elif scored["sleep_evidence"] > 0 and preference_text:
+                why_you = f"符合选材偏好 · {preference_text}"
             elif fit.direction_id or fit.weak_match:
                 why_you = " · ".join(part for part in (fit.name, fit.reason) if part)
             elif matched_concepts:
@@ -1127,6 +1137,8 @@ class BriefingService:
                 return {"day": target_day, "interrupted": True}
             if not db.execute("SELECT 1 FROM taste_models WHERE revision=? AND is_active=1",
                               (taste_state["revision"],)).fetchone():
+                return {"day": target_day, "interrupted": True}
+            if preferences and preferences != live_preferences(db):
                 return {"day": target_day, "interrupted": True}
             if not force and db.execute(
                 "SELECT 1 FROM daily_briefings WHERE day=? AND taste_revision=? AND profile_revision_id IS ?"

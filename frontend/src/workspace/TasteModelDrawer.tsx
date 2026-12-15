@@ -608,7 +608,7 @@ export function TasteModelDrawer({
                       <div key={r.id} className="v5-sleep-row">
                         <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
                           <span className={`v5-badge ${r.polarity === "prefer" ? "mica" : "danger"}`} style={{ marginRight: 6 }}>
-                            {r.polarity === "prefer" ? "新增保留" : "新增降噪"}
+                            {sleepSummary.rule_replay?.[r.id] ? "新增观察" : r.polarity === "prefer" ? "新增保留" : "新增降噪"}
                           </span>
                           {r.text}
                         </span>
@@ -1034,6 +1034,10 @@ export function TasteModelDrawer({
               <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
                 {rules.map((rule) => {
                   const isEditing = editingRuleId === rule.id;
+                  const replay = rule.replay;
+                  const stage = replay && ({
+                    pending: "观察中，未加分", improved: "验证通过", no_gain: "暂无增益，未加分", rejected: "已停用",
+                  })[replay.status];
                   return (
                     <div key={rule.id} className="v5-rule-item" style={{ flexWrap: isEditing ? "wrap" : undefined }}>
                       {isEditing ? (
@@ -1074,14 +1078,22 @@ export function TasteModelDrawer({
                         </div>
                       ) : (
                         <>
-                          <div style={{ minWidth: 0 }}>
+                          <div style={{ minWidth: 0, flex: "1 1 220px", overflowWrap: "anywhere" }}>
                             <p style={{ margin: "0 0 2px", fontSize: 12.5 }}>
                               <span className={`v5-badge ${rule.polarity === "prefer" ? "mica" : "danger"}`} style={{ marginRight: 6 }}>
-                                {rule.polarity === "prefer" ? "优先保留" : "自动降噪"}
+                                {stage || (rule.polarity === "prefer" ? "优先保留" : "自动降噪")}
                               </span>
                               {rule.text}
                             </p>
-                            <small style={{ color: "var(--v5-muted)", fontSize: 11 }}>{rule.evidence}</small>
+                            {rule.match_when && <div style={{ fontSize: 12 }}>
+                              <div>关注 {rule.match_when}</div>
+                              <div>不足以判断的情形 · {rule.not_enough}</div>
+                            </div>}
+                            <small style={{ color: "var(--v5-muted)", fontSize: 11 }}>
+                              {[rule.domain, rule.topic_branch, rule.evidence].filter(Boolean).join(" · ")}
+                              {replay && ` · 独立评价 ${replay.evaluated} 篇`}
+                              {replay?.matched != null && ` · 命中 ${replay.matched} 篇`}
+                            </small>
                           </div>
                           <div style={{ display: "flex", gap: 5, flex: "none" }}>
                             <button

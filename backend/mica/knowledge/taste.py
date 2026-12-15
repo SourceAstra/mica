@@ -48,9 +48,34 @@ from mica.knowledge.taste_scoring import (
     extract_concepts,
     normalize_concept,
     prepare_taste_lookup,
+    preference_observation,
+    semantic_preference,
     scoped_concepts,
     score_cluster_with_taste,
 )
+
+
+def live_preferences(db: Any, state: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    if state is None:
+        row = db.execute("SELECT payload_json FROM taste_models WHERE is_active=1").fetchone()
+        state = json.loads(row[0]) if row else {}
+    rules = [r for r in state.get("editorial_rules", []) if semantic_preference(r)]
+    if not rules:
+        return []
+    config = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
+    sleep = json.loads(config[0]).get("sleep", {}) if config else {}
+    if sleep.get("enabled") is False or sleep.get("use_model") is not True:
+        return []
+
+    def dependencies(rule: dict[str, Any]) -> set[str]:
+        return set(rule["feedback_ids"]).union((rule.get("replay") or {}).get("feedback_ids", []))
+
+    valid = UsageStore.valid_public_feedback_ids(db, set().union(*(dependencies(r) for r in rules)))
+    profile = (ProfileStore._active(db) or {}).get("profile") or {}
+    directions = {(d["domain"], d["id"]) for d in profile.get("discovery_directions", []) if d.get("sleep_public_name")}
+    return [r for r in rules if dependencies(r) <= valid and r["domain"] in profile.get("domains", [])
+            and (not r.get("direction_id") or (r["domain"], r["direction_id"]) in directions)]
+
 
 class TasteModelService:
     def __init__(
@@ -1148,6 +1173,7 @@ class TasteModelService:
             for ref in (entry.get("feedback_ids") or []) if isinstance(ref, str)
         }
         refs.update(ref for ref in (prev_cal.get("calibration_refs") or []) if isinstance(ref, str))
+        refs.update(fid for r in previous_rules for fid in (r.get("replay") or {}).get("feedback_ids", []))
         with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
             valid_refs = self.usage.valid_public_feedback_ids(db, refs)
 
@@ -1170,9 +1196,10 @@ class TasteModelService:
         depth_by_topic = {key: entry for key, entry in learned_depth.items() if effective(entry)}
         retired_texts = {str(t).strip() for t in (incoming.get("retire_rules") or []) if str(t).strip()}
         rules_by_text = {
-            (rule["polarity"], rule["text"], rule.get("direction_id") or rule.get("domain", ""), rule.get("topic_branch") or ""): rule
+            (rule["polarity"], rule["text"], rule.get("direction_id") or rule.get("domain", ""), rule.get("topic_branch") or ""): dict(rule)
             for rule in previous_rules if not rule.get("locked")
-            and (rule.get("origin") == "manual" or (effective(rule) and rule.get("text", "") not in retired_texts))
+            and (rule.get("origin") == "manual" or (rule.get("criterion") and effective(rule)
+                 and rule.get("expires_on", "") >= now_utc.date().isoformat() and rule.get("text", "") not in retired_texts))
         }
         for entry in incoming.get("contributions") or []:
             if not effective(entry):
@@ -1197,6 +1224,11 @@ class TasteModelService:
                 rule_scope = entry.get("direction_id") or entry.get("domain", "")
                 rkey = (pol, txt, rule_scope, entry.get("topic_branch") or "")
                 prev_r = rules_by_text.get(rkey)
+                if entry.get("criterion") == "semantic_v1":
+                    if not prev_r:
+                        # 一次接收即一个不可变版本，删除后重新归纳不能复用旧匹配。
+                        rules_by_text[rkey] = {**entry, "id": _id(), "origin": "sleep", "locked": False}
+                    continue
                 merged_ids = (
                     list(dict.fromkeys([*(prev_r.get("feedback_ids") or []), *(entry.get("feedback_ids") or [])]))
                     if prev_r and prev_r.get("origin") == "sleep"
@@ -1344,8 +1376,12 @@ class TasteModelService:
 
         topics.sort(key=lambda item: (bool(item.get("pinned")), float(item.get("affinity", 0))), reverse=True)
 
-        # 6. 锁定条款 100% 保留，手动条款保留，睡梦条款按作用域至多 3 条、总未锁定上限 16 条
-        locked_rules = [dict(r) for r in (state.get("editorial_rules") or []) if r.get("locked")]
+        # 锁定保留排序优先级，不绕过语义偏好的有效证据门槛。
+        locked_rules = [dict(r) for r in previous_rules if r.get("locked")
+                        and (r.get("criterion") != "semantic_v1" or effective(r))]
+        for rule in (*locked_rules, *rules_by_text.values()):
+            if not set((rule.get("replay") or {}).get("feedback_ids", [])) <= valid_refs:
+                rule["replay"] = {"status": "pending", "evaluated": 0}
         locked_sigs = {
             (r.get("polarity"), r.get("text"), r.get("direction_id") or r.get("domain", ""), r.get("topic_branch") or "")
             for r in locked_rules
@@ -1356,7 +1392,13 @@ class TasteModelService:
             if key in locked_sigs or rule.get("origin") == "manual":
                 continue
             sleep_by_scope[key[2]].append(rule)
-        sleep_unlocked = [r for grp in sleep_by_scope.values() for r in grp[-3:]]
+
+        def priority(rule: dict[str, Any]) -> tuple[int, int]:
+            replay = rule.get("replay") or {}
+            return {"improved": 3, "no_gain": 1, "rejected": 0}.get(replay.get("status"), 2), int(replay.get("evaluated", 0))
+
+        sleep_unlocked = [r for grp in sleep_by_scope.values() for r in sorted(grp, key=priority)[-3:]]
+        sleep_unlocked.sort(key=priority)
         unlocked_rules = [*manual_unlocked, *sleep_unlocked[-(max(0, 16 - len(manual_unlocked))):]] if len(manual_unlocked) < 16 else manual_unlocked[:16]
 
         clean_signals = base["source_signals"]
@@ -1783,7 +1825,7 @@ class TasteModelService:
         today = utc_now().date().isoformat()
         sleep_rule_refs = {
             ref for r in state.get("editorial_rules", [])
-            if not (r.get("origin") == "manual" or r.get("locked"))
+            if not (r.get("origin") == "manual" or r.get("locked") or r.get("criterion") == "semantic_v1")
             for ref in (r.get("feedback_ids") or []) if isinstance(ref, str)
         }
         valid_rule_refs = set()
@@ -1792,13 +1834,15 @@ class TasteModelService:
                 valid_rule_refs = self.usage.valid_public_feedback_ids(db, sleep_rule_refs)
         approved_rules = [
             rule for rule in state.get("editorial_rules", [])
-            if rule.get("origin") == "manual" or rule.get("locked") or (
+            if rule.get("criterion") != "semantic_v1" and (rule.get("origin") == "manual" or rule.get("locked") or (
                 len(rule.get("feedback_ids") or []) >= 2
                 and (rule.get("replay") or {}).get("status") == "improved"
                 and rule.get("expires_on", "9999-12-31") >= today
                 and set(rule["feedback_ids"]) <= valid_rule_refs
-            )
+            ))
         ]
+        with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
+            preferences = live_preferences(db, state)
         public = self.public_prompt_context(state={**state, "editorial_rules": approved_rules}, connection=connection)
         feedback_refs = self.feedback_references(connection=connection)
         feedback_scopes = {ref["id"]: (ref["domain"], ref["direction_id"]) for ref in feedback_refs}
@@ -1825,6 +1869,8 @@ class TasteModelService:
             "hard_suppressions": [{"term": term, "manual": True} for term, rule in manual_concepts.items()
                                   if rule.get("polarity") == "suppress"],
             "scoped_rules": [rule for rule in approved_rules if rule.get("domain")],
+            "observation_rules": [{k: r.get(k) for k in ("id", "domain", "direction_id", "topic_branch",
+                                   "scope_kind", "match_when", "not_enough")} for r in preferences],
             "feedback_refs": feedback_refs,
         }
 
@@ -1955,16 +2001,21 @@ class TasteModelService:
 
         rules = payload["editorial_rules"]
         candidates = [rule for rule in rules if rule.get("accepted_at") and rule.get("evidence_refs")
+                      and (rule.get("criterion") != "semantic_v1" or semantic_preference(rule))
                       and rule.get("replay", {}).get("status") != "rejected"]
         if not candidates:
             return {}
-        evals = self.usage.recent_evaluated_candidates(db, days=30, limit=120, as_of=as_of_iso)
+        observed = {r["id"] for r in candidates if r.get("criterion") == "semantic_v1"}
+        evals = self.usage.recent_evaluated_candidates(
+            db, days=30, limit=120, as_of=as_of_iso,
+            observation_ids=observed if len(observed) == len(candidates) else None,
+        )
         active_profile = (self.profiles.current() or {}).get("profile") or {}
         has_dirs = bool(active_profile.get("discovery_directions"))
         enriched_cache: dict[Any, dict[str, Any]] = {}
 
         def _enrich_holdout(row: dict[str, Any]) -> dict[str, Any]:
-            cache_key = row.get("candidate_id") or id(row)
+            cache_key = row["article_key"]
             if cache_key in enriched_cache:
                 return enriched_cache[cache_key]
             is_prim = is_primary_source(row["adapter"], row["source_tier"])
@@ -1975,7 +2026,7 @@ class TasteModelService:
                 enriched_cache[cache_key] = out
                 return out
             cand_row = {
-                "id": row.get("candidate_id") or "", "material_revision": 0,
+                "id": row.get("candidate_id") or "", "material_revision": row.get("material_revision"),
                 "domain": row.get("domain") or "", "title": row.get("title") or "",
                 "excerpt": row.get("excerpt") or "", "url": row.get("url") or "",
             }
@@ -2004,23 +2055,41 @@ class TasteModelService:
             rule_branch = str(rule.get("topic_branch") or "")
             cited = {ref["article_key"] for ref in rule["evidence_refs"]}
             accepted_at = rule["accepted_at"]
-            holdout = [
-                _enrich_holdout(row)
-                for row in evals if row["domain"] == rule["domain"]
-                and (
-                    (rule_dir and row["confirmed_direction_id"] == rule_dir and (not rule_branch or row["topic_branch"] == rule_branch))
-                    or (not rule_dir and (row.get("topic_branch") or "") == rule_branch)
-                )
-                and row["seen_at"] > accepted_at and row["feedback_at"] > accepted_at and row["article_key"] not in cited
-            ]
+            semantic = rule.get("criterion") == "semantic_v1"
+            events = {r["cluster_key"] for r in rule["evidence_refs"] if r.get("cluster_key")}
+            holdout = []
+            for row in evals:
+                if (row["domain"] != rule["domain"] or row["seen_at"] <= accepted_at
+                        or row["feedback_at"] <= accepted_at or row["article_key"] in cited):
+                    continue
+                if semantic:
+                    if row.get("material_revision") is None or not preference_observation(rule, row):
+                        continue
+                    if event := row.get("cluster_key"):
+                        if event in events:
+                            continue
+                        events.add(event)
+                elif not ((rule_dir and row["confirmed_direction_id"] == rule_dir
+                           and (not rule_branch or row["topic_branch"] == rule_branch))
+                          or (not rule_dir and (row.get("topic_branch") or "") == rule_branch)):
+                    continue
+                holdout.append(_enrich_holdout(row))
             positive = sum(row["verdict"] in ("useful", "high_value") for row in holdout)
-            result = {"evaluated": len(holdout), "status": "pending"}
+            result = {"evaluated": len(holdout), "status": "pending", "positive": positive}
+            if semantic:
+                matched = [row for row in holdout if preference_observation(rule, row)[0] == "match"]
+                result["matched"] = len(matched)
+                result["false_matches"] = sum(row["verdict"] in ("irrelevant", "too_shallow") for row in matched)
+                # 本轮只使用上次已观察到的反例调权，避免用本轮新标签选择回放分值。
+                previous = rule.get("replay") or {}
+                result["strength"] = 1 - previous.get("false_matches", 0) / (1 + previous.get("matched", 0))
+                result["feedback_ids"] = [row["feedback_id"] for row in holdout]
             if positive >= 2 and len(holdout) - positive >= 2:
                 base_state = {**payload, "editorial_rules": [r for r in rules if r["id"] != rule["id"]]}
                 applied_state = {
                     **payload,
                     "editorial_rules": [
-                        {**r, "replay": {**(r.get("replay") or {}), "status": "improved"}} if r["id"] == rule["id"] else r
+                        {**r, "replay": {**result, "status": "improved"}} if r["id"] == rule["id"] else r
                         for r in rules
                     ],
                 }
@@ -2032,7 +2101,7 @@ class TasteModelService:
                 result.update(
                     baseline_score=round(0.5 * base_win + 0.5 * base_ndcg, 4),
                     final_score=round(0.5 * app_win + 0.5 * app_ndcg, 4),
-                    gain=round(0.5 * win_delta + 0.5 * ndcg_delta, 4),
+                    gain=round(0.5 * win_delta + 0.5 * ndcg_delta, 4), win_delta=win_delta, ndcg_delta=ndcg_delta,
                     status=status,
                 )
             results[rule["id"]] = result
@@ -2163,9 +2232,14 @@ class TasteModelService:
                 + len(new_cal.get("domain_biases") or {})
                 + len(new_cal.get("feature_weights") or {})
             )
+        def active_ids(items: list[dict[str, Any]]) -> set[str]:
+            return {r["id"] for r in items if (r.get("replay") or {}).get("status") == "improved"}
+
+        changed_rules = active_ids(old_rules) ^ active_ids(new_rules)
+        changed_domains.update(r["domain"] for r in (*old_rules, *new_rules) if r["id"] in changed_rules)
         effective_changes = (
             len(concepts_added_prefer) + len(concepts_added_suppress)
-            + len(depth_changes) + len(rules_added) + len(rules_removed)
+            + len(depth_changes) + len(changed_rules)
             + len(searches_spawned or []) + cal_changed
         )
         change_log = {

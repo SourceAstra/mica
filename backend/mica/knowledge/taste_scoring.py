@@ -21,7 +21,7 @@ from mica.knowledge.workspace import utc_now
 
 HALF_LIFE_DAYS = 30.0
 DECAY_LAMBDA = math.log(2.0) / HALF_LIFE_DAYS
-TASTE_PROJECTION_VERSION = 6
+TASTE_PROJECTION_VERSION = 7
 KNOWN_FEEDBACK_REVISION_SOURCE = "known_feedback"
 # 方向 topic 的唯一基线亲和度：从未评价、评过又撤销、改评后三个状态共用同一默认值。
 DIRECTION_TOPIC_BASELINE_AFFINITY = 0.55
@@ -219,11 +219,61 @@ def rule_branch_matches(required: str, actual: str | None, *, strict: bool) -> b
     return actual is None or required == actual or (not strict and not required)
 
 
+def verified_preference_quote(value: Any, sources: list[str]) -> str:
+    quote = value.strip() if isinstance(value, str) else ""
+    return quote if 12 <= len(quote) <= 240 and any(quote in s for s in sources) else ""
+
+
+def semantic_preference(rule: dict[str, Any]) -> bool:
+    if (rule.get("criterion") != "semantic_v1" or rule.get("origin") != "sleep"
+            or rule.get("polarity") != "prefer" or not rule.get("domain") or not rule.get("id")
+            or not rule.get("accepted_at") or not rule.get("match_when") or not rule.get("not_enough")
+            or (rule.get("replay") or {}).get("status") == "rejected"
+            or (rule.get("expires_on") or "") < utc_now().date().isoformat()):
+        return False
+    refs = rule.get("evidence_refs") or []
+    return (set(rule.get("feedback_ids") or []) == {r["feedback_id"] for r in refs}
+            and len({r["article_key"] for r in refs if r.get("role") == "support"
+                     and r.get("excerpt") and r.get("material_revision") is not None}) >= 2)
+
+
+def preference_scope_matches(rule: dict[str, Any], domain: str, direction: str, branch: str | None) -> bool:
+    return (rule["domain"] == domain and (rule.get("direction_id") or "") == direction
+            and (rule.get("scope_kind") == "domain"
+                 or rule_branch_matches(rule.get("topic_branch") or "", branch, strict=True)))
+
+
+def preference_observation(rule: dict[str, Any], item: dict[str, Any]) -> tuple[str, str] | None:
+    if not preference_scope_matches(rule, item.get("domain", ""), item.get("confirmed_direction_id") or "",
+                                    item.get("topic_branch") or ""):
+        return None
+    for record in item.get("preference_matches") or ():
+        if not isinstance(record, dict) or record.get("rule_id") != rule["id"]:
+            continue
+        status = record.get("status")
+        if status == "miss":
+            return status, ""
+        quote = verified_preference_quote(record.get("quote"), [item.get("excerpt") or ""])
+        if status == "match" and quote:
+            return status, quote
+    return None
+
+
+def _semantic_matches(item: dict[str, Any], lookup: dict[str, Any], shadow: bool) -> list[tuple[str, str]]:
+    if (item.get("known_penalty") or item.get("excl_hits") or item.get("evidence_preference_blocked")
+            or item.get("evidence_level") not in ("primary", "secondary")):
+        return []
+    return [(rule["id"], obs[1]) for rule in lookup.get("preferences", ())
+            if ((rule.get("replay") or {}).get("status") == "improved") != shadow
+            and (obs := preference_observation(rule, item)) and obs[0] == "match"]
+
+
 def _matching_sleep_matches(item: dict[str, Any], lookup: dict[str, Any], *, shadow: bool = False) -> list[tuple[str, str]]:
+    matches = _semantic_matches(item, lookup, shadow)
     domain, direction = item.get("domain"), (item.get("confirmed_direction_id") or item.get("evidence_direction_id") or "")
     if (not domain or item.get("evidence_level") != "primary" or item.get("known_penalty")
             or item.get("excl_hits") or item.get("evidence_preference_blocked")):
-        return []
+        return matches
     branch = str(item.get("topic_branch") or "")
     quotes = item.get("grounded_quotes") or ()
     verified_claims = item.get("verified_claims") or ()
@@ -234,9 +284,6 @@ def _matching_sleep_matches(item: dict[str, Any], lookup: dict[str, Any], *, sha
         criteria.extend((False, rb, name, conds, rid) for rb, name, conds, rid in criteria_map.get((domain, direction), ()))
     # 无方向规则按 (domain, "") 索引，严格精确匹配 topic_branch（空分支只配空分支，绝不暗扩整域）
     criteria.extend((True, rb, name, conds, rid) for rb, name, conds, rid in criteria_map.get((domain, ""), ()))
-    if not criteria:
-        return []
-    matches: list[tuple[str, str]] = []
     for strict_branch, required_branch, name, conditions, rule_id in criteria:
         if not rule_branch_matches(required_branch, branch, strict=strict_branch):
             continue
@@ -297,6 +344,7 @@ def prepare_taste_lookup(taste_state: dict[str, Any]) -> dict[str, Any]:
                 else:
                     shadow_criteria[(rule["domain"], direction)].append(entry)
     return {
+        "preferences": [r for r in taste_state.get("editorial_rules") or () if semantic_preference(r)],
         "sleep_criteria": criteria,
         "shadow_sleep_criteria": shadow_criteria,
         "scoped_pos": scoped_pos,
@@ -443,7 +491,9 @@ def score_cluster_with_taste(item: dict[str, Any], lookup: dict[str, Any]) -> di
     shadow_sleep_rules = [rule_id for rule_id, _ in matched_shadow]
     shadow_sleep_quote = next((q for _, q in matched_shadow if q), "")
     sleep_scale = max(0.0, min(1.0, float(item.get("sleep_evidence_scale", 1.0))))
-    evidence_bonus = round(0.35 * sleep_scale, 2) if matched_sleep_rules else 0.0
+    strengths = {r["id"]: (r.get("replay") or {}).get("strength", 1.0) for r in lookup.get("preferences", ())}
+    strength = max((strengths.get(rid, 1.0) for rid in matched_sleep_rules), default=0.0)
+    evidence_bonus = round(0.35 * sleep_scale * max(0.0, min(1.0, strength)), 2)
     score = round(
         max(1.0, min(9.9, 2.7 + quality_score + taste_score + vault_score + anchor_score + freshness_score
                      + calibration_adj + evidence_bonus) - known_penalty),

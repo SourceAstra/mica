@@ -293,9 +293,12 @@ function DiscoverySchedule({ active, settingsVersion, onChanged, openPrompts, op
             title="每日睡梦"
             icon={<Moon size={17} aria-hidden="true" />}
             enabled={sleep.enabled}
-            description="夜间自动复盘反馈、调优降噪规则，并在发现缺口时触发 AI 寻源推荐。"
+            description="复盘公开材料的评价，学习选材偏好、调优检索并按授权寻找信源。"
             onToggle={(enabled) => patchDraft((value) => ({ ...value, sleep: { ...sleep, enabled } }))}
           >
+            <p className="workspace-note">
+              睡梦模型会读取公开材料的评价、标题、短摘、内置伴读原稿中的论点与结果及原文片段。筛选模型会核对偏好，验证有收益后才用于排序。
+            </p>
             <div className="settings-fields">
               <label>每日开始时间
                 <input type="time" required value={sleep.time}

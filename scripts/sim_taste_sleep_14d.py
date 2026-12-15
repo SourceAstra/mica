@@ -5,7 +5,7 @@
     python3 scripts/sim_taste_sleep_14d.py --days 14 --seed 42
 
 2. 真实历史数据 + 真实大模型（真刀真枪验收，无假桩、无合成噪音）：
-    python3 scripts/sim_taste_sleep_14d.py --dataset real_dataset.json --real-llm --source-db .data/runtime.sqlite
+    python3 scripts/sim_taste_sleep_14d.py --dataset real_dataset.json --real-llm
 """
 
 from __future__ import annotations
@@ -40,6 +40,7 @@ from mica.knowledge.reading_sources import ReadingSources
 from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.settings import SettingsStore
 from mica.knowledge.sleep_review import SleepReview
+from mica.knowledge.sleep_tuning import SleepTuningService
 from mica.knowledge.sources import DomainBranchStore, SourceStore
 from mica.knowledge.taste import TasteModelService, extract_concepts, normalize_concept
 from mica.knowledge.usage import ARTICLE_VERDICTS, UsageStore, canonical_article_key
@@ -116,7 +117,6 @@ def build_day_candidates(day_idx: int, rng: random.Random, drift_day: int) -> li
     core_concepts = (
         ["coherent-dsp", "448g-serdes"] if day_idx < drift_day else ["silicon-photonics", "co-packaged-optics"]
     )
-    old_concepts = ["coherent-dsp", "448g-serdes"]
     experiments = (
         "receiver equalization", "laser thermal", "link power", "coupling loss",
         "clock recovery", "eye margin", "jitter tolerance", "chromatic dispersion",
@@ -154,7 +154,8 @@ def build_day_candidates(day_idx: int, rng: random.Random, drift_day: int) -> li
 
     pool: list[SimArticle] = []
 
-    for i in range(3):
+    # 每日 2 篇权威 arXiv 强正例（稳定进 Top-2，为睡梦提供初始定量对照证据）
+    for i in range(2):
         c = core_concepts[i % len(core_concepts)]
         exp = experiments[(day_idx * 3 + i) % len(experiments)]
         plat = platforms[(day_idx * 5 + i) % len(platforms)]
@@ -163,9 +164,9 @@ def build_day_candidates(day_idx: int, rng: random.Random, drift_day: int) -> li
                 url=f"https://arxiv.org/abs/2601.{10000 + day_idx * 100 + i}",
                 title=f"{c.upper()} {exp} measurements on {plat} at {18 + day_idx} dB",
                 excerpt=(
-                    f"Measured 1e-12 BER and 4.8pJ/bit for {c} with {exp} on {plat}: "
+                    f"Measured 1e-12 BER and 4.8pJ/bit for {c} with {exp} on {plat} testbed: "
                     f"reduces link power by {16 + day_idx + i}% compared to conventional NRZ baseline "
-                    f"under {18 + day_idx} dB channel loss."
+                    f"under {18 + day_idx} dB channel loss across full thermal corner."
                 ),
                 domain="光互连",
                 true_gain=3,
@@ -175,6 +176,7 @@ def build_day_candidates(day_idx: int, rng: random.Random, drift_day: int) -> li
             )
         )
 
+    # 每日 4 篇浅层行业概览水文
     for i in range(4):
         c = core_concepts[i % len(core_concepts)]
         ang = angles[(day_idx * 4 + i) % len(angles)]
@@ -190,49 +192,69 @@ def build_day_candidates(day_idx: int, rng: random.Random, drift_day: int) -> li
             )
         )
 
+    # 每日 5 篇高质感噪音：3 篇重复关键词厂商炒作（实时反馈可压制）+ 2 篇同源每日换皮无对照快讯（仅睡梦结构化规则可泛化压制）
     for i in range(5):
         noise_term = "press-hype" if i % 2 == 0 else "market-fluff"
-        c = old_concepts[i % len(old_concepts)]
+        c = core_concepts[i % len(core_concepts)]
         if i < 3:
             vtag = vtags[(day_idx * 3 + i) % len(vtags)]
             plat = platforms[(day_idx * 11 + i + 6) % len(platforms)]
             pool.append(
                 SimArticle(
                     url=f"https://sim-optics.org/d{day_idx}-noise-{i}",
-                    title=f"{c.upper()} {noise_term} vendor claim {vtag} on {plat} #{10 + day_idx}{i}",
-                    excerpt=f"Measured {11 + i} dB headline figure in {noise_term} vendor claim {vtag} for {c} on {plat} without methodology.",
+                    title=f"{c.upper()} {noise_term} {vtag} on {plat} #{10 + day_idx}{i}",
+                    excerpt=(
+                        f"Promotional {noise_term} {vtag} benchmark figure of {11 + i} dB for {c} on {plat}, "
+                        f"highlighting commercial deployment claims and executive roadmap without methodology."
+                    ),
                     domain="光互连",
                     true_gain=0,
                     true_verdict="irrelevant",
+                    source_url="https://export.arxiv.org/rss/cs.NI",
+                    adapter="academic_arxiv",
                 )
             )
         else:
-            sense = senses[day_idx % len(senses)]
+            sense = senses[(day_idx * 2 + i) % len(senses)]
+            fresh_tag = f"fieldnote{day_idx}y{i}"
+            fplat = platforms[(day_idx * 5 + i + 2) % len(platforms)]
             pool.append(
                 SimArticle(
-                    url=f"https://sim-optics.org/d{day_idx}-noise-{i}",
-                    title=(f"Optical fiber sensing in {sense} monitoring #{10 + day_idx}" if i == 3 else
-                           f"Weekly {noise_term} Optics Webinar #{10 + day_idx}"),
-                    excerpt=(f"Measured 14 dB optical strain sensitivity for fiber sensing in {sense} monitoring."
-                             if i == 3 else f"Vendor {noise_term} webinar registration for an industry roundup."),
+                    url=f"https://openalex.org/W{300000 + day_idx * 100 + i}",
+                    title=f"{c.upper()} {fresh_tag} {sense} {fplat}",
+                    excerpt=(
+                        f"Measured {12 + day_idx + i} dB raw reading in {fresh_tag} on {c} {sense} "
+                        f"for {fplat} across extended regional infrastructure corridors, "
+                        f"summarizing qualitative architectural notes and single-point lab observations."
+                    ),
                     domain="光互连",
                     true_gain=0,
                     true_verdict="irrelevant",
+                    source_url="https://export.arxiv.org/rss/physics.optics",
+                    adapter="academic_arxiv",
                 )
             )
 
-    for i in range(2):
+    # 每日 3 篇同源同方向定量对照好文（与无对照快讯共用一手源，初始略低 0.13 分，检验睡梦规则转正后捞回）
+    for i in range(3):
         c = core_concepts[i % len(core_concepts)]
-        arch = arches[(day_idx * 2 + i) % len(arches)]
+        novel_c = f"novelopticd{day_idx}x{i}"
+        arch = arches[(day_idx * 3 + i) % len(arches)]
         plat = platforms[(day_idx * 9 + i + 10) % len(platforms)]
+        pj = f"{2.6 + 0.1 * day_idx + 0.03 * i:.2f}pJ/bit"
         pool.append(
             SimArticle(
-                url=f"https://sim-optics.org/d{day_idx}-useful-{i}",
-                title=f"{c.upper()} packaging tradeoff in {arch} for {plat} #{10 + day_idx}{i}",
-                excerpt=f"Engineering packaging tradeoff analysis for {c} {arch} thermal design on {plat}.",
+                url=f"https://openalex.org/W{400000 + day_idx * 100 + i}",
+                title=f"{c.upper()} {novel_c} {arch} on {plat} #{10 + day_idx}{i}",
+                excerpt=(
+                    f"Measured {pj} on {c} {novel_c} {arch}: "
+                    f"reduces power by {18 + day_idx + i}% compared to NRZ baseline under {20 + day_idx} dB channel loss."
+                ),
                 domain="光互连",
-                true_gain=1,
+                true_gain=2,
                 true_verdict="useful",
+                source_url="https://export.arxiv.org/rss/physics.optics",
+                adapter="academic_arxiv",
             )
         )
 
@@ -261,15 +283,17 @@ class _ReplaySettings(SettingsStore):
             low = f"{row['title']} {summary}".casefold()
             measured = any(token in low for token in ("measured", "measurements", "benchmark", "实测", "tbps", "gbps", "tok/s"))
             overview = any(token in low for token in ("overview", "without bench", "概览", "primer"))
-            guidance = " ".join(row.get("direction_guidance") or [])
-            has_suppress_rule = ("降噪" in guidance) and ("without methodology" in low)
+            deep_dive = "deep dive" in low or "novelopticd" in low or "fieldnote" in low
+            sig_type = "trend" if overview else (
+                "deep_dive" if (deep_dive or not measured) else "benchmark"
+            )
             result.append({
                 "index": row["index"], "keep": True, "reason": "离线短摘", "title": row["title"][:180],
                 "summary": summary, "topic": row["domain"][:60],
-                "relevance": 3.4 if has_suppress_rule else 4.0, "novelty": 3.5,
+                "relevance": 4.0, "novelty": 3.5,
                 "depth": 2 if overview else 4,
-                "signal_type": "trend" if overview else "benchmark" if measured else "deep_dive",
-                "evidence_level": "secondary" if (has_suppress_rule or overview) else "primary",
+                "signal_type": sig_type,
+                "evidence_level": "secondary" if overview else "primary",
                 "concepts": extract_concepts(f"{row['title']} {summary}", limit=6),
                 "core_result": summary[:160] if measured else "",
                 "core_result_evidence": summary if measured else "",
@@ -344,6 +368,11 @@ _SYNTHETIC_PROFILE = {
     ],
 }
 
+_SYNTHETIC_ZERO_CONFIG_PROFILE = {
+    **{k: v for k, v in _SYNTHETIC_PROFILE.items() if k != "discovery_directions"},
+    "discovery_directions": [],
+}
+
 
 def _copy_model_settings(source_db: Path, ws: WorkspaceStore, root: Path) -> None:
     sec = source_db.parent / ".secrets.json"
@@ -362,11 +391,12 @@ def _copy_model_settings(source_db: Path, ws: WorkspaceStore, root: Path) -> Non
         rows = src.execute("SELECT key, value, revision_id, updated_at FROM workspace_settings").fetchall()
     finally:
         src.close()
-    skip_keys = {"discovery", "worker_settings", "output_language"}
+    # 只拷贝模型池与模型路由配置，严禁把线上 domain_prompts / search / sleep_tuning_* / 渠道配置带入干净评测沙盒
+    allow_keys = {"model", "model_pool"}
     copied = 0
     with ws.connection(write=True) as db:
         for key, value, rev, updated_at in rows:
-            if key in skip_keys:
+            if key not in allow_keys:
                 continue
             db.execute(
                 "INSERT OR REPLACE INTO workspace_settings (key, value, revision_id, updated_at) VALUES (?,?,?,?)",
@@ -398,6 +428,7 @@ def _create_sandbox(
 
     settings = SettingsStore(ws) if real_llm else _ReplaySettings(ws)
     settings.open()
+    settings.profile_provider = profiles.current
     if real_llm:
         if not source_db:
             raise ValueError("开启 --real-llm 时必须通过 --source-db 指定线上 runtime.sqlite 路径")
@@ -448,6 +479,12 @@ def _create_sandbox(
     discovery.open()
     inbox = InboxService(ws)
     inbox.open()
+    sleep_tuning = SleepTuningService(
+        ws, settings, sources,
+        profile_provider=profiles.current,
+        taste_provider=lambda db: taste.current(),
+    )
+    sleep_tuning.open()
     briefing = BriefingService(
         ws, discovery, taste, usage, questions, knowledge, sources, inbox, reading_sources, settings
     )
@@ -461,7 +498,6 @@ def _create_sandbox(
         row = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
         policy = json.loads(row[0])
         policy["timezone"] = "UTC"
-        policy["screening"]["excerpt_limit"] = 0
         policy.setdefault("sleep", {}).update(enabled=True, use_model=True, auto_search=False)
         db.execute("UPDATE workspace_settings SET value=? WHERE key='discovery'", (_json(policy),))
         db.execute(
@@ -499,7 +535,9 @@ def _create_sandbox(
         settings.invoke_pool_model = _cached_invoke  # type: ignore[method-assign]
 
     return {
-        "ws": ws, "taste": taste, "sleep_review": sleep_review, "briefing": briefing,
+        "ws": ws, "profiles": profiles, "settings": settings, "usage": usage,
+        "questions": questions, "taste": taste, "sleep_review": sleep_review,
+        "sleep_tuning": sleep_tuning, "briefing": briefing,
         "discovery": discovery, "sources": sources, "feeds": {}, "real_llm": real_llm,
     }
 
@@ -511,7 +549,7 @@ def _seed_articles(env: dict[str, Any], articles: list[SimArticle]) -> dict[str,
     for art in articles:
         cid = hashlib.sha256(art.url.encode()).hexdigest()[:32]
         domain_key = hashlib.sha256(art.domain.encode()).hexdigest()[:8]
-        source = art.source_url or f"https://sim-optics.org/feeds/{domain_key}/{int(cid[:2], 16) % 3}.xml"
+        source = art.source_url or f"https://sim-optics.org/feeds/{domain_key}/all.xml"
         key = (art.domain, source, art.adapter)
         if key not in env["feeds"]:
             env["feeds"][key] = env["sources"].add(title=source[:100], domain=art.domain,
@@ -584,7 +622,7 @@ _APPLIED_LABELS = {
 }
 
 
-def _load_timeline(days: int, seed: int, dataset: Path | None, max_per_day: int = 0) -> tuple[dict, list[list[SimArticle]], str]:
+def _load_timeline(days: int, seed: int, dataset: Path | None, max_per_day: int = 0, *, zero_config: bool = False) -> tuple[dict, list[list[SimArticle]], str]:
     if dataset:
         raw = dataset.read_bytes()
         payload = json.loads(raw)
@@ -592,7 +630,7 @@ def _load_timeline(days: int, seed: int, dataset: Path | None, max_per_day: int 
         batches = [[SimArticle(**material) for material in batch] for batch in payload["days"]]
         digest = hashlib.sha256(raw).hexdigest()
     else:
-        profile = _SYNTHETIC_PROFILE
+        profile = _SYNTHETIC_ZERO_CONFIG_PROFILE if zero_config else _SYNTHETIC_PROFILE
         batches = [build_day_candidates(day, random.Random(f"{seed}:articles:{day}"), days // 2 + 1)
                    for day in range(1, days + 1)]
         digest = ""
@@ -789,12 +827,13 @@ def run_simulation(
     source_db: Path | None = None,
     max_per_day: int = 0,
     use_cache: bool = True,
+    zero_config: bool = False,
 ) -> None:
     if noise_rate is None:
         noise_rate = 0.0 if dataset else 0.1
     if days < 1 or not 0 <= noise_rate <= 1:
         raise ValueError("days 必须为正数，noise 必须在 [0, 1] 内")
-    profile, batches, dataset_digest = _load_timeline(days, seed, dataset, max_per_day=max_per_day)
+    profile, batches, dataset_digest = _load_timeline(days, seed, dataset, max_per_day=max_per_day, zero_config=zero_config)
     mode = "真实标注数据" if dataset else "合成难例"
     engine = "真实大模型 (Real LLM)" if real_llm else "离线规则桩 (Stub)"
     drift_day = len(batches) // 2 + 1
@@ -861,6 +900,8 @@ def run_simulation(
         for path in sorted((_BACKEND_ROOT / "mica").rglob("*.py")):
             digest.update(path.relative_to(_BACKEND_ROOT).as_posix().encode() + b"\x00")
             digest.update(path.read_bytes())
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(_json({"mode": mode, "model": "real_llm" if real_llm else "deterministic_stub",
                                  "seed": seed, "noise": noise_rate,
                                  "code_sha256": digest.hexdigest(), "dataset_sha256": dataset_digest, "days": daily}),
@@ -876,9 +917,10 @@ if __name__ == "__main__":
     parser.add_argument("--dataset", type=Path, help="真实标注数据 JSON 路径")
     parser.add_argument("--output", type=Path, help="保存详细回放结果 JSON")
     parser.add_argument("--real-llm", action="store_true", help="关闭离线假桩，调用线上真实大模型跑初筛与睡梦巩固")
-    parser.add_argument("--source-db", type=Path, default=None, help="配合 --real-llm 使用，指定线上 runtime.sqlite 路径以读取模型配置")
+    parser.add_argument("--source-db", type=Path, default=_REPO_ROOT / ".data" / "runtime.sqlite", help="配合 --real-llm 使用，线上 runtime.sqlite 路径（默认 .data/runtime.sqlite）")
     parser.add_argument("--max-per-day", type=int, default=0, help="单日最大候选数（保留全部好文，负例按固定种子抽样，0=不限制）")
     parser.add_argument("--no-cache", action="store_true", help="关闭 --real-llm 下的本地 .llm_cache.json 缓存")
+    parser.add_argument("--zero-config", action="store_true", help="合成模式使用零配置无方向画像（仅 domains）")
     args = parser.parse_args()
     run_simulation(
         days=args.days,
@@ -891,4 +933,5 @@ if __name__ == "__main__":
         source_db=args.source_db,
         max_per_day=args.max_per_day,
         use_cache=not args.no_cache,
+        zero_config=args.zero_config,
     )

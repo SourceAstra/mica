@@ -18,7 +18,7 @@ from mica.ingest.doc_extract import extract_pdf_structured
 from . import runlog, web_capture
 from .cover_extract import save_candidate_cover
 from .output_language import read_value
-from .reading_reports import CLAIM_VERIFICATION_VERSION, ReadingReports, ReadingSource, is_placeholder_title, report_card_thesis, report_card_title, report_review_quotes
+from .reading_reports import CLAIM_VERIFICATION_VERSION, ReadingReports, ReadingSource, is_placeholder_title, report_card_thesis, report_card_title, report_review_quotes, report_review_sections
 from .releases import KnowledgeStore
 from .sources import public_url
 from .workspace import MAX_SOURCE_BYTES, MAX_TEXT_BYTES, WorkspaceError, WorkspaceStore, _json, _now, utc_now
@@ -193,11 +193,12 @@ class ReadingSources:
                 except WorkspaceError:
                     pass
             doc_kind = reading_doc_kind(candidate_url=candidate.url, external_revision=revision)
-            # 睡梦学习仅消费经原文子串校验的逐字引文（review_quotes），不再透传伴读改写句。
+            claim_context, result_context = report_review_sections({**report, "edited_markdown": ""}, doc_kind=doc_kind)
+            # 内置报告原稿提供语义上下文，用户改写不出站；事实依据仍取逐字引文。
             projection.update(
                 doc_kind=doc_kind,
-                evidence_claim="",
-                core_result="",
+                evidence_claim=claim_context,
+                core_result=result_context,
                 claim_verification_version=CLAIM_VERIFICATION_VERSION,
                 review_quotes=report_review_quotes(report, original, doc_kind=doc_kind),
             )
