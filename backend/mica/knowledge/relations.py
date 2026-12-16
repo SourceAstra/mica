@@ -54,12 +54,12 @@ def related_documents(
     target_type: str = "",
     target_id: str = "",
     query: str = "",
-    domain: str = "",
+    topic: str = "",
     limit: int = 8,
 ) -> list[dict[str, Any]]:
     """全库强关联推荐（严格 5-10 篇封顶、强门槛宁缺毋滥，委托至检索微内核）。"""
     limit = max(1, min(10, int(limit or 8)))
-    dom = (domain or "").strip()
+    dom = (topic or "").strip()
     rt = get_search_runtime(workspace)
     rt.coordinator.ensure_indexed()
     flt = RetrievalFilter(domains=(dom,) if dom else (), scope="active")
@@ -113,7 +113,7 @@ def related_documents(
                     "target_type": rw.source_type,
                     "source_item_id": rw.work_key if not rw.work_key.startswith("page:") else "",
                     "title": rw.title,
-                    "domain": rw.domain or "未分类",
+                    "primary_topic": rw.domain or "未分类",
                     "summary": (rw.summary or "")[:280],
                     "trust_tier": rw.trust_tier or "archived_vault",
                     "visibility": rw.visibility or "local_only",
@@ -139,7 +139,7 @@ def related_documents(
                     "target_type": stype,
                     "source_item_id": src_item_id,
                     "title": str(m.get("title") or ""),
-                    "domain": str(m.get("primary_domain") or m.get("domain") or "未分类"),
+                    "primary_topic": str(m.get("primary_topic") or m.get("primary_domain") or m.get("domain") or "未分类"),
                     "summary": str(m.get("summary") or "")[:280],
                     "trust_tier": str(m.get("trust_tier") or "archived_vault"),
                     "visibility": str(m.get("visibility") or "local_only"),
@@ -182,7 +182,7 @@ def unified_library(
     knowledge: Any,
     usage: Any,
     *,
-    domain: str = "",
+    topic: str = "",
     query: str = "",
     tier: str = "all",
     scope: str = "active",
@@ -193,7 +193,7 @@ def unified_library(
     offset = max(0, int(offset or 0))
     limit = max(1, min(200, int(limit or 40)))
     q_clean = query.strip()
-    dom_clean = domain.strip()
+    dom_clean = topic.strip()
     if scope not in catalog.SCOPES:
         raise WorkspaceError("资料范围无效", 400)
 
@@ -248,7 +248,7 @@ def unified_library(
                    COALESCE(json_extract(ir.metadata,'$.updated_at'), i.updated_at, '') AS updated_at,
                    COALESCE(json_extract(ir.metadata,'$.title'), '') AS title,
                    COALESCE(NULLIF(json_extract(ir.metadata,'$.summary'),''), NULLIF(json_extract(ir.metadata,'$.excerpt'),''), json_extract(ir.metadata,'$.filename'), '') AS summary,
-                   COALESCE(NULLIF(json_extract(ir.metadata,'$.domain'),''), i.domain, '未分类') AS domain,
+                   COALESCE(NULLIF(json_extract(ir.metadata,'$.primary_topic'),''), i.primary_topic, '未分类') AS primary_topic,
                    ir.metadata AS metadata, i.group_id AS group_id, {catalog.COLUMNS}
             FROM items i
             JOIN item_revisions ir ON ir.revision_id=i.revision_id
@@ -269,7 +269,7 @@ def unified_library(
             page_args: list[Any] = []
             if dom_clean:
                 dom_parts = [
-                    "kp.domain=?",
+                    "kp.primary_topic=?",
                     f"EXISTS (SELECT 1 FROM items i WHERE i.id=json_extract(kr.metadata,'$.source_item_id') AND {catalog.DOMAIN})",
                     "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type(kr.metadata,'$.topics')='array' THEN json_extract(kr.metadata,'$.topics') ELSE '[]' END) WHERE value=?)",
                 ]
@@ -285,7 +285,7 @@ def unified_library(
                        COALESCE(json_extract(kr.metadata,'$.updated_at'), json_extract(kr.metadata,'$.published_at'), '') AS updated_at,
                        COALESCE(json_extract(kr.metadata,'$.title'), '') AS title,
                        COALESCE(NULLIF(json_extract(kr.metadata,'$.conditions'),''), json_extract(kr.metadata,'$.excerpt'), '') AS summary,
-                       COALESCE(NULLIF(json_extract(kr.metadata,'$.domain'),''), kp.domain, '未分类') AS domain,
+                       COALESCE(NULLIF(json_extract(kr.metadata,'$.primary_topic'),''), kp.primary_topic, '未分类') AS primary_topic,
                        kr.metadata AS metadata, '' AS group_id,
                        NULL AS catalog_disposition, NULL AS catalog_reason, NULL AS catalog_canonical,
                        NULL AS catalog_batch, NULL AS catalog_evidence, NULL AS catalog_at
@@ -303,7 +303,7 @@ def unified_library(
         q_args: list[Any] = []
         if q_clean:
             q_parts = [
-                "instr(lower(title || ' ' || summary || ' ' || domain), lower(?)) > 0",
+                "instr(lower(title || ' ' || summary || ' ' || primary_topic), lower(?)) > 0",
                 "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type(metadata,'$.topics')='array' THEN json_extract(metadata,'$.topics') ELSE '[]' END) WHERE instr(lower(value), lower(?)) > 0)",
             ]
             q_args.extend([q_clean, q_clean])
@@ -403,7 +403,7 @@ def unified_library(
             meta = json.loads(row["metadata"])
             sid = str(row["source_item_id"] or "")
             if row["target_type"] == "knowledge_page":
-                p_topics = catalog.merge_topics(row["domain"] or "", [*(meta.get("topics") or []), *(topics_map.get(sid) or [])])
+                p_topics = catalog.merge_topics(row["primary_topic"] or "", [*(meta.get("topics") or []), *(topics_map.get(sid) or [])])
                 sliced.append(
                     {
                         "id": row["id"],
@@ -411,7 +411,7 @@ def unified_library(
                         "source_item_id": sid or None,
                         "revision_id": row["revision_id"],
                         "title": row["title"],
-                        "domain": row["domain"] or "未分类",
+                        "primary_topic": row["primary_topic"] or "未分类",
                         "topics": p_topics or ["未分类"],
                         "summary": row["summary"] or "",
                         "status": row["status"] or "active",
@@ -426,7 +426,7 @@ def unified_library(
                 )
             else:
                 m = catalog.attach_curation(meta, row)
-                item_topics = catalog.merge_topics(m.get("domain") or "", topics_map.get(m["id"]))
+                item_topics = catalog.merge_topics(m.get("primary_topic") or "", topics_map.get(m["id"]))
                 sliced.append(
                     {
                         "id": m["id"],
@@ -434,7 +434,7 @@ def unified_library(
                         "source_item_id": m["id"],
                         "revision_id": m.get("revision_id"),
                         "title": m["title"],
-                        "domain": m.get("domain") or "未分类",
+                        "primary_topic": m.get("primary_topic") or "未分类",
                         "topics": item_topics or ["未分类"],
                         "summary": m.get("summary") or m.get("excerpt") or m.get("filename") or "",
                         "status": m.get("status") or "archived",
@@ -874,7 +874,7 @@ def _build_column_subtopics(
         angle = "，".join(angle_parts)
         return {
             "id": f"{domain}::{idx_num}",
-            "domain": domain,
+            "topic": domain,
             "title": topic_title,
             "angle": angle,
             "angle_type": angle_type,
@@ -938,6 +938,21 @@ def _build_column_subtopics(
     return subtopics
 
 
+def _filter_dismissed_subtopics(workspace: WorkspaceStore, clusters: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    with workspace.connection() as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='studio_idea_tombstones'").fetchone():
+            return clusters
+        dismissed = {
+            r[0] for r in db.execute("SELECT topic_key FROM studio_idea_tombstones WHERE topic_key LIKE 'subtopic|%'").fetchall()
+        }
+    if not dismissed:
+        return clusters
+    return [
+        {**cl, "subtopics": [s for s in (cl.get("subtopics") or []) if f"subtopic|{cl['topic']}|{s['title']}" not in dismissed]}
+        for cl in clusters
+    ]
+
+
 def topic_clusters(
     workspace: WorkspaceStore,
     *,
@@ -963,7 +978,7 @@ def topic_clusters(
             if crow and str(crow["updated_at"] or "")[:10] == today:
                 cached = json.loads(crow["payload_json"])
                 if cached.get("gen") == src_gen:
-                    return cached["clusters"]
+                    return _filter_dismissed_subtopics(workspace, cached["clusters"])
     except Exception:
         rt = None
 
@@ -996,7 +1011,7 @@ def topic_clusters(
         if m.get("status") in ("withdrawn", "revoked", "deleted"):
             continue
         all_topics = catalog.merge_topics(
-            (m.get("domain") or "").strip(),
+            (m.get("primary_topic") or "").strip(),
             topics_map.get(m["id"]),
         )
         page = page_by_source.get(m["id"])
@@ -1073,7 +1088,7 @@ def topic_clusters(
 
         clusters.append(
             {
-                "domain": dom,
+                "topic": dom,
                 "is_archive": is_archive,
                 "count": len(entries),
                 "anchored_count": anchored_count,
@@ -1106,7 +1121,7 @@ def topic_clusters(
                 )
         except Exception:
             pass
-    return clusters
+    return _filter_dismissed_subtopics(workspace, clusters)
 
 
 # 供 knowledge/studio.py 等上层模块消费的公共接口别名（替代跨模块导入私有符号）

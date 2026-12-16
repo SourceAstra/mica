@@ -238,14 +238,14 @@ def _workspace_state(state: Any, target_type: str, target_id: str) -> tuple[dict
         if target_type == "knowledge_page":
             entry = KnowledgeStore._entry(KnowledgeStore._current(db, target_id))
             item_id = entry.get("source_item_id") or ""
-            domain = entry.get("domain") or ""
+            domain = WorkspaceStore._topic_bound_domain(db, entry.get("primary_topic"))
         else:
             item_id = target_id
             domain = ""
         item_row = WorkspaceStore._item(db, item_id)
         item_meta = json.loads(item_row["metadata"])
         if not domain:
-            domain = item_meta.get("domain") or ""
+            domain = WorkspaceStore._topic_bound_domain(db, item_meta.get("primary_topic"))
         reading_claim = _reading_claim(state, db, target_type, target_id) if source.visibility == "public_source" else None
     external = state.reading_sources.external_report(target_type, target_id)
     revision = external["external_revision"]
@@ -310,6 +310,7 @@ def _sse_stream(
     *,
     on_read: Callable[[str], Any] | None = None,
     task: str = "READ",
+    error_label: str = "流式伴读",
 ) -> StreamingResponse:
     # 取消令牌要在这里同步取出并显式带进工作线程：线程不继承上下文，流式阶段也已不在请求的上下文里。
     token = current_token()
@@ -335,7 +336,7 @@ def _sse_stream(
             except WorkspaceError as exc:
                 loop.call_soon_threadsafe(queue.put_nowait, ("error", {"error": str(exc), "status": exc.status}))
             except Exception as exc:
-                loop.call_soon_threadsafe(queue.put_nowait, ("error", {"error": f"流式伴读失败：{exc}", "status": 500}))
+                loop.call_soon_threadsafe(queue.put_nowait, ("error", {"error": f"{error_label}失败：{exc}", "status": 500}))
             finally:
                 if gen is not None and hasattr(gen, "close"):
                     try:

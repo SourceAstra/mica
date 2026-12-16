@@ -18,9 +18,9 @@ APPLIED_LABELS = {
 }
 
 CASES = [
-    ("1. 合成难例 (规则桩)", "sim/01_sim_stub.json"),
-    ("2. 真实/零配置 (规则桩)", "sim/02_real_stub.json"),
-    ("3. 真实数据 (真 LLM)", "sim/03_real_llm.json"),
+    ("1. 合成难例-有方向 (工程回归桩)", "sim/01_sim_stub.json"),
+    ("2. 合成难例-零配置 (工程回归桩)", "sim/02_real_stub.json"),
+    ("3. 真实历史数据 (真 LLM)", "sim/03_real_llm.json"),
 ]
 
 ABC_CASES = [
@@ -56,7 +56,18 @@ def _calc_stats(days: list[dict[str, Any]]) -> dict[str, Any]:
     else:
         judge = "❌ 暂无明显提升"
 
-    return {"days": len(days), "cap": cap, "base": b, "rt": r, "sleep": s, "judge": judge}
+    swaps_good = sum(int(d.get("swaps_good", 0)) for d in days)
+    swaps_noise = sum(int(d.get("swaps_noise", 0)) for d in days)
+    return {
+        "days": len(days),
+        "cap": cap,
+        "base": b,
+        "rt": r,
+        "sleep": s,
+        "swaps_good": swaps_good,
+        "swaps_noise": swaps_noise,
+        "judge": judge,
+    }
 
 
 def _daily_table(days: list[dict[str, Any]]) -> list[str]:
@@ -91,6 +102,11 @@ def _abc_summary(data: dict[str, Any]) -> dict[str, Any]:
         "comparable": int(data.get("comparable_batches", 0)),
         "strict": int(data.get("strict_positive_batches", 0)),
         "privacy_leaks": int(data.get("privacy_leaks", 0)),
+        "decoy_b": int(data.get("decoy_b_total", 0)),
+        "decoy_c": int(data.get("decoy_c_total", 0)),
+        "obs_invalid": int(data.get("obs_invalid_total", 0)),
+        "rule_fm": int(data.get("rule_false_matches_total", 0)),
+        "rule_m": int(data.get("rule_matched_total", 0)),
         "fb": fmt("feedback_gain_cum"),
         "sleep": fmt("sleep_gain_cum"),
     }
@@ -153,13 +169,17 @@ def build_report(out_dir: Path) -> Path:
             "",
         ])
     else:
-        md.append("- 尚未检测到 `sim/03_real_llm.json`，以下为已完成的评测汇总。\n")
+        md.append(
+            "- ⚠️ **口径说明**：离线桩（工程回归桩）仅验证代码链路、隐私脱敏与门禁逻辑不回归，"
+            "**不能**证明真实大模型变聪明；请运行 `./run_eval.sh real` 或 `./run_eval.sh real-replay` "
+            "以真实历史评阅与真实模型验证实际效果。\n"
+        )
 
     if loaded:
         md.extend([
             "## 二、多日仿真横向总览",
             "",
-            "| 评测场景 | 周期/好文上限 | 无反馈 Recall@5 (NDCG) | 仅实时 Recall@5 (NDCG) | 实时+睡梦 Recall@5 (NDCG) | 后半段 Recall@5 (基准→睡梦) | 总提升 (篇/NDCG) | 结论 |",
+            "| 评测场景 | 周期/好文上限 | 无反馈 Recall@5 (NDCG) | 仅实时 Recall@5 (NDCG) | 实时+睡梦 Recall@5 (NDCG) | 睡梦换入 (好/噪) | 总提升 (篇/NDCG) | 结论 |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
         ])
         for label, _, st in loaded:
@@ -169,7 +189,7 @@ def build_report(out_dir: Path) -> Path:
                 f"| {b['rec']:.1f}% ({b['ndcg']:.3f}) "
                 f"| {r['rec']:.1f}% ({r['ndcg']:.3f}) "
                 f"| {s['rec']:.1f}% ({s['ndcg']:.3f}) "
-                f"| {b['late_rec']:.1f}% → {s['late_rec']:.1f}% "
+                f"| +{st['swaps_good']}好 / +{st['swaps_noise']}噪 "
                 f"| {s['hits'] - b['hits']:+d}篇 / {s['ndcg'] - b['ndcg']:+.3f} "
                 f"| {st['judge']} |"
             )
@@ -187,13 +207,14 @@ def build_report(out_dir: Path) -> Path:
         md.extend([
             "## 三、睡梦巩固 ABC 净增益验收（含零配置画像与影子转正）",
             "",
-            "| 场景 | 引擎 | 可比对照批 | 严格提升批 | 隐私泄漏 | B−A 反馈增益(画像累计) | C−B 睡梦增益(画像累计) | 判定 |",
-            "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |",
+            "| 场景 | 引擎 | 可比对照批 | 严格提升批 | 伪实证(B/C) | 规则误报/观测丢弃 | 隐私泄漏 | B−A 反馈增益 | C−B 睡梦增益 | 判定 |",
+            "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
         ])
         for label, data in abc_loaded:
             s = _abc_summary(data)
             md.append(
                 f"| {label} | {s['engine']} | {s['comparable']} | {s['strict']} "
+                f"| {s['decoy_b']}/{s['decoy_c']} | {s['rule_fm']}/{s['rule_m']} (丢{s['obs_invalid']}) "
                 f"| {s['privacy_leaks']} | {s['fb']} | {s['sleep']} | {s['verdict']} |"
             )
         md.append("")
@@ -289,13 +310,14 @@ def print_table(out_dir: Path) -> None:
             label, f"{st['days']}天/{st['cap']}篇",
             f"{b['rec']:5.1f}% ({b['ndcg']:.3f})", f"{r['rec']:5.1f}% ({r['ndcg']:.3f})",
             f"{s['rec']:5.1f}% ({s['ndcg']:.3f})",
+            f"+{st['swaps_good']}好/+{st['swaps_noise']}噪",
             f"{s['hits'] - b['hits']:+d}篇 / {s['ndcg'] - b['ndcg']:+.3f}", st["judge"],
         ])
     if rows:
         print(_render_box(
             ["评测场景", "周期/上限", "无反馈 Recall(NDCG)", "仅实时 Recall(NDCG)",
-             "实时+睡梦 Recall(NDCG)", "总提升(篇/NDCG)", "结论"],
-            rows, ["left", "center", "center", "center", "center", "center", "left"]))
+             "实时+睡梦 Recall(NDCG)", "睡梦换入", "总提升(篇/NDCG)", "结论"],
+            rows, ["left", "center", "center", "center", "center", "center", "center", "left"]))
 
     abc_rows = []
     for label, filename in ABC_CASES:
@@ -305,12 +327,13 @@ def print_table(out_dir: Path) -> None:
         s = _abc_summary(json.loads(path.read_text(encoding="utf-8")))
         abc_rows.append([
             label, s["engine"], f"{s['comparable']} 批", f"{s['strict']} 批",
+            f"{s['decoy_b']}/{s['decoy_c']}", f"{s['rule_fm']}/{s['rule_m']}(丢{s['obs_invalid']})",
             str(s["privacy_leaks"]), s["fb"], s["sleep"], s["verdict"],
         ])
     if abc_rows:
         print(_render_box(
-            ["ABC 巩固验收", "引擎", "可比批", "严格提升", "泄漏", "B−A 反馈增益", "C−B 睡梦增益", "判定"],
-            abc_rows, ["left", "center", "center", "center", "center", "center", "center", "left"]))
+            ["ABC 巩固验收", "引擎", "可比批", "严格提升", "伪实证B/C", "误报/丢弃", "泄漏", "B−A 反馈增益", "C−B 睡梦增益", "判定"],
+            abc_rows, ["left", "center", "center", "center", "center", "center", "center", "center", "center", "left"]))
 
     tuning_rows = []
     for label, filename in TUNING_CASES:
@@ -348,6 +371,10 @@ def run_gate(out_dir: Path) -> int:
             problems.append("ABC 存在 A/A 波动批：平台非确定，对照不可比")
         if int(data.get("privacy_leaks", 0)) != 0:
             problems.append(f"ABC 外发隐私泄漏 {data.get('privacy_leaks')} 次")
+        if int(data.get("decoy_c_total", 0)) > int(data.get("decoy_b_total", 0)):
+            problems.append(f"ABC 伪实证误推增加：C 臂 {data.get('decoy_c_total')} > B 臂 {data.get('decoy_b_total')}")
+        if int(data.get("obs_invalid_total", 0)) > 0:
+            problems.append(f"ABC 离线回归观测丢弃 {data.get('obs_invalid_total')} 次（协议未对齐）")
         if data.get("verdict") != "通过":
             problems.append(f"ABC 巩固验收未通过：verdict={data.get('verdict')}（严格提升 {data.get('strict_positive_batches')} 批）")
         for name, p in profiles.items():

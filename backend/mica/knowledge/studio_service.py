@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
@@ -16,6 +17,12 @@ from mica.knowledge.retrieval_evidence import bound_context, item_context, scope
 from mica.knowledge.cancellation import is_cancelled
 from mica.knowledge.domain_policy import policy_for, single_policy_domain
 from mica.knowledge.notebooklm_cli import require_notebooklm_version, run_notebooklm
+from mica.knowledge.ppt_native import generate_native_ppt
+from mica.knowledge.ppt_template import (
+    apply_ppt_template,
+    resolve_skill_template,
+    template_fingerprint_token,
+)
 from mica.knowledge.source_recommendations import parse_model_object
 from mica.knowledge.studio_ppt import can_preview, find_slide_decks, is_slide_deck
 from mica.knowledge.wechat_mp import (
@@ -26,9 +33,20 @@ from mica.knowledge.wechat_mp import (
 )
 from mica.knowledge.workspace import KINDS, WorkspaceStore, _json
 from mica.platform_compat import file_lock
-from mica.skills.spec import validate_skill_name
+from mica.skills.spec import VALID_PPT_ENGINES, validate_skill_name
 
 WORKSPACE_API = "/api/v1"
+CUSTOM_PPT_SKILL = "custom"
+
+
+def _entry_bound_domain(ws: Any, entry: dict[str, Any]) -> str:
+    """知识页条目的政策领域：由主专题的绑定派生。"""
+    topic = entry.get("primary_topic")
+    if not topic:
+        return ""
+    with ws.connection() as db:
+        row = db.execute("SELECT domain FROM library_topics WHERE topic=?", (str(topic),)).fetchone()
+        return str(row[0]) if row else ""
 
 def _strip_code_fence(text: str) -> str:
     cleaned = text.strip()
@@ -97,7 +115,7 @@ def run_studio_chat(
             if r_type == "knowledge_page":
                 detail = knowledge.get(r_id)
                 entry = detail["entry"]
-                policy_domains.append(entry.get("domain"))
+                policy_domains.append(_entry_bound_domain(ws, entry))
                 if entry.get("visibility") != "public_source":
                     pinned_is_local = True
                 if entry.get("evidence_status") == "unavailable" or entry.get("status") == "retracted":
@@ -111,7 +129,7 @@ def run_studio_chat(
                     page["source_context"] = original
                 pinned_contexts.append(page)
                 pinned_blocks.append(
-                    f"#### [智库认知页] {entry['title']}（{entry['domain']}）\n"
+                    f"#### [智库认知页] {entry['title']}（{entry.get('primary_topic') or '未分类'}）\n"
                     f"适用条件：{entry.get('conditions', '')}\n"
                     f"{md_text}\n"
                     + (f"绑定原文节选：\n{raw_extra}" if raw_extra else "")
@@ -310,16 +328,77 @@ def _skills_registry(app_state: Any, ws: WorkspaceStore):
     return registry
 
 
-def _resolve_ppt_prompt(state: Any, ppt_cfg: dict[str, Any], *, skill_name: str = "") -> str:
-    explicit = str(ppt_cfg.get("prompt") or "").strip()
+def _effective_ppt_engine(ppt_cfg: dict[str, Any], engine: str = "") -> str:
+    explicit = (engine or "").strip().lower()
     if explicit:
+        if explicit not in VALID_PPT_ENGINES:
+            raise WorkspaceError(f"不支持的 PPT 生成引擎：{engine!r}", 422)
         return explicit
+    cfg_eng = str(ppt_cfg.get("engine") or "").strip().lower()
+    return cfg_eng if cfg_eng in VALID_PPT_ENGINES else "notebooklm"
+
+
+def _effective_ppt_skill_name(ppt_cfg: dict[str, Any], skill_name: str = "") -> str:
+    explicit_skill = (skill_name or "").strip()
+    if explicit_skill:
+        return validate_skill_name(explicit_skill)
+    cfg_skill = str(ppt_cfg.get("skill_name") or "").strip()
+    if cfg_skill:
+        return validate_skill_name(cfg_skill)
+    return "default_deck"
+
+
+def _resolve_ppt_skill_spec(
+    state: Any,
+    ppt_cfg: dict[str, Any],
+    *,
+    skill_name: str = "",
+    engine: str = "",
+) -> tuple[Any, Any]:
+    explicit_skill = (skill_name or "").strip()
+    eff_skill = _effective_ppt_skill_name(ppt_cfg, explicit_skill)
+    eff_engine = _effective_ppt_engine(ppt_cfg, engine)
+    reg = _skills_registry(state, state.workspace)
+    if eff_skill == CUSTOM_PPT_SKILL:
+        # 独立自定义提示词模式支持双引擎，不加载视觉风格 SKILL.md
+        return reg, None
     try:
-        reg = _skills_registry(state, state.workspace)
-        spec = reg.resolve("ppt", skill_name or "default_deck")
-        return spec.body.strip()
+        spec = reg.resolve("ppt", eff_skill)
     except WorkspaceError:
-        return ""
+        # 显式指定但不存在的风格必须报错；若仅为已删除的旧配置项则安全回落默认模板
+        if explicit_skill:
+            raise
+        try:
+            spec = reg.resolve("ppt", "default_deck")
+        except WorkspaceError:
+            return reg, None
+    allowed = spec.engines or ("notebooklm",)
+    if eff_engine not in allowed:
+        if explicit_skill or (engine or "").strip():
+            raise WorkspaceError(
+                f"风格「{spec.title}」仅支持 NotebookLM 引擎，内置原生 PPTX 引擎当前开放第一梯队风格",
+                422,
+            )
+        try:
+            return reg, reg.resolve("ppt", "default_deck")
+        except WorkspaceError:
+            return reg, None
+    return reg, spec
+
+
+def _resolve_ppt_prompt(
+    state: Any,
+    ppt_cfg: dict[str, Any],
+    *,
+    skill_name: str = "",
+    engine: str = "",
+    custom_prompt: str = "",
+) -> str:
+    eff_skill = _effective_ppt_skill_name(ppt_cfg, skill_name)
+    if eff_skill == CUSTOM_PPT_SKILL:
+        return (custom_prompt or str(ppt_cfg.get("prompt") or "")).strip()
+    _, spec = _resolve_ppt_skill_spec(state, ppt_cfg, skill_name=skill_name, engine=engine)
+    return spec.body.strip() if spec is not None else ""
 
 
 def prepare_synthesis_context(
@@ -362,7 +441,7 @@ def prepare_synthesis_context(
         except WorkspaceError:
             continue
         entry = detail["entry"]
-        policy_domains.append(entry.get("domain"))
+        policy_domains.append(_entry_bound_domain(ws, entry))
         is_prim = use_primary_as_draft and _is_primary(pid)
         if is_prim:
             primary_title = entry["title"]
@@ -378,7 +457,7 @@ def prepare_synthesis_context(
         raw_limit = 6000 if is_prim else 4000
         tag = "[主文底稿 · 智库资产]" if is_prim else "[智库资产]"
         block = [
-            f"### {tag} {entry['title']}（领域：{entry['domain']}）",
+            f"### {tag} {entry['title']}（主专题：{entry.get('primary_topic') or '未分类'}）",
             f"- 适用边界：{entry.get('conditions') or '未标注'}",
             detail.get("markdown", "")[:md_limit],
         ]
@@ -539,6 +618,35 @@ def prepare_synthesis_context(
     }
 
 
+def _output_has_local_only(
+    ws: WorkspaceStore,
+    doc: dict[str, Any],
+    content_md: str,
+    *,
+    check_text: bool = False,
+) -> tuple[bool, bool]:
+    out = doc["output"]
+    has_local = any(
+        isinstance(ref, dict) and ref.get("visibility") == "local_only"
+        for ref in (doc.get("bound_references") or [])
+    )
+    if not has_local and out.get("source_id"):
+        try:
+            has_local = ws.get_item(out["source_id"])["item"].get("visibility") == "local_only"
+        except WorkspaceError as exc:
+            if exc.status == 403:
+                raise
+    has_text = bool(
+        check_text
+        and re.search(
+            r"(?:^|\n)## (?:任务背景[^\n]*|[^\n]*local_only[^\n]*)|local_only|本机约束|私有约束",
+            content_md or "",
+            re.IGNORECASE,
+        )
+    )
+    return has_local, has_text
+
+
 def _assert_external_privacy(
     ws: WorkspaceStore,
     doc: dict[str, Any],
@@ -550,15 +658,7 @@ def _assert_external_privacy(
     check_text: bool = False,
 ) -> None:
     """统一校验绑定资料（主 source_id 与 bound_references）及正文中的 local_only 隐私边界。"""
-    out = doc["output"]
-    has_local = any(isinstance(ref, dict) and ref.get("visibility") == "local_only" for ref in (doc.get("bound_references") or []))
-    if not has_local and out.get("source_id"):
-        try:
-            has_local = ws.get_item(out["source_id"])["item"].get("visibility") == "local_only"
-        except WorkspaceError as exc:
-            if exc.status == 403:
-                raise
-    has_text = bool(check_text and re.search(r"(?:^|\n)## (?:任务背景[^\n]*|[^\n]*local_only[^\n]*)|local_only|本机约束|私有约束", content_md or "", re.IGNORECASE))
+    has_local, has_text = _output_has_local_only(ws, doc, content_md, check_text=check_text)
     if not has_local and not has_text:
         return
     if forbid_local:
@@ -586,37 +686,70 @@ def _ppt_file_info(output_id: str, deck: Path) -> dict:
     }
 
 
-def _ppt_fingerprint(state: Any, doc: dict[str, Any], ppt_cfg: dict[str, Any], content: str | None = None) -> tuple[str, str]:
+def _ppt_fingerprint(
+    state: Any,
+    doc: dict[str, Any],
+    ppt_cfg: dict[str, Any],
+    content: str | None = None,
+    *,
+    skill_name: str = "",
+    engine: str = "",
+    custom_prompt: str = "",
+) -> tuple[str, str]:
     from mica.knowledge.output_language import read_value as read_output_language
 
     with state.workspace.connection() as db:
         lang = read_output_language(db)["language"]
     nb_lang = {"zh-CN": "zh_Hans", "zh-TW": "zh_Hant", "en": "en", "ja": "ja", "ko": "ko", "fr": "fr", "de": "de", "es": "es"}.get(lang, "")
     body_text = (doc.get("body") or "") if content is None else content
-    payload = _json({
+    eff_engine = _effective_ppt_engine(ppt_cfg, engine)
+    eff_skill = _effective_ppt_skill_name(ppt_cfg, skill_name)
+    reg, spec = _resolve_ppt_skill_spec(state, ppt_cfg, skill_name=skill_name, engine=engine)
+    tpl = resolve_skill_template(reg, spec)
+    tpl_token = template_fingerprint_token(tpl[0], tpl[1]) if tpl is not None else ""
+    resolved_skill = CUSTOM_PPT_SKILL if eff_skill == CUSTOM_PPT_SKILL else (spec.name if spec is not None else eff_skill)
+    payload_obj: dict[str, Any] = {
         "rev": doc["output"].get("revision_id", ""),
         "body": hashlib.sha256(body_text.strip().encode("utf-8")).hexdigest(),
         "format": ppt_cfg.get("format", "pptx"),
         "style": ppt_cfg.get("style", "detailed"),
-        "prompt": _resolve_ppt_prompt(state, ppt_cfg),
+        "skill_name": resolved_skill,
+        "prompt": _resolve_ppt_prompt(state, ppt_cfg, skill_name=skill_name, engine=engine, custom_prompt=custom_prompt),
         "lang": nb_lang,
-    })
+    }
+    if eff_engine == "native":
+        payload_obj["engine"] = "native"
+    if tpl_token:
+        payload_obj["template"] = tpl_token
+    payload = _json(payload_obj)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16], nb_lang
 
 
-def _matching_ppt_deck(decks: list[Path], fingerprint: str) -> Path | None:
+def _read_ppt_manifest(decks: list[Path]) -> dict[str, Any] | None:
     if not decks:
         return None
     try:
         manifest = json.loads((decks[0].parent / ".ppt-manifest.json").read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict) or manifest.get("fingerprint") != fingerprint:
-            return None
-        return next(
-            (deck for deck in decks if deck.name == manifest.get("deck") and _ppt_deck_version(deck) == manifest.get("version")),
-            None,
-        )
+        return manifest if isinstance(manifest, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def _matching_ppt_deck(decks: list[Path], fingerprint: str) -> Path | None:
+    manifest = _read_ppt_manifest(decks)
+    if not manifest or manifest.get("fingerprint") != fingerprint:
+        return None
+    return next(
+        (deck for deck in decks if deck.name == manifest.get("deck") and _ppt_deck_version(deck) == manifest.get("version")),
+        None,
+    )
+
+
+def _safe_ppt_filename(title: str, fmt: str) -> str:
+    safe_title = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", title)[:40].strip("_") or "slides"
+    if re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]", safe_title, re.IGNORECASE):
+        safe_title = f"deck_{safe_title}"
+    return f"{safe_title}.{fmt}"
 
 
 def generate_ppt_for_output(
@@ -626,10 +759,17 @@ def generate_ppt_for_output(
     force: bool = False,
     allow_local: bool = False,
     revision_id: str = "",
+    skill_name: str = "",
+    engine: str = "",
+    prompt: str = "",
 ) -> dict:
-    """按需经 NotebookLM（notebooklm-py CLI）把定稿正文生成演讲 PPT；不改写正文。"""
+    """按需经 NotebookLM 或内置大模型原生引擎把定稿正文生成演讲 PPT；不改写正文。"""
     if allow_local and not revision_id:
         raise WorkspaceError("确认发送本地私有资料时必须指定文稿修订", 422)
+    requested_skill = validate_skill_name(skill_name.strip()) if skill_name.strip() else ""
+    requested_engine = _effective_ppt_engine({}, engine) if engine.strip() else ""
+    requested_prompt = (prompt or "").strip()[:4000]
+
     def _generate(cfg: dict, doc: dict) -> Path:
         import subprocess
         import tempfile
@@ -637,6 +777,79 @@ def generate_ppt_for_output(
         ppt_cfg = cfg["ppt"]
         if not ppt_cfg["enabled"]:
             raise WorkspaceError("演讲 PPT 未启用：请在设置 → 创作台开启", 409)
+        title = doc["output"].get("title") or "未命名文稿"
+        body = state.studio.finalized_content(output_id, doc).strip()
+        if not body:
+            raise WorkspaceError("文稿正文为空，无法生成演讲 PPT", 409)
+
+        fmt = ppt_cfg.get("format", "pptx")
+        style = ppt_cfg.get("style", "detailed")
+        default_engine = _effective_ppt_engine(ppt_cfg)
+        eff_engine = _effective_ppt_engine(ppt_cfg, requested_engine)
+        default_skill = _effective_ppt_skill_name(ppt_cfg)
+        reg, spec = _resolve_ppt_skill_spec(state, ppt_cfg, skill_name=requested_skill, engine=requested_engine)
+        eff_skill = (
+            CUSTOM_PPT_SKILL
+            if _effective_ppt_skill_name(ppt_cfg, requested_skill) == CUSTOM_PPT_SKILL
+            else (spec.name if spec is not None else _effective_ppt_skill_name(ppt_cfg, requested_skill))
+        )
+        fp, nb_lang = _ppt_fingerprint(
+            state,
+            doc,
+            ppt_cfg,
+            content=body,
+            skill_name=requested_skill,
+            engine=requested_engine,
+            custom_prompt=requested_prompt,
+        )
+        out_dir = state.workspace._figure_dir(output_id)
+        out_path = out_dir / _safe_ppt_filename(title, fmt)
+
+        if eff_engine == "native":
+            has_local_ref, has_local_text = _output_has_local_only(state.workspace, doc, body, check_text=True)
+            tpl = resolve_skill_template(reg, spec)
+            tpl_path, tpl_opts = tpl if tpl is not None else (None, {})
+            extra_prompt = (
+                (requested_prompt or str(ppt_cfg.get("prompt") or "")).strip()
+                if eff_skill == CUSTOM_PPT_SKILL
+                else ""
+            )
+            with tempfile.TemporaryDirectory(prefix=".ppt-", dir=out_dir) as tmp:
+                pending = Path(tmp) / out_path.name
+                generate_native_ppt(
+                    state=state,
+                    body=body,
+                    title=title,
+                    output_path=pending,
+                    fmt=fmt,
+                    style=style,
+                    skill_spec=spec,
+                    extra_prompt=extra_prompt,
+                    template_path=tpl_path,
+                    template_options=tpl_opts,
+                    has_local_only=has_local_ref or has_local_text,
+                    allow_local=allow_local,
+                )
+                manifest = Path(tmp) / ".ppt-manifest.json"
+                manifest_data: dict[str, Any] = {
+                    "fingerprint": fp,
+                    "deck": out_path.name,
+                    "version": _ppt_deck_version(pending),
+                    "engine": "native",
+                    "custom_engine": bool(requested_engine and requested_engine != default_engine),
+                    "skill_name": eff_skill,
+                    "custom_skill": bool(requested_skill and requested_skill != default_skill),
+                }
+                if eff_skill == CUSTOM_PPT_SKILL and requested_prompt:
+                    manifest_data["custom_prompt"] = requested_prompt
+                manifest.write_text(_json(manifest_data), encoding="utf-8")
+                with state.workspace.connection(write=True) as db:
+                    state.workspace._output(db, output_id)
+                    pending.replace(out_path)
+                    manifest.replace(out_dir / manifest.name)
+            runlog.log("STUDIO", "PPT", "ok", engine="native", title=title[:40], fmt=fmt, skill=eff_skill)
+            return out_path
+
         if cfg.get("ppt_cli_error"):
             raise WorkspaceError(cfg["ppt_cli_error"], 422)
         cli = cfg.get("ppt_cli_path") or ""
@@ -644,10 +857,6 @@ def generate_ppt_for_output(
             raise WorkspaceError(
                 "NotebookLM 尚未接入。请到「设置 → 创作台 → 演讲 PPT」按三步向导完成安装与 Google 登录。", 422
             )
-        title = doc["output"].get("title") or "未命名文稿"
-        body = state.studio.finalized_content(output_id, doc).strip()
-        if not body:
-            raise WorkspaceError("文稿正文为空，无法生成演讲 PPT", 409)
         require_notebooklm_version(cli)
         forbid_local = state.settings.is_local_external_forbidden()
         _assert_external_privacy(
@@ -659,10 +868,13 @@ def generate_ppt_for_output(
             target_label="NotebookLM",
             check_text=True,
         )
-
-        fmt = ppt_cfg.get("format", "pptx")
-        style = ppt_cfg.get("style", "detailed")
-        fp, nb_lang = _ppt_fingerprint(state, doc, ppt_cfg, content=body)
+        ppt_prompt = _resolve_ppt_prompt(
+            state,
+            ppt_cfg,
+            skill_name=requested_skill,
+            engine=requested_engine,
+            custom_prompt=requested_prompt,
+        )
 
         def run_cli(args: list[str], timeout: int) -> str:
             try:
@@ -676,7 +888,6 @@ def generate_ppt_for_output(
                 raise WorkspaceError(f"NotebookLM 命令失败：{detail or proc.returncode}", 502)
             return proc.stdout
 
-        out_dir = state.workspace._figure_dir(output_id)
         with tempfile.TemporaryDirectory(prefix=".ppt-", dir=out_dir) as tmp:
             src = Path(tmp) / "draft.md"
             src.write_text(f"# {title}\n\n{body}", encoding="utf-8")
@@ -715,7 +926,6 @@ def generate_ppt_for_output(
                 if source_id:
                     run_cli(["source", "wait", source_id, "-n", notebook_id, "--timeout", "120"], 150)
 
-                ppt_prompt = _resolve_ppt_prompt(state, ppt_cfg)
                 gen_args = ["generate", "slide-deck"]
                 if ppt_prompt:
                     prompt_file = Path(tmp) / "slide_prompt.txt"
@@ -725,10 +935,6 @@ def generate_ppt_for_output(
                 if nb_lang:
                     gen_args += ["--language", nb_lang]
                 run_cli(gen_args, 900)
-                safe_title = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", title)[:40].strip("_") or "slides"
-                if re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]", safe_title, re.IGNORECASE):
-                    safe_title = f"deck_{safe_title}"
-                out_path = out_dir / f"{safe_title}.{fmt}"
                 pending = Path(tmp) / out_path.name
                 run_cli(
                     ["download", "slide-deck", str(pending), "--format", fmt, "-n", notebook_id],
@@ -736,16 +942,41 @@ def generate_ppt_for_output(
                 )
                 if not is_slide_deck(pending):
                     raise WorkspaceError("NotebookLM 未返回有效的演示文稿", 502)
+                tpl = resolve_skill_template(reg, spec)
+                if tpl is not None:
+                    tpl_path, tpl_opts = tpl
+                    branded = Path(tmp) / f"branded_{out_path.name}"
+                    apply_ppt_template(
+                        raw_path=pending,
+                        output_path=branded,
+                        template_path=tpl_path,
+                        options=tpl_opts,
+                        title=title,
+                        subtitle=datetime.now().strftime("%Y.%m.%d"),
+                        target_format=fmt,
+                    )
+                    if not is_slide_deck(branded):
+                        raise WorkspaceError("应用企业母版后生成的演示文稿无效", 502)
+                    pending = branded
+                    runlog.log("STUDIO", "PPT", "template_applied", skill=eff_skill, template=tpl_path.name)
                 manifest = Path(tmp) / ".ppt-manifest.json"
-                manifest.write_text(
-                    _json({"fingerprint": fp, "deck": out_path.name, "version": _ppt_deck_version(pending)}),
-                    encoding="utf-8",
-                )
+                manifest_data = {
+                    "fingerprint": fp,
+                    "deck": out_path.name,
+                    "version": _ppt_deck_version(pending),
+                    "engine": "notebooklm",
+                    "custom_engine": bool(requested_engine and requested_engine != default_engine),
+                    "skill_name": eff_skill,
+                    "custom_skill": bool(requested_skill and requested_skill != default_skill),
+                }
+                if eff_skill == CUSTOM_PPT_SKILL and requested_prompt:
+                    manifest_data["custom_prompt"] = requested_prompt
+                manifest.write_text(_json(manifest_data), encoding="utf-8")
                 with state.workspace.connection(write=True) as db:
                     state.workspace._output(db, output_id)
                     pending.replace(out_path)
                     manifest.replace(out_dir / manifest.name)
-                runlog.log("STUDIO", "PPT", "ok", title=title[:40], fmt=fmt, notebook=notebook_id[:12])
+                runlog.log("STUDIO", "PPT", "ok", engine="notebooklm", title=title[:40], fmt=fmt, skill=eff_skill, notebook=notebook_id[:12])
                 return out_path
             finally:
                 if ppt_cfg.get("auto_delete_notebook"):
@@ -756,7 +987,16 @@ def generate_ppt_for_output(
                     except (OSError, subprocess.SubprocessError):
                         runlog.log("STUDIO", "PPT", "cleanup_fail", notebook=notebook_id[:12])
 
-    def _result(decks: list[Path], *, reused: bool, stale: bool = False) -> dict:
+    def _result(
+        decks: list[Path],
+        *,
+        reused: bool,
+        stale: bool = False,
+        active_skill: str,
+        default_skill: str,
+        active_engine: str,
+        default_engine: str,
+    ) -> dict:
         files = [_ppt_file_info(output_id, deck) for deck in decks]
         message = "已打开已有演示文稿" if reused else f"演讲 PPT 已生成：{decks[0].name}"
         return {
@@ -767,6 +1007,10 @@ def generate_ppt_for_output(
             "decks": files,
             "reused": reused,
             "stale": stale,
+            "skill_name": active_skill,
+            "default_skill_name": default_skill,
+            "engine": active_engine,
+            "default_engine": default_engine,
             "message": f"{message}。当前正文或配置已更新。" if stale else message,
         }
 
@@ -778,31 +1022,94 @@ def generate_ppt_for_output(
                 doc = state.workspace.get_output(output_id)
                 if revision_id and doc["output"]["revision_id"] != revision_id:
                     raise WorkspaceError("文稿修订已更新，请刷新后重新确认生成", 409)
+                default_engine = _effective_ppt_engine(cfg["ppt"])
+                active_engine = requested_engine or default_engine
+                _, eff_spec = _resolve_ppt_skill_spec(state, cfg["ppt"], skill_name=requested_skill, engine=requested_engine)
+                default_skill = eff_spec.name if (not requested_skill and eff_spec is not None) else _effective_ppt_skill_name(cfg["ppt"])
+                active_skill = requested_skill or default_skill
                 existing = find_slide_decks(state.workspace, output_id)
-                cur_fp, _ = _ppt_fingerprint(state, doc, cfg["ppt"])
+                cur_fp, _ = _ppt_fingerprint(
+                    state,
+                    doc,
+                    cfg["ppt"],
+                    skill_name=requested_skill,
+                    engine=requested_engine,
+                    custom_prompt=requested_prompt,
+                )
                 matching = _matching_ppt_deck(existing, cur_fp)
                 if not force and matching is not None:
-                    return _result([matching, *[deck for deck in existing if deck != matching]], reused=True)
+                    return _result(
+                        [matching, *[deck for deck in existing if deck != matching]],
+                        reused=True,
+                        active_skill=active_skill,
+                        default_skill=default_skill,
+                        active_engine=active_engine,
+                        default_engine=default_engine,
+                    )
                 generated = _generate(cfg, doc)
                 latest_cfg = state.settings.get_studio_channels()["ppt"]
                 latest_doc = state.workspace.get_output(output_id)
-                latest_fp, _ = _ppt_fingerprint(state, latest_doc, latest_cfg)
+                latest_default_engine = _effective_ppt_engine(latest_cfg)
+                latest_active_engine = requested_engine or latest_default_engine
+                _, latest_spec = _resolve_ppt_skill_spec(state, latest_cfg, skill_name=requested_skill, engine=requested_engine)
+                latest_default = latest_spec.name if (not requested_skill and latest_spec is not None) else _effective_ppt_skill_name(latest_cfg)
+                latest_active = requested_skill or latest_default
+                latest_fp, _ = _ppt_fingerprint(
+                    state,
+                    latest_doc,
+                    latest_cfg,
+                    skill_name=requested_skill,
+                    engine=requested_engine,
+                    custom_prompt=requested_prompt,
+                )
                 decks = find_slide_decks(state.workspace, output_id)
                 if generated not in decks:
                     raise WorkspaceError("新生成的演示文稿已无法读取，请重新生成", 409)
                 return _result(
                     [generated, *[deck for deck in decks if deck != generated]],
-                    reused=False, stale=_matching_ppt_deck(decks, latest_fp) != generated,
+                    reused=False,
+                    stale=_matching_ppt_deck(decks, latest_fp) != generated,
+                    active_skill=latest_active,
+                    default_skill=latest_default,
+                    active_engine=latest_active_engine,
+                    default_engine=latest_default_engine,
                 )
         except BlockingIOError as exc:
             existing = find_slide_decks(state.workspace, output_id)
             if existing and not force:
                 ppt_cfg = state.settings.get_studio_channels()["ppt"]
-                fp, _ = _ppt_fingerprint(state, state.workspace.get_output(output_id), ppt_cfg)
+                default_engine = _effective_ppt_engine(ppt_cfg)
+                active_engine = requested_engine or default_engine
+                _, eff_spec = _resolve_ppt_skill_spec(state, ppt_cfg, skill_name=requested_skill, engine=requested_engine)
+                default_skill = eff_spec.name if (not requested_skill and eff_spec is not None) else _effective_ppt_skill_name(ppt_cfg)
+                active_skill = requested_skill or default_skill
+                fp, _ = _ppt_fingerprint(
+                    state,
+                    state.workspace.get_output(output_id),
+                    ppt_cfg,
+                    skill_name=requested_skill,
+                    engine=requested_engine,
+                    custom_prompt=requested_prompt,
+                )
                 matching = _matching_ppt_deck(existing, fp)
                 if matching is not None:
-                    return _result([matching, *[deck for deck in existing if deck != matching]], reused=True)
-                return _result(existing, reused=True, stale=True)
+                    return _result(
+                        [matching, *[deck for deck in existing if deck != matching]],
+                        reused=True,
+                        active_skill=active_skill,
+                        default_skill=default_skill,
+                        active_engine=active_engine,
+                        default_engine=default_engine,
+                    )
+                return _result(
+                    existing,
+                    reused=True,
+                    stale=True,
+                    active_skill=active_skill,
+                    default_skill=default_skill,
+                    active_engine=active_engine,
+                    default_engine=default_engine,
+                )
             raise WorkspaceError("此文稿的演讲 PPT 正在生成，请稍后查看", 409) from exc
 
     return _run()
@@ -830,7 +1137,9 @@ def diagnose_output_visuals(
         raise WorkspaceError("文稿正文为空，无法诊断配图节点", 422)
     pool = settings.get_model_pool()
     enabled = {
-        m["uid"]: m for m in pool.get("models", []) if m.get("enabled") and m.get("api_key_configured")
+        m["uid"]: m
+        for m in pool.get("models", [])
+        if m.get("enabled") and (m.get("api_key_configured") or m.get("protocol") == "ollama")
     }
     if not enabled:
         raise WorkspaceError("请先在设置中配置并启用至少一个对话模型后再使用 AI 视觉结构诊断", 409)
@@ -1072,7 +1381,11 @@ def synthesize_output_document(
     )
     draft_title = ctx["draft_title"]
     pool = settings.get_model_pool()
-    enabled_models = [m for m in pool.get("models", []) if m.get("enabled") and m.get("api_key_configured")]
+    enabled_models = [
+        m
+        for m in pool.get("models", [])
+        if m.get("enabled") and (m.get("api_key_configured") or m.get("protocol") == "ollama")
+    ]
     used_model = ""
     generated_body = ""
     if enabled_models:

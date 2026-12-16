@@ -1,9 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Bell,
-  Bookmark,
-  ExternalLink,
-  History,
   Layers,
   Lightbulb,
   PenLine,
@@ -19,15 +16,18 @@ import { ApiError, api, date, kinds, message } from "./api";
 import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
 import type { AiOperation } from "./aiOperation";
 import { AiStopButton } from "./AiStopButton";
+import { BranchCreateModal } from "./BranchCreateModal";
+import { findActiveBranch } from "./deepIntel";
 import { CreateOutputModal, type CreateOutputPreset, type CreationDocType, type CreationRefItem } from "./CreateOutputModal";
 import type {
   ChannelVariant,
+  DomainBranch,
   ImpactNotice,
   Output,
   StudioIdea,
   VaultTopicCluster,
 } from "./types";
-import { Card, Empty, LayoutDensityToggle, LocalBadge, Modal, StatusPill } from "./ui";
+import { Card, Empty, LayoutDensityToggle, LocalBadge, Modal, StatusPill, Tabs } from "./ui";
 
 const CHANNEL_LABELS: Record<string, string> = {
   wechat_official_account: "微信公众号",
@@ -60,9 +60,8 @@ const READINESS_LABELS: Record<string, string> = {
 };
 
 type StudioTab = "opportunities" | "outputs" | "studio";
-type OpportunityCategory = "featured" | "signals" | "columns";
-type FeaturedFilter = "all" | "ai" | "column" | "saved";
-type SignalFilter = "all" | "high_signal" | "delta" | "user_manual";
+type IdeaPool = "backup" | "temp";
+type FeaturedFilter = "all" | "ai" | "column" | "saved" | "signal";
 type OutputStageFilter = "all" | "draft" | "released" | "published";
 
 type ReleaseItem = {
@@ -79,7 +78,7 @@ export function StudioView({
   refreshKey,
   openOutput,
   openCreate,
-  openLibraryColumn,
+  openDeepHunt,
   onDeletedOutput,
   onChanged,
 }: {
@@ -88,6 +87,7 @@ export function StudioView({
   openOutput: (o: Output) => void;
   openCreate: () => void;
   openLibraryColumn?: (domain: string) => void;
+  openDeepHunt?: (branchId?: string) => void;
   onDeletedOutput?: (id: string) => void;
   onChanged: () => void;
 }) {
@@ -120,7 +120,6 @@ export function StudioView({
   }, [previewHtml, tab]);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [busy, setBusy] = useState(false);
 
   // 自定义选题
   const [newIdeaTitle, setNewIdeaTitle] = useState("");
@@ -144,17 +143,52 @@ export function StudioView({
 
   // 智库专业领域集群主动推荐与分专栏智慧选题
   const [vaultClusters, setVaultClusters] = useState<VaultTopicCluster[]>([]);
-  const [oppCategory, setOppCategory] = useState<OpportunityCategory>("featured");
   const [featuredFilter, setFeaturedFilter] = useState<FeaturedFilter>("all");
-  const [signalFilter, setSignalFilter] = useState<SignalFilter>("all");
-  const [selectedColumn, setSelectedColumn] = useState<string>("");
-  const [colSearch, setColSearch] = useState<string>("");
+  const [fPool, setFPool] = useState<IdeaPool>("backup");
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [generatingCol, setGeneratingCol] = useState<string>("");
   const columnOp = useRef<AiOperation | null>(null);
 
   // 删除工作产物确认
   const [deleteTarget, setDeleteTarget] = useState<Output | null>(null);
   const [deletingId, setDeletingId] = useState("");
+  const [activeBranches, setActiveBranches] = useState<DomainBranch[]>([]);
+  const [promoteBranchPreset, setPromoteBranchPreset] = useState<{ domain?: string; name?: string; keywords?: string[] } | null>(null);
+
+  const renderDeepHuntButton = (domain: string, title: string, keywords: string[]) => {
+    const existing = findActiveBranch(activeBranches, domain, title);
+    return existing ? (
+      <button
+        type="button"
+        className="v5-fb-seg v5-op-seg-hunt picked"
+        title="跳转至发现页「专题深挖」查看或启动深挖"
+        onClick={() => openDeepHunt?.(existing.id)}
+      >
+        <span className="ev-icon" aria-hidden="true">🔭</span><span>查看专题深挖</span>
+      </button>
+    ) : (
+      <button
+        type="button"
+        className="v5-fb-seg v5-op-seg-hunt"
+        title="加入发现页「专题深挖」长期追踪"
+        onClick={() => setPromoteBranchPreset({ domain, name: title, keywords })}
+      >
+        <span className="ev-icon" aria-hidden="true">🔭</span><span>专题深挖</span>
+      </button>
+    );
+  };
+
+  const renderDeleteIconButton = (onDelete: () => void, title: string) => (
+    <button
+      type="button"
+      className="v5-op-del"
+      aria-label={title}
+      title={title}
+      onClick={onDelete}
+    >
+      <Trash2 size={14} aria-hidden="true" />
+    </button>
+  );
 
   const loadAll = () => {
     setError("");
@@ -166,8 +200,9 @@ export function StudioView({
       api<{ releases: ReleaseItem[] }>("/studio/releases"),
       api<{ variants: ChannelVariant[] }>("/studio/variants"),
       api<{ clusters: VaultTopicCluster[] }>("/library/clusters?limit=24&include_archive=0").catch(() => ({ clusters: [] })),
+      api<{ branches: DomainBranch[] }>("/domains/branches").catch(() => ({ branches: [] })),
     ])
-      .then(([out, ti, pool, im, rel, vr, cl]) => {
+      .then(([out, ti, pool, im, rel, vr, cl, br]) => {
         setOutputs(out.outputs);
         setTodayData(ti);
         setIdeaPool(pool.ideas);
@@ -175,6 +210,7 @@ export function StudioView({
         setReleases(rel.releases);
         setVariants(vr.variants);
         setVaultClusters(cl.clusters || []);
+        setActiveBranches(br.branches || []);
         if (!selRelease && rel.releases.length) {
           setSelRelease(`${rel.releases[0].output_id}:${rel.releases[0].id}`);
         }
@@ -186,19 +222,45 @@ export function StudioView({
     loadAll();
   }, [refreshKey]);
 
-  const refreshTodayIdeas = async () => {
-    setBusy(true);
-    setError("");
+  useEffect(() => {
+    if (!addMenuOpen) return;
+    const close = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement).closest(".v5-menu-wrap")) setAddMenuOpen(false);
+    };
+    document.addEventListener("click", close);
+    return () => document.removeEventListener("click", close);
+  }, [addMenuOpen]);
+
+  const promoteIdeaToBackup = async (ideaId: string) => {
     try {
-      await api("/studio/idea-batches", {
-        method: "POST",
-        body: JSON.stringify({ trigger: "manual", request_id: crypto.randomUUID() }),
+      await api(`/studio/ideas/${ideaId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ pool: "backup" }),
       });
+      setFPool("backup");
+      setNotice("已加入备选区。");
       loadAll();
     } catch (e) {
       setError(message(e));
-    } finally {
-      setBusy(false);
+    }
+  };
+
+  const refreshTodayIdeas = async () => {
+    setError("");
+    try {
+      const res = await api<NonNullable<typeof todayData>>("/studio/idea-batches", {
+        method: "POST",
+        body: JSON.stringify({ trigger: "manual", request_id: crypto.randomUUID() }),
+      });
+      setFPool("temp");
+      setNotice(
+        res.items.length
+          ? `已放入 ${res.items.length} 条信号选题（本地合成，0 Token）。`
+          : `今日没有生成信号选题：${res.batch?.reason || "暂无可用信号"}`,
+      );
+      loadAll();
+    } catch (e) {
+      setError(message(e));
     }
   };
 
@@ -246,8 +308,9 @@ export function StudioView({
           body: JSON.stringify({ domain: colDomain, count: 3 }),
         },
       );
+      setFPool("temp");
       setNotice(
-        `已为专栏「${colDomain}」提炼 ${res.ideas.length} 个高价值选题（${res.mode === "llm" ? "AI 深度提炼" : "图谱聚簇提炼"}）。`,
+        `已为专栏「${colDomain}」提炼 ${res.ideas.length} 个选题，已放入临时区——看中就点「加入备选区」（${res.mode === "llm" ? "AI 深度提炼" : "图谱聚簇提炼"}）。`,
       );
       loadAll();
     } catch (e) {
@@ -321,23 +384,8 @@ export function StudioView({
   const shortDraftCount = outputs.filter(
     (o) => getOutputStage(o) === "draft" && o.char_count !== undefined && o.char_count < 80,
   ).length;
-  const columnAiIdeas = ideaPool.filter(
-    (idea) => idea.origin === "column_ai" && !idea.dismissed,
-  );
-  const signalIdeas = (() => {
-    const seen = new Set<string>();
-    const out: StudioIdea[] = [];
-    for (const item of [
-      ...(todayData?.items || []),
-      ...ideaPool.filter((i) => i.origin !== "column_ai" && !i.dismissed),
-    ]) {
-      if (!item.dismissed && !seen.has(item.id)) {
-        seen.add(item.id);
-        out.push(item);
-      }
-    }
-    return out;
-  })();
+  const backupIdeaCount = ideaPool.filter((i) => !i.dismissed && i.pool === "backup").length;
+  const tempIdeaCount = ideaPool.filter((i) => !i.dismissed && i.pool === "temp").length;
 
   type FeaturedEntry =
     | { kind: "idea"; sourceTag: "ai" | "saved" | "signal"; score: number; idea: StudioIdea }
@@ -352,20 +400,23 @@ export function StudioView({
       seenTitles.add(key);
       out.push({ kind: "idea", sourceTag, score: idea.score, idea });
     };
-    for (const idea of columnAiIdeas) pushIdea(idea, "ai");
     for (const idea of ideaPool) {
-      if (idea.saved && !idea.dismissed) pushIdea(idea, "saved");
+      if (idea.dismissed) continue;
+      if ((fPool === "temp") !== (idea.pool === "temp")) continue;
+      pushIdea(
+        idea,
+        idea.origin === "column_ai" ? "ai" : idea.origin === "user_manual" ? "saved" : "signal",
+      );
     }
-    for (const cl of vaultClusters) {
-      const topSub = (cl.subtopics || [])[0];
-      if (!topSub) continue;
-      const key = topSub.title.trim().toLowerCase();
-      if (seenTitles.has(key)) continue;
-      seenTitles.add(key);
-      out.push({ kind: "subtopic", sourceTag: "column", score: topSub.score, cluster: cl, sub: topSub });
-    }
-    for (const sig of signalIdeas) {
-      if (sig.score >= 85) pushIdea(sig, "signal");
+    if (fPool === "backup") {
+      for (const cl of vaultClusters) {
+        const topSub = (cl.subtopics || [])[0];
+        if (!topSub) continue;
+        const key = topSub.title.trim().toLowerCase();
+        if (seenTitles.has(key)) continue;
+        seenTitles.add(key);
+        out.push({ kind: "subtopic", sourceTag: "column", score: topSub.score, cluster: cl, sub: topSub });
+      }
     }
     return out.sort((a, b) => b.score - a.score);
   })();
@@ -374,11 +425,13 @@ export function StudioView({
     all: allFeaturedEntries.length,
     ai: allFeaturedEntries.filter((e) => e.sourceTag === "ai").length,
     column: allFeaturedEntries.filter((e) => e.sourceTag === "column").length,
-    saved: allFeaturedEntries.filter((e) => e.kind === "idea" && e.idea.saved).length,
+    saved: allFeaturedEntries.filter((e) => e.sourceTag === "saved").length,
+    signal: allFeaturedEntries.filter((e) => e.sourceTag === "signal").length,
   };
+
   const featuredDomainCounts = new Map<string, number>();
   for (const entry of allFeaturedEntries) {
-    const dom = entry.kind === "idea" ? entry.idea.domain : entry.cluster.domain;
+    const dom = entry.kind === "idea" ? entry.idea.domain : entry.cluster.topic;
     if (dom) featuredDomainCounts.set(dom, (featuredDomainCounts.get(dom) || 0) + 1);
   }
   const featuredDomains = Array.from(featuredDomainCounts.entries()).sort(
@@ -387,13 +440,11 @@ export function StudioView({
   const studioGridClass = `v5-studio-opgrid${studioLayout === "one" ? " is-single-col" : ""}`;
 
   const visibleFeaturedEntries = allFeaturedEntries.filter((entry) => {
-    if (featuredFilter === "saved") {
-      if (!(entry.kind === "idea" && entry.idea.saved)) return false;
-    } else if (featuredFilter !== "all" && entry.sourceTag !== featuredFilter) {
+    if (featuredFilter !== "all" && entry.sourceTag !== featuredFilter) {
       return false;
     }
     if (featuredDomain) {
-      const dom = entry.kind === "idea" ? entry.idea.domain : entry.cluster.domain;
+      const dom = entry.kind === "idea" ? entry.idea.domain : entry.cluster.topic;
       if (dom !== featuredDomain) return false;
     }
     if (!normStudioQ) return true;
@@ -408,56 +459,19 @@ export function StudioView({
     return (
       entry.sub.title.toLowerCase().includes(normStudioQ) ||
       (entry.sub.angle || "").toLowerCase().includes(normStudioQ) ||
-      entry.cluster.domain.toLowerCase().includes(normStudioQ) ||
+      entry.cluster.topic.toLowerCase().includes(normStudioQ) ||
       entry.sub.docs.some((d) => (d.title || "").toLowerCase().includes(normStudioQ))
     );
   });
 
-  const visibleSignalIdeas = signalIdeas.filter((idea) => {
-    if (signalFilter === "high_signal") {
-      if (!(idea.origin === "high_signal" || idea.origin === "signal")) return false;
-    } else if (signalFilter === "user_manual") {
-      if (!(idea.origin === "user_manual" || idea.origin === "user")) return false;
-    } else if (signalFilter !== "all" && idea.origin !== signalFilter) {
-      return false;
-    }
-    if (!normStudioQ) return true;
-    return (
-      idea.title.toLowerCase().includes(normStudioQ) ||
-      (idea.angle || idea.reason || "").toLowerCase().includes(normStudioQ) ||
-      (idea.domain || "").toLowerCase().includes(normStudioQ)
-    );
-  });
-
-  const effectiveColumn =
-    selectedColumn && vaultClusters.some((c) => c.domain === selectedColumn)
-      ? selectedColumn
-      : vaultClusters[0]?.domain || "";
-  const activeCluster =
-    vaultClusters.find((c) => c.domain === effectiveColumn) || null;
-  const filteredClusters = vaultClusters.filter((cl) => {
-    const q = colSearch.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      cl.domain.toLowerCase().includes(q) ||
-      cl.top_concepts.some((c) => c.toLowerCase().includes(q)) ||
-      (cl.subtopics || []).some((s) => s.title.toLowerCase().includes(q))
-    );
-  });
-
-  const columnPanelAiIdeas = columnAiIdeas.filter(
-    (idea) => idea.domain === effectiveColumn,
-  );
-  const columnAiTitleSet = new Set(columnPanelAiIdeas.map((i) => i.title));
-  const columnPanelSubtopics = (activeCluster?.subtopics || []).filter(
-    (sub) => !columnAiTitleSet.has(sub.title),
-  );
-  const columnPanelSignals = signalIdeas.filter(
-    (idea) => idea.domain === effectiveColumn,
-  );
-
   const opportunityCount =
     openImpacts.length + allFeaturedEntries.length;
+
+  const tempDaysLeft = (expiresAt: string | null) => {
+    if (!expiresAt) return null;
+    const ms = new Date(expiresAt).getTime() - Date.now();
+    return ms <= 0 ? 0 : Math.max(1, Math.ceil(ms / 86_400_000));
+  };
 
   const renderIdeaCard = (idea: StudioIdea, highlightTag?: string) => {
     const refs = idea.knowledge_refs || [];
@@ -481,22 +495,39 @@ export function StudioView({
     const isAi = idea.origin === "column_ai";
     return (
       <article key={idea.id} className="workspace-card v5-studio-opcard">
-        <div className="v5-cluster-badges v5-tabular">
-          <span className="v5-badge solid-mica">{idea.domain}</span>
-          {isAi ? (
-            <span className="v5-badge mica">AI 精炼</span>
-          ) : (
-            <span className="v5-badge neutral">
-              {highlightTag || ORIGIN_LABELS[idea.origin] || "智库关联"}
-            </span>
-          )}
-          <span className="v5-badge neutral">评分 {idea.score}</span>
-          {READINESS_LABELS[idea.readiness?.status || ""] && (
-            <span className={`v5-badge ${idea.readiness?.status === "ready" ? "ok" : "neutral"}`}>
-              {READINESS_LABELS[idea.readiness.status]}
-            </span>
-          )}
-          {idea.saved && <span className="v5-badge ok">已收藏</span>}
+        <div className="v5-studio-ophead">
+          <div className="v5-cluster-badges v5-tabular">
+            <span className="v5-badge solid-mica">{idea.domain}</span>
+            {isAi ? (
+              <span className="v5-badge mica">AI 精炼</span>
+            ) : (
+              <span className="v5-badge neutral">
+                {highlightTag || ORIGIN_LABELS[idea.origin] || "智库关联"}
+                {idea.pool === "temp" && idea.expires_at && !idea.saved && (
+                  <span className="v5-badge neutral v5-pool-ttl">
+                    {tempDaysLeft(idea.expires_at) === 0
+                      ? "⟲ 已过期 · 待清理"
+                      : `⟲ ${tempDaysLeft(idea.expires_at)} 天后到期`}
+                  </span>
+                )}
+              </span>
+            )}
+            <span className="v5-badge neutral">评分 {idea.score}</span>
+            {READINESS_LABELS[idea.readiness?.status || ""] && (
+              <span className={`v5-badge ${idea.readiness?.status === "ready" ? "ok" : "neutral"}`}>
+                {READINESS_LABELS[idea.readiness.status]}
+              </span>
+            )}
+          </div>
+          {renderDeleteIconButton(async () => {
+            try {
+              await api(`/studio/ideas/${idea.id}`, { method: "DELETE" });
+              setNotice("已删除，同源信号不再重新生成。");
+              loadAll();
+            } catch (e) {
+              setError(message(e));
+            }
+          }, "删除此选题（同源不再重新生成）")}
         </div>
         <h3>{idea.title}</h3>
         <p className="v5-studio-opangle">{idea.angle || idea.reason}</p>
@@ -530,48 +561,38 @@ export function StudioView({
             <Layers size={13} aria-hidden="true" />{" "}
             {refCount > 0 ? `带 ${refCount} 篇证据开写` : "进入创作"}
           </button>
-          {!isAi && (
+          <div className="v5-fb-group">
             <button
               type="button"
-              className="v5-btn"
+              className={`v5-fb-seg v5-op-seg-star${idea.saved ? " picked" : ""}`}
+              aria-pressed={idea.saved}
               onClick={async () => {
-                await api(`/studio/ideas/${idea.id}/research`, {
-                  method: "POST",
-                  body: JSON.stringify({}),
-                });
-                setNotice("已挂起 Q2 补证问题追踪。");
-                loadAll();
+                try {
+                  await api(`/studio/ideas/${idea.id}`, {
+                    method: "PATCH",
+                    body: JSON.stringify({ saved: !idea.saved }),
+                  });
+                  loadAll();
+                } catch (e) {
+                  setError(message(e));
+                }
               }}
             >
-              深入研究
+              <span className="ev-icon" aria-hidden="true">{idea.saved ? "🌟" : "✨"}</span>
+              <span>{idea.saved ? "已精选" : "精选"}</span>
             </button>
-          )}
-          <button
-            type="button"
-            className="v5-btn"
-            onClick={async () => {
-              await api(`/studio/ideas/${idea.id}`, {
-                method: "PATCH",
-                body: JSON.stringify({ saved: !idea.saved }),
-              });
-              loadAll();
-            }}
-          >
-            <Bookmark size={12} aria-hidden="true" /> {idea.saved ? "已收藏" : "收藏"}
-          </button>
-          <button
-            type="button"
-            className="v5-btn"
-            onClick={async () => {
-              await api(`/studio/ideas/${idea.id}`, {
-                method: "PATCH",
-                body: JSON.stringify({ dismissed: true }),
-              });
-              loadAll();
-            }}
-          >
-            忽略
-          </button>
+            {idea.pool === "temp" && (
+              <button
+                type="button"
+                className="v5-fb-seg"
+                onClick={() => void promoteIdeaToBackup(idea.id)}
+              >
+                <span className="ev-icon" aria-hidden="true">📥</span><span>移入备选</span>
+              </button>
+            )}
+            {!(idea.pool === "temp" && (idea.origin === "signal" || idea.origin === "high_signal"))
+              && renderDeepHuntButton(idea.domain, idea.title, [])}
+          </div>
         </div>
       </article>
     );
@@ -580,7 +601,6 @@ export function StudioView({
   const renderSubtopicCard = (
     cl: VaultTopicCluster,
     sub: NonNullable<VaultTopicCluster["subtopics"]>[number],
-    showJumpColumn: boolean,
   ) => {
     const creationRefs: CreationRefItem[] = sub.docs
       .filter((d) => Boolean(d.page_id || d.id))
@@ -592,10 +612,24 @@ export function StudioView({
       }));
     return (
       <article key={sub.id} className="workspace-card v5-studio-opcard">
-        <div className="v5-cluster-badges v5-tabular">
-          <span className="v5-badge neutral">{cl.domain}</span>
-          {sub.angle_type && <span className="v5-badge neutral">{sub.angle_type}</span>}
-          {sub.readiness_label && <span className="v5-badge ok">{sub.readiness_label}</span>}
+        <div className="v5-studio-ophead">
+          <div className="v5-cluster-badges v5-tabular">
+            <span className="v5-badge neutral">{cl.topic}</span>
+            {sub.angle_type && <span className="v5-badge neutral">{sub.angle_type}</span>}
+            {sub.readiness_label && <span className="v5-badge ok">{sub.readiness_label}</span>}
+          </div>
+          {renderDeleteIconButton(async () => {
+            try {
+              await api("/studio/ideas/dismiss-subtopic", {
+                method: "POST",
+                body: JSON.stringify({ domain: cl.topic, title: sub.title }),
+              });
+              setNotice("已移除该选题，不再重复推荐。");
+              loadAll();
+            } catch (e) {
+              setError(message(e));
+            }
+          }, "移除此选题（不再重复推荐）")}
         </div>
         <h3>{sub.title}</h3>
         <p className="v5-studio-opangle">{sub.angle}</p>
@@ -635,18 +669,33 @@ export function StudioView({
           >
             <Layers size={13} aria-hidden="true" /> 带 {sub.docs.length} 篇证据开写
           </button>
-          {showJumpColumn && (
+          <div className="v5-fb-group">
             <button
               type="button"
-              className="v5-btn"
-              onClick={() => {
-                setSelectedColumn(cl.domain);
-                setOppCategory("columns");
+              className="v5-fb-seg v5-op-seg-star"
+              onClick={async () => {
+                try {
+                  await api("/studio/ideas", {
+                    method: "POST",
+                    body: JSON.stringify({
+                      title: sub.title,
+                      angle: sub.angle,
+                      domain: cl.topic,
+                      refs: creationRefs,
+                    }),
+                  });
+                  setFPool("backup");
+                  setNotice("已精选，已收入备选区。");
+                  loadAll();
+                } catch (e) {
+                  setError(message(e));
+                }
               }}
             >
-              该专栏全部
+              <span className="ev-icon" aria-hidden="true">✨</span><span>精选</span>
             </button>
-          )}
+            {renderDeepHuntButton(cl.topic, sub.title, sub.concepts.slice(0, 4))}
+          </div>
         </div>
       </article>
     );
@@ -708,88 +757,53 @@ export function StudioView({
             <>
               <div className="v5-wb-rail-sep" />
               <div className="v5-wb-rail-sec">
-                <div className="v5-wb-rail-head"><span>选题视角</span></div>
-                <button
-                  type="button"
-                  className={`v5-wb-rail-item${oppCategory === "featured" ? " active" : ""}`}
-                  onClick={() => setOppCategory("featured")}
-                >
-                  <span className="v5-wb-rail-label">高价值选题</span>
-                  <span className="v5-wb-rail-count">{allFeaturedEntries.length}</span>
-                </button>
-                <button
-                  type="button"
-                  className={`v5-wb-rail-item${oppCategory === "signals" ? " active" : ""}`}
-                  onClick={() => setOppCategory("signals")}
-                >
-                  <span className="v5-wb-rail-label">今日信号与事件</span>
-                  <span className="v5-wb-rail-count">{signalIdeas.length}</span>
-                </button>
-                <button
-                  type="button"
-                  className={`v5-wb-rail-item${oppCategory === "columns" ? " active" : ""}`}
-                  onClick={() => setOppCategory("columns")}
-                >
-                  <span className="v5-wb-rail-label">专栏选题</span>
-                  <span className="v5-wb-rail-count">{vaultClusters.length}</span>
-                </button>
+                <div className="v5-wb-rail-head"><span>来源筛选</span></div>
+                {([
+                  { id: "all", label: "全部来源", count: featuredSourceCounts.all },
+                  { id: "ai", label: "AI 精炼", count: featuredSourceCounts.ai },
+                  { id: "saved", label: "手动记录", count: featuredSourceCounts.saved },
+                  { id: "column", label: "专栏聚合", count: featuredSourceCounts.column },
+                  { id: "signal", label: "信号", count: featuredSourceCounts.signal },
+                ] as const).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`v5-wb-rail-item${featuredFilter === item.id ? " active" : ""}`}
+                    onClick={() => setFeaturedFilter(item.id)}
+                  >
+                    <span className="v5-wb-rail-label">{item.label}</span>
+                    <span className="v5-wb-rail-count">{item.count}</span>
+                  </button>
+                ))}
               </div>
 
-              {oppCategory === "featured" && (
-                <>
-                  <div className="v5-wb-rail-sep" />
-                  <div className="v5-wb-rail-sec">
-                  <div className="v5-wb-rail-head"><span>精选来源</span></div>
-                  {(
-                    [
-                      { id: "all", label: "全部精选", count: featuredSourceCounts.all },
-                      { id: "ai", label: "AI 精炼", count: featuredSourceCounts.ai },
-                      { id: "column", label: "专栏聚合", count: featuredSourceCounts.column },
-                      { id: "saved", label: "已收藏", count: featuredSourceCounts.saved },
-                    ] as const
-                  ).map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      className={`v5-wb-rail-item${featuredFilter === item.id ? " active" : ""}`}
-                      onClick={() => setFeaturedFilter(item.id)}
-                    >
-                      <span className="v5-wb-rail-label">{item.label}</span>
-                      <span className="v5-wb-rail-count">{item.count}</span>
-                    </button>
-                  ))}
-                  </div>
-                </>
-              )}
-
-              {oppCategory === "featured" && featuredDomains.length > 0 && (
-                <>
-                  <div className="v5-wb-rail-sep" />
-                  <div className="v5-wb-rail-sec">
-                  <div className="v5-wb-rail-head"><span>按专栏筛选</span></div>
+              <div className="v5-wb-rail-sep" />
+              <div className="v5-wb-rail-sec">
+                <div className="v5-wb-rail-head"><span>按专栏筛选</span></div>
+                <button
+                  type="button"
+                  className={`v5-wb-rail-item${!featuredDomain ? " active" : ""}`}
+                  onClick={() => setFeaturedDomain("")}
+                >
+                  <span className="v5-wb-rail-label">全部专栏</span>
+                  <span className="v5-wb-rail-count">{allFeaturedEntries.length}</span>
+                </button>
+                {featuredDomains.slice(0, 8).map(([dom, cnt]) => (
                   <button
+                    key={dom}
                     type="button"
-                    className={`v5-wb-rail-item${!featuredDomain ? " active" : ""}`}
-                    onClick={() => setFeaturedDomain("")}
+                    className={`v5-wb-rail-item${featuredDomain === dom ? " active" : ""}`}
+                    onClick={() => setFeaturedDomain((cur) => (cur === dom ? "" : dom))}
+                    title={dom}
                   >
-                    <span className="v5-wb-rail-label">全部专栏</span>
-                    <span className="v5-wb-rail-count">{allFeaturedEntries.length}</span>
+                    <span className="v5-wb-rail-label">{dom}</span>
+                    <span className="v5-wb-rail-count">{cnt}</span>
                   </button>
-                  {featuredDomains.slice(0, 8).map(([dom, cnt]) => (
-                    <button
-                      key={dom}
-                      type="button"
-                      className={`v5-wb-rail-item${featuredDomain === dom ? " active" : ""}`}
-                      onClick={() => setFeaturedDomain((cur) => (cur === dom ? "" : dom))}
-                      title={dom}
-                    >
-                      <span className="v5-wb-rail-label">{dom}</span>
-                      <span className="v5-wb-rail-count">{cnt}</span>
-                    </button>
-                  ))}
-                  </div>
-                </>
-              )}
+                ))}
+                <div className="workspace-note" style={{ padding: "7px 10px 2px", fontSize: 11.5 }}>
+                  选中专栏后，点右上「＋ 添加选题 → AI 精炼」提炼该专栏选题
+                </div>
+              </div>
             </>
           )}
 
@@ -857,38 +871,6 @@ export function StudioView({
                 >
                   <Bell size={13} aria-hidden="true" /> {openImpacts.length} 篇待核修
                 </button>
-              )}
-              {tab === "opportunities" && oppCategory === "signals" && (
-                <>
-                  <button
-                    type="button"
-                    className="v5-btn"
-                    onClick={() => setManualIdeaOpen((v) => !v)}
-                  >
-                    <Lightbulb size={13} aria-hidden="true" />{" "}
-                    {manualIdeaOpen ? "收起记选题" : "手动记选题"}
-                  </button>
-                  <button
-                    type="button"
-                    className="v5-btn soft"
-                    disabled={busy}
-                    onClick={refreshTodayIdeas}
-                  >
-                    <RefreshCw size={13} aria-hidden="true" />{" "}
-                    {busy ? "生成中…" : "基于高分信号刷新"}
-                  </button>
-                </>
-              )}
-              {tab === "opportunities" && (
-                <LayoutDensityToggle
-                  ariaLabel="卡片密度"
-                  value={studioLayout}
-                  onChange={setStudioLayout}
-                  options={[
-                    { value: "two", label: "双列舒适" },
-                    { value: "one", label: "单列宽卡" },
-                  ]}
-                />
               )}
               {tab === "outputs" && (shortDraftCount > 0 || releases.length > 0 || variants.length > 0) && (
                 <span className="v5-library-count v5-tabular">
@@ -1019,69 +1001,107 @@ export function StudioView({
 
 
 
-          {/* 1. 高价值选题（跨全库 Top 精选） */}
-          {oppCategory === "featured" && (
-            <section className="v5-studio-sec" aria-label="高价值选题">
+          {/* 选题库：备选区 / 临时区 与添加按钮同行，左栏只留筛选 */}
+          {tab === "opportunities" && (
+            <section className="v5-studio-sec" aria-label="选题库">
               <div className="v5-studio-sec-head">
-                <div>
-                  <h2>高价值选题 · 跨专栏 Top 精选</h2>
-                  <small>
-                    汇聚已收藏选题、AI 专栏精炼、各专栏首选聚合切入点与高分信号
-                  </small>
-                </div>
-              </div>
-              {visibleFeaturedEntries.length > 0 ? (
-                <div className={studioGridClass}>
-                  {visibleFeaturedEntries.map((entry) =>
-                    entry.kind === "idea"
-                      ? renderIdeaCard(
-                          entry.idea,
-                          entry.sourceTag === "saved" ? "个人收藏" : undefined,
-                        )
-                      : renderSubtopicCard(entry.cluster, entry.sub, true),
+                <div className="v5-library-subbar-left">
+                  <Tabs
+                    className="v5-segmented"
+                    label="选题区切换"
+                    active={fPool}
+                    onChange={setFPool}
+                    items={[
+                      { id: "backup", label: "备选区", count: backupIdeaCount + vaultClusters.length },
+                      { id: "temp", label: "临时区", count: tempIdeaCount },
+                    ]}
+                  />
+                  {fPool === "temp" && (
+                    <span className="v5-library-count">看中就点「加入备选区」· 过期的到「设置 → 数据清理」里清掉</span>
                   )}
                 </div>
-              ) : (
-                <Empty>
-                  当前筛选下暂无高价值选题。可切换至「专栏选题」用 AI 精炼，或在「今日信号与事件选题」刷新信号。
-                </Empty>
-              )}
-            </section>
-          )}
-
-          {/* 2. 今日信号与事件选题（时间线与热点捕获） */}
-          {oppCategory === "signals" && (
-            <section className="v5-studio-sec" aria-label="今日信号与事件选题">
-              <div className="v5-studio-sec-head">
-                <div>
-                  <h2>今日信号与事件选题</h2>
-                  <small className="v5-tabular">
-                    {todayData?.local_date || "今日"} · 在研 {todayData?.counts.active_projects ?? 0} · 待发定稿{" "}
-                    {todayData?.counts.unpublished_masters ?? 0}
-                    {todayData?.batch?.reason ? ` · ${todayData.batch.reason}` : ""}
-                  </small>
-                </div>
                 <div className="v5-library-subbar-right">
-                  {(
-                    [
-                      { id: "all", label: "全部" },
-                      { id: "high_signal", label: "外部信号" },
-                      { id: "delta", label: "智库变化" },
-                      { id: "user_manual", label: "手动创建" },
-                    ] as const
-                  ).map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      className={`v5-chip${signalFilter === item.id ? " active" : ""}`}
-                      onClick={() => setSignalFilter(item.id)}
+                  <div className="v5-menu-wrap">
+                    <AiStopButton
+                      className="v5-btn primary"
+                      busy={Boolean(generatingCol)}
+                      busyLabel={generatingCol ? `正在提炼「${generatingCol}」…` : "添加选题"}
+                      onStop={() => stopAiOperation(columnOp.current)}
+                      onClick={() => setAddMenuOpen((v) => !v)}
+                      icon={<Plus size={13} aria-hidden="true" />}
                     >
-                      {item.label}
-                    </button>
-                  ))}
+                      添加选题 <span aria-hidden="true" style={{ fontSize: 11, color: "var(--v5-muted)" }}>▾</span>
+                    </AiStopButton>
+                    {addMenuOpen && (
+                      <div className="v5-add-menu" role="menu">
+                        <div className="v5-add-menu-cap">往选题库添加选题</div>
+                        <button
+                          type="button"
+                          className="v5-add-menu-item"
+                          role="menuitem"
+                          onClick={() => {
+                            setAddMenuOpen(false);
+                            if (!featuredDomain) {
+                              setNotice("请先在左侧「按专栏筛选」选择一个专栏，再 AI 精炼。");
+                              return;
+                            }
+                            void generateColumnIdeas(featuredDomain);
+                          }}
+                        >
+                          <span className="v5-add-menu-ic"><Sparkles size={14} aria-hidden="true" /></span>
+                          <span>
+                            <b>{featuredDomain ? `AI 精炼「${featuredDomain}」` : "AI 精炼"}</b>
+                            <small>
+                              {featuredDomain
+                                ? "基于该专栏已入库资料提炼 3 个选题 · writing 池计费"
+                                : "先在左侧「按专栏筛选」选择专栏 · writing 池计费"}
+                            </small>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="v5-add-menu-item"
+                          role="menuitem"
+                          onClick={() => {
+                            setAddMenuOpen(false);
+                            void refreshTodayIdeas();
+                          }}
+                        >
+                          <span className="v5-add-menu-ic"><RefreshCw size={14} aria-hidden="true" /></span>
+                          <span>
+                            <b>基于高分信号刷新</b>
+                            <small>本地合成，0 Token · 先入临时区，一天一批不重复</small>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="v5-add-menu-item"
+                          role="menuitem"
+                          onClick={() => {
+                            setAddMenuOpen(false);
+                            setManualIdeaOpen(true);
+                          }}
+                        >
+                          <span className="v5-add-menu-ic"><Lightbulb size={14} aria-hidden="true" /></span>
+                          <span>
+                            <b>手动记选题</b>
+                            <small>展开表单，直接进备选区</small>
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <LayoutDensityToggle
+                    ariaLabel="卡片密度"
+                    value={studioLayout}
+                    onChange={setStudioLayout}
+                    options={[
+                      { value: "two", label: "双列舒适" },
+                      { value: "one", label: "单列宽卡" },
+                    ]}
+                  />
                 </div>
               </div>
-
               {manualIdeaOpen && (
                 <form
                   className="workspace-card workspace-toolbar"
@@ -1099,7 +1119,8 @@ export function StudioView({
                     setNewIdeaTitle("");
                     setNewIdeaAngle("");
                     setManualIdeaOpen(false);
-                    setNotice("已加入今日与历史灵感池。");
+                    setFPool("backup");
+                    setNotice("已记入备选区。");
                     loadAll();
                   }}
                 >
@@ -1124,186 +1145,32 @@ export function StudioView({
                       <option key={d}>{d}</option>
                     ))}
                   </select>
-                  <button type="submit" className="workspace-primary">加入灵感池</button>
+                  <button type="submit" className="workspace-primary">记入备选区</button>
                 </form>
               )}
-
-              {visibleSignalIdeas.length > 0 ? (
+              {visibleFeaturedEntries.length > 0 ? (
                 <div className={studioGridClass}>
-                  {visibleSignalIdeas.map((idea) => renderIdeaCard(idea))}
+                  {visibleFeaturedEntries.map((entry) =>
+                    entry.kind === "idea"
+                      ? renderIdeaCard(
+                          entry.idea,
+                          entry.sourceTag === "saved"
+                            ? "手动记录"
+                            : entry.sourceTag === "ai"
+                              ? "AI 精炼"
+                              : entry.sourceTag === "signal"
+                                ? "信号"
+                                : undefined,
+                        )
+                      : renderSubtopicCard(entry.cluster, entry.sub),
+                  )}
                 </div>
               ) : (
                 <Empty>
-                  当前筛选下暂无实时信号或事件选题。可点击右上角「基于高分信号刷新」或「手动记选题」。
+                  {fPool === "temp"
+                    ? "临时区是空的。点右上「＋ 添加选题」生成新选题。"
+                    : "备选区是空的。去「临时区」把看中的选题「加入备选区」。"}
                 </Empty>
-              )}
-
-              <details className="v5-fold-panel" style={{ marginTop: 6 }}>
-                <summary>
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <History size={15} aria-hidden="true" /> 历史灵感池（{ideaPool.length}）
-                  </span>
-                </summary>
-                <div className="v5-fold-body">
-                  {ideaPool.length ? (
-                    ideaPool.map((idea) => (
-                      <div key={idea.id} className="workspace-row">
-                        <span className="workspace-fill">
-                          <b>{idea.title}</b>
-                          <small>
-                            {idea.domain} · {ORIGIN_LABELS[idea.origin] || idea.origin} ·{" "}
-                            {idea.saved ? "已收藏" : "未收藏"} · {date(idea.updated_at)}
-                          </small>
-                        </span>
-                        <button
-                          type="button"
-                          className="workspace-btn"
-                          onClick={() =>
-                            openSynthesizeModal({
-                              title: idea.title,
-                              instructions: idea.angle || idea.reason,
-                            })
-                          }
-                        >
-                          进入创作平台
-                        </button>
-                      </div>
-                    ))
-                  ) : (
-                    <Empty>历史灵感池为空。</Empty>
-                  )}
-                </div>
-              </details>
-            </section>
-          )}
-
-          {/* 3. 专栏选题（左栏专栏目录 + 右栏专注精炼工作区） */}
-          {oppCategory === "columns" && (
-            <section className="v5-studio-sec" aria-label="专栏选题工作区">
-              {vaultClusters.length > 0 ? (
-                <div className="v5-studio-colsplit">
-                  <aside className="v5-studio-colsidebar" aria-label="专业专栏目录">
-                    <div className="v5-studio-colsidehead">
-                      <label className="v5-colwb-search">
-                        <Search size={13} aria-hidden="true" />
-                        <input
-                          aria-label="筛选专栏"
-                          placeholder="搜索专栏或关键词…"
-                          value={colSearch}
-                          onChange={(e) => setColSearch(e.target.value)}
-                        />
-                        {colSearch && (
-                          <button
-                            type="button"
-                            className="v5-library-clear"
-                            aria-label="清空专栏搜索"
-                            onClick={() => setColSearch("")}
-                          >
-                            <X size={12} aria-hidden="true" />
-                          </button>
-                        )}
-                      </label>
-                    </div>
-                    <div className="v5-studio-collist">
-                      {filteredClusters.map((cl) => {
-                        const active = cl.domain === effectiveColumn;
-                        const aiCnt = columnAiIdeas.filter((i) => i.domain === cl.domain).length;
-                        const subCnt = (cl.subtopics || []).length;
-                        return (
-                          <button
-                            key={cl.domain}
-                            type="button"
-                            className={`v5-studio-colrow${active ? " active" : ""}`}
-                            onClick={() => setSelectedColumn(cl.domain)}
-                          >
-                            <div className="v5-studio-colrow-top">
-                              <strong>{cl.domain}</strong>
-                              <span className="v5-badge neutral v5-tabular">
-                                {aiCnt + subCnt} 选题
-                              </span>
-                            </div>
-                            <div className="v5-studio-colrow-meta v5-tabular">
-                              <span>{cl.count} 篇资料</span>
-                              {(cl.anchored_count ?? 0) > 0 && (
-                                <span>· 锚定 {cl.anchored_count}</span>
-                              )}
-                              {(cl.recent_count ?? 0) > 0 && (
-                                <span style={{ color: "var(--v5-mica-strong)" }}>
-                                  · +{cl.recent_count} 新
-                                </span>
-                              )}
-                            </div>
-                          </button>
-                        );
-                      })}
-                      {!filteredClusters.length && (
-                        <p className="workspace-note" style={{ padding: 14, textAlign: "center" }}>
-                          无匹配专栏
-                        </p>
-                      )}
-                    </div>
-                  </aside>
-
-                  <div className="v5-studio-colmain">
-                    {activeCluster && (
-                      <div className="v5-studio-colbanner">
-                        <div style={{ minWidth: 0, flex: "1 1 240px" }}>
-                          <strong style={{ fontSize: 14 }}>{activeCluster.domain}</strong>
-                          <div className="workspace-note v5-tabular" style={{ margin: "3px 0 6px", fontSize: 12.5 }}>
-                            共 {activeCluster.count} 篇资料 · 精选文章 {activeCluster.anchored_count ?? 0} 篇 · 近 7 天新增 {activeCluster.recent_count ?? 0} 篇
-                          </div>
-                          {activeCluster.top_concepts.length > 0 && (
-                            <div className="v5-cluster-tags">
-                              {activeCluster.top_concepts.map((c) => (
-                                <span key={c} className="v5-badge neutral">
-                                  {/^[a-z0-9._+-]+$/i.test(c) && c.length <= 7 ? c.toUpperCase() : c}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                        <div className="workspace-actions" style={{ margin: 0 }}>
-                          <AiStopButton
-                            className="v5-btn primary"
-                            busy={Boolean(generatingCol)}
-                            busyLabel="正在提炼选题…"
-                            onStop={() => stopAiOperation(columnOp.current)}
-                            onClick={() => void generateColumnIdeas(activeCluster.domain)}
-                            icon={<Sparkles size={13} aria-hidden="true" />}
-                          >
-                            AI 精炼本专栏高价值选题
-                          </AiStopButton>
-                          {openLibraryColumn && (
-                            <button
-                              type="button"
-                              className="v5-btn"
-                              onClick={() => openLibraryColumn(activeCluster.domain)}
-                            >
-                              <ExternalLink size={13} aria-hidden="true" /> 查看专栏资料
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    )}
-
-                    {columnPanelAiIdeas.length + columnPanelSubtopics.length + columnPanelSignals.length > 0 ? (
-                      <div className={studioGridClass}>
-                        {columnPanelAiIdeas.map((idea) => renderIdeaCard(idea))}
-                        {activeCluster &&
-                          columnPanelSubtopics.map((sub) =>
-                            renderSubtopicCard(activeCluster, sub, false),
-                          )}
-                        {columnPanelSignals.map((idea) => renderIdeaCard(idea))}
-                      </div>
-                    ) : (
-                      <Empty>
-                        当前专栏暂无选题推荐，可点击上方「AI 精炼本专栏高价值选题」立即提炼。
-                      </Empty>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                <Empty>当前智库暂无专业专栏资料，请先在「智库」导入或整理文章。</Empty>
               )}
             </section>
           )}
@@ -1705,6 +1572,19 @@ export function StudioView({
             </div>
           </div>
         </Modal>
+      )}
+      {promoteBranchPreset && (
+        <BranchCreateModal
+          domains={domains}
+          initial={promoteBranchPreset}
+          onClose={() => setPromoteBranchPreset(null)}
+          onCreated={(branch) => {
+            setPromoteBranchPreset(null);
+            setNotice(`已加入专题深挖「${branch.name}」，可点击「查看专题深挖」立即定向深挖。`);
+            loadAll();
+            onChanged();
+          }}
+        />
       )}
     </>
   );

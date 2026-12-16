@@ -444,6 +444,8 @@ def activate_and_configure_sources(
         local_collection_time=local_collection_time,
         start_sources=start_sources,
     )
+    # 画像生效：每个领域默认建一个同名专题，未选专题的资料进这里。
+    state.workspace.ensure_default_topics(((snap.get("active") or {}).get("profile") or {}).get("domains") or [])
     approved = snap.get("approved_sources") or []
     sources_store = state.sources
     sources_store.pause_revoked_profile_queries()

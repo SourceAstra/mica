@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import html as html_mod
 import json
 import os
 import queue
@@ -21,6 +23,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 from mica.config import runtime_config
 from . import runlog
 from .cancellation import check_cancelled
+from .cover_extract import compress_image, detect_cover_mime
 from .source_excerpt import _matching_title, candidate_article_text
 from .sources import _https_get, _is_fake_ip_tun, _public_address, _verify_direct_dns, public_url
 from .workspace import WorkspaceError
@@ -113,6 +116,14 @@ _SNAPSHOT = r"""(async function () {
     style.textContent = css;
     link.replaceWith(style);
   }));
+  const liveImgs = [...document.querySelectorAll("img")], copyImgs = [...page.querySelectorAll("img")];
+  liveImgs.forEach((img, idx) => {
+    const u = img.currentSrc || img.src || "";
+    if (!/^https?:\/\//i.test(u) || !img.complete || Math.max(img.naturalWidth, img.clientWidth) < 16 || Math.max(img.naturalHeight, img.clientHeight) < 16) return;
+    copyImgs[idx].setAttribute("data-mica-src", u);
+    const pic = copyImgs[idx].parentElement?.tagName === "PICTURE" ? copyImgs[idx].parentElement : null;
+    pic?.querySelectorAll("source").forEach((s) => s.setAttribute("data-mica-for", u));
+  });
   const live = [...document.querySelectorAll("body *")], copy = page.querySelectorAll("body *");
   live.forEach((node, index) => {
     const position = getComputedStyle(node).position;
@@ -128,6 +139,11 @@ _SNAPSHOT = r"""(async function () {
   return "<!DOCTYPE html>" + page.outerHTML;
 })()""".replace("__DENIED_DOM__", _DENIED_DOM)
 _LAZY = """(async () => {
+  document.querySelectorAll("img").forEach((img) => {
+    const lazy = img.getAttribute("data-src") || img.getAttribute("data-lazy-src") || img.getAttribute("data-original");
+    if (lazy && (!img.currentSrc || img.currentSrc.startsWith("data:") || img.naturalWidth === 0)) img.src = lazy;
+    if (img.loading === "lazy") img.loading = "eager";
+  });
   for (let step = 0; step < 10; step++) {
     const before = window.scrollY;
     window.scrollBy(0, window.innerHeight * 2);
@@ -135,10 +151,29 @@ _LAZY = """(async () => {
     if (window.scrollY === before) break;
   }
   window.scrollTo(0, 0);
+  const pending = [...document.querySelectorAll("img")].filter((img) => !img.complete && /^https?:/i.test(img.currentSrc || img.src || ""));
+  if (pending.length) {
+    await Promise.race([
+      Promise.allSettled(pending.map((img) => new Promise((res) => {
+        img.addEventListener("load", res, { once: true });
+        img.addEventListener("error", res, { once: true });
+      }))),
+      new Promise((res) => setTimeout(res, 1500)),
+    ]);
+  }
   return true;
 })()"""
 _SCRIPT = re.compile(r"<script\b[^>]*>[\s\S]*?</script\s*>|<script\b[^>]*/>", re.I)
 _HEAD = re.compile(r"<head\b[^>]*>", re.I)
+_IMG_SINGLE_CAP = 600 * 1024
+_IMG_TOTAL_CAP = 6 * 1024 * 1024
+_IMG_RAW_CAP = 12 * 1024 * 1024
+_SVG_CAP = 300 * 1024
+_DATA_MICA_SRC_RE = re.compile(r'\bdata-mica-src="([^"]+)"')
+_IMG_MARKED_RE = re.compile(r'<img\b[^>]*\bdata-mica-src="([^"]+)"[^>]*>', re.I)
+_SOURCE_MARKED_RE = re.compile(r'<source\b[^>]*\bdata-mica-for="([^"]+)"[^>]*>', re.I)
+_IMG_DROP_ATTR_RE = re.compile(r"""\s+(?:src|srcset|loading|data-mica-src)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""", re.I)
+_MICA_ATTR_ONLY_RE = re.compile(r'\s+data-mica-(?:src|for)="[^"]*"', re.I)
 
 
 @dataclass(frozen=True)
@@ -676,14 +711,89 @@ def _extract_text(cdp: _Cdp, session: str, title: str, deadline: float) -> str:
     return text
 
 
+def _inline_images(cdp: _Cdp, session: str, html: str, deadline: float) -> str:
+    """从浏览器已加载资源表取图并压缩内联为 data URI，未命中或超限则保留原外链。"""
+    urls = list(dict.fromkeys(html_mod.unescape(u) for u in _DATA_MICA_SRC_RE.findall(html)))
+    if not urls:
+        return html
+    with suppress(WorkspaceError):
+        cdp.call("Page.enable", session=session, timeout=min(3.0, max(0.5, deadline - time.monotonic())))
+    try:
+        tree = cdp.call("Page.getResourceTree", session=session, timeout=min(3.0, max(0.5, deadline - time.monotonic()))).get("frameTree") or {}
+    except WorkspaceError:
+        return _MICA_ATTR_ONLY_RE.sub("", html)
+    main_frame_id = str((tree.get("frame") or {}).get("id") or "")
+    res_map: dict[str, tuple[str, str]] = {}
+
+    def _walk(node: dict[str, Any]) -> None:
+        fid = str((node.get("frame") or {}).get("id") or "")
+        for res in node.get("resources") or ():
+            rurl = str(res.get("url") or "")
+            if rurl and fid and (res.get("type") == "Image" or rurl not in res_map):
+                res_map[rurl] = (fid, str(res.get("mimeType") or ""))
+        for child in node.get("childFrames") or ():
+            _walk(child)
+
+    _walk(tree)
+    inlined: dict[str, str] = {}
+    used = 0
+    for url in urls:
+        if time.monotonic() >= deadline - 1.5 or used >= _IMG_TOTAL_CAP:
+            break
+        fid, mime = res_map.get(url) or (main_frame_id, "")
+        if not fid:
+            continue
+        try:
+            res = cdp.call("Page.getResourceContent", {"frameId": fid, "url": url}, session=session,
+                           timeout=min(3.0, max(0.5, deadline - time.monotonic())))
+            content = str(res.get("content") or "")
+            raw = base64.b64decode(content) if res.get("base64Encoded") else content.encode("utf-8")
+        except (WorkspaceError, ValueError):
+            continue
+        if not raw or len(raw) > _IMG_RAW_CAP:
+            continue
+        out_mime = detect_cover_mime(raw)
+        if not out_mime:
+            if mime == "image/svg+xml" or b"<svg" in raw[:512].lower():
+                out_mime = "image/svg+xml"
+            else:
+                continue
+        if out_mime == "image/svg+xml":
+            if len(raw) > _SVG_CAP:
+                continue
+            out_bytes = raw
+        else:
+            out_bytes, out_mime = compress_image(raw, out_mime, max_width=1280, quality=80)
+        if not out_bytes or not out_mime or len(out_bytes) > _IMG_SINGLE_CAP or used + len(out_bytes) > _IMG_TOTAL_CAP:
+            continue
+        inlined[url] = f"data:{out_mime};base64,{base64.b64encode(out_bytes).decode('ascii')}"
+        used += len(out_bytes)
+
+    def _sub_img(match: re.Match[str]) -> str:
+        data_uri = inlined.get(html_mod.unescape(match.group(1)))
+        if not data_uri:
+            return _MICA_ATTR_ONLY_RE.sub("", match.group(0))
+        cleaned = _IMG_DROP_ATTR_RE.sub("", match.group(0))
+        return f'<img src="{data_uri}"{cleaned[4:]}'
+
+    def _sub_source(match: re.Match[str]) -> str:
+        return "" if html_mod.unescape(match.group(1)) in inlined else _MICA_ATTR_ONLY_RE.sub("", match.group(0))
+
+    return _SOURCE_MARKED_RE.sub(_sub_source, _IMG_MARKED_RE.sub(_sub_img, html))
+
+
 def _snapshot_html(cdp: _Cdp, session: str, deadline: float) -> str:
+    with suppress(WorkspaceError):
+        cdp.call("Runtime.evaluate", {"expression": _LAZY, "awaitPromise": True}, session=session,
+                 timeout=min(15.0, max(2.0, deadline - time.monotonic() - 2.0)))
     remaining_ms = max(2000, int((deadline - time.monotonic()) * 1000) - 2000)  # 留 2s 序列化余量
     expression = _SNAPSHOT.replace("__BUDGET_MS__", str(remaining_ms))
     result = cdp.call("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True},
                       session=session, timeout=max(3.0, deadline - time.monotonic()))["result"]
     if result.get("subtype") == "error":
         return ""  # 网页快照是加分项，取不到不影响全文
-    return str(result.get("value") or "")
+    html = str(result.get("value") or "")
+    return _inline_images(cdp, session, html, deadline) if html else ""
 
 
 def _extract(
@@ -728,7 +838,6 @@ def _browser_text(url: str, title: str, deadline: float) -> Page:
                 if _DENIED in error or "标题与候选文章不匹配" in error or time.monotonic() >= deadline - 2:
                     raise
                 time.sleep(1)
-        cdp.call("Runtime.evaluate", {"expression": _LAZY, "awaitPromise": True}, session=session, timeout=15)  # 滚到底触发懒加载
         return Page(text, _snapshot_html(cdp, session, deadline), final, url, final)
     finally:
         _HEADLESS.arm()
@@ -853,7 +962,7 @@ def capture_visible() -> Page:
             ):
                 raise WorkspaceError("浏览器当前页面与本次打开的文章地址不匹配，未保存", 409)
             page = _extract(
-                browser.cdp, session, "", time.monotonic() + 20,
+                browser.cdp, session, "", time.monotonic() + 25,
                 final_url=live_href, opened_url=_VISIBLE_OPENED_URL, resolved_url=resolved_url,
             )
         except Exception as exc:

@@ -164,6 +164,11 @@ class StorageService:
             "desc": "筛选判定 selected 但长期既未收入智库也未下载原件的候选。",
             "window": True,
         },
+        "temp_ideas_expired": {
+            "label": "选题库临时区过期",
+            "tier": "data",
+            "desc": "临时区里超过保留期仍未手动加入备选区的选题；已开写或收藏的除外。",
+        },
         "orphan_clusters": {
             "label": "孤儿信号簇",
             "tier": "data",
@@ -190,6 +195,7 @@ class StorageService:
             filtered = self._scan_filtered_candidates(db, older_than_days=filtered_days)
             stale = self._scan_stale_selected_candidates(db, older_than_days=stale_days)
             clusters = self._scan_orphan_clusters(db)
+            expired_ideas = self._scan_temp_ideas_expired(db)
             db_bloat = self._estimate_db_reclaim(db)
         # CAS 孤儿要排除"悬空下载还在引用"的那部分，它们归 dangling 类别管
         dangling_digests = {d["digest"] for d in dangling}
@@ -217,6 +223,7 @@ class StorageService:
             _cat("db_bloat", [], db_bloat),
             _cat("filtered_candidates", filtered),
             _cat("stale_selected", stale),
+            _cat("temp_ideas_expired", expired_ideas),
             _cat("orphan_clusters", clusters),
             _cat("backups", backups),
         ]
@@ -332,6 +339,15 @@ class StorageService:
                     size += p.stat().st_size
                     p.unlink()
                     count += 1
+        elif cid == "temp_ideas_expired":
+            rows = self._scan_temp_ideas_expired(db)
+            if only_keys:
+                wanted = {k.split(":", 1)[1] for k in only_keys if k.startswith("temp_ideas_expired:")}
+                rows = [r for r in rows if r["idea_id"] in wanted]
+            for it in rows:
+                db.execute("DELETE FROM studio_idea_appearances WHERE idea_id=?", (it["idea_id"],))
+                db.execute("DELETE FROM studio_ideas WHERE id=?", (it["idea_id"],))
+                count += 1
         elif cid == "dangling_downloads":
             rows = self._scan_dangling_downloads(db)
             if only_keys:
@@ -728,6 +744,20 @@ class StorageService:
         return [
             {"key": f"stale_selected:{c}", "candidate_id": c, "screened_at": s, "size_bytes": 0}
             for c, s in rows
+        ]
+
+    def _scan_temp_ideas_expired(self, db: sqlite3.Connection) -> list[dict[str, Any]]:
+        """选题库临时区过期：超过保留期仍未手动加入备选区的选题（已开写/收藏的保留）。"""
+        rows = db.execute(
+            "SELECT id, title, expires_at FROM studio_ideas "
+            "WHERE pool='temp' AND expires_at IS NOT NULL AND expires_at<=? "
+            "AND project_ref IS NULL AND saved=0",
+            (_now(),),
+        ).fetchall()
+        return [
+            {"key": f"temp_ideas_expired:{r[0]}", "idea_id": r[0], "title": r[1],
+             "expires_at": r[2], "size_bytes": 0}
+            for r in rows
         ]
 
     def _scan_orphan_clusters(self, db: sqlite3.Connection) -> list[dict[str, Any]]:

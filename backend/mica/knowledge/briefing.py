@@ -37,6 +37,7 @@ from mica.knowledge.output_language import read_value as read_output_language
 from mica.knowledge.questions import QuestionStore
 from mica.knowledge.reading_reports import is_placeholder_title
 from mica.knowledge.releases import KnowledgeStore
+from mica.knowledge.sources import list_active_domain_branches
 from mica.knowledge.source_excerpt import is_complete_quote, normalize_grouped_numbers, source_ranking_quotes, verify_structured_claims
 from mica.knowledge.source_recommendations import parse_model_object
 from mica.knowledge.sources import SourceStore
@@ -540,14 +541,7 @@ class BriefingService:
                     hist_kept_by_ident[ident] = hr["kept_item_id"]
                 if hr["dismissed"] or hr["id"] in legacy_dismissed_ids:
                     hist_dismissed_articles.add(article_key)
-            has_branches = bool(
-                db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='domain_branches'").fetchone()
-            )
-            branches = (
-                [dict(r) for r in db.execute("SELECT id, domain, name, locked FROM domain_branches ORDER BY locked DESC, created_at ASC").fetchall()]
-                if has_branches
-                else []
-            )
+            branches = list_active_domain_branches(db)
 
         branch_concepts: set[str] = set()
         locked_branch_concepts: set[str] = set()
@@ -1684,7 +1678,10 @@ class BriefingService:
         topics: list[str] | None = None,
         candidate_id: str = "",
         require_original: bool = True,
+        domain_hint: str = "",
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        # domain_hint：用户在选专题弹窗切了领域时，新建专题按它绑定；缺省沿用来源领域。
+        domain = (domain_hint or "").strip() or domain
         item, fetched_text = self._keep_original(
             candidate_id=candidate_id, url=url, filename=filename, title=title, domain=domain,
             raw_excerpt=raw_excerpt, key_points=key_points, topics=topics,
@@ -1748,10 +1745,10 @@ class BriefingService:
         return item, page
 
     def _kept_l2_result(
-        self, item_id: str, *, cluster_id: str | None, topics: list[str] | None,
+        self, item_id: str, *, cluster_id: str | None, topics: list[str] | None, domain_hint: str = "",
     ) -> dict[str, Any]:
         if topics is not None:
-            self.workspace.update_item_topics(item_id, topics=topics)
+            self.workspace.update_item_topics(item_id, topics=topics, domain=domain_hint)
         with self.workspace.connection() as db:
             item = json.loads(WorkspaceStore._item(db, item_id)["metadata"])
             page = db.execute(
@@ -1769,7 +1766,7 @@ class BriefingService:
 
     def keep_signal(
         self, cluster_id: str, *, request_id: str = "", topics: list[str] | None = None,
-        require_original: bool = True,
+        require_original: bool = True, domain_hint: str = "",
     ) -> dict[str, Any]:
         """一键 L2 沉淀：定位精确摘录行号并发布为 ai_anchored 知识页；桌面端不联网（原件须已取回），IM 端自动取件。"""
         with self.workspace.connection() as db:
@@ -1785,7 +1782,7 @@ class BriefingService:
             ).fetchone()
 
         if row["kept_item_id"]:
-            return self._kept_l2_result(row["kept_item_id"], cluster_id=cluster_id, topics=topics)
+            return self._kept_l2_result(row["kept_item_id"], cluster_id=cluster_id, topics=topics, domain_hint=domain_hint)
         url = primary["url"] if primary else ""
         brief = json.loads(primary["brief_json"]) if primary and primary["brief_json"] else {}
         score_meta = json.loads(primary["score_json"]) if primary and primary["score_json"] else {}
@@ -1818,6 +1815,7 @@ class BriefingService:
             topics=topics,
             candidate_id=primary["id"] if primary else "",
             require_original=require_original,
+            domain_hint=domain_hint,
         )
         with self.workspace.connection(write=True) as db:
             sibling_ids = self._sibling_cluster_ids(db, cluster_id)
@@ -1903,9 +1901,9 @@ class BriefingService:
                 existing_item_id = self.workspace.anchored_items_by_url(db, [row["url"]]).get(row["url"])
 
         if cluster_row:
-            return self.keep_signal(cluster_row["cluster_id"], request_id=request_id, topics=topics)
+            return self.keep_signal(cluster_row["cluster_id"], request_id=request_id, topics=topics, domain_hint=domain_hint)
         if existing_item_id:
-            return self._kept_l2_result(existing_item_id, cluster_id=None, topics=topics)
+            return self._kept_l2_result(existing_item_id, cluster_id=None, topics=topics, domain_hint=domain_hint)
 
         brief = json.loads(row["brief_json"]) if row["brief_json"] else {}
         score_meta = json.loads(row["score_json"]) if row["score_json"] else {}
@@ -2131,19 +2129,15 @@ class BriefingService:
         self, *, target_type: str, target_id: str, output_id: str
     ) -> dict[str, Any]:
         """记录工坊引用，并把有效的公开文章引用用于画像学习。"""
-        if target_type not in ("knowledge_page", "signal_cluster"):
+        if target_type not in ("knowledge_page", "signal_cluster", "deep_intel"):
             raise WorkspaceError("引用目标类型无效", 422)
         with self.workspace.connection(write=True) as db:
             if target_type == "knowledge_page":
-                row = db.execute(
-                    "SELECT revision_id FROM knowledge_pages WHERE id=?",
-                    (target_id,),
-                ).fetchone()
+                row = db.execute("SELECT revision_id FROM knowledge_pages WHERE id=?", (target_id,)).fetchone()
+            elif target_type == "signal_cluster":
+                row = db.execute("SELECT day FROM signal_clusters WHERE id=?", (target_id,)).fetchone()
             else:
-                row = db.execute(
-                    "SELECT day FROM signal_clusters WHERE id=?",
-                    (target_id,),
-                ).fetchone()
+                row = db.execute("SELECT created_at FROM deep_intel_findings WHERE id=?", (target_id,)).fetchone()
             self.usage.record_event(
                 target_type=target_type,
                 target_id=target_id,

@@ -38,14 +38,14 @@ def test_rename_library_topic_updates_items_and_search(tmp_path: Path) -> None:
     result = ws.rename_library_topic("光互连", new_topic="光互连与 CPO")
 
     assert result["items"] == 2 and result["skipped_items"] == 0 and result["pages"] == 0
-    topics_after = ws.list_library_topics()
+    topics_after = [t["topic"] for t in ws.list_library_topics()]
     assert "光互连与 CPO" in topics_after
     assert "光互连" not in topics_after
-    assert _item_meta(ws, a["id"])["domain"] == "光互连与 CPO"
+    assert _item_meta(ws, a["id"])["primary_topic"] == "光互连与 CPO"
     assert _item_topics(ws, a["id"]) == ["光互连与 CPO", "CPO"]
-    assert _item_meta(ws, b["id"])["domain"] == "AI 算力"
+    assert _item_meta(ws, b["id"])["primary_topic"] == "AI 算力"
     assert _item_topics(ws, b["id"]) == ["AI 算力", "光互连与 CPO"]
-    assert _item_meta(ws, c["id"])["domain"] == "其它"
+    assert _item_meta(ws, c["id"])["primary_topic"] == "其它"
     from mica.search.pipeline import get_search_runtime
     from mica.search.port import RetrievalFilter
 
@@ -65,7 +65,7 @@ def test_rename_library_topic_skips_duplicate_source_and_is_idempotent(tmp_path:
     # 目标专题已有同一原文资料：跳过而不是覆盖，原专题保留该资料。
     result = ws.rename_library_topic("主题一", new_topic="主题二")
     assert result["items"] == 0 and result["skipped_items"] == 1
-    assert set(ws.list_library_topics()) == {"主题一", "主题二"}
+    assert {t["topic"] for t in ws.list_library_topics()} == {"主题一", "主题二"}
 
     again = ws.rename_library_topic("主题二", new_topic="主题二")
     assert again["items"] == 0 and again["skipped_items"] == 0 and again["pages"] == 0
@@ -79,7 +79,7 @@ def test_rename_library_topic_updates_standalone_pages(tmp_path: Path) -> None:
     with ws.connection(write=True) as db:
         db.execute(
             "CREATE TABLE knowledge_pages (id TEXT PRIMARY KEY, revision_id TEXT NOT NULL,"
-            " domain TEXT NOT NULL, status TEXT NOT NULL)"
+            " primary_topic TEXT NOT NULL, status TEXT NOT NULL)"
         )
         db.execute(
             "CREATE TABLE knowledge_revisions (seq INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -89,13 +89,13 @@ def test_rename_library_topic_updates_standalone_pages(tmp_path: Path) -> None:
         db.execute("INSERT INTO knowledge_pages VALUES ('p1','r1','旧专题','active')")
         db.execute(
             "INSERT INTO knowledge_revisions(revision_id,page_id,metadata,body_hash) VALUES ('r1','p1',?,'x')",
-            (json.dumps({"title": "独立页", "domain": "旧专题", "topics": ["旧专题", "备注"]}, ensure_ascii=False),),
+            (json.dumps({"title": "独立页", "primary_topic": "旧专题", "topics": ["旧专题", "备注"]}, ensure_ascii=False),),
         )
         db.execute("INSERT INTO knowledge_pages VALUES ('p2','r2','旧专题','active')")
         db.execute(
             "INSERT INTO knowledge_revisions(revision_id,page_id,metadata,body_hash) VALUES ('r2','p2',?,'x')",
             (json.dumps(
-                {"title": "联动页", "domain": "旧专题", "topics": ["旧专题"], "source_item_id": item["id"]},
+                {"title": "联动页", "primary_topic": "旧专题", "topics": ["旧专题"], "source_item_id": item["id"]},
                 ensure_ascii=False,
             ),),
         )
@@ -105,11 +105,11 @@ def test_rename_library_topic_updates_standalone_pages(tmp_path: Path) -> None:
     assert result["items"] == 1
     assert result["pages"] == 1  # 联动页随条目改写，只有独立页计入 pages
     with ws.connection() as db:
-        p1_domain = db.execute("SELECT domain FROM knowledge_pages WHERE id='p1'").fetchone()[0]
+        p1_domain = db.execute("SELECT primary_topic FROM knowledge_pages WHERE id='p1'").fetchone()[0]
         p1_topics = json.loads(
             db.execute("SELECT metadata FROM knowledge_revisions WHERE revision_id='r1'").fetchone()[0]
         )["topics"]
-        p2_domain = db.execute("SELECT domain FROM knowledge_pages WHERE id='p2'").fetchone()[0]
+        p2_domain = db.execute("SELECT primary_topic FROM knowledge_pages WHERE id='p2'").fetchone()[0]
     assert p1_domain == "新专题"
     assert p1_topics == ["新专题", "备注"]
     assert p2_domain == "新专题"

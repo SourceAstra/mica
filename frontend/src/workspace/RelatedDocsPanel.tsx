@@ -29,7 +29,7 @@ export function buildThemeSynthesis(
 ): ThemeSynthesisPayload {
   const relatedRefs: CreationRefItem[] = selected
     .filter((doc) => doc.target_type !== primary.type || doc.id !== primary.id)
-    .map((doc) => ({ type: doc.target_type, id: doc.id, title: doc.title, domain: doc.domain, trust_tier: doc.trust_tier }));
+    .map((doc) => ({ type: doc.target_type, id: doc.id, title: doc.title, topic: doc.primary_topic, trust_tier: doc.trust_tier }));
   const refs = [primary, ...relatedRefs];
   return {
     pageIds: refs.filter((ref) => ref.type === "knowledge_page").map((ref) => ref.id),
@@ -172,7 +172,7 @@ export function RelatedDocsPanel({
       if (!q) return true;
       return (
         d.title.toLowerCase().includes(q) ||
-        d.domain.toLowerCase().includes(q) ||
+        d.primary_topic.toLowerCase().includes(q) ||
         (d.summary || "").toLowerCase().includes(q) ||
         (d.reason || "").toLowerCase().includes(q) ||
         (d.shared_concepts || []).some((c) => c.toLowerCase().includes(q))
@@ -328,7 +328,7 @@ export function RelatedDocsPanel({
                       <span className={`v5-badge ${tierMeta.tone}`}>{tierMeta.label}</span>
                     )}
                     <span className="v5-badge neutral">{d.reason}</span>
-                    <span className="v5-badge neutral">{d.domain}</span>
+                    <span className="v5-badge neutral">{d.primary_topic}</span>
                   </div>
                   {d.summary && <p className="v5-related-summary">{d.summary}</p>}
                 </details>

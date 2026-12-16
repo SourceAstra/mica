@@ -67,6 +67,7 @@ async def signal_keep(request: Request) -> JSONResponse:
         cluster_id,
         request_id=_field(body, "request_id"),
         topics=_optional_topics(body),
+        domain_hint=str(body.get("domain") or ""),
     )
     candidate_id = res.pop("reading_candidate_id", None)
     material_revision = res.pop("reading_material_revision", None)

@@ -831,7 +831,10 @@ class UsageStore:
                 url = str(item_meta.get("origin_url") or rev_meta.get("origin_url") or entry.get("origin_url") or "")
                 title = str(entry.get("title") or item_meta.get("title") or "").strip()
                 summary = str(entry.get("conditions") or item_meta.get("summary") or item_meta.get("excerpt") or "").strip()
-                domain = str(entry.get("domain") or item_meta.get("domain") or "").strip()
+                domain = str(
+                    WorkspaceStore._topic_bound_domain(db, entry.get("primary_topic"))
+                    or WorkspaceStore._topic_bound_domain(db, item_meta.get("primary_topic"))
+                ).strip()
                 topic_branch = str(entry.get("branch") or entry.get("topic_branch") or item_meta.get("topic_branch") or "").strip()
                 signal_type = str(item_meta.get("signal_type") or "").strip()
                 concepts = [

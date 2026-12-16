@@ -3,6 +3,7 @@ import { ArrowRight, Check, Clock, Lock, X } from "lucide-react";
 import { api, date, message } from "./api";
 import type { InboxEntry } from "./types";
 import { Empty, StatusPill, Tabs, WorkspacePageHeader } from "./ui";
+import { KeepTopicsModal } from "./TopicTagsModal";
 
 const CHANNEL_LABELS = { feishu: "飞书", weixin: "微信", wecom: "企业微信", dingtalk: "钉钉" } as const;
 type ChannelTab = keyof typeof CHANNEL_LABELS;
@@ -13,9 +14,11 @@ const tabOf = (e: InboxEntry): Exclude<InboxTab, "all"> =>
 export function InboxView({
   navigate,
   onChanged,
+  domains = [],
 }: {
   navigate: (route: "today" | "library" | "discover" | "outputs", entry: InboxEntry) => void;
   onChanged?: () => void;
+  domains?: string[];
 }) {
   const [items, setItems] = useState<InboxEntry[]>([]);
   const [total, setTotal] = useState(0);
@@ -26,6 +29,7 @@ export function InboxView({
   const [busyRef, setBusyRef] = useState("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [topicEntry, setTopicEntry] = useState<InboxEntry | null>(null);
 
   const load = () => {
     setLoading(true);
@@ -67,7 +71,7 @@ export function InboxView({
   const isPrivateOf = (entry: InboxEntry) =>
     entry.target_id in privateMap ? privateMap[entry.target_id] : Boolean(entry.is_private);
 
-  const acceptMobile = async (entry: InboxEntry) => {
+  const acceptMobile = async (entry: InboxEntry, topics?: string[], domain?: string) => {
     const isPrivate = isPrivateOf(entry);
     setBusyRef(entry.item_ref);
     setError("");
@@ -75,9 +79,13 @@ export function InboxView({
     try {
       const res = await api<{ destination?: string }>(
         `/inbox/mobile/${encodeURIComponent(entry.target_id)}/accept`,
-        { method: "POST", body: JSON.stringify({ is_private: isPrivate }) },
+        {
+          method: "POST",
+          body: JSON.stringify(topics ? { is_private: isPrivate, topics, domain } : { is_private: isPrivate }),
+        },
       );
       setNotice(res.destination === "library" ? "已仅存本机智库（私密，不外发）。" : "已送入「发现」精选信号。");
+      setTopicEntry(null);
       load();
       onChanged?.();
     } catch (e) {
@@ -220,8 +228,9 @@ export function InboxView({
                       />
                       <Lock size={13} /> 私密（仅留本地）
                     </label>
-                    <button className="workspace-primary" disabled={busy} onClick={() => acceptMobile(entry)}>
-                      <Check size={15} /> {isPrivate ? "仅入本机智库" : "送入发现精选"}
+                    <button className="workspace-primary" disabled={busy}
+                      onClick={() => (isPrivate ? setTopicEntry(entry) : void acceptMobile(entry))}>
+                      <Check size={15} /> {isPrivate ? "选专题后入本机智库" : "送入发现精选"}
                     </button>
                     <button className="workspace-btn" disabled={busy} onClick={() => dismissMobile(entry)}>
                       <X size={15} /> 丢弃
@@ -254,6 +263,16 @@ export function InboxView({
           );
         })}
       </div>
+      {topicEntry && (
+        <KeepTopicsModal
+          title={topicEntry.title || topicEntry.item_ref}
+          domains={domains}
+          onClose={() => setTopicEntry(null)}
+          onConfirm={async (topics, domain) => {
+            await acceptMobile(topicEntry, topics, domain);
+          }}
+        />
+      )}
     </section>
   );
 }

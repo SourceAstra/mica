@@ -27,6 +27,7 @@ from mica.knowledge.query_codec import (
 )
 from mica.knowledge.settings import ReviewAttemptBudget, SettingsStore, estimate_text_tokens, pack_units
 from mica.knowledge.sleep_review import SleepReview
+from mica.knowledge.sources import list_active_domain_branches
 from mica.knowledge.source_recommendations import parse_json_block
 from mica.knowledge.taste import extract_concepts, live_preferences
 from mica.knowledge.usage import UsageStore, canonical_verdict
@@ -392,23 +393,15 @@ class SleepTuningService:
             protected.update(t for item in (taste.get(key) or []) if (t := str(item or "").strip().casefold()))
         protected.update(d.casefold() for d in domains)
         protected.update(v.casefold() for vals in dir_anchors.values() for v in vals if len(v) <= 32)
-        # 补齐零配置主模型保护：专题分支（domain_branches）与问题追踪（knowledge_questions）核心词
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='domain_branches'").fetchone():
-            bcols = {r[1] for r in db.execute("PRAGMA table_info(domain_branches)")}
-            sel = "SELECT name, keywords FROM domain_branches" if "keywords" in bcols else "SELECT name, '[]' AS keywords FROM domain_branches"
-            for brow in db.execute(sel):
-                bname = str(brow["name"] or "").strip()
-                if bname and len(bname) <= 32:
-                    protected.add(bname.casefold())
-                raw_kws = brow["keywords"]
-                try:
-                    kw_list = json.loads(raw_kws) if isinstance(raw_kws, str) and raw_kws.startswith("[") else []
-                except ValueError:
-                    kw_list = []
-                for kw in kw_list:
-                    ks = str(kw or "").strip()
-                    if ks and len(ks) <= 32:
-                        protected.add(ks.casefold())
+        # 补齐零配置主模型保护：仅保护未归档活跃专题分支与问题追踪核心词
+        for brow in list_active_domain_branches(db):
+            bname = str(brow["name"] or "").strip()
+            if bname and len(bname) <= 32:
+                protected.add(bname.casefold())
+            for kw in brow["keywords"]:
+                ks = str(kw or "").strip()
+                if ks and len(ks) <= 32:
+                    protected.add(ks.casefold())
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_questions'").fetchone():
             for qrow in db.execute("SELECT metadata FROM knowledge_questions"):
                 try:
@@ -419,7 +412,8 @@ class SleepTuningService:
                     continue
                 qtext = f"{qmeta.get('text') or ''} {qmeta.get('keyword') or ''} {qmeta.get('public_query') or ''}".casefold()
                 for tok in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9._-]{2,24}|[一-鿿]{2,8}", qtext):
-                    protected.add(tok)
+                    if tok not in _STOP_NOISE:
+                        protected.add(tok)
         return domains, dir_anchors, directions_by_dk, protected
 
     @staticmethod
@@ -835,11 +829,21 @@ class SleepTuningService:
                 hits.append({"id": s["id"], "title": s["title"], "verdict": s.get("verdict", "")})
         return hits
 
+    @staticmethod
+    def _hits_protected_term(term: str, protected: set[str]) -> bool:
+        low = term.strip().casefold()
+        if not low:
+            return False
+        return any(
+            p and p not in _STOP_NOISE and (low == p or _match_term(p, low) or _match_term(low, p))
+            for p in protected
+        )
+
     def _can_suggest_exclude(self, snap: dict[str, Any], domain_name: str, dk: str, term: str, existing_low: set[str]) -> bool:
         if not _valid_exclude_term(term):
             return False
         low = term.casefold()
-        if low in existing_low or low in snap["protected"] or _cooldown_key("exclude", domain_name, term) in snap["cooldowns"]:
+        if low in existing_low or self._hits_protected_term(term, snap["protected"]) or _cooldown_key("exclude", domain_name, term) in snap["cooldowns"]:
             return False
         return not self._replay_exclude_term(term, snap["pos_by_domain"].get(dk, []))
 
@@ -2038,6 +2042,9 @@ class SleepTuningService:
                 added_by_dk.setdefault(dk, []).extend(terms)
                 if not force_override:
                     for term in terms:
+                        if self._hits_protected_term(term, snap["protected"]):
+                            errors.append({"kind": "domain_exclude", "target_id": dom, "status": "blocked", "error": f"排除词「{term}」与核心关注或受保护词冲突，已拦截"})
+                            continue
                         if hits := self._replay_exclude_term(term, snap["pos_by_domain"].get(dk, [])):
                             errors.append({"kind": "domain_exclude", "target_id": dom, "status": "stale", "error": f"排除词「{term}」现已命中 {len(hits)} 篇正向高价值文章，旧草案需重新验证"})
         if errors:

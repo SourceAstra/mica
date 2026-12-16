@@ -13,6 +13,7 @@ from starlette.testclient import TestClient
 from mica.knowledge.intelligence import L1_EXCLUDE_HIT_PREFIX, _match_term, policy_for
 from mica.knowledge.settings import estimate_text_tokens
 from mica.main import create_app
+from tests.test_sleep_tuning import grant_trial_receipt
 
 
 def _iso_days_ago(days: int) -> str:
@@ -59,6 +60,7 @@ def test_gate_1_combined_supply_starvation_blocked(tmp_path: Path):
                    VALUES ('src-b', 'rev-b', 'Quantization Blog', 'https://quant.example.com/rss', 'AI Systems', 'active', 24, ?, 'rss', 0, '{}', 0)""",
                 (now,),
             )
+        grant_trial_receipt(ws, "src-a", "rev-a", "vllm -quantization")
         r_solo_edit = tuning.apply({
             "source_actions": [{"action": "edit_query", "source_id": "src-a", "revision_id": "rev-a", "new_query": "vllm -quantization"}],
         })
@@ -115,6 +117,7 @@ def test_gate_1_combined_supply_starvation_blocked(tmp_path: Path):
                    VALUES ('src-b', 'rev-b', 'Quantization Blog', 'https://quant.example.com/rss', 'AI Systems', 'active', 24, ?, 'rss', 0, '{}', 0)""",
                 (now,),
             )
+        grant_trial_receipt(ws, "src-a", "rev-a", "vllm -quantization")
         r_comb = tuning.apply({
             "source_actions": [
                 {"action": "edit_query", "source_id": "src-a", "revision_id": "rev-a", "new_query": "vllm -quantization"},
@@ -351,6 +354,7 @@ def test_gate_4_revert_full_closed_loop_and_preserve_manual_edits(tmp_path: Path
             )
 
         pol_rev = settings.get_domain_prompts()["revision_id"]
+        grant_trial_receipt(ws, "src-q", "rev-q", "vllm kernel -PromoBlurb")
         app_res = tuning.apply({
             "policy_revision_id": pol_rev,
             "screening_updates": [{"domain": "AI Systems", "add_exclude": ["PromoBlurb"]}],

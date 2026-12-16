@@ -173,7 +173,7 @@ function RelatedHoverButton({
                       <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{doc.origin_url}</span>
                     </SafeLink>
                   ) : (
-                    <span className="v5-rel-pop-url">{doc.domain} · 仅本地资料</span>
+                    <span className="v5-rel-pop-url">{doc.primary_topic} · 仅本地资料</span>
                   )}
                 </div>
               ))}
@@ -264,11 +264,11 @@ export function ColumnWorkbench({
     const controller = new AbortController();
     setListBusy(true);
     setListError("");
-    const qs = new URLSearchParams({ domain, scope, tier: "all", limit: "200" });
+    const qs = new URLSearchParams({ topic: domain, scope, tier: "all", limit: "200" });
     Promise.all([
       api<{ documents: UnifiedVaultDoc[] }>(`/library/unified?${qs.toString()}`, { signal: controller.signal }),
-      api<{ groups: { id: string; name: string; count: number }[] }>(`/library/item-groups?domain=${encodeURIComponent(domain)}`, { signal: controller.signal }).catch(() => ({ groups: [] })),
-      api<{ notes: UserNote[] }>(`/notes?domain=${encodeURIComponent(domain)}`, { signal: controller.signal }).catch(() => ({ notes: [] as UserNote[] })),
+      api<{ groups: { id: string; name: string; count: number }[] }>(`/library/item-groups?topic=${encodeURIComponent(domain)}`, { signal: controller.signal }).catch(() => ({ groups: [] })),
+      api<{ notes: UserNote[] }>(`/notes?topic=${encodeURIComponent(domain)}`, { signal: controller.signal }).catch(() => ({ notes: [] as UserNote[] })),
     ])
       .then(([u, g, n]) => {
         if (controller.signal.aborted) return;
@@ -294,7 +294,7 @@ export function ColumnWorkbench({
       kind: entryKind(d),
       title: d.title,
       summary: d.summary || "",
-      topics: d.topics?.length ? d.topics : [d.domain || domain],
+      topics: d.topics?.length ? d.topics : [d.primary_topic || domain],
       updated_at: d.updated_at,
       filename: d.filename || "",
       media_type: d.media_type || "",
@@ -310,7 +310,7 @@ export function ColumnWorkbench({
       kind: "note",
       title: n.title,
       summary: n.body.slice(0, 140),
-      topics: [n.domain || domain],
+      topics: [n.topic || domain],
       updated_at: n.updated_at,
       filename: "",
       media_type: "text/markdown",
@@ -386,7 +386,7 @@ export function ColumnWorkbench({
     .map((k) => k.slice("knowledge_page:".length));
 
   const reloadGroups = async () => {
-    const g = await api<{ groups: { id: string; name: string; count: number }[] }>(`/library/item-groups?domain=${encodeURIComponent(domain)}`).catch(() => null);
+    const g = await api<{ groups: { id: string; name: string; count: number }[] }>(`/library/item-groups?topic=${encodeURIComponent(domain)}`).catch(() => null);
     if (g) setItemGroups(g.groups || []);
   };
 
@@ -410,7 +410,7 @@ export function ColumnWorkbench({
     setGroupBusy(true);
     try {
       if (listDialog.kind === "create_group") {
-        await api("/library/item-groups", { method: "POST", body: JSON.stringify({ name: val, domain }) });
+        await api("/library/item-groups", { method: "POST", body: JSON.stringify({ name: val, topic: domain }) });
         await reloadGroups();
       } else if (listDialog.kind === "rename_group") {
         if (val !== listDialog.name) {
@@ -538,14 +538,14 @@ export function ColumnWorkbench({
         type: primary.entryType,
         id: primary.id,
         title: primary.title,
-        domain: primary.topics[0] || domain,
+        topic: primary.topics[0] || domain,
         trust_tier: primary.doc?.trust_tier,
       },
       rest.map((r) => ({
         id: r.id,
         target_type: r.entryType === "knowledge_page" ? "knowledge_page" : "item",
         title: r.title,
-        domain: r.topics[0] || domain,
+        primary_topic: r.topics[0] || domain,
         summary: r.doc?.reading_oneliner || r.summary,
         trust_tier: r.doc?.trust_tier || "archived_vault",
         visibility: r.visibility,
@@ -1015,7 +1015,7 @@ export function ColumnWorkbench({
           targetType={topicModalEntry.entryType}
           targetId={topicModalEntry.id}
           currentTopics={topicModalEntry.topics}
-          availableDomains={allDomains}
+          domains={allDomains}
           onClose={() => setTopicModalEntry(null)}
           onSaved={(savedTopics) => {
             const target = topicModalEntry;

@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 from mica.knowledge.profile import ProfileStore
 from mica.knowledge.questions import QuestionStore
+from mica.knowledge.sources import list_active_domain_branches
 from mica.knowledge.discovery_preferences import DEPTH_LEVELS, is_confirmed_domain
 from mica.knowledge.source_excerpt import (
     EVIDENCE_CONDITIONS, SCREENING_CRITERIA, evidence_conditions as _evidence_conditions, grounded_criterion_matches as _grounded_criterion_matches,
@@ -167,11 +168,9 @@ class TasteModelService:
         for dom in prof.get("domains") or []:
             _add(str(dom))
         with self.workspace.connection() as db:
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if "domain_branches" in tables:
-                for row in db.execute("SELECT domain, name FROM domain_branches WHERE locked=1").fetchall():
-                    _add(str(row["domain"]))
-                    _add(str(row["name"]))
+            for row in list_active_domain_branches(db, locked_only=True):
+                _add(str(row["domain"]))
+                _add(str(row["name"]))
         return protected
 
     def _is_protected(self, term: str, protected: set[str]) -> bool:
@@ -230,25 +229,23 @@ class TasteModelService:
         ]
         seen_names = {t["name"].casefold() for t in topics}
         with self.workspace.connection() as db:
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if "domain_branches" in tables:
-                for row in db.execute("SELECT domain, name, locked FROM domain_branches ORDER BY locked DESC, created_at ASC").fetchall():
-                    bname = str(row["name"] or "").strip()
-                    if bname and bname.casefold() not in seen_names:
-                        seen_names.add(bname.casefold())
-                        topics.append(
-                            {
-                                "name": bname,
-                                "parent_domain": str(row["domain"] or ""),
-                                "affinity": 0.72 if row["locked"] else 0.65,
-                                "depth_floor": base_floor,
-                                "depth_label": self.depth_label(base_floor),
-                                "trend": "flat",
-                                "known_count": 0,
-                                "neg_streak": 0,
-                                "locked": bool(row["locked"]),
-                            }
-                        )
+            for row in list_active_domain_branches(db):
+                bname = str(row["name"] or "").strip()
+                if bname and bname.casefold() not in seen_names:
+                    seen_names.add(bname.casefold())
+                    topics.append(
+                        {
+                            "name": bname,
+                            "parent_domain": str(row["domain"] or ""),
+                            "affinity": 0.72 if row["locked"] else 0.65,
+                            "depth_floor": base_floor,
+                            "depth_label": self.depth_label(base_floor),
+                            "trend": "flat",
+                            "known_count": 0,
+                            "neg_streak": 0,
+                            "locked": bool(row["locked"]),
+                        }
+                    )
         # 方向 topic 从一开始就存在，与重算/改评/撤销后的基线一致。
         for direction in {direction["id"]: direction for direction in prof.get("discovery_directions", [])}.values():
             configured = direction["depth"] if direction["depth"] != "inherit" else prof.get("depth", "practical")
@@ -1008,26 +1005,24 @@ class TasteModelService:
                 }
             )
         with self.workspace.connection() as db:
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if "domain_branches" in tables:
-                for row in db.execute("SELECT domain, name, locked FROM domain_branches ORDER BY locked DESC, created_at ASC").fetchall():
-                    bname = str(row["name"] or "").strip()
-                    if not bname or bname.casefold() in seen_names:
-                        continue
-                    seen_names.add(bname.casefold())
-                    topics.append(
-                        {
-                            "name": bname,
-                            "parent_domain": str(row["domain"] or ""),
-                            "affinity": 0.72 if row["locked"] else 0.65,
-                            "depth_floor": base_floor,
-                            "depth_label": self.depth_label(base_floor),
-                            "trend": "flat",
-                            "known_count": 0,
-                            "neg_streak": 0,
-                            "locked": bool(row["locked"]),
-                        }
-                    )
+            for row in list_active_domain_branches(db):
+                bname = str(row["name"] or "").strip()
+                if not bname or bname.casefold() in seen_names:
+                    continue
+                seen_names.add(bname.casefold())
+                topics.append(
+                    {
+                        "name": bname,
+                        "parent_domain": str(row["domain"] or ""),
+                        "affinity": 0.72 if row["locked"] else 0.65,
+                        "depth_floor": base_floor,
+                        "depth_label": self.depth_label(base_floor),
+                        "trend": "flat",
+                        "known_count": 0,
+                        "neg_streak": 0,
+                        "locked": bool(row["locked"]),
+                    }
+                )
 
         directions = {direction["id"]: direction for direction in prof.get("discovery_directions", [])}
         for direction in directions.values():
@@ -1763,13 +1758,7 @@ class TasteModelService:
         ][:10]
         with (nullcontext(connection) if connection is not None else self.workspace.connection()) as db:
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            branch_rows = (
-                db.execute(
-                    "SELECT id, domain, name, locked FROM domain_branches ORDER BY locked DESC, created_at ASC LIMIT 30"
-                ).fetchall()
-                if "domain_branches" in tables
-                else []
-            )
+            branch_rows = list_active_domain_branches(db, limit=30)
             feed_rows = (
                 db.execute("SELECT id, domain, title FROM feed_sources WHERE status='active'").fetchall()
                 if "feed_sources" in tables
@@ -2057,6 +2046,7 @@ class TasteModelService:
             return out
 
         results = {}
+        prepared: list[tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any], list[dict[str, Any]], bool]] = []
         for rule in candidates:
             rule_dir = str(rule.get("direction_id") or "")
             rule_branch = str(rule.get("topic_branch") or "")
@@ -2083,6 +2073,7 @@ class TasteModelService:
                 holdout.append(_enrich_holdout(row))
             positive = sum(row["verdict"] in ("useful", "high_value") for row in holdout)
             result = {"evaluated": len(holdout), "status": "pending", "positive": positive}
+            matched: list[dict[str, Any]] = []
             if semantic:
                 matched = [row for row in holdout if preference_observation(rule, row)[0] == "match"]
                 result["matched"] = len(matched)
@@ -2093,15 +2084,25 @@ class TasteModelService:
                 ceiling = (0.35, 0.6, 0.9, 1.2)[min(3, max(0, hits - errors))]
                 result["bonus"] = ceiling * (1 - errors / (1 + hits))
                 result["feedback_ids"] = [row["feedback_id"] for row in holdout]
-            if positive >= 2 and len(holdout) - positive >= 2:
-                base_state = {**payload, "editorial_rules": [r for r in rules if r["id"] != rule["id"]]}
-                applied_state = {
-                    **payload,
-                    "editorial_rules": [
-                        {**r, "replay": {**result, "status": "improved"}} if r["id"] == rule["id"] else r
-                        for r in rules
-                    ],
-                }
+            prepared.append((rule, holdout, result, matched, semantic))
+
+        # 已转正及净命中高的规则优先叠加，避免多条近义规则并行留一时互相抵消为 no_gain。
+        prepared.sort(
+            key=lambda item: (
+                (item[0].get("replay") or {}).get("status") != "improved",
+                -float((item[0].get("replay") or {}).get("bonus", 0.0)),
+                -(item[2].get("matched", 0) - 2 * item[2].get("false_matches", 0)),
+                str(item[0].get("accepted_at") or ""),
+                item[0]["id"],
+            )
+        )
+        candidate_ids = {r["id"] for r in candidates}
+        active_rules = [r for r in rules if r["id"] not in candidate_ids]
+        for rule, holdout, result, matched, semantic in prepared:
+            if result["positive"] >= 2 and len(holdout) - result["positive"] >= 2:
+                base_state = {**payload, "editorial_rules": active_rules}
+                applied_rule = {**rule, "replay": {**result, "status": "improved"}}
+                applied_state = {**payload, "editorial_rules": [*active_rules, applied_rule]}
                 base_win, base_ndcg = _eval_holdout_ranking(holdout, base_state)
                 app_win, app_ndcg = _eval_holdout_ranking(holdout, applied_state)
                 win_delta = round(app_win - base_win, 6)
@@ -2113,6 +2114,8 @@ class TasteModelService:
                     gain=round(0.5 * win_delta + 0.5 * ndcg_delta, 4), win_delta=win_delta, ndcg_delta=ndcg_delta,
                     status=status,
                 )
+                if status == "improved":
+                    active_rules = [*active_rules, applied_rule]
             if semantic and result["status"] in ("pending", "improved"):
                 support = max((row["feedback_at"] for row in matched
                                if row["verdict"] in ("useful", "high_value")), default="")

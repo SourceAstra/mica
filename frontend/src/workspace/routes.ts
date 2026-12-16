@@ -53,9 +53,10 @@ export type DataSettingsTab = (typeof dataSettingsTabs)[number]["id"];
 export type SettingsSubtab = DiscoverySettingsTab | ModelSettingsTab | PreferenceSettingsTab | DataSettingsTab;
 
 type OverviewPage = "today" | "inbox" | "search";
+export type DiscoverRouteView = "collected" | "domains" | "probes";
 export type WorkspaceLocation =
   | { page: OverviewPage }
-  | { page: "discover"; view?: "collected" }
+  | { page: "discover"; view?: DiscoverRouteView; branchId?: string }
   | { page: "help"; section?: string }
   | { page: "library"; tab: LibraryTab; id?: string }
   | { page: "outputs"; id?: string }
@@ -131,8 +132,15 @@ export function readWorkspaceLocation(): WorkspaceLocation {
         sourceId: view === "discovery" && detail === "sources" ? resourceId(selection) : undefined,
       };
     }
-    case "discover":
-      return { page, view: view === "collected" ? view : undefined };
+    case "discover": {
+      const discoverView: DiscoverRouteView | undefined =
+        view === "collected" || view === "domains" || view === "probes" ? view : undefined;
+      return {
+        page,
+        view: discoverView,
+        branchId: discoverView === "domains" ? resourceId(detail) : undefined,
+      };
+    }
     case "help":
       return { page, section: view || undefined };
     case "inbox":
@@ -167,6 +175,11 @@ export function settingsLocation(tab: SettingsTab, subtab?: SettingsSubtab, sele
     return `${path}/${subtab}${tab === "discovery" && subtab === "sources" && selection ? `/${encodeURIComponent(selection)}` : ""}`;
   }
   return path;
+}
+
+export function discoverLocation(view?: DiscoverRouteView, branchId?: string): string {
+  if (!view) return "#discover";
+  return `#discover/${view}${view === "domains" && branchId ? `/${encodeURIComponent(branchId)}` : ""}`;
 }
 
 export function outputLocation(id: string): string {

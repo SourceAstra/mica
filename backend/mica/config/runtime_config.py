@@ -19,6 +19,7 @@ _CACHE: dict[Path | None, tuple[int | None, dict[str, dict[str, Any]], list[dict
 _Spec = tuple[type, int | float, int | float, tuple[Any, ...] | None]
 SCHEMA: dict[tuple[str, str], _Spec] = {
     ("schedule", "slot_max_age_hours"): (int, 1, 168, None),
+    ("studio", "temp_idea_retention_days"): (int, 1, 90, None),
     ("collection", "round_limit"): (int, 1, 100, None),
     ("collection", "manual_round_limit"): (int, 1, 500, None),
     ("collection", "concurrency"): (int, 1, 16, None),
@@ -29,6 +30,7 @@ SCHEMA: dict[tuple[str, str], _Spec] = {
     ("collection", "http_total_timeout_seconds"): (int, 5, 300, None),
     ("collection", "max_redirects"): (int, 0, 10, None),
     ("collection", "max_feed_bytes"): (int, 65536, 52_428_800, None),
+    ("collection", "max_source_bytes"): (int, 1_048_576, 524_288_000, None),
     ("collection", "collection_lease_seconds"): (int, 15, 600, None),
     ("collection", "source_backoff_hours"): (int, 1, 168, None),
     ("collection", "source_backoff_max_hours"): (int, 1, 8760, None),

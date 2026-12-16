@@ -34,6 +34,21 @@ def _boot_app(tmp_path: Path):
     return app
 
 
+def grant_trial_receipt(ws: Any, source_id: str, revision_id: str, query: str, *, count: int = 3) -> None:
+    """离线桩：直插一张已通过的试采回执（12-15 起改词必须先试采，真实 trial_query 会出网）。"""
+    with ws.connection(write=True) as db:
+        row = db.execute("SELECT value FROM workspace_settings WHERE key='sleep_tuning_trials'").fetchone()
+        receipts = json.loads(row["value"]) if row else {}
+        receipts[f"{source_id}|{revision_id}|{query.strip()}"] = {
+            "ok": True, "allow_default_replace": True, "status": "verified", "count": count,
+            "old_captured": 0, "error": "", "recorded_at": _iso_days_ago(0),
+        }
+        db.execute(
+            "INSERT OR REPLACE INTO workspace_settings (key, value, revision_id, updated_at) VALUES ('sleep_tuning_trials', ?, 'rev-trial', ?)",
+            (json.dumps(receipts), _iso_days_ago(0)),
+        )
+
+
 def _seed_profile(ws: Any, domains: list[str], directions: list[dict[str, Any]] | None = None) -> None:
     payload = {
         "profile": {
@@ -334,6 +349,7 @@ def test_sleep_tuning_core_guardrails_and_delta_revert(tmp_path: Path):
         assert statuses[("mute_source", "src-noisy")] == "conflict"
 
         # 6. 正常应用：领域排除词继承合并、独立来源改词和停源。
+        grant_trial_receipt(ws, "src-tavily", rev_tavily, "LLM inference -融资")
         apply_res = tuning.apply({
             "policy_revision_id": plan["policy_revision_id"],
             "screening_updates": [{"domain": "AI Systems", "add_exclude": ["宣讲会", "融资榜单"]}],

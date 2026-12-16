@@ -81,7 +81,7 @@ def test_two_char_chinese_and_natural_language_recall(tmp_path: Path) -> None:
     assert "死锁" in res_nl.hits[0].excerpt or "ECN" in res_nl.hits[0].excerpt
 
     # 3. list_items 同样支持 2 字中文检索
-    listed = ws.list_items(query="死锁", domain="", offset=0, scope="active")
+    listed = ws.list_items(query="死锁", topic="", offset=0, scope="active")
     assert listed["total"] == 1
     assert listed["items"][0]["id"] == item["id"]
 
@@ -154,7 +154,7 @@ def test_scope_disposition_withdraw_and_visibility_contracts(tmp_path: Path) -> 
     # 通过 library_curation 将 archived_item 标记为 archive
     with ws.connection() as db:
         live_rows = db.execute(
-            "SELECT i.id,i.revision_id,i.source_hash,i.domain,r.text_hash FROM items i JOIN item_revisions r ON r.revision_id=i.revision_id"
+            "SELECT i.id,i.revision_id,i.source_hash,i.primary_topic,r.text_hash FROM items i JOIN item_revisions r ON r.revision_id=i.revision_id"
         ).fetchall()
     plan = {
         "format": library_curation.FORMAT,
@@ -165,7 +165,7 @@ def test_scope_disposition_withdraw_and_visibility_contracts(tmp_path: Path) -> 
                 "revision_id": r["revision_id"],
                 "source_hash": r["source_hash"],
                 "text_hash": r["text_hash"],
-                "domain": r["domain"],
+                "domain": r["primary_topic"],
                 "disposition": "archive" if r["id"] == archived_item["id"] else "keep",
                 "canonical_item_id": None,
                 "reason": "过时归档" if r["id"] == archived_item["id"] else "保留",
@@ -473,7 +473,7 @@ def test_backup_restore_and_storage_maintenance_with_independent_index(tmp_path:
 
     ws2 = WorkspaceStore(restored_dir)
     ws2.open()
-    listed = ws2.list_items(query="自动再生", domain="", offset=0, scope="active")
+    listed = ws2.list_items(query="自动再生", topic="", offset=0, scope="active")
     assert listed["total"] == 1
     assert listed["items"][0]["id"] == item["id"]
     assert (restored_dir / "search_index.db").exists()
@@ -818,7 +818,7 @@ def test_adversarial_query_fuzzing_never_crashes(tmp_path: Path):
     for q in nasty_queries:
         rt.pipeline.search_docs(q, RetrievalFilter(scope="active"), limit=10)
         rt.pipeline.search_chunks(q, RetrievalFilter(scope="active"), limit=10)
-        ws.list_items(domain="", query=q, offset=0)
+        ws.list_items(topic="", query=q, offset=0)
 
 
 def test_concurrent_multithread_reads_and_writes(tmp_path: Path):

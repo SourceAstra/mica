@@ -7,7 +7,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from mica.api import Route
-from mica.api.workspace import WORKSPACE_API, _docx_text, _object_body, _source_document
+from mica.api.workspace import WORKSPACE_API, _docx_text, _object_body, _optional_topics, _source_document
 from mica.channels.ingest import _upsert_feed_candidate, normalize_url
 from mica.knowledge.workspace import WorkspaceError
 
@@ -81,6 +81,9 @@ async def mobile_clip_accept(request: Request) -> JSONResponse:
     peek = await run_in_threadpool(_require_mobile_item, request, clip_id)
     is_private = bool(body["is_private"]) if "is_private" in body else bool(peek.get("is_private"))
     destination = "library" if is_private else "discovery"
+    # 私密附件入库前先选领域/专题（收件箱弹窗）；未传时落「未分类」专题，之后可在智库改。
+    topics = _optional_topics(body)
+    topic_domain = str(body.get("domain") or "").strip()
     prev_status, claimed = await run_in_threadpool(store.claim_mobile_inbox_accept, clip_id, destination=destination)
     if prev_status == "replay":
         return JSONResponse(claimed)
@@ -119,10 +122,11 @@ async def mobile_clip_accept(request: Request) -> JSONResponse:
                     data_bytes, fname, mtype, text = md.encode("utf-8"), f"{title[:40]}.md", "text/markdown", md
                     item_origin = "signal_snapshot" if url_str else "user_provided"
                 imported = ws.import_item(
-                    filename=fname, title=title, domain="未分类",
+                    filename=fname, title=title,
+                    domain=topic_domain or (topics[0] if topics else "未分类"),
                     media_type=mtype, data=data_bytes, text=text,
                     origin=item_origin, origin_url=url_str or None, visibility="local_only", extraction=extraction,
-                    reject_withdrawn=True,
+                    topics=topics, reject_withdrawn=True,
                 )
                 result = {"ok": True, "clip_id": clip_id, "destination": "library", "item_id": imported["id"], "status": "imported"}
                 store.update_mobile_inbox_status(clip_id, "imported", result=result)

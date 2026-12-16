@@ -20,6 +20,15 @@ from mica.knowledge.settings import SettingsStore
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _now
 
 
+def _bound_domain(workspace: WorkspaceStore, topic: object) -> str:
+    """领域由专题绑定派生；未绑定返回空串。"""
+    if not topic:
+        return ""
+    with workspace.connection() as db:
+        row = db.execute("SELECT domain FROM library_topics WHERE topic=?", (str(topic),)).fetchone()
+        return str(row[0]) if row else ""
+
+
 class DocumentReaderService:
     def __init__(
         self,
@@ -112,7 +121,7 @@ class DocumentReaderService:
             item = doc["item"]
             return {
                 "title": item.get("title") or target_id,
-                "domain": item.get("domain") or "",
+                "domain": _bound_domain(self.workspace, item.get("primary_topic")),
                 "visibility": item.get("visibility", "local_only"),
                 "conditions": "",
                 **item_context(self.workspace, doc, query, cap),
@@ -132,7 +141,7 @@ class DocumentReaderService:
             context["source_context"] = original
         return {
             "title": entry.get("title") or target_id,
-            "domain": entry.get("domain") or "",
+            "domain": _bound_domain(self.workspace, entry.get("primary_topic")),
             "visibility": entry.get("visibility", "local_only"),
             "conditions": entry.get("conditions") or "",
             **context,

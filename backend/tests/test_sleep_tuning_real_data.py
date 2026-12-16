@@ -13,6 +13,7 @@ from starlette.testclient import TestClient
 from mica.knowledge.intelligence import _match_term, policy_for
 from mica.knowledge.query_codec import extract_query
 from mica.main import create_app
+from tests.test_sleep_tuning import grant_trial_receipt
 
 
 def _iso_days_ago(days: int) -> str:
@@ -186,6 +187,7 @@ def test_real_world_bilingual_e2e_closed_loop(tmp_path: Path):
         source_actions = []
         for row in plan["collection"]["rows"]:
             if row["action"] == "edit_query" and not row.get("profile_query"):
+                grant_trial_receipt(ws, row["source_id"], row["revision_id"], row["proposed_query"])
                 source_actions.append({
                     "action": "edit_query",
                     "source_id": row["source_id"],

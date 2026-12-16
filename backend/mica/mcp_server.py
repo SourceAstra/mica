@@ -47,7 +47,7 @@ def _project_change_item(entry: dict[str, Any]) -> dict[str, Any]:
         "seq": entry.get("seq"),
         "revision_id": entry["revision_id"],
         "title": entry["title"],
-        "domain": entry["domain"],
+        "domain": entry.get("primary_topic") or "未分类",
         "status": entry["status"],
         "change_kind": entry.get("change_kind"),
         "phase": entry.get("phase", "steady"),
@@ -213,7 +213,7 @@ class MicaMCPService:
     ) -> dict[str, Any]:
         limit = min(max(int(limit), 1), 50)
         res = self.knowledge.list_entries(
-            domain=domain,
+            topic=domain,
             query=query,
             offset=0,
             include_disputed=not valid_only,
@@ -228,7 +228,7 @@ class MicaMCPService:
                     "id": e["id"],
                     "revision_id": e["revision_id"],
                     "title": e["title"],
-                    "domain": e["domain"],
+                    "domain": e.get("primary_topic") or "未分类",
                     "status": e["status"],
                     "conditions": e["conditions"],
                     "change_kind": e.get("change_kind"),
@@ -319,7 +319,7 @@ class MicaMCPService:
             for e in batch:
                 if not _is_public_visible(e):
                     continue
-                if domain and e.get("domain") != domain:
+                if domain and e.get("primary_topic") != domain:
                     continue
                 if allowed and e.get("change_kind") not in allowed:
                     continue
@@ -347,7 +347,7 @@ class MicaMCPService:
             for e in res["entries"]:
                 if not _is_active_public_entry(e):
                     continue
-                if domain and e.get("domain") != domain:
+                if domain and e.get("primary_topic") != domain:
                     continue
                 collected.append(e)
                 if len(collected) == max_items:
@@ -392,7 +392,7 @@ class MicaMCPService:
         offset = 0
         while True:
             res = self.knowledge.list_entries(
-                domain=domain, query="", offset=offset, include_disputed=True, public_only=True
+                topic=domain, query="", offset=offset, include_disputed=True, public_only=True
             )
             entries = res["entries"]
             for e in entries:

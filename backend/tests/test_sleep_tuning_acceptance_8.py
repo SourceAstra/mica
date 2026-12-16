@@ -18,6 +18,7 @@ from mica.knowledge import sources as sources_mod
 from mica.knowledge.intelligence import evaluate_l1_noise, policy_for
 from mica.knowledge.workspace import WorkspaceError
 from mica.main import create_app
+from tests.test_sleep_tuning import grant_trial_receipt
 
 
 def _iso_days_ago(days: int) -> str:
@@ -61,6 +62,7 @@ def test_01_academic_query_actually_changes_outbound_request_preserving_params(t
             )
 
         # 应用改写：只改检索表达式，排除 survey
+        grant_trial_receipt(ws, "oa-1", "rev-oa-1", "kv cache quantization -survey")
         res = tuning.apply({
             "source_actions": [{
                 "action": "edit_query",
@@ -308,6 +310,8 @@ def test_05_mid_commit_failure_rolls_back_atomically_and_idempotent_retry(tmp_pa
             db.execute("""CREATE TRIGGER fail_source_receipt BEFORE INSERT ON sleep_tuning_batches
                           BEGIN SELECT RAISE(ABORT, 'injected_receipt_failure'); END;""")
 
+        grant_trial_receipt(ws, "src-05", "rev-05", "vllm inference -hype")
+
         with pytest.raises(IntegrityError, match="injected_receipt_failure"):
             tuning.apply({"source_actions": [{"action": "edit_query", "source_id": "src-05",
                           "revision_id": "rev-05", "new_query": "vllm inference -hype"}]})
@@ -393,6 +397,7 @@ def test_06_inflight_collect_isolated_on_update_pause_and_outbound_revoke(tmp_pa
         assert entered.wait(timeout=5), "旧采集任务未进入执行阶段"
 
         # 旧任务在途期间，应用新 Query
+        grant_trial_receipt(ws, "src-06", "rev-06", "all:old_query ANDNOT ti:survey")
         app_res = tuning.apply({
             "source_actions": [{
                 "action": "edit_query",

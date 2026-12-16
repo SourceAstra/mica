@@ -112,13 +112,13 @@ export function SignalCard({
     }
   };
 
-  const handleKeep = async (topics: string[]) => {
+  const handleKeep = async (topics: string[], domain: string) => {
     setBusy("keep");
     setLocalError("");
     try {
       const res = await api<{ item: { id: string }; knowledge_page?: { id: string } }>(
         `/signals/${encodeURIComponent(signal.id)}/keep`,
-        { method: "POST", body: JSON.stringify({ topics }) },
+        { method: "POST", body: JSON.stringify({ topics, domain }) },
       );
       setKept({ itemId: res.item.id, pageId: res.knowledge_page?.id });
       setPickingTopics(false);
@@ -365,7 +365,7 @@ export function SignalCard({
                 key={paper.candidate_id}
                 paper={paper}
                 title={paperSource?.title || signal.title}
-                suggestedTopic={signal.domain}
+                suggestedDomain={signal.domain}
                 disabled={Boolean(busy)}
                 onSaved={() => onKept("paper")}
               />
@@ -399,7 +399,7 @@ export function SignalCard({
       {pickingTopics && (
         <KeepTopicsModal
           title={cardTitle}
-          suggestedTopic={signal.domain}
+          suggestedDomain={signal.domain}
           onClose={() => setPickingTopics(false)}
           onConfirm={handleKeep}
         />

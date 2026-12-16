@@ -4,14 +4,15 @@ from sqlite3 import Connection
 
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from mica.api import Route
-from mica.api.reading_reports import attach_card_claims
+from mica.api.reading_reports import _sse_stream, attach_card_claims
 from pathlib import Path
 
 from mica.packs.catalog import list_catalog_domains, list_catalog_roles, match_workspace_catalog
-from mica.knowledge.deep_intel import branch_base_terms, normalize_keywords
+from mica.knowledge.deep_intel import branch_base_terms
+from mica.knowledge.sources import normalize_keywords
 from mica.knowledge.discovery_papers import DiscoveryPapers, paper_state
 from mica.knowledge.licensed_sources import Credentials, checked_credentials, provider_for, research_topic, topic_presets
 from mica.knowledge.source_probe import probe_candidates_batch, sniff_and_probe_url
@@ -104,13 +105,15 @@ async def discovery_paper_pdf(request: Request) -> Response:
 
 
 async def keep_discovery_paper(request: Request) -> JSONResponse:
-    topics = _optional_topics(await _object_body(request))
+    body = await _object_body(request)
+    topics = _optional_topics(body)
+    domain_hint = str(body.get("domain") or "")
     papers = DiscoveryPapers(request.app.state.workspace)
     async with request.app.state.upload_slot:
         paper = await run_in_threadpool(papers.read_download, request.path_params["candidate_id"])
         if paper.item_id:
             if topics is not None:
-                await run_in_threadpool(papers.workspace.update_item_topics, paper.item_id, topics=topics)
+                await run_in_threadpool(papers.workspace.update_item_topics, paper.item_id, topics=topics, domain=domain_hint)
             return JSONResponse(paper_state(paper.candidate_id, paper.source_hash, paper.item_id))
         sources = request.app.state.reading_sources
         candidate = await run_in_threadpool(sources.candidate, paper.candidate_id)
@@ -126,7 +129,7 @@ async def keep_discovery_paper(request: Request) -> JSONResponse:
             if source:
                 sources.link_item(db, item, source)
 
-        result = await run_in_threadpool(papers.keep, paper, text, topics=topics, extraction=extraction, on_imported=link_reading)
+        result = await run_in_threadpool(papers.keep, paper, text, topics=topics, extraction=extraction, on_imported=link_reading, domain_hint=domain_hint)
         await run_in_threadpool(request.app.state.usage.record_candidate_kept, paper.candidate_id,
                                 material_revision=candidate.material_revision)
         promoted_cluster_id = await run_in_threadpool(
@@ -213,24 +216,41 @@ async def list_deep_intel(request: Request) -> JSONResponse:
     return JSONResponse({"findings": items})
 
 
-async def run_deep_intel(request: Request) -> JSONResponse:
-    body = await _object_body(request)
-    scope = _field(body, "scope")
-    if scope == "featured":
-        res = await run_in_threadpool(request.app.state.deep_intel.hunt_featured_branches)
-        return JSONResponse(res)
+def _deep_intel_params(body: dict) -> tuple[str, str, str, str]:
     target_type = _field(body, "target_type") or "branch"
     target_id = _field(body, "target_id")
     if target_type not in ("branch", "output", "question") or not target_id:
         raise WorkspaceError("请提供有效的深挖目标类型与编号", 422)
-    model_uid = _field(body, "model_uid")
+    return target_type, target_id, _field(body, "model_uid"), _field(body, "extra_gaps")
+
+
+async def run_deep_intel(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    if _field(body, "scope") == "featured":
+        return JSONResponse(await run_in_threadpool(request.app.state.deep_intel.hunt_featured_branches))
+    target_type, target_id, model_uid, extra_gaps = _deep_intel_params(body)
     res = await run_in_threadpool(
         request.app.state.deep_intel.hunt,
         target_type=target_type,
         target_id=target_id,
         model_uid=model_uid,
+        extra_gaps=extra_gaps,
     )
     return JSONResponse(res)
+
+
+async def stream_deep_intel(request: Request) -> StreamingResponse:
+    target_type, target_id, model_uid, extra_gaps = _deep_intel_params(await _object_body(request))
+    return _sse_stream(
+        lambda: request.app.state.deep_intel.hunt_stream(
+            target_type=target_type,
+            target_id=target_id,
+            model_uid=model_uid,
+            extra_gaps=extra_gaps,
+        ),
+        task="DEEP_INTEL",
+        error_label="定向深挖",
+    )
 
 
 def _record_deep_intel_usage(request: Request, action: str, db: Connection, finding: dict) -> None:
@@ -252,12 +272,14 @@ def _record_deep_intel_usage(request: Request, action: str, db: Connection, find
 
 
 async def keep_deep_intel(request: Request) -> JSONResponse:
-    topics = _optional_topics(await _object_body(request))
+    body = await _object_body(request)
+    topics = _optional_topics(body)
     finding_id = request.path_params["finding_id"]
     res = await run_in_threadpool(
         request.app.state.deep_intel.keep_finding,
         finding_id,
         topics=topics,
+        domain_hint=str(body.get("domain") or ""),
         on_action=partial(_record_deep_intel_usage, request, "deep_intel_keep"),
     )
     return JSONResponse(res)
@@ -494,6 +516,7 @@ async def keep_candidate(request: Request) -> JSONResponse:
             request_id=_field(body, "request_id"),
             topics=topics,
             article_only=_field(body, "scope") == "article",
+            domain_hint=str(body.get("domain") or ""),
         )
     else:
         result = await run_in_threadpool(
@@ -524,22 +547,30 @@ async def keep_candidate(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
+def _branch_view(b: dict) -> dict:
+    return b | {"base_terms": branch_base_terms(b["name"], b["domain"])}
+
+
 async def branches(request: Request) -> JSONResponse:
     store = request.app.state.branches
     if request.method == "GET":
         domain = request.query_params.get("domain", "")
+        include_archived = request.query_params.get("include_archived") in ("1", "true", "yes")
         return JSONResponse({"branches": await run_in_threadpool(
-            lambda: [b | {"base_terms": branch_base_terms(b["name"], b["domain"])} for b in store.list(domain)]
+            lambda: [_branch_view(b) for b in store.list(domain, include_archived=include_archived)]
         )})
     body = await _object_body(request)
+    raw_kws = body.get("keywords")
+    keywords = normalize_keywords(raw_kws) if ("keywords" in body and raw_kws is not None) else None
     branch = await run_in_threadpool(
         store.create,
         domain=_field(body, "domain"),
         name=_field(body, "name"),
         locked=body.get("locked") is True,
+        keywords=keywords,
     )
     await run_in_threadpool(request.app.state.taste.sync_static_profile)
-    return JSONResponse({"branch": branch})
+    return JSONResponse({"branch": _branch_view(branch)})
 
 
 async def branch_lock(request: Request) -> JSONResponse:
@@ -550,7 +581,7 @@ async def branch_lock(request: Request) -> JSONResponse:
         locked=body.get("locked") is True,
     )
     await run_in_threadpool(request.app.state.taste.sync_static_profile)
-    return JSONResponse({"branch": branch})
+    return JSONResponse({"branch": _branch_view(branch)})
 
 
 async def branch_keywords(request: Request) -> JSONResponse:
@@ -561,7 +592,19 @@ async def branch_keywords(request: Request) -> JSONResponse:
         request.path_params["branch_id"],
         normalize_keywords(body.get("keywords")),
     )
-    return JSONResponse({"branch": branch})
+    return JSONResponse({"branch": _branch_view(branch)})
+
+
+async def branch_archive(request: Request) -> JSONResponse:
+    branch = await run_in_threadpool(request.app.state.branches.archive, request.path_params["branch_id"])
+    await run_in_threadpool(request.app.state.taste.sync_static_profile)
+    return JSONResponse({"branch": _branch_view(branch)})
+
+
+async def branch_restore(request: Request) -> JSONResponse:
+    branch = await run_in_threadpool(request.app.state.branches.restore, request.path_params["branch_id"])
+    await run_in_threadpool(request.app.state.taste.sync_static_profile)
+    return JSONResponse({"branch": _branch_view(branch)})
 
 
 async def branch_delete(request: Request) -> JSONResponse:
@@ -623,6 +666,7 @@ def source_routes() -> list[Route]:
         Route("/api/v1/discovery/rescreen", rescreen_discovery, methods=["POST"]),
         Route("/api/v1/deep-intel", list_deep_intel, methods=["GET"]),
         Route("/api/v1/deep-intel/run", run_deep_intel, methods=["POST"]),
+        Route("/api/v1/deep-intel/stream", stream_deep_intel, methods=["POST"]),
         Route("/api/v1/deep-intel/{finding_id}/keep", keep_deep_intel, methods=["POST"]),
         Route("/api/v1/deep-intel/{finding_id}/dismiss", dismiss_deep_intel, methods=["POST"]),
         Route(f"{prefix}/health", sources_health, methods=["GET"]),
@@ -656,6 +700,8 @@ def source_routes() -> list[Route]:
                 methods=["POST"],
             ),
             Route("/api/v1/domains/branches/{branch_id}/keywords", branch_keywords, methods=["POST"]),
+            Route("/api/v1/domains/branches/{branch_id}/archive", branch_archive, methods=["POST"]),
+            Route("/api/v1/domains/branches/{branch_id}/restore", branch_restore, methods=["POST"]),
             Route(
                 "/api/v1/domains/branches/{branch_id}",
                 branch_delete,

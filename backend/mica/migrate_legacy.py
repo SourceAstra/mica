@@ -84,7 +84,7 @@ class Migration:
         self.rows = {}
         self.counts = Counter()
         with self.store.connection() as db:
-            self.by_pair = {(r["source_hash"], r["domain"]): r["id"] for r in db.execute("SELECT id,source_hash,domain FROM items")}
+            self.by_pair = {(r["source_hash"], r["domain"]): r["id"] for r in db.execute("SELECT id,source_hash,primary_topic AS domain FROM items")}
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         self.receipt = archive / f"receipt-{stamp}-{uuid.uuid4().hex[:8]}.jsonl"
         self.stream = os.fdopen(os.open(self.receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8")

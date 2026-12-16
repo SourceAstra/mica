@@ -116,7 +116,7 @@ export function LibraryView({
     return notes.filter(
       (n) =>
         n.title.toLowerCase().includes(q) ||
-        (n.domain || "").toLowerCase().includes(q) ||
+        (n.topic || "").toLowerCase().includes(q) ||
         (n.body || "").toLowerCase().includes(q),
     );
   }, [notes, noteQuery]);
@@ -164,16 +164,16 @@ export function LibraryView({
     const target = renamingColumn;
     if (!target || renameBusy) return;
     const next = renameDraft.trim();
-    if (!next || next === target.domain) return;
+    if (!next || next === target.topic) return;
     setRenameBusy(true);
     setRenameError("");
     try {
       await api("/library/topics/rename", {
         method: "POST",
-        body: JSON.stringify({ topic: target.domain, new_topic: next }),
+        body: JSON.stringify({ topic: target.topic, new_topic: next }),
       });
       setRenamingColumn(null);
-      if (domain === target.domain) selectColumn(next);
+      if (domain === target.topic) selectColumn(next);
       onChanged();
     } catch (e) {
       setRenameError(message(e));
@@ -288,7 +288,7 @@ export function LibraryView({
     if (tab !== "notes") return;
     const controller = new AbortController();
     api<{ notes: UserNote[] }>(
-      `/notes?domain=${encodeURIComponent(domain)}&query=${encodeURIComponent(query)}`,
+      `/notes?topic=${encodeURIComponent(domain)}&query=${encodeURIComponent(query)}`,
       { signal: controller.signal },
     )
       .then((d) => {
@@ -362,7 +362,7 @@ export function LibraryView({
         body: JSON.stringify({
           title: noteTitle,
           body: noteBody,
-          domain: noteDomain.trim() || domain || domains[0] || "未分类",
+          topic: noteDomain.trim() || domain || domains[0] || "未分类",
         }),
       });
       setNoteTitle("");
@@ -439,7 +439,7 @@ export function LibraryView({
         body: JSON.stringify({
           title: [default_titles?.qa_note, qaResult.query.slice(0, 80)].filter(Boolean).join(" · "),
           body: qaResult.answer,
-          domain: domain || domains[0] || "未分类",
+          topic: domain || domains[0] || "未分类",
           citations: qaResult.citations,
           bookmarked: true,
         }),
@@ -455,12 +455,12 @@ export function LibraryView({
   const activeCount = coreClusters.filter((c) => (c.recent_count ?? 0) > 0).length;
   const anchoredCount = coreClusters.filter((c) => (c.anchored_count ?? 0) > 0).length;
   const activeCluster = domain
-    ? clusters.find((c) => c.domain === domain) || null
+    ? clusters.find((c) => c.topic === domain) || null
     : null;
   const qLower = query.trim().toLowerCase();
   const matchCluster = (cl: VaultTopicCluster) =>
     !qLower ||
-    cl.domain.toLowerCase().includes(qLower) ||
+    cl.topic.toLowerCase().includes(qLower) ||
     cl.top_concepts.some((c) => c.toLowerCase().includes(qLower)) ||
     (cl.subtopics || []).some((s) => s.title.toLowerCase().includes(qLower));
   const filteredCoreClusters = coreClusters.filter((cl) => {
@@ -490,7 +490,7 @@ export function LibraryView({
           )}
           <ColumnWorkbench
             domain={domain}
-            allDomains={Array.from(new Set([...domains, ...clusters.map((c) => c.domain)]))}
+            allDomains={domains}
             cluster={activeCluster}
             refreshKey={refreshKey}
             onBack={() => selectColumn("")}
@@ -702,16 +702,16 @@ export function LibraryView({
                     : "点击进入专栏查看全部沉淀资料与聚合选题");
                 return (
                   <article
-                    key={cl.domain}
+                    key={cl.topic}
                     className="workspace-card v5-column-card"
-                    onClick={() => selectColumn(cl.domain)}
+                    onClick={() => selectColumn(cl.topic)}
                   >
                     <div className="v5-column-card-top">
                       <span className={`v5-badge ${statusBadge.tone}`}>{statusBadge.label}</span>
                       <span className="v5-column-card-count v5-tabular">{cl.count} 篇</span>
                     </div>
 
-                    <h3 className="v5-column-card-title">{cl.domain}</h3>
+                    <h3 className="v5-column-card-title">{cl.topic}</h3>
 
                     <p className="v5-column-desc">
                       {focusLine}
@@ -730,7 +730,7 @@ export function LibraryView({
                       <button
                         type="button"
                         className="v5-btn"
-                        onClick={() => selectColumn(cl.domain)}
+                        onClick={() => selectColumn(cl.topic)}
                       >
                         进入专栏
                       </button>
@@ -740,7 +740,7 @@ export function LibraryView({
                         title="重命名专题"
                         disabled={renameBusy}
                         onClick={() => {
-                          setRenameDraft(cl.domain);
+                          setRenameDraft(cl.topic);
                           setRenameError("");
                           setRenamingColumn(cl);
                         }}
@@ -826,7 +826,7 @@ export function LibraryView({
                         >
                           <strong>{doc.title}</strong>
                           <small>
-                            {doc.summary || "点击打开详情与 AI 伴读"} · {doc.domain} · {date(doc.updated_at)}
+                            {doc.summary || "点击打开详情与 AI 伴读"} · {doc.primary_topic} · {date(doc.updated_at)}
                           </small>
                         </button>
                         <div style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
@@ -913,7 +913,7 @@ export function LibraryView({
                     [{c.change_kind}] {c.title}
                   </b>
                   <small>
-                    {c.domain} · {c.phase || "steady"} · {date(c.updated_at)}
+                    {c.primary_topic} · {c.phase || "steady"} · {date(c.updated_at)}
                   </small>
                 </span>
                 <StatusPill tone={c.status === "retracted" ? "danger" : "neutral"}>
@@ -1014,7 +1014,7 @@ export function LibraryView({
                       aria-expanded={expanded}
                       onClick={() => setExpandedNoteId(expanded ? "" : n.id)}
                     >
-                      <span className="v5-badge neutral">{n.domain || "未分类"}</span>
+                      <span className="v5-badge neutral">{n.topic || "未分类"}</span>
                       <strong className="v5-notecard-title" title={n.title}>{n.title}</strong>
                       <small className="v5-tabular">
                         {date(n.updated_at)} · 引用 {n.citations.length} 条
@@ -1151,7 +1151,7 @@ export function LibraryView({
 
       {renamingColumn && (
         <Modal
-          title={`重命名专题「${renamingColumn.domain}」`}
+          title={`重命名专题「${renamingColumn.topic}」`}
           close={() => !renameBusy && setRenamingColumn(null)}
         >
           <form
@@ -1188,7 +1188,7 @@ export function LibraryView({
               <button
                 type="submit"
                 className="workspace-primary"
-                disabled={renameBusy || !renameDraft.trim() || renameDraft.trim() === renamingColumn.domain}
+                disabled={renameBusy || !renameDraft.trim() || renameDraft.trim() === renamingColumn.topic}
               >
                 {renameBusy ? "重命名中…" : "重命名"}
               </button>
@@ -1427,7 +1427,7 @@ export function KnowledgeDetailView({
       type: "knowledge_page",
       id: pageId,
       title: data.entry.title,
-      domain: data.entry.domain,
+      topic: data.entry.primary_topic,
       trust_tier: data.entry.trust_tier,
     }, relatedDocs));
   };
@@ -1686,8 +1686,8 @@ export function KnowledgeDetailView({
           title={data.entry.title}
           targetType="knowledge_page"
           targetId={data.entry.id}
-          currentTopics={data.entry.topics?.length ? data.entry.topics : [data.entry.domain]}
-          availableDomains={domains}
+          currentTopics={data.entry.topics?.length ? data.entry.topics : [data.entry.primary_topic]}
+          domains={domains}
           onClose={() => setTopicsOpen(false)}
           onSaved={() => {
             setTopicsOpen(false);

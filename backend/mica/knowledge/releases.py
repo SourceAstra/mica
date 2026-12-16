@@ -53,10 +53,10 @@ class KnowledgeStore:
         self.gate.open()
         with self.workspace.connection(write=True) as db:
             for sql in (
-                "CREATE TABLE IF NOT EXISTS knowledge_pages (id TEXT PRIMARY KEY, revision_id TEXT NOT NULL, domain TEXT NOT NULL, status TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS knowledge_pages (id TEXT PRIMARY KEY, revision_id TEXT NOT NULL, primary_topic TEXT NOT NULL, status TEXT NOT NULL)",
                 "CREATE TABLE IF NOT EXISTS knowledge_revisions (seq INTEGER PRIMARY KEY AUTOINCREMENT, revision_id TEXT UNIQUE NOT NULL, page_id TEXT NOT NULL REFERENCES knowledge_pages(id), metadata TEXT NOT NULL, body_hash TEXT NOT NULL)",
                 "CREATE TABLE IF NOT EXISTS knowledge_requests (request_id TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, revision_id TEXT NOT NULL REFERENCES knowledge_revisions(revision_id))",
-                "CREATE INDEX IF NOT EXISTS knowledge_current ON knowledge_pages(status,domain)",
+                "CREATE INDEX IF NOT EXISTS knowledge_current ON knowledge_pages(status,primary_topic)",
                 """CREATE TABLE IF NOT EXISTS knowledge_claims (
                     claim_id TEXT PRIMARY KEY,
                     page_id TEXT NOT NULL REFERENCES knowledge_pages(id),
@@ -336,8 +336,8 @@ class KnowledgeStore:
 
         resolved_kind = change_kind or ("UPDATE" if previous else "NEW")
         if previous and not change_kind and all(
-            previous.get(key) == (title or item["title"] if key == "title" else item[key] if key in ("domain", "excerpt") else conditions)
-            for key in ("title", "domain", "excerpt", "conditions")
+            previous.get(key) == (title or item["title"] if key == "title" else item[key] if key in ("primary_topic", "excerpt") else conditions)
+            for key in ("title", "primary_topic", "excerpt", "conditions")
         ):
             resolved_kind = (
                 "SUPPLEMENT"
@@ -435,7 +435,7 @@ class KnowledgeStore:
             base_revision_id=previous["revision_id"] if previous else None,
             title=generated_title if generated_title is not None else title or item["title"],
             output_language=output_language,
-            domain=item["domain"],
+            primary_topic=item["primary_topic"],
             branch=branch.strip() or previous.get("branch", "") if previous else branch.strip(),
             version_tag=version_tag.strip(),
             excerpt=item["excerpt"],
@@ -469,7 +469,7 @@ class KnowledgeStore:
             and resolved_kind == "NO_CHANGE"
             and all(
                 previous.get(k) == entry.get(k)
-                for k in ("title", "domain", "excerpt", "conditions", "sections")
+                for k in ("title", "primary_topic", "excerpt", "conditions", "sections")
             )
         )
         body_hash = (
@@ -495,8 +495,8 @@ class KnowledgeStore:
             self.workspace.read_object(body_hash)
             if not page_id:
                 db.execute(
-                    "INSERT INTO knowledge_pages(id,revision_id,domain,status,trust_tier) VALUES (?,?,?,?,?)",
-                    (entry["id"], entry["revision_id"], entry["domain"], entry["status"], trust_tier),
+                    "INSERT INTO knowledge_pages(id,revision_id,primary_topic,status,trust_tier) VALUES (?,?,?,?,?)",
+                    (entry["id"], entry["revision_id"], entry["primary_topic"], entry["status"], trust_tier),
                 )
             db.execute(
                 "INSERT INTO knowledge_revisions(revision_id,page_id,metadata,body_hash) VALUES (?,?,?,?)",
@@ -520,8 +520,8 @@ class KnowledgeStore:
                     ),
                 )
             db.execute(
-                "UPDATE knowledge_pages SET revision_id=?,domain=?,status=?,trust_tier=? WHERE id=?",
-                (entry["revision_id"], entry["domain"], entry["status"], trust_tier, entry["id"]),
+                "UPDATE knowledge_pages SET revision_id=?,primary_topic=?,status=?,trust_tier=? WHERE id=?",
+                (entry["revision_id"], entry["primary_topic"], entry["status"], trust_tier, entry["id"]),
             )
             db.execute(
                 "INSERT INTO knowledge_requests VALUES (?,?,?)",
@@ -696,7 +696,7 @@ class KnowledgeStore:
         return {
             "page_id": page_id,
             "title": target["title"],
-            "domain": target["domain"],
+            "primary_topic": target["primary_topic"],
             "base_release_id": base["revision_id"] if base else None,
             "current_release_id": target["revision_id"],
             "change_kind": target.get("change_kind", "NEW"),
@@ -914,7 +914,7 @@ class KnowledgeStore:
             hook(retracted)
         return retracted
 
-    def update_page_topics(self, page_id: str, *, topics: list[str]) -> dict[str, Any]:
+    def update_page_topics(self, page_id: str, *, topics: list[str], domain: str = "") -> dict[str, Any]:
         clean = self.workspace.clean_topics(topics)
         primary = clean[0]
         ts = _now()
@@ -924,7 +924,7 @@ class KnowledgeStore:
         source_item_id = entry.get("source_item_id")
         if source_item_id:
             try:
-                self.workspace.update_item_topics(source_item_id, topics=clean)
+                self.workspace.update_item_topics(source_item_id, topics=clean, domain=domain)
                 return self.get(page_id)["entry"]
             except WorkspaceError as exc:
                 if exc.status != 404:
@@ -932,12 +932,12 @@ class KnowledgeStore:
         with self.workspace.connection(write=True) as db:
             row = self._current(db, page_id)
             entry = self._entry(row)
-            entry["domain"] = primary
+            entry["primary_topic"] = primary
             entry["topics"] = clean
             entry["updated_at"] = ts
             entry.pop("seq", None)
             db.execute(
-                "UPDATE knowledge_pages SET domain=? WHERE id=?",
+                "UPDATE knowledge_pages SET primary_topic=? WHERE id=?",
                 (primary, page_id),
             )
             db.execute(
@@ -980,7 +980,7 @@ class KnowledgeStore:
     def list_entries(
         self,
         *,
-        domain: str = "",
+        topic: str = "",
         query: str = "",
         offset: int = 0,
         include_disputed: bool = False,
@@ -994,7 +994,7 @@ class KnowledgeStore:
         if phase:
             where += " AND json_extract(r.metadata,'$.phase')=?"
             args.append(phase)
-        if offset < 0 or len(query) > 500 or len(domain) > 500:
+        if offset < 0 or len(query) > 500 or len(topic) > 500:
             raise WorkspaceError("检索参数超出范围", 422)
         ordering, rank_args = "r.seq DESC", []
         if query.strip():
@@ -1004,7 +1004,7 @@ class KnowledgeStore:
             rt = get_search_runtime(self.workspace)
             rt.coordinator.ensure_indexed()
             flt = RetrievalFilter(
-                domains=(domain.strip(),) if domain.strip() else (),
+                domains=(topic.strip(),) if topic.strip() else (),
                 scope="all" if include_disputed else "active",
                 visibility="public_source" if public_only else None,
                 source_types=("knowledge_page",),
@@ -1026,18 +1026,18 @@ class KnowledgeStore:
                 where += " AND 1=0"
         with self.workspace.connection() as db:
             db.execute("BEGIN")
-            if domain:
+            if topic:
                 has_item_topics = bool(
                     db.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_topics'"
                     ).fetchone()
                 )
                 if has_item_topics:
-                    where += " AND (p.domain=? OR EXISTS (SELECT 1 FROM item_topics it WHERE it.item_id=json_extract(r.metadata,'$.source_item_id') AND it.topic=?))"
-                    args.extend([domain, domain])
+                    where += " AND (p.primary_topic=? OR EXISTS (SELECT 1 FROM item_topics it WHERE it.item_id=json_extract(r.metadata,'$.source_item_id') AND it.topic=?))"
+                    args.extend([topic, topic])
                 else:
-                    where += " AND p.domain=?"
-                    args.append(domain)
+                    where += " AND p.primary_topic=?"
+                    args.append(topic)
             total = db.execute(
                 "SELECT COUNT(*) FROM knowledge_pages p JOIN knowledge_revisions r ON r.revision_id=p.revision_id WHERE "
                 + where,
@@ -1060,7 +1060,7 @@ class KnowledgeStore:
                 continue
             sid = entry.get("source_item_id") or ""
             entry["topics"] = catalog.merge_topics(
-                entry.get("domain") or "",
+                entry.get("primary_topic") or "",
                 [*(entry.get("topics") or []), *(topics_map.get(sid) or [])],
             )
             entries.append(entry)
@@ -1114,7 +1114,7 @@ class KnowledgeStore:
                 sid = entry.get("source_item_id") or ""
                 topics_map = catalog.load_item_topics_map(db, [sid]) if sid else {}
                 entry["topics"] = catalog.merge_topics(
-                    entry.get("domain") or "",
+                    entry.get("primary_topic") or "",
                     [*(entry.get("topics") or []), *(topics_map.get(sid) or [])],
                 )
         markdown = (

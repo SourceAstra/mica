@@ -46,7 +46,6 @@ from mica.knowledge.source_excerpt import grounded_criterion_matches, source_ran
 from mica.knowledge.taste import TasteModelService, extract_concepts, normalize_concept
 from mica.knowledge.taste_scoring import verified_preference_quote
 from mica.knowledge.usage import ARTICLE_VERDICTS, UsageStore, canonical_article_key
-from mica.knowledge.worker_settings import DEFAULT as DEFAULT_WORKER_SETTINGS
 from mica.knowledge.workspace import WorkspaceStore, _json, _now, workspace_clock
 
 
@@ -273,12 +272,18 @@ _STUB_SEMANTIC_MATCH_WHEN = "文章给出与基线方案的定量实测对比结
 _STUB_SEMANTIC_NOT_ENOUGH = "仅有单点指标宣称、定性架构概述或厂商路线图宣传，缺乏基线对照实验"
 
 
+_HYPE_MARKERS = ("press kit", "promotional", "roadmap", "marketing", "advertorial", "软文", "宣传稿", "通稿")
+
+
 def extract_semantic_quote(sources: list[str]) -> str:
-    """盲标（不看任何真值标签）从原文片段中提取符合基线实测对照的连续逐字引文（12–240字符）。"""
+    """盲标（不看任何真值标签）从原文片段中提取符合基线实测对照且排除厂商宣传稿的连续逐字引文（12–240字符）。"""
     for src in sources:
         if not isinstance(src, str) or len(src.strip()) < 12:
             continue
         for q in source_ranking_quotes(src, max_sentence_chars=240, all_matches=True):
+            low = q.casefold()
+            if any(m in low for m in _HYPE_MARKERS):
+                continue
             if grounded_criterion_matches("quantitative_comparison", q):
                 verified = verified_preference_quote(q, [src])
                 if verified:
@@ -286,18 +291,34 @@ def extract_semantic_quote(sources: list[str]) -> str:
     return ""
 
 
-def stub_observe_preferences(excerpt: str, observations: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """离线盲标观测器：仅依据原文 excerpt 判断每条 semantic_v1 观测规则并摘录逐字引文。"""
+def extract_semantic_segment(excerpt_map: dict[str, str]) -> str:
+    """盲标（不看任何真值标签）从分段原文 dict({"S001": ...}) 中找出符合基线实测对照的段号。"""
+    for seg_id, seg_text in excerpt_map.items():
+        if extract_semantic_quote([seg_text]):
+            return seg_id
+    return ""
+
+
+def stub_observe_preferences(
+    excerpt: str | dict[str, str],
+    observations: list[dict[str, Any]],
+) -> list[dict[str, str]]:
+    """离线盲标观测器：对齐 e4838c2 分段编号协议（dict -> evidence: S001；str -> quote）。"""
     if not observations:
         return []
+    if isinstance(excerpt, dict):
+        seg_id = extract_semantic_segment(excerpt)
+        return [
+            {"id": obs["id"], "status": "match", "evidence": seg_id}
+            if seg_id else {"id": obs["id"], "status": "miss"}
+            for obs in observations
+        ]
     quote = extract_semantic_quote([excerpt])
-    matches: list[dict[str, str]] = []
-    for obs in observations:
-        if quote:
-            matches.append({"id": obs["id"], "status": "match", "quote": quote})
-        else:
-            matches.append({"id": obs["id"], "status": "miss", "quote": ""})
-    return matches
+    return [
+        {"id": obs["id"], "status": "match", "quote": quote}
+        if quote else {"id": obs["id"], "status": "miss", "quote": ""}
+        for obs in observations
+    ]
 
 
 def build_stub_semantic_rules(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -372,7 +393,8 @@ class _ReplaySettings(SettingsStore):
             raise RuntimeError(f"Unexpected model app in offline replay: {app}")
         result = []
         for row in json.loads(messages[0]["content"]):
-            summary = row["excerpt"][:440]
+            raw_excerpt = "".join(row["excerpt"].values()) if isinstance(row["excerpt"], dict) else row["excerpt"]
+            summary = raw_excerpt[:440]
             low = f"{row['title']} {summary}".casefold()
             measured = any(token in low for token in ("measured", "measurements", "benchmark", "实测", "tbps", "gbps", "tok/s"))
             overview = any(token in low for token in ("overview", "without bench", "概览", "primer"))
@@ -493,6 +515,8 @@ def _create_sandbox(
     use_cache: bool = True,
 ) -> dict[str, Any]:
     root.mkdir(parents=True, exist_ok=True)
+    # worker_settings 已收口至 runtime_config（defaults.toml 默认 72h），沙盒须通过 runtime.toml 锁定 24h 窗口
+    (root / "runtime.toml").write_text("[briefing]\nwindow_hours = 24\n", encoding="utf-8")
     ws = WorkspaceStore(root)
     ws.open()
     profiles = ProfileStore(ws.connection)
@@ -576,10 +600,6 @@ def _create_sandbox(
         policy["timezone"] = "UTC"
         policy.setdefault("sleep", {}).update(enabled=True, use_model=True, auto_search=False)
         db.execute("UPDATE workspace_settings SET value=? WHERE key='discovery'", (_json(policy),))
-        db.execute(
-            "INSERT OR REPLACE INTO workspace_settings VALUES ('worker_settings',?,?,?)",
-            (_json({**DEFAULT_WORKER_SETTINGS, "briefing_window_hours": 24}), "sim-ws", _now()),
-        )
 
     if real_llm and use_cache:
         import threading as _th
@@ -591,10 +611,14 @@ def _create_sandbox(
             _create_sandbox._cache_lock = _lock
         _orig_invoke = settings.invoke_pool_model
         def _cached_invoke(*, app: str, messages: list[dict[str, str]], **options: Any) -> dict[str, Any]:
+            pool = settings.get_model_pool()
+            route_uids = (pool.get("apps") or {}).get(app) or []
+            by_uid = {m.get("uid"): (m.get("model_id"), m.get("base_url")) for m in (pool.get("models") or [])}
             cache_payload = {
                 "app": app,
                 "system": options.get("system", ""),
                 "model_uid": options.get("model_uid", ""),
+                "pool_route": [by_uid.get(u) for u in route_uids],
                 "messages": messages,
             }
             key = hashlib.sha256(json.dumps(cache_payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -714,7 +738,7 @@ def _load_timeline(days: int, seed: int, dataset: Path | None, max_per_day: int 
         raise ValueError("回放至少需要一天，每天必须有候选")
     identities = set()
     for article in (item for batch in batches for item in batch):
-        if (not article.url.startswith("https://") or not article.title.strip() or not article.excerpt.strip()
+        if (not article.url.startswith(("http://", "https://")) or not article.title.strip() or not article.excerpt.strip()
                 or type(article.true_gain) is not int or not 0 <= article.true_gain <= 3
                 or article.true_verdict not in ARTICLE_VERDICTS or article.domain not in profile["domains"]):
             raise ValueError(f"无效的回放材料: {article.url}")
@@ -874,6 +898,9 @@ def _print_clear_report(daily: list[dict[str, Any]], is_synthetic: bool, drift_d
     ))
 
     # 3. 大白话结论
+    total_swaps_good = sum(int(r.get("swaps_good", 0)) for r in daily)
+    total_swaps_noise = sum(int(r.get("swaps_noise", 0)) for r in daily)
+    print(f"\n🔍 净置换审计（睡梦相对仅实时新顶入 Top-5）：新捞好文 +{total_swaps_good} 篇 | 误推噪音 +{total_swaps_noise} 篇")
     print("\n💡 三、直接结论")
     if (sleep_hits > rt_hits or sleep_ndcg > rt_ndcg + 0.02) and (sleep_hits >= base_hits and sleep_ndcg >= base_ndcg):
         print(
@@ -965,9 +992,14 @@ def run_simulation(
             domains = {article.url: article.domain for article in articles}
             by_domain = {domain: {arm: sum(domains.get(url) == domain and gains[url] > 0 for url in m["urls"])
                                   for arm, m in metrics.items()} for domain in profile["domains"]}
+            rt_set = set(metrics["rt"]["urls"])
+            sleep_new = [u for u in metrics["sleep"]["urls"] if u not in rt_set]
+            swaps_good = sum(all_gains.get(u, 0) > 0 for u in sleep_new)
+            swaps_noise = sum(all_gains.get(u, 0) == 0 for u in sleep_new)
             daily.append({"day": day, "ideal_relevant": min(5, sum(gain > 0 for gain in gains.values())),
                           "screening": {arm: result[1] for arm, result in screened.items()}, "by_domain": by_domain,
-                          "metrics": metrics, "feedback": arm_feedback["sleep"], "sleep": receipt})
+                          "metrics": metrics, "swaps_good": swaps_good, "swaps_noise": swaps_noise,
+                          "feedback": arm_feedback["sleep"], "sleep": receipt})
 
     _print_clear_report(daily, is_synthetic=(dataset is None), drift_day=drift_day)
 

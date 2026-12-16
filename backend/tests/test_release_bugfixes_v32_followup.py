@@ -84,7 +84,7 @@ def _make_minimal_workspace_data(data_dir: Path) -> tuple[str, bytes, bytes, byt
 
     db = sqlite3.connect(data_dir / "runtime.sqlite")
     try:
-        db.execute("PRAGMA user_version = 1")
+        db.execute("PRAGMA user_version = 2")
         db.execute("CREATE TABLE items (id TEXT PRIMARY KEY, source_hash TEXT)")
         db.execute("CREATE TABLE item_revisions (id TEXT PRIMARY KEY, text_hash TEXT, metadata TEXT)")
         db.execute("CREATE TABLE outputs (id TEXT PRIMARY KEY, title TEXT)")

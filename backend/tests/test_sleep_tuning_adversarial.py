@@ -14,6 +14,7 @@ from starlette.testclient import TestClient
 from mica.knowledge.query_codec import is_profile_query_source
 from mica.knowledge.workspace import WorkspaceError
 from mica.main import create_app
+from tests.test_sleep_tuning import grant_trial_receipt
 
 
 def _iso_days_ago(days: int) -> str:
@@ -228,6 +229,8 @@ def test_partial_conflict_idempotent_double_revert_manual_edit_protection_and_re
 
         # 2. 混合批次：合法排除词 + 合法改 Query + 撞车 URL + 陈旧 revision + 试图屏蔽 locked 源
         pol_rev = r_get.json()["policy_revision_id"]
+        grant_trial_receipt(ws, "src-q1", "rev-q1", "vllm -广告")
+        grant_trial_receipt(ws, "src-q2", "rev-q2", "sglang -广告")  # 回执按源当前 revision；提交带错 revision 仍应在执行期报 conflict
         r_apply = client.post(
             "/api/v1/sleep/tuning/apply",
             json={

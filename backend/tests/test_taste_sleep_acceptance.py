@@ -496,7 +496,8 @@ def test_sleep_learns_shared_criterion_not_method_words(tmp_path: Path) -> None:
          "summary": "", "concepts": [], "kw_hits": [], "excl_hits": [], "metrics": [], "known_penalty": 0.0},
         shadow_lookup_c,
     )
-    assert shadow_scored["sleep_evidence"] == 0.0 and shadow_scored["shadow_sleep_rule_ids"]  # 未过留出验证仅影子观测
+    assert shadow_scored["sleep_evidence"] == 0.1 and shadow_scored["sleep_rule_ids"]  # 未过留出验证=观察期，按净证据给小额分
+    assert not shadow_scored["shadow_sleep_rule_ids"]
     _tag_preference(c, "https://arxiv.org/abs/2503.0003", _sleep_rule_id(c), nova_quote_shadow)
     _promote_sleep_rules(c)
     lookup_b, lookup_c = prepare_taste_lookup(b.taste.current()), prepare_taste_lookup(c.taste.current())
@@ -1104,7 +1105,8 @@ def test_sleep_promotion_traceable_and_support_removable(tmp_path: Path) -> None
                                            "signal_type": "deep_dive", "depth": 2, "title": "nova", "summary": "",
                                            "concepts": [], "kw_hits": [], "excl_hits": [], "metrics": [],
                                            "known_penalty": 0.0}, shadow_lookup)
-    assert shadow_res["sleep_evidence"] == 0.0 and shadow_res["shadow_sleep_rule_ids"]
+    assert shadow_res["sleep_evidence"] == 0.1 and shadow_res["sleep_rule_ids"]  # 观察期小额分
+    assert not shadow_res["shadow_sleep_rule_ids"]
     _promote_sleep_rules(env)
     lookup = prepare_taste_lookup(env.taste.current())
     live_tags = tuple({"rule_id": r["id"], "status": "match", "quote": nova_quote}
@@ -1492,8 +1494,8 @@ def test_subtask_alignment_prevents_broad_background_leapfrogging(tmp_path: Path
 
 
 def test_shadow_rule_replay_gate_promotes_on_positive_holdout_and_rejects_on_regression(tmp_path: Path) -> None:
-    """规则先影子排序：样本不足停在 pending（0 加分、有 shadow 记录）；留出集真正改善名次自动转正为 improved；
-    名次不变仅拉大分差判 no_gain 维持 shadow；留出集退步自动标 rejected 永不放权。"""
+    """规则先观察期排序：样本不足停在 pending（净证据小额分 0.1）；留出集真正改善名次自动转正为 improved；
+    名次不变仅拉大分差判 no_gain 归零维持观察；留出集退步自动标 rejected 永不放权。"""
     probe_q = f"{_COMPARISON_TMPL.format(33)} under load."
 
     def _probe(state: dict[str, Any]) -> dict[str, Any]:
@@ -1526,7 +1528,8 @@ def test_shadow_rule_replay_gate_promotes_on_positive_holdout_and_rejects_on_reg
         assert len(rules) == 1 and (rules[0].get("replay") or {}).get("status", "pending") == "pending"
         rule_id = rules[0]["id"]
         sh = _probe(env.taste.current())
-        assert sh["sleep_evidence"] == 0.0 and sh["shadow_sleep_rule_ids"]
+        assert sh["sleep_evidence"] == 0.1 and sh["sleep_rule_ids"]  # 观察期小额分
+        assert not sh["shadow_sleep_rule_ids"]
 
         src = env.sources.add(title="Holdout Lab", domain="交换芯片技术", url="https://holdout.example/rss", adapter="academic_arxiv")
         future_ts = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec="microseconds")

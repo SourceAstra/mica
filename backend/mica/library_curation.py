@@ -75,7 +75,7 @@ def apply(store: WorkspaceStore, plan: dict, batch: str) -> dict:
         live = {
             row["id"]: (row["revision_id"], row["source_hash"], row["text_hash"], row["domain"])
             for row in db.execute(
-                "SELECT i.id,i.revision_id,i.source_hash,i.domain,r.text_hash FROM items i JOIN item_revisions r ON r.revision_id=i.revision_id"
+                "SELECT i.id,i.revision_id,i.source_hash,i.primary_topic AS domain,r.text_hash FROM items i JOIN item_revisions r ON r.revision_id=i.revision_id"
             )
         }
         expected = {

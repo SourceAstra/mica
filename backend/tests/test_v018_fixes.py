@@ -1151,11 +1151,11 @@ class V018FixListTests(unittest.TestCase):
             run = connectors.import_dry_run(connector_id=conn["id"], domain="AI")
             os.chmod(f2, 0o000)
             try:
-                before_cnt = len(self.workspace.list_items(query="", domain="", offset=0)["items"])
+                before_cnt = len(self.workspace.list_items(query="", topic="", offset=0)["items"])
                 with self.assertRaises(WorkspaceError) as c_err:
                     connectors.approve_import(run["id"], inventory_hash=run["inventory_hash"])
                 self.assertEqual(c_err.exception.status, 422)
-                self.assertEqual(len(self.workspace.list_items(query="", domain="", offset=0)["items"]), before_cnt)
+                self.assertEqual(len(self.workspace.list_items(query="", topic="", offset=0)["items"]), before_cnt)
             finally:
                 os.chmod(f2, 0o644)
 

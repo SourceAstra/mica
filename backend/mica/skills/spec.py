@@ -10,6 +10,7 @@ from typing import Any
 from mica.core.primitives import WorkspaceError
 
 VALID_SKILL_SLOTS: tuple[str, ...] = ("reader", "studio", "ppt")
+VALID_PPT_ENGINES: tuple[str, ...] = ("notebooklm", "native")
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 MAX_SKILL_BYTES = 128 * 1024
 
@@ -28,11 +29,27 @@ class SkillSpec:
     output_format: str = "markdown"
     output_kind: str = ""
     presets: tuple[dict[str, Any], ...] = ()
+    engines: tuple[str, ...] = ()
     raw_markdown: str = ""
 
     @property
     def root_dir(self) -> Path:
         return self.path.parent
+
+    def resolve_asset(self, rel_path: str) -> Path:
+        """安全解析同目录下声明的资产文件（防路径穿越）。"""
+        clean = (rel_path or "").strip().lstrip("/")
+        if not clean or ".." in Path(clean).parts:
+            raise WorkspaceError("非法的技能资产路径", 400)
+        base = self.root_dir.resolve()
+        candidate = (base / clean).resolve()
+        try:
+            candidate.relative_to(base)
+        except ValueError as exc:
+            raise WorkspaceError("技能资产路径越界", 400) from exc
+        if not candidate.is_file():
+            raise WorkspaceError(f"未找到技能资产文件：{clean}", 404)
+        return candidate
 
     def read_reference(self, rel_path: str) -> str:
         """安全读取同目录 references/ 下的参考文档（防路径穿越）。"""
@@ -64,6 +81,10 @@ class SkillSpec:
             out["output_kind"] = self.output_kind
         if self.presets:
             out["presets"] = [dict(p) for p in self.presets]
+        if self.engines:
+            out["engines"] = list(self.engines)
+        if (self.root_dir / "assets" / "template.json").is_file():
+            out["has_template"] = True
         return out
 
 
@@ -296,6 +317,17 @@ def parse_skill_markdown(
     else:
         hints = ()
 
+    raw_engines = meta.get("engines")
+    if isinstance(raw_engines, list):
+        raw_eng_list = [str(e).strip().lower() for e in raw_engines]
+    elif isinstance(raw_engines, str) and raw_engines.strip():
+        raw_eng_list = [p.strip().lower() for p in raw_engines.split(",")]
+    else:
+        raw_eng_list = []
+    engines = tuple(dict.fromkeys(e for e in raw_eng_list if e in VALID_PPT_ENGINES))
+    if clean_slot == "ppt" and not engines:
+        engines = ("notebooklm",)
+
     return SkillSpec(
         slot=clean_slot,
         name=clean_name,
@@ -309,5 +341,6 @@ def parse_skill_markdown(
         output_format=output_format,
         output_kind=output_kind,
         presets=_coerce_presets(meta.get("presets")),
+        engines=engines,
         raw_markdown=normalized,
     )

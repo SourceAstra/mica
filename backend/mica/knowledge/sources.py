@@ -167,6 +167,7 @@ def _https_get(
     deadline_seconds: float | None = None,
     check_dns: bool = False,
     max_bytes: int | None = None,
+    too_large: Callable[[int], WorkspaceError] | None = None,
     allow_url: Callable[[str], bool] | None = None,
     auth_headers: dict[str, str] | None = None,
     auth_params: dict[str, str] | None = None,
@@ -176,6 +177,9 @@ def _https_get(
     options = _COLLECTION_OPTIONS.get() or {}
     timeout_seconds = options.get("http_timeout_seconds", int(runtime_config.get("collection", "http_timeout_seconds")))
     max_bytes = int(runtime_config.get("collection", "max_feed_bytes")) if max_bytes is None else max_bytes
+    if too_large is None:
+        def too_large(got: int) -> WorkspaceError:  # 通用抓取不套「系统设置」口径：上限可能由调用方写死
+            return WorkspaceError(f"响应体大小 {got / 1048576:.1f} MB 超过 {max_bytes / 1048576:g} MB 安全上限", 422)
     max_redirects = int(runtime_config.get("collection", "max_redirects"))
     deadline = time.monotonic() + deadline_seconds if deadline_seconds is not None else None
     if options.get("deadline") is not None:
@@ -267,16 +271,16 @@ def _https_get(
                             raise challenge_error
                         raise WorkspaceError(f"来源返回 HTTP {status}", 422)
                     length = resp.headers.get("content-length")
-                    if length is not None and (
-                        not length.isdecimal() or int(length) > max_bytes
-                    ):
-                        raise WorkspaceError("响应体大小超过安全上限", 422)
+                    if length is not None and not length.isdecimal():
+                        raise WorkspaceError("响应体大小声明无效，超过安全上限", 422)
+                    if length is not None and int(length) > max_bytes:
+                        raise too_large(int(length))
                     buf = bytearray()
                     for chunk in resp.iter_bytes(65536):
                         check_deadline()
                         buf.extend(chunk)
                         if len(buf) > max_bytes:
-                            raise WorkspaceError("响应体大小超过安全上限", 422)
+                            raise too_large(len(buf))
                     media_type = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                     if media_type in ("text/html", "application/xhtml+xml"):
                         head = re.search(rb"<head\b[^>]*>(.*?)</head\s*>", buf, re.I | re.S)
@@ -1235,6 +1239,7 @@ class SourceStore:
                 ("cover_kind", "TEXT NOT NULL DEFAULT ''"),
                 ("cover_meta", "TEXT NOT NULL DEFAULT ''"),
                 ("cover_checked_at", "TEXT"),
+                ("cover_version", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if name not in candidate_cols:
                     db.execute(f"ALTER TABLE feed_candidates ADD COLUMN {name} {definition}")
@@ -2399,6 +2404,70 @@ class SourceStore:
         return item
 
 
+MAX_EXTRA_KEYWORDS = 4  # 每个补充关键字各多一次联网检索，封顶控制单次深挖的检索次数
+
+
+def normalize_keywords(raw: Any) -> list[str]:
+    """补充关键字：去空白、大小写不敏感去重；超上限报错而不是悄悄截断。"""
+    out: list[str] = []
+    for item in raw if isinstance(raw, list) else []:
+        text = str(item).strip()
+        if text and text.casefold() not in {k.casefold() for k in out}:
+            out.append(text)
+    if len(out) > MAX_EXTRA_KEYWORDS:
+        raise WorkspaceError(f"补充关键字最多 {MAX_EXTRA_KEYWORDS} 个", 422)
+    return out
+
+
+def list_active_domain_branches(
+    db: Any,
+    *,
+    domain: str = "",
+    locked_only: bool = False,
+    has_baseline: bool = False,
+    order_by: str = "locked DESC, created_at ASC",
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """统一读取未归档活跃专题，兼容缺省列的旧测试表结构。"""
+    cols = {r[1] for r in db.execute("PRAGMA table_info(domain_branches)").fetchall()}
+    if not cols or (has_baseline and "baseline_page_id" not in cols):
+        return []
+    clauses: list[str] = []
+    params: list[Any] = []
+    if "archived_at" in cols:
+        clauses.append("archived_at IS NULL")
+    if domain:
+        clauses.append("domain=?")
+        params.append(domain)
+    if locked_only:
+        clauses.append("locked=1")
+    if has_baseline:
+        clauses.append("baseline_page_id IS NOT NULL")
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    limit_sql = " LIMIT ?" if limit is not None else ""
+    if limit is not None:
+        params.append(int(limit))
+    rows = db.execute(f"SELECT * FROM domain_branches{where} ORDER BY {order_by}{limit_sql}", params).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        keys = set(r.keys())
+        raw_kws = r["keywords"] if "keywords" in keys else "[]"
+        try:
+            kws = json.loads(raw_kws or "[]")
+        except ValueError:
+            kws = []
+        out.append({
+            "id": r["id"],
+            "domain": r["domain"],
+            "name": r["name"],
+            "locked": bool(r["locked"]),
+            "baseline_page_id": r["baseline_page_id"] if "baseline_page_id" in keys else None,
+            "keywords": kws if isinstance(kws, list) else [],
+            "created_at": r["created_at"],
+        })
+    return out
+
+
 class DomainBranchStore:
     """DomainMap 分支管理与基线页关联。"""
 
@@ -2416,34 +2485,53 @@ class DomainBranchStore:
                     baseline_page_id TEXT,
                     created_at TEXT NOT NULL,
                     keywords TEXT NOT NULL DEFAULT '[]',
+                    archived_at TEXT,
                     UNIQUE(domain, name)
                 )"""
             )
-            if "keywords" not in {row["name"] for row in db.execute("PRAGMA table_info(domain_branches)")}:
+            cols = {row["name"] for row in db.execute("PRAGMA table_info(domain_branches)")}
+            if "keywords" not in cols:
                 db.execute("ALTER TABLE domain_branches ADD COLUMN keywords TEXT NOT NULL DEFAULT '[]'")
+            if "archived_at" not in cols:
+                db.execute("ALTER TABLE domain_branches ADD COLUMN archived_at TEXT")
 
     @staticmethod
     def _branch(row: Any) -> dict[str, Any]:
-        return dict(row) | {"locked": bool(row["locked"]), "keywords": json.loads(row["keywords"] or "[]")}
+        keys = set(row.keys())
+        archived_at = row["archived_at"] if "archived_at" in keys else None
+        return dict(row) | {
+            "locked": bool(row["locked"]),
+            "keywords": json.loads((row["keywords"] if "keywords" in keys else "[]") or "[]"),
+            "archived_at": archived_at,
+            "archived": bool(archived_at),
+        }
 
-    def list(self, domain: str = "") -> list[dict[str, Any]]:
+    def list(self, domain: str = "", *, include_archived: bool = False) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if not include_archived:
+            clauses.append("archived_at IS NULL")
+        if domain:
+            clauses.append("domain=?")
+            params.append(domain)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        order = "archived_at IS NOT NULL, created_at, name" if domain else "archived_at IS NOT NULL, domain, created_at, name"
         with self.workspace.connection() as db:
-            rows = (
-                db.execute(
-                    "SELECT * FROM domain_branches WHERE domain=? ORDER BY created_at, name",
-                    (domain,),
-                ).fetchall()
-                if domain
-                else db.execute(
-                    "SELECT * FROM domain_branches ORDER BY domain, created_at, name"
-                ).fetchall()
-            )
+            rows = db.execute(f"SELECT * FROM domain_branches{where} ORDER BY {order}", params).fetchall()
         return [self._branch(r) for r in rows]
 
-    def create(self, *, domain: str, name: str, locked: bool = False) -> dict[str, Any]:
+    def create(
+        self,
+        *,
+        domain: str,
+        name: str,
+        locked: bool = False,
+        keywords: list[str] | None = None,
+    ) -> dict[str, Any]:
         domain, name = domain.strip(), name.strip()
         if not domain or not name or max(len(domain), len(name)) > 200:
             raise WorkspaceError("领域与分支名称须为1至200字符", 422)
+        clean_kws = normalize_keywords(keywords) if keywords is not None else None
         branch_id = _id()
         ts = _now()
         with self.workspace.connection(write=True) as db:
@@ -2452,19 +2540,33 @@ class DomainBranchStore:
                 (domain, name),
             ).fetchone()
             if existing:
+                sets: list[str] = []
+                params: list[Any] = []
+                if existing["archived_at"]:
+                    sets.append("archived_at=NULL")
+                    if locked:
+                        sets.append("locked=1")
+                if clean_kws and (existing["archived_at"] or not json.loads(existing["keywords"] or "[]")):
+                    sets.append("keywords=?")
+                    params.append(json.dumps(clean_kws, ensure_ascii=False))
+                if sets:
+                    db.execute(f"UPDATE domain_branches SET {', '.join(sets)} WHERE id=?", (*params, existing["id"]))
+                    existing = db.execute("SELECT * FROM domain_branches WHERE id=?", (existing["id"],)).fetchone()
                 return self._branch(existing)
             db.execute(
-                "INSERT INTO domain_branches VALUES (?,?,?,?,NULL,?,'[]')",
-                (branch_id, domain, name, int(bool(locked)), ts),
+                "INSERT INTO domain_branches (id, domain, name, locked, baseline_page_id, created_at, keywords, archived_at) VALUES (?,?,?,?,NULL,?,?,NULL)",
+                (branch_id, domain, name, int(bool(locked)), ts, json.dumps(clean_kws or [], ensure_ascii=False)),
             )
             row = db.execute("SELECT * FROM domain_branches WHERE id=?", (branch_id,)).fetchone()
         return self._branch(row)
 
-    def _update(self, branch_id: str, assignment: str, params: tuple[Any, ...]) -> dict[str, Any]:
+    def _update(self, branch_id: str, assignment: str, params: tuple[Any, ...], *, allow_archived: bool = False) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:
             row = db.execute("SELECT * FROM domain_branches WHERE id=?", (branch_id,)).fetchone()
             if row is None:
                 raise WorkspaceError("知识分支不存在", 404)
+            if not allow_archived and row["archived_at"]:
+                raise WorkspaceError("已归档专题请先恢复追踪后再修改", 409)
             db.execute(f"UPDATE domain_branches SET {assignment} WHERE id=?", (*params, branch_id))
             row = db.execute("SELECT * FROM domain_branches WHERE id=?", (branch_id,)).fetchone()
         return self._branch(row)
@@ -2478,12 +2580,21 @@ class DomainBranchStore:
     def attach_baseline(self, domain: str, name: str, page_id: str) -> dict[str, Any]:
         return self._update(self.create(domain=domain, name=name)["id"], "baseline_page_id=?", (page_id,))
 
-    def delete(self, branch_id: str) -> dict[str, Any]:
+    def archive(self, branch_id: str) -> dict[str, Any]:
         with self.workspace.connection(write=True) as db:
             row = db.execute("SELECT * FROM domain_branches WHERE id=?", (branch_id,)).fetchone()
             if row is None:
                 raise WorkspaceError("知识分支不存在", 404)
             if bool(row["locked"]):
-                raise WorkspaceError("锁定分支不可删除", 409)
-            db.execute("DELETE FROM domain_branches WHERE id=?", (branch_id,))
-        return {"deleted": True, "id": branch_id}
+                raise WorkspaceError("重点追踪专题需先取消钉选再归档", 409)
+            if not row["archived_at"]:
+                db.execute("UPDATE domain_branches SET archived_at=? WHERE id=?", (_now(), branch_id))
+                row = db.execute("SELECT * FROM domain_branches WHERE id=?", (branch_id,)).fetchone()
+        return self._branch(row)
+
+    def restore(self, branch_id: str) -> dict[str, Any]:
+        return self._update(branch_id, "archived_at=NULL", (), allow_archived=True)
+
+    def delete(self, branch_id: str) -> dict[str, Any]:
+        archived = self.archive(branch_id)
+        return {"deleted": True, "archived": True, "id": branch_id, "branch": archived}

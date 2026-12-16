@@ -149,7 +149,7 @@ export type Item = {
   revision_id: string;
   title: string;
   filename: string;
-  domain: string;
+  primary_topic: string;
   topics?: string[];
   media_type: string;
   origin?: "user_provided" | "feed_metadata" | "external_readonly" | "studio_derived";
@@ -247,7 +247,7 @@ export type KnowledgeEntry = {
   revision_id: string;
   base_revision_id?: string | null;
   title: string;
-  domain: string;
+  primary_topic: string;
   topics?: string[];
   branch?: string;
   version_tag?: string;
@@ -321,7 +321,7 @@ export type UserNote = {
   id: string;
   title: string;
   body: string;
-  domain: string;
+  topic: string;
   citations: {
     page_id?: string;
     source_item_id?: string;
@@ -783,7 +783,21 @@ export type DomainBranch = {
   created_at: string;
   keywords: string[];
   base_terms: string[];
+  archived?: boolean;
+  archived_at?: string | null;
 };
+
+export type QuestionMatch =
+  | (KnowledgeEntry & { source_type?: "knowledge_page" })
+  | {
+      id: string;
+      revision_id: string;
+      source_type: "item";
+      title: string;
+      primary_topic: string;
+      excerpt?: string;
+      status?: string;
+    };
 
 export type QuestionProbe = {
   id: string;
@@ -801,7 +815,7 @@ export type QuestionProbe = {
     | "insufficient"
     | "dismissed"
     | "closed";
-  matches: KnowledgeEntry[];
+  matches: QuestionMatch[];
   satisfied_by: string[];
   cooldown_until: string | null;
   suppressed_until: string | null;
@@ -863,6 +877,8 @@ export type StudioIdea = {
   saved: boolean;
   dismissed: boolean;
   research_state: string;
+  pool: "backup" | "temp";
+  expires_at: string | null;
   project_ref: string | null;
   updated_at: string;
 };
@@ -1402,7 +1418,7 @@ export type UnifiedVaultDoc = {
   source_item_id?: string | null;
   revision_id?: string | null;
   title: string;
-  domain: string;
+  primary_topic: string;
   topics?: string[];
   summary: string;
   status: string;
@@ -1431,7 +1447,7 @@ export type RelatedDoc = {
   target_type: "knowledge_page" | "item";
   source_item_id?: string | null;
   title: string;
-  domain: string;
+  primary_topic: string;
   topics?: string[];
   summary: string;
   trust_tier: "human_verified" | "ai_anchored" | "archived_vault";
@@ -1453,7 +1469,7 @@ export type ColumnSubtopicDoc = {
 
 export type ColumnSubtopic = {
   id: string;
-  domain: string;
+  topic: string;
   title: string;
   angle: string;
   angle_type?: string;
@@ -1469,7 +1485,7 @@ export type ColumnSubtopic = {
 };
 
 export type VaultTopicCluster = {
-  domain: string;
+  topic: string;
   is_archive?: boolean;
   count: number;
   anchored_count?: number;

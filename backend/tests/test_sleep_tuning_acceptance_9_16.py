@@ -15,6 +15,7 @@ from mica.knowledge.domain_policy import policy_for
 from mica.knowledge.intelligence import evaluate_l1_noise
 from mica.knowledge.settings import SettingsStore
 from mica.main import create_app
+from tests.test_sleep_tuning import grant_trial_receipt
 
 
 def _iso_days_ago(days: int) -> str:
@@ -216,6 +217,7 @@ def test_11_restart_preserves_batch_history_and_revert_capability(tmp_path: Path
                 (now, now),
             )
         pol_rev = app1.state.settings.get_domain_prompts()["revision_id"]
+        grant_trial_receipt(app1.state.workspace, "src-q11", "rev-q11", "all:vllm ANDNOT ti:survey")
         r_app = c1.post("/api/v1/sleep/tuning/apply", json={
             "policy_revision_id": pol_rev,
             "screening_updates": [{"domain": "AI Systems", "add_exclude": ["噪音宣讲"]}],
@@ -509,6 +511,7 @@ def test_15_narrow_mobile_selection_matches_payload_and_receipt(tmp_path: Path):
 
         pol_rev = app.state.settings.get_domain_prompts()["revision_id"]
         # 取消勾选 src-mute-15，只提交排除词 + 改词
+        grant_trial_receipt(ws, "src-edit-15", "rev-e15", "all:vllm ANDNOT ti:survey")
         r_apply = client.post("/api/v1/sleep/tuning/apply", json={
             "policy_revision_id": pol_rev,
             "screening_updates": [{"domain": "AI Systems", "add_exclude": ["促销软文"]}],
@@ -554,6 +557,7 @@ def test_16_disable_tuning_keeps_sleep_consolidation_and_confirmed_configs(tmp_p
 
         # 1. 先确认一批调优配置
         pol_rev = settings.get_domain_prompts()["revision_id"]
+        grant_trial_receipt(ws, "src-16", "rev-16", "all:vllm ANDNOT ti:survey")
         r_app = tuning.apply({
             "policy_revision_id": pol_rev,
             "screening_updates": [{"domain": "AI Systems", "add_exclude": ["已确认广告词"]}],

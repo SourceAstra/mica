@@ -16,6 +16,7 @@ from mica.knowledge.source_excerpt import (
 )
 from mica.knowledge.taste import _matching_sleep_rules
 from mica.main import create_app
+from tests.test_sleep_tuning import grant_trial_receipt
 
 
 def _boot_app(tmp_path: Path):
@@ -304,6 +305,7 @@ def test_bug5_normal_collection_does_not_block_query_revert_while_manual_edit_co
             )
 
         # 1) 睡梦调优改词
+        grant_trial_receipt(ws, "src-arxiv-rev", "rev-init-1", "all:cxl ANDNOT ti:survey")
         apply_res = tuning.apply({
             "source_actions": [{
                 "action": "edit_query",
@@ -343,6 +345,7 @@ def test_bug5_normal_collection_does_not_block_query_revert_while_manual_edit_co
         # 4) 再次改词后，人工修改 URL -> 撤回必须明确报冲突，不能覆盖人工配置
         with ws.connection() as db:
             cur_rev = db.execute("SELECT revision_id FROM feed_sources WHERE id='src-arxiv-rev'").fetchone()[0]
+        grant_trial_receipt(ws, "src-arxiv-rev", cur_rev, "all:cxl ANDNOT ti:workshop")
         apply_res2 = tuning.apply({
             "source_actions": [{
                 "action": "edit_query",
@@ -604,7 +607,7 @@ def test_bug14_restart_does_not_requeue_local_too_shallow_review(tmp_path: Path)
     from tests.test_v5_1_taste_sleep_loop import _activate_profile, _make_env, _seed_candidate
 
     env = _make_env(tmp_path)
-    _activate_profile(env)
+    _activate_profile(env, domains=["AI算力", "光互连", "系统架构"])  # 补评审计要求样本领域在活跃画像内
 
     # 显式关闭在线模型（走本地规则复盘）
     with env.workspace.connection(write=True) as db:
@@ -639,9 +642,19 @@ def test_bug14_restart_does_not_requeue_local_too_shallow_review(tmp_path: Path)
         url="https://blog.rust-lang.org/2026/10/20/diagnostics/",
         excerpt="Rust compiler improves borrow checker error spans for async closures.",
     )
+    # 补评审计（12-15 起）只回灌能成组的正评（同域 ≥2 篇），故须有两篇正评
+    c3 = _seed_candidate(
+        env,
+        source_id=src_id,
+        domain="系统架构",
+        title="Cargo Workspace Layout Field Notes",
+        url="https://blog.rust-lang.org/2026/10/18/cargo-workspace/",
+        excerpt="Field notes on cargo workspace layout improving incremental build cache reuse.",
+    )
 
     env.taste.rate_article("candidate", c1, verdict="too_shallow")
     env.taste.rate_article("candidate", c2, verdict="useful")
+    env.taste.rate_article("candidate", c3, verdict="useful")
 
     now = datetime.now(timezone.utc)
     day1 = (now - timedelta(days=1)).date().isoformat()
@@ -658,8 +671,8 @@ def test_bug14_restart_does_not_requeue_local_too_shallow_review(tmp_path: Path)
         r1 = json.loads(db.execute("SELECT result_json FROM sleep_review_runs WHERE day=?", (day1,)).fetchone()[0])
         pending_after_n1 = db.execute("SELECT COUNT(*) FROM sleep_review_items WHERE status='pending'").fetchone()[0]
     assert r1["requests"] == 0
-    assert r1["articles"] == 2
-    assert r1["review_schema"] == 2
+    assert r1["articles"] == 3
+    assert r1["review_schema"] == 4  # 12-15 起语义偏好协议 v4，schema 随之升版
     assert r1["use_model"] is False
     assert pending_after_n1 == 0
 
@@ -682,9 +695,16 @@ def test_bug14_restart_does_not_requeue_local_too_shallow_review(tmp_path: Path)
     assert r2["pending_after"] == 0
 
     # 对照：明确属于旧版本（无 review_schema 且无 use_model 标记）的零送模记录仍可被迁移补回
+    # （12-15 起补评守卫要求模型归纳开着——补回的样本是要送模的，关模用户不补，故此处显式开模）
     with env.workspace.connection(write=True) as db:
         legacy_res = {k: v for k, v in r1.items() if k not in ("review_schema", "use_model")}
         db.execute("UPDATE sleep_review_runs SET result_json=? WHERE day=?", (json.dumps(legacy_res), day1))
+        row = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
+        disc = json.loads(row[0]) if row else {}
+        disc.setdefault("sleep", {})
+        disc["sleep"]["enabled"] = True
+        disc["sleep"]["use_model"] = True
+        db.execute("UPDATE workspace_settings SET value=? WHERE key='discovery'", (json.dumps(disc),))
     bf = env.sleep_review.backfill_legacy_missed_reviews()
     assert bf["backfilled"] >= 1
 

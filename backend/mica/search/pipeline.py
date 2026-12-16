@@ -319,7 +319,7 @@ class RetrievalPipeline:
                     source_type=str(meta.get("source_type") or "item"),
                     source_id=str(meta.get("source_id") or ""),
                     title=str(meta.get("title") or ""),
-                    domain=str(meta.get("domain") or meta.get("primary_domain") or ""),
+                    domain=str(meta.get("domain") or meta.get("primary_topic") or meta.get("primary_domain") or ""),
                     trust_tier=str(meta.get("trust_tier") or "archived_vault"),
                     visibility=str(meta.get("visibility") or "local_only"),
                     section_path=str(meta.get("section_path") or ""),
@@ -537,7 +537,7 @@ class IndexCoordinator:
 
     def _load_item_doc(self, db: sqlite3.Connection, item_id: str) -> IndexDocument | None:
         row = db.execute(
-            """SELECT i.id, i.revision_id, i.domain, COALESCE(c.disposition, 'keep') AS disposition,
+            """SELECT i.id, i.revision_id, i.primary_topic, COALESCE(c.disposition, 'keep') AS disposition,
                       i.trust_tier, i.updated_at, r.metadata, r.text_hash
                FROM items i
                JOIN item_revisions r ON r.revision_id = i.revision_id
@@ -566,7 +566,7 @@ class IndexCoordinator:
             ).fetchall()
             if str(r["topic"] or "").strip()
         ]
-        primary_domain = str(row["domain"] or "").strip()
+        primary_domain = str(row["primary_topic"] or "").strip()
         if primary_domain and primary_domain not in topics:
             topics.insert(0, primary_domain)
         summary = _extract_summary_from_meta(meta)
@@ -722,7 +722,7 @@ class IndexCoordinator:
                 text = ""
         raw_topics = meta.get("topics") or []
         domains = [str(t).strip() for t in raw_topics if str(t or "").strip()]
-        dom = str(meta.get("domain") or "").strip()
+        dom = str(meta.get("primary_topic") or "").strip()
         if dom and dom not in domains:
             domains.insert(0, dom)
         source_item_id = str(meta.get("source_item_id") or "").strip()

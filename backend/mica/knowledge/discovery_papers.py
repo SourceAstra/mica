@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from . import runlog
 from .sources import _https_get, public_url
-from .workspace import MAX_SOURCE_BYTES, WorkspaceError, WorkspaceStore
+from .workspace import WorkspaceError, WorkspaceStore, max_source_bytes, source_too_large
 
 _ARXIV_HOSTS = ("arxiv.org", "www.arxiv.org", "export.arxiv.org")
 _ARXIV_PATH = re.compile(
@@ -80,7 +80,8 @@ def download_arxiv_pdf_bytes(url: str, title: str = "") -> tuple[bytes, str]:
             "application/pdf",
             deadline_seconds=30,
             check_dns=True,
-            max_bytes=MAX_SOURCE_BYTES,
+            max_bytes=max_source_bytes(),
+            too_large=source_too_large,
             allow_url=same_paper_pdf if arxiv else None,
         )
         if not data.startswith(b"%PDF-") or not data[-1024:].rstrip().endswith(b"%%EOF"):
@@ -175,7 +176,7 @@ class DiscoveryPapers:
             data=self.workspace.read_object(row["source_hash"]),
         )
 
-    def keep(self, paper: DownloadedPaper, text: str, *, topics: list[str] | None = None,
+    def keep(self, paper: DownloadedPaper, text: str, *, topics: list[str] | None = None, domain_hint: str = "",
              extraction: dict[str, Any] | None = None,
              on_imported: Callable[[sqlite3.Connection, dict[str, Any]], None] | None = None) -> dict[str, Any]:
         def link_item(db: sqlite3.Connection, item: dict[str, Any]) -> None:
@@ -196,7 +197,7 @@ class DiscoveryPapers:
             item = self.workspace.import_item(
                 filename=paper.filename,
                 title=paper.title,
-                domain=paper.domain,
+                domain=(domain_hint or "").strip() or paper.domain,
                 media_type="application/pdf",
                 data=paper.data,
                 text=text, extraction=extraction,

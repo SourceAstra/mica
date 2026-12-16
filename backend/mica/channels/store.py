@@ -590,7 +590,7 @@ class ChannelStore:
             hit = None
             if orig_hash:
                 rows_h = db.execute(
-                    "SELECT id, updated_at FROM items WHERE source_hash=? AND domain='未分类' ORDER BY updated_at DESC",
+                    "SELECT id, updated_at FROM items WHERE source_hash=? AND primary_topic='未分类' ORDER BY updated_at DESC",
                     (orig_hash,),
                 ).fetchall()
                 hit = next(
@@ -600,7 +600,7 @@ class ChannelStore:
             elif url_str:
                 rows_u = db.execute(
                     """SELECT i.id, i.updated_at FROM items i JOIN item_revisions ir ON ir.revision_id=i.revision_id
-                       WHERE i.domain='未分类'
+                       WHERE i.primary_topic='未分类'
                          AND json_extract(ir.metadata,'$.visibility')='local_only'
                          AND json_extract(ir.metadata,'$.origin_url')=?
                        ORDER BY i.updated_at DESC""",

@@ -283,7 +283,7 @@ export function IntelligenceCard({
               key={entry.paper.candidate_id}
               paper={entry.paper}
               title={entry.title}
-              suggestedTopic={entry.domain}
+              suggestedDomain={entry.domain}
               onSaved={onPaperKept}
               disabled={busy || fbBusy}
             />

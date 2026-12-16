@@ -15,7 +15,7 @@ from mica.knowledge import web_capture
 from mica.knowledge.discovery_papers import arxiv_id, has_pdf_attachment
 from mica.knowledge.reading_sources import ReadingSources
 from mica.knowledge.sources import _https_get, public_url
-from mica.knowledge.workspace import MAX_SOURCE_BYTES, WorkspaceError, WorkspaceStore, _id, _now
+from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _now, max_source_bytes, source_too_large
 
 LOGGER = logging.getLogger(__name__)
 
@@ -148,7 +148,7 @@ def ingest_mobile_url(
         try:
             aid = arxiv_id(norm_url)
             pdf_url = f"https://arxiv.org/pdf/{aid}.pdf" if aid else norm_url
-            data, final_url = _https_get(pdf_url, "application/pdf, application/octet-stream", max_bytes=MAX_SOURCE_BYTES, check_dns=True)
+            data, final_url = _https_get(pdf_url, "application/pdf, application/octet-stream", max_bytes=max_source_bytes(), too_large=source_too_large, check_dns=True)
             if not data or not data[:5].startswith(b"%PDF"):
                 raise WorkspaceError("返回内容不是有效 PDF 文件", 422)
             original_hash = app_state.workspace.write_object(data)
@@ -200,8 +200,10 @@ def ingest_mobile_file(
     ext = Path(clean_name).suffix.lower()
     if ext not in MEDIA_TYPES:
         raise WorkspaceError(f"暂仅支持 PDF / DOCX / MD / TXT / HTML 等文档格式（收到：{clean_name}）", 415)
-    if not data or len(data) > MAX_SOURCE_BYTES:
-        raise WorkspaceError("文件为空或超过 20 MiB 限制", 422)
+    if not data:
+        raise WorkspaceError("文件为空", 422)
+    if len(data) > max_source_bytes():
+        raise source_too_large(len(data), 422)
 
     original_hash = app_state.workspace.write_object(data)
     try:

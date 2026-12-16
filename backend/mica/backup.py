@@ -130,7 +130,7 @@ def _check_database(path: Path, digests: set[str] | Path) -> None:
                 raise BackupError("SQLite 完整性校验失败")
             if db.execute("PRAGMA foreign_key_check").fetchone():
                 raise BackupError("SQLite 引用完整性校验失败")
-            if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+            if db.execute("PRAGMA user_version").fetchone()[0] != 2:
                 raise BackupError("工作区数据库版本不受支持")
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if not {"items", "item_revisions", "outputs", "output_revisions"} <= tables:

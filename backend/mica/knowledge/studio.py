@@ -8,10 +8,11 @@ import hashlib
 import html
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from sqlite3 import Connection
 from typing import Any, Callable
 
+from mica.config import runtime_config
 from mica.knowledge import material_catalog as catalog
 from mica.knowledge import runlog
 from mica.knowledge.domain_policy import policy_for
@@ -24,6 +25,11 @@ from mica.platform_compat import file_lock
 from mica.skills.spec import validate_skill_name
 
 RULE_VERSION = "mica.studio-audit/v0.3"
+# 生成类选题（高分信号 / 增量 / 历史合成）统一落临时区
+_GENERATED_IDEA_INSERT = """INSERT INTO studio_ideas(
+    id,topic_key,title,angle,domain,origin,reason,score,score_breakdown,
+    readiness_json,knowledge_refs,gaps_json,created_at,updated_at,pool,expires_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
 DEFAULT_CREATOR_PROFILE = {
     "enabled": False,
     "identity": "专业研发 / 研究者",
@@ -39,6 +45,10 @@ DEFAULT_CREATOR_PROFILE = {
         "excluded_topics": [],
     },
 }
+
+
+def _idea_tombstoned(db, topic_key: str) -> bool:
+    return db.execute("SELECT 1 FROM studio_idea_tombstones WHERE topic_key=?", (topic_key,)).fetchone() is not None
 
 
 class StudioStore:
@@ -128,9 +138,17 @@ class StudioStore:
                     question_id TEXT,
                     project_ref TEXT,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    pool TEXT NOT NULL DEFAULT 'backup',
+                    expires_at TEXT
                 )"""
             )
+            # 存量选题全部归备选区（升级不清任何数据）
+            idea_cols = {r[1] for r in db.execute("PRAGMA table_info(studio_ideas)")}
+            if "pool" not in idea_cols:
+                db.execute("ALTER TABLE studio_ideas ADD COLUMN pool TEXT NOT NULL DEFAULT 'backup'")
+            if "expires_at" not in idea_cols:
+                db.execute("ALTER TABLE studio_ideas ADD COLUMN expires_at TEXT")
             db.execute(
                 """CREATE TABLE IF NOT EXISTS studio_idea_appearances (
                     id TEXT PRIMARY KEY,
@@ -138,6 +156,13 @@ class StudioStore:
                     idea_id TEXT NOT NULL REFERENCES studio_ideas(id),
                     local_date TEXT NOT NULL,
                     rank INTEGER NOT NULL
+                )"""
+            )
+            # 删除选题的墓碑：同 topic_key 的信号/专栏再刷新不重建
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS studio_idea_tombstones (
+                    topic_key TEXT PRIMARY KEY,
+                    deleted_at TEXT NOT NULL
                 )"""
             )
             db.execute(
@@ -194,6 +219,46 @@ class StudioStore:
                     attempt_id TEXT NOT NULL,
                     receipt_json TEXT)"""
             )
+        self._migrate_studio_audits_drop_unique()
+
+    def _migrate_studio_audits_drop_unique(self) -> None:
+        """兼容存量库：移除早期 studio_audits 遗留的 UNIQUE(output_id, revision_id, baseline_hash) 约束。"""
+        with self.workspace.connection(write=False) as db:
+            row = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='studio_audits'"
+            ).fetchone()
+            if row is None or "unique" not in (row[0] or "").lower():
+                return
+            # 必须在无活跃事务时关闭外键检查，否则被 studio_releases 引用时无法 DROP 旧表
+            db.execute("PRAGMA foreign_keys=OFF")
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    """CREATE TABLE studio_audits_new (
+                        id TEXT PRIMARY KEY, output_id TEXT NOT NULL REFERENCES outputs(id),
+                        revision_id TEXT NOT NULL REFERENCES output_revisions(revision_id),
+                        baseline_hash TEXT NOT NULL, object_hash TEXT NOT NULL)"""
+                )
+                db.execute(
+                    "INSERT INTO studio_audits_new(id, output_id, revision_id, baseline_hash, object_hash) "
+                    "SELECT id, output_id, revision_id, baseline_hash, object_hash FROM studio_audits"
+                )
+                db.execute("DROP TABLE studio_audits")
+                db.execute("ALTER TABLE studio_audits_new RENAME TO studio_audits")
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_studio_audits_lookup "
+                    "ON studio_audits(output_id, revision_id, baseline_hash)"
+                )
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+            finally:
+                db.execute("PRAGMA foreign_keys=ON")
+            fk_issues = db.execute("PRAGMA foreign_key_check(studio_releases)").fetchall()
+            if fk_issues:
+                raise WorkspaceError("迁移 studio_audits 后检测到外键完整性异常", 500)
+            runlog.log("STUDIO", "MIGRATE", "drop_audit_unique_ok")
 
     def _snapshot(
         self, db: Any, output_id: str, revision_id: str | None = None
@@ -639,7 +704,9 @@ class StudioStore:
         if mode == "ai" and self.settings is not None:
             pool = self.settings.get_model_pool()
             enabled = {
-                m["uid"]: m for m in pool["models"] if m.get("enabled") and m.get("api_key_configured")
+                m["uid"]: m
+                for m in pool["models"]
+                if m.get("enabled") and (m.get("api_key_configured") or m.get("protocol") == "ollama")
             }
             if enabled:
                 pct = {k: round(100 * weights[k] / w_sum) for k in ("accuracy", "rigor", "depth", "clarity")}
@@ -735,6 +802,12 @@ class StudioStore:
                         }
                         audit_scope = "ai_isolated"
                         used_model = str(reply.get("model_uid") or "")
+                except WorkspaceError as exc:
+                    # P01 隐私拦截（403）必须透传给前端触发单次确认弹窗，绝不能降级落库
+                    if exc.status == 403:
+                        raise
+                    ai_result = None
+                    ai_error = f"{type(exc).__name__}: {exc}"[:300]
                 except Exception as exc:
                     ai_result = None
                     ai_error = f"{type(exc).__name__}: {exc}"[:300]
@@ -880,7 +953,7 @@ class StudioStore:
                 ).fetchone()
                 if not existing:
                     db.execute(
-                        "INSERT OR IGNORE INTO studio_audits VALUES (?,?,?,?,?)",
+                        "INSERT INTO studio_audits VALUES (?,?,?,?,?)",
                         (manual_audit["id"], output_id, revision_id, baseline, audit_hash),
                     )
                     db.execute(
@@ -1215,6 +1288,11 @@ class StudioStore:
             )
         return self.get_creator_profile()
 
+    @staticmethod
+    def _temp_expiry() -> str:
+        days = int(runtime_config.get("studio", "temp_idea_retention_days"))
+        return (datetime.now(timezone.utc) + timedelta(days=days)).isoformat(timespec="microseconds")
+
     def get_today_ideas(self, local_date: str | None = None) -> dict[str, Any]:
         """纯只读，绝不触发生成；与 Today 首页共享同一数据源。"""
         day = local_date or datetime.now().strftime("%Y-%m-%d")
@@ -1272,6 +1350,8 @@ class StudioStore:
             "project_ref": row["project_ref"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
+            "pool": row["pool"],
+            "expires_at": row["expires_at"],
         }
 
     def generate_idea_batch(
@@ -1344,6 +1424,8 @@ class StudioStore:
                 if any(ex in sig["title"].lower() for ex in excluded):
                     continue
                 topic_key = hashlib.sha256(f"sig|{sig['cluster_key']}".encode()).hexdigest()[:20]
+                if _idea_tombstoned(db, topic_key):
+                    continue
                 existing_idea = db.execute(
                     "SELECT * FROM studio_ideas WHERE topic_key=? LIMIT 1", (topic_key,)
                 ).fetchone()
@@ -1368,7 +1450,7 @@ class StudioStore:
                     )
                 else:
                     db.execute(
-                        "INSERT INTO studio_ideas VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,0,'not_started',NULL,NULL,?,?)",
+                        _GENERATED_IDEA_INSERT,
                         (
                             idea_id,
                             topic_key,
@@ -1384,6 +1466,8 @@ class StudioStore:
                             _json(["未收入智库 L2，开写时将自动锚定证据"] if not sig["kept_item_id"] else []),
                             ts,
                             ts,
+                            "temp",
+                            self._temp_expiry(),
                         ),
                     )
                 rank += 1
@@ -1402,6 +1486,8 @@ class StudioStore:
                 topic_key = hashlib.sha256(
                     f"{meta['domain']}|{meta['id']}".encode()
                 ).hexdigest()[:20]
+                if _idea_tombstoned(db, topic_key):
+                    continue
                 existing_idea = db.execute(
                     "SELECT * FROM studio_ideas WHERE topic_key=? LIMIT 1", (topic_key,)
                 ).fetchone()
@@ -1441,7 +1527,7 @@ class StudioStore:
                 else:
                     idea_id = _id()
                     db.execute(
-                        "INSERT INTO studio_ideas VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,0,'not_started',NULL,NULL,?,?)",
+                        _GENERATED_IDEA_INSERT,
                         (
                             idea_id,
                             topic_key,
@@ -1457,6 +1543,8 @@ class StudioStore:
                             _json([idea_words[4]] if meta["status"] != "active" else []),
                             ts,
                             ts,
+                            "temp",
+                            self._temp_expiry(),
                         ),
                     )
                 rank += 1
@@ -1561,7 +1649,7 @@ class StudioStore:
             enabled = {
                 m["uid"]: m
                 for m in pool.get("models", [])
-                if m.get("enabled") and m.get("api_key_configured")
+                if m.get("enabled") and (m.get("api_key_configured") or m.get("protocol") == "ollama")
             }
             if enabled:
                 doc_lines = "\n".join(
@@ -1662,6 +1750,8 @@ class StudioStore:
                 topic_key = hashlib.sha256(
                     f"colai|{domain}|{item['title']}".encode()
                 ).hexdigest()[:20]
+                if _idea_tombstoned(db, topic_key):
+                    continue
                 existing = db.execute(
                     "SELECT * FROM studio_ideas WHERE topic_key=? LIMIT 1",
                     (topic_key,),
@@ -1695,7 +1785,7 @@ class StudioStore:
                 else:
                     idea_id = _id()
                     db.execute(
-                        "INSERT INTO studio_ideas VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,0,'not_started',NULL,NULL,?,?)",
+                        _GENERATED_IDEA_INSERT,
                         (
                             idea_id,
                             topic_key,
@@ -1711,6 +1801,8 @@ class StudioStore:
                             _json([]),
                             ts,
                             ts,
+                            "temp",
+                            self._temp_expiry(),
                         ),
                     )
                 row = db.execute(
@@ -1728,8 +1820,12 @@ class StudioStore:
         saved_only: bool = False,
         include_dismissed: bool = False,
         offset: int = 0,
+        pool: str = "",
     ) -> dict[str, Any]:
         clauses, args = [], []
+        if pool in ("temp", "backup"):
+            clauses.append("pool=?")
+            args.append(pool)
         if domain:
             clauses.append("domain=?")
             args.append(domain)
@@ -1747,7 +1843,7 @@ class StudioStore:
         return {"ideas": [self._idea_view(r) for r in rows], "total": total}
 
     def create_idea(
-        self, *, title: str, angle: str, domain: str
+        self, *, title: str, angle: str, domain: str, refs: list[dict[str, Any]] | None = None
     ) -> dict[str, Any]:
         title, angle, domain = title.strip(), angle.strip(), domain.strip()
         if not title or not domain:
@@ -1757,7 +1853,10 @@ class StudioStore:
         topic_key = hashlib.sha256(f"user|{domain}|{title}".encode()).hexdigest()[:20]
         with self.workspace.connection(write=True) as db:
             db.execute(
-                "INSERT INTO studio_ideas VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,0,'not_started',NULL,NULL,?,?)",
+                """INSERT INTO studio_ideas(
+                       id,topic_key,title,angle,domain,origin,reason,score,score_breakdown,
+                       readiness_json,knowledge_refs,gaps_json,saved,created_at,updated_at,pool)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)""",
                 (
                     idea_id,
                     topic_key,
@@ -1769,10 +1868,11 @@ class StudioStore:
                     80.0,
                     _json({"relevance": 0.25, "audience_value": 0.15}),
                     _json({"status": "unknown", "covered": None, "required": None}),
-                    _json([]),
-                    _json(["待关联已核验知识页与原文摘录"]),
+                    _json(refs or []),
+                    _json([] if refs else ["待关联已核验知识页与原文摘录"]),
                     ts,
                     ts,
+                    "backup",
                 ),
             )
             row = db.execute("SELECT * FROM studio_ideas WHERE id=?", (idea_id,)).fetchone()
@@ -1785,7 +1885,10 @@ class StudioStore:
         saved: bool | None = None,
         dismissed: bool | None = None,
         angle: str | None = None,
+        pool: str | None = None,
     ) -> dict[str, Any]:
+        if pool is not None and pool not in ("temp", "backup"):
+            raise WorkspaceError("pool 只能是 temp 或 backup", 422)
         with self.workspace.connection(write=True) as db:
             row = db.execute("SELECT * FROM studio_ideas WHERE id=?", (idea_id,)).fetchone()
             if row is None:
@@ -1793,12 +1896,41 @@ class StudioStore:
             new_saved = int(bool(saved)) if saved is not None else row["saved"]
             new_dismissed = int(bool(dismissed)) if dismissed is not None else row["dismissed"]
             new_angle = angle.strip()[:1000] if angle is not None else row["angle"]
+            new_pool = pool if pool is not None else row["pool"]
+            # 只有切到临时区才重置保留期；精选/删除/改角度不动过期时间
+            new_expires = self._temp_expiry() if pool == "temp" else None if pool == "backup" else row["expires_at"]
             db.execute(
-                "UPDATE studio_ideas SET saved=?, dismissed=?, angle=?, updated_at=? WHERE id=?",
-                (new_saved, new_dismissed, new_angle, _now(), idea_id),
+                "UPDATE studio_ideas SET saved=?, dismissed=?, angle=?, pool=?, expires_at=?, updated_at=? WHERE id=?",
+                (new_saved, new_dismissed, new_angle, new_pool, new_expires, _now(), idea_id),
             )
             row = db.execute("SELECT * FROM studio_ideas WHERE id=?", (idea_id,)).fetchone()
         return self._idea_view(row)
+
+    def delete_idea(self, idea_id: str) -> dict[str, Any]:
+        with self.workspace.connection(write=True) as db:
+            row = db.execute("SELECT * FROM studio_ideas WHERE id=?", (idea_id,)).fetchone()
+            if row is None:
+                raise WorkspaceError("选题不存在", 404)
+            if row["topic_key"]:
+                db.execute(
+                    "INSERT OR IGNORE INTO studio_idea_tombstones(topic_key, deleted_at) VALUES(?,?)",
+                    (row["topic_key"], _now()),
+                )
+            db.execute("DELETE FROM studio_idea_appearances WHERE idea_id=?", (idea_id,))
+            db.execute("DELETE FROM studio_ideas WHERE id=?", (idea_id,))
+            return self._idea_view(row)
+
+    def dismiss_subtopic(self, domain: str, title: str) -> dict[str, Any]:
+        domain, title = domain.strip(), title.strip()
+        if not domain or not title:
+            raise WorkspaceError("领域与子选题标题不能为空", 422)
+        key = f"subtopic|{domain}|{title}"
+        with self.workspace.connection(write=True) as db:
+            db.execute(
+                "INSERT OR IGNORE INTO studio_idea_tombstones(topic_key, deleted_at) VALUES(?,?)",
+                (key, _now()),
+            )
+        return {"dismissed": True, "topic_key": key}
 
     def promote_idea(
         self,
@@ -1836,26 +1968,6 @@ class StudioStore:
                 (created["output"]["id"], _now(), idea_id),
             )
         return created
-
-    def research_idea(self, idea_id: str, *, question_store: Any) -> dict[str, Any]:
-        with self.workspace.connection() as db:
-            row = db.execute("SELECT * FROM studio_ideas WHERE id=?", (idea_id,)).fetchone()
-            if row is None:
-                raise WorkspaceError("选题不存在", 404)
-        probe = question_store.suggest(
-            text=f"补证选题：{row['title']}",
-            public_query=row["title"][:120],
-            domain=row["domain"],
-            origin="studio_gap",
-            signal_ref=idea_id,
-        )
-        with self.workspace.connection(write=True) as db:
-            db.execute(
-                "UPDATE studio_ideas SET research_state='queued', question_id=?, updated_at=? WHERE id=?",
-                (probe["id"], _now(), idea_id),
-            )
-            row = db.execute("SELECT * FROM studio_ideas WHERE id=?", (idea_id,)).fetchone()
-        return {"idea": self._idea_view(row), "probe": probe}
 
     # ---- P04 双锚点活文档 + 无 Delta 证据撤回反查 ----
 

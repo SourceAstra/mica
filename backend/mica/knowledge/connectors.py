@@ -387,7 +387,7 @@ class ConnectorStore:
 
     def export_bundle(self, *, domain: str = "", target_dir: str = "") -> dict[str, Any]:
         """单向独立导出到新建版本目录，绝不覆盖任何已有文件。"""
-        entries = self.knowledge.list_entries(domain=domain, query="", offset=0)["entries"]
+        entries = self.knowledge.list_entries(topic=domain, query="", offset=0)["entries"]
         stamp = _now().replace(":", "-").replace(".", "-")
         if target_dir.strip():
             base = self._safe_dir(target_dir)
@@ -411,7 +411,7 @@ class ConnectorStore:
                     "revision_id": entry["revision_id"],
                     "file": fname,
                     "title": entry["title"],
-                    "domain": entry["domain"],
+                    "domain": entry.get("primary_topic") or "未分类",
                 }
             )
         manifest = {

@@ -46,11 +46,12 @@ from mica.knowledge.source_recommendations import parse_json_block, recommend_so
 from mica.knowledge.workspace import (
     KINDS,
     MAX_OUTPUT_BYTES,
-    MAX_SOURCE_BYTES,
     MAX_TEXT_BYTES,
     WorkspaceStore,
     WorkspaceError,
     _id, _now,
+    max_source_bytes,
+    source_too_large,
 )
 
 from mica.ingest.doc_extract import (
@@ -99,10 +100,27 @@ async def _object_body(request: Request, limit: int = MAX_JSON_BYTES) -> dict[st
 def _optional_topics(body: dict[str, Any]) -> list[str] | None:
     if "topics" not in body:
         return None
-    topics = body["topics"]
-    if not isinstance(topics, list) or any(not isinstance(topic, str) for topic in topics):
+    return _clean_topics_value(body["topics"])
+
+
+def _clean_topics_value(value: object) -> list[str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list) or any(not isinstance(topic, str) for topic in value):
         raise WorkspaceError("topics 应为字符串数组", 422)
-    return WorkspaceStore.clean_topics([_field({"topic": topic}, "topic") for topic in topics])
+    return WorkspaceStore.clean_topics([_field({"topic": topic}, "topic") for topic in value])
+
+
+def _form_topics(form: FormData) -> list[str] | None:
+    raw = form.get("topics")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if not isinstance(raw, str):
+        raise WorkspaceError("topics 应为 JSON 字符串数组", 422)
+    try:
+        return _clean_topics_value(json.loads(raw))
+    except ValueError as exc:
+        raise WorkspaceError("topics 应为 JSON 字符串数组", 422) from exc
 
 
 from mica.knowledge.workspace_service import _field
@@ -123,7 +141,7 @@ async def _upload_form(request: Request) -> FormData:
 
     async def stream() -> AsyncIterator[bytes]:
         try:
-            async for chunk in _chunks(request, MAX_SOURCE_BYTES + 64 * 1024):
+            async for chunk in _chunks(request, max_source_bytes() + 64 * 1024):
                 yield chunk
         except ClientDisconnect as exc:
             raise MultiPartException("上传已中断") from exc
@@ -361,7 +379,7 @@ async def search_library(request: Request) -> JSONResponse:
     result = await run_in_threadpool(
         _store(request).list_items,
         query=_field(body, "query"),
-        domain=_field(body, "domain"),
+        topic=_field(body, "topic"),
         offset=_offset(body.get("offset", 0)),
         scope=request.query_params.get("scope", _field(body, "scope") or "active"),
     )
@@ -387,14 +405,15 @@ async def localize_library_item(request: Request) -> JSONResponse:
 
 
 async def _import_document(
-    request: Request, filename: str, title: str, domain: str, source: bytes, suffix: str, *, origin_url: str = "",
+    request: Request, filename: str, title: str, domain: str, source: bytes, suffix: str, *,
+    origin_url: str = "", topics: list[str] | None = None,
 ) -> dict:
     await _validate_import_domain(request, domain)
     text, extraction = await _source_document(source, suffix)
     origin = dict(origin="external_readonly", origin_url=origin_url, visibility="public_source") if origin_url else {}
     return await run_in_threadpool(
         _store(request).import_item, filename=filename, title=title, domain=domain, media_type=MEDIA_TYPES[suffix],
-        data=source, text=text, extraction=extraction, reject_withdrawn=True, **origin,
+        data=source, text=text, extraction=extraction, reject_withdrawn=True, topics=topics, **origin,
     )
 
 
@@ -409,17 +428,18 @@ async def import_library(request: Request) -> JSONResponse:
             suffix = Path(filename).suffix.lower()
             if suffix not in MEDIA_TYPES:
                 raise WorkspaceError("仅支持网页、Markdown、TXT、RST、AsciiDoc、PDF 和 Word .docx", 415)
-            source = await upload.read(MAX_SOURCE_BYTES + 1)
-            if len(source) > MAX_SOURCE_BYTES:
-                raise WorkspaceError("单份资料最多 20 MiB", 413)
+            source = await upload.read(max_source_bytes() + 1)
+            if len(source) > max_source_bytes():
+                raise source_too_large(len(source))
             if not source:
                 raise WorkspaceError("资料文件为空", 422)
             title = _field(form, "title").strip() or Path(filename).stem
             domain = _field(form, "domain").strip() or "未分类"
+            topics = _form_topics(form)
         finally:
             await form.close()
 
-        item = await _import_document(request, filename, title, domain, source, suffix)
+        item = await _import_document(request, filename, title, domain, source, suffix, topics=topics)
     return JSONResponse({"item": item})
 
 
@@ -431,7 +451,8 @@ async def import_library_url(request: Request) -> JSONResponse:
             _https_get,
             url,
             "text/html, application/xhtml+xml, text/markdown, text/plain, application/pdf, application/vnd.openxmlformats-officedocument.wordprocessingml.document, application/octet-stream",
-            max_bytes=MAX_SOURCE_BYTES,
+            max_bytes=max_source_bytes(),
+            too_large=source_too_large,
             check_dns=True,
             with_media_type=True,
         )
@@ -458,7 +479,10 @@ async def import_library_url(request: Request) -> JSONResponse:
                 title = source_text(match.group(1).decode("utf-8", errors="replace"), 500)
         title = title or Path(filename).stem
         domain = _field(body, "domain").strip() or "未分类"
-        item = await _import_document(request, filename, title, domain, source, suffix, origin_url=canonical)
+        item = await _import_document(
+            request, filename, title, domain, source, suffix,
+            origin_url=canonical, topics=_optional_topics(body),
+        )
     return JSONResponse({"item": item})
 
 
@@ -487,6 +511,7 @@ async def update_library_item_topics(request: Request) -> JSONResponse:
         _store(request).update_item_topics,
         request.path_params["item_id"],
         topics=[str(t) for t in raw_topics],
+        domain=str(body.get("domain") or ""),
     )
     return JSONResponse({"item": item})
 
@@ -547,7 +572,7 @@ async def notes_collection(request: Request) -> JSONResponse:
         result = await run_in_threadpool(
             _store(request).list_notes,
             query=request.query_params.get("query", ""),
-            domain=request.query_params.get("domain", ""),
+            topic=request.query_params.get("topic", ""),
             bookmarked_only=request.query_params.get("bookmarked_only") == "1",
             offset=_offset(offset),
         )
@@ -567,7 +592,7 @@ async def notes_collection(request: Request) -> JSONResponse:
         _store(request).create_note,
         title=_field(body, "title"),
         body=_field(body, "body"),
-        domain=_field(body, "domain"),
+        topic=_field(body, "topic"),
         citations=raw_citations,
         bookmarked=body.get("bookmarked") is True,
     )
@@ -616,7 +641,7 @@ async def note_item(request: Request) -> JSONResponse:
         note_id,
         title=body.get("title") if isinstance(body.get("title"), str) else None,
         body=body.get("body") if isinstance(body.get("body"), str) else None,
-        domain=body.get("domain") if isinstance(body.get("domain"), str) else None,
+        topic=body.get("topic") if isinstance(body.get("topic"), str) else None,
         bookmarked=body.get("bookmarked") if isinstance(body.get("bookmarked"), bool) else None,
     )
     return JSONResponse({"note": note})

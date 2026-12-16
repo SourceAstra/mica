@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -13,7 +12,7 @@ from starlette.testclient import TestClient
 
 from mica.knowledge import sources as sources_mod
 from mica.knowledge.intelligence import L1_EXCLUDE_HIT_PREFIX
-from mica.knowledge.sleep_tuning import SleepTuningService
+from mica.knowledge.sleep_tuning import DRAFT_SETTINGS_KEY, SleepTuningService
 from mica.knowledge.domain_policy import policy_for
 from mica.main import create_app
 
@@ -395,7 +394,9 @@ def test_21_three_consecutive_rounds_do_not_starve_direction_b_and_reflect_new_f
 
 
 def test_22_stale_slow_refresh_cannot_overwrite_newer_draft(tmp_path: Path):
-    """用例 22｜旧结果不能覆盖新草案：旧任务开始后用户改评并刷新出新草案，旧任务晚返回时必须丢弃，不得覆盖或复活失效建议。"""
+    """用例 22（单线程改造）｜旧任务在跑时依据变化、模型晚返回：晚到结果必须整批丢弃（stale_discarded），
+    不得覆盖新草案或复活失效建议。原版靠双线程强并发两个 refresh 构造；12-15 起 refresh 有 20 分钟租约
+    互斥（并发直接 409），改为在快照接缝处注入「依据变化」，新草案先发布、旧模型结果后落。"""
     app = _boot(tmp_path)
     t1 = _iso_days_ago(2)
     t2 = _iso_days_ago(1)
@@ -419,48 +420,59 @@ def test_22_stale_slow_refresh_cannot_overwrite_newer_draft(tmp_path: Path):
                 db.execute("INSERT INTO feed_candidates (id, source_id, title, url, published_at, seen_at, excerpt, excerpt_kind, material_revision) VALUES (?, 'src-22', ?, ?, ?, ?, '', 'feed', 1)", (cid, f"OldNoiseTerm Article #{i}", f"https://ex.com/22/{i}", t1, t1))
                 db.execute("INSERT INTO discovery_screenings (candidate_id, decision, reason, model_uid, screened_at, material_revision) VALUES (?, 'filtered', '噪声', 'm', ?, 1)", (cid, t1))
                 db.execute("INSERT INTO feedback_records (id, target_type, target_id, verdict, reason, actor, rule_id, at, evidence_json, updated_at, revoked_at, article_key, visibility) VALUES (?, 'candidate', ?, 'irrelevant', '没兴趣', 'user', NULL, ?, '{}', ?, NULL, ?, 'public_source')", (f"fb22-{i}", cid, t1, t1, cid))
-
-        entered_old = threading.Event()
-        release_old = threading.Event()
-
-        def slow_old_llm(*, system: str, messages: list[dict[str, str]], **kw: Any) -> dict[str, Any]:
-            if "query_rewrites" not in system:
-                entered_old.set()
-                release_old.wait(timeout=5)
-                return {"reply": json.dumps({"add_exclude": [{"domain": "AI Systems", "term": "OldNoiseTerm", "reason": "旧草案建议", "evidence_ids": ["fb22-0", "fb22-1"]}]}, ensure_ascii=False)}
-            return {"reply": '{"query_rewrites": []}'}
-
-        with ws.connection(write=True) as db:
             db.execute(
                 "INSERT OR REPLACE INTO workspace_settings (key, value, revision_id, updated_at) VALUES ('discovery', ?, 'rev-disc', '2026-12-09T00:00:00+00:00')",
                 (json.dumps({"sleep": {"use_model": True, "tuning_enabled": True}}),),
             )
-        settings.invoke_bounded_review = slow_old_llm  # type: ignore[method-assign]
-        old_holder: dict[str, Any] = {}
 
-        def _run_old():
-            old_holder["res"] = tuning.refresh(use_model=True, force=True)
+        def old_llm(*, system: str, messages: list[dict[str, str]], **kw: Any) -> dict[str, Any]:
+            if "query_rewrites" not in system:
+                return {"reply": json.dumps({"add_exclude": [{"domain": "AI Systems", "term": "OldNoiseTerm", "reason": "旧草案建议", "evidence_ids": ["fb22-0", "fb22-1"]}]}, ensure_ascii=False)}
+            return {"reply": '{"query_rewrites": []}'}
 
-        th = threading.Thread(target=_run_old)
-        th.start()
-        assert entered_old.wait(timeout=5), "旧调优任务未进入模型执行阶段"
+        settings.invoke_bounded_review = old_llm  # type: ignore[method-assign]
 
-        # 用户改评为高价值，并刷新得到新草案
+        # 1) 用户先把 fb22-0 改评为高价值（含 OldNoiseTerm 的标题从此带正向命中，本地规则不再提它），
+        #    随后本地刷新发布新草案
         with ws.connection(write=True) as db:
             db.execute("UPDATE feedback_records SET verdict='high_value', updated_at=? WHERE id='fb22-0'", (t2,))
         newer = tuning.refresh(use_model=False, force=True)
         assert newer["status"] == "refreshed"
-        newer_fp = newer["plan"]["evidence_fingerprint"]
         ai_newer = next(d for d in newer["plan"]["screening"]["domains"] if d["domain"] == "AI Systems")
         assert all(x["term"].casefold() != "oldnoiseterm" for x in ai_newer["add_exclude"])
+        with ws.connection() as db:
+            newer_draft = db.execute("SELECT value FROM workspace_settings WHERE key=?", (DRAFT_SETTINGS_KEY,)).fetchone()[0]
 
-        # 放行旧任务，验证旧任务返回时被丢弃且绝不覆盖新草案
-        release_old.set()
-        th.join(timeout=5)
-        assert old_holder["res"]["status"] == "stale_discarded"
+        # 2) 旧任务（模型模式）：取完草案依据快照、模型已返回后，在发布前指纹复验的快照接缝处注入第二次改评
+        llm_calls = {"n": 0}
 
+        def counting_llm(*, system: str, messages: list[dict[str, str]], **kw: Any) -> dict[str, Any]:
+            llm_calls["n"] += 1
+            return old_llm(system=system, messages=messages, **kw)
+
+        settings.invoke_bounded_review = counting_llm  # type: ignore[method-assign]
+        original_snapshot = tuning._collect_snapshot
+        snap_calls = {"n": 0}
+
+        def mutating_snapshot(db: Any, *, window_days: int) -> dict[str, Any]:
+            snap_calls["n"] += 1
+            if snap_calls["n"] == 2:  # 第 1 次=取草案依据，第 2 次=发布前指纹复验；先改数再收集，指纹才会变化
+                db.execute("UPDATE feedback_records SET verdict='high_value', updated_at=? WHERE id='fb22-1'", (t2,))
+            return original_snapshot(db, window_days=window_days)
+
+        tuning._collect_snapshot = mutating_snapshot  # type: ignore[method-assign]
+        try:
+            stale = tuning.refresh(use_model=True, force=True)
+        finally:
+            tuning._collect_snapshot = original_snapshot  # type: ignore[method-assign]
+
+        # 3) 旧任务晚返回：整批丢弃，新草案字节原样保留、OldNoiseTerm 未复活
+        assert llm_calls["n"] >= 1, "模型模式未执行，场景失真"
+        assert stale["status"] == "stale_discarded"
+        with ws.connection() as db:
+            draft_now = db.execute("SELECT value FROM workspace_settings WHERE key=?", (DRAFT_SETTINGS_KEY,)).fetchone()[0]
+        assert draft_now == newer_draft
         final_plan = tuning.get_plan()
-        assert final_plan["evidence_fingerprint"] == newer_fp
         ai_final = next(d for d in final_plan["screening"]["domains"] if d["domain"] == "AI Systems")
         assert all(x["term"].casefold() != "oldnoiseterm" for x in ai_final["add_exclude"])
 

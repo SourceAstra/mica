@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import type { FormEvent } from "react";
-import { ArrowUpRight, BookmarkPlus, HelpCircle, Layers, Pin, PinOff, Radar, Tag, Trash2, X } from "lucide-react";
+import { ArrowUpRight, ChevronDown, ChevronRight, HelpCircle, Layers, Plus, Radar, RotateCcw } from "lucide-react";
 import { api, message } from "./api";
 import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
 import type { AiOperation } from "./aiOperation";
 import { AiStopButton } from "./AiStopButton";
+import { BranchCreateModal } from "./BranchCreateModal";
+import { DEEP_INTEL_IMPACT } from "./deepIntel";
 import { DigKeywordsModal } from "./DigKeywordsModal";
 import { KeepTopicsModal } from "./TopicTagsModal";
 import { TechnicalReadingAction } from "./TechnicalReading";
-import type { DeepIntelFinding, DomainBranch, Item, QuestionProbe } from "./types";
+import type { DeepIntelFinding, DomainBranch, QuestionProbe } from "./types";
 import { Card, Empty, StatusPill } from "./ui";
 
 type FocusReview = {
@@ -17,20 +18,12 @@ type FocusReview = {
   probe_stats: { active: number; satisfied: number; insufficient: number };
 };
 
-// 影响徽章四档：v5-badge 色调 + 文案
-const IMPACT: Record<DeepIntelFinding["impact"], [tone: string, label: string]> = {
-  new_evidence: ["mica", "新证据"],
-  gap_fill: ["info", "填补缺口"],
-  data_update: ["neutral", "数据更新"],
-  counter_evidence: ["warn", "反例/纠偏"],
-};
-
 export function DiscoveryFocus({
-  tab, domains, items, refreshKey, onChanged,
+  tab, domains, initialBranchId, refreshKey, onChanged,
 }: {
   tab: "domains" | "probes";
   domains: string[];
-  items: Item[];
+  initialBranchId?: string;
   refreshKey: number;
   onChanged: () => void;
 }) {
@@ -45,18 +38,10 @@ export function DiscoveryFocus({
   const [focusReview, setFocusReview] = useState<FocusReview | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [busy, setBusy] = useState("");
-  const [showBaseline, setShowBaseline] = useState(false);
-
-  // 分支与基线表单
-  const [branchDomain, setBranchDomain] = useState(domains[0] || "");
-  const [branchName, setBranchName] = useState("");
-  const [baseItemId, setBaseItemId] = useState("");
-  const [baseCond, setBaseCond] = useState("");
-  const [baseHasVer, setBaseHasVer] = useState(false);
-  const [baseVerTag, setBaseVerTag] = useState("");
-  const [newerItemId, setNewerItemId] = useState("");
-  const [newerVerTag, setNewerVerTag] = useState("");
+  const [showCreateBranch, setShowCreateBranch] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
+  const [checkingQuestionId, setCheckingQuestionId] = useState("");
+  const [promotePreset, setPromotePreset] = useState<{ domain?: string; name?: string; keywords?: string[] } | null>(null);
 
   const [focusDomain, setFocusDomain] = useState(domains[0] || "");
 
@@ -68,13 +53,12 @@ export function DiscoveryFocus({
     setError("");
     const requests = tab === "domains"
       ? [
-          api<{ branches: DomainBranch[] }>("/domains/branches", { signal }).then((r) => setBranches(r.branches)),
+          api<{ branches: DomainBranch[] }>("/domains/branches?include_archived=1", { signal }).then((r) => setBranches(r.branches)),
           api<{ findings: DeepIntelFinding[] }>("/deep-intel?target_type=branch", { signal }).then((r) => setDeepFindings(r.findings)),
         ]
       : [
           api<{ questions: QuestionProbe[] }>("/questions", { signal }).then((r) => setQuestions(r.questions)),
           api<{ review: FocusReview | null }>("/focus-reviews/latest", { signal }).then((r) => setFocusReview(r.review)),
-          api<{ findings: DeepIntelFinding[] }>("/deep-intel?target_type=question", { signal }).then((r) => setDeepFindings(r.findings)),
         ];
     void Promise.all(requests).catch((e) => {
       if (!signal?.aborted) setError(message(e));
@@ -82,8 +66,8 @@ export function DiscoveryFocus({
   };
 
   useEffect(() => {
-    setSelectedTarget(""); // 证据按 tab 各自加载，跨 tab 的选中不带过去
-  }, [tab]);
+    setSelectedTarget(tab === "domains" && initialBranchId ? initialBranchId : ""); // 证据按 tab 各自加载，或按路由定位目标专题
+  }, [tab, initialBranchId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -91,62 +75,19 @@ export function DiscoveryFocus({
     return () => controller.abort();
   }, [tab, refreshKey]);
 
-  const keepFinding = async (finding: DeepIntelFinding, topics: string[]) => {
+  const keepFinding = async (finding: DeepIntelFinding, topics: string[], domain: string) => {
     const res = await api<{ kept_item_id?: string; item?: { id: string } }>(
       `/deep-intel/${encodeURIComponent(finding.id)}/keep`,
-      { method: "POST", body: JSON.stringify({ topics }) },
+      { method: "POST", body: JSON.stringify({ topics, domain }) },
     );
     const itemId = res.kept_item_id || res.item?.id || "";
     setKeepTarget(null);
-    setNotice(`已暂存「${finding.title}」${itemId ? "，可点击「阅读正文」在伴读工作台精读。" : "。"}`);
+    setNotice(`已存入智库「${finding.title}」${itemId ? "，可点击「阅读正文」在伴读工作台精读。" : "。"}`);
     loadAll();
     onChanged();
   };
 
-  const createBaseline = async (e: FormEvent) => {
-    e.preventDefault();
-    const first = items.find((i) => i.id === baseItemId);
-    if (!first) {
-      setError("请选择已核对摘录的基线资料");
-      return;
-    }
-    const newer = newerItemId ? items.find((i) => i.id === newerItemId) : null;
-    setBusy("baseline");
-    setError("");
-    try {
-      const res = await api<{ versioned_diff_created: boolean }>("/knowledge/baseline", {
-        method: "POST",
-        body: JSON.stringify({
-          domain: branchDomain || domains[0] || first.domain,
-          branch: branchName,
-          item_id: first.id,
-          item_revision_id: first.revision_id,
-          conditions: baseCond || "基线期现状整理",
-          request_id: crypto.randomUUID(),
-          has_explicit_version: baseHasVer,
-          version_tag: baseVerTag,
-          newer_item_id: newer?.id || "",
-          newer_item_revision_id: newer?.revision_id || "",
-          newer_version_tag: newerVerTag,
-        }),
-      });
-      setNotice(
-        res.versioned_diff_created
-          ? "已建立领域现状基线并生成带版本 90 天变化 Diff。"
-          : "已建立领域现状基线（未伪造无版本号历史 Diff）。",
-      );
-      setBranchName("");
-      setShowBaseline(false);
-      onChanged();
-      loadAll();
-    } catch (err) {
-      setError(message(err));
-    } finally {
-      setBusy("");
-    }
-  };
-
-  const runHunt = async (targetType: "branch" | "question", targetId: string, scope?: "featured") => {
+  const runHunt = async (targetId: string, scope?: "featured") => {
     setHuntingTarget(scope === "featured" ? "featured" : targetId);
     setSelectedTarget(scope === "featured" ? "" : targetId); // 深挖结果落在右栏当前专题
     setError("");
@@ -161,7 +102,7 @@ export function DiscoveryFocus({
           body: JSON.stringify(
             scope === "featured"
               ? { scope: "featured" }
-              : { target_type: targetType, target_id: targetId },
+              : { target_type: "branch", target_id: targetId },
           ),
           // 一次深挖要串行跑多条检索再等模型精筛，120s 会先于后台超时
           timeoutMs: 300000,
@@ -191,18 +132,19 @@ export function DiscoveryFocus({
 
   // 证据面板两 tab 共用：右栏只出选中专题的证据，没有就明说无证据，不回落到其它专题
   const findings = deepFindings.filter((f) => f.status !== "dismissed");
-  // 钉住的重点专题置顶；稳定排序保持组内原序
-  const sortedBranches = [...branches].sort((a, b) => Number(b.locked) - Number(a.locked));
+  // 活跃与已归档由 archived 派生，避免平行列表状态；钉住的活跃专题置顶
+  const activeBranches = branches.filter((b) => !b.archived).sort((a, b) => Number(b.locked) - Number(a.locked));
+  const archivedBranches = branches.filter((b) => Boolean(b.archived));
   const huntingTitle = huntingTarget === "featured"
     ? "重点专题"
-    : branches.find((b) => b.id === huntingTarget)?.name ?? questions.find((q) => q.id === huntingTarget)?.text;
+    : activeBranches.find((b) => b.id === huntingTarget)?.name;
   const findingGroups = new Map<string, DeepIntelFinding[]>();
   for (const f of findings) findingGroups.set(f.target_id, [...(findingGroups.get(f.target_id) ?? []), f]);
-  // 未选专题时默认落第一个专题（钉住优先），右栏不空屏
-  const effectiveTarget = selectedTarget || (tab === "domains" ? sortedBranches[0]?.id ?? "" : "");
+  // 未选专题时默认落第一个活跃专题（钉住优先）；选中已归档专题时支持右栏回看历史证据
+  const effectiveTarget = selectedTarget || (tab === "domains" ? activeBranches[0]?.id ?? "" : "");
   const selectedGroup = findingGroups.get(effectiveTarget);
   const shownGroups = selectedGroup ? [selectedGroup] : [];
-  const selectedId = selectedGroup?.[0].target_id;
+  const selectedId = selectedGroup?.[0].target_id ?? (selectedTarget || effectiveTarget);
   // 左侧专题行：点选切换右栏证据，有证据的标出条数
   const topicPick = (id: string) => ({
     type: "button" as const,
@@ -241,7 +183,7 @@ export function DiscoveryFocus({
             const slash = f.source.indexOf(" / ");
             const publisher = host && slash >= 0 ? f.source.slice(slash + 3) : f.source;
             const meta = [publisher, f.published_at && `发布 ${f.published_at.slice(0, 10)}`].filter(Boolean).join(" · ");
-            const [tone, label] = IMPACT[f.impact];
+            const [tone, label] = DEEP_INTEL_IMPACT[f.impact];
             return (
               <article key={f.id} className={f.status === "kept" ? "discovery-evidence is-kept" : "discovery-evidence"}>
                 <div className="discovery-evidence-meta">
@@ -253,6 +195,9 @@ export function DiscoveryFocus({
                     </a>
                   )}
                   {meta && <span>{meta}</span>}
+                  {f.status === "kept" && (
+                    <span className="v5-badge ok" style={{ marginLeft: "auto" }}>✅ 已入智库</span>
+                  )}
                 </div>
                 <a className="discovery-evidence-title" href={f.url} target="_blank" rel="noreferrer">
                   {f.title}
@@ -262,33 +207,34 @@ export function DiscoveryFocus({
                 <p className="discovery-evidence-value">
                   关联价值：{f.why_relevant} {f.suggested_action ? `· 建议：${f.suggested_action}` : ""}
                 </p>
-                <div className="discovery-evidence-actions">
-                  {f.status === "kept" ? (
-                    <>
-                      <StatusPill tone="ok">已存资料</StatusPill>
-                      {f.kept_item_id && (
-                        <TechnicalReadingAction targetType="item" targetId={f.kept_item_id} label="阅读正文" className="workspace-btn" />
-                      )}
-                    </>
-                  ) : (
-                    <>
-                      <button type="button" className="workspace-primary" onClick={() => setKeepTarget(f)}>
-                        <BookmarkPlus size={14} /> 暂存资料
-                      </button>
-                      <button
-                        type="button"
-                        className="workspace-icon"
-                        title="忽略"
-                        onClick={async () => {
-                          await api(`/deep-intel/${encodeURIComponent(f.id)}/dismiss`, { method: "POST", body: JSON.stringify({}) });
-                          loadAll();
-                        }}
-                      >
-                        <X size={14} />
-                      </button>
-                    </>
-                  )}
-                </div>
+                {(f.status !== "kept" || f.kept_item_id) && (
+                  <div className="discovery-evidence-actions">
+                    {f.status === "kept" ? (
+                      <TechnicalReadingAction targetType="item" targetId={f.kept_item_id!} label="阅读正文" className="workspace-btn" />
+                    ) : (
+                      <div className="v5-fb-group" role="group" aria-label="深挖证据操作">
+                        <button type="button" className="v5-fb-seg v5-ev-keep" onClick={() => setKeepTarget(f)}>
+                          <span className="ev-icon" aria-hidden="true">📥</span><span>存入智库</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="v5-fb-seg v5-ev-dismiss"
+                          title="忽略此证据"
+                          onClick={async () => {
+                            try {
+                              await api(`/deep-intel/${encodeURIComponent(f.id)}/dismiss`, { method: "POST", body: JSON.stringify({}) });
+                              loadAll();
+                            } catch (err) {
+                              setError(message(err));
+                            }
+                          }}
+                        >
+                          <span className="ev-icon" aria-hidden="true">🙈</span><span>忽略</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </article>
             );
           })}
@@ -299,7 +245,18 @@ export function DiscoveryFocus({
     </Card>
   );
 
-  const reviewedItems = items.filter((i) => i.status === "excerpt_reviewed");
+  const deepHuntGuide = (
+    <div style={{ fontSize: 12.5, color: "var(--v5-muted)", display: "flex", flexDirection: "column", gap: 4 }}>
+      <p style={{ margin: 0 }}>
+        <b>专题深挖</b>面向长期关注的细分赛道设立专属主动情报雷达（区别于被动接收的「信号流」与单次攻关的「问题追踪」）。
+      </p>
+      <ul style={{ margin: 0, paddingLeft: 18 }}>
+        <li><b>主动补盲，只留真增量</b>：跨公开检索与学术引擎（arXiv / PubMed）追索一手证据，对照智库基线去重，仅沉淀新证据、关键指标刷新、缺口补证与反例纠偏。</li>
+        <li><b>驱动日常精筛加权</b>：活跃专题（尤其「重点追踪」）自动同步至认知画像与受保护词，提升每日信号流相关高价值内容的优先级。</li>
+        <li><b>反哺创作，随时退场</b>：证据可一键暂存伴读并服务工坊成稿；阶段性关注结束后可归档退场，停用算力与加权且保留全部历史证据。</li>
+      </ul>
+    </div>
+  );
 
   return (
     <>
@@ -307,122 +264,38 @@ export function DiscoveryFocus({
       {notice && <p className="workspace-banner" role="status">{notice}</p>}
       {tab === "domains" && (
         <div className="discovery-access-grid">
-          <Card title="领域分支与专题深挖" icon={Layers} className="discovery-source-list" action={
+          <Card title="专题深挖" icon={Layers} className="discovery-source-list" action={
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <AiStopButton
                 className="workspace-primary"
                 busy={huntingTarget === "featured"}
                 busyLabel="深挖中…"
                 onStop={() => stopAiOperation(huntOp.current)}
-                onClick={() => void runHunt("branch", "", "featured")}
+                onClick={() => void runHunt("", "featured")}
                 disabled={Boolean(huntingTarget)}
                 icon={<Radar size={15} aria-hidden="true" />}
               >
                 重点专题深挖
               </AiStopButton>
-              <button type="button" className="workspace-btn" aria-expanded={showBaseline} onClick={() => setShowBaseline((value) => !value)}>
-                {showBaseline ? "收起表单" : "建立基线"}
+              <button type="button" className="workspace-btn" onClick={() => setShowCreateBranch(true)}>
+                <Plus size={14} aria-hidden="true" /> 新建专题
               </button>
             </div>
           }>
-            {showBaseline && (
-              <form className="workspace-form discovery-source-form" onSubmit={createBaseline}>
-                <div className="workspace-two">
-                  <label>
-                    领域
-                    <select
-                      value={branchDomain || domains[0] || ""}
-                      onChange={(e) => setBranchDomain(e.target.value)}
-                    >
-                      {domains.map((d) => (
-                        <option key={d}>{d}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <label>
-                    知识分支名称
-                    <input
-                      required
-                      value={branchName}
-                      onChange={(e) => setBranchName(e.target.value)}
-                      placeholder="例如：MMU 与共享缓存"
-                    />
-                  </label>
-                </div>
-                <label>
-                  基线现状资料（须已核对摘录）
-                  <select
-                    required
-                    value={baseItemId}
-                    onChange={(e) => setBaseItemId(e.target.value)}
-                  >
-                    <option value="">选择已核对摘录的资料</option>
-                    {reviewedItems.map((i) => (
-                      <option key={i.id} value={i.id}>
-                        {i.title}（{i.domain}）
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  适用条件说明
-                  <input
-                    value={baseCond}
-                    onChange={(e) => setBaseCond(e.target.value)}
-                    placeholder="说明适用版本、拓扑或范围"
-                  />
-                </label>
-                <label className="workspace-inlinecheck">
-                  <input
-                    type="checkbox"
-                    checked={baseHasVer}
-                    onChange={(e) => setBaseHasVer(e.target.checked)}
-                  />
-                  此权威源具备显式版本号/发布时序（允许构建 90 天内真实变化 Diff；普通网页勿勾选）
-                </label>
-                {baseHasVer && (
-                  <div className="workspace-two">
-                    <label>
-                      旧版标签
-                      <input
-                        value={baseVerTag}
-                        onChange={(e) => setBaseVerTag(e.target.value)}
-                        placeholder="v1.0"
-                      />
-                    </label>
-                    <label>
-                      90 天内新版资料（可选）
-                      <select
-                        value={newerItemId}
-                        onChange={(e) => setNewerItemId(e.target.value)}
-                      >
-                        <option value="">不叠加新版</option>
-                        {reviewedItems.map((i) => (
-                          <option key={i.id} value={i.id}>
-                            {i.title}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
-                )}
-                {baseHasVer && newerItemId && (
-                  <label>
-                    新版标签
-                    <input
-                      value={newerVerTag}
-                      onChange={(e) => setNewerVerTag(e.target.value)}
-                      placeholder="v1.1"
-                    />
-                  </label>
-                )}
-                <button className="workspace-primary" disabled={busy === "baseline"}>
-                  构建分支现状基线
-                </button>
-              </form>
+            {activeBranches.length > 0 ? (
+              <details style={{ marginBottom: 10, padding: "6px 10px", borderRadius: 8, background: "var(--v5-surface-subtle, rgba(0,0,0,0.03))" }}>
+                <summary style={{ cursor: "pointer", fontSize: 12.5, color: "var(--v5-muted)" }}>
+                  什么是专题深挖？主动追索一手增量、驱动精筛加权、反哺工坊创作
+                </summary>
+                <div style={{ marginTop: 6 }}>{deepHuntGuide}</div>
+              </details>
+            ) : (
+              <div style={{ marginBottom: 10, padding: "8px 10px", borderRadius: 8, background: "var(--v5-surface-subtle, rgba(0,0,0,0.03))" }}>
+                {deepHuntGuide}
+              </div>
             )}
-            {branches.length ? (
-              sortedBranches.map((b) => (
+            {activeBranches.length ? (
+              activeBranches.map((b) => (
                 <div key={b.id} className="workspace-row">
                   <button {...topicPick(b.id)}>
                     <b>
@@ -430,8 +303,8 @@ export function DiscoveryFocus({
                       {topicCount(b.id)}
                     </b>
                     <small>
-                      {b.baseline_page_id ? "已生成现状基线页" : "尚未建立基线"} ·{" "}
-                      {b.locked ? "重点追踪" : "常规分支"}
+                      {b.locked ? "重点追踪" : "常规追踪"} ·{" "}
+                      {b.keywords.length > 0 ? `${b.keywords.length} 个深挖词` : "默认词深挖"}
                     </small>
                   </button>
                   <AiStopButton
@@ -439,48 +312,112 @@ export function DiscoveryFocus({
                     busy={huntingTarget === b.id}
                     busyLabel="深挖中…"
                     onStop={() => stopAiOperation(huntOp.current)}
-                    onClick={() => void runHunt("branch", b.id)}
+                    onClick={() => void runHunt(b.id)}
                     disabled={Boolean(huntingTarget)}
-                    icon={<Radar size={14} aria-hidden="true" />}
+                    icon={<span aria-hidden="true">🔭</span>}
                   >
                     定向深挖
                   </AiStopButton>
-                  <button
-                    type="button"
-                    className="workspace-icon"
-                    title={b.keywords.length ? `深挖关键字：${b.keywords.join("、")}` : "深挖关键字"}
-                    aria-label="深挖关键字"
-                    onClick={() => setKeywordTarget(b)}
-                  >
-                    <Tag size={15} />
-                  </button>
-                  <button
-                    className={b.locked ? "workspace-icon is-pinned" : "workspace-icon is-pin-idle"}
-                    onClick={async () => {
-                      await api(`/domains/branches/${b.id}/lock`, {
-                        method: "POST",
-                        body: JSON.stringify({ locked: !b.locked }),
-                      });
-                      loadAll();
-                    }}
-                  >
-                    {b.locked ? <Pin size={15} fill="currentColor" /> : <PinOff size={15} />}
-                  </button>
-                  {!b.locked && (
+                  <div className="v5-branch-tools" role="group" aria-label="专题管理操作">
                     <button
-                      className="workspace-icon"
+                      type="button"
+                      className={`v5-branch-tool${b.keywords.length ? " is-active" : ""}`}
+                      title={b.keywords.length ? `深挖关键字：${b.keywords.join("、")}` : "深挖关键字"}
+                      aria-label="深挖关键字"
+                      onClick={() => setKeywordTarget(b)}
+                    >
+                      <span className="bt-ic" aria-hidden="true">🏷️</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`v5-branch-tool${b.locked ? " is-pinned" : ""}`}
+                      aria-pressed={b.locked}
+                      aria-label={b.locked ? "取消重点追踪" : "设为重点追踪"}
+                      title={b.locked ? "取消重点追踪" : "设为重点追踪"}
                       onClick={async () => {
-                        await api(`/domains/branches/${b.id}`, { method: "DELETE" });
-                        loadAll();
+                        try {
+                          await api(`/domains/branches/${b.id}/lock`, {
+                            method: "POST",
+                            body: JSON.stringify({ locked: !b.locked }),
+                          });
+                          loadAll();
+                          onChanged();
+                        } catch (err) {
+                          setError(message(err));
+                        }
                       }}
                     >
-                      <Trash2 size={15} />
+                      <span className="bt-ic" aria-hidden="true">📌</span>
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      className="v5-branch-tool"
+                      disabled={b.locked}
+                      title={b.locked ? "重点追踪专题请先取消钉选再归档" : "归档退场（停用深挖与加权，保留历史证据）"}
+                      aria-label={b.locked ? "重点追踪专题不可直接归档" : "归档退场"}
+                      onClick={async () => {
+                        try {
+                          await api(`/domains/branches/${b.id}/archive`, { method: "POST", body: JSON.stringify({}) });
+                          setNotice(`已归档专题「${b.name}」，历史深挖证据已保留，可在下方已归档列表随时恢复。`);
+                          loadAll();
+                          onChanged();
+                        } catch (err) {
+                          setError(message(err));
+                        }
+                      }}
+                    >
+                      <span className="bt-ic" aria-hidden="true">{b.locked ? "🔒" : "📦"}</span>
+                    </button>
+                  </div>
                 </div>
               ))
             ) : (
-              <Empty>尚无领域分支，可用已核对的资料建立基线。</Empty>
+              <Empty>尚无领域专题，可点击右上角「新建专题」，或从创作工坊加入专题深挖。</Empty>
+            )}
+            {archivedBranches.length > 0 && (
+              <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--v5-border, #e5e7eb)" }}>
+                <button
+                  type="button"
+                  className="workspace-btn"
+                  aria-expanded={showArchived}
+                  onClick={() => setShowArchived((v) => !v)}
+                >
+                  {showArchived ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  已归档专题（{archivedBranches.length}）
+                </button>
+                {showArchived && (
+                  <div style={{ marginTop: 8, opacity: 0.8 }}>
+                    {archivedBranches.map((b) => (
+                      <div key={b.id} className="workspace-row">
+                        <button {...topicPick(b.id)}>
+                          <b>
+                            {b.domain} / {b.name}
+                            {topicCount(b.id)}
+                          </b>
+                          <small>已归档{b.archived_at ? ` · ${b.archived_at.slice(0, 10)}` : ""} · 已停用深挖与加权</small>
+                        </button>
+                        <button
+                          type="button"
+                          className="workspace-btn"
+                          title="恢复长期追踪"
+                          onClick={async () => {
+                            try {
+                              await api(`/domains/branches/${b.id}/restore`, { method: "POST", body: JSON.stringify({}) });
+                              setNotice(`已恢复专题「${b.name}」的长期追踪。`);
+                              loadAll();
+                              onChanged();
+                            } catch (err) {
+                              setError(message(err));
+                            }
+                          }}
+                        >
+                          <RotateCcw size={14} aria-hidden="true" /> 恢复追踪
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             )}
           </Card>
           <div className="workspace-stack">{evidenceCard}</div>
@@ -488,7 +425,7 @@ export function DiscoveryFocus({
       )}
 
       {tab === "probes" && (
-        <div className={focusReview || selectedTarget ? "workspace-wide" : undefined}>
+        <div className={focusReview ? "workspace-wide" : undefined}>
           <div className="workspace-stack">
             <Card title="新建待解问题" icon={HelpCircle} className="discovery-focus-card">
               <form
@@ -534,9 +471,7 @@ export function DiscoveryFocus({
                 questions.map((q) => (
                   <article key={q.id} className="workspace-noteitem">
                     <div className="workspace-cardhead">
-                      <button {...topicPick(q.id)}>
-                        {q.text} {topicCount(q.id)}
-                      </button>
+                      <b>{q.text}</b>
                       <StatusPill
                         tone={
                           q.demand_state === "satisfied"
@@ -575,38 +510,62 @@ export function DiscoveryFocus({
                       {q.demand_state === "active" && (
                         <>
                           <button
+                            type="button"
                             className="workspace-btn"
+                            disabled={checkingQuestionId === q.id}
                             onClick={async () => {
-                              await api(`/questions/${q.id}/check`, {
-                                method: "POST",
-                                body: JSON.stringify({ revision_id: q.revision_id }),
-                              });
-                              loadAll();
+                              setCheckingQuestionId(q.id);
+                              setError("");
+                              try {
+                                const res = await api<{ question: QuestionProbe }>(`/questions/${q.id}/check`, {
+                                  method: "POST",
+                                  body: JSON.stringify({ revision_id: q.revision_id }),
+                                });
+                                const allMatches = res.question.matches || [];
+                                const pageCnt = allMatches.filter((m) => m.source_type !== "item").length;
+                                const itemCnt = allMatches.filter((m) => m.source_type === "item").length;
+                                setNotice(
+                                  allMatches.length > 0
+                                    ? `知识库检索完成，匹配 ${pageCnt} 条知识页、${itemCnt} 条资料库线索。`
+                                    : "已检索全知识库（含资料库与知识页），暂未找到匹配内容。",
+                                );
+                                loadAll();
+                              } catch (err) {
+                                setError(message(err));
+                              } finally {
+                                setCheckingQuestionId("");
+                              }
                             }}
                           >
-                            检查已发布知识
+                            {checkingQuestionId === q.id ? "检索中…" : "查询知识库"}
                           </button>
-                          {q.matches.map((m) => (
+                          {q.matches.filter((m) => m.source_type !== "item").map((m) => (
                             <button
                               key={m.revision_id}
+                              type="button"
                               className="workspace-primary"
                               onClick={async () => {
-                                await api(`/questions/${q.id}/answer`, {
-                                  method: "POST",
-                                  body: JSON.stringify({
-                                    revision_id: q.revision_id,
-                                    knowledge_id: m.id,
-                                    knowledge_revision_id: m.revision_id,
-                                    confirm: true,
-                                  }),
-                                });
-                                loadAll();
+                                try {
+                                  await api(`/questions/${q.id}/answer`, {
+                                    method: "POST",
+                                    body: JSON.stringify({
+                                      revision_id: q.revision_id,
+                                      knowledge_id: m.id,
+                                      knowledge_revision_id: m.revision_id,
+                                      confirm: true,
+                                    }),
+                                  });
+                                  loadAll();
+                                } catch (err) {
+                                  setError(message(err));
+                                }
                               }}
                             >
                               确认《{m.title}》回答此问题
                             </button>
                           ))}
                           <button
+                            type="button"
                             className="workspace-btn"
                             onClick={async () => {
                               await api(`/questions/${q.id}/insufficient`, {
@@ -624,17 +583,17 @@ export function DiscoveryFocus({
                         </>
                       )}
                       {(q.demand_state === "active" || q.demand_state === "insufficient") && (
-                        <AiStopButton
+                        <button
+                          type="button"
                           className="workspace-btn"
-                          busy={huntingTarget === q.id}
-                          busyLabel="深挖中…"
-                          onStop={() => stopAiOperation(huntOp.current)}
-                          onClick={() => void runHunt("question", q.id)}
-                          disabled={Boolean(huntingTarget)}
-                          icon={<Radar size={14} aria-hidden="true" />}
+                          onClick={() => setPromotePreset({
+                            domain: q.domain || domains[0] || "",
+                            name: q.text.replace(/^补证选题[：:]\s*/, ""),
+                            keywords: q.public_query ? [q.public_query] : [],
+                          })}
                         >
-                          定向深挖
-                        </AiStopButton>
+                          <Radar size={14} aria-hidden="true" /> 加入专题深挖
+                        </button>
                       )}
                       {q.demand_state !== "active" && q.demand_state !== "suggested" && (
                         <button
@@ -651,6 +610,19 @@ export function DiscoveryFocus({
                         </button>
                       )}
                     </div>
+                    {q.matches.some((m) => m.source_type === "item") && (
+                      <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 6 }}>
+                        {q.matches.filter((m) => m.source_type === "item").map((m) => (
+                          <div key={m.revision_id} className="workspace-row" style={{ gap: 8 }}>
+                            <span className="v5-badge info">资料库线索</span>
+                            <span style={{ flex: 1 }}>
+                              {m.title}{m.primary_topic ? `（${m.primary_topic}）` : ""}
+                            </span>
+                            <TechnicalReadingAction targetType="item" targetId={m.id} label="伴读精读" className="workspace-btn" />
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </article>
                 ))
               ) : (
@@ -659,9 +631,8 @@ export function DiscoveryFocus({
             </Card>
           </div>
 
-          <div className="workspace-stack">
-            {evidenceCard}
-            {focusReview && (
+          {focusReview && (
+            <div className="workspace-stack">
               <Card title="月度关注回顾">
                 <dl className="discovery-probe-stats">
                   <div><dt>活跃</dt><dd>{focusReview.probe_stats.active}</dd></div>
@@ -689,9 +660,34 @@ export function DiscoveryFocus({
                   </div>
                 )}
               </Card>
-            )}
-          </div>
+            </div>
+          )}
         </div>
+      )}
+      {showCreateBranch && (
+        <BranchCreateModal
+          domains={domains}
+          onClose={() => setShowCreateBranch(false)}
+          onCreated={(branch) => {
+            setShowCreateBranch(false);
+            setSelectedTarget(branch.id);
+            setNotice(`已建立长期专题「${branch.name}」，可直接点击定向深挖。`);
+            loadAll();
+            onChanged();
+          }}
+        />
+      )}
+      {promotePreset && (
+        <BranchCreateModal
+          domains={domains}
+          initial={promotePreset}
+          onClose={() => setPromotePreset(null)}
+          onCreated={(branch) => {
+            setPromotePreset(null);
+            setNotice(`已加入专题深挖「${branch.name}」，可在「专题深挖」中持续追踪。`);
+            onChanged();
+          }}
+        />
       )}
       {keywordTarget && (
         <DigKeywordsModal
@@ -703,9 +699,9 @@ export function DiscoveryFocus({
       {keepTarget && (
         <KeepTopicsModal
           title={keepTarget.title}
-          suggestedTopic={keepTarget.domain}
+          suggestedDomain={keepTarget.domain}
           onClose={() => setKeepTarget(null)}
-          onConfirm={(topics) => keepFinding(keepTarget, topics)}
+          onConfirm={(topics, domain) => keepFinding(keepTarget, topics, domain)}
         />
       )}
     </>

@@ -33,7 +33,7 @@ def _cursor(request: Request, key: str) -> int:
 async def entries(request: Request) -> JSONResponse:
     res = await run_in_threadpool(
         request.app.state.knowledge.list_entries,
-        domain=request.query_params.get("domain", ""),
+        topic=request.query_params.get("topic", ""),
         query=request.query_params.get("query", ""),
         offset=_cursor(request, "offset"),
         include_disputed=request.query_params.get("include_disputed") == "1",
@@ -77,6 +77,7 @@ async def update_page_topics(request: Request) -> JSONResponse:
         request.app.state.knowledge.update_page_topics,
         request.path_params["page_id"],
         topics=[str(t) for t in raw_topics],
+        domain=str(body.get("domain") or ""),
     )
     return JSONResponse({"entry": entry})
 
@@ -315,11 +316,11 @@ async def chat_session_messages(request: Request) -> JSONResponse:
 async def item_groups_endpoint(request: Request) -> JSONResponse:
     store = request.app.state.workspace
     if request.method == "GET":
-        domain = request.query_params.get("domain", "").strip()
-        return JSONResponse({"groups": await run_in_threadpool(store.list_item_groups, domain)})
+        topic = request.query_params.get("topic", "").strip()
+        return JSONResponse({"groups": await run_in_threadpool(store.list_item_groups, topic)})
     body = await _object_body(request)
     return JSONResponse(
-        await run_in_threadpool(store.create_item_group, _field(body, "name"), _field(body, "domain"))
+        await run_in_threadpool(store.create_item_group, _field(body, "name"), _field(body, "topic"))
     )
 
 
@@ -374,7 +375,7 @@ async def unified_library_endpoint(request: Request) -> JSONResponse:
         request.app.state.workspace,
         request.app.state.knowledge,
         request.app.state.usage,
-        domain=q.get("domain", ""),
+        topic=q.get("topic", ""),
         query=q.get("query", ""),
         tier=q.get("tier", "all"),
         scope=q.get("scope", "active"),
@@ -394,7 +395,7 @@ async def related_documents_endpoint(request: Request) -> JSONResponse:
         target_type=q.get("target_type", ""),
         target_id=q.get("target_id", ""),
         query=q.get("q", ""),
-        domain=q.get("domain", ""),
+        topic=q.get("topic", ""),
         limit=lim,
     )
     return JSONResponse({"related": docs})

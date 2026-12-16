@@ -27,7 +27,7 @@ from mica.channels.cards import CardButton, CardDoc, CardListRow, build_feed_nav
 from mica.channels.plugins.wecom.plugin import _card_to_wecom_template
 from mica.channels.protocol import FeedNavView, SignalCardView
 from mica.core.primitives import WorkspaceError
-from mica.knowledge.workspace import MAX_SOURCE_BYTES
+from mica.knowledge.workspace import max_source_bytes
 from mica.main import create_app
 
 
@@ -211,11 +211,11 @@ def test_http_get_bytes_rejects_oversized_before_reading() -> None:
             consumed.append(1)
             yield b"\0" * 1024
 
-        return httpx.Response(200, headers={"content-length": str(MAX_SOURCE_BYTES + 1)}, stream=_Stream(body()))
+        return httpx.Response(200, headers={"content-length": str(max_source_bytes() + 1)}, stream=_Stream(body()))
 
     with pytest.raises(WorkspaceError) as exc:
         _download(declared)
-    assert exc.value.status == 413 and "20 MiB" in str(exc.value)
+    assert exc.value.status == 413 and "系统设置" in str(exc.value)
     assert consumed == []  # Content-Length 已声明超限：一个字节都不读
 
 
@@ -223,10 +223,35 @@ def test_http_get_bytes_caps_undeclared_stream_and_passes_normal_files() -> None
     mib = 1024 * 1024
 
     def undeclared(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, stream=_Stream(b"\0" * mib for _ in range(MAX_SOURCE_BYTES // mib + 1)))
+        return httpx.Response(200, stream=_Stream(b"\0" * mib for _ in range(max_source_bytes() // mib + 1)))
 
     with pytest.raises(WorkspaceError) as exc:
         _download(undeclared)
     assert exc.value.status == 413  # 不声明长度（chunked）：靠逐块累计拦住
 
     assert len(_download(lambda request: httpx.Response(200, stream=_Stream([b"\0" * mib] * 3)))) == 3 * mib
+
+
+def test_https_get_oversize_wording_follows_caller(monkeypatch: pytest.MonkeyPatch) -> None:
+    """通用抓取不谎称「系统设置」（上限可能由调用方写死）；传 too_large 的文件下载方才带系统设置上限。"""
+    from mica.knowledge import sources as sources_mod
+    from mica.knowledge.workspace import source_too_large
+
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, stream=_Stream([]), headers={"content-length": str(999 * 1024 * 1024)})
+    )
+    real_client = httpx.Client
+
+    def _fake_client(*args: Any, **kwargs: Any) -> Any:
+        kwargs.pop("proxy", None)
+        kwargs["transport"] = transport
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(sources_mod, "_verify_direct_dns", lambda host: None)
+    monkeypatch.setattr(sources_mod.httpx, "Client", _fake_client)
+    with pytest.raises(WorkspaceError) as exc:
+        sources_mod._https_get("https://files.example.com/a.pdf", "application/pdf", max_bytes=1024)
+    assert exc.value.status == 422 and "安全上限" in str(exc.value) and "系统设置" not in str(exc.value)
+    with pytest.raises(WorkspaceError) as exc:
+        sources_mod._https_get("https://files.example.com/a.pdf", "application/pdf", max_bytes=1024, too_large=source_too_large)
+    assert exc.value.status == 413 and "系统设置" in str(exc.value)

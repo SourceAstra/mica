@@ -17,9 +17,10 @@ import { SettingsView } from "./SettingsView";
 import { StudioView } from "./StudioView";
 import { StudioWorkbench } from "./StudioWorkbench";
 import { TasteModelDrawer } from "./TasteModelDrawer";
+import { KeepTopicsModal } from "./TopicTagsModal";
 import { TodayView } from "./TodayView";
 import { Modal, WorkspaceDetail } from "./ui";
-import { libraryLocation, outputLocation, readWorkspaceLocation, settingsLocation } from "./routes";
+import { discoverLocation, libraryLocation, outputLocation, readWorkspaceLocation, settingsLocation } from "./routes";
 import type { SettingsSubtab, SettingsTab, WorkspaceRoute } from "./routes";
 import { WorkspaceShell } from "./WorkspaceShell";
 import { UpdateNotice } from "./UpdateNotice";
@@ -345,7 +346,7 @@ export function WorkspaceApp({
             domains={domains}
             updated={refresh}
             create={(source) => setCreatePreset({
-              refs: [{ type: "item", id: source.id, title: source.title, domain: source.domain }],
+              refs: [{ type: "item", id: source.id, title: source.title, topic: source.primary_topic }],
               title: source.title,
               sourceId: source.id,
               prefill: source.media_type !== "application/pdf",
@@ -384,8 +385,9 @@ export function WorkspaceApp({
         {route === "discover" && (
           <DiscoverView
             collected={screen.page === "discover" && screen.view === "collected"}
+            initialTab={screen.page === "discover" && (screen.view === "domains" || screen.view === "probes") ? screen.view : undefined}
+            initialBranchId={screen.page === "discover" ? screen.branchId : undefined}
             domains={domains}
-            items={workspace?.items || []}
             refreshKey={refreshKey + settingsVersion}
             openItem={openItem}
             openOutput={openOutput}
@@ -406,6 +408,7 @@ export function WorkspaceApp({
               setLibraryColumn(dom);
               navigate(libraryLocation("columns"));
             }}
+            openDeepHunt={(branchId) => navigate(discoverLocation("domains", branchId))}
             onDeletedOutput={(deletedId) => {
               if (output?.id === deletedId) setOutput(null);
               if (editorHint.current?.id === deletedId) editorHint.current = null;
@@ -480,7 +483,7 @@ export function WorkspaceApp({
 
       {importOpen && (
         <ImportModal
-          initialDomain={domain || profile.domains[0]}
+          domains={profile.domains.length ? profile.domains : domains}
           close={() => setImportOpen(false)}
           done={(i) => {
             setImportOpen(false);
@@ -507,11 +510,11 @@ export function WorkspaceApp({
 }
 
 function ImportModal({
-  initialDomain,
+  domains,
   close,
   done,
 }: {
-  initialDomain: string;
+  domains: string[];
   close: () => void;
   done: (i: Item) => void;
 }) {
@@ -519,11 +522,11 @@ function ImportModal({
     [mode, setMode] = useState<"file" | "url">("file"),
     [url, setUrl] = useState(""),
     [title, setTitle] = useState(""),
-    [domain, setDomain] = useState(initialDomain),
+    [picking, setPicking] = useState(false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
 
-  const submit = async (e: FormEvent) => {
+  const submit = (e: FormEvent) => {
     e.preventDefault();
     if (mode === "file") {
       if (!file) return;
@@ -544,6 +547,11 @@ function ImportModal({
         return;
       }
     }
+    setError("");
+    setPicking(true);
+  };
+
+  const doImport = async (topics: string[], domain: string) => {
     setBusy(true);
     setError("");
     try {
@@ -553,19 +561,34 @@ function ImportModal({
         form.append("file", file!);
         form.append("title", title);
         form.append("domain", domain);
+        form.append("topics", JSON.stringify(topics));
         item = (await api<{ item: Item }>("/library/import", { method: "POST", body: form })).item;
       } else {
         item = (await api<{ item: Item }>("/library/import-url", {
-          method: "POST", body: JSON.stringify({ url, title, domain }),
+          method: "POST", body: JSON.stringify({ url, title, domain, topics }),
         })).item;
       }
       done(item);
     } catch (e) {
       setError(message(e));
+      setPicking(false);
     } finally {
       setBusy(false);
     }
   };
+
+  if (picking) {
+    return (
+      <KeepTopicsModal
+        title={mode === "file" ? file?.name || title || "导入资料" : url}
+        domains={domains}
+        onClose={() => {
+          if (!busy) setPicking(false);
+        }}
+        onConfirm={doImport}
+      />
+    );
+  }
 
   return (
     <Modal
@@ -605,21 +628,13 @@ function ImportModal({
             maxLength={300}
           />
         </label>
-        <label>
-          领域（可选）
-          <input
-            value={domain}
-            onChange={(e) => setDomain(e.target.value)}
-            maxLength={100}
-          />
-        </label>
         {error && (
           <p className="workspace-error" role="alert">
             {error}
           </p>
         )}
         <button className="workspace-primary" disabled={busy || (mode === "file" ? !file : !url.trim())}>
-          {busy ? "正在导入…" : "导入资料"}
+          {busy ? "正在导入…" : "下一步：选领域与专题"}
         </button>
       </form>
     </Modal>

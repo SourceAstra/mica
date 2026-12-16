@@ -1,6 +1,9 @@
 # Mica 运行参数默认值。本地调节：<数据目录>/runtime.toml 只写要改的键，按 mtime_ns 热生效。
 # 界面上可改的设置不在此处（存 SQLite）。语法错误或越界的值：记告警并回退默认值，不阻断启动。
 
+[studio]                                  # 创作台
+temp_idea_retention_days = 7              # 创作台临时区保留天数（AI 精炼/信号先进临时区）
+
 [schedule]                                # 定时档位
 slot_max_age_hours = 24                   # 档位生效到下一档到来为止，最长 N 小时，更早的不补
 
@@ -15,6 +18,7 @@ http_timeout_seconds = 20                 # 公开 HTTP 单次超时
 http_total_timeout_seconds = 55           # 含重定向与网页回退的总时限
 max_redirects = 3                         # HTTP 最大重定向次数
 max_feed_bytes = 5242880                  # 单次 Feed 响应体积上限（原 2 MB）
+max_source_bytes = 52428800               # 原件/资料/配图共享上限 50 MB（大 PDF 普遍 20MB+）
 collection_lease_seconds = 60             # 单源采集租约
 source_backoff_hours = 1                  # 来源失败指数退避起点
 source_backoff_max_hours = 720            # 来源失败指数退避上限（30 天）

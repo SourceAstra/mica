@@ -16,12 +16,12 @@ from .discovery_papers import DiscoveryPapers, arxiv_id, download_arxiv_pdf_byte
 from mica.core.schema import track_search_changes
 from mica.ingest.doc_extract import extract_pdf_structured
 from . import runlog, web_capture
-from .cover_extract import save_candidate_cover
+from .cover_extract import COVER_VERSION, save_candidate_cover
 from .output_language import read_value
 from .reading_reports import CLAIM_VERIFICATION_VERSION, ReadingReports, ReadingSource, is_placeholder_title, report_card_thesis, report_card_title, report_review_quotes, report_review_sections
 from .releases import KnowledgeStore
 from .sources import public_url
-from .workspace import MAX_SOURCE_BYTES, MAX_TEXT_BYTES, WorkspaceError, WorkspaceStore, _json, _now, utc_now
+from .workspace import MAX_TEXT_BYTES, WorkspaceError, WorkspaceStore, _json, _now, max_source_bytes, utc_now
 
 _EMPTY_TEXT = hashlib.sha256(b"").hexdigest()
 
@@ -532,7 +532,8 @@ class ReadingSources:
                 preserve_external=preserve_external, page_title=page_title, extraction=extraction,
             )
             if page_html:
-                save_candidate_cover(self.workspace, candidate.id, html=page_html, page_url=candidate.url)
+                save_candidate_cover(self.workspace, candidate.id, html=page_html, page_url=page.url or candidate.url,
+                                     material_revision=candidate.material_revision)
             return captured
 
     @staticmethod
@@ -563,7 +564,7 @@ class ReadingSources:
     def _write_original(self, html: str) -> str:
         """网页快照作为原件入库；没有快照或超过原件上限时视为无原件。"""
         data = html.encode("utf-8")
-        return self.workspace.write_object(data) if data and len(data) <= MAX_SOURCE_BYTES else ""
+        return self.workspace.write_object(data) if data and len(data) <= max_source_bytes() else ""
 
     def open_visible(self, target_type: str, target_id: str) -> None:
         """人工档入口：用纯净可见窗口打开原文，用户完成验证后回 Mica 点「保存正文」取回。"""
@@ -672,16 +673,19 @@ class ReadingSources:
         cutoff = (now - timedelta(days=1)).isoformat(timespec="microseconds")
         with self.workspace.connection(write=True) as db:
             rows = db.execute(
-                """SELECT c.id, c.url, c.title, c.material_revision FROM feed_candidates c
-                   WHERE c.cover_hash='' AND c.url LIKE 'https://%'
+                """SELECT c.id, c.url, c.title, c.material_revision, c.cover_kind, p.source_hash AS pdf_hash
+                   FROM feed_candidates c LEFT JOIN paper_downloads p ON p.candidate_id=c.id
+                   WHERE c.url LIKE 'https://%'
+                     AND ((c.cover_hash='' AND p.source_hash IS NULL)
+                          OR (c.cover_version<? AND (c.cover_kind='web_image'
+                              OR (c.cover_kind='pdf_page1' AND p.source_hash IS NOT NULL))))
                      AND (c.cover_checked_at IS NULL OR c.cover_checked_at<?)
-                     AND NOT EXISTS (SELECT 1 FROM paper_downloads WHERE candidate_id=c.id)
                      AND EXISTS (
                          SELECT 1 FROM signal_cluster_members m JOIN signal_clusters sc ON sc.id=m.cluster_id
                          WHERE m.candidate_id=c.id AND m.is_primary=1 AND sc.dismissed=0
                      )
                    ORDER BY c.cover_checked_at, c.seen_at DESC, c.id LIMIT 3""",
-                (cutoff,),
+                (COVER_VERSION, cutoff),
             ).fetchall()
             db.executemany(
                 "UPDATE feed_candidates SET cover_checked_at=? WHERE id=?",
@@ -689,7 +693,11 @@ class ReadingSources:
             )
         for row in rows:
             url = row["url"]
-            if has_pdf_attachment(url):
+            if row["pdf_hash"]:
+                save_candidate_cover(self.workspace, row["id"], pdf_hash=row["pdf_hash"],
+                                     material_revision=row["material_revision"])
+                continue
+            if has_pdf_attachment(url) and not (row["cover_kind"] == "web_image" and arxiv_id(url)):
                 continue
             try:
                 _, digest = self.html_original("candidate", row["id"])

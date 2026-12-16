@@ -302,13 +302,16 @@
 
 .discovery-evidence .discovery-evidence-value { color: var(--v5-mica-strong); }
 
-.discovery-evidence-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.discovery-evidence-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--v5-line); }
 
 /* 紧凑按钮仅桌面生效：窄屏让位给全局 40px 触控高度 */
 @media (min-width: 761px) {
   .discovery-evidence-actions > :is(.workspace-btn, .workspace-primary) { min-height: 30px; padding: 3px 10px; font-size: 12.5px; }
-  .discovery-evidence-actions > .workspace-icon { width: 30px; height: 30px; margin-left: auto; }
 }
+
+.v5-fb-seg.v5-ev-keep { color: var(--v5-mica-strong); background: color-mix(in srgb, var(--v5-mica) 10%, transparent); font-weight: 600; }
+.v5-fb-seg.v5-ev-keep:hover:not(:disabled) { background: color-mix(in srgb, var(--v5-mica) 18%, transparent); }
+.v5-fb-seg.v5-ev-dismiss:hover:not(:disabled) { color: var(--v5-danger); background: color-mix(in srgb, var(--v5-danger) 8%, transparent); }
 
 .discovery-dig-running { display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 600; color: var(--v5-mica-strong); }
 

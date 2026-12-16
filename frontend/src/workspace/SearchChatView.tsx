@@ -90,7 +90,7 @@ export function SearchChatView({
   const scopeOptions = useMemo(() => {
     const seen = new Set<string>();
     const out: string[] = [];
-    for (const raw of [...clusters.map((c) => c.domain), ...domains]) {
+    for (const raw of [...clusters.map((c) => c.topic), ...domains]) {
       const d = (raw || "").trim();
       if (!d || d === "未分类" || d.startsWith("旧版") || d === "历史情报" || seen.has(d)) {
         continue;
@@ -105,7 +105,7 @@ export function SearchChatView({
     const picked: string[] = [];
     for (const cl of clusters) {
       if (cl.recommended_title) {
-        picked.push(`梳理「${cl.domain}」：${cl.recommended_title}`);
+        picked.push(`梳理「${cl.topic}」：${cl.recommended_title}`);
       }
       if (picked.length >= 3) break;
     }
@@ -178,7 +178,7 @@ export function SearchChatView({
         tier: "all",
         limit: "30",
       });
-      if (scopeDomain) qs.set("domain", scopeDomain);
+      if (scopeDomain) qs.set("topic", scopeDomain);
       if (rawQuery.trim()) qs.set("query", rawQuery.trim());
       api<{ documents: UnifiedVaultDoc[]; total: number }>(
         `/library/unified?${qs.toString()}`,
@@ -297,7 +297,7 @@ export function SearchChatView({
         body: JSON.stringify({
           title: `科研对话沉淀 · ${m.content.replace(/[#>*`\s]+/g, " ").trim().slice(0, 42) || "研究摘录"}`,
           body: m.content,
-          domain: scopeDomain || m.citations[0]?.domain || scopeOptions[0] || "未分类",
+          topic: scopeDomain || m.citations[0]?.domain || scopeOptions[0] || "未分类",
           citations: m.citations.map((c) =>
             c.page_id
               ? { page_id: c.page_id, title: c.title }
@@ -767,7 +767,7 @@ export function SearchChatView({
                     >
                       <div className="v5-cluster-badges v5-tabular">
                         <span className={`v5-badge ${tier.tone}`}>{tier.label}</span>
-                        {(doc.topics?.length ? doc.topics : [doc.domain]).map((t) => (
+                        {(doc.topics?.length ? doc.topics : [doc.primary_topic]).map((t) => (
                           <span key={t} className="v5-badge neutral">
                             {t}
                           </span>

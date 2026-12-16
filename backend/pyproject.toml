@@ -1,6 +1,6 @@
 [project]
 name = "mica"
-version = "0.1.10"
+version = "0.1.11"
 description = "Mica Personal Knowledge Workspace"
 requires-python = ">=3.12"
 dependencies = [
@@ -13,6 +13,8 @@ dependencies = [
   "soupsieve>=2.5",
   "tzdata; sys_platform == 'win32'",
   "PyMuPDF",
+  "python-pptx",
+  "Pillow",
   "lark-oapi",
   "cryptography",
 ]
@@ -30,6 +32,7 @@ mica = [
   "config/defaults.toml",
   "skills/builtin/*/*/SKILL.md",
   "skills/builtin/*/*/references/*.md",
+  "skills/builtin/*/*/assets/*",
   "packs/*.pyd",
   "packs/*.so",
   "knowledge/web_assets/*.js",

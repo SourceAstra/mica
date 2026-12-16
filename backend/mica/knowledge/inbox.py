@@ -80,7 +80,7 @@ class InboxService:
             # 2. 争议 Delta 知识页
             if "knowledge_pages" in tables:
                 for r in db.execute(
-                    "SELECT p.id, p.domain, kr.metadata FROM knowledge_pages p JOIN knowledge_revisions kr ON kr.revision_id=p.revision_id WHERE p.status='disputed'"
+                    "SELECT p.id, p.primary_topic AS domain, kr.metadata FROM knowledge_pages p JOIN knowledge_revisions kr ON kr.revision_id=p.revision_id WHERE p.status='disputed'"
                 ).fetchall():
                     meta = json.loads(r["metadata"])
                     ref = f"disputed:{r['id']}"

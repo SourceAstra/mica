@@ -291,7 +291,7 @@ export function ItemDetailView({
       </>}>
       {item && <div className="workspace-detailmeta">
         <span>{itemStatusLabels[item.status]}</span>
-        {(item.topics?.length ? item.topics : [item.domain || "未分类"]).map((t, idx) => (
+        {(item.topics?.length ? item.topics : [item.primary_topic || "未分类"]).map((t, idx) => (
           <span key={t} style={idx === 0 ? { fontWeight: 600 } : undefined}>
             {t}
           </span>
@@ -527,8 +527,8 @@ export function ItemDetailView({
           title={item.title}
           targetType="item"
           targetId={item.id}
-          currentTopics={item.topics?.length ? item.topics : [item.domain || "未分类"]}
-          availableDomains={domains}
+          currentTopics={item.topics?.length ? item.topics : [item.primary_topic || "未分类"]}
+          domains={domains}
           onClose={() => setTopicsOpen(false)}
           onSaved={() => {
             setTopicsOpen(false);

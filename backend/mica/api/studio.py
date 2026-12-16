@@ -20,9 +20,12 @@ from mica.api.workspace import (
 )
 from mica.knowledge.studio import StudioStore
 from mica.knowledge.studio_service import (
+    _effective_ppt_engine,
+    _effective_ppt_skill_name,
     _matching_ppt_deck,
     _ppt_file_info,
     _ppt_fingerprint,
+    _read_ppt_manifest,
     diagnose_output_visuals,
     generate_ppt_for_output,
     prepare_output_stream_draft,
@@ -38,8 +41,8 @@ from mica.knowledge.studio_service import (
 from mica.knowledge.studio_ppt import can_preview, find_slide_decks, preview_slide_deck
 from mica.knowledge.workspace import (
     MAX_OUTPUT_BYTES,
-    MAX_SOURCE_BYTES,
     WorkspaceError,
+    max_source_bytes,
     WorkspaceStore,
 )
 
@@ -189,6 +192,7 @@ async def ideas_collection(request: Request) -> JSONResponse:
                 saved_only=request.query_params.get("saved") == "1",
                 include_dismissed=request.query_params.get("include_dismissed") == "1",
                 offset=_offset(offset),
+                pool=request.query_params.get("pool", ""),
             )
         )
     body = await _object_body(request)
@@ -197,6 +201,7 @@ async def ideas_collection(request: Request) -> JSONResponse:
         title=_field(body, "title"),
         angle=_field(body, "angle"),
         domain=_field(body, "domain"),
+        refs=body.get("refs") if isinstance(body.get("refs"), list) else None,
     )
     return JSONResponse({"idea": idea})
 
@@ -289,18 +294,27 @@ async def update_idea(request: Request) -> JSONResponse:
     body = await _object_body(request)
     saved_flag = body.get("saved") if isinstance(body.get("saved"), bool) else None
     dismissed_flag = body.get("dismissed") if isinstance(body.get("dismissed"), bool) else None
+    pool_flag = body.get("pool") if isinstance(body.get("pool"), str) else None
     idea = await run_in_threadpool(
         _store(request).update_idea,
         request.path_params["idea_id"],
         saved=saved_flag,
         dismissed=dismissed_flag,
         angle=body.get("angle") if isinstance(body.get("angle"), str) else None,
+        pool=pool_flag,
     )
     if saved_flag is True:
         await run_in_threadpool(_record_idea_action, request, idea, action="idea_adopted")
     elif dismissed_flag is True:
         await run_in_threadpool(_record_idea_action, request, idea, action="idea_dismissed")
     return JSONResponse({"idea": idea})
+
+
+async def delete_idea(request: Request) -> JSONResponse:
+    idea = await run_in_threadpool(_store(request).delete_idea, request.path_params["idea_id"])
+    # 删除是最强的「不要」信号，沿用 idea_dismissed 反馈进品味画像
+    await run_in_threadpool(_record_idea_action, request, idea, action="idea_dismissed")
+    return JSONResponse({"deleted": True})
 
 
 async def promote_idea(request: Request) -> JSONResponse:
@@ -326,17 +340,14 @@ async def promote_idea(request: Request) -> JSONResponse:
     return JSONResponse(res)
 
 
-
-
-async def research_idea(request: Request) -> JSONResponse:
+async def dismiss_subtopic(request: Request) -> JSONResponse:
+    body = await _object_body(request)
     res = await run_in_threadpool(
-        _store(request).research_idea,
-        request.path_params["idea_id"],
-        question_store=request.app.state.questions,
+        _store(request).dismiss_subtopic,
+        _field(body, "domain"),
+        _field(body, "title"),
     )
     return JSONResponse(res)
-
-
 
 
 async def impact_notices(request: Request) -> JSONResponse:
@@ -570,7 +581,7 @@ async def upload_output_figure(request: Request) -> JSONResponse:
             if not isinstance(upload, UploadFile):
                 raise WorkspaceError("请选择要上传的配图", 400)
             filename = upload.filename or "paste.png"
-            data = await upload.read(MAX_SOURCE_BYTES + 1)
+            data = await upload.read(max_source_bytes() + 1)
         finally:
             await form.close()
     fig = await run_in_threadpool(
@@ -642,7 +653,7 @@ async def upload_shared_figure(request: Request) -> JSONResponse:
             if not isinstance(upload, UploadFile):
                 raise WorkspaceError("请选择要上传的配图", 400)
             filename = upload.filename or "paste.png"
-            data = await upload.read(MAX_SOURCE_BYTES + 1)
+            data = await upload.read(max_source_bytes() + 1)
         finally:
             await form.close()
     fig = await run_in_threadpool(
@@ -804,16 +815,45 @@ async def output_ppt_status(request: Request) -> JSONResponse:
     def _read() -> dict:
         decks = find_slide_decks(state.workspace, output_id)
         ppt_cfg = state.settings.get_studio_channels()["ppt"]
+        default_engine = _effective_ppt_engine(ppt_cfg)
+        default_skill = _effective_ppt_skill_name(ppt_cfg)
+        manifest = _read_ppt_manifest(decks)
+        custom_engine = ""
+        if manifest and manifest.get("custom_engine") and str(manifest.get("engine") or "").strip() in ("notebooklm", "native"):
+            custom_engine = str(manifest["engine"]).strip()
+        active_engine = custom_engine or default_engine
+        custom_skill = ""
+        if manifest and manifest.get("custom_skill") and str(manifest.get("skill_name") or "").strip():
+            custom_skill = str(manifest["skill_name"]).strip()
+        active_skill = custom_skill or default_skill
+        custom_prompt = str(manifest.get("custom_prompt") or "") if manifest else ""
         matching = None
         if decks:
-            fp, _ = _ppt_fingerprint(state, state.workspace.get_output(output_id), ppt_cfg)
-            matching = _matching_ppt_deck(decks, fp)
+            doc = state.workspace.get_output(output_id)
+            try:
+                fp, _ = _ppt_fingerprint(
+                    state,
+                    doc,
+                    ppt_cfg,
+                    skill_name=custom_skill,
+                    engine=custom_engine,
+                    custom_prompt=custom_prompt,
+                )
+            except WorkspaceError:
+                fp = ""
+                active_skill = default_skill
+                active_engine = default_engine
+            matching = _matching_ppt_deck(decks, fp) if fp else None
             if matching is not None:
                 decks = [matching, *[deck for deck in decks if deck != matching]]
         return {
             "decks": [_ppt_file_info(output_id, deck) for deck in decks],
             "generation_enabled": bool(ppt_cfg["enabled"]),
             "stale": bool(decks) and matching is None,
+            "skill_name": active_skill,
+            "default_skill_name": default_skill,
+            "engine": active_engine,
+            "default_engine": default_engine,
         }
 
     return JSONResponse(await run_in_threadpool(_read))
@@ -849,6 +889,9 @@ async def generate_output_ppt(request: Request) -> JSONResponse:
         force=req_body.get("force") is True,
         allow_local=req_body.get("allow_local") is True,
         revision_id=_field(req_body, "revision_id").strip(),
+        skill_name=_field(req_body, "skill_name").strip(),
+        engine=_field(req_body, "engine").strip(),
+        prompt=_field(req_body, "prompt").strip(),
     )
     return JSONResponse(result)
 
@@ -907,17 +950,14 @@ def studio_routes() -> list[Route]:
         Route(f"{WORKSPACE_API}/studio/synthesize", synthesize_output, methods=["POST"]),
         Route(f"{WORKSPACE_API}/studio/ideas/today", today_ideas, methods=["GET"]),
         Route(f"{WORKSPACE_API}/studio/ideas", ideas_collection, methods=["GET", "POST"]),
+        Route(f"{WORKSPACE_API}/studio/ideas/dismiss-subtopic", dismiss_subtopic, methods=["POST"]),
         Route(f"{WORKSPACE_API}/studio/idea-batches", generate_ideas, methods=["POST"]),
         Route(f"{WORKSPACE_API}/studio/column-ideas", generate_column_ideas, methods=["POST"]),
         Route(f"{WORKSPACE_API}/studio/ideas/{{idea_id}}", update_idea, methods=["PATCH"]),
+        Route(f"{WORKSPACE_API}/studio/ideas/{{idea_id}}", delete_idea, methods=["DELETE"]),
         Route(
             f"{WORKSPACE_API}/studio/ideas/{{idea_id}}/promote",
             promote_idea,
-            methods=["POST"],
-        ),
-        Route(
-            f"{WORKSPACE_API}/studio/ideas/{{idea_id}}/research",
-            research_idea,
             methods=["POST"],
         ),
         Route(f"{WORKSPACE_API}/studio/releases", all_releases, methods=["GET"]),

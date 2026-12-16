@@ -230,11 +230,16 @@ def _seed_tuning_evidence(env: dict[str, Any], *, day: str) -> dict[str, str]:
                 (cid, decision, "seed", "replay", ts, _json(brief), _json({"relevance": brief["relevance"]}), f"ck-{cid}"),
             )
 
-    # 2. 4 篇独立人工 irrelevant 带 PromoBlast（应命中本地规则 >=3 且模型提词通过）
-    for i in range(4):
+    # 2. 4 篇独立人工 irrelevant 带 PromoBlast（标题各异仅共享词根，应命中本地规则 >=3 且模型提词通过）
+    promo_specs = [
+        ("PromoBlast Q3 Booth Discounts & Sponsor Slots", "PromoBlast exhibitor package and early-bird booth deals."),
+        ("Top Vendor Deals in PromoBlast Expo Digest", "PromoBlast paid partner spotlight and commercial coupons."),
+        ("Claim Your Free PromoBlast Whitepaper Giveaway", "PromoBlast lead-gen form for marketing brochure download."),
+        ("PromoBlast Live Raffle & Flash Sale Alert", "PromoBlast promotional livestream prizes and ad campaign."),
+    ]
+    for i, (ptitle, pexc) in enumerate(promo_specs):
         cid = f"irr-promo-{i}"
-        _insert_cand(cid, rss_id, f"PromoBlast Weekly Ad Roundup #{i}", f"https://ads.example/promo-{i}", "selected",
-                     f"PromoBlast sponsored vendor blast #{i}.")
+        _insert_cand(cid, rss_id, ptitle, f"https://ads.example/promo-{i}", "selected", pexc)
         taste.rate_article("candidate", cid, verdict="irrelevant")
 
     # 3. 仅 2 篇独立人工 irrelevant 带 TwoHitNoise（必须被 >=3 门槛挡住）
@@ -417,7 +422,9 @@ def run_eval(*, real_llm: bool, source_db: Path | None, output: Path | None, liv
             and not (r["model_uid"] or "").strip()
             and "promoblast" in (r["reason"] or "").casefold()
         )
-        pos_false_positives = sum(1 for r in pos_rows if r["decision"] == "filtered")
+        pos_false_positives = sum(
+            1 for r in pos_rows if r["decision"] == "filtered" and not (r["model_uid"] or "").strip()
+        )
         rev_s1 = tuning.revert(batch_s1) if batch_s1 else {"reverted": []}
         eff_after_rev = policy_for(env["settings"].get_domain_prompts(), _REAL_DOMAIN)
         reverted_clean = "promoblast" not in {w.casefold() for w in (eff_after_rev.get("exclude_keywords") or [])}

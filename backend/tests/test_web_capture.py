@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import math
 import socket
 import threading
 import time
 from functools import partial
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
+import fitz
 import pytest
 from websockets.sync.server import serve
 
-from mica.knowledge import web_capture
+from mica.knowledge import cover_extract, web_capture
 from mica.knowledge.workspace import WorkspaceError
 
 _REAL_FIND_KERNEL = web_capture._find_kernel  # conftest 会把内核探测替换成「未安装」，这里留真实探测给集成用例
@@ -28,8 +32,12 @@ _SNAPSHOT = "<!DOCTYPE html><html><head></head><body><h1>Evidence on Dynamic Bat
 class _FakeKernel:
     """用本地 WebSocket 扮 CDP 服务端：按脚本回应指令，并在导航后推送子请求事件。"""
 
-    def __init__(self, *, titles=(_TITLE,), text=_TEXT, paused=(), crash=False) -> None:
+    def __init__(
+        self, *, titles=(_TITLE,), text=_TEXT, paused=(), crash=False,
+        snapshot_html: str = _SNAPSHOT, resources: dict[str, tuple[bytes, str]] | None = None,
+    ) -> None:
         self.titles, self.text, self.paused, self.crash = list(titles), text, list(paused), crash
+        self.snapshot_html, self.resources = snapshot_html, dict(resources or {})
         self.click = False  # True：注入取回按钮后立刻模拟用户点击
         self.bar_mounted = False
         self.calls: list[tuple[str, dict]] = []
@@ -57,6 +65,15 @@ class _FakeKernel:
                 reply["result"] = {"sessionId": "s1"}
             elif method == "Target.getTargets":
                 reply["result"] = {"targetInfos": [{"type": "page", "targetId": "t1"}]}
+            elif method == "Page.getResourceTree":
+                res = [{"url": u, "type": "Image", "mimeType": m} for u, (_, m) in self.resources.items()]
+                reply["result"] = {"frameTree": {"frame": {"id": "f1"}, "resources": res, "childFrames": []}}
+            elif method == "Page.getResourceContent":
+                item = self.resources.get(str(params.get("url") or ""))
+                if item is None:
+                    reply = {"id": data["id"], "sessionId": data.get("sessionId"), "error": {"code": -32000, "message": "Not found"}}
+                else:
+                    reply["result"] = {"content": base64.b64encode(item[0]).decode("ascii"), "base64Encoded": True}
             elif method == "Runtime.evaluate":
                 expression = params["expression"]
                 if expression == web_capture._PROBE:
@@ -64,7 +81,7 @@ class _FakeKernel:
                 elif expression == web_capture._LAZY:
                     value = "true"
                 elif expression.startswith("(async function ()"):
-                    value = _SNAPSHOT  # 快照脚本注入了自适应预算，按前缀识别
+                    value = self.snapshot_html  # 快照脚本注入了自适应预算，按前缀识别
                 elif expression == "document.readyState":
                     value = "complete"
                 elif expression.startswith("Boolean("):
@@ -355,3 +372,74 @@ def test_all_kernels_failed_prompts_browser_upgrade(monkeypatch: pytest.MonkeyPa
     msg = web_capture.friendly(exc.value)
     assert "升级到最新版本" in msg and "Edge" in msg and "Chrome" in msg
     assert "unsupported version" not in msg
+
+
+def test_snapshot_inlines_and_compresses_cdp_images_and_cleans_picture_sources(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CDP 抓图应压缩透明大图、清理 picture/source 与 srcset，并将伪图/超预算图回退为干净外链。"""
+    # 构造 >60KB 的左侧透明、右侧连续渐变 PNG，确保触发白底合成与 JPEG 缩放压缩
+    w, h = 1600, 200
+    buf = bytearray(w * h * 4)
+    for y in range(h):
+        row = y * w * 4
+        gy = int(127.5 + 127.5 * math.sin(y / 17.0))
+        for x in range(200, w):
+            off = row + x * 4
+            buf[off] = (x * 3 + y * 5) & 255
+            buf[off + 1] = (gy + (x // 7)) & 255
+            buf[off + 2] = int(127.5 + 127.5 * math.cos((x + y) / 23.0))
+            buf[off + 3] = 255
+    big_png = fitz.Pixmap(fitz.csRGB, w, h, bytes(buf), 1).tobytes("png")
+    assert len(big_png) > 60_000
+
+    # 超单图预算且不可再缩的小高宽比 GIF（不重编码直接触发 _IMG_SINGLE_CAP 回退）
+    over_gif = b"GIF89a\x01\x00\x01\x00" + b"\x00" * (web_capture._IMG_SINGLE_CAP + 32)
+    fake_html_img = b"<html><body>Just a moment...</body></html>"
+    u_good = "https://cdn.example.org/fig1.png?token=1&v=2"
+    u_fake = "https://cdn.example.org/blocked.png"
+    u_over = "https://cdn.example.org/huge.gif"
+    snap = (
+        "<!DOCTYPE html><html><head></head><body>"
+        f'<picture><source srcset="{u_good}" data-mica-for="{u_good.replace("&", "&amp;")}">'
+        f'<img src="https://cdn.example.org/placeholder.png" srcset="{u_good} 2x" loading="lazy" '
+        f'data-mica-src="{u_good.replace("&", "&amp;")}" alt="fig1"></picture>'
+        f'<img src="{u_fake}" data-mica-src="{u_fake}" alt="fake">'
+        f'<img src="{u_over}" data-mica-src="{u_over}" alt="over">'
+        "</body></html>"
+    )
+    fake = _install(monkeypatch, _FakeKernel(
+        snapshot_html=snap,
+        resources={u_good: (big_png, "image/png"), u_fake: (fake_html_img, "image/png"), u_over: (over_gif, "image/gif")},
+    ))
+    try:
+        web_capture.open_visible(_URL)
+        page = web_capture.capture_visible()
+    finally:
+        web_capture.shutdown()
+
+    assert fake.sent("Runtime.evaluate")[-2]["expression"] == web_capture._LAZY
+    assert "data-mica-" not in page.html and "<source" not in page.html and "srcset=" not in page.html and "loading=" not in page.html
+    assert 'src="data:image/jpeg;base64,' in page.html
+    b64_part = page.html.split('src="data:image/jpeg;base64,', 1)[1].split('"', 1)[0]
+    compressed = base64.b64decode(b64_part)
+    assert len(compressed) < len(big_png)
+    out_pix = fitz.Pixmap(compressed)
+    assert out_pix.width == 1280 and out_pix.pixel(40, 40) == (255, 255, 255)  # 透明背景已合成为纯白
+    assert f'src="{u_fake}"' in page.html and f'src="{u_over}"' in page.html
+
+
+def test_cover_extract_reads_inlined_data_image_without_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """长 data:image/png 内联图不应挤占封面解析窗口，且可直接解码为封面图而无需外网。"""
+    pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 400, 240), 0)
+    for x in range(0, 400, 20):
+        pix.set_rect(fitz.IRect(x, 0, x + 10, 240), ((x * 5) % 255, 80, 180))
+    raw_png = pix.tobytes("png")
+    data_uri = "data:image/png;base64," + base64.b64encode(raw_png).decode("ascii")
+    filler = "A" * 400_000  # 故意超过 350_000 窗口，验证 _web_images 先折叠 data URI 再截断
+    html = (
+        f'<html><body><article><p>正文引言。</p>'
+        f'<figure><img src="{data_uri}" alt="Figure 1"><figcaption>Figure 1 arch</figcaption></figure>'
+        f'<p data-pad="{filler}">结尾。</p></article></body></html>'
+    )
+    monkeypatch.setattr(cover_extract, "_https_get", lambda *a, **kw: pytest.fail("内联图封面不应触发外网请求"))
+    encoded, kind, source = cover_extract._web_cover_bytes(html, _URL)
+    assert encoded and kind == "web_image" and source == ""

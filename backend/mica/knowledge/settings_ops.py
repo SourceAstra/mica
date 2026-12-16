@@ -11,6 +11,7 @@ from typing import Any
 from mica.core.primitives import WorkspaceError
 from mica.knowledge import budgets, model_usage
 from mica.knowledge.workspace import _id, _json, _now
+from mica.skills.spec import validate_skill_name
 
 DEFAULT_AUTONOMY = {
     "mode": "auto_default",
@@ -20,9 +21,11 @@ DEFAULT_AUTONOMY = {
 DEFAULT_STUDIO_CHANNELS = {
     "ppt": {
         "enabled": False,
+        "engine": "notebooklm",  # notebooklm | native
         "format": "pptx",  # pptx | pdf
         "style": "detailed",  # detailed | presenter
-        "prompt": "",  # 自定义生成提示词；留空用 NotebookLM 默认
+        "skill_name": "default_deck",  # PPT 视觉风格技能名（对应 skills/ppt/<name>/SKILL.md，或 "custom" 自定义）
+        "prompt": "",  # 自定义提示词（仅当 skill_name == "custom" 时生效）
         "auto_delete_notebook": True,
         "cli_path": "",  # 可选：自定义 notebooklm 可执行文件路径，留空自动探测
     },
@@ -329,13 +332,22 @@ class AutonomyAndChannelsMixin:
         raw = self.get_setting("studio_channels")
         stored = (raw.get("value") or {}).get("ppt") or {}
         ppt = {key: stored.get(key, default) for key, default in DEFAULT_STUDIO_CHANNELS["ppt"].items()}
+        # 平滑兼容：旧版本已手写 prompt 但未配置 skill_name 时，保留为独立自定义提示词模式
+        if "skill_name" not in stored and str(stored.get("prompt") or "").strip():
+            ppt["skill_name"] = "custom"
         cli = find_notebooklm_cli(str(ppt.get("cli_path") or ""))
         cli_err = f"自定义 notebooklm CLI 路径无效：{ppt['cli_path']}" if str(ppt.get("cli_path") or "").strip() and not cli else ""
+        pool = self.get_model_pool()
+        native_ready = any(
+            m.get("enabled") and (m.get("api_key_configured") or m.get("protocol") == "ollama")
+            for m in pool.get("models", [])
+        )
         return {
             "ppt": ppt,
             "ppt_cli_available": bool(cli),
             "ppt_cli_path": cli,
             "ppt_cli_error": cli_err,
+            "native_model_available": native_ready,
             "libreoffice_available": _libreoffice() is not None,
             "revision_id": raw.get("revision_id", ""),
             "updated_at": raw.get("updated_at"),
@@ -345,10 +357,15 @@ class AutonomyAndChannelsMixin:
         cur = self.get_studio_channels()["ppt"]
         raw_prompt = body.get("prompt") if body.get("prompt") is not None else cur.get("prompt", "")
         raw_cli = body.get("cli_path") if body.get("cli_path") is not None else cur.get("cli_path", "")
+        raw_skill = body.get("skill_name") if "skill_name" in body else cur.get("skill_name", "default_deck")
+        skill_text = str(raw_skill or "").strip()
+        skill_name = validate_skill_name(skill_text) if skill_text else "default_deck"
         ppt = {
             "enabled": bool(body.get("enabled")) if "enabled" in body else bool(cur["enabled"]),
+            "engine": body.get("engine") if body.get("engine") in ("notebooklm", "native") else cur["engine"],
             "format": body.get("format") if body.get("format") in ("pptx", "pdf") else cur["format"],
             "style": body.get("style") if body.get("style") in ("detailed", "presenter") else cur["style"],
+            "skill_name": skill_name,
             "prompt": str(raw_prompt).strip()[:4000],
             "auto_delete_notebook": bool(body.get("auto_delete_notebook"))
             if "auto_delete_notebook" in body else bool(cur["auto_delete_notebook"]),

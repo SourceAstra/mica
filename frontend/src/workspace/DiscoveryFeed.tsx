@@ -144,13 +144,13 @@ export function DiscoveryFeed({
     setKeptMap((prev) => ({ ...prev, [candidateId]: { itemId, pageId } }));
   };
 
-  const keep = async (entry: DiscoveryCandidate, topics: string[]) => {
+  const keep = async (entry: DiscoveryCandidate, topics: string[], domain: string) => {
     setError("");
     setSaving(entry.id);
     try {
       const res = await api<{ item: Item; knowledge_page?: KnowledgeEntry | null }>(
         `/sources/${encodeURIComponent(entry.source_id)}/candidates/${encodeURIComponent(entry.id)}/keep`,
-        { method: "POST", body: JSON.stringify({ mode: "anchored", scope: "article", topics }) },
+        { method: "POST", body: JSON.stringify({ mode: "anchored", scope: "article", topics, domain }) },
       );
       markKept(entry.id, res.item.id, res.knowledge_page?.id);
       setKeepTarget(null);
@@ -366,9 +366,9 @@ export function DiscoveryFeed({
       {keepTarget && (
         <KeepTopicsModal
           title={keepTarget.brief?.title || keepTarget.title}
-          suggestedTopic={keepTarget.domain}
+          suggestedDomain={keepTarget.domain}
           onClose={() => setKeepTarget(null)}
-          onConfirm={(topics) => keep(keepTarget, topics)}
+          onConfirm={(topics, domain) => keep(keepTarget, topics, domain)}
         />
       )}
     </section>

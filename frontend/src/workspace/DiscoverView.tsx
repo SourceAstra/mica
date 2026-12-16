@@ -68,8 +68,9 @@ const startupLabels: Record<NonNullable<FeedSource["startup_status"]>, string> =
 
 export function DiscoverView({
   collected = false,
+  initialTab,
+  initialBranchId,
   domains,
-  items,
   refreshKey,
   openKnowledge,
   openSettings,
@@ -77,8 +78,9 @@ export function DiscoverView({
   onTasteRevision,
 }: {
   collected?: boolean;
+  initialTab?: "domains" | "probes";
+  initialBranchId?: string;
   domains: string[];
-  items: Item[];
   refreshKey: number;
   openItem: (item: Item) => void;
   openOutput: (o: Output) => void;
@@ -87,7 +89,7 @@ export function DiscoverView({
   onChanged: () => void;
   onTasteRevision?: (rev: number) => void;
 }) {
-  const [tab, setTab] = useState<DiscoverTab>("stream");
+  const [tab, setTab] = useState<DiscoverTab>(initialTab || "stream");
   const [stage, setStage] = useState<RadarPipelineStage>(collected ? "raw_all" : "signals");
   const [dateRange, setDateRange] = useState<DiscoveryDateRange>("7d");
   const [sourceId, setSourceId] = useState("");
@@ -242,8 +244,10 @@ export function DiscoverView({
     if (collected) {
       setTab("stream");
       setStage("raw_all");
+    } else if (initialTab) {
+      setTab(initialTab);
     }
-  }, [collected]);
+  }, [collected, initialTab]);
 
   const startupSources = sources.filter((source) => source.startup_status);
   const startupPending = startupSources.some((source) => ["queued", "running", "retry"].includes(source.startup_status || ""));
@@ -428,7 +432,7 @@ export function DiscoverView({
   const tabs: { id: DiscoverTab; label: string; count?: number }[] = [
     { id: "stream", label: "信号流", count: funnel?.signal_clusters },
     { id: "sources", label: "信源质量", count: sources.length || undefined },
-    { id: "domains", label: "专题深挖", count: domains.length || undefined },
+    { id: "domains", label: "专题深挖" },
     { id: "probes", label: "问题追踪" },
   ];
 
@@ -1030,7 +1034,7 @@ export function DiscoverView({
       )}
 
       {(tab === "domains" || tab === "probes") && (
-        <DiscoveryFocus tab={tab} domains={domains} items={items} refreshKey={version} onChanged={onChanged} />
+        <DiscoveryFocus tab={tab} domains={domains} initialBranchId={initialBranchId} refreshKey={version} onChanged={onChanged} />
       )}
 
         </div>

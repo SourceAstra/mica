@@ -29,12 +29,12 @@ SCOPES = {
     "core": "c.disposition='core'",
     "archived": "c.disposition IN ('archive','merge')",
 }
-DOMAIN = """(i.domain=? OR EXISTS (
+DOMAIN = """(i.primary_topic=? OR EXISTS (
     SELECT 1 FROM item_topics it WHERE it.item_id=i.id AND it.topic=?
 ) OR EXISTS (
     SELECT 1 FROM library_curation alias
     JOIN items prior ON prior.id=alias.item_id AND prior.revision_id=alias.revision_id
-    WHERE alias.disposition='merge' AND alias.canonical_item_id=i.id AND prior.domain=?
+    WHERE alias.disposition='merge' AND alias.canonical_item_id=i.id AND prior.primary_topic=?
 ))"""
 
 

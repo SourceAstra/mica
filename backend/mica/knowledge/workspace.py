@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from mica.config import runtime_config
+
 from .domain_policy import single_policy_domain
 from .output_language import read_value as read_output_language, workspace_words, template_words, PROFILE_LABELS
 from .material_briefs import BRIEF_COLUMNS, ITEMS as MATERIAL_ITEMS, MATERIAL_TABLE
@@ -36,9 +38,20 @@ from ..platform_compat import file_lock, sync_dir
 
 PAGE_SIZE = 50
 PREVIEW_SIZE = 100_000
-MAX_SOURCE_BYTES = 20 * 1024 * 1024
 MAX_TEXT_BYTES = 2 * 1024 * 1024
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024
+
+
+def max_source_bytes() -> int:
+    """原件/资料/配图共享的本地字节上限，随系统设置（collection.max_source_bytes）可调。"""
+    return int(runtime_config.get("collection", "max_source_bytes"))
+
+
+def source_too_large(got: int, status: int = 413) -> WorkspaceError:
+    """超限统一提示（带实际大小与系统设置上限）；走 _https_get 的下载方经 too_large 参数传入。"""
+    return WorkspaceError(
+        f"文件大小 {got / 1048576:.1f} MB 超过系统设置 {max_source_bytes() / 1048576:g} MB 限制", status
+    )
 FIGURE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif")
 KINDS = {
     "research_memo": (
@@ -313,18 +326,18 @@ class WorkspaceStore:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version > 1:
+            if version > 2:
                 raise WorkspaceError("工作区版本高于当前程序支持范围", 409)
             for statement in (
                 """CREATE TABLE IF NOT EXISTS items (
                     id TEXT PRIMARY KEY, revision_id TEXT NOT NULL, source_hash TEXT NOT NULL,
-                    domain TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(source_hash, domain),
+                    primary_topic TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(source_hash, primary_topic),
                     FOREIGN KEY (id, revision_id) REFERENCES item_revisions(item_id, revision_id)
                         DEFERRABLE INITIALLY DEFERRED
                 )""",
                 """CREATE TABLE IF NOT EXISTS item_groups (
-                    id TEXT PRIMARY KEY, name TEXT NOT NULL, domain TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
-                    UNIQUE(domain, name)
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, topic TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+                    UNIQUE(topic, name)
                 )""",
                 """CREATE TABLE IF NOT EXISTS item_revisions (
                     revision_id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES items(id),
@@ -349,7 +362,7 @@ class WorkspaceStore:
                 )""",
                 """CREATE TABLE IF NOT EXISTS user_notes (
                     id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
-                    domain TEXT NOT NULL, citations_json TEXT NOT NULL,
+                    topic TEXT NOT NULL, citations_json TEXT NOT NULL,
                     bookmarked INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                 )""",
@@ -376,23 +389,43 @@ class WorkspaceStore:
                 if "domain" not in grp_cols:
                     db.execute(
                         """CREATE TABLE item_groups_v2 (
-                            id TEXT PRIMARY KEY, name TEXT NOT NULL, domain TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
-                            UNIQUE(domain, name)
+                            id TEXT PRIMARY KEY, name TEXT NOT NULL, topic TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+                            UNIQUE(topic, name)
                         )"""
                     )
                     for grow in db.execute("SELECT id, name, created_at FROM item_groups").fetchall():
                         dom_row = db.execute(
-                            "SELECT domain FROM items WHERE group_id=? AND domain<>'' GROUP BY domain ORDER BY COUNT(*) DESC LIMIT 1",
+                            "SELECT primary_topic AS topic FROM items WHERE group_id=? AND primary_topic<>'' GROUP BY primary_topic ORDER BY COUNT(*) DESC LIMIT 1",
                             (grow[0],),
                         ).fetchone()
                         inferred_domain = str(dom_row[0]) if dom_row else ""
                         db.execute(
-                            "INSERT OR IGNORE INTO item_groups_v2 (id, name, domain, created_at) VALUES (?,?,?,?)",
+                            "INSERT OR IGNORE INTO item_groups_v2 (id, name, topic, created_at) VALUES (?,?,?,?)",
                             (grow[0], grow[1], inferred_domain, grow[2]),
                         )
                     db.execute("DROP TABLE item_groups")
                     db.execute("ALTER TABLE item_groups_v2 RENAME TO item_groups")
             # 检索索引已独立迁至 search_index.db（由 SearchRuntime 托管）
+            if version < 2:
+                # v2：领域/专题分家——旧 items.domain / knowledge_pages.domain 实际存的是主专题，统一改名。
+                v2_tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "items" in v2_tables:
+                    old_cols = {r[1] for r in db.execute("PRAGMA table_info(items)")}
+                    if "domain" in old_cols and "primary_topic" not in old_cols:
+                        db.execute("ALTER TABLE items RENAME COLUMN domain TO primary_topic")
+                if "knowledge_pages" in v2_tables:
+                    kp_cols = {r[1] for r in db.execute("PRAGMA table_info(knowledge_pages)")}
+                    if "domain" in kp_cols and "primary_topic" not in kp_cols:
+                        db.execute("ALTER TABLE knowledge_pages RENAME COLUMN domain TO primary_topic")
+                        db.execute("DROP INDEX IF EXISTS knowledge_current")
+                        db.execute("CREATE INDEX knowledge_current ON knowledge_pages(status,primary_topic)")
+                for rev_table in ("item_revisions", "knowledge_revisions"):
+                    if rev_table in v2_tables:
+                        db.execute(
+                            f"""UPDATE {rev_table} SET metadata=json_remove(
+                                    json_set(metadata, '$.primary_topic', json_extract(metadata, '$.domain')), '$.domain')
+                                WHERE json_extract(metadata, '$.domain') IS NOT NULL"""
+                        )
             item_cols = {r[1] for r in db.execute("PRAGMA table_info(items)")}
             if "trust_tier" not in item_cols:
                 db.execute(
@@ -405,8 +438,15 @@ class WorkspaceStore:
             for statement in catalog.SCHEMA:
                 db.execute(statement)
             ensure_shared_schema(db)
+            # notes/分组表的 domain 列历史上装的是专题名：幂等改名（v2 后启动的库也补齐）。
+            for legacy_table in ("user_notes", "item_groups"):
+                legacy_cols = {r[1] for r in db.execute(f"PRAGMA table_info({legacy_table})")}
+                if "domain" in legacy_cols and "topic" not in legacy_cols:
+                    db.execute(f"ALTER TABLE {legacy_table} RENAME COLUMN domain TO topic")
+            if version < 2:
+                self._migrate_topic_bindings(db, v2_tables)
             track_search_changes(db, "items", "item_revisions", "item_topics", "library_curation")
-            db.execute("PRAGMA user_version=1")
+            db.execute("PRAGMA user_version=2")
         self.reconcile_item_texts()
         self._sync_dir(self.root)
 
@@ -485,7 +525,7 @@ class WorkspaceStore:
             topics_map = catalog.load_item_topics_map(db, [it["id"] for it in items])
             for it in items:
                 it["topics"] = catalog.merge_topics(
-                    it.get("domain") or "", topics_map.get(it["id"])
+                    it.get("primary_topic") or "", topics_map.get(it["id"])
                 )
             outputs = [
                 json.loads(r[0])
@@ -501,14 +541,11 @@ class WorkspaceStore:
             return {
                 "items": items,
                 "outputs": outputs,
+                # 领域只来自专题绑定（画像领域各有一个同名专题），不再混入专题名。
                 "domains": [
                     r[0]
                     for r in db.execute(
-                        """SELECT DISTINCT d FROM (
-                               SELECT domain AS d FROM items
-                               UNION
-                               SELECT topic AS d FROM item_topics
-                           ) WHERE d IS NOT NULL AND TRIM(d) <> '' ORDER BY d"""
+                        "SELECT DISTINCT domain FROM library_topics WHERE domain<>'' AND domain<>'未分类' ORDER BY domain"
                     )
                 ],
                 "item_count": counts[0],
@@ -518,22 +555,22 @@ class WorkspaceStore:
                 ],
             }
 
-    def list_items(self, *, query: str, domain: str, offset: int, scope: str = "active") -> dict[str, Any]:
+    def list_items(self, *, query: str, topic: str, offset: int, scope: str = "active") -> dict[str, Any]:
         if offset < 0 or len(query) > 500:
             raise WorkspaceError("检索参数超出范围")
         if scope not in catalog.SCOPES:
             raise WorkspaceError("资料范围无效", 400)
         clauses, args = [catalog.SCOPES[scope]], []
-        if domain:
+        if topic:
             clauses.append(catalog.DOMAIN)
-            args.extend(catalog.domain_args(domain))
+            args.extend(catalog.domain_args(topic))
         if query.strip():
             from mica.search.pipeline import get_search_runtime
             from mica.search.port import RetrievalFilter
 
             rt = get_search_runtime(self)
             rt.coordinator.ensure_indexed()
-            flt = RetrievalFilter(domains=(domain,) if domain else (), scope=scope)
+            flt = RetrievalFilter(domains=(topic,) if topic else (), scope=scope)
             res = rt.pipeline.search_docs(query, flt, limit=500)
             matched_ids: list[str] = []
             seen_ids: set[str] = set()
@@ -573,7 +610,7 @@ class WorkspaceStore:
             topics_map = catalog.load_item_topics_map(db, [it["id"] for it in items])
             for it in items:
                 it["topics"] = catalog.merge_topics(
-                    it.get("domain") or "", topics_map.get(it["id"])
+                    it.get("primary_topic") or "", topics_map.get(it["id"])
                 )
         return {
             "items": items,
@@ -593,7 +630,7 @@ class WorkspaceStore:
             topics_map = catalog.load_item_topics_map(db, [item_id])
         item = catalog.catalog_item_view(row, detail=True, policy=language_policy)
         item["topics"] = catalog.merge_topics(
-            item.get("domain") or "", topics_map.get(item_id)
+            item.get("primary_topic") or "", topics_map.get(item_id)
         )
         self.read_object(item["source_sha256"])
         text = self.read_object(row["text_hash"]).decode("utf-8")
@@ -631,14 +668,15 @@ class WorkspaceStore:
         selected = self.clean_topics(topics) if topics is not None else []
         filename = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
         title, domain = title.strip(), domain.strip()
-        domain = selected[0] if selected else domain
+        # 主专题：选了专题用首位；没选则进该领域同名默认专题。领域不落库，由专题绑定派生。
+        primary = selected[0] if selected else domain
         if (
             not filename
             or not title
-            or not domain
-            or max(len(filename), len(title), len(domain)) > 500
+            or not primary
+            or max(len(filename), len(title), len(primary)) > 500
         ):
-            raise WorkspaceError("文件名、标题与领域必须有效且不超过500字符")
+            raise WorkspaceError("文件名、标题与专题必须有效且不超过500字符")
         if origin not in (
             "user_provided",
             "feed_metadata",
@@ -662,8 +700,10 @@ class WorkspaceStore:
             origin, visibility = "external_readonly", "local_only"
             text_bytes = text_bytes[:MAX_TEXT_BYTES].decode("utf-8", errors="ignore").encode("utf-8")
             text = text_bytes.decode("utf-8")
-        source_limit = 64 * 1024 * 1024 if legacy is not None else MAX_SOURCE_BYTES
+        source_limit = 64 * 1024 * 1024 if legacy is not None else max_source_bytes()
         if len(data) > source_limit or len(text_bytes) > MAX_TEXT_BYTES:
+            if legacy is None and len(data) > source_limit:
+                raise source_too_large(len(data))
             raise WorkspaceError("资料超过本地导入上限", 413)
         source_hash, text_hash = self.write_object(data), self.write_object(text_bytes)
         ts = _now()
@@ -677,7 +717,7 @@ class WorkspaceStore:
             revision_id=_id(),
             title=title,
             filename=filename,
-            domain=domain,
+            primary_topic=primary,
             media_type=media_type or "application/octet-stream",
             origin=origin,
             origin_url=origin_url,
@@ -697,16 +737,19 @@ class WorkspaceStore:
         )
         if extraction is not None:
             item["extraction"] = extraction
-        if selected:
-            item["topics"] = selected
+        # 主专题永远占首位：没有显式专题时写同名默认专题行，画像覆盖与检索合并都以专题行为准。
+        selected = selected or [primary]
+        item["topics"] = selected
         if legacy is not None:
             item.update(legacy=dict(legacy, migrated_at=ts),
                         created_at=legacy["created_at"], updated_at=legacy["updated_at"])
             ts = item["updated_at"]
         with self.connection(write=True) as db:
+            primary, primary_dom = self._resolve_topic(db, primary, domain)
+            self._ensure_topic_bindings(db, selected, domain_hint=domain, fallback_domain=primary_dom)
             existing = db.execute(
-                "SELECT id FROM items WHERE source_hash=? AND domain=?",
-                (source_hash, domain),
+                "SELECT id FROM items WHERE source_hash=? AND primary_topic=?",
+                (source_hash, primary),
             ).fetchone()
             if existing:
                 current = self._item(db, existing[0])
@@ -718,8 +761,8 @@ class WorkspaceStore:
                                                   source_hash=source_hash, extraction=extraction, db=db) or item
             else:
                 db.execute(
-                    "INSERT INTO items(id,revision_id,source_hash,domain,updated_at,trust_tier,anchor_confidence) VALUES (?,?,?,?,?,?,?)",
-                    (item["id"], item["revision_id"], source_hash, domain, ts, "archived_vault", "exact"),
+                    "INSERT INTO items(id,revision_id,source_hash,primary_topic,updated_at,trust_tier,anchor_confidence) VALUES (?,?,?,?,?,?,?)",
+                    (item["id"], item["revision_id"], source_hash, primary, ts, "archived_vault", "exact"),
                 )
                 db.execute(
                     "INSERT INTO item_revisions VALUES (?,?,?,?)",
@@ -957,13 +1000,15 @@ class WorkspaceStore:
         """一键 L2 沉淀：写入原文快照并自动计算精确摘录起止行号（免除人工复制摘录）。"""
         selected = self.clean_topics(topics) if topics is not None else []
         filename, title, domain = filename.strip(), title.strip(), domain.strip()
-        domain = selected[0] if selected else domain
-        if not filename or not title or not domain:
-            raise WorkspaceError("文件名、标题与领域不能为空", 422)
+        primary = selected[0] if selected else domain  # 未选专题进该领域同名默认专题
+        if not filename or not title or not primary:
+            raise WorkspaceError("文件名、标题与专题不能为空", 422)
         if anchor_confidence not in ("exact", "fuzzy"):
             anchor_confidence = "exact"
         text_bytes = text.encode("utf-8")
-        if len(data) > MAX_SOURCE_BYTES or len(text_bytes) > MAX_TEXT_BYTES:
+        if len(data) > max_source_bytes():
+            raise source_too_large(len(data))
+        if len(text_bytes) > MAX_TEXT_BYTES:
             raise WorkspaceError("资料超过本地导入上限", 413)
         start = text.find(excerpt) if excerpt.strip() else -1
         if start < 0:
@@ -978,7 +1023,7 @@ class WorkspaceStore:
             revision_id=_id(),
             title=title[:500],
             filename=filename[:500],
-            domain=domain[:500],
+            primary_topic=primary[:500],
             media_type=media_type,
             origin="signal_snapshot",
             origin_url=origin_url,
@@ -997,22 +1042,24 @@ class WorkspaceStore:
             start_line=start_line,
             end_line=end_line,
         )
-        if selected:
-            item["topics"] = selected
+        selected = selected or [primary]  # 主专题永远占首位
+        item["topics"] = selected
         with self.connection(write=True) as db:
+            primary, primary_dom = self._resolve_topic(db, primary, domain)
+            self._ensure_topic_bindings(db, selected, domain_hint=domain, fallback_domain=primary_dom)
             existing = db.execute(
-                "SELECT id FROM items WHERE source_hash=? AND domain=?",
-                (source_hash, domain[:500]),
+                "SELECT id FROM items WHERE source_hash=? AND primary_topic=?",
+                (source_hash, primary[:500]),
             ).fetchone()
             if existing:
                 return self._imported_item(db, existing[0], selected)
             db.execute(
-                "INSERT INTO items(id,revision_id,source_hash,domain,updated_at,trust_tier,anchor_confidence) VALUES (?,?,?,?,?,?,?)",
+                "INSERT INTO items(id,revision_id,source_hash,primary_topic,updated_at,trust_tier,anchor_confidence) VALUES (?,?,?,?,?,?,?)",
                 (
                     item["id"],
                     item["revision_id"],
                     source_hash,
-                    domain[:500],
+                    primary[:500],
                     ts,
                     "ai_anchored",
                     anchor_confidence,
@@ -1086,10 +1133,10 @@ class WorkspaceStore:
             raise WorkspaceError("请至少保留一个专题标签", 422)
         return clean
 
-    def update_item_topics(self, item_id: str, *, topics: list[str]) -> dict[str, Any]:
+    def update_item_topics(self, item_id: str, *, topics: list[str], domain: str = "") -> dict[str, Any]:
         clean = self.clean_topics(topics)
         with self.connection(write=True) as db:
-            meta = self._imported_item(db, item_id, clean)
+            meta = self._imported_item(db, item_id, clean, domain_hint=domain)
         self.sync_search(item_id=item_id, reconcile=True)
         return meta
 
@@ -1100,21 +1147,66 @@ class WorkspaceStore:
             ((item_id, topic, int(index == 0), ts) for index, topic in enumerate(topics)),
         )
 
-    def _imported_item(self, db: sqlite3.Connection, item_id: str, topics: list[str]) -> dict[str, Any]:
+    def _resolve_topic(self, db: sqlite3.Connection, topic: str, domain: str) -> tuple[str, str]:
+        """专题必须挂领域：已绑定用原绑定；新专题绑定到给定领域（缺省同名）。"""
+        topic = (topic or "未分类").strip()[:80] or "未分类"
+        domain = (domain or topic).strip()[:500] or "未分类"
+        row = db.execute("SELECT domain FROM library_topics WHERE topic=?", (topic,)).fetchone()
+        if row is not None:
+            return topic, str(row[0])
+        db.execute("INSERT OR IGNORE INTO library_topics VALUES (?,?,?)", (topic, domain, _now()))
+        return topic, domain
+
+    def _ensure_topic_bindings(
+        self, db: sqlite3.Connection, topics: list[str], *, domain_hint: str, fallback_domain: str,
+    ) -> None:
+        """给未绑定的专题落绑定：优先提示领域，其次主专题的领域；已有绑定不动。"""
+        for t in topics:
+            if db.execute("SELECT 1 FROM library_topics WHERE topic=?", (t,)).fetchone() is not None:
+                continue
+            bound = ((domain_hint or "").strip() or (fallback_domain or "").strip() or t)[:500]
+            db.execute("INSERT OR IGNORE INTO library_topics VALUES (?,?,?)", (t, bound, _now()))
+
+    def ensure_default_topics(self, domains: list[str]) -> None:
+        """画像生效：每个领域默认建一个同名专题，未选专题的资料进这里。"""
+        clean = [str(d).strip()[:80] for d in domains if str(d).strip()][:12]
+        if not clean:
+            return
+        ts = _now()
+        with self.connection(write=True) as db:
+            for dom in clean:
+                db.execute("INSERT OR IGNORE INTO library_topics VALUES (?,?,?)", (dom, dom, ts))
+
+    @staticmethod
+    def _topic_bound_domain(db: sqlite3.Connection, topic: object) -> str:
+        if not topic:
+            return ""
+        row = db.execute("SELECT domain FROM library_topics WHERE topic=?", (str(topic),)).fetchone()
+        return str(row[0]) if row else ""
+
+    def _imported_item(
+        self, db: sqlite3.Connection, item_id: str, topics: list[str], *, domain_hint: str = "",
+    ) -> dict[str, Any]:
         row = self._item(db, item_id)
         meta = json.loads(row["metadata"])
         if not topics or meta.get("topics") == topics:
             return meta
         primary, ts = topics[0], _now()
-        if primary != meta["domain"]:
+        current_primary = str(meta.get("primary_topic") or "")
+        crow = (
+            db.execute("SELECT domain FROM library_topics WHERE topic=?", (current_primary,)).fetchone()
+            if current_primary else None
+        )
+        self._ensure_topic_bindings(db, topics, domain_hint=domain_hint, fallback_domain=str(crow[0]) if crow else "")
+        if primary != current_primary:
             conflict = db.execute(
-                "SELECT id FROM items WHERE source_hash=? AND domain=? AND id<>?",
+                "SELECT id FROM items WHERE source_hash=? AND primary_topic=? AND id<>?",
                 (meta["source_sha256"], primary, item_id),
             ).fetchone()
             if conflict is not None:
                 raise WorkspaceError(f"专题「{primary}」下已存在相同原文资料", 409)
-        meta.update(domain=primary, topics=topics, updated_at=ts)
-        db.execute("UPDATE items SET domain=?, updated_at=? WHERE id=?", (primary, ts, item_id))
+        meta.update(primary_topic=primary, topics=topics, updated_at=ts)
+        db.execute("UPDATE items SET primary_topic=?, updated_at=? WHERE id=?", (primary, ts, item_id))
         db.execute("UPDATE item_revisions SET metadata=? WHERE revision_id=?", (_json(meta), meta["revision_id"]))
         db.execute("DELETE FROM item_topics WHERE item_id=?", (item_id,))
         self._write_topic_rows(db, item_id, topics, ts)
@@ -1130,8 +1222,8 @@ class WorkspaceStore:
             )
             for page in linked:
                 page_meta = json.loads(page["metadata"])
-                page_meta.update(domain=primary, topics=topics, updated_at=ts)
-                db.execute("UPDATE knowledge_pages SET domain=? WHERE id=?", (primary, page["id"]))
+                page_meta.update(primary_topic=primary, topics=topics, updated_at=ts)
+                db.execute("UPDATE knowledge_pages SET primary_topic=? WHERE id=?", (primary, page["id"]))
                 db.execute("UPDATE knowledge_revisions SET metadata=? WHERE revision_id=?",
                            (_json(page_meta), page["revision_id"]))
         return meta
@@ -1151,13 +1243,13 @@ class WorkspaceStore:
             item_rows = db.execute(
                 """SELECT i.id AS item_id, ir.metadata AS metadata FROM items i
                    JOIN item_revisions ir ON ir.revision_id=i.revision_id
-                   WHERE i.domain=? OR EXISTS (
+                   WHERE i.primary_topic=? OR EXISTS (
                        SELECT 1 FROM item_topics it WHERE it.item_id=i.id AND it.topic=?)""",
                 (old, old),
             ).fetchall()
             for row in item_rows:
                 meta = json.loads(row["metadata"])
-                topics = [new if t == old else t for t in (meta.get("topics") or [meta.get("domain") or old])]
+                topics = [new if t == old else t for t in (meta.get("topics") or [meta.get("primary_topic") or old])]
                 if new not in topics:
                     topics.append(new)  # 仅以标签挂在旧专题上的条目也要跟进新名
                 try:
@@ -1175,7 +1267,7 @@ class WorkspaceStore:
                 page_rows = db.execute(
                     """SELECT kp.id AS page_id, kp.revision_id AS revision_id, kr.metadata AS metadata
                        FROM knowledge_pages kp JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id
-                       WHERE kp.domain=? OR kr.metadata LIKE ?""",
+                       WHERE kp.primary_topic=? OR kr.metadata LIKE ?""",
                     (old, f'%"{old}"%'),
                 ).fetchall()
             ts = _now()
@@ -1184,33 +1276,137 @@ class WorkspaceStore:
                 source_item_id = entry.get("source_item_id")
                 if source_item_id in renamed_items or source_item_id in skipped_items:
                     continue
-                if entry.get("domain") != old and old not in (entry.get("topics") or []):
+                if entry.get("primary_topic") != old and old not in (entry.get("topics") or []):
                     continue  # LIKE 预筛的误报
-                entry["topics"] = self.clean_topics([new if t == old else t for t in (entry.get("topics") or [entry.get("domain") or old])])
-                if entry.get("domain") == old:
-                    entry["domain"] = new
+                entry["topics"] = self.clean_topics([new if t == old else t for t in (entry.get("topics") or [entry.get("primary_topic") or old])])
+                if entry.get("primary_topic") == old:
+                    entry["primary_topic"] = new
                 entry["updated_at"] = ts
                 entry.pop("seq", None)
-                db.execute("UPDATE knowledge_pages SET domain=? WHERE id=? AND domain=?", (new, row["page_id"], old))
+                db.execute("UPDATE knowledge_pages SET primary_topic=? WHERE id=? AND primary_topic=?", (new, row["page_id"], old))
                 db.execute(
                     "UPDATE knowledge_revisions SET metadata=? WHERE revision_id=?",
                     (_json(entry), row["revision_id"]),
                 )
                 pages += 1
+            # 绑定跟随改名；合并到已有专题时，仍有资料挂在旧名（撞车跳过的）则保留旧绑定，否则删除。
+            if db.execute("SELECT 1 FROM library_topics WHERE topic=?", (new,)).fetchone():
+                still = db.execute(
+                    """SELECT 1 FROM items i WHERE i.primary_topic=? OR EXISTS (
+                         SELECT 1 FROM item_topics it WHERE it.item_id=i.id AND it.topic=?) LIMIT 1""",
+                    (old, old),
+                ).fetchone()
+                if still is None:
+                    db.execute("DELETE FROM library_topics WHERE topic=?", (old,))
+            else:
+                db.execute("UPDATE library_topics SET topic=? WHERE topic=?", (new, old))
         if renamed_items or pages:
             self.sync_search(reconcile=True)
         return {"topic": old, "new_topic": new, "items": len(renamed_items), "skipped_items": len(skipped_items), "pages": pages}
 
-    def list_library_topics(self) -> list[str]:
+    def list_library_topics(self) -> list[dict[str, str]]:
+        """专题清单即绑定表：每个专题带所属领域，未分类不入清单。"""
         with self.connection() as db:
-            rows = db.execute(
-                f"""SELECT TRIM(i.domain) AS topic FROM items i {catalog.JOIN}
-                    WHERE {catalog.SCOPES['active']}
-                    UNION
-                    SELECT TRIM(it.topic) FROM item_topics it JOIN items i ON i.id=it.item_id {catalog.JOIN}
-                    WHERE {catalog.SCOPES['active']}"""
-            )
-            return sorted((r["topic"] for r in rows if r["topic"] not in ("", "未分类")), key=str.casefold)
+            rows = db.execute("SELECT topic, domain FROM library_topics ORDER BY topic COLLATE NOCASE").fetchall()
+            return [{"topic": r["topic"], "domain": r["domain"]} for r in rows if r["topic"] and r["topic"] != "未分类"]
+
+    @staticmethod
+    def _active_profile_domains(db: sqlite3.Connection) -> list[str]:
+        """当前生效（无则草稿）画像的领域清单，供专题绑定与回填使用。"""
+        for table in ("profile_active", "profile_draft"):
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is None:
+                continue
+            row = db.execute(
+                f"SELECT payload FROM profile_configs WHERE revision_id=(SELECT revision_id FROM {table} WHERE id=1)"
+            ).fetchone()
+            if row is None:
+                continue
+            try:
+                domains = (json.loads(row[0]).get("profile") or {}).get("domains") or []
+            except ValueError:
+                continue
+            clean = [str(d).strip() for d in domains if str(d).strip()]
+            if clean:
+                return clean
+        return []
+
+    def _migrate_topic_bindings(self, db: sqlite3.Connection, tables: set[str]) -> None:
+        """v2 一次性回填：画像领域各建同名专题；存量专题按来源记录反查领域，查不到归首个领域。"""
+        domains = self._active_profile_domains(db)
+        ts = _now()
+        for dom in domains:
+            db.execute("INSERT OR IGNORE INTO library_topics VALUES (?,?,?)", (dom, dom, ts))
+        names = {
+            str(r[0] or "").strip()
+            for r in db.execute(f"SELECT primary_topic FROM items i {catalog.JOIN} WHERE {catalog.SCOPES['active']}")
+        }
+        if "item_topics" in tables:
+            names |= {str(r[0] or "").strip() for r in db.execute("SELECT topic FROM item_topics")}
+        names -= {"", "未分类"}
+        if not names:
+            return
+        dom_set = set(domains)
+        votes: dict[str, dict[str, int]] = {}
+
+        def _vote(topic: str, dom: str) -> None:
+            if topic in names and dom in dom_set:
+                votes.setdefault(topic, {})
+                votes[topic][dom] = votes[topic].get(dom, 0) + 1
+
+        cluster_dom: dict[str, str] = {}
+        if "signal_clusters" in tables:
+            cluster_dom = {
+                str(r[0]): str(r[1] or "").strip()
+                for r in db.execute("SELECT kept_item_id, domain FROM signal_clusters WHERE kept_item_id IS NOT NULL")
+            }
+        url_dom: dict[str, dict[str, int]] = {}
+        if {"feed_candidates", "feed_sources"} <= tables:
+            for r in db.execute(
+                "SELECT fc.url AS url, fs.domain AS domain FROM feed_candidates fc"
+                " JOIN feed_sources fs ON fs.id=fc.source_id WHERE fc.url<>''"
+            ):
+                dom = str(r["domain"] or "").strip()
+                if dom in dom_set:
+                    bucket = url_dom.setdefault(str(r["url"]), {})
+                    bucket[dom] = bucket.get(dom, 0) + 1
+        if cluster_dom or url_dom:
+            item_topics_map: dict[str, set[str]] = {}
+            if "item_topics" in tables:
+                for r in db.execute("SELECT item_id, TRIM(topic) AS topic FROM item_topics"):
+                    item_topics_map.setdefault(str(r["item_id"]), set()).add(str(r["topic"] or "").strip())
+            for r in db.execute(f"SELECT i.id, TRIM(i.primary_topic) AS topic FROM items i {catalog.JOIN} WHERE {catalog.SCOPES['active']}"):
+                item_topics_map.setdefault(str(r["id"]), set()).add(str(r["topic"] or "").strip())
+            for iid, tops in item_topics_map.items():
+                dom = cluster_dom.get(iid, "")
+                if dom:
+                    for t in tops:
+                        _vote(t, dom)
+                    continue
+                if not url_dom:
+                    continue
+                row = db.execute(
+                    "SELECT json_extract(metadata,'$.origin_url') FROM item_revisions"
+                    " WHERE revision_id=(SELECT revision_id FROM items WHERE id=?)",
+                    (iid,),
+                ).fetchone()
+                for dom in (url_dom.get(str(row[0] or "").strip()) or {}):
+                    for t in tops:
+                        _vote(t, dom)
+        for topic in sorted(names):
+            cands = votes.get(topic) or {}
+            dom = max(cands, key=lambda d: cands[d]) if cands else (domains[0] if domains else "")
+            if dom:
+                db.execute("INSERT OR IGNORE INTO library_topics VALUES (?,?,?)", (topic, dom, ts))
+        # 只有主专题、没有专题行的存量条目补一行
+        if "item_topics" in tables:
+            for r in db.execute(
+                f"SELECT i.id, TRIM(i.primary_topic) AS topic FROM items i {catalog.JOIN} WHERE {catalog.SCOPES['active']}"
+            ).fetchall():
+                topic = str(r["topic"] or "").strip()
+                if topic and db.execute(
+                    "SELECT 1 FROM item_topics WHERE item_id=? AND topic=?", (r["id"], topic)
+                ).fetchone() is None:
+                    db.execute("INSERT OR IGNORE INTO item_topics VALUES (?,?,1,?)", (r["id"], topic, ts))
 
     @staticmethod
     def anchored_items_by_url(db: sqlite3.Connection, urls: list[str]) -> dict[str, str]:
@@ -1234,18 +1430,18 @@ class WorkspaceStore:
         return items
 
     # ---- 智库资料分组与改名（按专栏隔离）----
-    def list_item_groups(self, domain: str = "") -> list[dict[str, Any]]:
-        dom = (domain or "").strip()
+    def list_item_groups(self, topic: str = "") -> list[dict[str, Any]]:
+        dom = (topic or "").strip()
         with self.connection() as db:
             if dom:
                 rows = db.execute(
-                    "SELECT * FROM item_groups WHERE domain=? ORDER BY created_at,name",
+                    "SELECT * FROM item_groups WHERE topic=? ORDER BY created_at,name",
                     (dom,),
                 ).fetchall()
                 counts = {
                     r[0]: r[1]
                     for r in db.execute(
-                        "SELECT group_id, COUNT(*) FROM items WHERE group_id<>'' AND domain=? GROUP BY group_id",
+                        "SELECT group_id, COUNT(*) FROM items WHERE group_id<>'' AND primary_topic=? GROUP BY group_id",
                         (dom,),
                     ).fetchall()
                 }
@@ -1258,27 +1454,27 @@ class WorkspaceStore:
                     ).fetchall()
                 }
         return [
-            {"id": r["id"], "name": r["name"], "domain": r["domain"], "count": counts.get(r["id"], 0)}
+            {"id": r["id"], "name": r["name"], "topic": r["topic"], "count": counts.get(r["id"], 0)}
             for r in rows
         ]
 
-    def create_item_group(self, name: str, domain: str = "") -> dict[str, Any]:
+    def create_item_group(self, name: str, topic: str = "") -> dict[str, Any]:
         name = name.strip()
-        dom = (domain or "").strip()
+        dom = (topic or "").strip()
         if not name or len(name) > 60:
             raise WorkspaceError("分组名须为1至60字符", 422)
         gid = _id()
         with self.connection(write=True) as db:
             if db.execute(
-                "SELECT 1 FROM item_groups WHERE domain=? AND name=?",
+                "SELECT 1 FROM item_groups WHERE topic=? AND name=?",
                 (dom, name),
             ).fetchone():
                 raise WorkspaceError("当前专栏下同名分组已存在", 409)
             db.execute(
-                "INSERT INTO item_groups (id, name, domain, created_at) VALUES (?,?,?,?)",
+                "INSERT INTO item_groups (id, name, topic, created_at) VALUES (?,?,?,?)",
                 (gid, name, dom, _now()),
             )
-        return {"id": gid, "name": name, "domain": dom, "count": 0}
+        return {"id": gid, "name": name, "topic": dom, "count": 0}
 
     def rename_item_group(self, group_id: str, name: str) -> dict[str, Any]:
         name = name.strip()
@@ -1289,8 +1485,8 @@ class WorkspaceStore:
             if not row:
                 raise WorkspaceError("分组不存在", 404)
             if db.execute(
-                "SELECT 1 FROM item_groups WHERE domain=? AND name=? AND id<>?",
-                (row["domain"], name, group_id),
+                "SELECT 1 FROM item_groups WHERE topic=? AND name=? AND id<>?",
+                (row["topic"], name, group_id),
             ).fetchone():
                 raise WorkspaceError("当前专栏下同名分组已存在", 409)
             db.execute("UPDATE item_groups SET name=? WHERE id=?", (name, group_id))
@@ -1560,7 +1756,8 @@ class WorkspaceStore:
                             "type": "note",
                             "id": ref_id,
                             "title": row["title"] or ref.get("title") or "精读笔记",
-                            "domain": row["domain"] or "未分类",
+                            # 政策领域由笔记专题的绑定派生（user_notes.topic 存的是专题名）。
+                            "domain": self._topic_bound_domain(db, row["topic"]) or "未分类",
                             "source_item_id": None,
                             "excerpt": str(row["body"] or "")[:300],
                             "trust_tier": "ai_anchored",
@@ -1581,7 +1778,7 @@ class WorkspaceStore:
                             "type": "knowledge_page",
                             "id": ref_id,
                             "title": meta.get("title") or ref.get("title") or "未命名知识页",
-                            "domain": meta.get("domain") or "未分类",
+                            "domain": self._topic_bound_domain(db, meta.get("primary_topic")) or "未分类",
                             "source_item_id": meta.get("source_item_id") or ref.get("source_item_id"),
                             "excerpt": (meta.get("conditions") or meta.get("excerpt") or ref.get("excerpt") or "")[:300],
                             "trust_tier": meta.get("trust_tier") or "ai_anchored",
@@ -1602,7 +1799,7 @@ class WorkspaceStore:
                             "type": "item",
                             "id": ref_id,
                             "title": meta.get("title") or ref.get("title") or "未命名资料",
-                            "domain": meta.get("domain") or "未分类",
+                            "domain": self._topic_bound_domain(db, meta.get("primary_topic")) or "未分类",
                             "source_item_id": ref_id,
                             "media_type": meta.get("media_type") or "",
                             "excerpt": (meta.get("summary") or meta.get("excerpt") or ref.get("excerpt") or "")[:300],
@@ -1981,16 +2178,16 @@ class WorkspaceStore:
         self,
         *,
         query: str = "",
-        domain: str = "",
+        topic: str = "",
         bookmarked_only: bool = False,
         offset: int = 0,
     ) -> dict[str, Any]:
         if offset < 0 or len(query) > 500:
             raise WorkspaceError("检索参数超出范围", 422)
         clauses, args = [], []
-        if domain:
-            clauses.append("domain=?")
-            args.append(domain)
+        if topic:
+            clauses.append("topic=?")
+            args.append(topic)
         if bookmarked_only:
             clauses.append("bookmarked=1")
         for term in query.split():
@@ -2009,7 +2206,7 @@ class WorkspaceStore:
                 "id": r["id"],
                 "title": r["title"],
                 "body": r["body"],
-                "domain": r["domain"],
+                "topic": r["topic"],
                 "citations": json.loads(r["citations_json"]),
                 "bookmarked": bool(r["bookmarked"]),
                 "created_at": r["created_at"],
@@ -2029,11 +2226,11 @@ class WorkspaceStore:
         *,
         title: str,
         body: str,
-        domain: str = "",
+        topic: str = "",
         citations: list[dict[str, Any]] | None = None,
         bookmarked: bool = False,
     ) -> dict[str, Any]:
-        title, body, domain = title.strip(), body.strip(), domain.strip()
+        title, body, topic = title.strip(), body.strip(), topic.strip()
         if not title:
             words = workspace_words(self)
             title = words["qa_note" if citations else "note"]
@@ -2045,13 +2242,13 @@ class WorkspaceStore:
         with self.connection(write=True) as db:
             db.execute(
                 "INSERT INTO user_notes VALUES (?,?,?,?,?,?,?,?)",
-                (note_id, title, body, domain or "未分类", _json(clean_citations), int(bool(bookmarked)), ts, ts),
+                (note_id, title, body, topic or "未分类", _json(clean_citations), int(bool(bookmarked)), ts, ts),
             )
         return {
             "id": note_id,
             "title": title,
             "body": body,
-            "domain": domain or "未分类",
+            "topic": topic or "未分类",
             "citations": clean_citations,
             "bookmarked": bool(bookmarked),
             "created_at": ts,
@@ -2065,7 +2262,7 @@ class WorkspaceStore:
         *,
         title: str | None = None,
         body: str | None = None,
-        domain: str | None = None,
+        topic: str | None = None,
         bookmarked: bool | None = None,
     ) -> dict[str, Any]:
         with self.connection(write=True) as db:
@@ -2074,20 +2271,20 @@ class WorkspaceStore:
                 raise WorkspaceError("笔记不存在", 404)
             new_title = (title if title is not None else row["title"]).strip()
             new_body = (body if body is not None else row["body"]).strip()
-            new_domain = (domain if domain is not None else row["domain"]).strip() or "未分类"
+            new_topic = (topic if topic is not None else row["topic"]).strip() or "未分类"
             new_bookmarked = int(bool(bookmarked)) if bookmarked is not None else row["bookmarked"]
             if not new_title or not new_body or len(new_title) > 500:
                 raise WorkspaceError("笔记标题与正文不能为空", 422)
             ts = _now()
             db.execute(
-                "UPDATE user_notes SET title=?,body=?,domain=?,bookmarked=?,updated_at=? WHERE id=?",
-                (new_title, new_body, new_domain, new_bookmarked, ts, note_id),
+                "UPDATE user_notes SET title=?,body=?,topic=?,bookmarked=?,updated_at=? WHERE id=?",
+                (new_title, new_body, new_topic, new_bookmarked, ts, note_id),
             )
             return {
                 "id": note_id,
                 "title": new_title,
                 "body": new_body,
-                "domain": new_domain,
+                "topic": new_topic,
                 "citations": json.loads(row["citations_json"]),
                 "bookmarked": bool(new_bookmarked),
                 "created_at": row["created_at"],
@@ -2357,8 +2554,10 @@ class WorkspaceStore:
     ) -> dict[str, Any]:
         with self.connection() as db:
             self._output(db, output_id)
-        if not data or len(data) > MAX_SOURCE_BYTES:
-            raise WorkspaceError("配图文件为空或超过 20 MiB 限制", 413)
+        if not data:
+            raise WorkspaceError("配图文件为空", 413)
+        if len(data) > max_source_bytes():
+            raise source_too_large(len(data))
         raw_name = Path(filename.replace("\\", "/")).name
         ext = Path(raw_name).suffix.lower()
         if ext not in FIGURE_EXTENSIONS:
@@ -2530,8 +2729,10 @@ class WorkspaceStore:
         with self.connection() as db:
             if db.execute("SELECT 1 FROM figure_groups WHERE id=?", (group_id,)).fetchone() is None:
                 raise WorkspaceError("配图分组不存在", 404)
-        if not data or len(data) > MAX_SOURCE_BYTES:
-            raise WorkspaceError("配图文件为空或超过 20 MiB 限制", 413)
+        if not data:
+            raise WorkspaceError("配图文件为空", 413)
+        if len(data) > max_source_bytes():
+            raise source_too_large(len(data))
         raw_name = Path(filename.replace("\\", "/")).name
         ext = Path(raw_name).suffix.lower()
         if ext not in (".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif"):

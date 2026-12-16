@@ -823,6 +823,14 @@ class ChannelEngine:
         return "已撤销评价", view
 
     def _apply_keep(self, cluster_id: str, *, llm_enabled: bool = False) -> tuple[str, SignalCardView | None]:
+        # 非画像领域（如手机投喂）：IM 上选不了领域/专题，不入库；留在发现页，由桌面端「存入智库」时再选。
+        row = None
+        with self.state.workspace.connection() as db:
+            row = db.execute("SELECT domain FROM signal_clusters WHERE id=?", (cluster_id,)).fetchone()
+        cluster_domain = str(row["domain"] or "").strip() if row else ""
+        profile_domains = ((self.state.profiles.current() or {}).get("profile") or {}).get("domains") or []
+        if cluster_domain and cluster_domain not in profile_domains:
+            return "这条还没法直接入库：请在电脑端发现页「存入智库」时选择领域和专题", None
         # IM 端没有「先下载」入口，入库时自动取件
         res = self.state.briefing.keep_signal(cluster_id, require_original=False)
         self.state.reading_sources.link_kept_item("signal_cluster", cluster_id, res["item"])
@@ -971,7 +979,7 @@ class ChannelEngine:
         seen_titles: set[str] = set()
         if query:
             try:
-                res = self.state.workspace.list_items(query=query[:120], domain="", offset=0)
+                res = self.state.workspace.list_items(query=query[:120], topic="", offset=0)
                 for it in res.get("items") or []:
                     if it.get("visibility") != "public_source":
                         continue
@@ -979,7 +987,7 @@ class ChannelEngine:
                     if not title or title in seen_titles:
                         continue
                     seen_titles.add(title)
-                    meta = " · ".join(p for p in (str(it.get("domain") or ""), "公开智库") if p)
+                    meta = " · ".join(p for p in (str(it.get("primary_topic") or ""), "公开智库") if p)
                     hits.append((title, meta, str(it.get("url") or "")))
                     if len(hits) >= limit:
                         break

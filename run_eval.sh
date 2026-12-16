@@ -37,10 +37,11 @@ Mica 睡梦巩固 & 睡梦调优 统一评测入口
   unit            后端睡梦巩固/睡梦调优核心单元测试（结果留档至报告目录）
   report          汇总 Markdown 报告并打印终端框线总表（加 --gate 执统一金线）
 
-真实大模型子命令（可选，直连线上模型池，消耗 Token 且较慢）：
-  sleep-real      睡梦巩固 ABC 真模型验收（支持 --days N）
+真实大模型子命令（直连线上模型池，真正检验睡梦是否变聪明）：
+  sleep-real      睡梦巩固 ABC 真模型验收（含高仿伪实证对抗，支持 --days N）
   tuning-real     睡梦调优 5 场景真模型验收（默认本地试采探针，加 --live-tavily 实测公网 Tavily）
-  real            一键真模型全套验收（sleep-real + tuning-real + report）
+  real-replay     从本地 runtime.sqlite 导出真实历史评阅并跑真 LLM 逐日回放（样本不足绝不补齐造假）
+  real            一键真模型全套验收（sleep-real + tuning-real + real-replay + report）
 
 维护子命令：
   clean           清理 scripts/eval_reports/ 评测产物
@@ -128,6 +129,31 @@ cmd_tuning_real() {
     "${extra[@]}"
 }
 
+cmd_real_replay() {
+  local allow_insufficient="${1:-0}"
+  require_source_db
+  local dataset_path="$REPORT_DIR/data/real_dataset.json"
+  echo "▶ [real-replay] 从本地数据库导出真实历史评阅样本（db=${SOURCE_DB}, days=${DAYS}）..."
+  set +e
+  "$PY" scripts/export_real_eval_dataset.py \
+    --source-db "$SOURCE_DB" --days "$DAYS" --output "$dataset_path"
+  local rc=$?
+  set -e
+  if [[ "$rc" -eq 3 ]]; then
+    echo "ℹ️  真实历史评阅样本尚不足以构成对照回放，按实事求是原则跳过（不补齐不造假）。"
+    if [[ "$allow_insufficient" -eq 1 ]]; then
+      return 0
+    fi
+    return 3
+  elif [[ "$rc" -ne 0 ]]; then
+    return "$rc"
+  fi
+  echo "▶ [real-replay] 使用真实历史数据 + 真实大模型运行逐日回放..."
+  "$PY" scripts/sim_taste_sleep_14d.py \
+    --dataset "$dataset_path" --real-llm --no-cache --source-db "$SOURCE_DB" \
+    --output "$REPORT_DIR/sim/03_real_llm.json"
+}
+
 cmd_report() {
   local run_gate="${1:-0}"
   echo "▶ [report] 生成汇总报告与终端总表..."
@@ -191,6 +217,7 @@ case "$CMD" in
   sleep-real)  cmd_sleep_real ;;
   tuning)      cmd_tuning ;;
   tuning-real) cmd_tuning_real ;;
+  real-replay) cmd_real_replay 0 ;;
   report)      cmd_report "$DO_GATE" ;;
   mock)
     cmd_sim
@@ -206,9 +233,12 @@ case "$CMD" in
     cmd_report 1
     ;;
   real)
-    cmd_sleep_real
-    cmd_tuning_real
-    cmd_report 0
+    rc=0
+    cmd_sleep_real || rc=$?
+    cmd_tuning_real || rc=$?
+    cmd_real_replay 1 || rc=$?
+    cmd_report 0 || rc=$?
+    exit "$rc"
     ;;
   clean)       cmd_clean ;;
   help|-h|--help) usage ;;

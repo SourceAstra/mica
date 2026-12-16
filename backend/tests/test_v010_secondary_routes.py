@@ -112,7 +112,7 @@ def test_library_item_groups_create_and_list(client: TestClient) -> None:
     res = client.get("/api/v1/library/item-groups")
     assert res.status_code == 200
     assert res.json()["groups"] == []
-    created = client.post("/api/v1/library/item-groups", json={"name": "互连专题", "domain": "交换芯片技术"})
+    created = client.post("/api/v1/library/item-groups", json={"name": "互连专题", "topic": "交换芯片技术"})
     assert created.status_code == 200
     groups = client.get("/api/v1/library/item-groups").json()["groups"]
     assert any(g["name"] == "互连专题" for g in groups)

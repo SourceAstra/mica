@@ -57,8 +57,8 @@ def test_web_cover_filters_noise_falls_back_og_and_blocks_ssrf(tmp_path: Path):
         h, kind, meta = cover_extract.extract_web_cover(ws, html_main, "https://mp.weixin.qq.com/s/demo")
     assert h and cover_extract.is_valid_cover_hash(h)
     assert kind == "web_image" and meta == ""
-    assert [u for u, _ in fetched[:2]] == ["https://cdn.example.com/og.png", "https://cdn.example.com/hero_arch.png"]
-    assert fetched[1][1] == {"Referer": "https://mp.weixin.qq.com/"}
+    assert [u for u, _ in fetched] == ["https://cdn.example.com/hero_arch.png"]
+    assert fetched[0][1] == {"Referer": "https://mp.weixin.qq.com/"}
 
     # 2. 正文无合格图时回退 og:image
     html_og = """

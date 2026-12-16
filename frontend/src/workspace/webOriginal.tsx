@@ -3,8 +3,8 @@ import { api } from "./api";
 
 export type WebOriginalState = "" | "loading" | "ready" | "none";
 
-// 快照存的是排版与正文；图片等大体积资源仍引用原网站，联网时正常显示，离线可能缺失
-export const WEB_ORIGINAL_HINT = "原件已存本机；图片等资源仍来自原网站，联网时正常显示，离线时可能缺失。";
+// 快照与正文图片已压缩存本机，离线可看；个别超大或未加载资源仍来自原网站
+export const WEB_ORIGINAL_HINT = "原件与正文图片已压缩存本机，离线可看；个别超大或未加载资源仍来自原网站。";
 
 /** 网页原件查看器：探测原件接口，缺原件时自动补抓一次（后端缺省重取升级）。 */
 export function useWebOriginal(itemId: string, active: boolean) {

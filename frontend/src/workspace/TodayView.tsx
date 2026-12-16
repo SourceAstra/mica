@@ -261,7 +261,7 @@ export function TodayView({
 
   const allColumnTopics: ColumnSubtopic[] = columnClusters.flatMap((cl) => cl.subtopics || []);
   const scopedTopics = domain
-    ? allColumnTopics.filter((t) => t.domain === domain)
+    ? allColumnTopics.filter((t) => t.topic === domain)
     : allColumnTopics;
   const sortedTopics = [...(scopedTopics.length ? scopedTopics : allColumnTopics)].sort(
     (a, b) => b.score - a.score,
@@ -269,9 +269,9 @@ export function TodayView({
   const topColumnTopics: ColumnSubtopic[] = [];
   const perDomainCount = new Map<string, number>();
   for (const t of sortedTopics) {
-    const used = perDomainCount.get(t.domain) ?? 0;
+    const used = perDomainCount.get(t.topic) ?? 0;
     if (!domain && used >= 2) continue;
-    perDomainCount.set(t.domain, used + 1);
+    perDomainCount.set(t.topic, used + 1);
     topColumnTopics.push(t);
     if (topColumnTopics.length >= 4) break;
   }
@@ -496,12 +496,12 @@ export function TodayView({
                   key={topic.id}
                   className="workspace-row v5-today-topic-row"
                   onClick={() =>
-                    openLibraryColumn ? openLibraryColumn(topic.domain) : go("library")
+                    openLibraryColumn ? openLibraryColumn(topic.topic) : go("library")
                   }
                 >
                   <span className="workspace-fill">
                     <span className="v5-today-topic-badges v5-tabular">
-                      <span className="v5-badge mica">{topic.domain}</span>
+                      <span className="v5-badge mica">{topic.topic}</span>
                       <span className="v5-badge neutral">{topic.doc_count} 篇聚合</span>
                       {topic.anchored_count > 0 && (
                         <span className="v5-badge neutral">L2/L3 {topic.anchored_count}</span>

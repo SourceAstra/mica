@@ -184,6 +184,18 @@ def _ensure_item_topics(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX IF NOT EXISTS item_topics_topic ON item_topics(topic, item_id)")
 
 
+# 专题清单兼「专题→领域」绑定：领域只在任务画像里定义，专题必须挂在某个领域下。
+def _ensure_library_topics(db: sqlite3.Connection) -> None:
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS library_topics (
+            topic TEXT PRIMARY KEY,
+            domain TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )"""
+    )
+
+
 register_shared_schema("workspace_settings", _ensure_workspace_settings)
 register_shared_schema("paper_downloads", _ensure_paper_downloads)
 register_shared_schema("item_topics", _ensure_item_topics)
+register_shared_schema("library_topics", _ensure_library_topics)

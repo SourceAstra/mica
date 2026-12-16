@@ -317,12 +317,15 @@ class ProfileStore:
         if not domains:
             return [], hashlib.sha256(b"[]").hexdigest()
         placeholders = ",".join("?" for _ in domains)
+        # 领域由专题绑定派生：按条目专题的绑定领域归组统计画像资料覆盖。
         rows = db.execute(
-            f"""SELECT i.id,i.domain,i.revision_id,r.metadata,
+            f"""SELECT i.id,i.revision_id,r.metadata,lt.domain,
                        json_extract(r.metadata,'$.status') AS status
-                FROM items i JOIN item_revisions r
-                  ON r.item_id=i.id AND r.revision_id=i.revision_id
-                WHERE i.domain IN ({placeholders}) ORDER BY i.domain,i.id""",
+                FROM items i
+                JOIN item_topics it ON it.item_id=i.id
+                JOIN library_topics lt ON lt.topic=it.topic
+                JOIN item_revisions r ON r.item_id=i.id AND r.revision_id=i.revision_id
+                WHERE lt.domain IN ({placeholders}) ORDER BY lt.domain,i.id""",
             domains,
         )
         groups: dict[str, list[Any]] = {domain: [] for domain in domains}
@@ -377,9 +380,13 @@ class ProfileStore:
         return {
             "draft": draft,
             "active": active,
+            # 引导页「已有资料分布」按专题绑定的领域统计，不再读条目上的主专题名。
             "existing_domains": [
                 r[0]
-                for r in db.execute("SELECT DISTINCT domain FROM items ORDER BY domain")
+                for r in db.execute(
+                    "SELECT DISTINCT lt.domain FROM item_topics it JOIN library_topics lt ON lt.topic=it.topic"
+                    " JOIN items i ON i.id=it.item_id ORDER BY lt.domain"
+                )
             ],
             "coverage": coverage,
             "recommended_sources": recommended_sources,

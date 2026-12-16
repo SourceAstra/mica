@@ -47,7 +47,7 @@ from mica.channels.protocol import (
     SignalCardView,
 )
 from mica.knowledge.sources import public_url
-from mica.knowledge.workspace import MAX_SOURCE_BYTES, WorkspaceError
+from mica.knowledge.workspace import WorkspaceError, max_source_bytes
 
 LOGGER = logging.getLogger(__name__)
 
@@ -684,17 +684,18 @@ class BaseChannelPlugin:
         clean = (url or "").strip()
         if not clean.startswith(("http://", "https://")):
             raise WorkspaceError(f"{self.manifest.name}文件缺少有效下载地址", 422)
-        too_large = f"{self.manifest.name}文件超过 {MAX_SOURCE_BYTES // 1024 // 1024} MiB 限制"
+        limit = max_source_bytes()
+        too_large = f"{self.manifest.name}文件大小超过系统设置 {limit / 1048576:g} MB 限制"
         with self._http_client().stream("GET", public_url(clean)) as resp:
             if resp.status_code != 200:
                 raise WorkspaceError(f"{self.manifest.name}下载文件失败 ({resp.status_code})", 502)
             length = resp.headers.get("content-length")
-            if length is not None and (not length.isdecimal() or int(length) > MAX_SOURCE_BYTES):
+            if length is not None and (not length.isdecimal() or int(length) > limit):
                 raise WorkspaceError(too_large, 413)
             buf = bytearray()
             for chunk in resp.iter_bytes(65536):  # 逐块限长：对端文件大小不可信，不能整包读入
                 buf.extend(chunk)
-                if len(buf) > MAX_SOURCE_BYTES:
+                if len(buf) > limit:
                     raise WorkspaceError(too_large, 413)
         return bytes(buf)
 

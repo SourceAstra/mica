@@ -283,7 +283,7 @@ class QuestionStore:
         return self._normalize(q)
 
     def _valid_matches(self, question: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
-        # P04: 复用统一检索内核召回 Top-15 正式发布页，再在固定读快照内做覆盖率与证据一致性校验
+        # P04: 召回已发布知识页与资料库入库线索，同域 0 命中时跨领域回退检索
         kw = (question.get("public_query") or question.get("keyword") or "").strip()
         ans_page_id = str((question.get("answer") or {}).get("knowledge_id") or "")
         if not kw:
@@ -297,72 +297,112 @@ class QuestionStore:
         rt.coordinator.ensure_indexed(sync_relations=False)
         pq = rt.processor.build_query(kw)
         dom = (question.get("domain") or "").strip()
-        flt = RetrievalFilter(
-            domains=(dom,) if dom else (),
-            scope="active",
-            source_types=("knowledge_page",),
-        )
-        doc_res = rt.pipeline.search_docs(kw, flt, limit=15)
-        page_ids = list(
-            dict.fromkeys(
-                str(h.meta.get("source_id") or "")
-                for h in doc_res.hits
-                if h.meta.get("source_id")
-            )
-        )
-        if ans_page_id and ans_page_id not in page_ids:
-            page_ids.append(ans_page_id)
 
-        with self.workspace.connection() as db:
-            db.execute("BEGIN")
-            seq = db.execute(
-                "SELECT COALESCE(MAX(seq),0) FROM knowledge_revisions"
-            ).fetchone()[0]
-            if not page_ids:
-                return [], seq
-            ph = ",".join("?" for _ in page_ids)
-            rows = db.execute(
-                f"SELECT r.* FROM knowledge_pages p JOIN knowledge_revisions r ON r.revision_id=p.revision_id "
-                f"WHERE p.status='active' AND p.id IN ({ph})",
-                page_ids,
-            ).fetchall()
-            by_id = {r["page_id"]: r for r in rows}
-            matches = []
-            for pid in page_ids:
-                row = by_id.get(pid)
-                if row is None:
-                    continue
-                entry = self.knowledge._entry(row)
-                if dom and entry["domain"] != dom:
-                    continue
-                if entry.get("verification_decision") == "block":
-                    continue
-                try:
-                    body_bytes = self.workspace.read_object(row["body_hash"])
-                    item = self.knowledge._evidence(
-                        db, entry["source_item_id"], entry["source_revision_id"]
-                    )
-                except WorkspaceError as exc:
-                    if exc.status in (404, 409):
-                        continue
-                    raise
-                if any(
-                    entry.get(key) != item.get(key)
-                    for key in ("excerpt", "source_sha256", "start_line", "end_line")
-                ):
-                    continue
-                hay = "\n".join(
-                    (
-                        entry.get("title", ""),
-                        entry.get("excerpt", ""),
-                        entry.get("conditions", ""),
-                        body_bytes.decode("utf-8", errors="replace"),
-                    )
-                )
-                anchor_cov, cjk_cov = query_token_coverage(pq, hay)
-                if anchor_cov < 0.8 or cjk_cov < 0.6:
-                    continue
-                matches.append(entry)
+        def _resolve_hits(doc_hits: list[Any], *, strict_domain: bool) -> tuple[list[dict[str, Any]], int]:
+            page_ids = list(dict.fromkeys(
+                str(h.meta.get("source_id") or "") for h in doc_hits
+                if h.meta.get("source_id") and (h.meta.get("source_type") or "knowledge_page") == "knowledge_page"
+            ))
+            item_ids = list(dict.fromkeys(
+                str(h.meta.get("source_id") or "") for h in doc_hits
+                if h.meta.get("source_id") and h.meta.get("source_type") == "item"
+            ))
+            if ans_page_id and ans_page_id not in page_ids:
+                page_ids.append(ans_page_id)
+
+            with self.workspace.connection() as db:
+                db.execute("BEGIN")
+                seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM knowledge_revisions").fetchone()[0]
+                page_matches: list[dict[str, Any]] = []
+                covered_items: set[str] = set()
+                if page_ids:
+                    ph = ",".join("?" for _ in page_ids)
+                    rows = db.execute(
+                        f"SELECT r.* FROM knowledge_pages p JOIN knowledge_revisions r ON r.revision_id=p.revision_id "
+                        f"WHERE p.status='active' AND p.id IN ({ph})",
+                        page_ids,
+                    ).fetchall()
+                    by_id = {r["page_id"]: r for r in rows}
+                    for pid in page_ids:
+                        row = by_id.get(pid)
+                        if row is None:
+                            continue
+                        entry = self.knowledge._entry(row)
+                        if strict_domain and dom and entry.get("primary_topic") != dom:
+                            continue
+                        if entry.get("verification_decision") == "block":
+                            continue
+                        try:
+                            body_bytes = self.workspace.read_object(row["body_hash"])
+                            item = self.knowledge._evidence(db, entry["source_item_id"], entry["source_revision_id"])
+                        except WorkspaceError as exc:
+                            if exc.status in (404, 409):
+                                continue
+                            raise
+                        if any(entry.get(k) != item.get(k) for k in ("excerpt", "source_sha256", "start_line", "end_line")):
+                            continue
+                        hay = "\n".join((entry.get("title", ""), entry.get("excerpt", ""), entry.get("conditions", ""), body_bytes.decode("utf-8", errors="replace")))
+                        anchor_cov, cjk_cov = query_token_coverage(pq, hay)
+                        if anchor_cov < 0.5 or cjk_cov < 0.4:
+                            continue
+                        covered_items.add(str(entry["source_item_id"]))
+                        page_matches.append(entry | {"source_type": "knowledge_page"})
+
+                item_matches: list[dict[str, Any]] = []
+                cand_items = [iid for iid in item_ids if iid not in covered_items]
+                if cand_items:
+                    ph = ",".join("?" for _ in cand_items)
+                    i_rows = db.execute(
+                        f"SELECT i.id, i.revision_id, i.primary_topic, r.metadata, r.text_hash, "
+                        f"COALESCE(c.disposition, 'keep') AS disposition "
+                        f"FROM items i JOIN item_revisions r ON r.revision_id=i.revision_id "
+                        f"LEFT JOIN library_curation c ON c.item_id=i.id AND c.revision_id=i.revision_id "
+                        f"WHERE i.id IN ({ph})",
+                        cand_items,
+                    ).fetchall()
+                    by_iid = {r["id"]: r for r in i_rows}
+                    topic_map: dict[str, set[str]] = {}
+                    if strict_domain and dom:
+                        for tr in db.execute(f"SELECT item_id, topic FROM item_topics WHERE item_id IN ({ph})", cand_items).fetchall():
+                            topic_map.setdefault(str(tr["item_id"]), set()).add(str(tr["topic"]))
+                    for iid in cand_items:
+                        row = by_iid.get(iid)
+                        if row is None or row["disposition"] == "archive":
+                            continue
+                        meta = json.loads(row["metadata"] or "{}")
+                        if meta.get("status") in ("withdrawn", "archived", "revoked", "deleted") or meta.get("withdrawn"):
+                            continue
+                        if strict_domain and dom and row["primary_topic"] != dom and dom not in topic_map.get(iid, ()):
+                            continue
+                        body_text = ""
+                        if row["text_hash"]:
+                            try:
+                                body_text = self.workspace.read_object(row["text_hash"]).decode("utf-8", errors="replace")[:16000]
+                            except WorkspaceError as exc:
+                                if exc.status not in (404, 409):
+                                    raise
+                        hay = "\n".join((str(meta.get("title") or ""), str(meta.get("excerpt") or ""), str(meta.get("summary") or ""), body_text))
+                        anchor_cov, cjk_cov = query_token_coverage(pq, hay)
+                        if anchor_cov < 0.5 or cjk_cov < 0.4:
+                            continue
+                        item_matches.append({
+                            "id": row["id"],
+                            "revision_id": row["revision_id"],
+                            "source_type": "item",
+                            "title": str(meta.get("title") or row["id"]),
+                            "primary_topic": str(row["primary_topic"] or ""),
+                            "excerpt": str(meta.get("excerpt") or "")[:240],
+                            "status": str(meta.get("status") or ""),
+                        })
+            return page_matches + item_matches, seq
+
+        flt = RetrievalFilter(domains=(dom,) if dom else (), scope="active", source_types=("knowledge_page", "item"))
+        matches, seq = _resolve_hits(rt.pipeline.search_docs(kw, flt, limit=15).hits, strict_domain=bool(dom))
+        if not matches and dom:
+            matches, seq = _resolve_hits(
+                rt.pipeline.search_docs(kw, RetrievalFilter(domains=(), scope="active", source_types=("knowledge_page", "item")), limit=15).hits,
+                strict_domain=False,
+            )
         return matches, seq
 
     def check(self, question_id: str, *, revision_id: str) -> dict[str, Any]:
@@ -380,7 +420,8 @@ class QuestionStore:
         new_hits = [m for m in matches if m["revision_id"] not in prev_progress]
         answer = question.get("answer")
         if answer and not any(
-            m["id"] == answer["knowledge_id"]
+            m.get("source_type", "knowledge_page") == "knowledge_page"
+            and m["id"] == answer["knowledge_id"]
             and m["revision_id"] == answer["knowledge_revision_id"]
             for m in matches
         ):
@@ -441,11 +482,14 @@ class QuestionStore:
         if question["revision_id"] != revision_id or question["status"] in ("archived", "closed"):
             raise WorkspaceError("问题版本已变化或已归档", 409)
         matches, seq = self._valid_matches(question)
-        if not any(
-            entry["id"] == knowledge_id and entry["revision_id"] == knowledge_revision_id
-            for entry in matches
-        ):
+        matched = next(
+            (entry for entry in matches if entry["id"] == knowledge_id and entry["revision_id"] == knowledge_revision_id),
+            None,
+        )
+        if matched is None:
             raise WorkspaceError("答复证据不是当前有效的匹配修订，请重新检查", 409)
+        if matched.get("source_type", "knowledge_page") != "knowledge_page":
+            raise WorkspaceError("资料库线索需精读发布为知识页后再确认回答", 409)
         with self.workspace.connection(write=True) as db:
             if self._row(db, question_id)["revision_id"] != revision_id:
                 raise WorkspaceError("问题版本已变化，请刷新", 409)
@@ -549,7 +593,7 @@ class QuestionStore:
             has_recent = False
             with self.workspace.connection() as db:
                 if db.execute(
-                    "SELECT 1 FROM knowledge_revisions WHERE json_extract(metadata,'$.domain')=? AND json_extract(metadata,'$.branch')=? AND json_extract(metadata,'$.updated_at')>=? LIMIT 1",
+                    "SELECT 1 FROM knowledge_revisions WHERE json_extract(metadata,'$.primary_topic')=? AND json_extract(metadata,'$.branch')=? AND json_extract(metadata,'$.updated_at')>=? LIMIT 1",
                     (b["domain"], b["name"], sixty_days_ago),
                 ).fetchone():
                     has_recent = True

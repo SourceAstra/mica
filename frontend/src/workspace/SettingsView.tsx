@@ -39,6 +39,8 @@ import { RemoteOpsSettings } from "../channels/RemoteOpsSettings";
 import { DomainPolicySettings, type DomainPolicySection } from "./DomainPolicySettings";
 import { ModelSettings } from "./ModelSettings";
 import { OutputLanguageSettings } from "./OutputLanguageSettings";
+import { CUSTOM_PPT_SKILL, filterPptSkillsByEngine, sortPptSkills } from "./StudioPptPreview";
+import type { PptEngine, PptSkillMeta } from "./StudioPptPreview";
 import {
   applyTextScalePct,
   loadTextScalePct,
@@ -250,10 +252,30 @@ export function SettingsView({
     note: string;
   } | null>(null);
   const [backups, setBackups] = useState<{ name: string; size_bytes: number }[]>([]);
-  // 创作台专属设置：演讲 PPT（NotebookLM）与微信公众号
-  const [pptCfg, setPptCfg] = useState<{ enabled: boolean; format: string; style: string; prompt: string; auto_delete_notebook: boolean; cli_path: string }>({ enabled: false, format: "pptx", style: "detailed", prompt: "", auto_delete_notebook: true, cli_path: "" });
+  // 创作台专属设置：演讲 PPT（NotebookLM / 内置原生 PPTX 双引擎）与微信公众号
+  const [pptCfg, setPptCfg] = useState<{
+    enabled: boolean;
+    engine: PptEngine;
+    format: string;
+    style: string;
+    skill_name: string;
+    prompt: string;
+    auto_delete_notebook: boolean;
+    cli_path: string;
+  }>({
+    enabled: false,
+    engine: "notebooklm",
+    format: "pptx",
+    style: "detailed",
+    skill_name: "default_deck",
+    prompt: "",
+    auto_delete_notebook: true,
+    cli_path: "",
+  });
+  const [pptSkills, setPptSkills] = useState<PptSkillMeta[]>([]);
   const [creatorProfile, setCreatorProfile] = useState<{ enabled: boolean; identity: string; voice: string; daily_ideas: { max_items: number } } | null>(null);
   const [pptCliOk, setPptCliOk] = useState(false);
+  const [nativeModelOk, setNativeModelOk] = useState(false);
   const [libreofficeOk, setLibreofficeOk] = useState(true);
   // NotebookLM 连接状态（独立于 loadAll，避免 CLI 检测拖慢整页）
   const [nbConn, setNbConn] = useState<NotebookLMConnection | null>(null);
@@ -292,18 +314,29 @@ export function SettingsView({
       api<{ value: { mode: "auto_default" | "manual_strict"; forbid_local_external?: boolean } }>("/autonomy"),
       api<{ logs: typeof autoLogs }>("/autonomy/logs"),
       api<NonNullable<typeof storage>>("/storage/usage"),
-      api<{ ppt: typeof pptCfg; ppt_cli_available: boolean; libreoffice_available?: boolean }>("/settings/studio-channels").catch(() => null),
+      api<{ ppt: typeof pptCfg; ppt_cli_available: boolean; native_model_available?: boolean; libreoffice_available?: boolean }>("/settings/studio-channels").catch(() => null),
+      api<{ slots?: { ppt?: PptSkillMeta[] } }>("/skills?slot=ppt").catch(() => null),
       api<NonNullable<typeof wxCfg>>("/settings/wechat").catch(() => null),
       api<{ profile: NonNullable<typeof creatorProfile> }>("/creator/profile").catch(() => null),
       api<{ backups: typeof backups }>("/storage/backups"),
     ])
-      .then(([au, al, st, sc, wx, cpr, bk]) => {
+      .then(([au, al, st, sc, psk, wx, cpr, bk]) => {
         setAutonomyMode(au.value.mode);
         setForbidLocalExternal(Boolean(au.value.forbid_local_external));
         setAutoLogs(al.logs);
         setStorage(st);
         setBackups(bk.backups);
-        if (sc) { setPptCfg(sc.ppt); setPptCliOk(Boolean(sc.ppt_cli_available)); setLibreofficeOk(sc.libreoffice_available ?? true); }
+        if (sc) {
+          setPptCfg({
+            ...sc.ppt,
+            engine: (sc.ppt.engine === "native" ? "native" : "notebooklm"),
+            skill_name: sc.ppt.skill_name || "default_deck",
+          });
+          setPptCliOk(Boolean(sc.ppt_cli_available));
+          setNativeModelOk(Boolean(sc.native_model_available));
+          setLibreofficeOk(sc.libreoffice_available ?? true);
+        }
+        if (psk?.slots?.ppt) setPptSkills(sortPptSkills(psk.slots.ppt));
         if (wx) setWxCfg(wx);
         if (cpr) setCreatorProfile(cpr.profile);
       })
@@ -317,11 +350,11 @@ export function SettingsView({
     }
   }, [tab, loadedOtherTabs]);
 
-  // 进入「偏好与创作 → 创作台 → 演讲 PPT」时检测 NotebookLM 连接（独立请求，不阻塞其他设置加载）
+  // 进入「偏好与创作 → 创作台 → 演讲 PPT」且选用 NotebookLM 引擎时检测连接
   useEffect(() => {
-    if (tab === "preferences" && preferenceTab === "studio" && studioTab === "ppt" && nbConn === null && !nbChecking) checkNotebookLM();
+    if (tab === "preferences" && preferenceTab === "studio" && studioTab === "ppt" && pptCfg.engine !== "native" && nbConn === null && !nbChecking) checkNotebookLM();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, preferenceTab, studioTab]);
+  }, [tab, preferenceTab, studioTab, pptCfg.engine]);
 
   const selectTab = (section: SettingsTab, subtab?: SettingsSubtab, app?: string) => {
     setError("");
@@ -456,22 +489,36 @@ export function SettingsView({
                 label="创作台设置分区"
               />
               {studioTab === "ppt" && (
-          <section className="settings-panel workspace-form" aria-label="演讲 PPT（NotebookLM）">
+          <section className="settings-panel workspace-form" aria-label="演讲 PPT">
             <div className="workspace-toolbar">
               <div className="workspace-fill">
-                <h2 style={{ margin: 0 }}>演讲 PPT（NotebookLM）</h2>
+                <h2 style={{ margin: 0 }}>演讲 PPT</h2>
                 <p className="workspace-note" style={{ margin: "4px 0 0" }}>
-                  可选 · 按需手动触发：在创作台「审计与定稿」一键把当前正文交给 NotebookLM 生成演讲 PPT（不改写正文）。
+                  支持 NotebookLM（视觉信息图）与内置大模型（全页原生可编辑 PPTX）双引擎，按需一键把定稿正文转为演讲 PPT。
                 </p>
               </div>
-              <StatusPill tone={nbConn ? (nbConn.status === "ok" ? "ok" : "warn") : (pptCliOk ? "ok" : "warn")}>
-                {nbConn
-                  ? ({ ok: "已连接", cli_missing: "未安装 CLI", cli_incompatible: "CLI 版本不兼容", not_logged_in: "未登录", timeout: "检测超时", error: "检测失败" } as Record<string, string>)[nbConn.status]
-                  : pptCliOk ? "CLI 就绪" : "未安装 notebooklm"}
-              </StatusPill>
+              {pptCfg.engine === "native" ? (
+                <StatusPill tone={nativeModelOk ? "ok" : "warn"}>
+                  {nativeModelOk ? "内置模型就绪" : "未配置对话模型"}
+                </StatusPill>
+              ) : (
+                <StatusPill tone={nbConn ? (nbConn.status === "ok" ? "ok" : "warn") : (pptCliOk ? "ok" : "warn")}>
+                  {nbConn
+                    ? ({ ok: "已连接", cli_missing: "未安装 CLI", cli_incompatible: "CLI 版本不兼容", not_logged_in: "未登录", timeout: "检测超时", error: "检测失败" } as Record<string, string>)[nbConn.status]
+                    : pptCliOk ? "CLI 就绪" : "未安装 notebooklm"}
+                </StatusPill>
+              )}
             </div>
 
-            {/* 连接状态卡：CLI 安装 / Google 登录 / 账号 / Cookie 有效期 */}
+            {pptCfg.engine === "native" ? (
+              <div className="workspace-card v5-nbconn" style={{ padding: "10px 12px" }}>
+                <strong style={{ fontSize: 12.5, display: "block", marginBottom: 4 }}>内置大模型原生 PPTX 引擎</strong>
+                <p className="workspace-note" style={{ margin: 0 }}>
+                  直接调用「设置 → 模型」中已启用的对话模型规划大纲，并通过本地原生渲染器生成可双击编辑的文本、卡片与表格；支持使用本地/私有模型做到数据零出境，当前开放第一梯队 4 套精准排版风格（含盛科企业官方底版）。
+                </p>
+              </div>
+            ) : (
+            /* 连接状态卡：CLI 安装 / Google 登录 / 账号 / Cookie 有效期 */
             <div className="workspace-card v5-nbconn" style={{ padding: "10px 12px" }}>
               <div className="workspace-toolbar" style={{ marginBottom: 6 }}>
                 <strong style={{ fontSize: 12.5 }}>
@@ -582,6 +629,7 @@ export function SettingsView({
                 </details>
               )}
             </div>
+            )}
 
             <label className="workspace-inlinecheck">
               <input
@@ -590,6 +638,30 @@ export function SettingsView({
                 onChange={(e) => setPptCfg((c) => ({ ...c, enabled: e.target.checked }))}
               />
               启用「生成演讲 PPT」入口
+            </label>
+            <label>
+              生成引擎
+              <select
+                value={pptCfg.engine || "notebooklm"}
+                onChange={(e) => {
+                  const nextEngine = e.target.value as PptEngine;
+                  const nextSupported = filterPptSkillsByEngine(pptSkills, nextEngine);
+                  setPptCfg((c) => {
+                    const keep =
+                      c.skill_name === CUSTOM_PPT_SKILL ||
+                      nextSupported.length === 0 ||
+                      nextSupported.some((s) => s.name === c.skill_name);
+                    return {
+                      ...c,
+                      engine: nextEngine,
+                      skill_name: keep ? c.skill_name : (nextSupported[0]?.name || "default_deck"),
+                    };
+                  });
+                }}
+              >
+                <option value="notebooklm">NotebookLM（视觉信息图版 · 全部风格）</option>
+                <option value="native">内置大模型（原生可编辑 PPTX · 第一梯队风格）</option>
+              </select>
             </label>
             <div className="workspace-two">
               <label>
@@ -608,31 +680,72 @@ export function SettingsView({
               </label>
             </div>
             <label>
-              生成提示词（留空使用 NotebookLM 默认）
-              <textarea
-                rows={3}
-                value={pptCfg.prompt}
-                onChange={(e) => setPptCfg((c) => ({ ...c, prompt: e.target.value }))}
-                placeholder="例如：面向芯片工程师的分享版式；每页一个核心论断+数据支撑；中文输出；控制在 12 页以内"
-              />
+              视觉风格模板
+              {(() => {
+                const engineSkills = filterPptSkillsByEngine(pptSkills, pptCfg.engine || "notebooklm");
+                const isCustom = pptCfg.skill_name === CUSTOM_PPT_SKILL;
+                const selectedSkillMeta = isCustom
+                  ? null
+                  : (engineSkills.find((s) => s.name === (pptCfg.skill_name || "default_deck")) ?? engineSkills[0]);
+                const selectVal = isCustom
+                  ? CUSTOM_PPT_SKILL
+                  : (selectedSkillMeta?.name || pptCfg.skill_name || "default_deck");
+                return (
+                  <>
+                    <select
+                      value={selectVal}
+                      onChange={(e) => setPptCfg((c) => ({ ...c, skill_name: e.target.value }))}
+                    >
+                      {engineSkills.length > 0 ? (
+                        engineSkills.map((s) => (
+                          <option key={s.name} value={s.name}>{s.title}</option>
+                        ))
+                      ) : (
+                        <option value="default_deck">默认演讲 PPT 提示词</option>
+                      )}
+                      <option value={CUSTOM_PPT_SKILL}>自定义提示词（手动编写）</option>
+                    </select>
+                    <p className="workspace-note" style={{ margin: "4px 0 0" }}>
+                      {isCustom
+                        ? "独立自定义模式：完全由下方输入的提示词控制 PPT 结构与视觉风格，不套用任何预设模板。"
+                        : (selectedSkillMeta?.description || "")}
+                    </p>
+                  </>
+                );
+              })()}
             </label>
-            <label>
-              notebooklm CLI 路径（可选，留空自动探测本机与独立工具环境）
-              <input value={pptCfg.cli_path} onChange={(e) => setPptCfg((c) => ({ ...c, cli_path: e.target.value }))} placeholder="例如 ~/.notebooklm-venv/bin/notebooklm 或 notebooklm.exe 路径" />
-            </label>
+            {pptCfg.skill_name === CUSTOM_PPT_SKILL && (
+              <label>
+                自定义提示词
+                <textarea
+                  rows={4}
+                  value={pptCfg.prompt}
+                  onChange={(e) => setPptCfg((c) => ({ ...c, prompt: e.target.value }))}
+                  placeholder="例如：面向芯片工程师的技术分享版式；每页一个核心结论+数据支撑；全简体中文输出；控制在 12 页以内"
+                />
+              </label>
+            )}
+            {pptCfg.engine !== "native" && (
+              <label>
+                notebooklm CLI 路径（可选，留空自动探测本机与独立工具环境）
+                <input value={pptCfg.cli_path} onChange={(e) => setPptCfg((c) => ({ ...c, cli_path: e.target.value }))} placeholder="例如 ~/.notebooklm-venv/bin/notebooklm 或 notebooklm.exe 路径" />
+              </label>
+            )}
             {pptCfg.format === "pptx" && !libreofficeOk && (
               <p className="workspace-note" style={{ margin: 0, color: "#9a6700" }}>
                 提示：未检测到 LibreOffice（soffice），PPTX 可正常生成与下载，但无法在工坊内直接预览幻灯片缩略图；安装 LibreOffice 或切换 PDF 格式即可预览。
               </p>
             )}
-            <label className="workspace-inlinecheck">
-              <input
-                type="checkbox"
-                checked={pptCfg.auto_delete_notebook}
-                onChange={(e) => setPptCfg((c) => ({ ...c, auto_delete_notebook: e.target.checked }))}
-              />
-              生成完成后自动清理 NotebookLM 临时笔记本
-            </label>
+            {pptCfg.engine !== "native" && (
+              <label className="workspace-inlinecheck">
+                <input
+                  type="checkbox"
+                  checked={pptCfg.auto_delete_notebook}
+                  onChange={(e) => setPptCfg((c) => ({ ...c, auto_delete_notebook: e.target.checked }))}
+                />
+                生成完成后自动清理 NotebookLM 临时笔记本
+              </label>
+            )}
             <div className="workspace-actions">
               <button
                 type="button"
@@ -642,16 +755,23 @@ export function SettingsView({
                   setStudioBusy(true);
                   setError("");
                   try {
-                    const saved = await api<{ ppt: typeof pptCfg; ppt_cli_available?: boolean; ppt_cli_error?: string; libreoffice_available?: boolean }>("/settings/studio-channels", {
+                    const saved = await api<{
+                      ppt: typeof pptCfg;
+                      ppt_cli_available?: boolean;
+                      native_model_available?: boolean;
+                      ppt_cli_error?: string;
+                      libreoffice_available?: boolean;
+                    }>("/settings/studio-channels", {
                       method: "PUT",
                       body: JSON.stringify(pptCfg),
                     });
                     setPptCfg(saved.ppt);
                     if (saved.ppt_cli_available !== undefined) setPptCliOk(Boolean(saved.ppt_cli_available));
+                    if (saved.native_model_available !== undefined) setNativeModelOk(Boolean(saved.native_model_available));
                     if (saved.libreoffice_available !== undefined) setLibreofficeOk(Boolean(saved.libreoffice_available));
-                    if (saved.ppt_cli_error) setError(saved.ppt_cli_error);
+                    if (saved.ppt_cli_error && saved.ppt.engine !== "native") setError(saved.ppt_cli_error);
                     else setNotice("创作台演讲 PPT 配置已保存。");
-                    checkNotebookLM();
+                    if (saved.ppt.engine !== "native") checkNotebookLM();
                   } catch (e) {
                     setError(message(e));
                   } finally {

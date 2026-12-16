@@ -916,7 +916,7 @@ class MobileV02Tests(unittest.TestCase):
         acc = client.post(f"/api/v1/inbox/mobile/{clips[0]['target_id']}/accept", json={})
         self.assertEqual(acc.status_code, 200)
         self.assertEqual(acc.json()["destination"], "library")
-        self.assertTrue(any(i["filename"] == "serdes_spec.md" and i["visibility"] == "local_only" for i in self.workspace.list_items(query="", domain="", offset=0)["items"]))
+        self.assertTrue(any(i["filename"] == "serdes_spec.md" and i["visibility"] == "local_only" for i in self.workspace.list_items(query="", topic="", offset=0)["items"]))
 
 if __name__ == "__main__":
     unittest.main()

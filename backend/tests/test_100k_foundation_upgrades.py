@@ -549,7 +549,7 @@ def test_group_delete_needs_no_body_and_reimport_reports_withdrawn(_client):
                "languages": ["zh"], "task_question": "检索", "private_constraints": ""}
     draft = profiles.save(profile=profile, revision_id=None)["draft"]["revision_id"]
     profiles.activate(revision_id=profiles.review(revision_id=draft)["draft"]["revision_id"])
-    gid = _client.post("/api/v1/library/item-groups", json={"name": "分组", "domain": "Ops"}).json()["id"]
+    gid = _client.post("/api/v1/library/item-groups", json={"name": "分组", "topic": "Ops"}).json()["id"]
     assert _client.delete(f"/api/v1/library/item-groups/{gid}").status_code == 200
     upload = {"file": ("a.txt", b"body", "text/plain")}
     it = _client.post("/api/v1/library/import", files=upload, data={"domain": "Ops"}).json()["item"]

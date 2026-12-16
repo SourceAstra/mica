@@ -100,12 +100,12 @@ function ReadingCollectionActions({ ws, onKept }: { ws: ReadingWorkspaceResponse
   const showWeb = !paper && normalizeUnifiedVerdict(null, ws.evaluation) === "high_value" && (ws.kept_item_id || ws.source_id);
   if (!showPaper && !showWeb) return null;
 
-  const handleKeep = async (topics: string[]) => {
+  const handleKeep = async (topics: string[], domain: string) => {
     if (!ws.source_id) return;
     const res = await api<{ item: { id: string } }>(
       `/sources/${encodeURIComponent(ws.source_id)}/candidates/${encodeURIComponent(ws.target_id)}/keep`, {
         method: "POST",
-        body: JSON.stringify({ mode: "anchored", scope: "article", topics }),
+        body: JSON.stringify({ mode: "anchored", scope: "article", topics, domain }),
       },
     );
     setPickingTopics(false);
@@ -118,7 +118,7 @@ function ReadingCollectionActions({ ws, onKept }: { ws: ReadingWorkspaceResponse
         {showPaper ? (
           <DiscoveryPaperActions
             paper={{ candidate_id: ws.target_id, downloaded: true, item_id: ws.attachment.item_id ?? null }}
-            title={ws.title} suggestedTopic={ws.domain} showOriginalActions={false} onSaved={onKept}
+            title={ws.title} suggestedDomain={ws.domain} showOriginalActions={false} onSaved={onKept}
           />
         ) : ws.kept_item_id ? (
           <span className="v5-badge mica"><Check size={12} aria-hidden="true" /> 已收入智库</span>
@@ -129,7 +129,7 @@ function ReadingCollectionActions({ ws, onKept }: { ws: ReadingWorkspaceResponse
         )}
       </div>
       {pickingTopics && (
-        <KeepTopicsModal title={ws.title} suggestedTopic={ws.domain}
+        <KeepTopicsModal title={ws.title} suggestedDomain={ws.domain}
           onClose={() => setPickingTopics(false)} onConfirm={handleKeep} />
       )}
     </section>
@@ -577,7 +577,7 @@ export function TechnicalReadingWorkbench({
         body: JSON.stringify({
           title: `${followup ? "精读笔记" : kind === "gemini" ? "Gemini 伴读" : "AI 伴读"} · ${ws.title.slice(0, 60)}`,
           body: content,
-          domain: ws.domain || "未分类",
+          topic: ws.domain || "未分类",
           citations,
           bookmarked: true,
           reading_target_type: targetType,

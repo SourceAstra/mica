@@ -25,7 +25,7 @@ export type CreationRefItem = {
   type: "knowledge_page" | "item" | "note";
   id: string;
   title: string;
-  domain?: string;
+  topic?: string;
   trust_tier?: string;
 };
 

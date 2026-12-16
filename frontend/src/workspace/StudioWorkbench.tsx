@@ -34,6 +34,7 @@ import { ApiError, api, date, kinds, message, streamSse } from "./api";
 import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
 import type { AiOperation } from "./aiOperation";
 import { AiStopButton } from "./AiStopButton";
+import { StudioDeepHuntCard, type DeepHuntRun, type DeepHuntStep } from "./StudioDeepHuntCard";
 import { modelChoiceLabel } from "./modelPool";
 import {
   MarkdownView,
@@ -59,8 +60,8 @@ import type {
 } from "./types";
 import { SharedFigureLibrary } from "./SharedFigureLibrary";
 import { StudioActions } from "./StudioActions";
-import { StudioPptPreview } from "./StudioPptPreview";
-import type { PresentationStatus } from "./StudioPptPreview";
+import { CUSTOM_PPT_SKILL, PptGenerateModal, StudioPptPreview, sortPptSkills } from "./StudioPptPreview";
+import type { PptEngine, PptSkillMeta, PresentationStatus } from "./StudioPptPreview";
 import { VersionCompareView } from "./VersionCompareView";
 import { Empty, FullscreenButton, LocalBadge, Modal, StatusPill, WorkspaceDetail, useFullscreen, withLocalConfirm } from "./ui";
 
@@ -251,9 +252,16 @@ export function StudioWorkbench({
   const [briefSaving, setBriefSaving] = useState(false);
   const [deepFindings, setDeepFindings] = useState<DeepIntelFinding[]>([]);
   const [deepHunting, setDeepHunting] = useState(false);
+  const [huntRuns, setHuntRuns] = useState<DeepHuntRun[]>([]);
+  const [keepingFindingId, setKeepingFindingId] = useState("");
 
   const [pptStatus, setPptStatus] = useState<PresentationStatus | null>(null);
+  const [pptSkills, setPptSkills] = useState<PptSkillMeta[]>([]);
+  const [pptDraftEngine, setPptDraftEngine] = useState<PptEngine>("notebooklm");
+  const [pptDraftSkill, setPptDraftSkill] = useState<string>("default_deck");
+  const [pptCustomPrompt, setPptCustomPrompt] = useState<string>("");
   const [pptBusy, setPptBusy] = useState(false);
+  const [pptModalForce, setPptModalForce] = useState<boolean | null>(null);
   const [fullscreen, setFullscreen] = useFullscreen(active);
   const pptEndpoint = `/outputs/${encodeURIComponent(output.id)}/ppt`;
 
@@ -262,11 +270,32 @@ export function StudioWorkbench({
     const controller = new AbortController();
     void api<PresentationStatus>(pptEndpoint, { signal: controller.signal })
       .then((status) => {
-        if (!controller.signal.aborted) setPptStatus(status);
+        if (!controller.signal.aborted) {
+          setPptStatus(status);
+          if (status.engine || status.default_engine) {
+            setPptDraftEngine((status.engine || status.default_engine) as PptEngine);
+          }
+          if (status.skill_name || status.default_skill_name) {
+            setPptDraftSkill(status.skill_name || status.default_skill_name || "default_deck");
+          }
+        }
       })
       .catch(() => {});
     return () => controller.abort();
   }, [active, pptEndpoint, settingsVersion, record.revision_id]);
+
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    void api<{ slots?: { ppt?: PptSkillMeta[] } }>("/skills?slot=ppt", { signal: controller.signal })
+      .then((res) => {
+        if (!controller.signal.aborted && res.slots?.ppt) {
+          setPptSkills(sortPptSkills(res.slots.ppt));
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [active]);
 
   // 已有成品时切到画布的「演讲 PPT」页签阅读，不弹窗
   const showPpt = () => {
@@ -274,7 +303,12 @@ export function StudioWorkbench({
     setMobilePane("canvas");
   };
 
-  const generatePpt = async (force = false) => {
+  const generatePpt = async (
+    force = false,
+    skillName?: string,
+    engine?: PptEngine,
+    customPrompt?: string,
+  ) => {
     if (pptBusy) return;
     setPptBusy(true);
     setNotice("");
@@ -292,17 +326,43 @@ export function StudioWorkbench({
         setError("请先保存正文，再生成演讲 PPT。");
         return;
       }
+      const trimmedPrompt = (customPrompt ?? pptCustomPrompt).trim();
       const { result: res } = await withLocalConfirm((allowLocal) =>
-        api<{ message: string; decks: PresentationStatus["decks"]; stale?: boolean }>(
+        api<{
+          message: string;
+          decks: PresentationStatus["decks"];
+          stale?: boolean;
+          skill_name?: string;
+          default_skill_name?: string;
+          engine?: PptEngine;
+          default_engine?: PptEngine;
+        }>(
           pptEndpoint,
           {
             method: "POST",
-            body: JSON.stringify({ force, revision_id: record.revision_id, allow_local: allowLocal }),
+            body: JSON.stringify({
+              force,
+              revision_id: record.revision_id,
+              allow_local: allowLocal,
+              ...(skillName ? { skill_name: skillName } : {}),
+              ...(engine ? { engine } : {}),
+              ...(skillName === CUSTOM_PPT_SKILL && trimmedPrompt ? { prompt: trimmedPrompt } : {}),
+            }),
             timeoutMs: 1800000, signal: op.controller.signal, operation: op.operation,
           },
         ),
       );
-      setPptStatus((prev) => ({ generation_enabled: prev?.generation_enabled ?? true, decks: res.decks, stale: Boolean(res.stale) }));
+      setPptStatus((prev) => ({
+        generation_enabled: prev?.generation_enabled ?? true,
+        decks: res.decks,
+        stale: Boolean(res.stale),
+        skill_name: res.skill_name ?? prev?.skill_name,
+        default_skill_name: res.default_skill_name ?? prev?.default_skill_name,
+        engine: res.engine ?? prev?.engine,
+        default_engine: res.default_engine ?? prev?.default_engine,
+      }));
+      if (res.engine) setPptDraftEngine(res.engine);
+      if (res.skill_name) setPptDraftSkill(res.skill_name);
       showPpt();
       setNotice(res.message);
     } catch (e) {
@@ -327,7 +387,26 @@ export function StudioWorkbench({
       showPpt();
       return;
     }
-    await generatePpt(false);
+    if (!pptStatus) {
+      try {
+        const status = await api<PresentationStatus>(pptEndpoint);
+        setPptStatus(status);
+        if (status.engine || status.default_engine) {
+          setPptDraftEngine((status.engine || status.default_engine) as PptEngine);
+        }
+        if (status.skill_name || status.default_skill_name) {
+          setPptDraftSkill(status.skill_name || status.default_skill_name || "default_deck");
+        }
+        if (status.decks.length > 0) {
+          showPpt();
+          return;
+        }
+      } catch (e) {
+        setError(message(e));
+        return;
+      }
+    }
+    setPptModalForce(false);
   };
 
   // 顶栏「更多」下拉（导入/导出/分享/公众号/PPT），点击外部自动收起
@@ -728,7 +807,7 @@ export function StudioWorkbench({
   };
 
   const insertEvidenceCitation = async (
-    targetType: "signal_cluster" | "knowledge_page" | "item",
+    targetType: "signal_cluster" | "knowledge_page" | "item" | "deep_intel",
     targetId: string,
     titleText: string,
     excerptText: string,
@@ -738,11 +817,31 @@ export function StudioWorkbench({
     insertAtCursor(snippet);
     setCanvasView("edit");
     setNotice(`已插入「${titleText}」引用至正文。`);
-    if (targetType === "knowledge_page" || targetType === "signal_cluster") {
+    if (targetType === "knowledge_page" || targetType === "signal_cluster" || targetType === "deep_intel") {
       await api("/usage/cite", {
         method: "POST",
         body: JSON.stringify({ target_type: targetType, target_id: targetId, output_id: outputId }),
       }).catch(() => null);
+    }
+  };
+
+  const keepDeepFinding = async (f: DeepIntelFinding) => {
+    if (keepingFindingId === f.id) return;
+    setKeepingFindingId(f.id);
+    setError("");
+    try {
+      const kept = await api<{ kept_item_id?: string }>(`/deep-intel/${encodeURIComponent(f.id)}/keep`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      const patch = (x: DeepIntelFinding) => (x.id === f.id ? { ...x, status: "kept" as const, kept_item_id: kept.kept_item_id } : x);
+      setDeepFindings((prev) => prev.map(patch));
+      setHuntRuns((prev) => prev.map((r) => ({ ...r, findings: r.findings.map(patch) })));
+      setNotice(`已存入智库「${f.title}」。`);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setKeepingFindingId("");
     }
   };
 
@@ -751,7 +850,7 @@ export function StudioWorkbench({
     target_type: ref.type === "knowledge_page" ? "knowledge_page" : "item",
     source_item_id: ref.source_item_id,
     title: ref.title,
-    domain: ref.domain || "未分类",
+    primary_topic: ref.domain || "未分类",
     summary: ref.excerpt || "",
     trust_tier: ref.trust_tier || "ai_anchored",
     visibility: ref.visibility || "local_only",
@@ -795,39 +894,118 @@ export function StudioWorkbench({
 
   const huntOutputGaps = async (extraGaps = "") => {
     if (deepHunting) return;
+    const runId = crypto.randomUUID();
+    const updateRun = (fn: (r: DeepHuntRun) => DeepHuntRun) => {
+      setHuntRuns((prev) => prev.map((r) => (r.id === runId ? fn(r) : r)));
+    };
     setDeepHunting(true);
+    setDockMode("ai");
+    setMobilePane("dock");
     setError("");
+    setHuntRuns((prev) => [
+      ...prev,
+      {
+        id: runId,
+        focusGap: extraGaps.trim(),
+        status: "running",
+        channels: [],
+        queries: [],
+        steps: [],
+        totalSteps: 0,
+        curating: false,
+        candidateCount: 0,
+        findings: [],
+        summary: "",
+      },
+    ]);
     const op = newAiOperation();
     deepOp.current = op;
     try {
-      const res = await api<{ status?: string; found?: number; message?: string }>("/deep-intel/run", {
-        method: "POST",
-        body: JSON.stringify({
+      await streamSse(
+        "/deep-intel/stream",
+        {
           target_type: "output",
           target_id: outputId,
           extra_gaps: extraGaps,
           model_uid: selectedModelUid,
-        }),
-        timeoutMs: 120000,
-        signal: op.controller.signal,
-        operation: op.operation,
-      });
+        },
+        {
+          signal: op.controller.signal,
+          operation: op.operation,
+          onEvent: (event, data) => {
+            if (event === "plan") {
+              updateRun((r) => ({
+                ...r,
+                focusGap: String(data.focus_gap || r.focusGap || ""),
+                channels: Array.isArray(data.channels) ? data.channels.map(String) : [],
+                queries: Array.isArray(data.queries) ? data.queries.map(String) : [],
+                totalSteps: Number(data.total_steps || 0),
+              }));
+            } else if (event === "search_step") {
+              const step: DeepHuntStep = {
+                index: Number(data.index || 0),
+                total: Number(data.total || 0),
+                channel: String(data.channel || ""),
+                query: String(data.query || ""),
+                added: Number(data.added || 0),
+                total_candidates: Number(data.total_candidates || 0),
+              };
+              updateRun((r) => ({
+                ...r,
+                steps: [...r.steps, step],
+                candidateCount: step.total_candidates,
+              }));
+            } else if (event === "curate_start") {
+              updateRun((r) => ({
+                ...r,
+                curating: true,
+                candidateCount: Number(data.total_candidates ?? data.candidate_count ?? r.candidateCount),
+              }));
+            } else if (event === "finding" && data.finding && typeof data.finding === "object") {
+              const f = data.finding as DeepIntelFinding;
+              updateRun((r) => ({
+                ...r,
+                findings: r.findings.some((x) => x.id === f.id) ? r.findings : [...r.findings, f],
+              }));
+              setDeepFindings((prev) => (prev.some((x) => x.id === f.id) ? prev : [f, ...prev]));
+            } else if (event === "done") {
+              const st = String(data.status || "");
+              const found = Number(data.found ?? 0);
+              const msg = String(data.message || "");
+              if (st === "no_channel") {
+                const errText = msg || "未配置可用联网搜索或学术引擎，无法执行定向深挖。";
+                setError(errText);
+                updateRun((r) => ({ ...r, status: "error", curating: false, error: errText }));
+              } else {
+                const summary = found > 0
+                  ? `已针对本文缺口定向深挖出 ${found} 条一手增量证据。`
+                  : msg || "未检索到新证据增量，已静默跳过。";
+                setNotice(summary);
+                updateRun((r) => ({
+                  ...r,
+                  status: "done",
+                  curating: false,
+                  candidateCount: Number(data.scanned_candidates ?? r.candidateCount),
+                  summary,
+                }));
+              }
+            }
+          },
+        },
+      );
       const listRes = await api<{ findings: DeepIntelFinding[] }>(
         `/deep-intel?target_type=output&target_id=${encodeURIComponent(outputId)}`,
-      );
-      setDeepFindings(listRes.findings || []);
-      if (res.status === "no_channel") {
-        setError(res.message || "未配置可用联网搜索或学术引擎，无法执行定向深挖。");
-      } else {
-        setNotice(
-          (res.found ?? 0) > 0
-            ? `已针对本文缺口定向深挖出 ${res.found} 条一手增量证据。`
-            : res.message || "未检索到新证据增量，已静默跳过。",
-        );
-      }
+      ).catch(() => null);
+      if (listRes?.findings) setDeepFindings(listRes.findings);
     } catch (e) {
-      if (isStopped(op)) setNotice("已停止定向深挖。");
-      else setError(message(e));
+      if (isStopped(op)) {
+        setNotice("已停止定向深挖。");
+        updateRun((r) => ({ ...r, status: "stopped", curating: false, summary: "已手动停止定向深挖。" }));
+      } else {
+        const msg = message(e);
+        setError(msg);
+        updateRun((r) => ({ ...r, status: "error", curating: false, error: msg }));
+      }
     } finally {
       if (deepOp.current === op) deepOp.current = null;
       setDeepHunting(false);
@@ -847,8 +1025,8 @@ export function StudioWorkbench({
   }, [active, outputId, settingsVersion, refreshModels]);
 
   useEffect(() => {
-    if (active && chatMsgs.length) chatBottomRef.current?.scrollIntoView({ block: "nearest" });
-  }, [active, chatMsgs.length]);
+    if (active && (chatMsgs.length || huntRuns.length)) chatBottomRef.current?.scrollIntoView({ block: "nearest" });
+  }, [active, chatMsgs.length, huntRuns]);
 
   useEffect(() => {
     onDirtyChange(outputId, dirty);
@@ -1360,6 +1538,7 @@ export function StudioWorkbench({
         method: "DELETE",
       });
       setChatMsgs([]);
+      setHuntRuns((prev) => prev.filter((r) => r.status === "running"));
     } catch (e) {
       setError(message(e));
     }
@@ -2144,7 +2323,14 @@ export function StudioWorkbench({
                   stale={Boolean(pptStatus.stale)}
                   busy={pptBusy}
                   canRegenerate={Boolean(pptStatus.generation_enabled) && !isAiLocked && !isAiBusy}
-                  onRegenerate={() => void generatePpt(true)}
+                  skills={pptSkills}
+                  activeSkillName={pptStatus.skill_name || pptStatus.default_skill_name || "default_deck"}
+                  activeEngine={pptStatus.engine || pptStatus.default_engine || "notebooklm"}
+                  customPrompt={pptCustomPrompt}
+                  onCustomPromptChange={setPptCustomPrompt}
+                  onRegenerate={(skillName, engine, customPrompt) =>
+                    void generatePpt(true, skillName, engine, customPrompt)
+                  }
                 />
               ) : null}
 
@@ -2156,6 +2342,7 @@ export function StudioWorkbench({
                   isAiLocked={isAiLocked}
                   outlet={outlet}
                   refreshTrigger={actionsRefreshTick}
+                  deepHunting={deepHunting}
                   pinnedContext={[
                     ...pinnedRefs.map((p) => `[${p.title}] ${p.summary}`),
                     ...boundRefs
@@ -2176,8 +2363,6 @@ export function StudioWorkbench({
                     void sendChat(instruction, "revise", isAiLocked, "");
                   }}
                   onHuntGap={(gapQuery) => {
-                    setDockMode("evidence");
-                    setMobilePane("dock");
                     void huntOutputGaps(gapQuery);
                   }}
                 />
@@ -2232,8 +2417,60 @@ export function StudioWorkbench({
                         </div>
                       </div>
 
+                      {showPptAction && (
+                        <div className="workspace-card" style={{ padding: "12px 14px" }}>
+                          <div className="workspace-cardhead">
+                            <strong>2. 演讲 PPT 生成</strong>
+                            {hasPpt && (
+                              <StatusPill tone={pptStatus?.stale ? "warn" : "ok"}>
+                                {pptStatus?.stale ? "正文/配置已更新" : "已生成"}
+                              </StatusPill>
+                            )}
+                          </div>
+                          <p className="workspace-note" style={{ margin: "4px 0 10px" }}>
+                            {hasPpt
+                              ? `当前引擎：${pptDraftEngine === "native" ? "内置大模型（PPTX）" : "NotebookLM（视觉版）"} · 风格：${pptDraftSkill === CUSTOM_PPT_SKILL ? "自定义提示词" : (pptSkills.find((s) => s.name === pptDraftSkill)?.title || pptDraftSkill)}`
+                              : "点击生成后将弹出窗口选择 PPT 引擎与视觉风格模板。"}
+                          </p>
+                          <div className="workspace-actions" style={{ margin: 0 }}>
+                            {hasPpt ? (
+                              <>
+                                <button type="button" className={pptStatus?.stale ? "workspace-btn" : "workspace-primary"} onClick={showPpt}>
+                                  <Presentation size={14} aria-hidden="true" /> 查看演讲 PPT
+                                </button>
+                                {pptStatus?.generation_enabled && (
+                                  <AiStopButton
+                                    className={pptStatus?.stale ? "workspace-primary" : "workspace-btn"}
+                                    busy={pptBusy}
+                                    busyLabel="PPT 生成中…"
+                                    onStop={() => stopAiOperation(pptOp.current)}
+                                    onClick={() => setPptModalForce(true)}
+                                    disabled={pptBusy || isAiLocked || isAiBusy}
+                                    icon={<RefreshCw size={14} aria-hidden="true" />}
+                                  >
+                                    重新生成
+                                  </AiStopButton>
+                                )}
+                              </>
+                            ) : (
+                              <AiStopButton
+                                className="workspace-primary"
+                                busy={pptBusy}
+                                busyLabel="PPT 生成中…"
+                                onStop={() => stopAiOperation(pptOp.current)}
+                                onClick={() => setPptModalForce(true)}
+                                disabled={pptActionDisabled}
+                                icon={<Presentation size={14} aria-hidden="true" />}
+                              >
+                                生成演讲 PPT
+                              </AiStopButton>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
                       <div className="workspace-card" style={{ padding: "12px 14px" }}>
-                        <strong>2. 独立分享与文档导出</strong>
+                        <strong>{showPptAction ? "3. 独立分享与文档导出" : "2. 独立分享与文档导出"}</strong>
                         <div className="workspace-actions" style={{ margin: "8px 0 0" }}>
                           <a
                             className="workspace-btn"
@@ -2244,24 +2481,11 @@ export function StudioWorkbench({
                           <button type="button" className="workspace-btn" onClick={downloadMarkdown}>
                             <Download size={14} /> 导出 Markdown (.md)
                           </button>
-                        {showPptAction && (
-                          <AiStopButton
-                            className="workspace-btn"
-                            busy={pptBusy}
-                            busyLabel="PPT 生成中…"
-                            onStop={() => stopAiOperation(pptOp.current)}
-                            onClick={() => void openPpt()}
-                            disabled={pptActionDisabled}
-                            icon={<Presentation size={14} aria-hidden="true" />}
-                          >
-                            {pptActionLabel}
-                          </AiStopButton>
-                        )}
                         </div>
                       </div>
 
                       <div className="workspace-card" style={{ padding: "12px 14px" }}>
-                        <strong>3. 其他平台渠道稿派生与发布</strong>
+                        <strong>{showPptAction ? "4. 其他平台渠道稿派生与发布" : "3. 其他平台渠道稿派生与发布"}</strong>
                         <p className="workspace-note" style={{ margin: "4px 0 8px" }}>
                           一键派生 Markdown 博客、微博短内容或公众号渠道稿（若尚未定稿将自动以当前草稿生成 Release 后派生）。
                         </p>
@@ -2596,28 +2820,26 @@ export function StudioWorkbench({
                       .filter((f) => f.status !== "dismissed")
                       .map((f) => (
                         <div key={f.id} className="workspace-card" style={{ padding: "9px 11px", marginBottom: 8 }}>
-                          <b style={{ fontSize: 12.5, display: "block", marginBottom: 3 }}>
-                            <a href={f.url} target="_blank" rel="noreferrer">{f.title}</a>
-                          </b>
+                          <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 6, marginBottom: 3 }}>
+                            <b style={{ fontSize: 12.5 }}>
+                              <a href={f.url} target="_blank" rel="noreferrer">{f.title}</a>
+                            </b>
+                            {f.status === "kept" && <span className="v5-badge ok" style={{ flexShrink: 0 }}>✅ 已入智库</span>}
+                          </div>
                           <small style={{ color: "var(--v5-muted)", display: "block", marginBottom: 4 }}>
                             {f.impact} · {f.source} {f.key_params ? `· ${f.key_params}` : ""}
                           </small>
                           <small style={{ display: "block", marginBottom: 6 }}>{f.summary}</small>
                           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                            {f.status === "kept" ? (
-                              <span className="v5-badge ok">已存资料</span>
-                            ) : (
+                            {f.status !== "kept" && (
                               <button
                                 type="button"
                                 className="v5-btn primary"
                                 style={{ padding: "3px 9px", fontSize: 11 }}
-                                onClick={async () => {
-                                  const kept = await api<{ kept_item_id?: string }>(`/deep-intel/${encodeURIComponent(f.id)}/keep`, { method: "POST", body: JSON.stringify({}) });
-                                  setDeepFindings((prev) => prev.map((x) => (x.id === f.id ? { ...x, status: "kept", kept_item_id: kept.kept_item_id } : x)));
-                                  setNotice(`已暂存「${f.title}」。`);
-                                }}
+                                disabled={keepingFindingId === f.id}
+                                onClick={() => void keepDeepFinding(f)}
                               >
-                                暂存资料
+                                {keepingFindingId === f.id ? "存入中…" : "📥 存入智库"}
                               </button>
                             )}
                             <button
@@ -2626,7 +2848,7 @@ export function StudioWorkbench({
                               style={{ padding: "3px 9px", fontSize: 11 }}
                               onClick={() =>
                                 void insertEvidenceCitation(
-                                  "signal_cluster",
+                                  "deep_intel",
                                   f.id,
                                   f.title,
                                   f.summary,
@@ -2651,7 +2873,7 @@ export function StudioWorkbench({
                     <div key={`${d.target_type}:${d.id}`} className="workspace-card" style={{ padding: "9px 11px", marginBottom: 8 }}>
                       <b style={{ fontSize: 12.5, display: "block", marginBottom: 3 }}>{d.title}</b>
                       <small style={{ color: "var(--v5-muted)", display: "block", marginBottom: 6 }}>
-                        {d.reason} · {d.domain}
+                        {d.reason} · {d.primary_topic}
                       </small>
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                         <button
@@ -2672,7 +2894,7 @@ export function StudioWorkbench({
                               d.id,
                               d.title,
                               d.summary || d.title,
-                              `${d.domain} · ${d.reason}`,
+                              `${d.primary_topic} · ${d.reason}`,
                             )
                           }
                         >
@@ -2767,7 +2989,7 @@ export function StudioWorkbench({
             )}
 
             <div className="studio-chatlist">
-              {chatMsgs.length === 0 ? (
+              {chatMsgs.length === 0 && huntRuns.length === 0 ? (
                 <div className="workspace-stack">
                   <p className="workspace-note">
                     输入框默认用于对话讨论（不改动正文）；需要落地时点气泡下的「按此建议改稿」，或用底部「{selectedExcerpt.trim() ? "局部改稿" : "改稿出新版"}」直接生成新版本（点击左侧段落可锚定局部改写）。
@@ -2878,6 +3100,27 @@ export function StudioWorkbench({
                   );
                 })
               )}
+              {huntRuns.map((run) => (
+                <StudioDeepHuntCard
+                  key={run.id}
+                  run={run}
+                  keepingId={keepingFindingId}
+                  chatBusy={chatBusy}
+                  onStop={() => stopAiOperation(deepOp.current)}
+                  onKeep={(f) => void keepDeepFinding(f)}
+                  onInsertCitation={(f) =>
+                    void insertEvidenceCitation("deep_intel", f.id, f.title, f.summary, `${f.source} · ${f.url}`)
+                  }
+                  onReviseWithFinding={(f) =>
+                    void sendChat(
+                      `请结合这条定向补证得到的新证据修订文稿相关段落，保留准确量化口径并补充出处（${f.source} · ${f.url}）：\n\n标题：${f.title}${f.key_params ? `\n关键参数：${f.key_params}` : ""}\n摘要：${f.summary}\n关联价值：${f.why_relevant}`,
+                      "revise",
+                      isAiLocked,
+                      "",
+                    )
+                  }
+                />
+              ))}
               <div ref={chatBottomRef} />
             </div>
 
@@ -2940,7 +3183,7 @@ export function StudioWorkbench({
                 >
                   <Wand2 size={13} aria-hidden="true" /> {selectedExcerpt.trim() ? "局部改稿" : "改稿出新版"}
                 </button>
-                {chatMsgs.length > 0 && (
+                {(chatMsgs.length > 0 || huntRuns.length > 0) && (
                   <button
                     type="button"
                     className="workspace-btn"
@@ -3245,6 +3488,25 @@ export function StudioWorkbench({
             </div>
           </div>
         </Modal>
+      )}
+      {pptModalForce !== null && (
+        <PptGenerateModal
+          skills={pptSkills}
+          initialEngine={pptDraftEngine}
+          initialSkill={pptDraftSkill}
+          initialCustomPrompt={pptCustomPrompt}
+          isRegenerate={hasPpt}
+          dirty={dirty}
+          onClose={() => setPptModalForce(null)}
+          onConfirm={(engine, skillName, customPrompt) => {
+            const force = pptModalForce;
+            setPptModalForce(null);
+            setPptDraftEngine(engine);
+            setPptDraftSkill(skillName);
+            setPptCustomPrompt(customPrompt);
+            void generatePpt(force, skillName, engine, customPrompt);
+          }}
+        />
       )}
       {readingRef && createPortal(
         <TechnicalReadingWorkbench

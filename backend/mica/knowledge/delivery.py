@@ -798,7 +798,7 @@ class DeliveryStore:
             domain_counts = [
                 dict(r)
                 for r in db.execute(
-                    """SELECT json_extract(metadata,'$.domain') AS domain, COUNT(*) AS count
+                    """SELECT json_extract(metadata,'$.primary_topic') AS domain, COUNT(*) AS count
                        FROM knowledge_revisions
                        WHERE json_extract(metadata,'$.updated_at')>=?
                          AND json_extract(metadata,'$.phase')='steady'

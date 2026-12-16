@@ -98,6 +98,7 @@ export function StudioActions({
   outlet = "internal",
   isAiLocked = false,
   refreshTrigger = 0,
+  deepHunting = false,
   onReviseFromAudit,
   onHuntGap,
   onActionDone,
@@ -113,6 +114,7 @@ export function StudioActions({
   outlet?: "internal" | "external";
   isAiLocked?: boolean;
   refreshTrigger?: number;
+  deepHunting?: boolean;
   onReviseFromAudit?: (instruction: string) => void;
   onHuntGap?: (gapQuery: string) => void;
   onActionDone?: () => void;
@@ -180,6 +182,7 @@ export function StudioActions({
 
   const perform = async (action: "audit" | "human_audit" | "finalize") => {
     if (disabled || busy || loading) return;
+    if (action === "human_audit" && !humanVerdict) return;
     if (action === "finalize" && !canFinalizeNow) return;
     // AI 审计可被用户主动停止：请求带操作 id，后端在检查点中止，不落审计结论。
     const op = newAiOperation();
@@ -191,35 +194,39 @@ export function StudioActions({
     setError("");
     setNotice("");
     try {
-      if (action === "audit" || action === "human_audit") {
+      if (action === "audit") {
         await withLocalConfirm((allowLocal) =>
           api(`${base}/audit`, {
             method: "POST",
             signal: controller.signal,
-            operation: action === "audit" ? op.operation : undefined,
+            operation: op.operation,
             timeoutMs: 120000,
-            body: JSON.stringify(
-              action === "audit"
-                ? {
-                    revision_id: record.revision_id,
-                    outlet,
-                    mode: "ai",
-                    pinned_context: pinnedContext,
-                    model_uid: modelUid,
-                    allow_local: allowLocal,
-                  }
-                : {
-                    revision_id: record.revision_id,
-                    outlet,
-                    mode: "human",
-                    verdict: humanVerdict,
-                    note: humanNote,
-                  },
-            ),
+            body: JSON.stringify({
+              revision_id: record.revision_id,
+              outlet,
+              mode: "ai",
+              pinned_context: pinnedContext,
+              model_uid: modelUid,
+              allow_local: allowLocal,
+            }),
           }),
         );
         if (controller.signal.aborted) return;
-        if (action === "human_audit") setNotice("已保存人工审计结论。");
+      } else if (action === "human_audit") {
+        await api(`${base}/audit`, {
+          method: "POST",
+          signal: controller.signal,
+          timeoutMs: 30000,
+          body: JSON.stringify({
+            revision_id: record.revision_id,
+            outlet,
+            mode: "human",
+            verdict: humanVerdict,
+            note: humanNote,
+          }),
+        });
+        if (controller.signal.aborted) return;
+        setNotice("已保存人工审计结论。");
       } else {
         // 当前修订有「评审过且通过」的审计就带上；否则走直接定稿（人工撰稿 / 已定稿过的 AI 稿）
         const withAudit = reviewed && audit?.status === "pass" ? audit : null;
@@ -258,7 +265,6 @@ export function StudioActions({
         if (action === "audit") setNotice("已停止 AI 审计。");
       } else if (!controller.signal.aborted) {
         setError(message(e));
-        if (action !== "finalize") setAudit(null);
       }
     } finally {
       const stopped = controller.signal.aborted && mutation.current === controller;
@@ -453,9 +459,10 @@ export function StudioActions({
                         <button
                           type="button"
                           className="workspace-btn"
+                          disabled={deepHunting}
                           onClick={() => onHuntGap(me.suggested_query || me.gap)}
                         >
-                          联网深挖补证
+                          {deepHunting ? "深挖补证中…" : "联网深挖补证"}
                         </button>
                       )}
                     </div>

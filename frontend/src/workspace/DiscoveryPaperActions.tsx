@@ -5,10 +5,10 @@ import { libraryLocation } from "./routes";
 import { KeepTopicsModal } from "./TopicTagsModal";
 import type { DiscoveryPaper } from "./types";
 
-export function DiscoveryPaperActions({ paper, title, suggestedTopic, disabled, showOriginalActions = true, onSaved }: {
+export function DiscoveryPaperActions({ paper, title, suggestedDomain, disabled, showOriginalActions = true, onSaved }: {
   paper: DiscoveryPaper;
   title: string;
-  suggestedTopic?: string;
+  suggestedDomain?: string;
   disabled?: boolean;
   showOriginalActions?: boolean;
   onSaved: (itemId: string) => void;
@@ -40,10 +40,10 @@ export function DiscoveryPaperActions({ paper, title, suggestedTopic, disabled, 
   };
 
   // 入库不再顺带下载：未下载时提示先点「下载原件」，入库本身不等待网络
-  const keep = async (topics: string[]) => {
+  const keep = async (topics: string[], domain: string) => {
     const result = await api<DiscoveryPaper>(`${path}/keep`, {
       method: "POST",
-      body: JSON.stringify({ topics }),
+      body: JSON.stringify({ topics, domain }),
       timeoutMs: 65000,
     });
     setUpdated(result);
@@ -96,7 +96,7 @@ export function DiscoveryPaperActions({ paper, title, suggestedTopic, disabled, 
       {pickingTopics && (
         <KeepTopicsModal
           title={title}
-          suggestedTopic={suggestedTopic}
+          suggestedDomain={suggestedDomain}
           onClose={() => setPickingTopics(false)}
           onConfirm={keep}
         />
