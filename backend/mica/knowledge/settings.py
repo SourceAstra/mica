@@ -341,7 +341,7 @@ def _reject_truncated_reply(data: Any) -> None:
     reasons = (choice.get("finish_reason") if isinstance(choice, dict) else None, data.get("stop_reason"),
                delta.get("stop_reason") if isinstance(delta, dict) else None, data.get("done_reason"), data.get("status"))
     if any(reason in ("length", "max_tokens", "incomplete", "content_filter") for reason in reasons):
-        raise WorkspaceError("模型提前结束伴读报告，结果未保存", 502)
+        raise WorkspaceError("模型输出被截断，结果未保存", 502)
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -1520,6 +1520,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
         custom_pricing: dict[str, Any] | None = None,
         user_agent: str = "",
         deadline: float | None = None,
+        require_complete: bool = False,
     ) -> str:
         url, endpoint, headers, payload = self._prepare_chat_request(
             base_url=base_url,
@@ -1569,6 +1570,8 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
             )
         # 调用期间用户点了停止：这次结果作废，不让后续流程拿去落库（用量已在上面照常记账）。
         check_cancelled()
+        if require_complete:
+            _reject_truncated_reply(data)
         reply = self._extract_nonstream_reply(protocol, data)
         if not reply:
             raise WorkspaceError("模型返回正文为空", 502)
@@ -2004,6 +2007,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
         strict_model: bool = False,
         validate_reply: Callable[[str], Any] | None = None,
         require_pool: bool = False,
+        require_complete: bool = False,
         max_input_tokens: int = 0,
         before_send: Callable[[sqlite3.Connection], None] | None = None,
     ) -> dict[str, Any]:
@@ -2075,6 +2079,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                         reasoning_fields=chosen["reasoning_fields"],
                         custom_pricing=chosen.get("pricing"),
                         user_agent=str(chosen.get("user_agent") or ""),
+                        **({"require_complete": True} if require_complete else {}),
                     )
                     validated = validate_reply(reply) if validate_reply is not None else None
                 except (httpx.HTTPError, WorkspaceError) as exc:

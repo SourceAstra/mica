@@ -94,6 +94,7 @@ export function StudioActions({
   section,
   disabled,
   pinnedContext = "",
+  pinnedLocal = false,
   modelUid = "",
   outlet = "internal",
   isAiLocked = false,
@@ -110,6 +111,7 @@ export function StudioActions({
   section: "audit" | "finalize";
   disabled: boolean;
   pinnedContext?: string;
+  pinnedLocal?: boolean;
   modelUid?: string;
   outlet?: "internal" | "external";
   isAiLocked?: boolean;
@@ -206,6 +208,7 @@ export function StudioActions({
               outlet,
               mode: "ai",
               pinned_context: pinnedContext,
+              pinned_local: pinnedLocal,
               model_uid: modelUid,
               allow_local: allowLocal,
             }),

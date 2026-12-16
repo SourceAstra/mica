@@ -15,7 +15,7 @@ from typing import Any, Callable
 from mica.config import runtime_config
 from mica.knowledge import material_catalog as catalog
 from mica.knowledge import runlog
-from mica.knowledge.domain_policy import policy_for
+from mica.knowledge.domain_policy import policy_for, single_policy_domain
 from mica.knowledge.gate import VerificationGate
 from mica.knowledge.settings import DEFAULT_DOMAIN_POLICY, DEFAULT_DOMAIN_PROMPTS
 from mica.knowledge.source_recommendations import parse_model_object
@@ -49,6 +49,10 @@ DEFAULT_CREATOR_PROFILE = {
 
 def _idea_tombstoned(db, topic_key: str) -> bool:
     return db.execute("SELECT 1 FROM studio_idea_tombstones WHERE topic_key=?", (topic_key,)).fetchone() is not None
+
+
+def strip_private_sections(body: str) -> str:
+    return re.sub(r"(?m)^## (?:任务背景[^\n]*|[^\n]*`local_only`[^\n]*)\n[\s\S]*?(?=^## |\Z)", "", body).strip()
 
 
 class StudioStore:
@@ -617,6 +621,7 @@ class StudioStore:
         outlet: str = "internal",
         mode: str = "ai",
         pinned_context: str = "",
+        pinned_local: bool = False,
         model_uid: str = "",
         verdict: str = "",
         note: str = "",
@@ -625,7 +630,8 @@ class StudioStore:
         with self.workspace.connection() as db:
             db.execute("BEGIN")
             snapshot = self._snapshot(db, output_id, revision_id)
-            domain = self.workspace.output_policy_domain(db, json.loads(snapshot["revision"]["metadata"]))
+            refs = self.workspace._resolve_bound_references(db, json.loads(snapshot["revision"]["metadata"]))
+            domain = single_policy_domain(ref.get("domain") for ref in refs)
         if snapshot["current_revision_id"] != revision_id:
             raise WorkspaceError("修订已更新，请对当前修订执行审计", 409)
         baseline = self._baseline(snapshot)
@@ -710,7 +716,8 @@ class StudioStore:
             }
             if enabled:
                 pct = {k: round(100 * weights[k] / w_sum) for k in ("accuracy", "rigor", "depth", "clarity")}
-                has_local = bool(evidence and evidence.get("visibility") == "local_only") or ("local_only" in body.lower())
+                has_local = pinned_local or any(r["visibility"] == "local_only" for r in refs)
+                has_local |= bool(evidence and evidence.get("visibility") == "local_only")
                 try:
                     reply = self.settings.invoke_pool_model(
                         app="writing",
@@ -718,7 +725,7 @@ class StudioStore:
                         model_uid=model_uid if model_uid in enabled else "",
                         strict_model=False,
                         validate_reply=lambda raw: parse_model_object(raw, four_dim_scores=dict),
-                        has_local_only=has_local,
+                        has_local_only=has_local or "local_only" in body.lower(),
                         allow_local=allow_local,
                         system=(
                             "你是 Mica 创作台的独立隔离多维质量审计官（不参与前面任何写稿对话，完全客观独立审查，适用于医学/科研/工程/金融等各类专业文档）。\n"
@@ -751,7 +758,7 @@ class StudioStore:
                                             "falsifier_and_gaps": brief["falsifier_and_gaps"],
                                         },
                                         "pinned_evidence": pinned_context[:6000] if pinned_context else "",
-                                        "draft_body": body[:18000],
+                                        "draft_body": body,
                                     }
                                 ),
                             }
@@ -894,103 +901,44 @@ class StudioStore:
             raise WorkspaceError("定稿出口只能为 internal 或 external", 422)
         with self.workspace.connection() as db:
             db.execute("BEGIN")
-            snapshot_check = self._snapshot(db, output_id, revision_id)
-            has_existing_release = bool(
-                db.execute(
-                    "SELECT 1 FROM studio_releases WHERE output_id=? LIMIT 1",
-                    (output_id,),
+            snapshot = self._snapshot(db, output_id, revision_id)
+            metadata = json.loads(snapshot["revision"]["metadata"])
+            requires_review = metadata.get("author_mode") == "ai" and not db.execute(
+                "SELECT 1 FROM studio_releases WHERE output_id=? LIMIT 1", (output_id,)
+            ).fetchone()
+            if not skip_audit:
+                record = db.execute(
+                    "SELECT * FROM studio_audits WHERE id=? AND output_id=? AND revision_id=?",
+                    (audit_id, output_id, revision_id),
                 ).fetchone()
-            )
-        meta_check = json.loads(snapshot_check["revision"]["metadata"])
-        author_mode = meta_check.get("author_mode") or "manual"
-        if author_mode == "ai" and not has_existing_release and skip_audit is True:
+        if snapshot["current_revision_id"] != revision_id:
+            raise WorkspaceError("稿件版本已变更，请刷新后重试", 409)
+        if requires_review and skip_audit:
             raise WorkspaceError("AI 撰稿必须先经过独立审计通过后才可定稿", 422)
-        # 人工撰稿或已完成首次定稿流程的文稿：可直接定稿生成不可变 Release。
-        if skip_audit is True:
-            snapshot = snapshot_check
-            metadata = meta_check
-            baseline = self._baseline(snapshot)
-            body_hash = snapshot["revision"]["body_hash"]
-            _, findings_skip, _ = self._inspect(snapshot, output_id=output_id)
-            if any(f["severity"] == "block" for f in findings_skip):
-                raise WorkspaceError("证据或本地配图检查阻断定稿", 409)
-            manual_audit = {
-                "id": _id(),
+        baseline = self._baseline(snapshot)
+        _, findings, evidence = self._inspect(snapshot, output_id=output_id)
+        if any(f["severity"] == "block" for f in findings):
+            raise WorkspaceError("证据或本地配图检查阻断定稿", 409)
+        if skip_audit:
+            audit_id = _id()
+            audit = {
+                "id": audit_id,
                 "status": "pass",
                 "mode": "manual_skip",
                 "note": "人工撰稿/定稿流程直接定稿（无需强制 AI 审计）",
-                "revision_sha256": body_hash,
-                "evidence_baseline": "",
+                "revision_sha256": snapshot["revision"]["body_hash"],
+                "evidence_baseline": evidence,
                 "created_at": _now(),
             }
-            audit_hash = self.workspace.write_object(_json(manual_audit).encode())
-            release = dict(
-                id=_id(),
-                output_id=output_id,
-                revision_id=revision_id,
-                audit_id=manual_audit["id"],
-                created_at=_now(),
-                scope=outlet,
-                outlet=outlet,
-                saved_time_band=saved_time_band.strip()[:64],
-                title=metadata["title"],
-                kind=metadata.get("kind", "research_memo"),
-                body_sha256=body_hash,
-                revision_sha256=body_hash,
-                evidence_baseline="",
-                baseline_sha256=baseline,
-                derived_from="manual_skip_audit",
-                audit_skipped=True,
-            )
-            digest = self.workspace.write_object(_json(release).encode())
-            with self.workspace.connection(write=True) as db:
-                latest = self._snapshot(db, output_id)
-                if latest["current_revision_id"] != revision_id or self._baseline(latest) != baseline:
-                    raise WorkspaceError("稿件版本已变更，请刷新后重试", 409)
-                existing = db.execute(
-                    "SELECT object_hash FROM studio_releases WHERE output_id=? AND revision_id=?",
-                    (output_id, revision_id),
-                ).fetchone()
-                if not existing:
-                    db.execute(
-                        "INSERT INTO studio_audits VALUES (?,?,?,?,?)",
-                        (manual_audit["id"], output_id, revision_id, baseline, audit_hash),
-                    )
-                    db.execute(
-                        "INSERT INTO studio_releases VALUES (?,?,?,?,?)",
-                        (release["id"], output_id, revision_id, manual_audit["id"], digest),
-                    )
-            runlog.log("STUDIO", "FINALIZE", "skip-audit", title=(metadata.get("title") or "")[:40])
-            final = release if not existing else json.loads(self.workspace.read_object(existing[0]))
-            return final
-        with self.workspace.connection() as db:
-            db.execute("BEGIN")
-            snapshot = self._snapshot(db, output_id, revision_id)
-            record = db.execute(
-                "SELECT * FROM studio_audits WHERE id=? AND output_id=? AND revision_id=?",
-                (audit_id, output_id, revision_id),
-            ).fetchone()
-        if record is None:
-            raise WorkspaceError("审计与所选修订不匹配", 409)
-        audit = json.loads(self.workspace.read_object(record["object_hash"]))
-        baseline = self._baseline(snapshot)
-        if (
-            audit["status"] != "pass"
-            or baseline != record["baseline_hash"]
-            or snapshot["current_revision_id"] != revision_id
-        ):
-            raise WorkspaceError("审计未通过或已失效，请重新审计当前修订", 409)
-        if (
-            (meta_check.get("author_mode") or "manual") == "ai"
-            and not has_existing_release
-            and audit.get("scope") not in ("ai_isolated", "human_review")
-        ):
-            # AI 撰稿的首次定稿只认 AI 审计或人工审计；仅结构快检不算通过
-            raise WorkspaceError("AI 撰稿须经 AI 审计或人工审计通过后才可定稿", 409)
-        _, findings, evidence = self._inspect(snapshot, output_id=output_id)
-        if any(f["severity"] == "block" for f in findings):
-            raise WorkspaceError("证据检查阻断定稿", 409)
-        metadata = json.loads(snapshot["revision"]["metadata"])
+            audit_hash = self.workspace.write_object(_json(audit).encode())
+        else:
+            if record is None:
+                raise WorkspaceError("审计与所选修订不匹配", 409)
+            audit = json.loads(self.workspace.read_object(record["object_hash"]))
+            if audit["status"] != "pass" or baseline != record["baseline_hash"]:
+                raise WorkspaceError("审计未通过或已失效，请重新审计当前修订", 409)
+            if requires_review and audit.get("scope") not in ("ai_isolated", "human_review"):
+                raise WorkspaceError("AI 撰稿须经 AI 审计或人工审计通过后才可定稿", 409)
         release = dict(
             id=_id(),
             output_id=output_id,
@@ -1006,8 +954,10 @@ class StudioStore:
             revision_sha256=audit["revision_sha256"],
             evidence_baseline=audit["evidence_baseline"],
             baseline_sha256=baseline,
-            derived_from="studio_master_release",
+            derived_from="manual_skip_audit" if skip_audit else "studio_master_release",
         )
+        if skip_audit:
+            release["audit_skipped"] = True
         digest = self.workspace.write_object(_json(release).encode())
 
         # 查找关联正式知识页与 claim（用于双锚点反向索引）
@@ -1058,6 +1008,11 @@ class StudioStore:
                 (output_id, revision_id),
             ).fetchone()
             if not existing:
+                if skip_audit:
+                    db.execute(
+                        "INSERT INTO studio_audits VALUES (?,?,?,?,?)",
+                        (audit_id, output_id, revision_id, baseline, audit_hash),
+                    )
                 db.execute(
                     "INSERT INTO studio_releases VALUES (?,?,?,?,?)",
                     (release["id"], output_id, revision_id, audit_id, digest),
@@ -1089,6 +1044,8 @@ class StudioStore:
                             on_learning_event=self._on_usage_event,
                             connection=db,
                         )
+        if skip_audit:
+            runlog.log("STUDIO", "FINALIZE", "skip-audit", title=(metadata.get("title") or "")[:40])
         return json.loads(self.workspace.read_object(existing[0])) if existing else release
 
     def list_releases(self, output_id: str) -> list[dict[str, Any]]:
@@ -1484,7 +1441,7 @@ class StudioStore:
                 if any(ex in meta["title"].lower() for ex in excluded):
                     continue
                 topic_key = hashlib.sha256(
-                    f"{meta['domain']}|{meta['id']}".encode()
+                    f"{meta['primary_topic']}|{meta['id']}".encode()
                 ).hexdigest()[:20]
                 if _idea_tombstoned(db, topic_key):
                     continue
@@ -1533,7 +1490,7 @@ class StudioStore:
                             topic_key,
                             idea_title,
                             meta.get("conditions", ""),
-                            meta["domain"],
+                            meta["primary_topic"],
                             origin,
                             idea_words[2 if is_today else 3],
                             score,
@@ -2024,6 +1981,21 @@ class StudioStore:
         for hook in self._impact_hooks:
             hook(notice)
 
+    @staticmethod
+    def _releases_using_item(db: Connection, item_id: str) -> list:
+        # 多材料引用保存在定稿对应的修订上，不依赖当前草稿或知识页的最新绑定。
+        return db.execute(
+            """SELECT s.output_id, s.id AS release_id,
+                      json_extract(r.metadata, '$.source_id') IS ?1 AS is_key
+               FROM studio_releases s JOIN output_revisions r ON r.revision_id=s.revision_id
+               WHERE json_extract(r.metadata, '$.source_id')=?1 OR EXISTS (
+                   SELECT 1 FROM json_each(r.metadata, '$.references') ref
+                   WHERE json_extract(ref.value, '$.source_item_id')=?1
+                      OR (json_extract(ref.value, '$.type')='item' AND json_extract(ref.value, '$.id')=?1)
+               )""",
+            (item_id,),
+        ).fetchall()
+
     def detect_impact_from_delta(self, entry: dict[str, Any]) -> None:
         kind = entry.get("change_kind", "")
         if kind not in ("UPDATE", "SUPERSEDE", "CONTRADICT", "RETRACT"):
@@ -2042,6 +2014,7 @@ class StudioStore:
 
         with self.workspace.connection() as db:
             refs = db.execute("SELECT * FROM output_claim_refs").fetchall()
+            bound = self._releases_using_item(db, source_item_id) if source_item_id else []
         grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for r in refs:
             hit_claim = bool(claim_ids and r["claim_id"] in claim_ids)
@@ -2055,6 +2028,10 @@ class StudioStore:
             hit_evidence = bool(source_item_id and r["evidence_item_id"] == source_item_id)
             if hit_claim or hit_anchor or hit_evidence:
                 grouped.setdefault((r["output_id"], r["release_id"]), []).append(dict(r))
+        for rel in bound:
+            grouped.setdefault((rel["output_id"], rel["release_id"]), [
+                {"evidence_item_id": source_item_id, "is_key": rel["is_key"]}
+            ])
 
         for (output_id, release_id), matched in grouped.items():
             has_key = any(bool(m["is_key"]) for m in matched)
@@ -2080,21 +2057,15 @@ class StudioStore:
             refs = db.execute(
                 "SELECT * FROM output_claim_refs WHERE evidence_item_id=?", (item_id,)
             ).fetchall()
-            releases = db.execute("SELECT object_hash FROM studio_releases").fetchall()
+            releases = self._releases_using_item(db, item_id)
 
         grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for r in refs:
             grouped.setdefault((r["output_id"], r["release_id"]), []).append(dict(r))
-        for rel_row in releases:
-            rel = json.loads(self.workspace.read_object(rel_row["object_hash"]))
-            ev = rel.get("evidence_baseline") or {}
-            if ev.get("item_id") == item_id:
-                grouped.setdefault((rel["output_id"], rel["id"]), []).append(
-                    {
-                        "evidence_item_id": item_id,
-                        "reason": item.get("withdrawn_reason", "资料已撤回授权"),
-                    }
-                )
+        for rel in releases:
+            grouped.setdefault((rel["output_id"], rel["release_id"]), []).append(
+                {"evidence_item_id": item_id, "reason": item.get("withdrawn_reason", "资料已撤回授权")}
+            )
         for (output_id, release_id), matched in grouped.items():
             self._emit_impact(
                 output_id=output_id,
@@ -2264,7 +2235,7 @@ class StudioStore:
             words = workspace_words(self.workspace)
             md = (
                 f"# Mica {words['change']}\n\n"
-                f"**{entry['title']}**（{entry['domain']} · {entry.get('change_kind', 'NEW')}）\n\n"
+                f"**{entry['title']}**（{entry['primary_topic']} · {entry.get('change_kind', 'NEW')}）\n\n"
                 f"- {words['conditions']}: {entry['conditions']}\n"
                 f"- {words['line']}: {entry['start_line']}–{entry['end_line']} (SHA-256 `{entry['source_sha256'][:16]}`)\n"
                 f"- {words['verdict']}: {entry.get('factual_verdict', 'PASS')}\n"
@@ -2273,20 +2244,17 @@ class StudioStore:
 
         if kind == "comparison_matrix":
             out = self.workspace.get_output(target_id)
-            meta = out["output"]
-            if meta.get("source_id"):
-                item = self.workspace.get_item(meta["source_id"])["item"]
-                if item.get("visibility", "local_only") != "public_source":
-                    raise WorkspaceError(
-                        "P01 隐私拦截：该对比矩阵关联了 local_only 资料与私有约束，严禁仅靠删除字段外发；请基于可公开证据独立生成。",
-                        403,
-                    )
+            if any(ref["visibility"] != "public_source" for ref in out["bound_references"]):
+                raise WorkspaceError(
+                    "P01 隐私拦截：该对比矩阵关联了 local_only 资料与私有约束，严禁仅靠删除字段外发；请基于可公开证据独立生成。",
+                    403,
+                )
             if "本机约束" in out["body"] or "local_only" in out["body"]:
                 raise WorkspaceError(
                     "P01 隐私拦截：对比矩阵包含本机私有约束推演内容，禁止直接生成公开分享卡。",
                     403,
                 )
-            return {"kind": kind, "target_id": target_id, "markdown": out["body"]}
+            return {"kind": kind, "target_id": target_id, "markdown": self.finalized_content(target_id, out)}
 
         raise WorkspaceError("分享卡类型仅支持 knowledge_diff 或 comparison_matrix", 422)
 
@@ -2308,7 +2276,7 @@ class StudioStore:
         release = json.loads(self.workspace.read_object(row["object_hash"]))
         body = self.workspace.read_object(snapshot["revision"]["body_hash"]).decode("utf-8")
         # 剥离本地隐私提醒块，保留语义正文
-        cleaned_body = re.sub(r"\n## (?:任务背景[^\n]*|[^\n]*`local_only`[^\n]*)\n[\s\S]*?(?=\n## |\Z)", "", body).strip()
+        cleaned_body = strip_private_sections(body)
         if channel == "weibo":
             cleaned_body = cleaned_body[:1400] + "\n\n" + workspace_words(self.workspace)["appendix"]
         variant_id = _id()

@@ -76,6 +76,7 @@ type CanvasView =
 type AiPipelinePhase = "idle" | "drafting" | "auditing" | "finalizing" | "error";
 type RevisionRow = Output & { body_sha256: string };
 type ReleaseRow = { id: string; revision_id: string };
+type PinnedRef = Pick<RelatedDoc, "id" | "title" | "summary" | "visibility"> & { target_type: OutputReference["type"] };
 
 const DEFAULT_DOC_TYPES: DomainDocTypeConfig[] = [
   { id: "tech_doc", label: "专业文档 / 报告", rubric: "" },
@@ -181,7 +182,7 @@ export function StudioWorkbench({
 }) {
   const [record, setRecord] = useState<Output>(output);
   const [title, setTitle] = useState(output.title);
-  const [body, setBody] = useState("");
+  const [draftBody, setBody] = useState("");
   const [draftReady, setDraftReady] = useState(false);
   const [dirty, setDraftDirty] = useState(false);
   const draftEdit = useRef({ dirty: false, version: 0 });
@@ -211,6 +212,8 @@ export function StudioWorkbench({
 
   // AI 撰稿流式流水线状态
   const [aiPhase, setAiPhase] = useState<AiPipelinePhase>("idle");
+  const [streamPreview, setStreamPreview] = useState("");
+  const body = aiPhase === "drafting" ? streamPreview : draftBody;
   const [aiStreamModel, setAiStreamModel] = useState("");
   const [aiPipelineError, setAiPipelineError] = useState("");
 
@@ -243,7 +246,14 @@ export function StudioWorkbench({
   const [dockSearch, setDockSearch] = useState("");
   const [readingRef, setReadingRef] = useState<{ type: "knowledge_page" | "item"; id: string } | null>(null);
   const [dockSearching, setDockSearching] = useState(false);
-  const [pinnedRefs, setPinnedRefs] = useState<RelatedDoc[]>([]);
+  const [pinnedRefs, setPinnedRefs] = useState<PinnedRef[]>([]);
+  const pinnedLocal = pinnedRefs.some((p) => p.visibility === "local_only");
+  const auditContext = useCallback((refs: OutputReference[]) => [
+    ...pinnedRefs.map((p) => `[${p.title}] ${p.summary}`),
+    ...refs
+      .filter((r) => !pinnedRefs.some((p) => p.target_type === r.type && p.id === r.id))
+      .map((r) => `[参考材料:${r.title}] ${r.excerpt || ""}`),
+  ].join("\n"), [pinnedRefs]);
 
   // 通用文档契约 Brief、本文主动深挖与 AI 视觉诊断
   const [brief, setBrief] = useState<OutputBrief | null>(null);
@@ -456,10 +466,13 @@ export function StudioWorkbench({
   const outputId = output.id;
   const authorMode = record.author_mode || "manual";
   const isAiLocked = authorMode === "ai" && releases.length === 0;
+  const currentRelease = !dirty && releases.find((r) => r.revision_id === record.revision_id);
+  const needsRelease = authorMode === "ai" && !currentRelease;
   // 仅标题被改（用于输入框高亮提示「待保存的重命名」）
   const titleDirty = title.trim() !== (record.title || "").trim();
   const isAiStreaming = aiPhase === "drafting";
   const isAiBusy = aiPhase === "drafting" || aiPhase === "auditing" || aiPhase === "finalizing";
+  const shareUrl = dirty || isAiStreaming || needsRelease ? undefined : `/api/v1/outputs/${encodeURIComponent(outputId)}/share-html?download=1`;
   const hasPpt = Boolean(pptStatus?.decks.length);
   const showPptAction = !pptStatus || hasPpt || pptStatus.generation_enabled;
   const pptActionDisabled = pptBusy || (!hasPpt && Boolean(pptStatus) && (isAiLocked || isAiBusy));
@@ -571,12 +584,6 @@ export function StudioWorkbench({
     ) => {
       const outlet: "internal" | "external" =
         targetBrief?.doc_type === "wechat_article" ? "external" : "internal";
-      const pinnedContext = [
-        ...pinnedRefs.map((p) => `[${p.title}] ${p.summary}`),
-        ...targetBoundRefs
-          .filter((r) => !pinnedRefs.some((p) => p.target_type === r.type && p.id === r.id))
-          .map((r) => `[参考材料:${r.title}] ${r.excerpt || ""}`),
-      ].join("\n");
       setAiPhase("auditing");
       setNotice("AI 撰稿已完成，正在自动推进至「3.审计」执行独立隔离审计…");
       const op = newAiOperation();
@@ -599,7 +606,8 @@ export function StudioWorkbench({
               revision_id: targetOutput.revision_id,
               outlet,
               mode: "ai",
-              pinned_context: pinnedContext,
+              pinned_context: auditContext(targetBoundRefs),
+              pinned_local: pinnedLocal,
               model_uid: modelUidArg,
               allow_local: allowLocalOnce || retryAllow,
             }),
@@ -661,7 +669,7 @@ export function StudioWorkbench({
         if (pipelineOp.current === op) pipelineOp.current = null;
       }
     },
-    [loadOutputBundle, outputId, pinnedRefs, updated],
+    [auditContext, loadOutputBundle, outputId, pinnedLocal, updated],
   );
 
   const runAiStreamingPipeline = useCallback(
@@ -679,7 +687,8 @@ export function StudioWorkbench({
       setError("");
       setNotice("");
       setCanvasView("read");
-      setBody("");
+      setStreamPreview("");
+      setMobilePane("canvas");
       setDirty(false);
 
       let streamed = "";
@@ -699,7 +708,7 @@ export function StudioWorkbench({
                 setAiStreamModel(String(data.model_uid || ""));
               } else if (eventName === "delta") {
                 streamed += String(data.text || "");
-                setBody(streamed);
+                setStreamPreview(streamed);
               } else if (eventName === "done") {
                 const outObj = data.output as Output | undefined;
                 const bodyStr = typeof data.body === "string" ? data.body : streamed;
@@ -714,14 +723,15 @@ export function StudioWorkbench({
             },
           });
         });
-        if (controller.signal.aborted) return;
+        controller.signal.throwIfAborted();
         if (finishedPayload) {
           const doneOut = (finishedPayload as { output: Output; body: string }).output;
           await loadOutputBundle();
           updated();
+          controller.signal.throwIfAborted();
           await runAuditAndFinalizePipeline(doneOut, targetBrief, targetBoundRefs, modelUidArg, allowedOnce);
         } else {
-          setAiPhase("idle");
+          throw new Error("撰稿连接提前结束，未收到完整稿件。");
         }
       } catch (e) {
         if (controller.signal.aborted) {
@@ -734,6 +744,7 @@ export function StudioWorkbench({
         setAiPipelineError(msg);
         setError(msg);
       } finally {
+        setStreamPreview("");
         if (pipelineOp.current === op) pipelineOp.current = null;
       }
     },
@@ -795,7 +806,7 @@ export function StudioWorkbench({
     if (seed) recallVaultForDraft(seed);
   }, [active, outputId, record.title, recallVaultForDraft]);
 
-  const togglePinned = (doc: RelatedDoc) => {
+  const togglePinned = (doc: PinnedRef) => {
     setPinnedRefs((prev) => {
       const exists = prev.some((p) => p.target_type === doc.target_type && p.id === doc.id);
       if (exists) {
@@ -845,19 +856,12 @@ export function StudioWorkbench({
     }
   };
 
-  const toRelatedDoc = (ref: OutputReference): RelatedDoc => ({
+  const toPinnedRef = (ref: OutputReference): PinnedRef => ({
     id: ref.id,
-    target_type: ref.type === "knowledge_page" ? "knowledge_page" : "item",
-    source_item_id: ref.source_item_id,
+    target_type: ref.type,
     title: ref.title,
-    primary_topic: ref.domain || "未分类",
     summary: ref.excerpt || "",
-    trust_tier: ref.trust_tier || "ai_anchored",
     visibility: ref.visibility || "local_only",
-    score: 1,
-    shared_concepts: [],
-    reason: "带入创作平台",
-    updated_at: "",
   });
 
   const filteredDockRelated = useMemo(() => {
@@ -1039,11 +1043,30 @@ export function StudioWorkbench({
     };
   }, [dirty, onDirtyChange, outputId]);
 
-  const saveDraft = useCallback(async (): Promise<boolean> => {
-    if (!draftReady || !title.trim() || busy) return false;
+  const applySavedDraft = useCallback((doc: { output: Output; body: string }, version: number) => {
+    setRecord(doc.output);
+    setHasAudit(false);
+    setAuditStatus(null);
+    if (draftEdit.current.version !== version) {
+      setNotice("新版本已保存在历史记录中，编辑区保留了期间的手工修改，请确认后保存。");
+      return false;
+    }
+    setTitle(doc.output.title);
+    setBody(doc.body);
+    setDirty(false);
+    return true;
+  }, [setDirty]);
+
+  const saveDraft = useCallback(async (): Promise<Output | null> => {
+    if (!draftReady || busy || isAiStreaming) return null;
+    if (!dirty) return record;
+    if (!title.trim()) {
+      setError("请填写标题后再保存");
+      return null;
+    }
     if (new TextEncoder().encode(body).byteLength > 2 * 1024 * 1024) {
       setError("正文超过 2 MiB，请精简后保存");
-      return false;
+      return null;
     }
     const draftVersion = draftEdit.current.version;
     setBusy(true);
@@ -1060,15 +1083,9 @@ export function StudioWorkbench({
           }),
         },
       );
-      setRecord(d.output);
-      const editedDuringSave = draftEdit.current.version !== draftVersion;
-      if (!editedDuringSave) {
-        setTitle(d.output.title);
-        setBody(d.body);
-        setDirty(false);
-      }
+      const applied = applySavedDraft(d, draftVersion);
       setSavedAt(new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
-      setNotice(editedDuringSave ? "已保存提交时的版本，后续修改待保存。" : "草稿已保存为新版本。");
+      if (applied) setNotice("草稿已保存为新版本。");
       const revRes = await api<{ revisions: RevisionRow[] }>(
         `/outputs/${encodeURIComponent(outputId)}/revisions`,
       );
@@ -1079,18 +1096,18 @@ export function StudioWorkbench({
         setToRev(nextRevs[0].revision_id);
       }
       updated();
-      return true;
+      return applied && !draftEdit.current.dirty ? d.output : null;
     } catch (e) {
       setError(message(e));
-      return false;
+      return null;
     } finally {
       setBusy(false);
     }
-  }, [body, busy, draftReady, outputId, record.id, record.revision_id, setDirty, title, updated]);
+  }, [applySavedDraft, body, busy, dirty, draftReady, isAiStreaming, outputId, record, title, updated]);
 
   // 人工模式切入 AI 撰稿前先保存未落盘正文为历史版本，直接复用原流式生成流水线。
   const startAiDraft = async () => {
-    if (dirty && (!title.trim() || !(await saveDraft()) || draftEdit.current.dirty)) return;
+    if (dirty && !(await saveDraft())) return;
     void runAiStreamingPipeline(brief, boundRefs, selectedModelUid);
   };
 
@@ -1117,39 +1134,37 @@ export function StudioWorkbench({
   }, [allOutputs, record]);
 
   const insertAtCursor = useCallback(
-    (snippet: string) => {
+    (snippet: string, selection?: [number, number]) => {
       const ta = editorRef.current;
       if (ta && canvasView === "edit") {
-        const start = ta.selectionStart ?? body.length;
-        const end = ta.selectionEnd ?? body.length;
-        const next = body.slice(0, start) + snippet + body.slice(end);
-        setBody(next);
+        const [start, end] = selection ?? [ta.selectionStart, ta.selectionEnd];
+        setBody((current) => current.slice(0, start) + snippet + current.slice(end));
         setDirty(true);
         requestAnimationFrame(() => {
           ta.focus();
           ta.setSelectionRange(start + snippet.length, start + snippet.length);
         });
       } else {
-        const sep = body.endsWith("\n") || !body ? "" : "\n\n";
-        setBody(`${body}${sep}${snippet}\n`);
+        setBody((current) => current + (current && !current.endsWith("\n") ? "\n\n" : "") + snippet + "\n");
         setDirty(true);
       }
     },
-    [body, canvasView, setDirty],
+    [canvasView, setDirty],
   );
 
   const insertFiguresAtLine = useCallback(
     (lineIdx: number, figs: FigureItem[], tip?: string) => {
       if (!figs.length) return;
-      const lines = body.replace(/\r\n/g, "\n").split("\n");
-      const safeIdx = Math.max(0, Math.min(lineIdx, lines.length));
       const snippet = figs.map(figureSnippet).join("\n");
-      lines.splice(safeIdx, 0, ...snippet.split("\n"));
-      setBody(normalizeBlankLines(lines.join("\n")));
+      setBody((current) => {
+        const lines = current.replace(/\r\n/g, "\n").split("\n");
+        lines.splice(Math.max(0, lineIdx), 0, snippet);
+        return normalizeBlankLines(lines.join("\n"));
+      });
       setDirty(true);
       setNotice(tip || `已插入配图 ${figs[0].name}（记得点击右上角保存生成新版本）`);
     },
-    [body, setDirty],
+    [setDirty],
   );
 
 
@@ -1193,7 +1208,6 @@ export function StudioWorkbench({
       } catch (e) {
         setError(message(e));
         return null;
-      } finally {
       }
     },
     [outputId],
@@ -1201,9 +1215,23 @@ export function StudioWorkbench({
 
 
 
+  const uploadFigures = useCallback(async (files: File[]) => {
+    const version = draftEdit.current.version;
+    const uploaded: FigureItem[] = [];
+    for (const file of files) {
+      const fig = await uploadFigureFile(file);
+      if (fig) uploaded.push(fig);
+    }
+    if (uploaded.length && draftEdit.current.version !== version) {
+      setNotice("上传期间文稿已变更，图片已保存到配图区，请手动插入。");
+      return [];
+    }
+    return uploaded;
+  }, [uploadFigureFile]);
+
   useEffect(() => {
     const onDocPaste = async (e: globalThis.ClipboardEvent) => {
-      if (!active || !draftReady) return;
+      if (!active || !draftReady || isAiStreaming) return;
       if (mobilePane === "dock" && dockMode !== "figures" && window.innerWidth <= 780) return;
       const activeEl = document.activeElement as HTMLElement | null;
       if (
@@ -1218,11 +1246,7 @@ export function StudioWorkbench({
       const imgs = extractClipboardImages(e.clipboardData);
       if (!imgs.length) return;
       e.preventDefault();
-      const uploaded: FigureItem[] = [];
-      for (const f of imgs) {
-        const fig = await uploadFigureFile(f);
-        if (fig) uploaded.push(fig);
-      }
+      const uploaded = await uploadFigures(imgs);
       if (!uploaded.length) return;
       if (dockMode === "figures") {
         setNotice(`已粘贴保存 ${uploaded.length} 张截图到配图区`);
@@ -1247,8 +1271,15 @@ export function StudioWorkbench({
     draftReady,
     insertFiguresAtLine,
     mobilePane,
-    uploadFigureFile,
+    uploadFigures,
+    isAiStreaming,
   ]);
+
+  const uploadAtCursor = async (files: File[], ta: HTMLTextAreaElement) => {
+    const selection: [number, number] = [ta.selectionStart, ta.selectionEnd];
+    const uploaded = await uploadFigures(files);
+    if (uploaded.length) insertAtCursor(uploaded.map(figureSnippet).join("\n"), selection);
+  };
 
   const handlePasteInEditor = async (
     e: ReactClipboardEvent<HTMLTextAreaElement>,
@@ -1256,13 +1287,7 @@ export function StudioWorkbench({
     const imgs = extractClipboardImages(e.clipboardData);
     if (!imgs.length) return;
     e.preventDefault();
-    for (const file of imgs) {
-      const fig = await uploadFigureFile(file);
-      if (fig) {
-        insertAtCursor(figureSnippet(fig));
-        setNotice(`已粘贴并保存截图配图 ${fig.name}`);
-      }
-    }
+    await uploadAtCursor(imgs, e.currentTarget);
   };
 
   const handleDropInEditor = async (e: DragEvent<HTMLTextAreaElement>) => {
@@ -1286,10 +1311,7 @@ export function StudioWorkbench({
     const files = extractClipboardImages(e.dataTransfer);
     if (files.length > 0) {
       e.preventDefault();
-      for (const f of files) {
-        const fig = await uploadFigureFile(f);
-        if (fig) insertAtCursor(figureSnippet(fig));
-      }
+      await uploadAtCursor(files, e.currentTarget);
     }
   };
 
@@ -1317,11 +1339,7 @@ export function StudioWorkbench({
     }
     const files = extractClipboardImages(e.dataTransfer);
     if (files.length > 0) {
-      const uploaded: FigureItem[] = [];
-      for (const f of files) {
-        const fig = await uploadFigureFile(f);
-        if (fig) uploaded.push(fig);
-      }
+      const uploaded = await uploadFigures(files);
       if (uploaded.length) {
         insertFiguresAtLine(
           lineIdx,
@@ -1334,6 +1352,9 @@ export function StudioWorkbench({
 
 
   const handleImportMarkdown = async (file: File) => {
+    if (busy || isAiStreaming) return;
+    if (dirty && !window.confirm("导入将替换未保存的修改，确定继续？")) return;
+    const version = draftEdit.current.version;
     if (!record?.revision_id) {
       setError("请等待稿件加载完成后再导入");
       return;
@@ -1348,10 +1369,7 @@ export function StudioWorkbench({
         `/outputs/${encodeURIComponent(outputId)}/import-draft`,
         { method: "POST", body: fd },
       );
-      setRecord(res.output);
-      setBody(res.body);
-      setDirty(false);
-      setNotice(`已导入草稿 ${file.name} 并生成新版本。`);
+      if (applySavedDraft(res, version)) setNotice(`已导入草稿 ${file.name} 并生成新版本。`);
       await loadOutputBundle();
       updated();
     } catch (e) {
@@ -1391,10 +1409,16 @@ export function StudioWorkbench({
   };
 
   const loadRevisionAsDraft = async (revId: string) => {
+    if (dirty && !window.confirm("载入历史版本将替换未保存的修改，确定继续？")) return;
+    const version = draftEdit.current.version;
     try {
       const res = await api<{ body: string; output: Output }>(
         `/outputs/${encodeURIComponent(outputId)}/revisions/${encodeURIComponent(revId)}`,
       );
+      if (draftEdit.current.version !== version) {
+        setNotice("文稿已变更，未载入历史版本。");
+        return;
+      }
       setBody(res.body);
       setDirty(true);
       setCanvasView("edit");
@@ -1412,7 +1436,8 @@ export function StudioWorkbench({
   ) => {
     const text = (overrideText ?? chatInput).trim();
     const excerpt = overrideExcerpt !== undefined ? overrideExcerpt : selectedExcerpt;
-    if (!text || chatBusy) return;
+    if (!text || chatBusy || isAiStreaming) return;
+    const version = draftEdit.current.version;
     if (dirty && mode === "revise") {
       setError("改稿前请先保存当前手工修改，以免版本冲突。");
       return;
@@ -1458,13 +1483,11 @@ export function StudioWorkbench({
       ]);
       if (!overrideText) setChatInput("");
       if (data.updated) {
-        setRecord(data.updated.output);
-        setBody(data.updated.body);
-        setDirty(false);
+        const applied = applySavedDraft(data.updated, version);
         setAnchorEndLine(null);
         setSelectedExcerpt("");
         const meta = data.revise_meta as ReviseCardMeta | undefined;
-        setNotice(
+        if (applied) setNotice(
           meta
             ? `${meta.scope === "local" ? "局部锚定改稿" : "全文改稿"}已生成 ${meta.to_ver}（+${meta.added} / -${meta.removed} 行）。`
             : `AI 改稿已生成新版本（${data.model_uid}）。`,
@@ -1472,7 +1495,8 @@ export function StudioWorkbench({
         const loaded = await loadOutputBundle();
         setActionsRefreshTick((t) => t + 1);
         updated();
-        if (autoContinuePipeline && loaded) {
+        if (applied && autoContinuePipeline && !draftEdit.current.dirty &&
+            loaded && loaded.output.revision_id === data.updated.output.revision_id) {
           await runAuditAndFinalizePipeline(
             data.updated.output,
             loaded.brief,
@@ -1495,6 +1519,7 @@ export function StudioWorkbench({
 
   const rollbackRevise = async (fromRevId: string) => {
     if (chatBusy || busy) return;
+    const version = draftEdit.current.version;
     if (dirty) {
       setError("回退版本前请先保存或放弃当前未保存修改。");
       return;
@@ -1516,12 +1541,10 @@ export function StudioWorkbench({
           }),
         },
       );
-      setRecord(saved.output);
-      setBody(saved.body);
-      setDirty(false);
+      const applied = applySavedDraft(saved, version);
       setAnchorEndLine(null);
       setSelectedExcerpt("");
-      setNotice("已回退至改稿前正文并保存为新版本。");
+      if (applied) setNotice("已回退至改稿前正文并保存为新版本。");
       await loadOutputBundle();
       setActionsRefreshTick((t) => t + 1);
       updated();
@@ -1573,18 +1596,20 @@ export function StudioWorkbench({
   };
 
   const ensureReleaseForVariant = async (): Promise<string | null> => {
-    if (releases.length > 0) return releases[0].id;
+    if (currentRelease) return currentRelease.id;
     if (isAiLocked) {
       setError("AI 撰稿须先通过「3.审计」并「4.定稿」后才可派生多平台渠道稿。");
       return null;
     }
-    if (dirty) await saveDraft();
+    const saved = await saveDraft();
+    if (!saved) return null;
+    const version = draftEdit.current.version;
     const res = await api<{ release: ReleaseRow }>(
       `/outputs/${encodeURIComponent(outputId)}/finalize`,
       {
         method: "POST",
         body: JSON.stringify({
-          revision_id: record.revision_id,
+          revision_id: saved.revision_id,
           audit_id: "",
           skip_audit: true,
           confirm: true,
@@ -1592,8 +1617,13 @@ export function StudioWorkbench({
         }),
       },
     );
-    await loadOutputBundle();
-    return res.release?.id || null;
+    const loaded = await loadOutputBundle();
+    if (!loaded) return null;
+    if (draftEdit.current.version !== version || loaded.output.revision_id !== saved.revision_id) {
+      setError("定稿期间文稿已变更，请确认当前版本后重新派生。");
+      return null;
+    }
+    return res.release.id;
   };
 
   const stages: {
@@ -1650,7 +1680,7 @@ export function StudioWorkbench({
     {
       id: "release",
       label: "4.定稿",
-      done: releases.length > 0,
+      done: Boolean(currentRelease),
       running: aiPhase === "finalizing",
       active: canvasView === "stage_finalize",
       locked: isAiLocked && auditStatus !== "pass",
@@ -1781,14 +1811,14 @@ export function StudioWorkbench({
                       onClick={() => { setMoreOpen(false); downloadMarkdown(); }}>
                       <Download size={14} /> 导出 .md
                     </button>
-                    {isAiLocked ? (
+                    {!shareUrl ? (
                       <button type="button" role="menuitem" className="workspace-btn" disabled
-                        title="AI 撰稿须先完成「撰稿 → 审计 → 定稿」后才可分享 HTML">
+                        title="请先保存当前修改，AI 稿还需定稿后才能分享 HTML">
                         <Share2 size={14} /> 分享 HTML
                       </button>
                     ) : (
                       <a role="menuitem" className="workspace-btn"
-                        href={`/api/v1/outputs/${encodeURIComponent(outputId)}/share-html?download=1`}
+                        href={shareUrl}
                         title="生成独立可分享 HTML 技术文档（发飞书/微信群直接阅读）"
                         onClick={() => setMoreOpen(false)}>
                         <Share2 size={14} /> 分享 HTML
@@ -1830,12 +1860,8 @@ export function StudioWorkbench({
               hidden
               onChange={async (e) => {
                 const files = Array.from(e.target.files || []);
-                let count = 0;
-                for (const f of files) {
-                  const res = await uploadFigureFile(f);
-                  if (res) count++;
-                }
-                if (count > 0) setNotice(`已上传并插入 ${count} 张截图`);
+                const uploaded = await uploadFigures(files);
+                if (uploaded.length) setNotice(`已上传 ${uploaded.length} 张图片到配图区`);
                 e.target.value = "";
               }}
             />
@@ -1856,6 +1882,7 @@ export function StudioWorkbench({
                   key={s.id}
                   type="button"
                   title={s.hint}
+                  disabled={isAiStreaming}
                   className={[
                     "studio-stage",
                     s.running ? "running" : "",
@@ -1901,7 +1928,7 @@ export function StudioWorkbench({
               ) : isAiLocked ? (
                 <span>须依次完成 <b>撰稿 → 审计 → 定稿</b> 后即可发布</span>
               ) : (
-                <span className="studio-flowhint">{authorMode === "ai" ? "已定稿 · 可直接发布" : "人工撰稿 · 默认已入定稿流程，可直接发布"}</span>
+                <span className="studio-flowhint">{authorMode === "ai" ? (currentRelease ? "已定稿 · 可直接发布" : "正文已修改，外发前请重新定稿") : "人工撰稿 · 默认已入定稿流程，可直接发布"}</span>
               )}
             </div>
 
@@ -2000,7 +2027,7 @@ export function StudioWorkbench({
           </button>
         </div>
 
-        <div className="studio-split">
+        <div className="studio-split" inert={isAiStreaming}>
           <main
             className={
               mobilePane === "canvas" ? "studio-canvas" : "studio-canvas hide-mobile"
@@ -2340,15 +2367,11 @@ export function StudioWorkbench({
                   section={canvasView === "stage_audit" ? "audit" : "finalize"}
                   disabled={dirty || busy || isAiBusy}
                   isAiLocked={isAiLocked}
+                  pinnedLocal={pinnedLocal}
                   outlet={outlet}
                   refreshTrigger={actionsRefreshTick}
                   deepHunting={deepHunting}
-                  pinnedContext={[
-                    ...pinnedRefs.map((p) => `[${p.title}] ${p.summary}`),
-                    ...boundRefs
-                      .filter((r) => !pinnedRefs.some((p) => p.target_type === r.type && p.id === r.id))
-                      .map((r) => `[参考材料:${r.title}] ${r.excerpt || ""}`),
-                  ].join("\n")}
+                  pinnedContext={auditContext(boundRefs)}
                   modelUid={selectedModelUid}
                   onGoToAudit={() => setCanvasView("stage_audit")}
                   onGoToPublish={() => setCanvasView("stage_publish")}
@@ -2391,7 +2414,7 @@ export function StudioWorkbench({
                       <p className="workspace-description">
                         {authorMode === "manual"
                           ? "人工撰稿默认已进入定稿流程，无需强制审计即可直接推送微信公众号、导出分享或派生多平台渠道稿。"
-                          : "本文已完成「撰稿 → 审计 → 定稿」，现在可自由向微信公众号或其他平台发布。"}
+                          : needsRelease ? "当前修订尚未定稿，请先保存并重新定稿后再外发。" : "当前修订已定稿，可发布到微信公众号或其他平台。"}
                       </p>
 
                       <div className="workspace-card" style={{ padding: "12px 14px" }}>
@@ -2474,9 +2497,10 @@ export function StudioWorkbench({
                         <div className="workspace-actions" style={{ margin: "8px 0 0" }}>
                           <a
                             className="workspace-btn"
-                            href={`/api/v1/outputs/${encodeURIComponent(outputId)}/share-html?download=1`}
+                            href={shareUrl}
+                            aria-disabled={!shareUrl}
                           >
-                            <Share2 size={14} /> 分享独立 HTML
+                            <Share2 size={14} /> {shareUrl ? "分享独立 HTML" : "保存并完成定稿后分享 HTML"}
                           </a>
                           <button type="button" className="workspace-btn" onClick={downloadMarkdown}>
                             <Download size={14} /> 导出 Markdown (.md)
@@ -2503,7 +2527,7 @@ export function StudioWorkbench({
                           <button
                             type="button"
                             className="workspace-primary"
-                            disabled={variantBusy === "create"}
+                            disabled={variantBusy === "create" || busy || isAiBusy || chatBusy}
                             onClick={async () => {
                               setVariantBusy("create");
                               setError("");
@@ -2690,7 +2714,7 @@ export function StudioWorkbench({
                             for (const ref of boundRefs) {
                               if (next.length >= 6) break;
                               if (!next.some((p) => p.target_type === ref.type && p.id === ref.id)) {
-                                next.push(toRelatedDoc(ref));
+                                next.push(toPinnedRef(ref));
                               }
                             }
                             return next;
@@ -2702,7 +2726,7 @@ export function StudioWorkbench({
                       </button>
                     </div>
                     {boundRefs.map((ref) => {
-                      const docObj = toRelatedDoc(ref);
+                      const docObj = toPinnedRef(ref);
                       const isPinned = pinnedRefs.some(
                         (p) => p.target_type === ref.type && p.id === ref.id,
                       );
@@ -2711,7 +2735,7 @@ export function StudioWorkbench({
                         <div key={`${ref.type}:${ref.id}`} className="studio-refcard">
                           <div className="studio-refcard-meta">
                             <span className="v5-badge mica">
-                              {ref.type === "knowledge_page" ? "L2 知识页" : "原始资料"}
+                              {ref.type === "knowledge_page" ? "L2 知识页" : ref.type === "note" ? "精读笔记" : "原始资料"}
                             </span>
                             {ref.domain && <span>{ref.domain}</span>}
                             {ref.visibility === "local_only" && <LocalBadge />}
@@ -2745,7 +2769,7 @@ export function StudioWorkbench({
                             >
                               ＋ 插入引用
                             </button>
-                            <button
+                            {ref.type !== "note" && <button
                               type="button"
                               className="v5-btn soft"
                               style={{ padding: "3px 8px", fontSize: 11 }}
@@ -2756,7 +2780,7 @@ export function StudioWorkbench({
                               })}
                             >
                               <ExternalLink size={11} aria-hidden="true" /> {pdfUrl ? "阅读 PDF 原件" : "原文"}
-                            </button>
+                            </button>}
                           </div>
                         </div>
                       );
@@ -3087,6 +3111,7 @@ export function StudioWorkbench({
                             type="button"
                             className="workspace-btn"
                             onClick={() => {
+                              if (dirty && !window.confirm("设为草稿将替换未保存的修改，确定继续？")) return;
                               setBody(m.content);
                               setDirty(true);
                               setCanvasView("edit");

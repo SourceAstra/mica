@@ -64,6 +64,7 @@ async def audit_output(request: Request) -> JSONResponse:
             outlet=_field(body, "outlet") or "internal",
             mode=_field(body, "mode") or "ai",
             pinned_context=_field(body, "pinned_context"),
+            pinned_local=body.get("pinned_local") is True,
             model_uid=_field(body, "model_uid"),
             verdict=_field(body, "verdict"),
             note=_field(body, "note"),

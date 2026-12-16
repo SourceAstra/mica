@@ -24,6 +24,7 @@ from mica.knowledge.ppt_template import (
     template_fingerprint_token,
 )
 from mica.knowledge.source_recommendations import parse_model_object
+from mica.knowledge.studio import strip_private_sections
 from mica.knowledge.studio_ppt import can_preview, find_slide_decks, is_slide_deck
 from mica.knowledge.wechat_mp import (
     WECHAT_IMAGE_SUFFIXES,
@@ -40,13 +41,8 @@ CUSTOM_PPT_SKILL = "custom"
 
 
 def _entry_bound_domain(ws: Any, entry: dict[str, Any]) -> str:
-    """知识页条目的政策领域：由主专题的绑定派生。"""
-    topic = entry.get("primary_topic")
-    if not topic:
-        return ""
     with ws.connection() as db:
-        row = db.execute("SELECT domain FROM library_topics WHERE topic=?", (str(topic),)).fetchone()
-        return str(row[0]) if row else ""
+        return ws._topic_bound_domain(db, entry.get("primary_topic"))
 
 def _strip_code_fence(text: str) -> str:
     cleaned = text.strip()
@@ -89,14 +85,7 @@ def run_studio_chat(
     doc = ws.get_output(output_id)
     out = doc["output"]
     body = doc["body"]
-    source_id = out.get("source_id")
-    source_is_local = False
-    if source_id:
-        try:
-            src = ws.get_item(source_id)["item"]
-            source_is_local = src.get("visibility") == "local_only"
-        except WorkspaceError:
-            source_is_local = False
+    source_is_local = any(_output_has_local_only(ws, doc, body, check_text=True))
 
     pinned_contexts: list[dict[str, Any]] = []
     pinned_blocks: list[str] = []
@@ -134,17 +123,26 @@ def run_studio_chat(
                     f"{md_text}\n"
                     + (f"绑定原文节选：\n{raw_extra}" if raw_extra else "")
                 )
+            elif r_type == "note":
+                with ws.connection() as db:
+                    note = db.execute("SELECT * FROM user_notes WHERE id=?", (r_id,)).fetchone()
+                    if note is not None:
+                        policy_domains.append(ws._topic_bound_domain(db, note["topic"]))
+                if note is None:
+                    raise WorkspaceError("钉选的笔记已不存在", 404)
+                pinned_is_local = True
+                pinned_blocks.append(f"#### [精读笔记] {note['title']}\n{note['body'][:3200]}")
             elif r_type == "item":
                 idoc = ws.get_item(r_id)
                 it = idoc["item"]
-                policy_domains.append(it.get("domain"))
+                policy_domains.append(_entry_bound_domain(ws, it))
                 if it.get("visibility") != "public_source":
                     pinned_is_local = True
                 context = item_context(ws, idoc, focus_query, 3200)
                 excerpt_txt = context.pop("body_text")
                 pinned_contexts.append(context)
                 pinned_blocks.append(
-                    f"#### [智库参考文档] {it['title']}（{it.get('domain', '')}）\n{excerpt_txt}"
+                    f"#### [智库参考文档] {it['title']}（主专题：{it.get('primary_topic', '')}）\n{excerpt_txt}"
                 )
         except WorkspaceError as exc:
             runlog.log("STUDIO", "pinned", "unavailable", target=r_id, error=str(exc))
@@ -182,7 +180,9 @@ def run_studio_chat(
         sys_parts.append(f"本篇已上传配图清单：{fig_refs}")
     body_norm = body.replace("\r\n", "\n")
     anchor = selected_excerpt.strip()
-    can_local_revise = bool(mode == "revise" and anchor and body_norm.count(anchor) == 1)
+    can_local_revise = bool(mode == "revise" and anchor)
+    if can_local_revise and body_norm.count(anchor) != 1:
+        raise WorkspaceError("所选段落已变化或不唯一，请重新锚定后再改稿", 409)
 
     if mode == "revise":
         if can_local_revise:
@@ -204,7 +204,8 @@ def run_studio_chat(
             "=== 本篇钉选的核心智库参考资料（请严格依据这些资料细节进行论述、对比与改稿，禁止编造未提及数字） ===\n"
             + joined_pinned
         )
-    sys_parts.append(f"--- 当前正文草稿 ---\n{body[:12000]}")
+    draft = body if mode == "revise" and not can_local_revise else body[:12000]
+    sys_parts.append(f"--- 当前正文草稿 ---\n{draft}")
 
     history = ws.list_output_chat(output_id)[-12:]
     prompt_msgs: list[dict[str, str]] = []
@@ -241,6 +242,7 @@ def run_studio_chat(
         model_uid=model_uid,
         system="\n\n".join(sys_parts),
         messages=prompt_msgs,
+        require_complete=mode == "revise",
         has_local_only=has_local_only,
         allow_local=allow_local,
     )
@@ -251,7 +253,9 @@ def run_studio_chat(
     if mode == "revise":
         reply_clean = _strip_code_fence(res["reply"]).strip()
         if reply_clean:
-            if can_local_revise and not _looks_like_echoed_full_doc(body_norm, anchor, reply_clean):
+            if can_local_revise:
+                if _looks_like_echoed_full_doc(body_norm, anchor, reply_clean):
+                    raise WorkspaceError("局部改稿返回了段落以外的内容，未修改正文", 502)
                 revised = body_norm.replace(anchor, reply_clean, 1)
                 actual_scope = "local"
             else:
@@ -441,6 +445,8 @@ def prepare_synthesis_context(
         except WorkspaceError:
             continue
         entry = detail["entry"]
+        if entry.get("evidence_status") == "unavailable" or entry.get("status") == "retracted":
+            raise WorkspaceError("所选知识页已撤回或证据失效，请重新选择写作材料", 409)
         policy_domains.append(_entry_bound_domain(ws, entry))
         is_prim = use_primary_as_draft and _is_primary(pid)
         if is_prim:
@@ -463,8 +469,7 @@ def prepare_synthesis_context(
         ]
         if entry.get("source_item_id"):
             try:
-                raw_src = ws.get_item(entry["source_item_id"])
-                raw_txt = (raw_src.get("text") or "").strip()
+                raw_txt = bound_context(ws, entry, "", raw_limit)["body_text"].strip()
                 if raw_txt:
                     block.append(f"#### 原始文本技术细节节选\n{raw_txt[:raw_limit]}")
             except WorkspaceError:
@@ -482,7 +487,9 @@ def prepare_synthesis_context(
         except WorkspaceError:
             continue
         item = doc["item"]
-        policy_domains.append(item.get("domain"))
+        if ws._inert(item):
+            raise WorkspaceError("所选资料已撤回授权，请重新选择写作材料", 409)
+        policy_domains.append(_entry_bound_domain(ws, item))
         is_prim = use_primary_as_draft and _is_primary(iid)
         if is_prim:
             primary_title = item["title"]
@@ -497,7 +504,7 @@ def prepare_synthesis_context(
         char_limit = 12000 if is_prim else 5500
         tag = "[主文底稿 · 原始资料]" if is_prim else "[原始资料]"
         (primary_blocks if is_prim else other_blocks).append(
-            f"### {tag} {item['title']}（领域：{item.get('domain', '')}）\n{text_part[:char_limit]}"
+            f"### {tag} {item['title']}（主专题：{item.get('primary_topic', '')}）\n{text_part[:char_limit]}"
         )
 
     if note_ids:
@@ -505,7 +512,8 @@ def prepare_synthesis_context(
             for nid in note_ids:
                 row = db.execute("SELECT * FROM user_notes WHERE id=?", (nid,)).fetchone()
                 if row:
-                    policy_domains.append(row["domain"])
+                    policy_domains.append(ws._topic_bound_domain(db, row["topic"]))
+                    has_local_only = True
                     is_prim = use_primary_as_draft and _is_primary(nid)
                     if is_prim:
                         primary_title = row["title"]
@@ -1321,6 +1329,7 @@ def stream_output_draft_events(
         has_local_only=ctx["has_local_only"],
         allow_local=allow_local,
         max_tokens_cap=int(ctx.get("max_output_tokens") or 0),
+        require_complete=True,
     ):
         if ev.get("type") == "done":
             final_body = _strip_code_fence(ev.get("reply") or "")
@@ -1396,6 +1405,7 @@ def synthesize_output_document(
             messages=[{"role": "user", "content": ctx["user_content"]}],
             has_local_only=ctx["has_local_only"],
             allow_local=allow_local,
+            require_complete=True,
         )
         generated_body = (res.get("reply") or "").strip()
         used_model = res.get("model_uid") or ""
@@ -1423,6 +1433,8 @@ def synthesize_output_document(
         generated_body=generated_body,
         generated_title=draft_title,
         references=refs or None,
+        author_mode="ai" if used_model else "manual",
+        ai_draft_state="done" if used_model else None,
     )
     out_id = out["output"]["id"]
     app_state.studio.update_brief(
@@ -1445,8 +1457,9 @@ def render_output_share_html(app_state: Any, output_id: str) -> dict[str, str]:
     out = doc["output"]
     title = out.get("title") or "Mica 技术文档"
     kind_label = KINDS.get(out.get("kind", ""), ("技术文档",))[0]
+    body = app_state.studio.finalized_content(output_id, doc) if out.get("author_mode") == "ai" else doc["body"]
     html_doc = markdown_to_share_html(
-        doc.get("body") or "",
+        strip_private_sections(body) if "`local_only`" in body else body,
         title=title,
         subtitle=f"{kind_label} · 更新于 {out.get('updated_at', '')[:10]}",
     )
@@ -1531,11 +1544,7 @@ def push_output_wechat_draft_doc(app_state: Any, output_id: str, body: dict[str,
     content_md = studio.finalized_content(output_id, doc)
     _assert_external_privacy(ws, doc, content_md, allow_local=False, target_label="微信公众号草稿箱")
     if strip_private:
-        content_md = re.sub(
-            r"\n## (?:任务背景[^\n]*|[^\n]*`local_only`[^\n]*)\n[\s\S]*?(?=\n## |\Z)",
-            "",
-            content_md,
-        ).strip()
+        content_md = strip_private_sections(content_md)
     final_title = title_override or out.get("title") or "技术深度解析"
     pushed = push_wechat_draft_common(
         app_state,

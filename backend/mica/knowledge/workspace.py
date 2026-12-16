@@ -2115,7 +2115,7 @@ class WorkspaceStore:
                 raise WorkspaceError(f"已存在同名文章「{title}」，请更换标题", 409)
             output.update(revision_id=_id(), title=title, updated_at=_now())
             if ai_draft_state is not None:
-                output["ai_draft_state"] = ai_draft_state
+                output.update(author_mode="ai", ai_draft_state=ai_draft_state)
             elif output.get("author_mode") == "ai" and output.get("ai_draft_state") == "pending" and body.strip():
                 output["ai_draft_state"] = "done"
             db.execute(
@@ -2322,6 +2322,7 @@ class WorkspaceStore:
         if cite_lines:
             body += f"\n## {words['evidence']}\n\n{cite_lines}\n"
         return self.create_output(kind="research_memo", title=f"调研备忘：{row['title']}", source_id=source_id,
+            references=[{"type": "note", "id": note_id}],
             request_id=request_id, task_profile=task_profile, generated_body=body, generated_title=title)
 
     def create_comparison_output(
