@@ -501,6 +501,9 @@ class AsyncLoopRunner:
             self._running = True
         try:
             target(loop)
+        except asyncio.CancelledError:
+            if not self._stop_requested:
+                raise
         finally:
             with contextlib.suppress(Exception):
                 pending = asyncio.all_tasks(loop)

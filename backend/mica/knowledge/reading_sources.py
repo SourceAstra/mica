@@ -139,10 +139,16 @@ class ReadingSources:
     @staticmethod
     def _candidate(db: sqlite3.Connection, candidate_id: str) -> ReadingCandidate:
         row = db.execute("SELECT * FROM feed_candidates WHERE id=?", (candidate_id,)).fetchone()
-        if row is None:
-            raise WorkspaceError("这条发现记录已不存在", 404)
-        return ReadingCandidate(row["id"], row["title"], row["url"], row["excerpt"].strip(),
-                                row["material_revision"], row["feed_content_revision"])
+        if row is not None:
+            return ReadingCandidate(row["id"], row["title"], row["url"], row["excerpt"].strip(),
+                                    row["material_revision"], row["feed_content_revision"])
+        frow = db.execute(
+            "SELECT id, title, url, summary FROM deep_intel_findings WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if frow is not None:
+            return ReadingCandidate(frow["id"], frow["title"], frow["url"], str(frow["summary"] or "").strip(), 0, 0)
+        raise WorkspaceError("这条发现记录已不存在", 404)
 
     def candidate(self, candidate_id: str) -> ReadingCandidate:
         with self.workspace.connection() as db:
@@ -278,25 +284,27 @@ class ReadingSources:
             raise WorkspaceError("伴读目标类型无效", 422)
         source, source_hash = self._item_source(db, target_type, target_id)
         # 已捕获网页沿既有 source 映射复用；PDF 以真实原件哈希跨发现/智库复用。
-        entry: dict[str, Any] = {}
-        row = WorkspaceStore._item(db, target_id) if target_type == "item" else None
-        if target_type == "knowledge_page":
-            entry = KnowledgeStore._entry(KnowledgeStore._current(db, target_id))
-            row = db.execute("SELECT metadata FROM item_revisions WHERE item_id=? AND revision_id=?",
-                             (entry.get("source_item_id"), entry.get("source_revision_id"))).fetchone()
-        metadata = json.loads(row["metadata"]) if row else {}
+        item_id, _row, metadata, entry, visibility = self._resolve_reading_item(db, target_type, target_id)
         is_pdf = metadata.get("media_type") == "application/pdf" or str(metadata.get("filename") or "").lower().endswith(".pdf")
         # 摘要快照后补的 PDF 原件同样按原件哈希复用；链接像 PDF 但原件是网页快照的不算
         healed = source.has_original and has_pdf_attachment(source.url) and not self._is_html(source.source_hash)
         if is_pdf or healed:
             return "original:" + source_hash
-        item_id = target_id if target_type == "item" else entry.get("source_item_id")
-        linked = db.execute("""SELECT external_revision FROM reading_item_external_revisions
-            WHERE item_id=? AND item_source_hash=?""", (item_id, metadata.get("source_sha256"))).fetchone()
+        hashes = [h for h in dict.fromkeys((metadata.get("source_sha256"), entry.get("source_sha256") if entry else None)) if h]
+        linked = (
+            db.execute(
+                f"""SELECT external_revision FROM reading_item_external_revisions
+                    WHERE item_id=? AND item_source_hash IN ({",".join("?" * len(hashes))})
+                    ORDER BY CASE WHEN item_source_hash=? THEN 0 ELSE 1 END LIMIT 1""",
+                (item_id, *hashes, hashes[0]),
+            ).fetchone()
+            if hashes
+            else None
+        )
         default_rev = linked["external_revision"] if linked else "source:" + source.id
         if db.execute("SELECT 1 FROM external_reading_reports WHERE revision=?", (default_rev,)).fetchone():
             return default_rev
-        if metadata.get("visibility") == "public_source":
+        if visibility == "public_source":
             shared = self._shared_external_revision(db, _normalized_origin(metadata.get("origin_url") or ""))
             if shared:
                 return shared
@@ -614,16 +622,14 @@ class ReadingSources:
         return source
 
     def _prepare_item(self, target_type: str, target_id: str, *, strict: bool, visible: bool, refresh: bool = False, budget: float | None) -> ReadingSource:
-        """智库条目取全文：只对带公开 HTTPS 出处的公开资料取，取到即登记并挂到条目。"""
-        if target_type == "knowledge_page":
-            return self.item_source(target_type, target_id, register=True)
+        """智库条目与知识页取全文：只对带公开 HTTPS 出处的公开资料取，取到即登记并挂到条目。"""
         with self._prepare_lock:
             with self.workspace.connection() as db:
                 item_id, item = self._origin_item(db, target_type, target_id)
                 source, _ = self._item_source(db, target_type, target_id)
                 url = _public_origin(item.get("origin_url") or "")
                 shared = (self._captured_by_origin(db, url, "")
-                          if url and source.visibility == "public_source" and source.coverage != "full_text" else None)
+                          if url and source.visibility == "public_source" and source.coverage != "full_text" and not (refresh or visible) else None)
             if shared and not shared.has_original:
                 shared = None  # 复用的是旧壳全文（无原件）：不照搬，走重取升级
             if shared:
@@ -976,30 +982,42 @@ class ReadingSources:
             ).fetchone()
         return ReadingSources._source_from_row(row, "public_source") if row else None
 
-    def _item_source(self, db: sqlite3.Connection, target_type: str, target_id: str) -> tuple[ReadingSource, str]:
+    @staticmethod
+    def _resolve_reading_item(
+        db: sqlite3.Connection, target_type: str, target_id: str
+    ) -> tuple[str, sqlite3.Row, dict[str, Any], dict[str, Any] | None, str]:
         entry = None
+        item_id = target_id
         if target_type == "knowledge_page":
             entry = KnowledgeStore._entry(KnowledgeStore._current(db, target_id))
             if entry.get("status") == "retracted":
                 raise WorkspaceError("知识页已撤回", 409)
-            target_id = entry.get("source_item_id") or ""
-        current = WorkspaceStore._item(db, target_id)
-        item = json.loads(current["metadata"])
-        if item.get("withdrawn") or item.get("status") in {"withdrawn", "deleted", "revoked"}:
+            item_id = entry.get("source_item_id") or ""
+        current = WorkspaceStore._item(db, item_id)
+        current_item = json.loads(current["metadata"])
+        if current_item.get("withdrawn") or current_item.get("status") in {"withdrawn", "deleted", "revoked"}:
             raise WorkspaceError("资料已撤回授权", 409)
-        visibility = item.get("visibility", "local_only")
-        if entry:
-            if entry.get("visibility") != "public_source":
-                visibility = "local_only"
-            row = db.execute("SELECT * FROM item_revisions WHERE item_id=? AND revision_id=?",
-                             (target_id, entry.get("source_revision_id"))).fetchone()
-            if row is None:
-                raise WorkspaceError("知识页绑定的原文版本不可读取", 409)
-            item = json.loads(row["metadata"])
-            if item.get("source_sha256") != entry.get("source_sha256"):
-                raise WorkspaceError("知识页绑定的原文版本不一致", 409)
-        else:
-            row = current
+        visibility = current_item.get("visibility", "local_only")
+        if not entry:
+            return item_id, current, current_item, None, visibility
+        if entry.get("visibility") != "public_source":
+            visibility = "local_only"
+        pinned = db.execute(
+            "SELECT * FROM item_revisions WHERE item_id=? AND revision_id=?",
+            (item_id, entry.get("source_revision_id")),
+        ).fetchone()
+        if pinned is None:
+            raise WorkspaceError("知识页绑定的原文版本不可读取", 409)
+        pinned_item = json.loads(pinned["metadata"])
+        if pinned_item.get("source_sha256") != entry.get("source_sha256"):
+            raise WorkspaceError("知识页绑定的原文版本不一致", 409)
+        # 底层条目已升级为伴读全文原件时，阅读工作台展示最新全文（不篡改知识页审计锚点）
+        if current["revision_id"] != pinned["revision_id"] and current_item.get("text_origin") == "reading_full_text":
+            return item_id, current, current_item, entry, visibility
+        return item_id, pinned, pinned_item, entry, visibility
+
+    def _item_source(self, db: sqlite3.Connection, target_type: str, target_id: str) -> tuple[ReadingSource, str]:
+        target_id, row, item, entry, visibility = self._resolve_reading_item(db, target_type, target_id)
         source_hash, text_hash = item["source_sha256"], row["text_hash"]
         is_pdf = item.get("media_type") == "application/pdf" or str(item.get("filename") or "").lower().endswith(".pdf")
         linked = db.execute("""SELECT r.* FROM reading_item_sources l

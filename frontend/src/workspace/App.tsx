@@ -10,17 +10,19 @@ import { DiscoverView } from "./DiscoverView";
 import { HelpView } from "./HelpView";
 import { InboxView } from "./InboxView";
 import { ItemDetailView } from "./ItemDetailView";
-import { KnowledgeDetailView, LibraryView } from "./LibraryView";
+import { LibraryView } from "./LibraryView";
 import type { WorkspaceEntryState } from "./Onboarding";
 import { SearchChatView } from "./SearchChatView";
 import { SettingsView } from "./SettingsView";
+import type { ThemeSynthesisPayload } from "./RelatedDocsPanel";
 import { StudioView } from "./StudioView";
 import { StudioWorkbench } from "./StudioWorkbench";
 import { TasteModelDrawer } from "./TasteModelDrawer";
+import { TechnicalReadingWorkbench } from "./TechnicalReading";
 import { KeepTopicsModal } from "./TopicTagsModal";
 import { TodayView } from "./TodayView";
 import { Modal, WorkspaceDetail } from "./ui";
-import { discoverLocation, libraryLocation, outputLocation, readWorkspaceLocation, settingsLocation } from "./routes";
+import { libraryLocation, outputLocation, readerLocation, readWorkspaceLocation, settingsLocation } from "./routes";
 import type { SettingsSubtab, SettingsTab, WorkspaceRoute } from "./routes";
 import { WorkspaceShell } from "./WorkspaceShell";
 import { UpdateNotice } from "./UpdateNotice";
@@ -184,9 +186,8 @@ export function WorkspaceApp({
 
   const navigate = (hash: string) => { window.location.hash = hash; };
   const go = (page: WorkspaceRoute) => navigate(`#${page}`);
-  const openItem = (item: Item) => navigate(libraryLocation("materials", item.id));
-  const openItemId = (id: string) => navigate(libraryLocation("materials", id));
-  const openKnowledge = (id: string) => navigate(libraryLocation("knowledge", id));
+  const openItemId = (id: string) => navigate(readerLocation("item", id));
+  const openKnowledge = (id: string) => navigate(readerLocation("knowledge_page", id));
   const openSynthesisPreset = (p: {
     pageIds: string[];
     itemIds: string[];
@@ -211,6 +212,16 @@ export function WorkspaceApp({
       defaultKind: profile.output_kind,
     });
   };
+  const launchSynthesis = (p: ThemeSynthesisPayload) => openSynthesisPreset({
+    pageIds: p.pageIds,
+    itemIds: p.itemIds,
+    refs: p.refs,
+    title: p.defaultTitle,
+    instructions: p.defaultInstructions,
+    docType: p.docType,
+    prefill: p.prefill,
+    prefillId: p.prefillId,
+  });
   const openOutput = (item: Output) => {
     editorHint.current = item;
     navigate(outputLocation(item.id));
@@ -273,7 +284,11 @@ export function WorkspaceApp({
     setUpdateInfo(null);
   }, [updateInfo]);
 
-  const detailId = screen.page === "library" || screen.page === "outputs" ? screen.id : undefined;
+  const detailId = screen.page === "library" || screen.page === "outputs"
+    ? screen.id
+    : screen.page === "reader"
+      ? `${screen.targetType}:${screen.targetId}`
+      : undefined;
   useEffect(() => {
     document.getElementById("workspace-content")?.focus({ preventScroll: true });
   }, [route, detailId]);
@@ -325,21 +340,22 @@ export function WorkspaceApp({
             openProfile={openProfile}
             openTaste={() => { setTasteInitialTab("consolidation"); setTasteOpen(true); }}
             openTuning={() => { setTasteInitialTab("tuning"); setTasteOpen(true); }}
-            openLibraryColumn={(dom) => {
-              setLibraryColumn(dom);
-              navigate(libraryLocation("columns"));
-            }}
+            openTopic={(topicId) => navigate(libraryLocation("topics", topicId))}
             go={go}
             refresh={refresh}
           />
         )}
 
         {screen.page === "library" && <>
-          <div hidden={!!screen.id}>
+          <div hidden={Boolean(screen.id) && screen.tab !== "topics"}>
             <LibraryView tab={screen.tab} onTabChange={(tab) => navigate(libraryLocation(tab))}
-              domains={domains} initialDomain={libraryColumn} onDomainChange={setLibraryColumn}
-              openItem={openItem} openItemId={openItemId} openOutput={openOutput}
-              openKnowledge={openKnowledge} importFile={() => setImportOpen(true)}
+              domains={domains} initialDomain={libraryColumn}
+              initialTopicId={screen.tab === "topics" ? screen.id : undefined}
+              onDomainChange={setLibraryColumn}
+              openItemId={openItemId} openOutput={openOutput}
+              openKnowledge={openKnowledge}
+              openTopic={(topicId) => navigate(libraryLocation("topics", topicId))}
+              importFile={() => setImportOpen(true)}
               refreshKey={refreshKey} onChanged={refresh} />
           </div>
           {screen.tab === "materials" && screen.id && <ItemDetailView key={screen.id} itemId={screen.id}
@@ -355,42 +371,16 @@ export function WorkspaceApp({
             })}
             onDeleted={() => { refresh(); navigate(libraryLocation("columns")); }}
             openItemId={openItemId} openKnowledge={openKnowledge}
-            onSynthesizeWithTheme={(p) => openSynthesisPreset({
-              pageIds: p.pageIds,
-              itemIds: p.itemIds,
-              refs: p.refs,
-              title: p.defaultTitle,
-              instructions: p.defaultInstructions,
-              docType: p.docType,
-              prefill: p.prefill,
-              prefillId: p.prefillId,
-            })}
+            onSynthesizeWithTheme={launchSynthesis}
             published={(id) => { refresh(); openKnowledge(id); }} />}
-          {screen.tab === "knowledge" && screen.id && <KnowledgeDetailView key={screen.id} pageId={screen.id}
-            domains={domains}
-            onDeleted={() => { refresh(); navigate(libraryLocation("columns")); }}
-            onChanged={refresh} openOutput={openOutput} openItemId={openItemId} openKnowledge={openKnowledge}
-            onSynthesizeWithTheme={(p) => openSynthesisPreset({
-              pageIds: p.pageIds,
-              itemIds: p.itemIds,
-              refs: p.refs,
-              title: p.defaultTitle,
-              instructions: p.defaultInstructions,
-              docType: p.docType,
-              prefill: p.prefill,
-              prefillId: p.prefillId,
-            })} />}
         </>}
 
         {route === "discover" && (
           <DiscoverView
             collected={screen.page === "discover" && screen.view === "collected"}
-            initialTab={screen.page === "discover" && (screen.view === "domains" || screen.view === "probes") ? screen.view : undefined}
-            initialBranchId={screen.page === "discover" ? screen.branchId : undefined}
+            initialTab={screen.page === "discover" && screen.view === "probes" ? "probes" : undefined}
             domains={domains}
             refreshKey={refreshKey + settingsVersion}
-            openItem={openItem}
-            openOutput={openOutput}
             openKnowledge={openKnowledge}
             openSettings={(section) => openSettings("discovery", section)}
             onChanged={refresh}
@@ -408,7 +398,7 @@ export function WorkspaceApp({
               setLibraryColumn(dom);
               navigate(libraryLocation("columns"));
             }}
-            openDeepHunt={(branchId) => navigate(discoverLocation("domains", branchId))}
+            openTopicResearch={(branchId) => navigate(libraryLocation("topics", branchId))}
             onDeletedOutput={(deletedId) => {
               if (output?.id === deletedId) setOutput(null);
               if (editorHint.current?.id === deletedId) editorHint.current = null;
@@ -447,14 +437,27 @@ export function WorkspaceApp({
         {route === "search" && (
           <SearchChatView
             domains={domains}
-            openItemId={openItemId}
-            openKnowledge={openKnowledge}
             openOutput={openOutput}
             onChanged={refresh}
           />
         )}
         {screen.page === "help" && <HelpView section={screen.section} />}
       </WorkspaceShell>
+
+      {screen.page === "reader" && (
+        <TechnicalReadingWorkbench
+          key={`${screen.targetType}:${screen.targetId}`}
+          targetType={screen.targetType}
+          targetId={screen.targetId}
+          domains={domains}
+          backLabel={window.history.length > 1 ? "返回" : "进入智库"}
+          onSavedNote={refresh}
+          onDeleted={() => { refresh(); navigate(libraryLocation("columns")); }}
+          onOpenDoc={(t, id) => navigate(readerLocation(t, id))}
+          onLaunchSynthesis={launchSynthesis}
+          onClose={() => (window.history.length > 1 ? window.history.back() : navigate(libraryLocation("columns")))}
+        />
+      )}
 
       {updateInfo && (
         <UpdateNotice
@@ -488,7 +491,7 @@ export function WorkspaceApp({
           done={(i) => {
             setImportOpen(false);
             refresh();
-            openItem(i);
+            openItemId(i.id);
           }}
         />
       )}
@@ -522,6 +525,7 @@ function ImportModal({
     [mode, setMode] = useState<"file" | "url">("file"),
     [url, setUrl] = useState(""),
     [title, setTitle] = useState(""),
+    [isPrivate, setIsPrivate] = useState(true),
     [picking, setPicking] = useState(false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
@@ -561,6 +565,7 @@ function ImportModal({
         form.append("file", file!);
         form.append("title", title);
         form.append("domain", domain);
+        form.append("visibility", isPrivate ? "local_only" : "public_source");
         form.append("topics", JSON.stringify(topics));
         item = (await api<{ item: Item }>("/library/import", { method: "POST", body: form })).item;
       } else {
@@ -610,6 +615,14 @@ function ImportModal({
                 onChange={(e) => setFile(e.target.files?.[0] || null)} />
             </label>
             <small>支持 Markdown、TXT、RST、AsciiDoc、网页 HTML、PDF 和 Word .docx。文本最大 2 MiB，其他文件最大 20 MiB。</small>
+            <label className="workspace-inline" style={{ gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={isPrivate}
+                onChange={(e) => setIsPrivate(e.target.checked)}
+              />
+              <span>私有资料（仅本机，不外发）；来自公开渠道的资料可取消勾选</span>
+            </label>
           </>
         ) : (
           <>

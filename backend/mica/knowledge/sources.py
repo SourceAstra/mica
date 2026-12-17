@@ -2486,6 +2486,8 @@ class DomainBranchStore:
                     created_at TEXT NOT NULL,
                     keywords TEXT NOT NULL DEFAULT '[]',
                     archived_at TEXT,
+                    column_name TEXT NOT NULL DEFAULT '',
+                    subtopic_title TEXT NOT NULL DEFAULT '',
                     UNIQUE(domain, name)
                 )"""
             )
@@ -2494,6 +2496,10 @@ class DomainBranchStore:
                 db.execute("ALTER TABLE domain_branches ADD COLUMN keywords TEXT NOT NULL DEFAULT '[]'")
             if "archived_at" not in cols:
                 db.execute("ALTER TABLE domain_branches ADD COLUMN archived_at TEXT")
+            if "column_name" not in cols:
+                db.execute("ALTER TABLE domain_branches ADD COLUMN column_name TEXT NOT NULL DEFAULT ''")
+            if "subtopic_title" not in cols:
+                db.execute("ALTER TABLE domain_branches ADD COLUMN subtopic_title TEXT NOT NULL DEFAULT ''")
 
     @staticmethod
     def _branch(row: Any) -> dict[str, Any]:
@@ -2504,6 +2510,8 @@ class DomainBranchStore:
             "keywords": json.loads((row["keywords"] if "keywords" in keys else "[]") or "[]"),
             "archived_at": archived_at,
             "archived": bool(archived_at),
+            "column_name": str(row["column_name"] or "") if "column_name" in keys else "",
+            "subtopic_title": str(row["subtopic_title"] or "") if "subtopic_title" in keys else "",
         }
 
     def list(self, domain: str = "", *, include_archived: bool = False) -> list[dict[str, Any]]:
@@ -2520,6 +2528,11 @@ class DomainBranchStore:
             rows = db.execute(f"SELECT * FROM domain_branches{where} ORDER BY {order}", params).fetchall()
         return [self._branch(r) for r in rows]
 
+    def get(self, branch_id: str) -> dict[str, Any] | None:
+        with self.workspace.connection() as db:
+            row = db.execute("SELECT * FROM domain_branches WHERE id=?", (branch_id,)).fetchone()
+        return self._branch(row) if row is not None else None
+
     def create(
         self,
         *,
@@ -2527,11 +2540,15 @@ class DomainBranchStore:
         name: str,
         locked: bool = False,
         keywords: list[str] | None = None,
+        column_name: str = "",
+        subtopic_title: str = "",
     ) -> dict[str, Any]:
         domain, name = domain.strip(), name.strip()
         if not domain or not name or max(len(domain), len(name)) > 200:
             raise WorkspaceError("领域与分支名称须为1至200字符", 422)
         clean_kws = normalize_keywords(keywords) if keywords is not None else None
+        col_name = (column_name or "").strip()[:200]
+        sub_title = (subtopic_title or "").strip()[:200] if col_name else ""
         branch_id = _id()
         ts = _now()
         with self.workspace.connection(write=True) as db:
@@ -2549,13 +2566,17 @@ class DomainBranchStore:
                 if clean_kws and (existing["archived_at"] or not json.loads(existing["keywords"] or "[]")):
                     sets.append("keywords=?")
                     params.append(json.dumps(clean_kws, ensure_ascii=False))
+                if col_name:
+                    sets.extend(["column_name=?", "subtopic_title=?"])
+                    params.extend([col_name, sub_title])
                 if sets:
                     db.execute(f"UPDATE domain_branches SET {', '.join(sets)} WHERE id=?", (*params, existing["id"]))
                     existing = db.execute("SELECT * FROM domain_branches WHERE id=?", (existing["id"],)).fetchone()
                 return self._branch(existing)
             db.execute(
-                "INSERT INTO domain_branches (id, domain, name, locked, baseline_page_id, created_at, keywords, archived_at) VALUES (?,?,?,?,NULL,?,?,NULL)",
-                (branch_id, domain, name, int(bool(locked)), ts, json.dumps(clean_kws or [], ensure_ascii=False)),
+                "INSERT INTO domain_branches (id, domain, name, locked, baseline_page_id, created_at, keywords, archived_at, column_name, subtopic_title) "
+                "VALUES (?,?,?,?,NULL,?,?,NULL,?,?)",
+                (branch_id, domain, name, int(bool(locked)), ts, json.dumps(clean_kws or [], ensure_ascii=False), col_name, sub_title),
             )
             row = db.execute("SELECT * FROM domain_branches WHERE id=?", (branch_id,)).fetchone()
         return self._branch(row)
@@ -2576,6 +2597,11 @@ class DomainBranchStore:
 
     def set_keywords(self, branch_id: str, keywords: list[str]) -> dict[str, Any]:
         return self._update(branch_id, "keywords=?", (json.dumps(keywords, ensure_ascii=False),))
+
+    def bind_column(self, branch_id: str, *, column_name: str = "", subtopic_title: str = "") -> dict[str, Any]:
+        col = (column_name or "").strip()[:200]
+        sub = (subtopic_title or "").strip()[:200] if col else ""
+        return self._update(branch_id, "column_name=?, subtopic_title=?", (col, sub), allow_archived=True)
 
     def attach_baseline(self, domain: str, name: str, page_id: str) -> dict[str, Any]:
         return self._update(self.create(domain=domain, name=name)["id"], "baseline_page_id=?", (page_id,))

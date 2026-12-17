@@ -239,7 +239,7 @@ id = "network_interconnect"
 name = "网络与互连"
 parent = "cs_ai"
 aliases = ["网络互连", "网络互联", "网络与互联", "计算机网络", "网络系统", "数据中心网络", "算力网络", "交换芯片技术", "交换芯片", "光互连", "SerDes", "CPO"]
-keywords = ["SerDes", "224G", "448G", "CPO", "LPO", "Tomahawk", "UALink", "UEC", "RoCE", "NVLink"]
+keywords = ["SerDes", "224G", "448G", "CPO", "LPO", "Tomahawk", "UALink", "UEC", "RoCE", "NVLink", "IEEE 802.3", "802.3dj", "802.3dv", "1.6T", "3.2T", "200G/lane", "OIF", "Ethernet"]
 exclude_keywords = ["游戏显卡", "娱乐八卦", "股价涨跌", "促销活动"]
 description = "网络系统、数据中心组网与高速互连，覆盖网络协议、运行测量、可编程交换和光互连。"
 
@@ -260,6 +260,11 @@ quant_patterns = ['\b\d+(?:\.\d+)?\s*(?:gbps|tbps|mhz|ghz|db|ber|pj/bit|ns|us)\b
 "lpo" = ["linear pluggable optics"]
 "serdes" = ["serializer/deserializer"]
 "rdma" = ["remote direct memory access"]
+"224g" = ["200g/lane", "802.3dj", "cei-224g"]
+"448g" = ["400g/lane", "p802.3dv"]
+"1.6t" = ["802.3dj", "1.6t ethernet"]
+"3.2t" = ["3.2t ethernet", "p802.3dv"]
+"uec" = ["ultra ethernet", "ultra ethernet consortium"]
 
 [[domain.sources]]
 id = "ieee-acm-ton"
@@ -376,6 +381,106 @@ kind = "blog"
 tier = "vendor"
 tags = ["Silicon One", "Ethernet", "optics", "fabric"]
 reason = "交换芯片原厂演进口径（厂商口径，参考阅读）"
+
+[[domain.sources]]
+id = "converge-digest"
+title = "Converge Digest（光互连与高速网络一线报道）"
+url = "https://convergedigest.com/feed/"
+adapter = "rss"
+interval_hours = 12
+kind = "news"
+tier = "authority"
+tags = ["802.3dj", "1.6T", "CPO", "SerDes", "optical", "Ethernet"]
+reason = "光通信、高速以太网标准批复（IEEE 802.3dj/dv）与硅光器件一线报道媒体"
+
+[[domain.sources]]
+id = "ieee-sa"
+title = "IEEE Standards Association 官方公告流"
+url = "https://standards.ieee.org/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "standard"
+tier = "official"
+tags = ["IEEE", "802.3", "802.3dj", "standard"]
+reason = "IEEE 标准委员会官方发布源，第一时间同步标准批复与立项动态"
+
+[[domain.sources]]
+id = "oif-forum"
+title = "OIF 光互联论坛官方规范与项目流"
+url = "https://www.oiforum.com/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "standard"
+tier = "official"
+tags = ["OIF", "CEI-224G", "CEI-448G", "CPO", "optics"]
+reason = "OIF 官方 CEI-224G/448G 电接口与共封装光学规范进展的一手入口"
+
+[[domain.sources]]
+id = "ethernet-alliance"
+title = "Ethernet Alliance 以太网联盟官方动态"
+url = "https://ethernetalliance.org/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "standard"
+tier = "official"
+tags = ["Ethernet", "802.3", "1.6T", "3.2T", "interoperability"]
+reason = "以太网生态与 IEEE 802.3 速率演进路线图及互操作实测进展"
+
+[[domain.sources]]
+id = "uec-official"
+title = "Ultra Ethernet Consortium (UEC) 官方动态"
+url = "https://ultraethernet.org/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "standard"
+tier = "official"
+tags = ["UEC", "RoCE", "RDMA", "congestion", "102.4T"]
+reason = "超以太网联盟规范（UEC 1.x / LLR / CBFC）的官方发布通道"
+
+[[domain.sources]]
+id = "ualink-official"
+title = "UALink Consortium 官方联盟动态"
+url = "https://ualinkconsortium.org/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "standard"
+tier = "official"
+tags = ["UALink", "scale-up", "interconnect"]
+reason = "UALink 超节点总线联盟的一手规范发布与生态成员动态"
+
+[[domain.sources]]
+id = "semiengineering-interconnect"
+title = "Semiconductor Engineering 互连与封装技术深度报道"
+url = "https://semiengineering.com/feed/"
+adapter = "rss"
+interval_hours = 24
+kind = "news"
+tier = "authority"
+tags = ["SerDes", "224G", "448G", "PAM4", "PAM6", "packaging"]
+reason = "涵盖 224G/448G SerDes 物理层、UCIe/Chiplet 与先进封装的权威工程深度分析"
+
+[[domain.sources]]
+id = "arista-blog"
+title = "Arista 官方技术博客（数据中心交换架构）"
+url = "https://blogs.arista.com/blog/rss.xml"
+adapter = "rss"
+interval_hours = 24
+kind = "blog"
+tier = "vendor"
+tags = ["Ethernet", "AI networking", "Tomahawk", "UEC"]
+reason = "AI 数据中心以太网组网与交换平台工程演进口径（厂商口径，参考阅读）"
+
+[[domain.sources]]
+id = "tavily-ethernet-standards"
+title = "Tavily 定向追踪：IEEE 802.3dj/dv 与 OIF 高速互连标准"
+url = "https://api.tavily.com/search?q=IEEE+802.3dj+OR+P802.3dv+OR+OIF+CEI-224G+OR+3.2T+Ethernet&topic=news"
+adapter = "tavily_search"
+interval_hours = 24
+kind = "search"
+tier = "search"
+key_provider = "tavily"
+tags = ["802.3dj", "P802.3dv", "OIF", "1.6T", "3.2T"]
+reason = "补充追踪 IEEE 802.3dj/dv 批复、3.2T CFI 与 OIF CEI-224G/448G 标准里程碑"
 
 [[domain]]
 id = "security"

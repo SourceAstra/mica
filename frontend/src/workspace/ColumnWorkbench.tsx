@@ -196,10 +196,12 @@ export function ColumnWorkbench({
   domain,
   allDomains,
   cluster,
+  initialSubtopic,
   refreshKey,
   onBack,
   onImport,
   onSynthesizeSubtopic,
+  onOpenTopicResearch,
   onSynthesizeWithTheme,
   onCompareSelected,
   onChanged,
@@ -207,10 +209,12 @@ export function ColumnWorkbench({
   domain: string;
   allDomains: string[];
   cluster: VaultTopicCluster | null;
+  initialSubtopic?: string;
   refreshKey: number;
   onBack: () => void;
   onImport: () => void;
   onSynthesizeSubtopic: (sub: ColumnSubtopic) => void;
+  onOpenTopicResearch?: (sub: ColumnSubtopic) => void;
   onSynthesizeWithTheme: (payload: ThemeSynthesisPayload) => void;
   onCompareSelected: (pageIds: string[]) => void;
   onChanged: () => void;
@@ -259,6 +263,13 @@ export function ColumnWorkbench({
     setExpandedClaims({});
     setExpandedNotes({});
   }, [domain]);
+
+  useEffect(() => {
+    if (!initialSubtopic || !cluster?.subtopics?.length) return;
+    const norm = initialSubtopic.trim().toLowerCase();
+    const matched = cluster.subtopics.find((s) => s.title.trim().toLowerCase() === norm);
+    if (matched) setFocusedSubtopic(matched);
+  }, [domain, initialSubtopic, cluster]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -673,7 +684,7 @@ export function ColumnWorkbench({
               <div className="v5-wb-rail-sep" />
               <div className="v5-wb-rail-sec">
                 <div className="v5-wb-rail-head">
-                  <span>聚合选题 ({subtopics.length})</span>
+                  <span>本栏专题 ({subtopics.length})</span>
                 </div>
                 {subtopics.map((sub) => {
                   const isFocused = focusedSubtopic?.id === sub.id;
@@ -685,14 +696,24 @@ export function ColumnWorkbench({
                       <strong>{sub.title}</strong>
                       <span>{sub.doc_count} 篇关联{sub.angle ? ` · ${sub.angle}` : ""}</span>
                       {isFocused && (
-                        <button
-                          type="button"
-                          className="v5-btn primary"
-                          style={{ marginTop: 4, alignSelf: "flex-start" }}
-                          onClick={(e) => { e.stopPropagation(); onSynthesizeSubtopic(sub); }}
-                        >
-                          <Sparkles size={12} aria-hidden="true" /> 整合写文档
-                        </button>
+                        <div className="workspace-actions" style={{ marginTop: 4 }}>
+                          <button
+                            type="button"
+                            className="v5-btn primary"
+                            onClick={(e) => { e.stopPropagation(); onSynthesizeSubtopic(sub); }}
+                          >
+                            <Sparkles size={12} aria-hidden="true" /> 整合写文档
+                          </button>
+                          {onOpenTopicResearch && (
+                            <button
+                              type="button"
+                              className="v5-btn"
+                              onClick={(e) => { e.stopPropagation(); onOpenTopicResearch(sub); }}
+                            >
+                              🔭 进入专题研究
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
                   );
@@ -705,7 +726,7 @@ export function ColumnWorkbench({
         <div className="v5-wb-main">
           {focusedSubtopic && (
             <div className="v5-colwb-focusbar">
-              <span>聚焦选题：{focusedSubtopic.title}</span>
+              <span>聚焦专题：{focusedSubtopic.title}</span>
               <button type="button" aria-label="退出聚焦" onClick={() => setFocusedSubtopic(null)}>
                 <X size={13} aria-hidden="true" />
               </button>

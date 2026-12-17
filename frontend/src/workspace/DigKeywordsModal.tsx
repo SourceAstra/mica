@@ -4,7 +4,7 @@ import { TermsInput } from "./DiscoveryProfileEditor";
 import type { DomainBranch } from "./types";
 import { Modal } from "./ui";
 
-// 专题深挖关键字：专题名的词只读展示，补充关键字可编辑；保存后本专题所有深挖都带上
+// 专题研究关键字：专题名的词只读展示，补充关键字可编辑；保存后本专题所有深挖都带上
 export function DigKeywordsModal({ branch, onClose, onSaved }: {
   branch: DomainBranch;
   onClose: () => void;

@@ -333,15 +333,28 @@ def _post_before_deadline(url: str, endpoint: str, headers: dict[str, str],
         loop.close()
 
 
-def _reject_truncated_reply(data: Any) -> None:
+def _truncated_reason(data: Any) -> str | None:
     if not isinstance(data, dict):
-        return
+        return None
     choice = (data.get("choices") or [{}])[0]
     delta = data.get("delta")
-    reasons = (choice.get("finish_reason") if isinstance(choice, dict) else None, data.get("stop_reason"),
-               delta.get("stop_reason") if isinstance(delta, dict) else None, data.get("done_reason"), data.get("status"))
-    if any(reason in ("length", "max_tokens", "incomplete", "content_filter") for reason in reasons):
-        raise WorkspaceError("模型输出被截断，结果未保存", 502)
+    for reason in (
+        choice.get("finish_reason") if isinstance(choice, dict) else None,
+        data.get("stop_reason"),
+        delta.get("stop_reason") if isinstance(delta, dict) else None,
+        data.get("done_reason"),
+        data.get("status"),
+    ):
+        if reason in ("length", "max_tokens", "incomplete", "content_filter"):
+            return str(reason)
+    return None
+
+
+def _reject_truncated_reply(data: Any, *, max_tokens: int = 0) -> None:
+    reason = _truncated_reason(data)
+    if reason:
+        hint = f"（{reason}，max_tokens={max_tokens}）" if max_tokens > 0 else f"（{reason}）"
+        raise WorkspaceError(f"模型输出被截断{hint}，结果未保存", 502)
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -496,8 +509,10 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
     # 应用模型路由：每个应用可绑定一组有序模型池与独立推理/装箱参数；未配置的应用沿用全局默认模型。
     MODEL_APPS = {
         "screening": "信息处理（AI筛选与提炼、摘要提纯与信号聚簇）",
-        "reading": "精读伴读（技术伴读、追问、资料简报与问答）",
-        "writing": "工坊写作（多文档融合创作、专题深挖与画像提炼）",
+        "reading": "精读伴读（技术伴读、追问与资料简报）",
+        "chat": "智库搜索（AI 智库对话、有据问答与多文档推导）",
+        "writing": "工坊写作（多文档融合创作与画像提炼）",
+        "research": "专题研究（专题深挖精筛、增量去重与库内外合流研判）",
         "sleep": "睡梦复盘（夜间品味反思、方向校准与 AI 寻源推荐）",
     }
 
@@ -537,6 +552,17 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
             "max_item_chars": 40000,
             "workers": 1,
         },
+        "research": {
+            "strategy": "primary_backup",
+            "thinking": "default",
+            "reasoning_effort": "default",
+            "retries": 1,
+            "max_output_tokens": 12000,
+            "timeout_seconds": 600,
+            "max_input_tokens": 128000,
+            "max_item_chars": 40000,
+            "workers": 1,
+        },
         "sleep": {
             "strategy": "primary_backup",
             "thinking": "default",
@@ -546,6 +572,17 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
             "timeout_seconds": 120,
             "max_input_tokens": 32000,
             "max_item_chars": 4000,
+            "workers": 1,
+        },
+        "chat": {
+            "strategy": "primary_backup",
+            "thinking": "default",
+            "reasoning_effort": "low",
+            "retries": 1,
+            "max_output_tokens": 8192,
+            "timeout_seconds": 180,
+            "max_input_tokens": 128000,
+            "max_item_chars": 80000,
             "workers": 1,
         },
     }
@@ -602,7 +639,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                     src.get("timeout_seconds", defaults["timeout_seconds"]),
                     defaults["timeout_seconds"],
                     10,
-                    600,
+                    1800,
                     allow_zero=True,
                 ),
                 "max_input_tokens": _clamp_int(
@@ -1011,6 +1048,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                 },
                 "reading": {"thinking": "on", "reasoning_effort": "low"},
                 "writing": {"thinking": "on", "reasoning_effort": "medium"},
+                "research": {"thinking": "on", "reasoning_effort": "medium"},
             },
             "app_workers": {"screening": app_configs["screening"]["workers"]},
             "revision_id": record["revision_id"],
@@ -1071,7 +1109,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                 "api_key_env": env_name[:120],
                 "is_private_boundary": is_private,
                 "max_output_tokens": max(256, min(int(item.get("max_output_tokens") or 32768), 65536)),
-                "timeout_seconds": max(5, min(int(item.get("timeout_seconds") or 300), 600)),
+                "timeout_seconds": max(5, min(int(item.get("timeout_seconds") or 300), 1800)),
                 "enabled": bool(item.get("enabled", True)),
             }
             if item.get("context_window") not in (None, "", 0):
@@ -1571,7 +1609,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
         # 调用期间用户点了停止：这次结果作废，不让后续流程拿去落库（用量已在上面照常记账）。
         check_cancelled()
         if require_complete:
-            _reject_truncated_reply(data)
+            _reject_truncated_reply(data, max_tokens=max_tokens)
         reply = self._extract_nonstream_reply(protocol, data)
         if not reply:
             raise WorkspaceError("模型返回正文为空", 502)
@@ -1638,11 +1676,12 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                             if isinstance(data, dict) and isinstance(data.get("usage"), dict):
                                 usage_acc.update(data["usage"])
                             if require_complete:
-                                _reject_truncated_reply(data)
+                                _reject_truncated_reply(data, max_tokens=max_tokens)
                             full = self._extract_nonstream_reply(protocol, data)
                             if full:
                                 yield full
                             return
+                        truncated_reason: str | None = None
                         for raw_line in resp.iter_lines():
                             # 逐块检查停止：一旦取消就关掉上游连接，模型不再继续生成。
                             check_cancelled()
@@ -1661,8 +1700,8 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                                 continue
                             if not isinstance(event, dict):
                                 continue
-                            if require_complete:
-                                _reject_truncated_reply(event)
+                            if require_complete and not truncated_reason:
+                                truncated_reason = _truncated_reason(event)
                             if event.get("error") and protocol != "anthropic":
                                 raise WorkspaceError(f"模型流式返回错误：{_extract_provider_error(event) or '未知错误'}", 502)
                             if protocol == "anthropic":
@@ -1700,6 +1739,8 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                                     piece = event["message"]["content"]
                                     if piece:
                                         yield piece
+                        if require_complete and truncated_reason:
+                            raise WorkspaceError(f"模型输出被截断（{truncated_reason}，max_tokens={max_tokens}），结果未保存", 502)
                         break
         finally:
             self._record_usage_safe(
@@ -1745,7 +1786,6 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
         allow_local: bool = False,
         strict_model: bool = False,
         max_tokens_override: int = 0,
-        max_tokens_cap: int = 0,
         require_pool: bool = False,
     ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
         pool = self.get_model_pool()
@@ -1805,8 +1845,6 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
             model_window = int(model.get("context_window") or 0)
             if model_window > 0:
                 max_tokens = min(max_tokens, max(256, model_window // 2))
-            if max_tokens_cap > 0:
-                max_tokens = min(max_tokens, max_tokens_cap)
             url = _normalize_base_url(model["base_url"])
             protocol, model_id = model["protocol"], model["model_id"]
             catalog = None
@@ -2132,7 +2170,6 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
         has_local_only: bool = False,
         allow_local: bool = False,
         strict_model: bool = False,
-        max_tokens_cap: int = 0,
         require_complete: bool = False,
     ) -> Iterator[dict[str, Any]]:
         candidates, policy, app_cfg = self._resolve_pool_candidates(
@@ -2141,7 +2178,6 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
             has_local_only=has_local_only,
             allow_local=allow_local,
             strict_model=strict_model,
-            max_tokens_cap=max_tokens_cap,
         )
         system = system + "\n\n" + language_instruction(policy["language"])
         retries = max(0, min(int(app_cfg.get("retries", 0) or 0), 3))
@@ -2217,9 +2253,11 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                         raise WorkspaceError("模型返回正文为空", 502)
                 except (httpx.HTTPError, WorkspaceError) as exc:
                     if emitted_any or getattr(exc, "status", 0) in (403, 409, 429):
+                        reason = "已流式输出，不可切换" if emitted_any else f"HTTP {getattr(exc, 'status', 0)} 不重试"
+                        detail = (str(exc) or type(exc).__name__).strip()
                         runlog.log("LLM", f"{app or 'default'}~stream", "✗", model=chosen["uid"],
                                    dur=f"{time.monotonic() - t0:.1f}s",
-                                   error=("已流式输出，不可切换" if emitted_any else f"HTTP {getattr(exc, 'status', 0)} 不重试")[:120])
+                                   error=f"{detail}（{reason}）"[:180])
                         raise
                     last_error = str(exc)
                     if isinstance(exc, ModelProviderError) and not exc.retryable:

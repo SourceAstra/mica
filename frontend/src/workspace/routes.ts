@@ -1,5 +1,6 @@
 export const libraryTabs = [
-  { id: "columns", label: "专题专栏" },
+  { id: "columns", label: "知识专栏" },
+  { id: "topics", label: "专题研究" },
   { id: "knowledge", label: "全部文档" },
   { id: "materials", label: "导入与解析" },
   { id: "changes", label: "最近变化" },
@@ -53,12 +54,14 @@ export type DataSettingsTab = (typeof dataSettingsTabs)[number]["id"];
 export type SettingsSubtab = DiscoverySettingsTab | ModelSettingsTab | PreferenceSettingsTab | DataSettingsTab;
 
 type OverviewPage = "today" | "inbox" | "search";
-export type DiscoverRouteView = "collected" | "domains" | "probes";
+export type DiscoverRouteView = "collected" | "probes";
+export type ReaderTargetType = "knowledge_page" | "item" | "candidate";
 export type WorkspaceLocation =
   | { page: OverviewPage }
-  | { page: "discover"; view?: DiscoverRouteView; branchId?: string }
+  | { page: "discover"; view?: DiscoverRouteView }
   | { page: "help"; section?: string }
   | { page: "library"; tab: LibraryTab; id?: string }
+  | { page: "reader"; targetType: ReaderTargetType; targetId: string }
   | { page: "outputs"; id?: string }
   | {
       page: "settings";
@@ -88,9 +91,19 @@ export function readWorkspaceLocation(): WorkspaceLocation {
   switch (page) {
     case "library": {
       const matched = libraryTabs.find((entry) => entry.id === view)?.id ?? "columns";
-      const id = matched === "materials" || matched === "knowledge" ? resourceId(detail) : undefined;
+      if (matched === "knowledge") {
+        const pageId = resourceId(detail);
+        if (pageId) return { page: "reader", targetType: "knowledge_page", targetId: pageId };
+      }
+      const id = matched === "materials" || matched === "topics" ? resourceId(detail) : undefined;
       const tab = !id && (matched === "materials" || matched === "knowledge") ? "columns" : matched;
       return { page, tab, id };
+    }
+    case "reader": {
+      const targetType: ReaderTargetType | undefined =
+        view === "knowledge_page" || view === "item" || view === "candidate" ? view : undefined;
+      const targetId = resourceId(detail);
+      return targetType && targetId ? { page, targetType, targetId } : { page: "library", tab: "columns" };
     }
     case "outputs":
       return { page, id: resourceId(view) };
@@ -134,12 +147,8 @@ export function readWorkspaceLocation(): WorkspaceLocation {
     }
     case "discover": {
       const discoverView: DiscoverRouteView | undefined =
-        view === "collected" || view === "domains" || view === "probes" ? view : undefined;
-      return {
-        page,
-        view: discoverView,
-        branchId: discoverView === "domains" ? resourceId(detail) : undefined,
-      };
+        view === "collected" || view === "probes" ? view : undefined;
+      return { page, view: discoverView };
     }
     case "help":
       return { page, section: view || undefined };
@@ -177,11 +186,10 @@ export function settingsLocation(tab: SettingsTab, subtab?: SettingsSubtab, sele
   return path;
 }
 
-export function discoverLocation(view?: DiscoverRouteView, branchId?: string): string {
-  if (!view) return "#discover";
-  return `#discover/${view}${view === "domains" && branchId ? `/${encodeURIComponent(branchId)}` : ""}`;
-}
-
 export function outputLocation(id: string): string {
   return `#outputs/${encodeURIComponent(id)}`;
+}
+
+export function readerLocation(targetType: ReaderTargetType, targetId: string): string {
+  return `#reader/${targetType}/${encodeURIComponent(targetId)}`;
 }

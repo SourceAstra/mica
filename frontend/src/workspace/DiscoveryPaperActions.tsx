@@ -1,16 +1,17 @@
 import { useEffect, useState } from "react";
-import { Bookmark, Check, Download, ExternalLink } from "lucide-react";
+import { Bookmark, Check } from "lucide-react";
 import { api, message } from "./api";
-import { libraryLocation } from "./routes";
+import { readerLocation } from "./routes";
 import { KeepTopicsModal } from "./TopicTagsModal";
 import type { DiscoveryPaper } from "./types";
 
-export function DiscoveryPaperActions({ paper, title, suggestedDomain, disabled, showOriginalActions = true, onSaved }: {
+export function DiscoveryPaperActions({ paper, title, suggestedDomain, disabled, openInNewTab = false, onDownloaded, onSaved }: {
   paper: DiscoveryPaper;
   title: string;
   suggestedDomain?: string;
   disabled?: boolean;
-  showOriginalActions?: boolean;
+  openInNewTab?: boolean;
+  onDownloaded?: () => void;
   onSaved: (itemId: string) => void;
 }) {
   const [updated, setUpdated] = useState<DiscoveryPaper | null>(null);
@@ -19,27 +20,31 @@ export function DiscoveryPaperActions({ paper, title, suggestedDomain, disabled,
   const [error, setError] = useState("");
   const { candidate_id, downloaded, item_id } = updated ?? paper;
   const path = `/discovery/papers/${encodeURIComponent(candidate_id)}`;
-  const downloadUrl = `/api/v1${path}/pdf`;
 
   useEffect(() => setUpdated(null), [paper.downloaded, paper.item_id]);
 
-  const downloadPdf = async () => {
-    setUpdated(await api<DiscoveryPaper>(`${path}/pdf`, { method: "POST", body: "{}", timeoutMs: 65000 }));
-  };
-
-  const savePdf = async () => {
+  // 入库前若尚未下载 PDF 原件，自动取回原件后直接弹出专栏选择（一步直达）
+  const openKeep = async () => {
+    if (downloaded) {
+      setPickingTopics(true);
+      return;
+    }
     setBusy(true);
     setError("");
     try {
-      await downloadPdf();
+      const res = await api<DiscoveryPaper>(`${path}/pdf`, { method: "POST", body: "{}", timeoutMs: 65000 });
+      setUpdated(res);
+      if (res.downloaded) {
+        onDownloaded?.();
+        setPickingTopics(true);
+      }
     } catch (e) {
-      setError(message(e));
+      setError(`下载原件失败：${message(e)}。可点「取回原文」在阅读器中重试。`);
     } finally {
       setBusy(false);
     }
   };
 
-  // 入库不再顺带下载：未下载时提示先点「下载原件」，入库本身不等待网络
   const keep = async (topics: string[], domain: string) => {
     const result = await api<DiscoveryPaper>(`${path}/keep`, {
       method: "POST",
@@ -53,14 +58,9 @@ export function DiscoveryPaperActions({ paper, title, suggestedDomain, disabled,
 
   return (
     <div className="discovery-paper-actions">
-      {showOriginalActions && !downloaded && (
-        <button type="button" className="v5-btn" disabled={disabled || busy} aria-busy={busy} onClick={() => void savePdf()}>
-          <Download size={14} aria-hidden="true" /> {busy ? "下载中…" : "下载原件"}
-        </button>
-      )}
       {item_id ? (
-        <a className="v5-btn soft" href={libraryLocation("materials", item_id)}
-          target={showOriginalActions ? undefined : "_blank"} rel="noreferrer">
+        <a className="v5-btn soft" href={readerLocation("item", item_id)}
+          target={openInNewTab ? "_blank" : undefined} rel="noreferrer">
           <Check size={14} aria-hidden="true" /> 打开智库资料
         </a>
       ) : (
@@ -68,29 +68,12 @@ export function DiscoveryPaperActions({ paper, title, suggestedDomain, disabled,
           type="button"
           className="v5-btn"
           disabled={disabled || busy}
-          title={downloaded ? undefined : "入库前请先下载原件"}
-          onClick={() =>
-            downloaded
-              ? setPickingTopics(true)
-              : setError("入库前请先下载原件：点「下载原件」，下载完成后即可存入智库。")
-          }
+          aria-busy={busy}
+          title={downloaded ? undefined : "点击将自动下载 PDF 原件并收入智库"}
+          onClick={() => void openKeep()}
         >
-          <Bookmark size={14} aria-hidden="true" /> 存入智库
+          <Bookmark size={14} aria-hidden="true" /> {busy ? "正在下载原件…" : "收入智库"}
         </button>
-      )}
-      {showOriginalActions && downloaded && !item_id && (
-        <a className="v5-btn" href={`${downloadUrl}?inline=1`} target="_blank" rel="noreferrer">
-          <ExternalLink size={14} aria-hidden="true" /> 阅读 PDF
-        </a>
-      )}
-      {showOriginalActions && downloaded && (
-        <a
-          className="v5-btn"
-          href={item_id ? `/api/v1/library/${encodeURIComponent(item_id)}/original` : downloadUrl}
-          download
-        >
-          <Download size={14} aria-hidden="true" /> 另存 PDF
-        </a>
       )}
       {error && <div className="discovery-paper-error" role="alert">{error}</div>}
       {pickingTopics && (

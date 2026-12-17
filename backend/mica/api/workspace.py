@@ -404,13 +404,29 @@ async def localize_library_item(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
+async def update_item_visibility(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    visibility = _field(body, "visibility").strip()
+    if visibility not in ("local_only", "public_source"):
+        raise WorkspaceError("资料可见性取值无效", 422)
+    item = await run_in_threadpool(
+        _store(request).update_item_visibility, request.path_params["item_id"], visibility=visibility,
+    )
+    if (tr := getattr(request.app.state, "topic_research", None)) is not None:
+        domains = {str(item.get("domain") or ""), str(item.get("primary_topic") or ""), *(str(t) for t in (item.get("topics") or []))}
+        for dom in (d for d in domains if d):
+            await run_in_threadpool(tr.invalidate_cache, domain=dom)
+    return JSONResponse({"item": item})
+
+
 async def _import_document(
     request: Request, filename: str, title: str, domain: str, source: bytes, suffix: str, *,
-    origin_url: str = "", topics: list[str] | None = None,
+    origin_url: str = "", topics: list[str] | None = None, visibility: str = "local_only",
 ) -> dict:
     await _validate_import_domain(request, domain)
     text, extraction = await _source_document(source, suffix)
-    origin = dict(origin="external_readonly", origin_url=origin_url, visibility="public_source") if origin_url else {}
+    # URL 导入固定 public_source；本地文件按用户声明的可见性入库
+    origin = dict(origin="external_readonly", origin_url=origin_url, visibility="public_source") if origin_url else dict(visibility=visibility)
     return await run_in_threadpool(
         _store(request).import_item, filename=filename, title=title, domain=domain, media_type=MEDIA_TYPES[suffix],
         data=source, text=text, extraction=extraction, reject_withdrawn=True, topics=topics, **origin,
@@ -435,11 +451,14 @@ async def import_library(request: Request) -> JSONResponse:
                 raise WorkspaceError("资料文件为空", 422)
             title = _field(form, "title").strip() or Path(filename).stem
             domain = _field(form, "domain").strip() or "未分类"
+            visibility = _field(form, "visibility").strip() or "local_only"
+            if visibility not in ("local_only", "public_source"):
+                raise WorkspaceError("资料可见性取值无效", 422)
             topics = _form_topics(form)
         finally:
             await form.close()
 
-        item = await _import_document(request, filename, title, domain, source, suffix, topics=topics)
+        item = await _import_document(request, filename, title, domain, source, suffix, topics=topics, visibility=visibility)
     return JSONResponse({"item": item})
 
 
@@ -741,6 +760,7 @@ def workspace_routes() -> list[Route]:
         Route(f"{prefix}/library/import", import_library, methods=["POST"]),
         Route(f"{prefix}/library/import-url", import_library_url, methods=["POST"]),
         Route(f"{prefix}/library/{{item_id}}/language", localize_library_item, methods=["POST"]),
+        Route(f"{prefix}/library/{{item_id}}/visibility", update_item_visibility, methods=["POST"]),
         Route(f"{prefix}/library/processing", material_processing, methods=["GET", "POST"]),
         Route(f"{prefix}/library/{{item_id}}", library_item, methods=["GET", "DELETE"]),
         Route(

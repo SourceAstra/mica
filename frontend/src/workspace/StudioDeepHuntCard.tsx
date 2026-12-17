@@ -1,5 +1,5 @@
 import { ExternalLink, Radar, Square, Wand2 } from "lucide-react";
-import { DEEP_INTEL_IMPACT } from "./deepIntel";
+import { findingDisplay } from "./deepIntel";
 import type { DeepIntelFinding } from "./types";
 
 export type DeepHuntStep = {
@@ -108,7 +108,7 @@ export function StudioDeepHuntCard({
       )}
 
       {run.findings.map((f) => {
-        const [tone, label] = DEEP_INTEL_IMPACT[f.impact] || ["mica", f.impact];
+        const { tone, impactLabel: label } = findingDisplay(f);
         const keeping = keepingId === f.id;
         return (
           <div key={f.id} className="workspace-card" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 5 }}>

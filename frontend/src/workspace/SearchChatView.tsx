@@ -2,16 +2,17 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import {
   ArrowUp,
+  BookOpen,
   BookmarkPlus,
   Check,
+  ChevronDown,
+  ChevronUp,
   Cpu,
   ExternalLink,
   Layers,
   MessageSquare,
   PanelLeft,
   Plus,
-  Search,
-  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
@@ -21,6 +22,7 @@ import type { AiOperation } from "./aiOperation";
 import { StopGlyph } from "./AiStopButton";
 import { MarkdownView } from "./MarkdownView";
 import { modelChoiceLabel } from "./modelPool";
+import { readerLocation } from "./routes";
 import { MicaLogoMark } from "./ui";
 import type {
   ModelPoolEntry,
@@ -28,7 +30,6 @@ import type {
   Output,
   ResearchChatMessage,
   ResearchChatSession,
-  UnifiedVaultDoc,
   VaultTopicCluster,
 } from "./types";
 
@@ -38,6 +39,9 @@ const TIER_LABELS: Record<string, { label: string; tone: string }> = {
   archived_vault: { label: "智库沉淀", tone: "neutral" },
 };
 
+const vaultDocHref = (isPage: boolean, id: string) =>
+  readerLocation(isPage ? "knowledge_page" : "item", id);
+
 const FALLBACK_PROMPTS = [
   "汇总近期智库中最值得深入研究的主题与关键结论",
   "对比智库中相关资料的核心观点差异与适用边界",
@@ -46,18 +50,14 @@ const FALLBACK_PROMPTS = [
 
 export function SearchChatView({
   domains,
-  openItemId,
-  openKnowledge,
   openOutput,
   onChanged,
 }: {
   domains: string[];
-  openItemId: (id: string) => void;
-  openKnowledge: (id: string) => void;
   openOutput: (output: Output) => void;
   onChanged: () => void;
 }) {
-  const [mode, setMode] = useState<"chat" | "search">("chat");
+  const [localOnly, setLocalOnly] = useState(true);
   const [sessions, setSessions] = useState<ResearchChatSession[]>([]);
   const [sessionId, setSessionId] = useState("default");
   const [scopeDomain, setScopeDomain] = useState("");
@@ -75,13 +75,10 @@ export function SearchChatView({
   const [pendingPrompt, setPendingPrompt] = useState("");
   const [savedNotes, setSavedNotes] = useState<Record<string, boolean>>({});
   const [synthBusyId, setSynthBusyId] = useState("");
+  const [selectedSourceMsgId, setSelectedSourceMsgId] = useState<string | null>(null);
+  const [sourcesExpanded, setSourcesExpanded] = useState(false);
+  const [mobileRailOpen, setMobileRailOpen] = useState(false);
   const [error, setError] = useState("");
-
-  // 直搜原文库状态
-  const [rawQuery, setRawQuery] = useState("");
-  const [rawDocs, setRawDocs] = useState<UnifiedVaultDoc[]>([]);
-  const [rawTotal, setRawTotal] = useState(0);
-  const [rawBusy, setRawBusy] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -120,7 +117,7 @@ export function SearchChatView({
       }).catch(() => ({ sessions: [] as ResearchChatSession[] })),
       api<ModelPoolResponse>("/models/pool", {
         signal: controller.signal,
-      }).catch(() => ({ models: [] as ModelPoolEntry[], active_model_uid: "" })),
+      }).catch(() => ({ models: [] as ModelPoolEntry[], active_model_uid: "", apps: {} as Record<string, string[]> })),
       api<{ clusters: VaultTopicCluster[] }>("/library/clusters?limit=16&include_archive=0", {
         signal: controller.signal,
       }).catch(() => ({ clusters: [] as VaultTopicCluster[] })),
@@ -134,8 +131,13 @@ export function SearchChatView({
       const enabled = (poolRes.models || []).filter(
         (m) => m.enabled && m.api_key_configured,
       );
-      setModels(enabled);
-      setDefaultModelUid(poolRes.active_model_uid || enabled[0]?.uid || "");
+      const chatUids = poolRes.apps?.chat || [];
+      const chatModels = chatUids
+        .map((uid) => enabled.find((m) => m.uid === uid))
+        .filter((m): m is ModelPoolEntry => Boolean(m));
+      const scopedModels = chatUids.length > 0 ? chatModels : enabled;
+      setModels(scopedModels);
+      setDefaultModelUid(chatModels[0]?.uid || poolRes.active_model_uid || enabled[0]?.uid || "");
       setClusters(clRes.clusters || []);
     });
     return () => controller.abort();
@@ -144,6 +146,7 @@ export function SearchChatView({
   useEffect(() => {
     const controller = new AbortController();
     setError("");
+    resetSourceRail();
     api<{ messages: ResearchChatMessage[] }>(
       `/chat/sessions/${encodeURIComponent(sessionId)}/messages`,
       { signal: controller.signal },
@@ -162,44 +165,8 @@ export function SearchChatView({
   }, [messages.length, sending]);
 
   useEffect(() => {
-    if (mode === "chat") {
-      window.setTimeout(() => composerRef.current?.focus(), 40);
-    }
-  }, [mode, sessionId]);
-
-  // 直搜原文库防抖查询
-  useEffect(() => {
-    if (mode !== "search") return;
-    const controller = new AbortController();
-    setRawBusy(true);
-    const timer = window.setTimeout(() => {
-      const qs = new URLSearchParams({
-        scope: "active",
-        tier: "all",
-        limit: "30",
-      });
-      if (scopeDomain) qs.set("topic", scopeDomain);
-      if (rawQuery.trim()) qs.set("query", rawQuery.trim());
-      api<{ documents: UnifiedVaultDoc[]; total: number }>(
-        `/library/unified?${qs.toString()}`,
-        { signal: controller.signal },
-      )
-        .then((res) => {
-          if (!controller.signal.aborted) {
-            setRawDocs(res.documents || []);
-            setRawTotal(res.total || 0);
-          }
-        })
-        .catch(() => null)
-        .finally(() => {
-          if (!controller.signal.aborted) setRawBusy(false);
-        });
-    }, 180);
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [mode, rawQuery, scopeDomain]);
+    window.setTimeout(() => composerRef.current?.focus(), 40);
+  }, [sessionId]);
 
   const createSession = async () => {
     setError("");
@@ -217,7 +184,6 @@ export function SearchChatView({
       setSessions((prev) => [res.session, ...prev]);
       setSessionId(res.session.id);
       setMessages([]);
-      setMode("chat");
     } catch (e) {
       setError(message(e));
     }
@@ -265,9 +231,11 @@ export function SearchChatView({
           text,
           scope_domain: scopeDomain,
           model_uid: selectedModelUid,
+          local_only: localOnly,
         }),
       });
       setMessages((prev) => [...prev, res.user_message, res.assistant_message]);
+      resetSourceRail();
       setSessions((prev) => {
         const others = prev.filter((s) => s.id !== res.session.id);
         return [res.session, ...others];
@@ -359,12 +327,31 @@ export function SearchChatView({
     }
   };
 
-  const activeDefaultLabel = (() => {
-    const m = models.find((x) => x.uid === defaultModelUid);
-    return m ? m.label || m.model_id : "默认路由";
-  })();
+  const labelForUid = (uid: string, fallback: string) => {
+    const m = models.find((x) => x.uid === uid);
+    return m ? m.label || m.model_id : fallback;
+  };
+  const activeDefaultLabel = labelForUid(defaultModelUid, "智库搜索路由");
+  const activeModelLabel = labelForUid(selectedModelUid || defaultModelUid, "未配置模型");
 
   const isEmptyChat = messages.length === 0 && !sending;
+  const resetSourceRail = () => {
+    setSelectedSourceMsgId(null);
+    setSourcesExpanded(false);
+    setMobileRailOpen(false);
+  };
+  const citedMessages = messages.filter((m) => m.role === "assistant" && m.citations.length > 0);
+  const activeSourceMsg =
+    (selectedSourceMsgId && citedMessages.find((m) => m.id === selectedSourceMsgId)) ||
+    citedMessages[citedMessages.length - 1] ||
+    null;
+  const activeCitations = activeSourceMsg?.citations || [];
+  const visibleCitations = sourcesExpanded ? activeCitations : activeCitations.slice(0, 4);
+  const activeIdx = activeSourceMsg ? messages.findIndex((m) => m.id === activeSourceMsg.id) : -1;
+  const activeQuestionText =
+    activeIdx > 0
+      ? (messages.slice(0, activeIdx).reverse().find((m) => m.role === "user")?.content.trim().slice(0, 32) ?? "")
+      : "";
 
   const composerBox = (
     <form
@@ -372,7 +359,7 @@ export function SearchChatView({
         e.preventDefault();
         void submitPrompt();
       }}
-      className="v5-chat-composer"
+      className={`v5-chat-composer${sending && !localOnly ? " is-working" : ""}`}
     >
       <textarea
         ref={composerRef}
@@ -381,10 +368,24 @@ export function SearchChatView({
         value={input}
         onChange={(e) => setInput(e.target.value)}
         onKeyDown={handleKeyDown}
-        placeholder="基于你的智库提问，或直接检索观点…"
+        placeholder={
+          localOnly
+            ? "仅本地智库检索（0 Token），输入关键词或统计篇数…"
+            : "基于智库提问（纯统计 0 Token，复杂分析按需调用大模型）…"
+        }
       />
       <div className="v5-chat-composer-foot">
         <div className="v5-chat-composer-opts">
+          <select
+            aria-label="检索与推理模式"
+            value={localOnly ? "local" : "ai"}
+            onChange={(e) => setLocalOnly(e.target.value === "local")}
+            className="v5-chat-pillselect"
+          >
+            <option value="local">仅本地智库 · 0 Token</option>
+            <option value="ai">AI 智能融合 · 按需模型</option>
+          </select>
+
           <select
             aria-label="限定专题范围"
             value={scopeDomain}
@@ -399,7 +400,7 @@ export function SearchChatView({
             ))}
           </select>
 
-          {models.length > 0 && (
+          {!localOnly && models.length > 0 && (
             <label className="v5-chat-modelpick" title="选择本次对话模型">
               <Cpu size={13} aria-hidden="true" />
               <select
@@ -417,27 +418,35 @@ export function SearchChatView({
             </label>
           )}
         </div>
-        {sending ? (
-          <button
-            type="button"
-            className="v5-chat-send stop"
-            onClick={() => stopAiOperation(askOp.current)}
-            aria-label="停止生成"
-            title="正在生成，点击停止"
-          >
-            <StopGlyph size={14} />
-          </button>
-        ) : (
-          <button
-            type="submit"
-            disabled={!input.trim()}
-            className="v5-chat-send"
-            aria-label="发送问题"
-            title="发送"
-          >
-            <ArrowUp size={16} aria-hidden="true" />
-          </button>
-        )}
+        <div className="v5-chat-composer-right">
+          {sending && !localOnly && (
+            <span className="v5-chat-live-pill" role="status" aria-live="polite" title={activeModelLabel}>
+              <span className="v5-chat-live-dot" aria-hidden="true" />
+              大模型工作中 · {activeModelLabel}
+            </span>
+          )}
+          {sending ? (
+            <button
+              type="button"
+              className="v5-chat-send stop"
+              onClick={() => stopAiOperation(askOp.current)}
+              aria-label="停止生成"
+              title="正在生成，点击停止"
+            >
+              <StopGlyph size={14} />
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!input.trim()}
+              className="v5-chat-send"
+              aria-label="发送问题"
+              title="发送"
+            >
+              <ArrowUp size={16} aria-hidden="true" />
+            </button>
+          )}
+        </div>
       </div>
     </form>
   );
@@ -445,7 +454,7 @@ export function SearchChatView({
   return (
     <div className="v5-chat-page">
       {/* 左侧可折叠会话历史栏 */}
-      {sidebarOpen && mode === "chat" && (
+      {sidebarOpen && (
         <aside className="v5-chat-sidebar" aria-label="研究对话历史">
           <div className="v5-chat-sidehead">
             <button type="button" className="v5-chat-newbtn" onClick={() => void createSession()}>
@@ -500,7 +509,7 @@ export function SearchChatView({
       <div className="v5-chat-main">
         <div className="v5-chat-topbar">
           <div className="v5-chat-topbar-left">
-            {mode === "chat" && !sidebarOpen && (
+            {!sidebarOpen && (
               <button
                 type="button"
                 className="v5-btn"
@@ -510,7 +519,7 @@ export function SearchChatView({
                 <PanelLeft size={14} aria-hidden="true" /> 历史会话
               </button>
             )}
-            {mode === "chat" && sessions.length > 0 && (
+            {sessions.length > 0 && (
               <div className="v5-chat-mobilesess">
                 <select
                   aria-label="切换对话会话"
@@ -534,27 +543,9 @@ export function SearchChatView({
               </div>
             )}
           </div>
-
-          <div className="v5-segmented" role="tablist" aria-label="对话与检索模式">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "chat"}
-              className={mode === "chat" ? "active" : ""}
-              onClick={() => setMode("chat")}
-            >
-              <Sparkles size={13} aria-hidden="true" /> AI 智库对话
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "search"}
-              className={mode === "search" ? "active" : ""}
-              onClick={() => setMode("search")}
-            >
-              <Search size={13} aria-hidden="true" /> 直搜原文库
-            </button>
-          </div>
+          <span className={`v5-badge ${localOnly ? "neutral" : "mica"}`}>
+            {localOnly ? "0 Token 本地模式" : "AI 智能融合"}
+          </span>
         </div>
 
         {error && (
@@ -563,8 +554,7 @@ export function SearchChatView({
           </div>
         )}
 
-        {mode === "chat" ? (
-          isEmptyChat ? (
+        {isEmptyChat ? (
             /* 严格水平 + 垂直居中的首页研究对话空白态 */
             <div className="v5-chat-empty">
               <div className="v5-chat-empty-inner">
@@ -589,207 +579,195 @@ export function SearchChatView({
               </div>
             </div>
           ) : (
-            /* 对话进行态：居中流式回答 + 底部吸底输入框 */
-            <>
-              <div className="v5-chat-stream">
-                <div className="v5-chat-stream-inner">
-                  {messages.map((m) => (
-                    <div
-                      key={m.id}
-                      className={`v5-chat-turn ${m.role === "user" ? "user" : "assistant"}`}
-                    >
-                      {m.role === "user" ? (
-                        <div className="v5-chat-userbubble">{m.content}</div>
-                      ) : (
-                        <div className="v5-chat-assistant">
-                          <MarkdownView
-                            content={m.content}
-                            compact
-                            allowRemoteImages={false}
-                          />
-                          {m.citations.length > 0 && (
-                            <div className="v5-chat-citations" aria-label="引用来源">
-                              {m.citations.map((c) => (
+            /* 对话进行态：Google AI Mode 风格居中问答 + 右侧关联文章卡片 */
+            <div className="v5-chat-workspace">
+              <div className="v5-chat-center">
+                <div className="v5-chat-stream">
+                  <div className="v5-chat-stream-inner">
+                    {messages.map((m) => (
+                      <div
+                        key={m.id}
+                        className={`v5-chat-turn ${m.role === "user" ? "user" : "assistant"}`}
+                      >
+                        {m.role === "user" ? (
+                          <div className="v5-chat-userwrap">
+                            <div className="v5-chat-userbubble">{m.content}</div>
+                            {m.created_at && (
+                              <time className="v5-chat-usertime v5-tabular">{date(m.created_at)}</time>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="v5-chat-assistant">
+                            <MarkdownView
+                              content={m.content}
+                              compact
+                              allowRemoteImages={false}
+                            />
+                            <div className="v5-chat-actions v5-tabular">
+                              {m.citations.length > 0 && (
                                 <button
-                                  key={`${m.id}-${c.index}-${c.id}`}
                                   type="button"
-                                  className="v5-chat-citechip"
-                                  onClick={() =>
-                                    c.page_id
-                                      ? openKnowledge(c.page_id)
-                                      : openItemId(c.source_item_id || c.id)
-                                  }
-                                  title={c.excerpt}
+                                  className={`v5-chat-cite-trigger${activeSourceMsg?.id === m.id ? " active" : ""}`}
+                                  onClick={() => {
+                                    setSelectedSourceMsgId(m.id);
+                                    setSourcesExpanded(false);
+                                    setMobileRailOpen(true);
+                                  }}
                                 >
-                                  <span>
-                                    [{c.index}] {c.title} · {c.domain}
+                                  <BookOpen size={12} aria-hidden="true" />
+                                  <span className="v5-chat-cite-lead">
+                                    {m.citations[0]?.domain || m.citations[0]?.title}
                                   </span>
-                                  <ExternalLink size={11} aria-hidden="true" />
+                                  {m.citations.length > 1 && (
+                                    <span className="v5-chat-cite-extra">+{m.citations.length - 1}</span>
+                                  )}
+                                  <span>关联文章</span>
                                 </button>
-                              ))}
-                            </div>
-                          )}
-                          <div className="v5-chat-actions v5-tabular">
-                            <span>
-                              {m.model || "mica"}
-                              {m.duration_ms > 0
-                                ? ` · ${(m.duration_ms / 1000).toFixed(1)}s`
-                                : ""}
-                            </span>
-                            <button
-                              type="button"
-                              className="v5-link"
-                              onClick={() => void saveAnswerAsNote(m)}
-                            >
-                              {savedNotes[m.id] ? (
-                                <>
-                                  <Check size={12} aria-hidden="true" /> 已存入笔记
-                                </>
-                              ) : (
-                                <>
-                                  <BookmarkPlus size={12} aria-hidden="true" /> 存入笔记
-                                </>
                               )}
-                            </button>
-                            {m.citations.length > 0 && (
+                              <span>
+                                {m.model || "mica"}
+                                {m.duration_ms > 0
+                                  ? ` · ${(m.duration_ms / 1000).toFixed(1)}s`
+                                  : ""}
+                              </span>
                               <button
                                 type="button"
                                 className="v5-link"
-                                disabled={Boolean(synthBusyId)}
-                                onClick={() => void synthesizeFromCitations(m)}
+                                onClick={() => void saveAnswerAsNote(m)}
                               >
-                                <Layers size={12} aria-hidden="true" />{" "}
-                                {synthBusyId === m.id
-                                  ? "正在送入工坊…"
-                                  : `带 ${m.citations.length} 篇引用进工坊`}
+                                {savedNotes[m.id] ? (
+                                  <>
+                                    <Check size={12} aria-hidden="true" /> 已存入笔记
+                                  </>
+                                ) : (
+                                  <>
+                                    <BookmarkPlus size={12} aria-hidden="true" /> 存入笔记
+                                  </>
+                                )}
                               </button>
-                            )}
+                              {m.citations.length > 0 && (
+                                <button
+                                  type="button"
+                                  className="v5-link"
+                                  disabled={Boolean(synthBusyId)}
+                                  onClick={() => void synthesizeFromCitations(m)}
+                                >
+                                  <Layers size={12} aria-hidden="true" />{" "}
+                                  {synthBusyId === m.id
+                                    ? "正在送入工坊…"
+                                    : `带 ${m.citations.length} 篇引用进工坊`}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+
+                    {sending && (
+                      <>
+                        {pendingPrompt && (
+                          <div className="v5-chat-turn user">
+                            <div className="v5-chat-userbubble">{pendingPrompt}</div>
+                          </div>
+                        )}
+                        <div className="v5-chat-turn assistant">
+                          <div className="v5-chat-assistant v5-chat-thinking">
+                            {localOnly
+                              ? "正在本地智库检索匹配文献（0 Token）…"
+                              : "正在检索全库文献并按需结合大模型推导答案…"}
                           </div>
                         </div>
-                      )}
-                    </div>
-                  ))}
+                      </>
+                    )}
+                    <div ref={bottomRef} />
+                  </div>
+                </div>
 
-                  {sending && (
-                    <>
-                      {pendingPrompt && (
-                        <div className="v5-chat-turn user">
-                          <div className="v5-chat-userbubble">{pendingPrompt}</div>
-                        </div>
-                      )}
-                      <div className="v5-chat-turn assistant">
-                        <div className="v5-chat-assistant v5-chat-thinking">
-                          正在检索全库多专题文献并结合底层证据推导答案…
-                        </div>
-                      </div>
-                    </>
-                  )}
-                  <div ref={bottomRef} />
+                <div className="v5-chat-dock">
+                  <div className="v5-chat-dock-inner">{composerBox}</div>
                 </div>
               </div>
 
-              <div className="v5-chat-dock">
-                <div className="v5-chat-dock-inner">{composerBox}</div>
-              </div>
-            </>
-          )
-        ) : (
-          /* 直搜原文库模式：极速直查并支持转入 AI 对话追问 */
-          <div className="v5-chat-rawsearch">
-            <div className="v5-chat-rawsearch-inner">
-              <div className="v5-chat-rawbar">
-                <label className="v5-colwb-search" style={{ height: 40, flex: 1 }}>
-                  <Search size={15} aria-hidden="true" />
-                  <input
-                    autoFocus
-                    aria-label="直接检索智库全文"
-                    placeholder="输入标题、规格（如 448G / 1.6T / PAM6）、概念或文件名…"
-                    value={rawQuery}
-                    onChange={(e) => setRawQuery(e.target.value)}
-                  />
-                  {rawQuery && (
-                    <button
-                      type="button"
-                      className="v5-library-clear"
-                      aria-label="清空检索词"
-                      onClick={() => setRawQuery("")}
-                    >
-                      <X size={13} aria-hidden="true" />
-                    </button>
+              {activeCitations.length > 0 && (
+                <>
+                  {mobileRailOpen && (
+                    <div
+                      className="v5-chat-rail-backdrop"
+                      aria-hidden="true"
+                      onClick={() => setMobileRailOpen(false)}
+                    />
                   )}
-                </label>
-                <select
-                  aria-label="按专栏过滤检索"
-                  value={scopeDomain}
-                  onChange={(e) => setScopeDomain(e.target.value)}
-                  className="v5-chat-pillselect"
-                  style={{ height: 40 }}
-                >
-                  <option value="">全部专栏</option>
-                  {scopeOptions.map((d) => (
-                    <option key={d} value={d}>
-                      {d}
-                    </option>
-                  ))}
-                </select>
-                {rawQuery.trim() && (
-                  <button
-                    type="button"
-                    className="v5-btn primary"
-                    onClick={() => {
-                      const q = rawQuery.trim();
-                      setMode("chat");
-                      void submitPrompt(q);
-                    }}
+                  <aside
+                    className={`v5-chat-rail${mobileRailOpen ? " is-open" : ""}`}
+                    aria-label="关联参考文章"
                   >
-                    <Sparkles size={13} aria-hidden="true" /> 转入 AI 深挖此主题
-                  </button>
-                )}
-              </div>
-
-              <div className="workspace-note v5-tabular" style={{ marginBottom: 10 }}>
-                {rawBusy ? "正在检索智库全文索引…" : `共命中 ${rawTotal} 篇智库文档（展示前 ${rawDocs.length} 篇）`}
-              </div>
-
-              <div className="v5-chat-rawlist">
-                {rawDocs.map((doc) => {
-                  const tier = TIER_LABELS[doc.trust_tier] || TIER_LABELS.archived_vault;
-                  return (
-                    <button
-                      key={`${doc.target_type}:${doc.id}`}
-                      type="button"
-                      className="workspace-card v5-chat-rawitem"
-                      onClick={() =>
-                        doc.target_type === "knowledge_page"
-                          ? openKnowledge(doc.id)
-                          : openItemId(doc.id)
-                      }
-                    >
-                      <div className="v5-cluster-badges v5-tabular">
-                        <span className={`v5-badge ${tier.tone}`}>{tier.label}</span>
-                        {(doc.topics?.length ? doc.topics : [doc.primary_topic]).map((t) => (
-                          <span key={t} className="v5-badge neutral">
-                            {t}
-                          </span>
-                        ))}
-                        <span style={{ marginLeft: "auto", fontSize: 11, color: "var(--v5-muted)" }}>
-                          {date(doc.updated_at)}
+                    <div className="v5-chat-src-card">
+                      <div className="v5-chat-src-head">
+                        <span className="v5-chat-src-heading">
+                          <BookOpen size={15} className="v5-tr-ic-mica" aria-hidden="true" />
+                          <strong>关联参考文章</strong>
+                          <span className="v5-badge ok v5-tabular">{activeCitations.length} 篇</span>
                         </span>
+                        <button
+                          type="button"
+                          className="workspace-icon v5-chat-rail-close"
+                          aria-label="关闭关联文章栏"
+                          onClick={() => setMobileRailOpen(false)}
+                        >
+                          <X size={15} aria-hidden="true" />
+                        </button>
                       </div>
-                      <h3>{doc.title}</h3>
-                      {doc.summary && <p>{doc.summary.slice(0, 160)}</p>}
-                    </button>
-                  );
-                })}
-                {!rawBusy && !rawDocs.length && (
-                  <p className="workspace-note" style={{ textAlign: "center", padding: "32px 0" }}>
-                    未找到匹配的原文资料，建议尝试更精简的关键词或切换「AI 智库对话」。
-                  </p>
-                )}
-              </div>
+                      {citedMessages.length > 1 && activeQuestionText && (
+                        <div className="v5-chat-src-context">对应提问：{activeQuestionText}</div>
+                      )}
+                      <div className="v5-chat-src-list">
+                        {visibleCitations.map((c) => {
+                          const tier = TIER_LABELS[c.trust_tier] || TIER_LABELS.archived_vault;
+                          return (
+                            <a
+                              key={`${activeSourceMsg?.id}-${c.index}-${c.id}`}
+                              href={vaultDocHref(Boolean(c.page_id), c.page_id || c.source_item_id || c.id)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="v5-chat-src-item"
+                              onClick={() => setMobileRailOpen(false)}
+                            >
+                              <div className="v5-chat-src-meta v5-tabular">
+                                <span className="v5-chat-src-idx">{c.index}</span>
+                                <span className={`v5-badge ${tier.tone}`}>{tier.label}</span>
+                                {c.domain && <span className="v5-badge info">{c.domain}</span>}
+                                <ExternalLink size={12} className="v5-chat-src-ext" aria-hidden="true" />
+                              </div>
+                              <strong className="v5-chat-src-title">{c.title}</strong>
+                              {c.excerpt && <p className="v5-chat-src-excerpt">{c.excerpt}</p>}
+                            </a>
+                          );
+                        })}
+                      </div>
+                      {activeCitations.length > 4 && (
+                        <button
+                          type="button"
+                          className="v5-chat-src-toggle v5-tabular"
+                          onClick={() => setSourcesExpanded((v) => !v)}
+                        >
+                          {sourcesExpanded ? (
+                            <>
+                              收起 <ChevronUp size={14} aria-hidden="true" />
+                            </>
+                          ) : (
+                            <>
+                              全部显示（共 {activeCitations.length} 篇） <ChevronDown size={14} aria-hidden="true" />
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  </aside>
+                </>
+              )}
             </div>
-          </div>
-        )}
+          )}
       </div>
     </div>
   );

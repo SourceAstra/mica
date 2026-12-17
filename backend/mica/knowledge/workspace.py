@@ -487,6 +487,11 @@ class WorkspaceStore:
         return digest
 
     @staticmethod
+    def _knowledge_tables(db: sqlite3.Connection) -> bool:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        return {"knowledge_pages", "knowledge_revisions"} <= tables
+
+    @staticmethod
     def _item(db: sqlite3.Connection, item_id: str) -> sqlite3.Row:
         row = db.execute(
             "SELECT r.* FROM items i JOIN item_revisions r ON r.revision_id=i.revision_id WHERE i.id=?",
@@ -1140,6 +1145,32 @@ class WorkspaceStore:
         self.sync_search(item_id=item_id, reconcile=True)
         return meta
 
+    def update_item_visibility(self, item_id: str, *, visibility: str) -> dict[str, Any]:
+        if visibility not in ("local_only", "public_source"):
+            raise WorkspaceError("资料可见性取值无效")
+        with self.connection(write=True) as db:
+            meta = json.loads(self._item(db, item_id)["metadata"])
+            if meta.get("visibility") == visibility:
+                return meta
+            ts = _now()
+            meta.update(visibility=visibility, updated_at=ts)
+            db.execute("UPDATE item_revisions SET metadata=? WHERE revision_id=?", (_json(meta), meta["revision_id"]))
+            # 派生知识页随源资料声明同步：可见性是其从本条资料继承的严格化结果
+            if self._knowledge_tables(db):
+                pages = db.execute(
+                    """SELECT kp.revision_id, kr.metadata FROM knowledge_pages kp
+                       JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id
+                       WHERE json_extract(kr.metadata,'$.source_item_id')=? AND json_extract(kr.metadata,'$.visibility')<>?""",
+                    (item_id, visibility),
+                ).fetchall()
+                for page in pages:
+                    page_meta = json.loads(page["metadata"])
+                    page_meta.update(visibility=visibility, updated_at=ts)
+                    db.execute("UPDATE knowledge_revisions SET metadata=? WHERE revision_id=?",
+                               (_json(page_meta), page["revision_id"]))
+        self.sync_search(item_id=item_id, reconcile=True)
+        return meta
+
     @staticmethod
     def _write_topic_rows(db: sqlite3.Connection, item_id: str, topics: list[str], ts: str) -> None:
         db.executemany(
@@ -1211,8 +1242,7 @@ class WorkspaceStore:
         db.execute("DELETE FROM item_topics WHERE item_id=?", (item_id,))
         self._write_topic_rows(db, item_id, topics, ts)
 
-        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if {"knowledge_pages", "knowledge_revisions"} <= tables:
+        if self._knowledge_tables(db):
             linked = db.execute(
                 """SELECT kp.id, kp.revision_id, kr.metadata
                    FROM knowledge_pages kp
@@ -1260,8 +1290,7 @@ class WorkspaceStore:
                     skipped_items.add(row["item_id"])
                     continue
                 renamed_items.add(row["item_id"])
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if not {"knowledge_pages", "knowledge_revisions"} <= tables:
+            if not self._knowledge_tables(db):
                 page_rows = []
             else:
                 page_rows = db.execute(

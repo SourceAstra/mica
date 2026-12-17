@@ -5,9 +5,12 @@ import {
   ChevronRight,
   Compass,
   Download,
+  FolderOpen,
   HelpCircle,
-  Layers,
   PenLine,
+  Pin,
+  Sparkles,
+  Telescope,
 } from "lucide-react";
 import { api, date, kinds, message } from "./api";
 import { formatPublishedDate, formatRelativeDay, publicationDateLabel } from "./discoveryDisplay";
@@ -15,13 +18,12 @@ import { invalidateDiscoverCache } from "./DiscoverView";
 import { SignalCard } from "./SignalCard";
 import { SleepLearningSummary } from "./SleepLearningSummary";
 import type {
-  ColumnSubtopic,
   DailyBriefingResponse,
   DiscoveryQuerySuggestion,
+  DomainBranch,
   FeedSource,
   Output,
   SignalCluster,
-  VaultTopicCluster,
 } from "./types";
 import { Card, Empty, StatusPill } from "./ui";
 import { useScreeningStatus } from "./useScreeningStatus";
@@ -41,7 +43,7 @@ export function TodayView({
   openProfile,
   openTaste,
   openTuning,
-  openLibraryColumn,
+  openTopic,
   go,
   refresh,
 }: {
@@ -58,13 +60,13 @@ export function TodayView({
   openProfile: (suggestion?: DiscoveryQuerySuggestion) => void;
   openTaste: () => void;
   openTuning?: () => void;
-  openLibraryColumn?: (domain: string) => void;
+  openTopic?: (topicId?: string) => void;
   go: (r: WorkspaceRoute) => void;
   refresh: () => void;
 }) {
   const [briefing, setBriefing] = useState<DailyBriefingResponse | null>(null);
   const [signals, setSignals] = useState<SignalCluster[]>([]);
-  const [columnClusters, setColumnClusters] = useState<VaultTopicCluster[]>([]);
+  const [researchBranches, setResearchBranches] = useState<DomainBranch[]>([]);
   const [recentOutputs, setRecentOutputs] = useState<Output[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -82,18 +84,18 @@ export function TodayView({
     const qs = new URLSearchParams({ domain, unrated_only: "0" });
     Promise.all([
       api<DailyBriefingResponse>(`/briefing/today?${qs}`, { signal }),
-      api<{ clusters: VaultTopicCluster[] }>("/library/clusters?limit=16&include_archive=0", { signal }).catch(
-        () => ({ clusters: [] as VaultTopicCluster[] }),
+      api<{ branches: DomainBranch[] }>("/domains/branches", { signal }).catch(
+        () => ({ branches: [] as DomainBranch[] }),
       ),
       api<{ outputs: Output[] }>("/outputs?offset=0", { signal }).catch(
         () => ({ outputs: [] as Output[] }),
       ),
     ])
-      .then(([res, clRes, outRes]) => {
+      .then(([res, brRes, outRes]) => {
         if (signal?.aborted) return;
         setBriefing(res);
         setSignals(res.signals || []);
-        setColumnClusters(clRes.clusters || []);
+        setResearchBranches((brRes.branches || []).filter((b) => !b.archived));
         setRecentOutputs(outRes.outputs || []);
         if (res.taste_revision != null) onTasteRevision(res.taste_revision);
       })
@@ -256,25 +258,33 @@ export function TodayView({
     (d) => (briefing?.domain_counts[d] ?? 0) > 0 || domain === d,
   );
   const highPriorityItems = briefing?.high_priority_inbox.items || [];
-  const keptTodayCount = signals.filter((s) => Boolean(s.paper?.item_id || s.kept_item_id)).length;
-  const pendingTriageCount = Math.max(0, signals.length - keptTodayCount);
 
-  const allColumnTopics: ColumnSubtopic[] = columnClusters.flatMap((cl) => cl.subtopics || []);
-  const scopedTopics = domain
-    ? allColumnTopics.filter((t) => t.topic === domain)
-    : allColumnTopics;
-  const sortedTopics = [...(scopedTopics.length ? scopedTopics : allColumnTopics)].sort(
-    (a, b) => b.score - a.score,
+  const scopedBranches = domain
+    ? researchBranches.filter((b) => b.domain === domain || b.column_name === domain)
+    : researchBranches;
+  const topicScopedToDomain = Boolean(domain) && scopedBranches.length > 0;
+  const topResearchTopics = [...(topicScopedToDomain ? scopedBranches : researchBranches)]
+    .sort((a, b) => {
+      if (a.locked !== b.locked) return a.locked ? -1 : 1;
+      const aNew = (a.unkept_count ?? 0) > 0 ? 1 : 0;
+      const bNew = (b.unkept_count ?? 0) > 0 ? 1 : 0;
+      if (aNew !== bNew) return bNew - aNew;
+      if (Boolean(a.has_synthesis) !== Boolean(b.has_synthesis)) return a.has_synthesis ? -1 : 1;
+      const countDiff = (b.finding_count ?? 0) - (a.finding_count ?? 0);
+      if (countDiff !== 0) return countDiff;
+      return (b.latest_finding_at || b.created_at || "").localeCompare(a.latest_finding_at || a.created_at || "");
+    })
+    .slice(0, 4);
+  const goTopic = (topicId?: string) => (openTopic ? openTopic(topicId) : go("library"));
+  const topicStats = researchBranches.reduce(
+    (acc, b) => ({
+      pinned: acc.pinned + (b.locked ? 1 : 0),
+      findings: acc.findings + (b.finding_count ?? 0),
+      unkept: acc.unkept + (b.unkept_count ?? 0),
+      synthesized: acc.synthesized + (b.has_synthesis ? 1 : 0),
+    }),
+    { pinned: 0, findings: 0, unkept: 0, synthesized: 0 },
   );
-  const topColumnTopics: ColumnSubtopic[] = [];
-  const perDomainCount = new Map<string, number>();
-  for (const t of sortedTopics) {
-    const used = perDomainCount.get(t.topic) ?? 0;
-    if (!domain && used >= 2) continue;
-    perDomainCount.set(t.topic, used + 1);
-    topColumnTopics.push(t);
-    if (topColumnTopics.length >= 4) break;
-  }
 
   const substantiveOutputs = recentOutputs.filter(
     (o) => (o.char_count ?? 0) >= 80 || (o.release_count ?? 0) > 0,
@@ -472,49 +482,103 @@ export function TodayView({
           </Card>
 
           <Card
-            title="专栏高价值聚合选题"
-            icon={Layers}
+            title="专题研究"
+            icon={Telescope}
+            className="v5-today-hub"
             action={
-              <button
-                type="button"
-                className="workspace-text"
-                onClick={() => (openLibraryColumn ? openLibraryColumn("") : go("library"))}
-              >
-                全部专栏 <ChevronRight size={14} />
+              <button type="button" className="workspace-text" onClick={() => goTopic()}>
+                全部专题 <ChevronRight size={14} />
               </button>
             }
           >
-            <div className="v5-today-triage-line v5-tabular">
-              <span>今日已入智库 <strong>{keptTodayCount}</strong> 条</span>
-              <span>·</span>
-              <span>待分拣 <strong>{pendingTriageCount}</strong> 条</span>
-            </div>
-            {topColumnTopics.length > 0 ? (
-              topColumnTopics.map((topic) => (
-                <button
-                  type="button"
-                  key={topic.id}
-                  className="workspace-row v5-today-topic-row"
-                  onClick={() =>
-                    openLibraryColumn ? openLibraryColumn(topic.topic) : go("library")
-                  }
-                >
-                  <span className="workspace-fill">
-                    <span className="v5-today-topic-badges v5-tabular">
-                      <span className="v5-badge mica">{topic.topic}</span>
-                      <span className="v5-badge neutral">{topic.doc_count} 篇聚合</span>
-                      {topic.anchored_count > 0 && (
-                        <span className="v5-badge neutral">L2/L3 {topic.anchored_count}</span>
-                      )}
-                    </span>
-                    <b>{topic.title}</b>
-                    <small>{topic.angle}</small>
-                  </span>
-                  <ChevronRight size={15} color="var(--v5-muted)" aria-hidden="true" />
-                </button>
-              ))
+            {researchBranches.length > 0 ? (
+              <>
+                <div className="v5-today-tr-kpis v5-tabular">
+                  <div className="v5-today-tr-kpi is-warn">
+                    <strong>{topicStats.pinned}</strong>
+                    <span>重点追踪</span>
+                  </div>
+                  <div className="v5-today-tr-kpi is-ok">
+                    <strong>{topicStats.findings}</strong>
+                    <span>{topicStats.unkept > 0 ? `证据 · +${topicStats.unkept} 新` : "深挖证据"}</span>
+                  </div>
+                  <div className="v5-today-tr-kpi is-violet">
+                    <strong>{topicStats.synthesized}</strong>
+                    <span>AI 已研判</span>
+                  </div>
+                </div>
+                {topicScopedToDomain && (
+                  <div className="v5-today-tr-scope v5-tabular">
+                    当前频道「{domain}」相关 · {scopedBranches.length} 个
+                  </div>
+                )}
+                <div className="v5-today-tr-list">
+                  {topResearchTopics.map((b) => {
+                    const findingCount = b.finding_count ?? 0;
+                    const unkeptCount = b.unkept_count ?? 0;
+                    const stateCls = b.locked
+                      ? " is-pinned"
+                      : findingCount > 0 || b.has_synthesis
+                        ? " is-active"
+                        : "";
+                    const subMeta = [
+                      b.subtopic_title
+                        ? `源于：${b.subtopic_title}`
+                        : b.keywords?.length
+                          ? `深挖词：${b.keywords.slice(0, 2).join(" · ")}`
+                          : "",
+                      b.latest_finding_at ? `更新 ${date(b.latest_finding_at)}` : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    return (
+                      <button
+                        type="button"
+                        key={b.id}
+                        className={`v5-today-tr-item${stateCls}`}
+                        onClick={() => goTopic(b.id)}
+                      >
+                        <span className="workspace-fill">
+                          <span className="v5-today-topic-badges v5-tabular">
+                            {b.locked && <Pin size={12} className="v5-tr-ic-warn" aria-label="重点追踪" />}
+                            {b.column_name ? (
+                              <span className="v5-badge info">
+                                <FolderOpen size={11} aria-hidden="true" /> {b.column_name}
+                              </span>
+                            ) : (
+                              <span className="v5-badge mica">{b.domain}</span>
+                            )}
+                            <span className={`v5-badge ${findingCount > 0 ? "ok" : "neutral"}`}>
+                              {findingCount > 0 ? `证据 ${findingCount}` : "待深挖"}
+                            </span>
+                            {unkeptCount > 0 && <span className="v5-badge warn">+{unkeptCount} 新线索</span>}
+                            {b.has_synthesis && (
+                              <span className="v5-badge violet">
+                                <Sparkles size={11} aria-hidden="true" /> 已研判
+                              </span>
+                            )}
+                          </span>
+                          <b className="v5-today-tr-title">{b.name}</b>
+                          {subMeta && <small className="v5-today-tr-meta v5-tabular">{subMeta}</small>}
+                        </span>
+                        <ChevronRight size={15} color="var(--v5-muted)" aria-hidden="true" />
+                      </button>
+                    );
+                  })}
+                </div>
+                {researchBranches.length > topResearchTopics.length && (
+                  <button type="button" className="v5-today-tr-more v5-tabular" onClick={() => goTopic()}>
+                    查看全部 {researchBranches.length} 个研究专题 <ChevronRight size={14} aria-hidden="true" />
+                  </button>
+                )}
+              </>
             ) : (
-              <Empty>暂未聚簇出专栏选题，先将高价值信号收入智库或在智库导入资料。</Empty>
+              <div className="v5-stack" style={{ gap: 8 }}>
+                <Empty>暂无活跃专题研究，可在「智库 → 专题研究」或从专栏子课题新建。</Empty>
+                <button type="button" className="v5-today-tr-more" onClick={() => goTopic()}>
+                  前往创建专题研究 <ChevronRight size={14} aria-hidden="true" />
+                </button>
+              </div>
             )}
           </Card>
 
@@ -551,7 +615,7 @@ export function TodayView({
                 );
               })
             ) : (
-              <Empty>暂无工坊作品，可从上方专栏聚合选题进入智库融合创作。</Empty>
+              <Empty>暂无工坊作品，可从上方专题研究或智库进入融合创作。</Empty>
             )}
           </Card>
 

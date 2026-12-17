@@ -164,10 +164,17 @@ def _workspace_state(state: Any, target_type: str, target_id: str) -> tuple[dict
                     (target_id,),
                 ).fetchone()
             anchored_id = WorkspaceStore.anchored_items_by_url(db, [cand.url]).get(cand.url)
-        domain = row["domain"] if row else ""
+        frow = None
+        if row is None:
+            with state.workspace.connection() as db:
+                frow = db.execute(
+                    "SELECT domain, kept_item_id FROM deep_intel_findings WHERE id=?",
+                    (target_id,),
+                ).fetchone()
+        domain = row["domain"] if row else (str(frow["domain"] or "") if frow else "")
         source_id = row["source_id"] if row else ""
         source_hash = row["source_hash"] if row else None
-        item_id = row["item_id"] if row else None
+        item_id = row["item_id"] if row else (str(frow["kept_item_id"] or "") or None if frow else None)
         cluster_id = cluster_row["cluster_id"] if cluster_row else None
         cluster_summary = str(cluster_row["cluster_summary"] or "").strip() if cluster_row else ""
         kept_item_id = item_id or anchored_id

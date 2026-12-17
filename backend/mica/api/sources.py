@@ -216,41 +216,64 @@ async def list_deep_intel(request: Request) -> JSONResponse:
     return JSONResponse({"findings": items})
 
 
-def _deep_intel_params(body: dict) -> tuple[str, str, str, str]:
+def _deep_intel_params(body: dict) -> tuple[str, str, str, str, str]:
     target_type = _field(body, "target_type") or "branch"
     target_id = _field(body, "target_id")
     if target_type not in ("branch", "output", "question") or not target_id:
         raise WorkspaceError("请提供有效的深挖目标类型与编号", 422)
-    return target_type, target_id, _field(body, "model_uid"), _field(body, "extra_gaps")
+    return (
+        target_type,
+        target_id,
+        _field(body, "model_uid"),
+        _field(body, "extra_gaps"),
+        _field(body, "intent") or "auto",
+    )
+
+
+def _invalidate_topic_cache(request: Request, *, topic_key: str = "", domain: str = "") -> None:
+    tr = getattr(request.app.state, "topic_research", None)
+    if tr is not None and (topic_key or domain):
+        tr.invalidate_cache(topic_key=topic_key, domain=domain)
 
 
 async def run_deep_intel(request: Request) -> JSONResponse:
     body = await _object_body(request)
     if _field(body, "scope") == "featured":
-        return JSONResponse(await run_in_threadpool(request.app.state.deep_intel.hunt_featured_branches))
-    target_type, target_id, model_uid, extra_gaps = _deep_intel_params(body)
+        res = await run_in_threadpool(request.app.state.deep_intel.hunt_featured_branches)
+        for item in res.get("results") or []:
+            if (item.get("found") or 0) > 0 and item.get("branch_id"):
+                await run_in_threadpool(_invalidate_topic_cache, request, topic_key=str(item["branch_id"]))
+        return JSONResponse(res)
+    target_type, target_id, model_uid, extra_gaps, intent = _deep_intel_params(body)
     res = await run_in_threadpool(
         request.app.state.deep_intel.hunt,
         target_type=target_type,
         target_id=target_id,
         model_uid=model_uid,
         extra_gaps=extra_gaps,
+        intent=intent,
     )
+    if target_type == "branch" and (res.get("found") or 0) > 0:
+        await run_in_threadpool(_invalidate_topic_cache, request, topic_key=target_id)
     return JSONResponse(res)
 
 
 async def stream_deep_intel(request: Request) -> StreamingResponse:
-    target_type, target_id, model_uid, extra_gaps = _deep_intel_params(await _object_body(request))
-    return _sse_stream(
-        lambda: request.app.state.deep_intel.hunt_stream(
+    target_type, target_id, model_uid, extra_gaps, intent = _deep_intel_params(await _object_body(request))
+
+    def _events():
+        for ev in request.app.state.deep_intel.hunt_stream(
             target_type=target_type,
             target_id=target_id,
             model_uid=model_uid,
             extra_gaps=extra_gaps,
-        ),
-        task="DEEP_INTEL",
-        error_label="定向深挖",
-    )
+            intent=intent,
+        ):
+            if ev.get("type") == "done" and target_type == "branch" and (ev.get("found") or 0) > 0:
+                _invalidate_topic_cache(request, topic_key=target_id)
+            yield ev
+
+    return _sse_stream(_events, task="DEEP_INTEL", error_label="定向深挖")
 
 
 def _record_deep_intel_usage(request: Request, action: str, db: Connection, finding: dict) -> None:
@@ -280,8 +303,11 @@ async def keep_deep_intel(request: Request) -> JSONResponse:
         finding_id,
         topics=topics,
         domain_hint=str(body.get("domain") or ""),
+        require_original=body.get("require_original") is True,
         on_action=partial(_record_deep_intel_usage, request, "deep_intel_keep"),
     )
+    tk = str(res.get("target_id") or "") if res.get("target_type") == "branch" else ""
+    await run_in_threadpool(_invalidate_topic_cache, request, topic_key=tk, domain="" if tk else str(body.get("domain") or res.get("domain") or ""))
     return JSONResponse(res)
 
 
@@ -293,6 +319,8 @@ async def dismiss_deep_intel(request: Request) -> JSONResponse:
         finding_id,
         on_action=partial(_record_deep_intel_usage, request, "deep_intel_dismiss"),
     )
+    tk = str(res.get("target_id") or "") if res.get("target_type") == "branch" else ""
+    await run_in_threadpool(_invalidate_topic_cache, request, topic_key=tk, domain="" if tk else str(res.get("domain") or ""))
     return JSONResponse(res)
 
 
@@ -556,9 +584,20 @@ async def branches(request: Request) -> JSONResponse:
     if request.method == "GET":
         domain = request.query_params.get("domain", "")
         include_archived = request.query_params.get("include_archived") in ("1", "true", "yes")
-        return JSONResponse({"branches": await run_in_threadpool(
-            lambda: [_branch_view(b) for b in store.list(domain, include_archived=include_archived)]
-        )})
+        def _load():
+            stats = request.app.state.deep_intel.finding_stats("branch")
+            tr = getattr(request.app.state, "topic_research", None)
+            synth = tr.synthesized_map() if tr else {}
+            return [
+                {
+                    **_branch_view(b),
+                    **stats.get(b["id"], {"finding_count": 0, "unkept_count": 0, "latest_finding_at": ""}),
+                    "has_synthesis": b["id"] in synth,
+                    "synthesized_at": synth.get(b["id"], ""),
+                }
+                for b in store.list(domain, include_archived=include_archived)
+            ]
+        return JSONResponse({"branches": await run_in_threadpool(_load)})
     body = await _object_body(request)
     raw_kws = body.get("keywords")
     keywords = normalize_keywords(raw_kws) if ("keywords" in body and raw_kws is not None) else None
@@ -568,6 +607,8 @@ async def branches(request: Request) -> JSONResponse:
         name=_field(body, "name"),
         locked=body.get("locked") is True,
         keywords=keywords,
+        column_name=_field(body, "column_name"),
+        subtopic_title=_field(body, "subtopic_title"),
     )
     await run_in_threadpool(request.app.state.taste.sync_static_profile)
     return JSONResponse({"branch": _branch_view(branch)})
@@ -595,6 +636,19 @@ async def branch_keywords(request: Request) -> JSONResponse:
     return JSONResponse({"branch": _branch_view(branch)})
 
 
+async def branch_bind_column(request: Request) -> JSONResponse:
+    branch_id = request.path_params["branch_id"]
+    body = await _object_body(request)
+    branch = await run_in_threadpool(
+        request.app.state.branches.bind_column,
+        branch_id,
+        column_name=_field(body, "column_name"),
+        subtopic_title=_field(body, "subtopic_title"),
+    )
+    await run_in_threadpool(_invalidate_topic_cache, request, topic_key=branch_id)
+    return JSONResponse({"branch": _branch_view(branch)})
+
+
 async def branch_archive(request: Request) -> JSONResponse:
     branch = await run_in_threadpool(request.app.state.branches.archive, request.path_params["branch_id"])
     await run_in_threadpool(request.app.state.taste.sync_static_profile)
@@ -608,9 +662,9 @@ async def branch_restore(request: Request) -> JSONResponse:
 
 
 async def branch_delete(request: Request) -> JSONResponse:
-    res = await run_in_threadpool(
-        request.app.state.branches.delete, request.path_params["branch_id"]
-    )
+    branch_id = request.path_params["branch_id"]
+    res = await run_in_threadpool(request.app.state.branches.delete, branch_id)
+    await run_in_threadpool(_invalidate_topic_cache, request, topic_key=branch_id)
     await run_in_threadpool(request.app.state.taste.sync_static_profile)
     return JSONResponse(res)
 
@@ -700,6 +754,7 @@ def source_routes() -> list[Route]:
                 methods=["POST"],
             ),
             Route("/api/v1/domains/branches/{branch_id}/keywords", branch_keywords, methods=["POST"]),
+            Route("/api/v1/domains/branches/{branch_id}/bind-column", branch_bind_column, methods=["POST"]),
             Route("/api/v1/domains/branches/{branch_id}/archive", branch_archive, methods=["POST"]),
             Route("/api/v1/domains/branches/{branch_id}/restore", branch_restore, methods=["POST"]),
             Route(

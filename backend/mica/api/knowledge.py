@@ -302,6 +302,14 @@ async def chat_session_messages(request: Request) -> JSONResponse:
         msgs = await run_in_threadpool(chat.list_messages, sid)
         return JSONResponse({"messages": msgs})
     body = await _object_body(request)
+    raw_limit = body.get("limit")
+    extra = {}
+    if raw_limit is not None and not isinstance(raw_limit, bool):
+        try:
+            if int(raw_limit) > 0:
+                extra["limit"] = int(raw_limit)
+        except (TypeError, ValueError):
+            pass
     res = await run_in_threadpool(
         chat.send_message,
         sid,
@@ -309,6 +317,8 @@ async def chat_session_messages(request: Request) -> JSONResponse:
         scope_domain=_field(body, "scope_domain"),
         model_uid=_field(body, "model_uid"),
         active_profile=getattr(request.state, "active_profile", None),
+        local_only=bool(body.get("local_only")),
+        **extra,
     )
     return JSONResponse(res)
 
@@ -429,6 +439,88 @@ async def library_topic_rename(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
+
+
+async def research_topic_detail(request: Request) -> JSONResponse:
+    topic = await run_in_threadpool(
+        request.app.state.topic_research.get_topic,
+        request.path_params["topic_id"],
+    )
+    return JSONResponse({"topic": topic})
+
+
+async def research_topic_synthesize(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    raw_vault = body.get("vault_ids")
+    raw_findings = body.get("finding_ids")
+    vault_ids = [str(x).strip() for x in raw_vault if str(x).strip()] if isinstance(raw_vault, list) else None
+    finding_ids = [str(x).strip() for x in raw_findings if str(x).strip()] if isinstance(raw_findings, list) else None
+    res = await run_in_threadpool(
+        request.app.state.topic_research.synthesize_topic,
+        request.path_params["topic_id"],
+        force=body.get("force") is True,
+        model_uid=_field(body, "model_uid"),
+        vault_ids=vault_ids,
+        finding_ids=finding_ids,
+        allow_local=body.get("allow_local") is True,
+    )
+    return JSONResponse(res)
+
+
+async def research_topic_brief(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    res = await run_in_threadpool(
+        request.app.state.topic_research.generate_brief,
+        request.path_params["topic_id"],
+        fmt=_field(body, "format") or "one_pager",
+    )
+    return JSONResponse(res)
+
+
+async def research_topic_brief_push_mobile(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    topic_id = request.path_params["topic_id"]
+    allow_local = body.get("allow_local") is True
+    tr = request.app.state.topic_research
+    topic = await run_in_threadpool(tr.get_topic, topic_id)
+    if tr.topic_has_local(topic):
+        if await run_in_threadpool(request.app.state.settings.is_local_external_forbidden):
+            raise WorkspaceError("P01 绝对禁止：系统已开启「绝对禁止外发本地私有资料」，禁止发送至手机通道。", 403)
+        if not allow_local:
+            raise WorkspaceError("P01 隐私拦截：当前专题包含 local_only 本地私有资料，默认禁止发送至手机通道。", 403)
+    fmt = _field(body, "format") or "one_pager"
+    markdown = str(body.get("markdown") or "").strip()
+    if not markdown:
+        brief = await run_in_threadpool(tr.generate_brief, topic_id, fmt=fmt, _topic=topic)
+        markdown = str(brief.get("markdown") or "").strip()
+    hub = getattr(request.app.state, "channel_hub", None)
+    if hub is None:
+        raise WorkspaceError("当前服务未启用手机联动通道", 400)
+    channel_id = _field(body, "channel_id")
+    peer_id = _field(body, "peer_id") or None
+    if not channel_id:
+        ready = await run_in_threadpool(hub.ready_channel_ids)
+        if not ready:
+            raise WorkspaceError("尚未连接可用的手机推送通道（飞书 / 微信 / 企业微信 / 钉钉），请先在「设置 → 手机联动」完成配对。", 400)
+        channel_id = ready[0]
+    brief_tags = {"one_pager": "一页结论简报", "comparison_matrix": "对比分析表", "presentation_outline": "汇报大纲"}
+    subtitle = (
+        f"{topic.get('column_name') or ''} · 库内 {len(topic.get('vault_evidence') or [])} 篇 · 外网 {len(topic.get('web_findings') or [])} 条"
+    ).strip(" ·")
+    res = await run_in_threadpool(
+        hub.push_markdown,
+        channel_id,
+        markdown,
+        peer_id=peer_id,
+        kind="topic_brief",
+        ref_id=topic_id,
+        title=str(topic.get("title") or ""),
+        subtitle=subtitle,
+        tag=brief_tags.get(fmt, "专题简报"),
+    )
+    return JSONResponse(res)
+
+
 def knowledge_routes() -> list[Route]:
     prefix = "/api/v1/knowledge"
     return [
@@ -469,6 +561,10 @@ def knowledge_routes() -> list[Route]:
         Route("/api/v1/library/clusters", library_clusters_endpoint, methods=["GET"]),
         Route("/api/v1/library/topics", library_topics, methods=["GET"]),
         Route("/api/v1/library/topics/rename", library_topic_rename, methods=["POST"]),
+        Route("/api/v1/topics/{topic_id:path}/synthesize", research_topic_synthesize, methods=["POST"]),
+        Route("/api/v1/topics/{topic_id:path}/brief/push-mobile", research_topic_brief_push_mobile, methods=["POST"]),
+        Route("/api/v1/topics/{topic_id:path}/brief", research_topic_brief, methods=["POST"]),
+        Route("/api/v1/topics/{topic_id:path}", research_topic_detail, methods=["GET"]),
         Route("/api/v1/reader/{target_type}/{target_id}/workspace", reading_workspace, methods=["GET"]),
         Route("/api/v1/reader/{target_type}/{target_id}/original.pdf", reading_pdf_original, methods=["GET"]),
         Route("/api/v1/reader/{target_type}/{target_id}/original.html", reading_original_html, methods=["GET"]),

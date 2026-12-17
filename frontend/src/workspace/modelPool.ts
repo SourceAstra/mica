@@ -1,5 +1,5 @@
-import { parseApiKey } from "./api";
-import type { ModelPoolEntry, ProviderPreset } from "./types";
+import { api, parseApiKey } from "./api";
+import type { ModelPoolEntry, ModelPoolResponse, ProviderPreset } from "./types";
 
 export type ModelNumberKey = "max_output_tokens" | "timeout_seconds" | "context_window";
 export type AppNumberKey = ModelNumberKey | "max_input_tokens" | "workers" | "max_item_chars" | "retries";
@@ -10,7 +10,7 @@ export const SLEEP_NUMBER_KEYS = new Set<AppNumberKey>(["max_input_tokens", "max
 
 const APP_NUMBERS: NumberField<AppNumberKey>[] = [
   { key: "max_output_tokens", label: "单次输出上限（Token）", min: 256, max: 65536, inherit: true, hint: "留空使用模型的默认上限。部分模型的思考与正文共用此上限。" },
-  { key: "timeout_seconds", label: "单次请求超时（秒）", min: 10, max: 600, inherit: true, hint: "留空使用模型的默认超时。" },
+  { key: "timeout_seconds", label: "单次请求超时（秒）", min: 10, max: 1800, inherit: true, hint: "留空使用模型的默认超时。" },
   { key: "workers", label: "同时处理批次数", min: 1, max: 8, hint: "2 批及以上自动使用模型池。" },
   { key: "max_input_tokens", label: "每批输入预算（Token）", min: 4000, max: 256000 },
   { key: "max_item_chars", label: "单条正文上限（字符）", min: 500, max: 120000 },
@@ -216,4 +216,20 @@ export function modelOffer(model: Pick<ModelPoolEntry, "base_url" | "protocol" |
     preset.protocol === model.protocol &&
     preset.default_model_id === model.model_id,
   );
+}
+
+export async function fetchAppTimeoutMs(app: string, bufferSeconds = 30, multiplier = 1): Promise<number> {
+  const scale = Math.max(1, multiplier);
+  try {
+    const pool = await api<ModelPoolResponse>("/models/pool");
+    const cfg = pool.app_configs?.[app];
+    const appSec = Number(cfg?.timeout_seconds || 0);
+    const primaryUid = pool.apps?.[app]?.[0] || pool.active_model_uid;
+    const modelSec = Number(pool.models?.find((m) => m.uid === primaryUid)?.timeout_seconds || 600);
+    const perAttemptSec = appSec > 0 ? appSec : modelSec;
+    const attempts = 1 + Math.max(0, Number(cfg?.retries ?? 1));
+    return (perAttemptSec * attempts * scale + bufferSeconds) * 1000;
+  } catch {
+    return (600 * scale + bufferSeconds) * 1000;
+  }
 }

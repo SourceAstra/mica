@@ -160,15 +160,16 @@ export function DiscoveryFeed({
     }
   };
 
-  // 入库不联网：原件没在本地时先取回，取回后按钮才变成「收入智库」
+  // 入库不联网：原件没在本地时先取回原文，取回后立即弹出专栏选择入库
   const fetchOriginal = async (entry: DiscoveryCandidate) => {
     setError("");
     setSaving(entry.id);
     try {
       await prepareCandidateOriginal(entry.id);
       setFetchedOriginals((prev) => new Set(prev).add(entry.id));
+      setKeepTarget(entry);
     } catch (e) {
-      setError(`取回原文失败：${message(e)}。可点「AI 伴读」用浏览器取回后再入库。`);
+      setError(`取回原文失败：${message(e)}。可点「取回原文」用浏览器获取后再入库。`);
     } finally {
       setSaving("");
     }
@@ -302,6 +303,7 @@ export function DiscoveryFeed({
                   keptItemId={kept?.itemId || entry.kept_item_id}
                   keptPageId={kept?.pageId}
                   needsOriginal={needsOriginal}
+                  onOriginalReady={() => setFetchedOriginals((prev) => new Set(prev).add(entry.id))}
                   onKeep={() => (needsOriginal ? void fetchOriginal(entry) : setKeepTarget(entry))}
                   onReadingKept={(itemId, kind) => {
                     markKept(entry.id, itemId);

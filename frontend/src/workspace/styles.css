@@ -932,16 +932,14 @@ body.mica-workspace-body.theme-light {
 .v5-colwb-reader.workspace-fullscreen {
   overflow: hidden;
 }
-.workspace-reading-panel.workspace-fullscreen,
-.knowledge-reading-layout.workspace-fullscreen {
+.workspace-reading-panel.workspace-fullscreen {
   overflow-y: auto;
   padding: 14px 22px 24px !important;
   align-content: start;
 }
 .studio-page.workspace-fullscreen .studio-topbar,
 .studio-page.workspace-fullscreen .studio-mobiletabs,
-.studio-page.workspace-fullscreen .studio-dock,
-.knowledge-reading-layout.workspace-fullscreen .knowledge-assist {
+.studio-page.workspace-fullscreen .studio-dock {
   display: none;
 }
 .studio-page.workspace-fullscreen .studio-split {
@@ -949,8 +947,7 @@ body.mica-workspace-body.theme-light {
 }
 .studio-page.workspace-fullscreen .studio-reading,
 .v5-colwb-reader.workspace-fullscreen :is(.v5-colwb-article, .v5-colwb-summary, .v5-colwb-raw),
-.workspace-reading-panel.workspace-fullscreen > *,
-.knowledge-reading-layout.workspace-fullscreen > :is(.knowledge-reading-tools, .workspace-reading-panel) {
+.workspace-reading-panel.workspace-fullscreen > * {
   max-width: 1120px;
   width: 100%;
   margin-inline: auto;

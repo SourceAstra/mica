@@ -122,7 +122,7 @@ def recommend_sources_for_profile(
         "   - rss：仅填写明确存在的权威 RSS/Atom XML 地址（如 NEJM/Lancet/Nature/LWN/博客官方 feed），不要填 HTML 首页或猜测路径；\n"
         "   - academic_arxiv：仅当领域确属数学/物理/计算机/定量生物等 arXiv 收录学科时使用，url 写作 https://export.arxiv.org/api/query?search_query=...；\n"
         "   - git_releases：仅当领域关注开源软件/框架版本发布时使用（https://github.com/owner/repo/releases.atom）；\n"
-        "   - tavily_search：仅在缺少合适一手固定入口时推荐，使用 https://api.tavily.com/search?q=<URL编码检索词>&topic=general ；\n"
+        "   - tavily_search：仅在缺少合适一手固定入口时推荐，使用 https://api.tavily.com/search?q=<URL编码检索词>&topic=general ；每条查询词控制在 3-6 个正交核心英文词，严禁堆砌超过 8 个词的长串；\n"
         "   - web：仅在确需监控单页变更时谨慎使用，尽量用 openalex/rss 替代。"
     )
     if discovery_hint:

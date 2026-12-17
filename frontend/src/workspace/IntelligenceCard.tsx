@@ -9,10 +9,10 @@ import {
 } from "./EvaluationBadge";
 import { LearningEvidence } from "./LearningEvidence";
 import { SafeLink } from "./MarkdownView";
-import { ReadingClaimSummary, TechnicalReadingAction } from "./TechnicalReading";
+import { readingActionLabel, ReadingClaimSummary, TechnicalReadingAction } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
 import { adapterLabels, discoveryDate, formatPublishedDate, publicationDateLabel, isPlaceholderTitle } from "./discoveryDisplay";
-import { libraryLocation, libraryTopicLabel, libraryTopicsTitle } from "./routes";
+import { libraryTopicLabel, libraryTopicsTitle, readerLocation } from "./routes";
 import type { DiscoveryCandidate, UnifiedFeedbackVerdict } from "./types";
 
 const evidenceLabels: Record<string, string> = {
@@ -29,6 +29,7 @@ export function IntelligenceCard({
   keptItemId,
   keptPageId,
   needsOriginal,
+  onOriginalReady,
   onKeep,
   onReadingKept,
   onPaperKept,
@@ -45,6 +46,7 @@ export function IntelligenceCard({
   keptItemId?: string | null;
   keptPageId?: string;
   needsOriginal: boolean;
+  onOriginalReady?: () => void;
   onKeep: () => void;
   onReadingKept: (itemId: string, kind: "snapshot" | "paper") => void;
   onPaperKept: () => void;
@@ -84,6 +86,9 @@ export function IntelligenceCard({
   const [evalState, setEvalState] = useState(entry.evaluation ?? null);
   const [readingClaim, setReadingClaim] = useState(entry.reading_claim ?? null);
   useEffect(() => setReadingClaim(entry.reading_claim ?? null), [entry.reading_claim]);
+  const [paperDownloaded, setPaperDownloaded] = useState(Boolean(entry.paper?.downloaded));
+  useEffect(() => setPaperDownloaded(Boolean(entry.paper?.downloaded)), [entry.id, entry.paper?.downloaded]);
+  const hasLocalOriginal = entry.paper ? paperDownloaded : !needsOriginal;
   const [cardTitle, setCardTitle] = useState(title);
   useEffect(() => setCardTitle(title), [title]);
   const [excerpt, setExcerpt] = useState(entry.excerpt);
@@ -268,8 +273,9 @@ export function IntelligenceCard({
           <TechnicalReadingAction
             targetType="candidate"
             targetId={entry.id}
-            label={readingClaim ? "阅读正文" : "AI 伴读"}
+            label={readingActionLabel(readingClaim, hasLocalOriginal)}
             onClaimChanged={setReadingClaim}
+            onOriginalReady={() => { if (entry.paper) setPaperDownloaded(true); onOriginalReady?.(); }}
             onSummaryChanged={(nextSummary, nextTitle) => {
               if (nextSummary) setExcerpt(nextSummary);
               if (nextTitle && !isPlaceholderTitle(nextTitle)) {
@@ -281,9 +287,10 @@ export function IntelligenceCard({
           {entry.paper ? (
             <DiscoveryPaperActions
               key={entry.paper.candidate_id}
-              paper={entry.paper}
+              paper={paperDownloaded ? { ...entry.paper, downloaded: true } : entry.paper}
               title={entry.title}
               suggestedDomain={entry.domain}
+              onDownloaded={() => setPaperDownloaded(true)}
               onSaved={onPaperKept}
               disabled={busy || fbBusy}
             />
@@ -298,17 +305,16 @@ export function IntelligenceCard({
                 <Check size={14} aria-hidden="true" /> {libraryTopicLabel(entry.kept_topics)}
               </button>
             ) : (
-              <a href={libraryLocation("materials", keptItemId)} className="v5-btn soft v5-kept-topic" title={libraryTopicsTitle(entry.kept_topics)}>
+              <a href={readerLocation("item", keptItemId)} className="v5-btn soft v5-kept-topic" title={libraryTopicsTitle(entry.kept_topics)}>
                 <Check size={14} aria-hidden="true" /> {libraryTopicLabel(entry.kept_topics)}
               </a>
             )
           ) : (
             <button type="button" className="v5-btn" disabled={busy || fbBusy} onClick={onKeep}
-              title={needsOriginal ? "入库前先取回原文" : undefined}>
+              title={needsOriginal ? "点击将自动取回原文并收入智库" : undefined}>
               <Bookmark size={14} aria-hidden="true" />
               {saving
                 ? needsOriginal ? "正在取回原文…" : "锚定入库中…"
-                : needsOriginal ? "先取回原文"
                 : stage === "filtered" ? "手动捞回并入库" : "收入智库"}
             </button>
           )}

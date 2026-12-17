@@ -72,3 +72,4 @@ backend/mica/**/*.so
 /mica-sleep-tuning-changes/
 /mica-v0.1.7-delta-and-patch/
 /mica_mobile_v02_delta/
+/docs/mica.html

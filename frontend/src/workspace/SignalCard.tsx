@@ -18,12 +18,12 @@ import {
 import { LearningEvidence } from "./LearningEvidence";
 import { SafeLink } from "./MarkdownView";
 import { CardVisualCover, hasCardVisualCover } from "./MetricCover";
-import { ReadingClaimSummary, TechnicalReadingAction, readingClaimLabel } from "./TechnicalReading";
+import { hasReadingResult, readingActionLabel, ReadingClaimSummary, TechnicalReadingAction, readingClaimLabel } from "./TechnicalReading";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
 import { prepareCandidateOriginal } from "./ReadingOriginalPane";
 import { KeepTopicsModal } from "./TopicTagsModal";
 import { formatPublishedDate, formatShortDayChip, publicationDateLabel, isPlaceholderTitle } from "./discoveryDisplay";
-import { libraryLocation, libraryTopicLabel, libraryTopicsTitle } from "./routes";
+import { libraryTopicLabel, libraryTopicsTitle, readerLocation } from "./routes";
 import type { SignalCluster, UnifiedFeedbackVerdict } from "./types";
 
 const SIGNAL_TYPE_LABELS: Record<string, string> = {
@@ -72,8 +72,10 @@ export function SignalCard({
   const keptItemId = signal.kept_item_id || kept?.itemId;
   const canSwipeKeep = !paper && !keptItemId;
   const [originalFetched, setOriginalFetched] = useState(false);
-  // 入库不联网：原件没在本地时先取回，取回后按钮才变成「收入智库」
-  const needsOriginal = canSwipeKeep && signal.original_ready === false && !originalFetched;
+  useEffect(() => setOriginalFetched(false), [signal.id]);
+  const hasReading = hasReadingResult(readingClaim);
+  const hasLocalOriginal = paper ? Boolean(paper.downloaded || originalFetched) : (signal.original_ready !== false || originalFetched);
+  const needsOriginal = canSwipeKeep && !hasLocalOriginal;
 
   useEffect(() => {
     setEvalState(signal.evaluation ?? null);
@@ -105,8 +107,9 @@ export function SignalCard({
     try {
       await prepareCandidateOriginal(primarySource.candidate_id);
       setOriginalFetched(true);
+      setPickingTopics(true);
     } catch (e) {
-      setLocalError(`取回原文失败：${message(e)}。可点「AI 伴读」用浏览器取回后再入库。`);
+      setLocalError(`取回原文失败：${message(e)}。可点「取回原文」用浏览器获取后再入库。`);
     } finally {
       setBusy("");
     }
@@ -244,7 +247,10 @@ export function SignalCard({
           <h2>{cardTitle}</h2>
           <div className="v5-signal-score-wrap">
             {readingClaim && (
-              <span className="v5-reading-status-badge" title="已完成技术伴读">
+              <span
+                className="v5-reading-status-badge"
+                title={hasReading ? "已完成技术伴读" : "当前基于来源短摘，尚未完成伴读"}
+              >
                 {readingClaimLabel(readingClaim)}
               </span>
             )}
@@ -345,12 +351,13 @@ export function SignalCard({
               <TechnicalReadingAction
                 targetType="candidate"
                 targetId={primarySource.candidate_id}
-                label={readingClaim ? "阅读正文" : "AI 伴读"}
+                label={readingActionLabel(readingClaim, hasLocalOriginal)}
                 articles={signal.members.map((member) => ({
                   id: member.candidate_id,
                   title: member.title,
                 }))}
                 onClaimChanged={setReadingClaim}
+                onOriginalReady={() => setOriginalFetched(true)}
                 onSummaryChanged={(nextSummary, nextTitle) => {
                   if (nextSummary) setSummary(nextSummary);
                   if (nextTitle && !isPlaceholderTitle(nextTitle)) {
@@ -363,23 +370,24 @@ export function SignalCard({
             {paper ? (
               <DiscoveryPaperActions
                 key={paper.candidate_id}
-                paper={paper}
+                paper={originalFetched ? { ...paper, downloaded: true } : paper}
                 title={paperSource?.title || signal.title}
                 suggestedDomain={signal.domain}
                 disabled={Boolean(busy)}
+                onDownloaded={() => setOriginalFetched(true)}
                 onSaved={() => onKept("paper")}
               />
             ) : keptItemId ? (
-              <a className="v5-btn soft v5-kept-topic" title={libraryTopicsTitle(signal.kept_topics)} href={kept?.pageId ? libraryLocation("knowledge", kept.pageId) : libraryLocation("materials", keptItemId)}>
+              <a className="v5-btn soft v5-kept-topic" title={libraryTopicsTitle(signal.kept_topics)} href={kept?.pageId ? readerLocation("knowledge_page", kept.pageId) : readerLocation("item", keptItemId)}>
                 <Check size={14} aria-hidden="true" /> {libraryTopicLabel(signal.kept_topics)}
               </a>
             ) : (
               <button type="button" className="v5-btn" disabled={busy !== ""} onClick={openKeep}
-                title={needsOriginal ? "入库前先取回原文" : undefined}>
+                title={needsOriginal ? "点击将自动取回原文并收入智库" : undefined}>
                 <Bookmark size={14} aria-hidden="true" />
                 {busy === "keep"
                   ? needsOriginal ? "正在取回原文…" : "正在锚定入库…"
-                  : needsOriginal ? "先取回原文" : "收入智库"}
+                  : "收入智库"}
               </button>
             )}
             {conflictId && onOpenKnowledge && (

@@ -785,6 +785,13 @@ export type DomainBranch = {
   base_terms: string[];
   archived?: boolean;
   archived_at?: string | null;
+  finding_count?: number;
+  unkept_count?: number;
+  latest_finding_at?: string;
+  has_synthesis?: boolean;
+  synthesized_at?: string;
+  column_name?: string;
+  subtopic_title?: string;
 };
 
 export type QuestionMatch =
@@ -1465,6 +1472,7 @@ export type ColumnSubtopicDoc = {
   title: string;
   summary: string;
   trust_tier?: "human_verified" | "ai_anchored" | "archived_vault";
+  visibility?: "local_only" | "public_source";
 };
 
 export type ColumnSubtopic = {
@@ -1552,6 +1560,7 @@ export type DeepIntelFinding = {
   suggested_action: string;
   status: "new" | "kept" | "dismissed";
   kept_item_id?: string;
+  has_original?: boolean;
   created_at: string;
 };
 
@@ -1716,4 +1725,57 @@ export type SleepTuningPreview = {
     ok: boolean;
     error: string;
   }>;
+};
+
+export type TopicResearchIntent = "auto" | "evidence" | "latest" | "debate";
+export type TopicReadingFocus = "overview" | "deep" | "debate";
+export type TopicBriefFormat = "one_pager" | "comparison_matrix" | "presentation_outline";
+
+export type TopicFocusSummary = {
+  headline: string;
+  bullets: string[];
+};
+
+export type TopicSynthesis = {
+  mode: "model";
+  overview: TopicFocusSummary;
+  deep: TopicFocusSummary;
+  debate: TopicFocusSummary;
+  comparison_matrix: {
+    dimension: string;
+    summary: string;
+    evidence_source: string;
+  }[];
+  selected_counts?: { vault: number; findings: number };
+  evidence_hash?: string;
+  selected_vault_ids?: string[];
+  selected_finding_ids?: string[];
+  truncated?: { vault: number; findings: number };
+  stale?: boolean;
+  updated_at?: string;
+};
+
+export type TopicLinkedColumn = {
+  column_name: string;
+  subtopic_title: string;
+  doc_count: number;
+  explicit: boolean;
+};
+
+export type ResearchTopicView = {
+  id: string;
+  column_name: string;
+  linked_column?: TopicLinkedColumn | null;
+  title: string;
+  tags: string[];
+  status: "hunting" | "archived";
+  branch_id: string;
+  locked: boolean;
+  keywords: string[];
+  conflict_count: number;
+  updated_at: string;
+  vault_evidence: ColumnSubtopicDoc[];
+  web_findings: DeepIntelFinding[];
+  synthesis_limits?: { vault: number; findings: number };
+  synthesis: TopicSynthesis | null;
 };

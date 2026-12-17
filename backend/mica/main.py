@@ -43,6 +43,7 @@ from mica.knowledge.briefing import BriefingService
 from mica.knowledge.chat import ResearchChatService
 from mica.knowledge.connectors import ConnectorStore
 from mica.knowledge.deep_intel import DeepIntelService
+from mica.knowledge.topic_research import TopicResearchService
 from mica.knowledge.delivery import DeliveryStore
 from mica.knowledge.discovery import DiscoveryService
 from mica.knowledge.gate import VerificationGate
@@ -337,6 +338,8 @@ def create_app() -> Starlette:
         await run_in_threadpool(briefing.open)
         deep_intel = DeepIntelService(store, settings, sources, knowledge)
         await run_in_threadpool(deep_intel.open)
+        topic_research = TopicResearchService(store, branches, deep_intel, settings)
+        await run_in_threadpool(topic_research.open)
         reader = DocumentReaderService(store, knowledge, settings, taste_context=taste.public_prompt_context)
         await run_in_threadpool(reader.open)
         from mica.search.manager import get_plugin_manager
@@ -397,6 +400,7 @@ def create_app() -> Starlette:
         app.state.inbox = inbox
         app.state.briefing = briefing
         app.state.deep_intel = deep_intel
+        app.state.topic_research = topic_research
         app.state.reader = reader
         app.state.reading_sources = reading_sources
         app.state.reading_reports = reading_reports

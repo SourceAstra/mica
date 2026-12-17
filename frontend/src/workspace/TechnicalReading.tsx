@@ -28,19 +28,21 @@ import { EvaluationBadge, normalizeUnifiedVerdict } from "./EvaluationBadge";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
 import { GeminiReading } from "./GeminiReading";
 import type { ExternalReadingReport } from "./GeminiReading";
+import { KnowledgeManageMenu } from "./KnowledgeManageMenu";
 import { MarkdownView } from "./MarkdownView";
 import { modelChoiceLabel } from "./modelPool";
 import { ReadingOriginalPane, useReadingOriginal } from "./ReadingOriginalPane";
 import type { OriginalView } from "./ReadingOriginalPane";
 import { RelatedDocsPanel, type ThemeSynthesisPayload } from "./RelatedDocsPanel";
 import { ReadingReportEditor } from "./ReadingReportEditor";
-import { settingsLocation } from "./routes";
+import { libraryLocation, settingsLocation } from "./routes";
+import type { ReaderTargetType } from "./routes";
 import { KeepTopicsModal } from "./TopicTagsModal";
 import type { ReaderChatMessage, ReadingCardClaim, ReadingEvaluation } from "./types";
 import { useReaderChat } from "./useReaderChat";
 import "./technicalReading.css";
 
-type TargetType = "candidate" | "item" | "knowledge_page";
+type TargetType = ReaderTargetType;
 
 type ReadingPassage = {
   id: string;
@@ -96,7 +98,7 @@ function ReadingCollectionActions({ ws, onKept }: { ws: ReadingWorkspaceResponse
   if (ws.target_type !== "candidate") return null;
 
   const paper = ws.attachment.kind === "pdf";
-  const showPaper = paper && ws.attachment.downloaded;
+  const showPaper = paper && ws.attachment.downloaded && Boolean(ws.kept_item_id || ws.source_id);
   const showWeb = !paper && normalizeUnifiedVerdict(null, ws.evaluation) === "high_value" && (ws.kept_item_id || ws.source_id);
   if (!showPaper && !showWeb) return null;
 
@@ -118,7 +120,7 @@ function ReadingCollectionActions({ ws, onKept }: { ws: ReadingWorkspaceResponse
         {showPaper ? (
           <DiscoveryPaperActions
             paper={{ candidate_id: ws.target_id, downloaded: true, item_id: ws.attachment.item_id ?? null }}
-            title={ws.title} suggestedDomain={ws.domain} showOriginalActions={false} onSaved={onKept}
+            title={ws.title} suggestedDomain={ws.domain} openInNewTab onSaved={onKept}
           />
         ) : ws.kept_item_id ? (
           <span className="v5-badge mica"><Check size={12} aria-hidden="true" /> 已收入智库</span>
@@ -171,6 +173,7 @@ type Target = {
   onSavedNote?: () => void;
   onClaimChanged?: (claim: ReadingCardClaim | null) => void;
   onSummaryChanged?: (summary: string, title?: string) => void;
+  onOriginalReady?: () => void;
 };
 
 type ReadingArticle = { id: string; title: string };
@@ -276,9 +279,12 @@ export function TechnicalReadingWorkbench({
   onSavedNote,
   onClaimChanged,
   onSummaryChanged,
+  onOriginalReady,
   onKept,
   onOpenDoc,
   onLaunchSynthesis,
+  domains,
+  onDeleted,
   onClose,
 }: {
   targetType: TargetType;
@@ -292,9 +298,12 @@ export function TechnicalReadingWorkbench({
   onSavedNote?: () => void;
   onClaimChanged?: Target["onClaimChanged"];
   onSummaryChanged?: Target["onSummaryChanged"];
+  onOriginalReady?: Target["onOriginalReady"];
   onKept?: (itemId: string, kind: "snapshot" | "paper") => void;
   onOpenDoc?: (targetType: "knowledge_page" | "item", targetId: string) => void;
   onLaunchSynthesis?: (payload: ThemeSynthesisPayload) => void;
+  domains?: string[];
+  onDeleted?: () => void;
   onClose: () => void;
 }) {
   const [mode, setMode] = useState<ReadingMode>("choose");
@@ -381,12 +390,15 @@ export function TechnicalReadingWorkbench({
 
   const onClaimChangedRef = useRef(onClaimChanged);
   const onSummaryChangedRef = useRef(onSummaryChanged);
+  const onOriginalReadyRef = useRef(onOriginalReady);
   const lastClaimKeyRef = useRef<string>("__unset__");
   const lastSummaryKeyRef = useRef<string>("");
+  const reportedOriginalReadyRef = useRef(false);
   useEffect(() => {
     onClaimChangedRef.current = onClaimChanged;
     onSummaryChangedRef.current = onSummaryChanged;
-  }, [onClaimChanged, onSummaryChanged]);
+    onOriginalReadyRef.current = onOriginalReady;
+  }, [onClaimChanged, onSummaryChanged, onOriginalReady]);
 
   const applyWorkspace = useCallback((next: ReadingWorkspaceResponse) => {
     setWs((current) => !current ? next : {
@@ -404,6 +416,13 @@ export function TechnicalReadingWorkbench({
       setLeftMode("original");
     }
     hadOriginalRef.current = hasOriginal;
+    const originalReady = next.attachment.has_attachment
+      ? Boolean(next.attachment.downloaded)
+      : next.source?.coverage === "full_text";
+    if (originalReady && !reportedOriginalReadyRef.current) {
+      reportedOriginalReadyRef.current = true;
+      onOriginalReadyRef.current?.();
+    }
     applyReport(next.report);
     const nextClaim = next.reading_claim ?? null;
     const claimKey = nextClaim ? JSON.stringify(nextClaim) : "null";
@@ -830,6 +849,28 @@ export function TechnicalReadingWorkbench({
                 <span>{savedNotes.internal ? "已存笔记" : "存为笔记"}</span>
               </button>
             )}
+
+            {ws && targetType === "knowledge_page" && (
+              <KnowledgeManageMenu
+                pageId={targetId}
+                title={title}
+                domain={ws.domain}
+                domains={domains}
+                onMutated={onSavedNote}
+                onDeleted={onDeleted ?? (() => { onSavedNote?.(); onClose(); })}
+              />
+            )}
+            {ws && targetType === "item" && (
+              <a
+                className="v5-btn tr-desktop-only"
+                href={libraryLocation("materials", targetId)}
+                target="_blank"
+                rel="noreferrer"
+                title="在新标签页打开原始资料详情（审核、转译、发布或删除）"
+              >
+                管理详情
+              </a>
+            )}
           </div>
         </header>
 
@@ -1176,10 +1217,11 @@ export function TechnicalReadingWorkbench({
 }
 
 export function TechnicalReadingAction({
-  targetType, targetId, modelUid, onSavedNote, onClaimChanged, onSummaryChanged, articles, onKept, className = "v5-btn soft", label = "AI 伴读",
+  targetType, targetId, modelUid, onSavedNote, onClaimChanged, onSummaryChanged, onOriginalReady, articles, onKept, onClose, className = "v5-btn soft", label = "AI 伴读",
 }: Target & {
   articles?: ReadingArticle[];
   onKept?: (itemId: string, kind: "snapshot" | "paper") => void;
+  onClose?: () => void;
   className?: string;
   label?: string;
 }) {
@@ -1187,8 +1229,9 @@ export function TechnicalReadingAction({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const close = useCallback(() => {
     setActiveId(null);
+    onClose?.();
     triggerRef.current?.focus({ preventScroll: true });
-  }, []);
+  }, [onClose]);
   return (
     <>
       <button ref={triggerRef} type="button" className={className} aria-haspopup="dialog"
@@ -1211,6 +1254,7 @@ export function TechnicalReadingAction({
             onSavedNote={onSavedNote}
             onClaimChanged={activeId === targetId ? onClaimChanged : undefined}
             onSummaryChanged={activeId === targetId ? onSummaryChanged : undefined}
+            onOriginalReady={activeId === targetId ? onOriginalReady : undefined}
             onKept={onKept}
             onClose={close}
           />,
@@ -1239,6 +1283,13 @@ export function stripInlineMd(text: string): string {
     .replace(/\s+/g, " ")
     .trim();
 }
+
+export function hasReadingResult(claim?: ReadingCardClaim | null): boolean {
+  return Boolean(claim && claim.coverage !== "short" && (claim.text || claim.report_key));
+}
+
+export const readingActionLabel = (claim: ReadingCardClaim | null | undefined, hasLocalOriginal: boolean): string =>
+  hasReadingResult(claim) || hasLocalOriginal ? "阅读正文" : "取回原文";
 
 export function readingClaimLabel(claim?: ReadingCardClaim | null): string {
   return claim ? (CLAIM_COVERAGE[claim.coverage] || "已伴读") : "";

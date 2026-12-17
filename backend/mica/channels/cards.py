@@ -106,6 +106,7 @@ def markdown_to_plain_text(text: str) -> str:
     clean = re.sub(r"\*\*([^*]+)\*\*", r"\1", clean)
     clean = re.sub(r"`([^`]+)`", r"\1", clean)
     clean = re.sub(r"(?m)^\|[\s:|-]+\|\s*$", "", clean)
+    clean = re.sub(r"(?m)^\|(.+)\|\s*$", lambda m: " · ".join(c.strip() for c in m.group(1).split("|")), clean)
     clean = re.sub(r"(?m)^>\s?", "", clean)
     clean = re.sub(r"\n{3,}", "\n\n", clean)
     return clean.strip()

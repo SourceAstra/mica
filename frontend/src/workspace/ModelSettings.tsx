@@ -69,7 +69,7 @@ const modelSummaryPriceText = (model: ModelPoolEntry) => {
 
 const modelNumbers: NumberField<ModelNumberKey>[] = [
   { key: "max_output_tokens", label: "默认输出上限（Token）", min: 256, max: 65536 },
-  { key: "timeout_seconds", label: "默认请求超时（秒）", min: 5, max: 600 },
+  { key: "timeout_seconds", label: "默认请求超时（秒）", min: 5, max: 1800 },
   { key: "context_window", label: "上下文窗口（Token）", min: 2000, max: 2000000, inherit: true, hint: "可选，输入预算按窗口扣除输出余量推导；本地小模型请按实际填写。" },
 ];
 const screeningNumbers = new Set<AppNumberKey>(["workers", "max_input_tokens", "max_item_chars"]);

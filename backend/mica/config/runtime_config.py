@@ -81,6 +81,10 @@ SCHEMA: dict[tuple[str, str], _Spec] = {
     ("reading", "report_lease_seconds"): (int, 60, 7200, None),
     ("writing", "max_writing_tokens"): (int, 2000, 256_000, None),
     ("browser", "headless_idle_seconds"): (int, 30, 7200, None),
+    ("chat", "retrieval_limit"): (int, 1, 200, None),
+    ("chat", "max_retrieval_limit"): (int, 1, 500, None),
+    ("chat", "context_chars"): (int, 2000, 500_000, None),
+    ("chat", "excerpt_chars"): (int, 200, 10_000, None),
 }
 
 

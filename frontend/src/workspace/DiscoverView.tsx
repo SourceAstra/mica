@@ -15,8 +15,6 @@ import type {
   DiscoveryFunnel,
   DiscoveryOverview,
   FeedSource,
-  Item,
-  Output,
   RadarClustersResponse,
   SignalCluster,
   SourceHealthItem,
@@ -25,7 +23,7 @@ import { Card, Empty, LayoutDensityToggle } from "./ui";
 import { useScreeningStatus } from "./useScreeningStatus";
 import "./discovery.css";
 
-type DiscoverTab = "stream" | "sources" | "domains" | "probes";
+type DiscoverTab = "stream" | "sources" | "probes";
 
 type RadarRead = {
   key: string;
@@ -69,7 +67,6 @@ const startupLabels: Record<NonNullable<FeedSource["startup_status"]>, string> =
 export function DiscoverView({
   collected = false,
   initialTab,
-  initialBranchId,
   domains,
   refreshKey,
   openKnowledge,
@@ -78,12 +75,9 @@ export function DiscoverView({
   onTasteRevision,
 }: {
   collected?: boolean;
-  initialTab?: "domains" | "probes";
-  initialBranchId?: string;
+  initialTab?: "probes";
   domains: string[];
   refreshKey: number;
-  openItem: (item: Item) => void;
-  openOutput: (o: Output) => void;
   openKnowledge: (id: string) => void;
   openSettings: (section: "automation" | "sources") => void;
   onChanged: () => void;
@@ -432,7 +426,6 @@ export function DiscoverView({
   const tabs: { id: DiscoverTab; label: string; count?: number }[] = [
     { id: "stream", label: "信号流", count: funnel?.signal_clusters },
     { id: "sources", label: "信源质量", count: sources.length || undefined },
-    { id: "domains", label: "专题深挖" },
     { id: "probes", label: "问题追踪" },
   ];
 
@@ -1033,8 +1026,8 @@ export function DiscoverView({
         </Card>
       )}
 
-      {(tab === "domains" || tab === "probes") && (
-        <DiscoveryFocus tab={tab} domains={domains} initialBranchId={initialBranchId} refreshKey={version} onChanged={onChanged} />
+      {tab === "probes" && (
+        <DiscoveryFocus domains={domains} refreshKey={version} onChanged={onChanged} />
       )}
 
         </div>

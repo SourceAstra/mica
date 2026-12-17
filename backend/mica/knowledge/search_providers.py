@@ -30,7 +30,7 @@ SEARCH_PARAMETERS = {
 }
 # 内部常量：由用途决定，用户无需判断
 INTERNAL_PARAMETERS = {
-    "source_results": 8, "deep_results": 6,  # 知识源搜索与专题深挖的结果数
+    "source_results": 8, "deep_results": 8,  # 知识源搜索与专题深挖的结果数
     "tavily_days": 7, "deep_tavily_days": 30,  # 常规取新、深挖取广的时间窗
     "read_timeout_seconds": 25,  # Brave / SearXNG 响应读取时限
 }

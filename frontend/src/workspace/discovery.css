@@ -233,10 +233,6 @@
 
 .discovery-focus-card .workspace-toolbar > :is(input, select), .discovery-access-grid .workspace-form .workspace-two > label { min-width: 0px; }
 
-/* 重点专题图钉双色：钉住=实心红、未钉=琥珀描边（高饱和保证一眼可辨） */
-.discovery .workspace-icon.is-pinned { color: #e8503f; }
-.discovery .workspace-icon.is-pin-idle { color: #e0a030; }
-
 .discovery-run-status, .discovery-source-list { overflow-wrap: anywhere; }
 
 .discovery-run-status dl, .discovery-run-status dd { margin: 0px; }
@@ -266,58 +262,6 @@
 .discovery-probe-stats dt { color: var(--muted); font-size: 12.5px; }
 
 .discovery-probe-stats dd { margin: 0px; font-size: 21px; font-weight: 600; font-variant-numeric: tabular-nums; }
-
-/* ---------- 关注领域 / 问题追踪：深挖证据面板 ---------- */
-/* 左侧专题行：点选切换右栏证据 */
-.workspace-app .discovery-topic { padding: 4px 8px; margin: 0 -8px; border: 0; border-radius: 8px; background: none; text-align: left; font-weight: 600; } /* 须带父级：压过全局 .workspace-app button { font: inherit } */
-.discovery-topic:hover { background: var(--v5-field); }
-.discovery-topic.active { background: var(--v5-mica-soft); box-shadow: inset 2px 0 0 var(--v5-mica); }
-.workspace-row .discovery-topic.active b { color: var(--v5-mica-strong); }
-.discovery-topic .v5-badge { margin-left: 6px; font-weight: 500; white-space: nowrap; }
-
-.discovery-dig-head { margin: 0 0 3px; font-size: 12.5px; font-weight: 600; color: var(--v5-mica-strong); overflow-wrap: anywhere; }
-
-.discovery-dig-head small { font-size: 11.5px; font-weight: 500; color: var(--v5-muted); white-space: nowrap; }
-
-.discovery-evidence { margin: 8px 0; padding: 11px 13px 12px; border: 1px solid var(--v5-line); border-radius: 11px; background: var(--v5-field); }
-
-.discovery-evidence.is-kept { background: var(--v5-surface); }
-
-.discovery-evidence-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin-bottom: 6px; font-size: 12.5px; color: var(--v5-muted); }
-
-/* 选择器须带父级：压过全局 .workspace-app a { color: inherit } */
-.discovery-evidence-meta .discovery-src { display: inline-flex; align-items: center; gap: 3px; max-width: 100%; padding: 2px 7px 2px 9px; border: 1px solid var(--v5-mica-border); border-radius: 999px; background: var(--v5-surface); color: var(--v5-mica-strong); font-size: 12px; font-weight: 600; line-height: 21px; transition: background 0.15s, border-color 0.15s; }
-
-.discovery-src span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-.discovery-src:hover, .discovery-src:focus-visible { border-color: var(--v5-mica); background: var(--v5-mica-soft); }
-
-.discovery-evidence-title { display: block; font-size: 13.5px; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
-
-.discovery-evidence-title:hover { color: var(--v5-mica-strong); }
-
-.discovery-evidence p { margin: 5px 0 0; font-size: 12.5px; line-height: 1.6; color: var(--v5-muted); overflow-wrap: anywhere; }
-
-.discovery-evidence p b { color: var(--v5-text); font-weight: 600; }
-
-.discovery-evidence .discovery-evidence-value { color: var(--v5-mica-strong); }
-
-.discovery-evidence-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--v5-line); }
-
-/* 紧凑按钮仅桌面生效：窄屏让位给全局 40px 触控高度 */
-@media (min-width: 761px) {
-  .discovery-evidence-actions > :is(.workspace-btn, .workspace-primary) { min-height: 30px; padding: 3px 10px; font-size: 12.5px; }
-}
-
-.v5-fb-seg.v5-ev-keep { color: var(--v5-mica-strong); background: color-mix(in srgb, var(--v5-mica) 10%, transparent); font-weight: 600; }
-.v5-fb-seg.v5-ev-keep:hover:not(:disabled) { background: color-mix(in srgb, var(--v5-mica) 18%, transparent); }
-.v5-fb-seg.v5-ev-dismiss:hover:not(:disabled) { color: var(--v5-danger); background: color-mix(in srgb, var(--v5-danger) 8%, transparent); }
-
-.discovery-dig-running { display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 600; color: var(--v5-mica-strong); }
-
-.discovery-dig-running .ai-spin { margin-right: 5px; vertical-align: -2px; }
-
-.discovery-dig-empty { margin: 4px 0; font-size: 12.5px; color: var(--v5-muted); }
 
 .discovery-source-list .workspace-cardhead { flex-wrap: wrap; gap: 8px; padding-bottom: 4px; }
 

@@ -255,7 +255,7 @@ export function DomainPolicySettings({ active, domains, section: promptsTab, onS
           <section className="settings-panel workspace-form v5-policy-section" aria-label="采集与降噪">
             <div className="v5-policy-intro">
               <strong>采集与降噪</strong>
-              <span>设置相关性和深度要求，并选择专题深挖使用的学术来源。</span>
+              <span>设置相关性和深度要求，并选择专题研究使用的学术来源。</span>
             </div>
             <div className="v5-policy-grid">
             <div className="workspace-two">

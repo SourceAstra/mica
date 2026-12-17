@@ -302,14 +302,18 @@ class TavilyPoolMixin:
             start = next((idx for idx, (_, e) in enumerate(healthy) if e["fingerprint"] == active_fp), 0)
             ordered = healthy[start:] + healthy[:start]
 
+        eff_topic = topic if topic in ("general", "news", "finance") else "general"
+        eff_days = max(1, min(int(days or parameters["tavily_days"]), 30))
         req_payload: dict[str, Any] = {
             "query": q,
-            "topic": topic if topic in ("general", "news", "finance") else "general",
+            "topic": eff_topic,
             "search_depth": "advanced" if search_depth == "advanced" else "basic",
             "max_results": max(1, min(int(max_results or parameters["default_results"]), 10)),
             "include_answer": True,
-            "days": max(1, min(int(days or parameters["tavily_days"]), 30)),
+            "days": eff_days,
         }
+        if eff_topic != "news":  # Tavily 的 days 仅作用于 news；general 需显式传 time_range
+            req_payload["time_range"] = "day" if eff_days <= 1 else "week" if eff_days <= 7 else "month"
 
         if consume_budget:
             self.consume_budget("search", 1)

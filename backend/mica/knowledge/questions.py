@@ -19,6 +19,20 @@ STATUS_MAP_LEGACY = {
 }
 
 
+def _passes_coverage(pq: Any, hay: str) -> bool:
+    anchor_cov, cjk_cov = query_token_coverage(pq, hay)
+    n_anchors = sum(1 for t in pq.fts_tokens if t.isascii())
+    n_cjk = len(pq.fts_tokens) - n_anchors
+    # 中英混合查询：多个 ASCII 专业锚点强命中时允许英文原文通过，不被中文修饰词误杀
+    if n_anchors >= 2 and anchor_cov >= 0.6:
+        return True
+    if n_anchors > 0 and n_cjk == 0:
+        return anchor_cov >= 0.5
+    if n_cjk > 0 and n_anchors == 0:
+        return cjk_cov >= 0.4
+    return anchor_cov >= 0.5 and cjk_cov >= 0.4
+
+
 class QuestionStore:
     def __init__(self, workspace: WorkspaceStore, knowledge: KnowledgeStore):
         self.workspace, self.knowledge = workspace, knowledge
@@ -342,8 +356,7 @@ class QuestionStore:
                         if any(entry.get(k) != item.get(k) for k in ("excerpt", "source_sha256", "start_line", "end_line")):
                             continue
                         hay = "\n".join((entry.get("title", ""), entry.get("excerpt", ""), entry.get("conditions", ""), body_bytes.decode("utf-8", errors="replace")))
-                        anchor_cov, cjk_cov = query_token_coverage(pq, hay)
-                        if anchor_cov < 0.5 or cjk_cov < 0.4:
+                        if not _passes_coverage(pq, hay):
                             continue
                         covered_items.add(str(entry["source_item_id"]))
                         page_matches.append(entry | {"source_type": "knowledge_page"})
@@ -382,8 +395,7 @@ class QuestionStore:
                                 if exc.status not in (404, 409):
                                     raise
                         hay = "\n".join((str(meta.get("title") or ""), str(meta.get("excerpt") or ""), str(meta.get("summary") or ""), body_text))
-                        anchor_cov, cjk_cov = query_token_coverage(pq, hay)
-                        if anchor_cov < 0.5 or cjk_cov < 0.4:
+                        if not _passes_coverage(pq, hay):
                             continue
                         item_matches.append({
                             "id": row["id"],
@@ -396,14 +408,25 @@ class QuestionStore:
                         })
             return page_matches + item_matches, seq
 
-        flt = RetrievalFilter(domains=(dom,) if dom else (), scope="active", source_types=("knowledge_page", "item"))
-        matches, seq = _resolve_hits(rt.pipeline.search_docs(kw, flt, limit=15).hits, strict_domain=bool(dom))
-        if not matches and dom:
-            matches, seq = _resolve_hits(
-                rt.pipeline.search_docs(kw, RetrievalFilter(domains=(), scope="active", source_types=("knowledge_page", "item")), limit=15).hits,
-                strict_domain=False,
-            )
-        return matches, seq
+        dom_hits = (
+            rt.pipeline.search_docs(kw, RetrievalFilter(domains=(dom,), scope="active", source_types=("knowledge_page", "item")), limit=10).hits
+            if dom
+            else []
+        )
+        all_hits = rt.pipeline.search_docs(
+            kw, RetrievalFilter(domains=(), scope="active", source_types=("knowledge_page", "item")), limit=20
+        ).hits
+        seen_keys: set[tuple[str, str]] = set()
+        merged_hits: list[Any] = []
+        for h in [*dom_hits, *all_hits]:
+            key = (str(h.meta.get("source_type") or "knowledge_page"), str(h.meta.get("source_id") or ""))
+            if key[1] and key not in seen_keys:
+                seen_keys.add(key)
+                merged_hits.append(h)
+        matches, seq = _resolve_hits(merged_hits, strict_domain=False)
+        if dom:
+            matches.sort(key=lambda m: 0 if m.get("primary_topic") == dom else 1)
+        return matches[:15], seq
 
     def check(self, question_id: str, *, revision_id: str) -> dict[str, Any]:
         with self.workspace.connection() as db:

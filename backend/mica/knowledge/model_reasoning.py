@@ -112,8 +112,8 @@ _RULES = {
     ),
     "siliconflow": ((r"deepseek-v4(?:-flash)?$|glm-5\.2$", Control("flag", _TWO_LEVELS)),),
     "sensenova": (
-        (r"sensenova-6\.8-flash-lite$", _EFFORT),
-        (r"sensenova-6\.8-flash$", Control("effort", LEVELS, True)),
+        (r"sensenova-6\.[89]-flash-lite$", _EFFORT),
+        (r"sensenova-6\.[89]-flash$", Control("effort", LEVELS, True)),
     ),
 }
 _HOSTS = {

@@ -175,16 +175,15 @@ def test_engine_routing_no_channel_and_orthogonal_queries(tmp_path: Path, monkey
     assert _resolve_academic_engines("auto", "芯片架构", "CXL 交换机") == {"arxiv"}
     assert _resolve_academic_engines("auto", "临床医学", "NSCLC 靶向") == {"pubmed"}
     pairs = _build_public_queries("CXL Switch", "芯片架构", "HBM4 延迟")
-    # 合并查询（arXiv 仍挂首条）→ 缺口查询 → 首个英文词之后的子专题词各一条网页查询
-    assert "AND%20%28" in pairs[0][1] and pairs[1][0].startswith("HBM4") and pairs[2] == ("Switch 芯片架构", "")
-    # 中文整段成词，不再按 8 字切断；单词标题不补子专题查询
+    # 合并查询（英文 >=2 词时不混拼中文修辞词，arXiv 仍挂首条）→ 缺口查询；不重复生成冗余子专题
+    assert "AND%20%28" in pairs[0][1] and pairs[0][0] == "CXL Switch" and pairs[1][0].startswith("HBM4")
     assert [q for q, _ in _build_public_queries("广域与数据中心路由架构：SRv6 uSID、VXLAN 与 MRC", "路由与网络织构", "")] == [
-        "SRv6 uSID VXLAN MRC 广域与数据中心路由架构 路由与网络织构",
-        "uSID 广域与数据中心路由架构",
-        "VXLAN 广域与数据中心路由架构",
-        "MRC 广域与数据中心路由架构",
+        "SRv6 uSID VXLAN MRC",
+        "SRv6 uSID",
+        "SRv6 VXLAN",
+        "SRv6 MRC",
     ]
-    assert len(_build_public_queries("HBM4 堆叠演进", "存储与先进封装", "")) == 1
+    assert [q for q, _ in _build_public_queries("HBM4 堆叠演进", "存储与先进封装", "")] == ["HBM4 堆叠演进"]
 
     env = _setup(tmp_path)
     branch = env.branches.create(domain="宏观财经", name="制造业PMI")
@@ -215,8 +214,11 @@ def test_subtopic_queries_reach_model_even_when_list_is_long(tmp_path: Path, mon
     captured: dict[str, Any] = {}
 
     def fake_invoke(**kwargs: Any) -> dict[str, Any]:
-        captured["candidates"] = json.loads(kwargs["messages"][0]["content"])["candidates"]
-        return {"reply": '{"items": []}'}
+        payload = json.loads(kwargs["messages"][0]["content"])
+        if "candidates" in payload:
+            captured["candidates"] = payload["candidates"]
+            return {"reply": '{"items": []}'}
+        return {"reply": '{"queries": []}'}
 
     monkeypatch.setattr(env.deep_intel, "_web_search_available", lambda: True)
     monkeypatch.setattr(env.settings, "search_query", fake_search)
@@ -225,7 +227,7 @@ def test_subtopic_queries_reach_model_even_when_list_is_long(tmp_path: Path, mon
 
     res = env.deep_intel.hunt(target_type="branch", target_id=branch["id"])
     assert res["status"] == "no_delta"
-    assert seen == ["PMI PPI CPI M2 OPR 汇率 宏观财经", "PPI 汇率", "CPI 汇率", "M2 汇率", "OPR 汇率"]
+    assert seen == ["PMI PPI CPI M2 OPR", "PMI PPI", "PMI CPI", "PMI M2", "PMI OPR"]
     urls = [c["url"] for c in captured["candidates"]]
     # 30 条候选送 24 条：按各查询名次轮流取，末位子专题的前 4 条都在；摘录截到 300 字
     assert len(urls) == 24 and all(f"https://example.org/5/{i}" in urls for i in range(4))
@@ -365,8 +367,11 @@ def test_branch_extra_keywords_run_verbatim_after_baseline(tmp_path: Path, monke
     captured: dict[str, Any] = {}
 
     def fake_invoke(**kwargs: Any) -> dict[str, Any]:
-        captured["payload"] = json.loads(kwargs["messages"][0]["content"])
-        return {"reply": '{"items": []}'}
+        payload = json.loads(kwargs["messages"][0]["content"])
+        if "candidates" in payload:
+            captured["payload"] = payload
+            return {"reply": '{"items": []}'}
+        return {"reply": '{"queries": []}'}
 
     monkeypatch.setattr(env.deep_intel, "_web_search_available", lambda: True)
     monkeypatch.setattr(env.settings, "search_query", lambda q, **_kw: seen.append(q) or {"results": [
@@ -376,7 +381,7 @@ def test_branch_extra_keywords_run_verbatim_after_baseline(tmp_path: Path, monke
     monkeypatch.setattr(env.settings, "invoke_pool_model", fake_invoke)
 
     env.deep_intel.hunt(target_type="branch", target_id=branch["id"])
-    assert seen == ["SRv6 uSID VXLAN MRC 宏观财经", "uSID 宏观财经", "VXLAN 宏观财经", "MRC 宏观财经", *extras]
+    assert seen == ["SRv6 uSID VXLAN MRC", "SRv6 uSID", "SRv6 VXLAN", "SRv6 MRC", *extras]
     assert captured["payload"]["extra_keywords"] == extras
     hit = {"title": "OCP RaMP spec", "excerpt": "35% gain", "source": "公开检索", "url": "https://example.org/r", "published_at": None}
     ctx = {"title": "SRv6", "gaps": "", "extra_keywords": extras}
@@ -425,3 +430,119 @@ def test_search_source_types_question_coverage_and_unattended_echo(tmp_path: Pat
     with env.workspace.connection() as db:
         assert db.execute("SELECT COUNT(*) FROM delivery_items WHERE rule_id='R4'").fetchone()[0] == 1
     assert env.questions.list_questions(refresh=True)["questions"][0]["id"] == q["id"]
+
+
+def test_question_check_bilingual_and_cross_domain_recall(tmp_path: Path) -> None:
+    env = _setup(tmp_path)
+    # 1. 发布一篇纯英文知识页到 224G Serdes，另在交换芯片技术放 1 篇弱相关文档
+    cpo_item = env.workspace.import_item(
+        filename="broadcom-cpo.txt",
+        title="Broadcom CPO Paper: 6.4Tb/s Optical Engine ASIC at 4.2pJ/b",
+        domain="224G Serdes",
+        media_type="text/plain",
+        data="Broadcom 6.4Tb/s optical engine ASIC achieves 4.2pJ/b efficiency for CPO.".encode("utf-8"),
+        text="Broadcom 6.4Tb/s optical engine ASIC achieves 4.2pJ/b efficiency for CPO.",
+        origin="user_provided",
+        visibility="public_source",
+    )
+    cpo_rev = env.workspace.review_item(
+        cpo_item["id"],
+        revision_id=cpo_item["revision_id"],
+        excerpt="Broadcom 6.4Tb/s optical engine ASIC achieves 4.2pJ/b efficiency for CPO.",
+    )
+    cpo_page = env.knowledge.publish(
+        item_id=cpo_item["id"],
+        item_revision_id=cpo_rev["revision_id"],
+        conditions="6.4Tb/s CPO 光学引擎实测",
+        title="Broadcom CPO Paper: 6.4Tb/s Optical Engine ASIC at 4.2pJ/b",
+        request_id="req-cpo-en",
+        confirm=True,
+    )
+    env.workspace.import_item(
+        filename="switch-weak.txt",
+        title="十万卡以太网与 MRC uSID 初探",
+        domain="交换芯片技术",
+        media_type="text/plain",
+        data="讨论交换芯片在十万卡集群中对 MRC 与 uSID 的初步需求。".encode("utf-8"),
+        text="讨论交换芯片在十万卡集群中对 MRC 与 uSID 的初步需求。",
+        origin="user_provided",
+        visibility="public_source",
+    )
+    mrc_item = env.workspace.import_item(
+        filename="mrc-usid.txt",
+        title="SRv6 uSID and MRC for AI Data Centers",
+        domain="MRC",
+        media_type="text/plain",
+        data="Detailed analysis of MRC and SRv6 uSID packet spraying.".encode("utf-8"),
+        text="Detailed analysis of MRC and SRv6 uSID packet spraying.",
+        origin="user_provided",
+        visibility="public_source",
+    )
+
+    # 2. 中英混合查询（含「深度拆解：」）必须命中纯英文知识页，不被中文前缀覆盖率误杀
+    q_en = env.questions.create(
+        text="深度拆解：Broadcom CPO Paper: 6.4Tb/s Optical Engine ASIC at 4.2pJ/b",
+        keyword="深度拆解：Broadcom CPO Paper: 6.4Tb/s Optical Engine ASIC at 4.2pJ/b",
+        domain="交换芯片技术",
+    )
+    chk_en = env.questions.check(q_en["id"], revision_id=q_en["revision_id"])
+    assert any(m["id"] == cpo_page["id"] for m in chk_en["matches"])
+
+    # 3. 同域存在 1 条弱命中时，仍应同时召回跨专栏精准文献，且同域排前
+    q_mrc = env.questions.create(text="MRC新动向", keyword="MRC uSID", domain="交换芯片技术")
+    chk_mrc = env.questions.check(q_mrc["id"], revision_id=q_mrc["revision_id"])
+    ids_mrc = [m["id"] for m in chk_mrc["matches"]]
+    assert mrc_item["id"] in ids_mrc and len(ids_mrc) >= 2
+
+
+def test_deep_intel_query_planner_p01_and_tavily_time_range(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _setup(tmp_path)
+    branch = env.branches.create(
+        domain="高速物理层",
+        name="448G 时代的物理撕裂：电接口 PAM6 与光接口 NRZ",
+        column_name="224G Serdes",
+    )
+    seen_web: list[tuple[str, str]] = []
+    planner_payloads: list[dict[str, Any]] = []
+
+    def fake_search(q: str, **kw: Any) -> dict[str, Any]:
+        seen_web.append((q, str(kw.get("topic") or "")))
+        return {"results": [{"title": "IEEE Std 802.3dj approved", "url": "https://convergedigest.com/ieee-802-3dj", "content": "200G/lane 1.6T"}]}
+
+    def fake_invoke(**kwargs: Any) -> dict[str, Any]:
+        payload = json.loads(kwargs["messages"][0]["content"])
+        if "candidates" not in payload:
+            planner_payloads.append(payload)
+            return {"reply": '{"queries": ["IEEE 802.3dj 1.6T Ethernet", "P802.3dv 400G lane"]}'}
+        return {"reply": '{"items": []}'}
+
+    monkeypatch.setattr(env.deep_intel, "_web_search_available", lambda: True)
+    monkeypatch.setattr(env.settings, "search_query", fake_search)
+    monkeypatch.setattr(env.settings, "get_model_pool", lambda: {"models": [{"uid": "m1", "enabled": True, "api_key_configured": True}]})
+    monkeypatch.setattr(env.settings, "invoke_pool_model", fake_invoke)
+
+    env.deep_intel.hunt(target_type="branch", target_id=branch["id"], intent="latest")
+    assert planner_payloads and "known_baseline" not in planner_payloads[0]
+    assert planner_payloads[0]["column_name"] == "224G Serdes"
+    assert any("IEEE 802.3dj" in q for q, _ in seen_web)
+    assert any(topic == "news" for _, topic in seen_web[:2])
+
+    # Tavily general 模式须按 days 转换为 time_range
+    captured_req: dict[str, Any] = {}
+    env.settings._write_secrets({"search_api_key": "tvly-test-key"})
+
+    class _FakeResp:
+        status_code = 200
+        def json(self) -> dict[str, Any]:
+            return {"results": []}
+
+    class _FakeClient:
+        def post(self, _url: str, *, headers=None, json=None):
+            captured_req.update(json or {})
+            return _FakeResp()
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(env.settings, "_build_http_client", lambda *_a, **_kw: _FakeClient())
+    env.settings.tavily_search("IEEE 802.3dj", topic="general", days=30, consume_budget=False)
+    assert captured_req.get("time_range") == "month"

@@ -400,6 +400,71 @@ class ChannelEngine:
         self.store.log_delivery(plugin.manifest.id, target, "push_today", ref_id=f"limit={limit}")
         return {"ok": True, "channel_id": plugin.manifest.id, "peer_id": target, "limit": limit, "delivered": len(sent), "pushed_at": _now()}
 
+    def push_markdown(
+        self,
+        plugin: ChannelPlugin,
+        text: str,
+        *,
+        peer_id: str | None = None,
+        kind: str = "topic_brief",
+        ref_id: str = "",
+        title: str = "",
+        subtitle: str = "",
+        tag: str = "",
+    ) -> dict[str, Any]:
+        body = (text or "").replace("\r", "").strip()
+        if not body:
+            raise WorkspaceError("简报内容为空，无法推送到手机", 400)
+        target = self.resolve_target_peer(plugin, peer_id)
+        lines = body.splitlines()
+        head_title = title.strip()
+        if lines and lines[0].startswith("# "):
+            extracted = lines[0][2:].strip()
+            head_title = head_title or extracted
+            if extracted.startswith(head_title):
+                lines = lines[1:]
+                while lines and not lines[0].strip():
+                    lines = lines[1:]
+        head_sub = subtitle.strip()
+        if lines and lines[0].startswith("> ") and (not head_sub or lines[0][2:].strip().startswith("归属专栏")):
+            head_sub = head_sub or lines[0][2:].strip()
+            lines = lines[1:]
+        body = "\n".join(lines).strip() or body
+        parts = _split_report(
+            body, budget=_report_budget(plugin), max_tables=plugin.manifest.capabilities.max_tables_per_card
+        ) or [body]
+        if hasattr(plugin, "send_card"):
+            from mica.channels.cards import CardDoc, CardTag
+
+            base_title = f"📑 {head_title or '专题简报'}"
+            tags = (CardTag(tag, "accent"),) if tag else ()
+            msg_id = ""
+            for idx, part_md in enumerate(parts, 1):
+                card_title = f"{base_title}（{idx}/{len(parts)}）" if len(parts) > 1 else base_title
+                card = CardDoc(
+                    title=card_title,
+                    subtitle=head_sub,
+                    tone="info",
+                    tags=tags,
+                    markdown=part_md,
+                    footer="内容未完，接下一条。" if idx < len(parts) else "来自 Mica 专题研究",
+                    text_title=card_title,
+                    text_meta=head_sub if idx == 1 else "",
+                    hide_header_in_text=idx > 1,
+                )
+                msg_id = plugin.send_card(target, card) or msg_id
+        else:
+            msg_id = self._send_text_split(plugin, target, body)
+        self.store.log_delivery(plugin.manifest.id, target, kind, ref_id=ref_id or msg_id)
+        return {
+            "ok": True,
+            "channel_id": plugin.manifest.id,
+            "channel_name": plugin.manifest.name,
+            "peer_id": target,
+            "message_id": msg_id,
+            "pushed_at": _now(),
+        }
+
     def send_feed_batch(
         self,
         plugin: ChannelPlugin,

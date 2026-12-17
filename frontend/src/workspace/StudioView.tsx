@@ -25,7 +25,6 @@ import type {
   ImpactNotice,
   Output,
   StudioIdea,
-  VaultTopicCluster,
 } from "./types";
 import { Card, Empty, LayoutDensityToggle, LocalBadge, Modal, StatusPill, Tabs } from "./ui";
 
@@ -61,7 +60,7 @@ const READINESS_LABELS: Record<string, string> = {
 
 type StudioTab = "opportunities" | "outputs" | "studio";
 type IdeaPool = "backup" | "temp";
-type FeaturedFilter = "all" | "ai" | "column" | "saved" | "signal";
+type FeaturedFilter = "all" | "ai" | "saved" | "signal";
 type OutputStageFilter = "all" | "draft" | "released" | "published";
 
 type ReleaseItem = {
@@ -78,7 +77,7 @@ export function StudioView({
   refreshKey,
   openOutput,
   openCreate,
-  openDeepHunt,
+  openTopicResearch,
   onDeletedOutput,
   onChanged,
 }: {
@@ -87,7 +86,7 @@ export function StudioView({
   openOutput: (o: Output) => void;
   openCreate: () => void;
   openLibraryColumn?: (domain: string) => void;
-  openDeepHunt?: (branchId?: string) => void;
+  openTopicResearch?: (branchId?: string) => void;
   onDeletedOutput?: (id: string) => void;
   onChanged: () => void;
 }) {
@@ -141,8 +140,6 @@ export function StudioView({
 
   // 微信公众号草稿箱配置
 
-  // 智库专业领域集群主动推荐与分专栏智慧选题
-  const [vaultClusters, setVaultClusters] = useState<VaultTopicCluster[]>([]);
   const [featuredFilter, setFeaturedFilter] = useState<FeaturedFilter>("all");
   const [fPool, setFPool] = useState<IdeaPool>("backup");
   const [addMenuOpen, setAddMenuOpen] = useState(false);
@@ -161,19 +158,19 @@ export function StudioView({
       <button
         type="button"
         className="v5-fb-seg v5-op-seg-hunt picked"
-        title="跳转至发现页「专题深挖」查看或启动深挖"
-        onClick={() => openDeepHunt?.(existing.id)}
+        title="跳转至智库「专题研究」查看态势、证据与深挖"
+        onClick={() => openTopicResearch?.(existing.id)}
       >
-        <span className="ev-icon" aria-hidden="true">🔭</span><span>查看专题深挖</span>
+        <span className="ev-icon" aria-hidden="true">🔭</span><span>查看专题研究</span>
       </button>
     ) : (
       <button
         type="button"
         className="v5-fb-seg v5-op-seg-hunt"
-        title="加入发现页「专题深挖」长期追踪"
+        title="升级为智库「专题研究」进行系统对比与外网补证"
         onClick={() => setPromoteBranchPreset({ domain, name: title, keywords })}
       >
-        <span className="ev-icon" aria-hidden="true">🔭</span><span>专题深挖</span>
+        <span className="ev-icon" aria-hidden="true">🔭</span><span>升为专题研究</span>
       </button>
     );
   };
@@ -199,17 +196,15 @@ export function StudioView({
       api<{ notices: ImpactNotice[] }>("/studio/impact-notices"),
       api<{ releases: ReleaseItem[] }>("/studio/releases"),
       api<{ variants: ChannelVariant[] }>("/studio/variants"),
-      api<{ clusters: VaultTopicCluster[] }>("/library/clusters?limit=24&include_archive=0").catch(() => ({ clusters: [] })),
       api<{ branches: DomainBranch[] }>("/domains/branches").catch(() => ({ branches: [] })),
     ])
-      .then(([out, ti, pool, im, rel, vr, cl, br]) => {
+      .then(([out, ti, pool, im, rel, vr, br]) => {
         setOutputs(out.outputs);
         setTodayData(ti);
         setIdeaPool(pool.ideas);
         setImpacts(im.notices);
         setReleases(rel.releases);
         setVariants(vr.variants);
-        setVaultClusters(cl.clusters || []);
         setActiveBranches(br.branches || []);
         if (!selRelease && rel.releases.length) {
           setSelRelease(`${rel.releases[0].output_id}:${rel.releases[0].id}`);
@@ -387,36 +382,28 @@ export function StudioView({
   const backupIdeaCount = ideaPool.filter((i) => !i.dismissed && i.pool === "backup").length;
   const tempIdeaCount = ideaPool.filter((i) => !i.dismissed && i.pool === "temp").length;
 
-  type FeaturedEntry =
-    | { kind: "idea"; sourceTag: "ai" | "saved" | "signal"; score: number; idea: StudioIdea }
-    | { kind: "subtopic"; sourceTag: "column"; score: number; cluster: VaultTopicCluster; sub: NonNullable<VaultTopicCluster["subtopics"]>[number] };
+  type FeaturedEntry = {
+    sourceTag: "ai" | "saved" | "signal";
+    score: number;
+    idea: StudioIdea;
+  };
 
   const allFeaturedEntries: FeaturedEntry[] = (() => {
     const out: FeaturedEntry[] = [];
     const seenTitles = new Set<string>();
-    const pushIdea = (idea: StudioIdea, sourceTag: "ai" | "saved" | "signal") => {
-      const key = idea.title.trim().toLowerCase();
-      if (seenTitles.has(key)) return;
-      seenTitles.add(key);
-      out.push({ kind: "idea", sourceTag, score: idea.score, idea });
-    };
     for (const idea of ideaPool) {
       if (idea.dismissed) continue;
       if ((fPool === "temp") !== (idea.pool === "temp")) continue;
-      pushIdea(
-        idea,
-        idea.origin === "column_ai" ? "ai" : idea.origin === "user_manual" ? "saved" : "signal",
-      );
-    }
-    if (fPool === "backup") {
-      for (const cl of vaultClusters) {
-        const topSub = (cl.subtopics || [])[0];
-        if (!topSub) continue;
-        const key = topSub.title.trim().toLowerCase();
-        if (seenTitles.has(key)) continue;
-        seenTitles.add(key);
-        out.push({ kind: "subtopic", sourceTag: "column", score: topSub.score, cluster: cl, sub: topSub });
-      }
+      const key = idea.title.trim().toLowerCase();
+      if (seenTitles.has(key)) continue;
+      seenTitles.add(key);
+      const sourceTag: FeaturedEntry["sourceTag"] =
+        idea.origin === "column_ai"
+          ? "ai"
+          : idea.origin === "user_manual" || idea.origin === "user"
+            ? "saved"
+            : "signal";
+      out.push({ sourceTag, score: idea.score, idea });
     }
     return out.sort((a, b) => b.score - a.score);
   })();
@@ -424,14 +411,13 @@ export function StudioView({
   const featuredSourceCounts = {
     all: allFeaturedEntries.length,
     ai: allFeaturedEntries.filter((e) => e.sourceTag === "ai").length,
-    column: allFeaturedEntries.filter((e) => e.sourceTag === "column").length,
     saved: allFeaturedEntries.filter((e) => e.sourceTag === "saved").length,
     signal: allFeaturedEntries.filter((e) => e.sourceTag === "signal").length,
   };
 
   const featuredDomainCounts = new Map<string, number>();
   for (const entry of allFeaturedEntries) {
-    const dom = entry.kind === "idea" ? entry.idea.domain : entry.cluster.topic;
+    const dom = entry.idea.domain;
     if (dom) featuredDomainCounts.set(dom, (featuredDomainCounts.get(dom) || 0) + 1);
   }
   const featuredDomains = Array.from(featuredDomainCounts.entries()).sort(
@@ -443,24 +429,15 @@ export function StudioView({
     if (featuredFilter !== "all" && entry.sourceTag !== featuredFilter) {
       return false;
     }
-    if (featuredDomain) {
-      const dom = entry.kind === "idea" ? entry.idea.domain : entry.cluster.topic;
-      if (dom !== featuredDomain) return false;
+    if (featuredDomain && entry.idea.domain !== featuredDomain) {
+      return false;
     }
     if (!normStudioQ) return true;
-    if (entry.kind === "idea") {
-      return (
-        entry.idea.title.toLowerCase().includes(normStudioQ) ||
-        (entry.idea.angle || entry.idea.reason || "").toLowerCase().includes(normStudioQ) ||
-        (entry.idea.domain || "").toLowerCase().includes(normStudioQ) ||
-        (entry.idea.knowledge_refs || []).some((r) => (r.title || "").toLowerCase().includes(normStudioQ))
-      );
-    }
     return (
-      entry.sub.title.toLowerCase().includes(normStudioQ) ||
-      (entry.sub.angle || "").toLowerCase().includes(normStudioQ) ||
-      entry.cluster.topic.toLowerCase().includes(normStudioQ) ||
-      entry.sub.docs.some((d) => (d.title || "").toLowerCase().includes(normStudioQ))
+      entry.idea.title.toLowerCase().includes(normStudioQ) ||
+      (entry.idea.angle || entry.idea.reason || "").toLowerCase().includes(normStudioQ) ||
+      (entry.idea.domain || "").toLowerCase().includes(normStudioQ) ||
+      (entry.idea.knowledge_refs || []).some((r) => (r.title || "").toLowerCase().includes(normStudioQ))
     );
   });
 
@@ -598,109 +575,6 @@ export function StudioView({
     );
   };
 
-  const renderSubtopicCard = (
-    cl: VaultTopicCluster,
-    sub: NonNullable<VaultTopicCluster["subtopics"]>[number],
-  ) => {
-    const creationRefs: CreationRefItem[] = sub.docs
-      .filter((d) => Boolean(d.page_id || d.id))
-      .map((d) => ({
-        type: d.page_id ? ("knowledge_page" as const) : ("item" as const),
-        id: (d.page_id || d.id) as string,
-        title: d.title || d.id,
-        trust_tier: d.trust_tier,
-      }));
-    return (
-      <article key={sub.id} className="workspace-card v5-studio-opcard">
-        <div className="v5-studio-ophead">
-          <div className="v5-cluster-badges v5-tabular">
-            <span className="v5-badge neutral">{cl.topic}</span>
-            {sub.angle_type && <span className="v5-badge neutral">{sub.angle_type}</span>}
-            {sub.readiness_label && <span className="v5-badge ok">{sub.readiness_label}</span>}
-          </div>
-          {renderDeleteIconButton(async () => {
-            try {
-              await api("/studio/ideas/dismiss-subtopic", {
-                method: "POST",
-                body: JSON.stringify({ domain: cl.topic, title: sub.title }),
-              });
-              setNotice("已移除该选题，不再重复推荐。");
-              loadAll();
-            } catch (e) {
-              setError(message(e));
-            }
-          }, "移除此选题（不再重复推荐）")}
-        </div>
-        <h3>{sub.title}</h3>
-        <p className="v5-studio-opangle">{sub.angle}</p>
-        {sub.concepts.length > 0 && (
-          <div className="v5-cluster-tags">
-            {sub.concepts.slice(0, 4).map((c) => (
-              <span key={c} className="v5-badge neutral">
-                {/^[a-z0-9._+-]+$/i.test(c) && c.length <= 7 ? c.toUpperCase() : c}
-              </span>
-            ))}
-          </div>
-        )}
-        <ul className="v5-cluster-docs">
-          {sub.docs.slice(0, 3).map((d) => (
-            <li key={d.id} title={d.title}>
-              <span className="v5-cluster-doc-tier">
-                {d.trust_tier === "human_verified" || d.trust_tier === "ai_anchored"
-                  ? "精读"
-                  : "库"}
-              </span>
-              <span>{d.title}</span>
-            </li>
-          ))}
-        </ul>
-        <div className="v5-studio-opfoot">
-          <button
-            type="button"
-            className="v5-btn primary"
-            onClick={() =>
-              openSynthesizeModal({
-                refs: creationRefs,
-                title: sub.title,
-                docType: sub.doc_type,
-                instructions: sub.angle,
-              })
-            }
-          >
-            <Layers size={13} aria-hidden="true" /> 带 {sub.docs.length} 篇证据开写
-          </button>
-          <div className="v5-fb-group">
-            <button
-              type="button"
-              className="v5-fb-seg v5-op-seg-star"
-              onClick={async () => {
-                try {
-                  await api("/studio/ideas", {
-                    method: "POST",
-                    body: JSON.stringify({
-                      title: sub.title,
-                      angle: sub.angle,
-                      domain: cl.topic,
-                      refs: creationRefs,
-                    }),
-                  });
-                  setFPool("backup");
-                  setNotice("已精选，已收入备选区。");
-                  loadAll();
-                } catch (e) {
-                  setError(message(e));
-                }
-              }}
-            >
-              <span className="ev-icon" aria-hidden="true">✨</span><span>精选</span>
-            </button>
-            {renderDeepHuntButton(cl.topic, sub.title, sub.concepts.slice(0, 4))}
-          </div>
-        </div>
-      </article>
-    );
-  };
-
   return (
     <>
       <div className="v5-wb-frame">
@@ -762,7 +636,6 @@ export function StudioView({
                   { id: "all", label: "全部来源", count: featuredSourceCounts.all },
                   { id: "ai", label: "AI 精炼", count: featuredSourceCounts.ai },
                   { id: "saved", label: "手动记录", count: featuredSourceCounts.saved },
-                  { id: "column", label: "专栏聚合", count: featuredSourceCounts.column },
                   { id: "signal", label: "信号", count: featuredSourceCounts.signal },
                 ] as const).map((item) => (
                   <button
@@ -1012,7 +885,7 @@ export function StudioView({
                     active={fPool}
                     onChange={setFPool}
                     items={[
-                      { id: "backup", label: "备选区", count: backupIdeaCount + vaultClusters.length },
+                      { id: "backup", label: "备选区", count: backupIdeaCount },
                       { id: "temp", label: "临时区", count: tempIdeaCount },
                     ]}
                   />
@@ -1151,18 +1024,16 @@ export function StudioView({
               {visibleFeaturedEntries.length > 0 ? (
                 <div className={studioGridClass}>
                   {visibleFeaturedEntries.map((entry) =>
-                    entry.kind === "idea"
-                      ? renderIdeaCard(
-                          entry.idea,
-                          entry.sourceTag === "saved"
-                            ? "手动记录"
-                            : entry.sourceTag === "ai"
-                              ? "AI 精炼"
-                              : entry.sourceTag === "signal"
-                                ? "信号"
-                                : undefined,
-                        )
-                      : renderSubtopicCard(entry.cluster, entry.sub),
+                    renderIdeaCard(
+                      entry.idea,
+                      entry.sourceTag === "saved"
+                        ? "手动记录"
+                        : entry.sourceTag === "ai"
+                          ? "AI 精炼"
+                          : entry.sourceTag === "signal"
+                            ? "信号"
+                            : undefined,
+                    ),
                   )}
                 </div>
               ) : (
@@ -1580,7 +1451,7 @@ export function StudioView({
           onClose={() => setPromoteBranchPreset(null)}
           onCreated={(branch) => {
             setPromoteBranchPreset(null);
-            setNotice(`已加入专题深挖「${branch.name}」，可点击「查看专题深挖」立即定向深挖。`);
+            setNotice(`已升级为专题研究「${branch.name}」，可点击「查看专题研究」立即进入工作台。`);
             loadAll();
             onChanged();
           }}

@@ -177,6 +177,101 @@ def related_documents(
     return results
 
 
+def _build_unified_source(
+    db: Any,
+    *,
+    scope: str = "active",
+    topic: str = "",
+    public_only: bool = False,
+) -> tuple[str, list[Any], set[str]]:
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    has_pages = {"knowledge_pages", "knowledge_revisions"} <= tables
+    dom_clean = topic.strip()
+
+    item_wheres = [
+        catalog.SCOPES[scope],
+        "COALESCE(json_extract(ir.metadata,'$.status'),'') NOT IN ('withdrawn','revoked','deleted')",
+        "NOT COALESCE(json_extract(ir.metadata,'$.withdrawn'), 0)",
+    ]
+    args: list[Any] = []
+    if public_only:
+        item_wheres.append("COALESCE(NULLIF(json_extract(ir.metadata,'$.visibility'),''), 'local_only')='public_source'")
+    if has_pages and scope != "archived":
+        item_wheres.append(
+            """i.id NOT IN (
+                SELECT COALESCE(json_extract(kr2.metadata,'$.source_item_id'),'')
+                FROM knowledge_pages kp2 JOIN knowledge_revisions kr2 ON kr2.revision_id=kp2.revision_id
+                WHERE kp2.status IN ('active','disputed')
+            )"""
+        )
+    if dom_clean:
+        item_wheres.append(catalog.DOMAIN)
+        args.extend(catalog.domain_args(dom_clean))
+
+    item_sql = f"""
+        SELECT i.id AS id, 'item' AS target_type, i.id AS source_item_id, i.revision_id AS revision_id,
+               COALESCE(NULLIF(json_extract(ir.metadata,'$.trust_tier'),''), i.trust_tier, 'archived_vault') AS trust_tier,
+               COALESCE(NULLIF(json_extract(ir.metadata,'$.status'),''), 'archived') AS status,
+               COALESCE(NULLIF(json_extract(ir.metadata,'$.visibility'),''), 'local_only') AS visibility,
+               COALESCE(json_extract(ir.metadata,'$.updated_at'), i.updated_at, '') AS updated_at,
+               COALESCE(json_extract(ir.metadata,'$.title'), '') AS title,
+               COALESCE(NULLIF(json_extract(ir.metadata,'$.summary'),''), NULLIF(json_extract(ir.metadata,'$.excerpt'),''), json_extract(ir.metadata,'$.filename'), '') AS summary,
+               COALESCE(NULLIF(json_extract(ir.metadata,'$.primary_topic'),''), i.primary_topic, '未分类') AS primary_topic,
+               ir.metadata AS metadata, i.group_id AS group_id, {catalog.COLUMNS}
+        FROM items i
+        JOIN item_revisions ir ON ir.revision_id=i.revision_id
+        {catalog.JOIN}
+        WHERE {' AND '.join(item_wheres)}
+    """
+
+    if has_pages and scope != "archived":
+        src_pub = (
+            " AND COALESCE(NULLIF(json_extract(ir2.metadata,'$.visibility'),''), 'local_only')='public_source'"
+            if public_only
+            else ""
+        )
+        page_wheres = [
+            "kp.status IN ('active','disputed')",
+            f"""(COALESCE(json_extract(kr.metadata,'$.source_item_id'),'')='' OR EXISTS (
+                SELECT 1 FROM items i2 JOIN item_revisions ir2 ON ir2.revision_id=i2.revision_id
+                WHERE i2.id=json_extract(kr.metadata,'$.source_item_id')
+                  AND COALESCE(json_extract(ir2.metadata,'$.status'),'') NOT IN ('withdrawn','revoked','deleted')
+                  AND NOT COALESCE(json_extract(ir2.metadata,'$.withdrawn'), 0){src_pub}
+            ))""",
+        ]
+        page_args: list[Any] = []
+        if public_only:
+            page_wheres.append("COALESCE(NULLIF(json_extract(kr.metadata,'$.visibility'),''), 'local_only')='public_source'")
+        if dom_clean:
+            dom_parts = [
+                "kp.primary_topic=?",
+                f"EXISTS (SELECT 1 FROM items i WHERE i.id=json_extract(kr.metadata,'$.source_item_id') AND {catalog.DOMAIN})",
+                "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type(kr.metadata,'$.topics')='array' THEN json_extract(kr.metadata,'$.topics') ELSE '[]' END) WHERE value=?)",
+            ]
+            page_args.extend([dom_clean, *catalog.domain_args(dom_clean), dom_clean])
+            page_wheres.append("(" + " OR ".join(dom_parts) + ")")
+        page_sql = f"""
+            SELECT kp.id AS id, 'knowledge_page' AS target_type,
+                   COALESCE(json_extract(kr.metadata,'$.source_item_id'), '') AS source_item_id,
+                   kp.revision_id AS revision_id,
+                   COALESCE(NULLIF(json_extract(kr.metadata,'$.trust_tier'),''), kp.trust_tier, 'human_verified') AS trust_tier,
+                   kp.status AS status,
+                   COALESCE(NULLIF(json_extract(kr.metadata,'$.visibility'),''), 'local_only') AS visibility,
+                   COALESCE(json_extract(kr.metadata,'$.updated_at'), json_extract(kr.metadata,'$.published_at'), '') AS updated_at,
+                   COALESCE(json_extract(kr.metadata,'$.title'), '') AS title,
+                   COALESCE(NULLIF(json_extract(kr.metadata,'$.conditions'),''), json_extract(kr.metadata,'$.excerpt'), '') AS summary,
+                   COALESCE(NULLIF(json_extract(kr.metadata,'$.primary_topic'),''), kp.primary_topic, '未分类') AS primary_topic,
+                   kr.metadata AS metadata, '' AS group_id,
+                   NULL AS catalog_disposition, NULL AS catalog_reason, NULL AS catalog_canonical,
+                   NULL AS catalog_batch, NULL AS catalog_evidence, NULL AS catalog_at
+            FROM knowledge_pages kp
+            JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id
+            WHERE {' AND '.join(page_wheres)}
+        """
+        return f"{page_sql} UNION ALL {item_sql}", [*page_args, *args], tables
+    return item_sql, args, tables
+
+
 def unified_library(
     workspace: WorkspaceStore,
     knowledge: Any,
@@ -217,87 +312,10 @@ def unified_library(
 
     with workspace.connection() as db:
         db.execute("BEGIN")
-        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        union_sql, base_args, tables = _build_unified_source(db, scope=scope, topic=dom_clean)
         has_pages = {"knowledge_pages", "knowledge_revisions"} <= tables
         has_topics = "item_topics" in tables
         has_usage = "usage_events" in tables
-
-        item_wheres = [
-            catalog.SCOPES[scope],
-            "COALESCE(json_extract(ir.metadata,'$.status'),'') NOT IN ('withdrawn','revoked','deleted')",
-            "NOT COALESCE(json_extract(ir.metadata,'$.withdrawn'), 0)",
-        ]
-        args: list[Any] = []
-        if has_pages and scope != "archived":
-            item_wheres.append(
-                """i.id NOT IN (
-                    SELECT COALESCE(json_extract(kr2.metadata,'$.source_item_id'),'')
-                    FROM knowledge_pages kp2 JOIN knowledge_revisions kr2 ON kr2.revision_id=kp2.revision_id
-                    WHERE kp2.status IN ('active','disputed')
-                )"""
-            )
-        if dom_clean:
-            item_wheres.append(catalog.DOMAIN)
-            args.extend(catalog.domain_args(dom_clean))
-
-        item_sql = f"""
-            SELECT i.id AS id, 'item' AS target_type, i.id AS source_item_id, i.revision_id AS revision_id,
-                   COALESCE(NULLIF(json_extract(ir.metadata,'$.trust_tier'),''), i.trust_tier, 'archived_vault') AS trust_tier,
-                   COALESCE(NULLIF(json_extract(ir.metadata,'$.status'),''), 'archived') AS status,
-                   COALESCE(NULLIF(json_extract(ir.metadata,'$.visibility'),''), 'local_only') AS visibility,
-                   COALESCE(json_extract(ir.metadata,'$.updated_at'), i.updated_at, '') AS updated_at,
-                   COALESCE(json_extract(ir.metadata,'$.title'), '') AS title,
-                   COALESCE(NULLIF(json_extract(ir.metadata,'$.summary'),''), NULLIF(json_extract(ir.metadata,'$.excerpt'),''), json_extract(ir.metadata,'$.filename'), '') AS summary,
-                   COALESCE(NULLIF(json_extract(ir.metadata,'$.primary_topic'),''), i.primary_topic, '未分类') AS primary_topic,
-                   ir.metadata AS metadata, i.group_id AS group_id, {catalog.COLUMNS}
-            FROM items i
-            JOIN item_revisions ir ON ir.revision_id=i.revision_id
-            {catalog.JOIN}
-            WHERE {' AND '.join(item_wheres)}
-        """
-
-        if has_pages and scope != "archived":
-            page_wheres = [
-                "kp.status IN ('active','disputed')",
-                """(COALESCE(json_extract(kr.metadata,'$.source_item_id'),'')='' OR EXISTS (
-                    SELECT 1 FROM items i2 JOIN item_revisions ir2 ON ir2.revision_id=i2.revision_id
-                    WHERE i2.id=json_extract(kr.metadata,'$.source_item_id')
-                      AND COALESCE(json_extract(ir2.metadata,'$.status'),'') NOT IN ('withdrawn','revoked','deleted')
-                      AND NOT COALESCE(json_extract(ir2.metadata,'$.withdrawn'), 0)
-                ))""",
-            ]
-            page_args: list[Any] = []
-            if dom_clean:
-                dom_parts = [
-                    "kp.primary_topic=?",
-                    f"EXISTS (SELECT 1 FROM items i WHERE i.id=json_extract(kr.metadata,'$.source_item_id') AND {catalog.DOMAIN})",
-                    "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type(kr.metadata,'$.topics')='array' THEN json_extract(kr.metadata,'$.topics') ELSE '[]' END) WHERE value=?)",
-                ]
-                page_args.extend([dom_clean, *catalog.domain_args(dom_clean), dom_clean])
-                page_wheres.append("(" + " OR ".join(dom_parts) + ")")
-            page_sql = f"""
-                SELECT kp.id AS id, 'knowledge_page' AS target_type,
-                       COALESCE(json_extract(kr.metadata,'$.source_item_id'), '') AS source_item_id,
-                       kp.revision_id AS revision_id,
-                       COALESCE(NULLIF(json_extract(kr.metadata,'$.trust_tier'),''), kp.trust_tier, 'human_verified') AS trust_tier,
-                       kp.status AS status,
-                       COALESCE(NULLIF(json_extract(kr.metadata,'$.visibility'),''), 'local_only') AS visibility,
-                       COALESCE(json_extract(kr.metadata,'$.updated_at'), json_extract(kr.metadata,'$.published_at'), '') AS updated_at,
-                       COALESCE(json_extract(kr.metadata,'$.title'), '') AS title,
-                       COALESCE(NULLIF(json_extract(kr.metadata,'$.conditions'),''), json_extract(kr.metadata,'$.excerpt'), '') AS summary,
-                       COALESCE(NULLIF(json_extract(kr.metadata,'$.primary_topic'),''), kp.primary_topic, '未分类') AS primary_topic,
-                       kr.metadata AS metadata, '' AS group_id,
-                       NULL AS catalog_disposition, NULL AS catalog_reason, NULL AS catalog_canonical,
-                       NULL AS catalog_batch, NULL AS catalog_evidence, NULL AS catalog_at
-                FROM knowledge_pages kp
-                JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id
-                WHERE {' AND '.join(page_wheres)}
-            """
-            union_sql = f"{page_sql} UNION ALL {item_sql}"
-            base_args = [*page_args, *args]
-        else:
-            union_sql = item_sql
-            base_args = list(args)
 
         q_where = "1=1"
         q_args: list[Any] = []
@@ -473,6 +491,45 @@ def unified_library(
         "total": total,
         "next_offset": next_offset,
         "counts": counts,
+    }
+
+
+def library_stats_snapshot(
+    workspace: WorkspaceStore, *, scope_domain: str = "", public_only: bool = False
+) -> dict[str, Any] | None:
+    """只读聚合全库有效文档计数与专栏分布（仅计数，不含标题/正文）。"""
+    with workspace.connection() as db:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if not ({"items", "item_revisions", "library_curation"} <= tables):
+            return None
+        all_sql, all_args, _ = _build_unified_source(db, scope="active", topic="", public_only=public_only)
+        row = db.execute(
+            f"WITH unified AS ({all_sql}) SELECT COUNT(*) AS cnt_all, "
+            "COALESCE(SUM(visibility='public_source'),0) AS cnt_public, COALESCE(SUM(visibility!='public_source'),0) AS cnt_local, "
+            "COALESCE(SUM(trust_tier='human_verified'),0) AS cnt_l3, COALESCE(SUM(trust_tier='ai_anchored'),0) AS cnt_l2, "
+            "COALESCE(SUM(trust_tier='archived_vault'),0) AS cnt_arch FROM unified",
+            all_args,
+        ).fetchone()
+        topic_rows = db.execute(
+            f"WITH unified AS ({all_sql}) SELECT primary_topic, COUNT(*) AS cnt FROM unified GROUP BY primary_topic ORDER BY cnt DESC, primary_topic ASC LIMIT 40",
+            all_args,
+        ).fetchall()
+        all_total = int(row["cnt_all"] or 0)
+        dom_clean = scope_domain.strip()
+        if dom_clean:
+            dom_sql, dom_args, _ = _build_unified_source(db, scope="active", topic=dom_clean, public_only=public_only)
+            scoped_total = int(db.execute(f"SELECT COUNT(*) FROM ({dom_sql})", dom_args).fetchone()[0] or 0)
+        else:
+            scoped_total = all_total
+    return {
+        "all_total": all_total,
+        "scoped_total": scoped_total,
+        "public_count": int(row["cnt_public"] or 0),
+        "local_count": int(row["cnt_local"] or 0),
+        "l3_count": int(row["cnt_l3"] or 0),
+        "l2_count": int(row["cnt_l2"] or 0),
+        "archived_vault_count": int(row["cnt_arch"] or 0),
+        "by_topic": [(str(r["primary_topic"] or "未分类"), int(r["cnt"] or 0)) for r in topic_rows],
     }
 
 

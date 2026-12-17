@@ -9,9 +9,8 @@ import { DocumentReadingToolbar, type DocumentSidePanel } from "./DocumentReadin
 import { MarkdownView } from "./MarkdownView";
 import { libraryPdfUrl, PdfOriginalFrame } from "./PdfOriginal";
 import { WebOriginalFrame } from "./webOriginal";
-import { RelatedDocsPanel } from "./RelatedDocsPanel";
+import { RelatedDocsPanel, type ThemeSynthesisPayload } from "./RelatedDocsPanel";
 import { libraryLocation, settingsLocation } from "./routes";
-import type { CreationRefItem } from "./CreateOutputModal";
 import { SilentEvaluationBadge } from "./TechnicalReading";
 import { TopicTagsModal } from "./TopicTagsModal";
 import type { Item, ReadingEvaluation } from "./types";
@@ -36,7 +35,7 @@ export function ItemDetailView({
   onDeleted?: () => void;
   openItemId?: (id: string) => void;
   openKnowledge?: (id: string) => void;
-  onSynthesizeWithTheme?: (payload: { pageIds: string[]; itemIds: string[]; refs?: CreationRefItem[]; defaultTitle: string; defaultInstructions: string; docType: "tech_doc" | "wechat_article" | "comparison" | "architecture_rfc"; prefill?: boolean; prefillId?: string; }) => void;
+  onSynthesizeWithTheme?: (payload: ThemeSynthesisPayload) => void;
 }) {
   const [data, setData] = useState<{
       item: Item;
@@ -149,6 +148,23 @@ export function ItemDetailView({
           body: JSON.stringify({ revision_id: data.item.revision_id, excerpt }),
         },
       );
+      refreshItem();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const markPublic = async () => {
+    if (!data) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api(`${itemPath}/visibility`, {
+        method: "POST",
+        body: JSON.stringify({ visibility: "public_source" }),
+      });
       refreshItem();
     } catch (e) {
       setError(message(e));
@@ -296,7 +312,14 @@ export function ItemDetailView({
             {t}
           </span>
         ))}
-        {item.visibility === "local_only" ? <LocalBadge label="仅本地 · 不外发" /> : <span>公开来源</span>}
+        {item.visibility === "local_only" ? (
+          <>
+            <LocalBadge label="仅本地 · 不外发" />
+            <button type="button" className="workspace-btn" disabled={busy} onClick={() => void markPublic()}>
+              标记为公开来源
+            </button>
+          </>
+        ) : <span>公开来源</span>}
       </div>}
       {(item?.curation?.disposition === "archive" || item?.curation?.disposition === "merge") && (
         <div className="workspace-toolbar">

@@ -255,25 +255,10 @@ export function WorkspaceShell({
                 ))}
               </nav>
             </div>
-            <div className="v5-topbar-center">
-              <button
-                type="button"
-                className="v5-topbar-omnibar"
-                onClick={openSearch}
-                aria-current={route === "search" ? "page" : undefined}
-                aria-label="全局搜索与 AI 对话"
-                title={`搜索智库、线索或提问 · ${searchKey}`}
-                aria-keyshortcuts="Control+K Meta+K"
-              >
-                <Search size={14} aria-hidden="true" />
-                <span className="v5-topbar-omnibar-text">搜索智库、线索或提问…</span>
-                <kbd className="v5-topbar-omnibar-key">{searchKey}</kbd>
-              </button>
-            </div>
             <div className="v5-topbar-tools">
               <button
                 type="button"
-                className="v5-topbar-icon v5-topbar-search-compact"
+                className="v5-topbar-icon"
                 onClick={openSearch}
                 aria-current={route === "search" ? "page" : undefined}
                 aria-label="全局搜索与 AI 对话"

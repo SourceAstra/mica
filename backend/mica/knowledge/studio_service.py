@@ -578,7 +578,7 @@ def prepare_synthesis_context(
         if use_primary_as_draft and primary_blocks
         else ""
     )
-    # 目标篇幅：写进系统提示让模型在构思阶段就把字数纳入考量，同时返回 token 上限用于硬封顶。
+    # 目标篇幅：写进系统提示让模型规划结构与深度，不再硬切物理 max_tokens（避免思考+正文共用上限被截断）。
     length_range = _TARGET_LENGTH_RANGES.get(target_length)
     length_instr = (
         f"【篇幅要求】正文（含标题与小标题，不含代码块）请控制在约 {length_range[0]}–{length_range[1]} 字，"
@@ -617,12 +617,6 @@ def prepare_synthesis_context(
         "has_local_only": has_local_only,
         "cited_pages": cited_pages,
         "skill": skill_spec.to_meta_dict() if skill_spec is not None else None,
-        "max_output_tokens": (
-            # 中英文混排约 1 字 ≈ 0.75 token，上限再留 25% 余量给 Markdown 标记
-            min(int(runtime_config.get("writing", "max_writing_tokens")), int(length_range[1] * 0.75 * 1.25) + 256)
-            if length_range
-            else 0
-        ),
     }
 
 
@@ -1328,7 +1322,6 @@ def stream_output_draft_events(
         messages=[{"role": "user", "content": ctx["user_content"]}],
         has_local_only=ctx["has_local_only"],
         allow_local=allow_local,
-        max_tokens_cap=int(ctx.get("max_output_tokens") or 0),
         require_complete=True,
     ):
         if ev.get("type") == "done":

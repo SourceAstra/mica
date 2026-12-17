@@ -1,59 +1,44 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import {
   Bookmark,
   ChevronDown,
-  Download,
-  Ellipsis,
   GitCompare,
-  MessageSquare,
   PenLine,
   Plus,
   Search,
-  Tag,
-  AppWindow,
-  BookOpen,
   Trash2,
   X,
 } from "lucide-react";
 import { api, date, message } from "./api";
-import { WebOriginalFrame } from "./webOriginal";
 import type {
   ColumnSubtopic,
-  Item,
-  KnowledgeDiff,
   KnowledgeEntry,
-  RelatedDoc,
   Output,
-  OutputLanguageSettingsRecord,
-  ReadingEvaluation,
-  UnifiedVaultDoc,
   UserNote,
   VaultTopicCluster,
-  VerificationResult,
 } from "./types";
 import { ColumnWorkbench } from "./ColumnWorkbench";
+import { TopicResearchWorkbench } from "./TopicResearchWorkbench";
 import { CreateOutputModal, type CreateOutputPreset, type CreationRefItem } from "./CreateOutputModal";
 import { MaterialProcessing } from "./MaterialProcessing";
 import { MarkdownView } from "./MarkdownView";
-import { EvaluationBadge } from "./EvaluationBadge";
-import { buildThemeSynthesis, RelatedDocsPanel, type ThemeSynthesisPayload } from "./RelatedDocsPanel";
-import "./knowledgeDetail.css";
-import { SilentEvaluationBadge, TechnicalReadingAction } from "./TechnicalReading";
-import { TopicTagsModal } from "./TopicTagsModal";
-import { libraryLocation, libraryTabs } from "./routes";
+import { TechnicalReadingAction } from "./TechnicalReading";
+import { libraryTabs } from "./routes";
 import type { LibraryTab } from "./routes";
-import { Card, Empty, FullscreenButton, LocalBadge, Modal, StatusPill, Tabs, WorkspaceDetail, WorkspacePageHeader, useFullscreen } from "./ui";
+import { Card, Empty, Modal, StatusPill, Tabs, WorkspacePageHeader } from "./ui";
 
 export function LibraryView({
   tab,
   onTabChange,
   domains,
   initialDomain = "",
+  initialTopicId = "",
   onDomainChange,
   openItemId,
   openOutput,
   openKnowledge,
+  openTopic,
   importFile,
   refreshKey = 0,
   onChanged,
@@ -62,29 +47,22 @@ export function LibraryView({
   onTabChange: (tab: LibraryTab) => void;
   domains: string[];
   initialDomain?: string;
+  initialTopicId?: string;
   onDomainChange?: (domain: string) => void;
-  openItem?: (i: Item) => void;
   openItemId: (id: string) => void;
   openOutput: (o: Output) => void;
   openKnowledge: (id: string) => void;
+  openTopic?: (topicId?: string) => void;
   importFile: () => void;
   refreshKey?: number;
   onChanged: () => void;
 }) {
   type ColumnFilter = "all" | "active" | "anchored" | "archive";
   const [domain, setDomain] = useState(initialDomain);
-  const [query, setQuery] = useState("");
+  const [initialSubtopic, setInitialSubtopic] = useState("");
   const [columnFilter, setColumnFilter] = useState<ColumnFilter>("all");
 
-  // 跨专栏即时检索结果
-  const [vaultDocs, setVaultDocs] = useState<UnifiedVaultDoc[]>([]);
-  const [vaultNext, setVaultNext] = useState<number | null>(null);
-  const [kBusy, setKBusy] = useState(false);
   const [kError, setKError] = useState("");
-  const pendingVault = useRef<AbortController | null>(null);
-  // selectedIds stores typed keys: "knowledge_page:<id>" or "item:<id>"
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [compareBusy, setCompareBusy] = useState(false);
   const [createPreset, setCreatePreset] = useState<CreateOutputPreset | null>(null);
 
   // 专题专栏与高价值聚合选题
@@ -121,35 +99,6 @@ export function LibraryView({
     );
   }, [notes, noteQuery]);
 
-  // 有据问答
-  const [qaQuery, setQaQuery] = useState("");
-  const [qaBusy, setQaBusy] = useState(false);
-  const [qaResult, setQaResult] = useState<{
-    answer_status: "answered" | "unknown";
-    query: string;
-    answer: string;
-    citations: {
-      page_id: string;
-      revision_id: string;
-      title: string;
-      conditions: string;
-      excerpt: string;
-      source_item_id: string;
-      start_line: number;
-      end_line: number;
-    }[];
-    probe_suggestion: {
-      should_prompt?: boolean;
-      deduplicated?: boolean;
-      reason?: string;
-      text?: string;
-      public_query?: string;
-      domain?: string;
-    } | null;
-  } | null>(null);
-  const [probeQueryDraft, setProbeQueryDraft] = useState("");
-  const [probeMsg, setProbeMsg] = useState("");
-
   useEffect(() => {
     setDomain(initialDomain);
   }, [initialDomain]);
@@ -157,7 +106,6 @@ export function LibraryView({
   const selectColumn = (nextDomain: string) => {
     setDomain(nextDomain);
     onDomainChange?.(nextDomain);
-    setSelectedIds([]);
   };
 
   const submitColumnRename = async () => {
@@ -198,97 +146,25 @@ export function LibraryView({
     return () => controller.abort();
   }, [refreshKey]);
 
-  const showCrossSearch = tab === "columns" && !domain && Boolean(query.trim());
-
   useEffect(() => {
-    if (!showCrossSearch && tab !== "changes") {
-      if (!showCrossSearch) {
-        setVaultDocs([]);
-        setVaultNext(null);
-      }
-      return;
-    }
-    pendingVault.current?.abort();
+    if (tab !== "changes") return;
     const controller = new AbortController();
-    pendingVault.current = controller;
-    setKBusy(true);
     setKError("");
-    const timer = window.setTimeout(() => {
-      const qs = new URLSearchParams();
-      if (query.trim()) qs.set("query", query.trim());
-      qs.set("tier", "all");
-      qs.set("scope", "active");
-      qs.set("limit", "30");
-      Promise.all([
-        showCrossSearch
-          ? api<{ documents: UnifiedVaultDoc[]; next_offset: number | null }>(
-              `/library/unified?${qs.toString()}`,
-              { signal: controller.signal },
-            )
-          : Promise.resolve(null),
-        tab === "changes"
-          ? api<{ entries: KnowledgeEntry[] }>("/knowledge/changes", {
-              signal: controller.signal,
-            })
-          : Promise.resolve({ entries: [] }),
-      ])
-        .then(([u, c]) => {
-          if (controller.signal.aborted) return;
-          if (u) {
-            setVaultDocs(u.documents || []);
-            setVaultNext(u.next_offset ?? null);
-          }
-          if (tab === "changes") setChanges(c.entries);
-        })
-        .catch((e) => {
-          if (!controller.signal.aborted) setKError(message(e));
-        })
-        .finally(() => {
-          if (!controller.signal.aborted) setKBusy(false);
-        });
-    }, showCrossSearch ? 180 : 0);
-    return () => {
-      window.clearTimeout(timer);
-      pendingVault.current?.abort();
-      if (pendingVault.current === controller) pendingVault.current = null;
-    };
-  }, [tab, showCrossSearch, query, refreshKey]);
-
-  const loadMoreVaultDocs = async () => {
-    if (vaultNext === null || kBusy) return;
-    pendingVault.current?.abort();
-    const controller = new AbortController();
-    pendingVault.current = controller;
-    setKBusy(true);
-    setKError("");
-    const qs = new URLSearchParams();
-    if (query.trim()) qs.set("query", query.trim());
-    qs.set("tier", "all");
-    qs.set("scope", "active");
-    qs.set("limit", "30");
-    qs.set("offset", String(vaultNext));
-    try {
-      const u = await api<{ documents: UnifiedVaultDoc[]; next_offset: number | null }>(
-        `/library/unified?${qs.toString()}`,
-        { signal: controller.signal },
-      );
-      if (!controller.signal.aborted) {
-        setVaultDocs((prev) => [...prev, ...(u.documents || [])]);
-        setVaultNext(u.next_offset ?? null);
-      }
-    } catch (e) {
-      if (!controller.signal.aborted) setKError(message(e));
-    } finally {
-      if (!controller.signal.aborted) setKBusy(false);
-      if (pendingVault.current === controller) pendingVault.current = null;
-    }
-  };
+    api<{ entries: KnowledgeEntry[] }>("/knowledge/changes", { signal: controller.signal })
+      .then((c) => {
+        if (!controller.signal.aborted) setChanges(c.entries);
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setKError(message(e));
+      });
+    return () => controller.abort();
+  }, [tab, refreshKey]);
 
   useEffect(() => {
     if (tab !== "notes") return;
     const controller = new AbortController();
     api<{ notes: UserNote[] }>(
-      `/notes?topic=${encodeURIComponent(domain)}&query=${encodeURIComponent(query)}`,
+      `/notes?topic=${encodeURIComponent(domain)}`,
       { signal: controller.signal },
     )
       .then((d) => {
@@ -296,17 +172,7 @@ export function LibraryView({
       })
       .catch(() => null);
     return () => controller.abort();
-  }, [tab, domain, query, refreshKey]);
-
-  const toggleSelect = (id: string) => {
-    setSelectedIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
-    );
-  };
-
-  const selectedPageIds = selectedIds
-    .filter((k) => k.startsWith("knowledge_page:"))
-    .map((k) => k.slice("knowledge_page:".length));
+  }, [tab, domain, refreshKey]);
 
   const openSubtopicSynthesize = (sub: {
     title: string;
@@ -331,9 +197,8 @@ export function LibraryView({
     });
   };
 
-  const runCompare = async (pageIds: string[] = selectedPageIds) => {
+  const runCompare = async (pageIds: string[]) => {
     if (pageIds.length < 2) return;
-    setCompareBusy(true);
     setKError("");
     try {
       const res = await api<{ output: Output }>("/outputs/compare", {
@@ -343,13 +208,10 @@ export function LibraryView({
           request_id: crypto.randomUUID(),
         }),
       });
-      setSelectedIds([]);
       onChanged();
       openOutput(res.output);
     } catch (e) {
       setKError(message(e));
-    } finally {
-      setCompareBusy(false);
     }
   };
 
@@ -378,78 +240,6 @@ export function LibraryView({
     }
   };
 
-  const runQa = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!qaQuery.trim()) return;
-    setQaBusy(true);
-    setProbeMsg("");
-    try {
-      const res = await api<typeof qaResult>("/knowledge/qa", {
-        method: "POST",
-        body: JSON.stringify({
-          query: qaQuery,
-          domain,
-          session_id: "web-session",
-        }),
-      });
-      setQaResult(res);
-      setProbeQueryDraft(res?.probe_suggestion?.public_query || "");
-    } catch (err) {
-      setKError(message(err));
-    } finally {
-      setQaBusy(false);
-    }
-  };
-
-  const confirmProbe = async () => {
-    if (!qaResult || !probeQueryDraft.trim()) return;
-    try {
-      const created = await api<{ question: { id: string; revision_id: string } }>(
-        "/questions/suggest",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            text: qaResult.query,
-            public_query: probeQueryDraft,
-            domain,
-            origin: "qa_miss",
-          }),
-        },
-      );
-      await api(`/questions/${created.question.id}/accept`, {
-        method: "POST",
-        body: JSON.stringify({
-          revision_id: created.question.revision_id,
-          public_query: probeQueryDraft,
-          confirm: true,
-        }),
-      });
-      setProbeMsg("已加入后台问题追踪；新证据通过门禁后将发出回响提醒。");
-    } catch (err) {
-      setProbeMsg(message(err));
-    }
-  };
-
-  const saveQaAsNote = async () => {
-    if (!qaResult || qaResult.answer_status !== "answered") return;
-    try {
-      const { default_titles } = await api<OutputLanguageSettingsRecord>("/settings/output-language");
-      await api("/notes", {
-        method: "POST",
-        body: JSON.stringify({
-          title: [default_titles?.qa_note, qaResult.query.slice(0, 80)].filter(Boolean).join(" · "),
-          body: qaResult.answer,
-          topic: domain || domains[0] || "未分类",
-          citations: qaResult.citations,
-          bookmarked: true,
-        }),
-      });
-      setProbeMsg("已保存为笔记并保留原文定位。");
-    } catch (e) {
-      setProbeMsg(message(e));
-    }
-  };
-
   const coreClusters = clusters.filter((c) => !c.is_archive);
   const archiveClusters = clusters.filter((c) => c.is_archive);
   const activeCount = coreClusters.filter((c) => (c.recent_count ?? 0) > 0).length;
@@ -457,21 +247,13 @@ export function LibraryView({
   const activeCluster = domain
     ? clusters.find((c) => c.topic === domain) || null
     : null;
-  const qLower = query.trim().toLowerCase();
-  const matchCluster = (cl: VaultTopicCluster) =>
-    !qLower ||
-    cl.topic.toLowerCase().includes(qLower) ||
-    cl.top_concepts.some((c) => c.toLowerCase().includes(qLower)) ||
-    (cl.subtopics || []).some((s) => s.title.toLowerCase().includes(qLower));
   const filteredCoreClusters = coreClusters.filter((cl) => {
-    if (!matchCluster(cl)) return false;
     if (columnFilter === "active") return (cl.recent_count ?? 0) > 0;
     if (columnFilter === "anchored") return (cl.anchored_count ?? 0) > 0;
     return true;
   });
-  const filteredArchiveClusters = archiveClusters.filter(matchCluster);
   const visibleClusters =
-    columnFilter === "archive" ? filteredArchiveClusters : filteredCoreClusters;
+    columnFilter === "archive" ? archiveClusters : filteredCoreClusters;
 
   const openColumnSynthesis = (sub: ColumnSubtopic) => {
     openSubtopicSynthesize(sub);
@@ -492,8 +274,12 @@ export function LibraryView({
             domain={domain}
             allDomains={domains}
             cluster={activeCluster}
+            initialSubtopic={initialSubtopic}
             refreshKey={refreshKey}
-            onBack={() => selectColumn("")}
+            onBack={() => {
+              setInitialSubtopic("");
+              selectColumn("");
+            }}
             onImport={importFile}
             onSynthesizeSubtopic={openColumnSynthesis}
             onSynthesizeWithTheme={({
@@ -520,6 +306,28 @@ export function LibraryView({
               });
             }}
             onCompareSelected={(pageIds) => void runCompare(pageIds)}
+            onOpenTopicResearch={(sub) => {
+              void (async () => {
+                try {
+                  const res = await api<{ branch: { id: string } }>("/domains/branches", {
+                    method: "POST",
+                    body: JSON.stringify({
+                      domain,
+                      name: sub.title,
+                      keywords: (sub.concepts || []).slice(0, 4),
+                      column_name: domain,
+                      subtopic_title: sub.title,
+                    }),
+                  });
+                  selectColumn("");
+                  onChanged();
+                  if (openTopic) openTopic(res.branch.id);
+                  else onTabChange("topics");
+                } catch (err) {
+                  setKError(message(err));
+                }
+              })();
+            }}
             onChanged={onChanged}
           />
         </>
@@ -535,7 +343,7 @@ export function LibraryView({
             active={tab}
             onChange={onTabChange}
             items={libraryTabs.filter(
-              (t) => t.id === "columns" || t.id === "changes" || t.id === "notes",
+              (t) => t.id === "columns" || t.id === "topics" || t.id === "changes" || t.id === "notes",
             )}
           />
         }
@@ -549,111 +357,22 @@ export function LibraryView({
         }
       />
 
-      {/* 统一指令栏：跨专栏检索 + 有据问答 */}
-      <section className={`v5-library-command${qaResult ? " has-answer" : ""}`} aria-label="检索与有据问答">
-        <div className="v5-library-command-row">
-          <label className="v5-library-search">
-            <Search size={16} aria-hidden="true" />
-            <input
-              aria-label="检索知识与资料"
-              placeholder="搜索智库"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-            {query && (
-              <button
-                type="button"
-                className="v5-library-clear"
-                aria-label="清空搜索"
-                onClick={() => setQuery("")}
-              >
-                <X size={14} aria-hidden="true" />
-              </button>
-            )}
-          </label>
-          <form className="v5-library-qa" onSubmit={runQa}>
-            <MessageSquare size={15} color="var(--v5-mica)" aria-hidden="true" />
-            <input
-              required
-              aria-label="向智库有据提问"
-              placeholder="向全库提问"
-              value={qaQuery}
-              onChange={(e) => setQaQuery(e.target.value)}
-            />
-            <button type="submit" className="v5-btn primary" disabled={qaBusy}>
-              {qaBusy ? "检索中…" : "有据问答"}
-            </button>
-            {qaResult && (
-              <button type="button" className="v5-btn" onClick={() => setQaResult(null)}>
-                收起
-              </button>
-            )}
-          </form>
-        </div>
-
-        {qaResult && (
-          <div className="v5-qa-answer">
-            <div>
-              <div className="workspace-actions" style={{ marginBottom: 8 }}>
-                <StatusPill tone={qaResult.answer_status === "answered" ? "ok" : "warn"}>
-                  {qaResult.answer_status === "answered" ? "✓ 已核验有据回答" : "证据不足 (unknown)"}
-                </StatusPill>
-                {qaResult.answer_status === "answered" && (
-                  <button type="button" className="v5-btn" onClick={saveQaAsNote}>
-                    <Bookmark size={14} /> 保存为笔记
-                  </button>
-                )}
-              </div>
-              <MarkdownView content={qaResult.answer} allowRemoteImages={false} />
-              {qaResult.citations.length > 0 && (
-                <div className="workspace-actions" style={{ marginTop: 8 }}>
-                  {qaResult.citations.map((c) => (
-                    <button
-                      type="button"
-                      key={`${c.page_id || c.source_item_id}-${c.revision_id}`}
-                      className="v5-btn soft"
-                      onClick={() =>
-                        c.page_id ? openKnowledge(c.page_id) : openItemId(c.source_item_id)
-                      }
-                    >
-                      [{c.title}] 第 {c.start_line}–{c.end_line} 行
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {qaResult.answer_status === "unknown" && qaResult.probe_suggestion && (
-              <div
-                className="workspace-card"
-                style={{
-                  background: "var(--v5-warn-bg)",
-                  borderColor: "var(--v5-warn-border)",
-                  padding: "12px 14px",
-                }}
-              >
-                <strong style={{ color: "var(--v5-warn)", fontSize: 12.5, display: "block", marginBottom: 4 }}>
-                  检测到知识缺口 · QA Miss
-                </strong>
-                {qaResult.probe_suggestion.should_prompt ? (
-                  <div className="workspace-form">
-                    <small style={{ color: "var(--v5-muted)" }}>
-                      确认脱敏公开检索词，交给后台持续追踪：
-                    </small>
-                    <input value={probeQueryDraft} onChange={(e) => setProbeQueryDraft(e.target.value)} />
-                    <button type="button" className="v5-btn primary" onClick={confirmProbe}>
-                      ＋ 挂起为后台问题追踪
-                    </button>
-                  </div>
-                ) : (
-                  <p className="workspace-description">{qaResult.probe_suggestion.reason}</p>
-                )}
-                {probeMsg && <p className="workspace-note">{probeMsg}</p>}
-              </div>
-            )}
-          </div>
-        )}
-      </section>
+      {tab === "topics" && (
+        <TopicResearchWorkbench
+          domains={domains}
+          initialTopicId={initialTopicId}
+          refreshKey={refreshKey}
+          openColumn={(col, subtopicTitle) => {
+            setInitialSubtopic(subtopicTitle || "");
+            selectColumn(col);
+            onTabChange("columns");
+          }}
+          openKnowledge={openKnowledge}
+          openItemId={openItemId}
+          openOutput={openOutput}
+          onChanged={onChanged}
+        />
+      )}
 
       {tab === "columns" && !domain && (
         <div className="workspace-stack" style={{ gap: 14 }}>
@@ -670,11 +389,6 @@ export function LibraryView({
                 { id: "archive", label: "历史归档", count: archiveClusters.length },
               ]}
             />
-            {query.trim() && (
-              <span className="v5-library-count v5-tabular">
-                匹配 {visibleClusters.length} 个专栏 · {vaultDocs.length} 篇全库文档
-              </span>
-            )}
           </div>
 
           {clustersBusy && !clusters.length && (
@@ -723,7 +437,7 @@ export function LibraryView({
                       <span>·</span>
                       <span>精选 {cl.anchored_count ?? 0}</span>
                       <span>·</span>
-                      <span>聚合选题 {subs.length}</span>
+                      <span>衍生专题 {subs.length}</span>
                     </div>
 
                     <div className="v5-column-foot" onClick={(e) => e.stopPropagation()}>
@@ -755,143 +469,8 @@ export function LibraryView({
             </div>
           ) : (
             !clustersBusy && (
-              <Empty>
-                {query.trim()
-                  ? "未找到匹配的专题专栏，可查看下方跨专栏检索到的文档。"
-                  : "当前筛选范围暂无专题专栏。"}
-              </Empty>
+              <Empty>当前筛选范围暂无专题专栏。</Empty>
             )
-          )}
-
-          {showCrossSearch && (
-            <section className="v5-studio-sec" style={{ marginTop: 6 }}>
-              <div className="v5-studio-sec-head">
-                <div>
-                  <h2>跨专栏匹配文档 ({vaultDocs.length})</h2>
-                  <small>直接匹配全部专栏中的单篇资料，点击可查看或勾选多篇融合写作</small>
-                </div>
-                {selectedIds.length >= 1 && (
-                  <div className="v5-library-subbar-right">
-                    {selectedPageIds.length >= 2 && (
-                      <button
-                        type="button"
-                        className="v5-btn"
-                        disabled={compareBusy}
-                        onClick={() => void runCompare()}
-                      >
-                        <GitCompare size={15} />
-                        {compareBusy ? "正在生成…" : `对比矩阵 (${selectedPageIds.length})`}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="v5-btn"
-                      onClick={() => setSelectedIds([])}
-                    >
-                      清空
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {kError && (
-                <div className="workspace-error" role="alert">
-                  {kError}
-                </div>
-              )}
-              {kBusy && !vaultDocs.length && <p role="status">正在跨专栏检索文档…</p>}
-              {vaultDocs.length > 0 && (
-                <div className="v5-asset-list">
-                  {vaultDocs.map((doc) => {
-                    const selKey = `${doc.target_type}:${doc.id}`;
-                    const isL2 = doc.trust_tier === "ai_anchored";
-                    const isL3 = doc.trust_tier === "human_verified";
-                    return (
-                      <div key={selKey} className="v5-asset-row">
-                        <label className="workspace-inlinecheck" title="勾选以 AI 融合撰写技术文档">
-                          <input
-                            type="checkbox"
-                            checked={selectedIds.includes(selKey)}
-                            onChange={() => toggleSelect(selKey)}
-                          />
-                        </label>
-                        <button
-                          type="button"
-                          className="v5-asset-main"
-                          onClick={() =>
-                            doc.target_type === "knowledge_page"
-                              ? openKnowledge(doc.id)
-                              : openItemId(doc.id)
-                          }
-                        >
-                          <strong>{doc.title}</strong>
-                          <small>
-                            {doc.summary || "点击打开详情与 AI 伴读"} · {doc.primary_topic} · {date(doc.updated_at)}
-                          </small>
-                        </button>
-                        <div style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
-                          <EvaluationBadge
-                            targetType={doc.target_type}
-                            targetId={doc.id}
-                            visibility={doc.visibility}
-                            evaluation={doc.evaluation ?? null}
-                            size="sm"
-                            align="right"
-                            onEvaluated={(res) =>
-                              setVaultDocs((prev) =>
-                                prev.map((d) =>
-                                  d.target_type === doc.target_type && d.id === doc.id
-                                    ? { ...d, evaluation: res.evaluation }
-                                    : d,
-                                ),
-                              )
-                            }
-                          />
-                          <span className={`v5-badge ${isL3 ? "solid-mica" : isL2 ? "mica" : "neutral"}`}>
-                            {isL3 || isL2 ? "精选文章" : "智库资料"}
-                          </span>
-                          {doc.visibility === "local_only" && <LocalBadge />}
-                          {doc.status === "disputed" && (
-                            <span className="v5-badge warn">冲突</span>
-                          )}
-                        </div>
-                        <div style={{ display: "flex", gap: 5 }} className="v5-tabular">
-                          <span className="v5-badge neutral">引用 {doc.usage?.output_count ?? 0}</span>
-                          <span className="v5-badge neutral">MCP {doc.usage?.mcp_count ?? 0}</span>
-                        </div>
-                        <div style={{ textAlign: "right" }}>
-                          <button
-                            type="button"
-                            className="v5-btn"
-                            style={{ padding: "4px 10px", fontSize: 12.5 }}
-                            onClick={() =>
-                              doc.target_type === "knowledge_page"
-                                ? openKnowledge(doc.id)
-                                : openItemId(doc.id)
-                            }
-                          >
-                            查看详情
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-              {vaultNext !== null && (
-                <button
-                  type="button"
-                  className="workspace-btn workspace-more"
-                  disabled={kBusy}
-                  onClick={() => void loadMoreVaultDocs()}
-                >
-                  {kBusy ? "正在加载…" : "加载更多匹配文档"}
-                </button>
-              )}
-              {!kBusy && !vaultDocs.length && (
-                <Empty>全库没有匹配 “{query.trim()}” 的文档。</Empty>
-              )}
-            </section>
           )}
         </div>
       )}
@@ -1142,7 +721,6 @@ export function LibraryView({
           close={() => setCreatePreset(null)}
           created={(out) => {
             setCreatePreset(null);
-            setSelectedIds([]);
             onChanged();
             openOutput(out);
           }}
@@ -1197,563 +775,5 @@ export function LibraryView({
         </Modal>
       )}
     </div>
-  );
-}
-
-const verificationLabels: Record<string, string> = {
-  integrity: "资料完整性",
-  attribution: "来源定位",
-  entailment: "原文支持",
-  applicability: "适用条件",
-  independence: "来源独立性",
-  currency: "版本有效性",
-  contradiction: "冲突证据",
-};
-
-const checkStates = {
-  PASS: { label: "通过", tone: "ok" },
-  FAIL: { label: "未通过", tone: "danger" },
-  UNKNOWN: { label: "待确认", tone: "warn" },
-  CONFLICT: { label: "存在冲突", tone: "warn" },
-  NOT_APPLICABLE: { label: "不适用", tone: "neutral" },
-} as const;
-
-const verifyDecisions = {
-  allow: "当前核验允许使用",
-  review: "当前核验需要复核",
-  block: "当前核验阻止使用",
-};
-
-function VerificationChecks({ checks }: { checks: VerificationResult["checks"] }) {
-  return (
-    <ul className="knowledge-check-list">
-      {checks.map((check) => {
-        const state = checkStates[check.status];
-        return (
-          <li className="knowledge-check" key={check.dimension}>
-            <strong>{verificationLabels[check.dimension] || check.dimension}
-              <StatusPill tone={state.tone}>{state.label}</StatusPill>
-            </strong>
-            <p>{check.reason}</p>
-          </li>
-        );
-      })}
-    </ul>
-  );
-}
-
-type KnowledgeSidePanel = "related" | "evidence" | "actions";
-
-const knowledgePanelTitles: Record<KnowledgeSidePanel, string> = {
-  related: "关联文章",
-  evidence: "核验证据",
-  actions: "管理与分享",
-};
-
-export function KnowledgeDetailView({
-  pageId,
-  domains = [],
-  onDeleted,
-  onChanged,
-  openOutput,
-  openItemId,
-  openKnowledge,
-  onSynthesizeWithTheme,
-}: {
-  pageId: string;
-  domains?: string[];
-  onDeleted?: () => void;
-  onChanged: () => void;
-  openOutput: (o: Output) => void;
-  openItemId?: (id: string) => void;
-  openKnowledge?: (id: string) => void;
-  onSynthesizeWithTheme?: (payload: ThemeSynthesisPayload) => void;
-}) {
-  const [data, setData] = useState<{
-    entry: KnowledgeEntry;
-    history: KnowledgeEntry[];
-    markdown: string;
-    verification: VerificationResult | null;
-    evaluation?: ReadingEvaluation | null;
-  } | null>(null);
-  const [sidePanel, setSidePanel] = useState<KnowledgeSidePanel | null>(null);
-  const panelRef = useRef<HTMLElement>(null);
-  const panelTrigger = useRef<HTMLButtonElement | null>(null);
-  const [relatedDocs, setRelatedDocs] = useState<RelatedDoc[]>([]);
-  const [showDiff, setShowDiff] = useState(false);
-  const [diffRead, setDiffRead] = useState<{ diff?: KnowledgeDiff; error?: string } | null>(null);
-  const [diffRetry, setDiffRetry] = useState(0);
-  const [retractReason, setRetractReason] = useState("");
-  const [showRetract, setShowRetract] = useState(false);
-  const [sharePreview, setSharePreview] = useState("");
-  const [topicsOpen, setTopicsOpen] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const [deleteSourceToo, setDeleteSourceToo] = useState(true);
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [fullscreen, setFullscreen] = useFullscreen();
-  const hasRelated = Boolean(openItemId && openKnowledge && onSynthesizeWithTheme);
-  const panelId = `knowledge-assist-${pageId}`;
-  const panelHeadingId = `${panelId}-heading`;
-  const currentRevisionId = data?.entry.revision_id;
-  const currentRevisionIndex = data?.history.findIndex((entry) => entry.revision_id === currentRevisionId) ?? -1;
-  const previousRevisionId = currentRevisionIndex < 0 ? undefined : data?.history[currentRevisionIndex + 1]?.revision_id;
-  const onEvaluated = (evaluation: ReadingEvaluation) =>
-    setData((current) => current && { ...current, evaluation });
-  const [webView, setWebView] = useState(true);
-  const sourceItemId = data?.entry.source_item_id || "";
-  const webEligible = Boolean(data && data.entry.visibility === "public_source" && sourceItemId);
-
-  const load = () => {
-    setError("");
-    api<NonNullable<typeof data>>(`/knowledge/${encodeURIComponent(pageId)}`)
-      .then(setData)
-      .catch((e) => setError(message(e)));
-  };
-
-  useEffect(() => {
-    setRelatedDocs([]);
-    setSidePanel(null);
-    setShowDiff(false);
-    setFullscreen(false);
-    load();
-  }, [pageId]);
-
-  useEffect(() => {
-    if (!sidePanel) return;
-    panelRef.current?.focus({ preventScroll: true });
-    panelRef.current?.scrollIntoView({ block: "nearest" });
-  }, [sidePanel]);
-
-  useEffect(() => {
-    if (!showDiff || !currentRevisionId || !previousRevisionId) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    const revisions = new URLSearchParams({ from: previousRevisionId, to: currentRevisionId });
-    setDiffRead(null);
-    api<{ diff: KnowledgeDiff }>(`/knowledge/${encodeURIComponent(pageId)}/diff?${revisions}`, { signal })
-      .then(({ diff }) => {
-        if (signal.aborted) return;
-        setDiffRead(diff?.base_release_id === previousRevisionId && diff.current_release_id === currentRevisionId
-          ? { diff } : { error: "比较结果与所选版本不一致。" });
-      })
-      .catch((e) => { if (!signal.aborted) setDiffRead({ error: message(e) }); });
-    return () => controller.abort();
-  }, [showDiff, pageId, currentRevisionId, previousRevisionId, diffRetry]);
-
-  const assessImpact = async () => {
-    if (!data) return;
-    setBusy(true);
-    setError("");
-    try {
-      const { default_titles } = await api<OutputLanguageSettingsRecord>("/settings/output-language");
-      const res = await api<{ output: Output }>("/outputs", {
-        method: "POST",
-        body: JSON.stringify({
-          kind: "decision_record",
-          title: [default_titles?.impact, data.entry.title].filter(Boolean).join(" · ").slice(0, 500),
-          source_id: data.entry.source_item_id,
-          request_id: crypto.randomUUID(),
-        }),
-      });
-      onChanged();
-      openOutput(res.output);
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const doShareCard = async () => {
-    setError("");
-    try {
-      const res = await api<{ markdown: string }>("/exports/share-card", {
-        method: "POST",
-        body: JSON.stringify({
-          kind: "knowledge_diff",
-          target_id: pageId,
-          confirm_public: true,
-        }),
-      });
-      setSharePreview(res.markdown);
-    } catch (e) {
-      setError(message(e));
-    }
-  };
-
-  const doRetract = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!data) return;
-    setBusy(true);
-    setError("");
-    try {
-      await api(`/knowledge/${encodeURIComponent(pageId)}/retract`, {
-        method: "POST",
-        body: JSON.stringify({
-          revision_id: data.entry.revision_id,
-          reason: retractReason,
-          request_id: crypto.randomUUID(),
-          confirm: true,
-        }),
-      });
-      setShowRetract(false);
-      onChanged();
-      load();
-    } catch (err) {
-      setError(message(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const verification = data?.verification;
-  const needsAttention = verification?.checks.filter((check) => check.status !== "PASS" && check.status !== "NOT_APPLICABLE") ?? [];
-  const otherChecks = verification?.checks.filter((check) => check.status === "PASS" || check.status === "NOT_APPLICABLE") ?? [];
-  const verificationNotice = verification?.decision === "block" ? "受限"
-    : needsAttention.length > 0 ? `${needsAttention.length} 项待关注`
-      : verification?.decision === "review" ? "需复核" : "";
-  const closePanel = () => {
-    setSidePanel(null);
-    panelTrigger.current?.focus();
-  };
-  const showPanel = (panel: KnowledgeSidePanel, trigger: HTMLButtonElement) => {
-    panelTrigger.current = trigger;
-    setSidePanel((current) => current === panel ? null : panel);
-  };
-  const startCreation = () => {
-    if (!data) return;
-    onSynthesizeWithTheme?.(buildThemeSynthesis({
-      type: "knowledge_page",
-      id: pageId,
-      title: data.entry.title,
-      topic: data.entry.primary_topic,
-      trust_tier: data.entry.trust_tier,
-    }, relatedDocs));
-  };
-  const diff = diffRead?.diff?.current_release_id === currentRevisionId &&
-    diffRead?.diff?.base_release_id === previousRevisionId ? diffRead?.diff : undefined;
-  const changedConditions = diff && diff.conditions_before !== diff.conditions_after;
-  const changedSections = diff ? diff.section_diffs.filter((section) =>
-    !changedConditions || section.section !== "solutions_conditions"
-      || section.before !== (diff.conditions_before || "") || section.after !== diff.conditions_after,
-  ) : [];
-  const markdown = data?.markdown ?? "";
-  const repeatedHeading = data ? `# ${data.entry.title}\n\n` : "";
-  const readingMarkdown = repeatedHeading && markdown.startsWith(repeatedHeading)
-    ? markdown.slice(repeatedHeading.length) : markdown;
-
-  return (
-    <WorkspaceDetail
-      title={data?.entry.title || "知识详情"}
-      backLabel="已发布知识"
-      backHref={libraryLocation("knowledge")}
-      actions={
-        data && (
-          <>
-            {data.entry.visibility === "local_only" && <LocalBadge label="仅本地 · 不外发" />}
-            <SilentEvaluationBadge
-              targetType="knowledge_page"
-              targetId={pageId}
-              visibility={data.entry.visibility}
-              initialEvaluation={data.evaluation ?? null}
-              onEvaluated={onEvaluated}
-            />
-            {onSynthesizeWithTheme && (
-              <button type="button" className="workspace-primary" onClick={startCreation}>
-                <PenLine size={15} aria-hidden="true" /> 去创作台
-                {relatedDocs.length > 0 && <span>（{relatedDocs.length + 1} 篇）</span>}
-              </button>
-            )}
-          </>
-        )
-      }
-    >
-      {error && (
-        <div className="workspace-error" role="alert">
-          {error}
-        </div>
-      )}
-      {!data && !error && <p role="status">正在读取知识发布记录…</p>}
-      {data && (
-        <div className={`knowledge-reading-layout${sidePanel ? " with-assist" : ""}${fullscreen ? " workspace-fullscreen" : ""}`}>
-          <div className="knowledge-reading-tools">
-            <div className="knowledge-reading-links">
-              <TechnicalReadingAction
-                key={pageId}
-                className="workspace-btn"
-                targetType="knowledge_page"
-                targetId={pageId}
-                onSavedNote={onChanged}
-              />
-              {data.entry.status !== "active" && (
-                <StatusPill tone={data.entry.status === "retracted" ? "danger" : "warn"}>
-                  {data.entry.status === "retracted" ? "已撤回" : "存在争议"}
-                </StatusPill>
-              )}
-            </div>
-            <div className="knowledge-reading-links" role="group" aria-label="阅读辅助">
-              {hasRelated && (
-                <button type="button" className="workspace-btn" aria-controls={panelId} aria-expanded={sidePanel === "related"}
-                  onClick={(event) => showPanel("related", event.currentTarget)}>
-                  关联文章{relatedDocs.length > 0 ? ` · 已选 ${relatedDocs.length}` : ""}
-                </button>
-              )}
-              {webEligible && (
-                <button type="button" className="workspace-btn" aria-pressed={webView}
-                  onClick={() => setWebView((value) => !value)}>
-                  {webView ? <><BookOpen size={15} aria-hidden="true" /> 知识页</>
-                    : <><AppWindow size={15} aria-hidden="true" /> 网页原件</>}
-                </button>
-              )}
-              <button type="button" className="workspace-btn" aria-controls={panelId} aria-expanded={sidePanel === "evidence"}
-                onClick={(event) => showPanel("evidence", event.currentTarget)}>
-                核验证据{verificationNotice && ` · ${verificationNotice}`}
-              </button>
-              <FullscreenButton fullscreen={fullscreen} onToggle={() => setFullscreen((v) => !v)} />
-              <button type="button" className="workspace-btn" aria-controls={panelId} aria-expanded={sidePanel === "actions"}
-                onClick={(event) => showPanel("actions", event.currentTarget)}>
-                <Ellipsis size={15} aria-hidden="true" /> 更多
-              </button>
-            </div>
-          </div>
-          <article className="workspace-reading-panel">
-            {webView && webEligible ? (
-              <WebOriginalFrame itemId={webEligible ? sourceItemId : ""} title={data.entry.title}
-                onUnavailable={() => setWebView(false)} />
-            ) : (
-              <MarkdownView content={readingMarkdown} allowRemoteImages={data.entry.visibility === "public_source"} />
-            )}
-          </article>
-          {sidePanel && (
-            <aside id={panelId} ref={panelRef} tabIndex={-1} className="knowledge-assist settings-panel"
-              aria-labelledby={panelHeadingId} onKeyDown={(event) => {
-                if (event.key === "Escape" && !event.defaultPrevented) closePanel();
-              }}>
-              <header className="knowledge-assist-heading">
-                <h3 id={panelHeadingId}>{knowledgePanelTitles[sidePanel]}</h3>
-                <button type="button" className="workspace-icon" aria-label="收起辅助栏" onClick={closePanel}>
-                  <X size={16} aria-hidden="true" />
-                </button>
-              </header>
-
-              {sidePanel === "related" && openItemId && openKnowledge && (
-                <RelatedDocsPanel
-                  targetType="knowledge_page"
-                  targetId={pageId}
-                  docTitle={data.entry.title}
-                  openItemId={openItemId}
-                  openKnowledge={openKnowledge}
-                  selection={{ documents: relatedDocs, onChange: setRelatedDocs }}
-                />
-              )}
-
-              {sidePanel === "evidence" && (
-                <>
-                  {verification ? (
-                    <section>
-                      <p className="knowledge-verification-decision">{verifyDecisions[verification.decision]}</p>
-                      {needsAttention.length > 0 && <VerificationChecks checks={needsAttention} />}
-                      {otherChecks.length > 0 && (
-                        <details className="knowledge-all-checks">
-                          <summary>{needsAttention.length > 0 ? "其余" : "查看"} {otherChecks.length} 项核验</summary>
-                          <VerificationChecks checks={otherChecks} />
-                        </details>
-                      )}
-                    </section>
-                  ) : <p className="knowledge-muted">尚无核验记录。</p>}
-                  <section>
-                    <h3>来源与版本</h3>
-                    <p className="knowledge-muted">
-                      {data.entry.visibility === "public_source" ? "公开来源资料" : "仅限本地访问"}
-                      {` · 更新于 ${date(data.entry.updated_at)}`}
-                    </p>
-                    {previousRevisionId && (
-                      <button type="button" className="workspace-btn" onClick={() => {
-                        setDiffRead(null);
-                        setShowDiff(true);
-                      }}>
-                        <GitCompare size={15} aria-hidden="true" /> 比较上一版本
-                      </button>
-                    )}
-                  </section>
-                </>
-              )}
-
-              {sidePanel === "actions" && (
-                <section className="knowledge-management">
-                  <div className="workspace-actions">
-                    <button type="button" className="workspace-btn" disabled={busy} onClick={assessImpact}>
-                      评估对我的影响
-                    </button>
-                    <button type="button" className="workspace-btn" disabled={busy} onClick={() => setTopicsOpen(true)}>
-                      <Tag size={15} aria-hidden="true" /> 专题标签
-                    </button>
-                    <a className="workspace-btn" href={`/api/v1/knowledge/${encodeURIComponent(pageId)}/export`} download>
-                      <Download size={16} aria-hidden="true" /> 导出 Markdown
-                    </a>
-                    {data.entry.visibility === "public_source" && (
-                      <button type="button" className="workspace-btn" onClick={doShareCard}>生成公开分享卡</button>
-                    )}
-                  </div>
-
-                  {data.entry.visibility === "public_source" && sharePreview && (
-                    <div>
-                      <h4>公开分享卡预览</h4>
-                      <MarkdownView content={sharePreview} compact allowRemoteImages={false} />
-                    </div>
-                  )}
-
-                  <div className="workspace-actions knowledge-management-removal">
-                    {data.entry.status !== "retracted" && (
-                      <button type="button" className="workspace-btn" aria-expanded={showRetract} disabled={busy}
-                        onClick={() => setShowRetract((current) => !current)}>
-                        撤回知识页
-                      </button>
-                    )}
-                    <button type="button" className="workspace-btn" style={{ color: "var(--v5-danger)" }} disabled={busy}
-                      onClick={() => {
-                        setDeleteSourceToo(true);
-                        setConfirmDelete(true);
-                      }}>
-                      <Trash2 size={15} aria-hidden="true" /> 删除知识页
-                    </button>
-                  </div>
-
-                  {showRetract && data.entry.status !== "retracted" && (
-                    <form className="workspace-form" onSubmit={doRetract}>
-                      <label>
-                        撤回原因
-                        <input required value={retractReason} onChange={(event) => setRetractReason(event.target.value)}
-                          placeholder="说明撤回或失效依据" />
-                      </label>
-                      <button type="submit" className="workspace-primary" disabled={busy}>确认撤回知识版本</button>
-                    </form>
-                  )}
-                </section>
-              )}
-            </aside>
-          )}
-        </div>
-      )}
-
-      {showDiff && previousRevisionId && (
-        <Modal title="与上一版本比较" close={() => setShowDiff(false)} wide>
-          {!diff && !diffRead?.error && <p role="status">正在读取版本比较…</p>}
-          {diffRead?.error && (
-            <div className="workspace-error" role="alert">
-              {diffRead.error}
-              <button type="button" className="workspace-btn" onClick={() => setDiffRetry((value) => value + 1)}>
-                重新读取
-              </button>
-            </div>
-          )}
-          {diff && (
-            <>
-              <p className="knowledge-muted">{diff.base_release_id?.slice(0, 8)} → {diff.current_release_id.slice(0, 8)}</p>
-              {changedConditions && (
-                <section className="knowledge-diff-section">
-                  <h3>适用条件</h3>
-                  <div className="knowledge-diff-columns">
-                    <div><h4>上一版本</h4><p>{diff.conditions_before || "未记录"}</p></div>
-                    <div><h4>当前版本</h4><p>{diff.conditions_after || "未记录"}</p></div>
-                  </div>
-                </section>
-              )}
-              {changedSections.map((section) => (
-                <section className="knowledge-diff-section" key={section.section}>
-                  <h3>{section.label}</h3>
-                  <div className="knowledge-diff-columns">
-                    <div>
-                      <h4>上一版本</h4>
-                      <MarkdownView content={section.before || "未记录"} allowRemoteImages={false} />
-                    </div>
-                    <div>
-                      <h4>当前版本</h4>
-                      <MarkdownView content={section.after || "未记录"} allowRemoteImages={false} />
-                    </div>
-                  </div>
-                </section>
-              ))}
-              {!changedConditions && !changedSections.length && <p>适用条件与结构化章节没有变化。</p>}
-            </>
-          )}
-        </Modal>
-      )}
-
-      {topicsOpen && data && (
-        <TopicTagsModal
-          title={data.entry.title}
-          targetType="knowledge_page"
-          targetId={data.entry.id}
-          currentTopics={data.entry.topics?.length ? data.entry.topics : [data.entry.primary_topic]}
-          domains={domains}
-          onClose={() => setTopicsOpen(false)}
-          onSaved={() => {
-            setTopicsOpen(false);
-            onChanged();
-            load();
-          }}
-        />
-      )}
-
-      {confirmDelete && data && (
-        <Modal
-          title="确认删除知识页"
-          close={() => !busy && setConfirmDelete(false)}
-        >
-          <div className="workspace-form">
-            <p style={{ margin: 0, lineHeight: 1.6 }}>
-              确定删除知识页 <strong>{data.entry.title}</strong>？将清理关联结论与历史修订；已进入工坊的成果保留不受影响。
-            </p>
-            {data.entry.source_item_id && (
-              <label className="v5-synth-option" style={{ padding: "6px 0" }}>
-                <input
-                  type="checkbox"
-                  checked={deleteSourceToo}
-                  onChange={(e) => setDeleteSourceToo(e.target.checked)}
-                />
-                <span>同时永久删除底层的原始资料文件</span>
-              </label>
-            )}
-            <div className="workspace-actions" style={{ marginBottom: 0 }}>
-              <button
-                type="button"
-                className="workspace-primary"
-                style={{ background: "var(--v5-danger)" }}
-                disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  setError("");
-                  try {
-                    await api(
-                      `/knowledge/${encodeURIComponent(pageId)}?delete_source=${deleteSourceToo ? "1" : "0"}`,
-                      { method: "DELETE" },
-                    );
-                    setConfirmDelete(false);
-                    onChanged();
-                    onDeleted?.();
-                  } catch (e) {
-                    setError(message(e));
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              >
-                {busy ? "删除中…" : "确认删除"}
-              </button>
-              <button
-                type="button"
-                className="workspace-btn"
-                disabled={busy}
-                onClick={() => setConfirmDelete(false)}
-              >
-                取消
-              </button>
-            </div>
-          </div>
-        </Modal>
-      )}
-    </WorkspaceDetail>
   );
 }

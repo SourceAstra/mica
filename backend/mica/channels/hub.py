@@ -231,16 +231,27 @@ class ChannelHub:
             **{k: v for k, v in extra.items() if k not in ("running", "connected", "configured", "last_error")},
         }
 
+    @staticmethod
+    def is_channel_ready(detail: dict[str, Any]) -> bool:
+        cfg = detail.get("config") or {}
+        st = detail.get("status") or {}
+        return bool(cfg.get("enabled") and (cfg.get("allowed_peers") or st.get("running")))
+
     def get_channel_detail(self, channel_id: str) -> dict[str, Any]:
         plugin = self._require_plugin(channel_id)
-        return {
+        detail = {
             "manifest": plugin.manifest.to_dict(),
             "config": self.store.get_public_config(plugin.manifest),
             "status": self.channel_status(channel_id),
         }
+        detail["ready"] = self.is_channel_ready(detail)
+        return detail
 
     def list_channels(self) -> list[dict[str, Any]]:
         return [self.get_channel_detail(cid) for cid in self._plugins]
+
+    def ready_channel_ids(self) -> list[str]:
+        return [c["manifest"]["id"] for c in self.list_channels() if self.is_channel_ready(c)]
 
     def update_channel(self, channel_id: str, body: dict[str, Any]) -> dict[str, Any]:
         plugin = self._require_plugin(channel_id)
@@ -277,6 +288,23 @@ class ChannelHub:
     def push_today(self, channel_id: str, peer_id: str | None = None) -> dict[str, Any]:
         plugin = self._require_plugin(channel_id)
         return self.engine.push_today(plugin, peer_id)
+
+    def push_markdown(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        peer_id: str | None = None,
+        kind: str = "topic_brief",
+        ref_id: str = "",
+        title: str = "",
+        subtitle: str = "",
+        tag: str = "",
+    ) -> dict[str, Any]:
+        plugin = self._require_plugin(channel_id)
+        return self.engine.push_markdown(
+            plugin, text, peer_id=peer_id, kind=kind, ref_id=ref_id, title=title, subtitle=subtitle, tag=tag
+        )
 
     def start_qr_login(self, channel_id: str) -> dict[str, Any]:
         plugin = self._require_plugin(channel_id)

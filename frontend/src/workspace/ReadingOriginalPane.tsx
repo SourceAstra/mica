@@ -9,7 +9,7 @@ import type { ReadingWorkspaceResponse } from "./TechnicalReading";
 export type OriginalView = "original" | "text";
 type OriginalAction = "auto" | "pdf" | "browser" | "browser_save" | "recapture";
 
-// 卡片「先取回原文」与原文面板的自动取文是同一请求；失败时由调用方提示改用浏览器取回
+// 卡片「收入智库」自动取文与原文面板的自动取文是同一请求；失败时由调用方提示改用浏览器取回
 export const prepareCandidateOriginal = (candidateId: string) =>
   api<ReadingWorkspaceResponse>(`/reader/candidate/${encodeURIComponent(candidateId)}/prepare`, {
     method: "POST",

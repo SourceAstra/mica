@@ -420,3 +420,31 @@ def test_saved_external_report_can_be_deleted_over_http(tmp_path: Path) -> None:
     assert client.put(path, json={"revision": revision, "markdown": "再导入"}).status_code == 409, "已保存后仍不得覆盖导入"
     assert client.request("DELETE", path, json={"revision": revision}).status_code == 200
     assert env.reading_sources.external_report("candidate", cid)["external_report"] is None
+
+
+def test_prepare_knowledge_page_upgrades_excerpt_and_preserves_audit_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """基于摘要快照发布的知识页点「取回正文」或重新抓取后，阅读工作台展示升级全文并保持审计锚点不可变。"""
+    env = _make_env(tmp_path)
+    src = env.sources.add(title="Public feed", domain="AI算力", url="https://example.org/rss", adapter="rss")
+    cluster_id, cid = _seed_cluster(env, source_id=src["id"], title=_TITLE, url=_URL, excerpt=_EXCERPT, domain="AI算力")
+    monkeypatch.setattr(web_capture, "capture", lambda url, **_kw: (_ for _ in ()).throw(WorkspaceError("offline", 422)))
+    kept = env.briefing.keep_signal(cluster_id, request_id="keep-kp-upgrade", require_original=False)
+    page_id = kept["knowledge_page"]["id"]
+    pinned_rev = env.knowledge.get(page_id)["entry"]["source_revision_id"]
+
+    rs = env.reading_sources
+    assert rs.item_source("knowledge_page", page_id).coverage == "excerpt"
+    monkeypatch.setattr(web_capture, "capture_visible", _page)
+    upgraded = rs.prepare("knowledge_page", page_id, strict=True, visible=True)
+    assert upgraded.coverage == "full_text"
+    assert rs.item_source("knowledge_page", page_id).coverage == "full_text"
+    assert rs.html_original("knowledge_page", page_id)[1]
+    assert env.knowledge.get(page_id)["entry"]["source_revision_id"] == pinned_rev
+
+    newer = web_capture.Page(_FULL + "\n\nVisible refresh.", "<html><body>v2</body></html>")
+    monkeypatch.setattr(web_capture, "capture", lambda url, **_kw: newer)
+    refreshed = rs.prepare("knowledge_page", page_id, strict=True, refresh=True)
+    assert refreshed.id != upgraded.id
+    assert rs.item_source("knowledge_page", page_id).id == refreshed.id

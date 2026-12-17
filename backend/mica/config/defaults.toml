@@ -89,3 +89,9 @@ max_writing_tokens = 40000                # 创作台单次写作总输入预算
 
 [browser]
 headless_idle_seconds = 900               # 无头浏览器闲置退出时长
+
+[chat]                                    # 智库检索与对话召回
+retrieval_limit = 50                      # 对话默认召回文档篇数上限（原硬编码 7）
+max_retrieval_limit = 200                 # 单次对话允许请求的最大召回篇数
+context_chars = 80000                     # 召回证据拼装总字符预算（原硬编码 14000）
+excerpt_chars = 1800                      # 单篇召回证据的最大摘录字符数

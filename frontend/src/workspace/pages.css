@@ -946,8 +946,7 @@ html:has(.workspace-fullscreen:not([hidden] *) :is(.v5-colwb-readerbody.pdf-full
   padding: 8px 14px;
 }
 
-.workspace-reading-panel.workspace-fullscreen > :is(.workspace-material-pdf, .workspace-html-frame),
-.knowledge-reading-layout.workspace-fullscreen .workspace-html-frame {
+.workspace-reading-panel.workspace-fullscreen > :is(.workspace-material-pdf, .workspace-html-frame) {
   flex: 1;
   height: auto;
   min-height: 0;
