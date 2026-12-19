@@ -20,7 +20,7 @@ NATIVE=false
 
 usage() {
     cat <<'EOF'
-用法: ./build.sh [all|linux|win32] [--skip-frontend] [--offline] [--native]
+用法: ./build.sh [all|linux|win32|macos] [--skip-frontend] [--offline] [--native]
 
 参数说明:
   all              生成 linux / win32 两个平台的安装程序（默认）
@@ -28,20 +28,21 @@ usage() {
                    内嵌 Python 运行时免装免网；数据目录 ~/.local/share/mica/.data 卸载保留)
   win32            仅生成 Windows 安装程序 (Setup.exe，NSIS/LZMA；内嵌 Python 运行时免装免网，
                    需本机 makensis，无则自动跳过安装器；随附发行资产形态的 Setup.zip + sha256)
+  macos            仅生成 macOS 安装镜像 (.dmg；PyInstaller 免 Python 应用，内含菜单栏启动器，
+                   数据目录 ~/Library/Application Support/Mica/.data 卸载保留；只能在 macOS 上、
+                   于装好项目依赖与 PyInstaller 的 Python 3.12+ 环境里构建)
   --skip-frontend  跳过前端构建，直接复用现有的 frontend/build
   --offline        仅 win32：不构建内嵌运行时（回退目标机 Python 3.12+ 模式）
   --native         若当前环境已安装 PyInstaller，额外构建当前宿主 OS 原生免 Python 应用
                    （PyInstaller 不支持交叉编译：Windows .exe 必须在 Windows 上
                     用 Git Bash 运行 ./build.sh --native 构建）
   -h, --help       显示本帮助信息
-
-macOS 不再受支持（如需恢复请回退历史版本）。
 EOF
 }
 
 for arg in "$@"; do
     case "$arg" in
-        all|linux|win32) TARGET="$arg" ;;
+        all|linux|win32|macos) TARGET="$arg" ;;
         --skip-frontend) SKIP_FRONTEND=true ;;
         --offline) OFFLINE=true ;;
         --native) NATIVE=true ;;
@@ -134,10 +135,11 @@ ensure_build_pip() {
     fi
 }
 
+# 这段 heredoc 正文里的双引号必须成对：macOS 自带的 bash 3.2 会把它们当成 shell 引号，奇数个会让整个脚本解析失败。
 VERSION="$("$PYTHON_BIN" - "$BACKEND_DIR/mica/__init__.py" <<'PY'
 import pathlib, re, sys
 text = pathlib.Path(sys.argv[1]).read_text("utf-8")
-m = re.search(r"""__version__\s*=\s*["\x27]([^"\x27]+)["\x27]""", text)
+m = re.search(r"""__version__\s*=\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]""", text)
 print(m.group(1) if m else "0.1.2")
 PY
 )"
@@ -1141,6 +1143,20 @@ build_native() {
     printf '  -> 已生成原生目录应用: %s/mica-%s-%s\n' "$native_dir" "$VERSION" "$host_os"
 }
 
+build_macos_dmg() {
+    # 依赖与 PyInstaller 取自当前 Python 环境（同 --native）；打包流程与启动器见 scripts/macos/build_dmg.sh。
+    if [[ "$(detect_host_os)" != "macos" ]]; then
+        printf '[错误] PyInstaller 不支持交叉编译，macOS 安装镜像只能在 macOS 上构建。\n' >&2
+        return 1
+    fi
+    if ! "$PYTHON_BIN" -c 'import PyInstaller, AppKit' >/dev/null 2>&1; then
+        printf '[提示] 当前 Python 环境缺少 PyInstaller 或 pyobjc-framework-Cocoa，已跳过 macOS 打包（pip install pyinstaller pyobjc-framework-Cocoa 后重试）。\n' >&2
+        return 1
+    fi
+    PYTHON_BIN="$PYTHON_BIN" VERSION="$VERSION" FRONTEND_DIST="$FRONTEND_DIST" DIST_DIR="$DIST_DIR" \
+        bash "$MICA_ROOT/scripts/macos/build_dmg.sh"
+}
+
 mkdir -p "$DIST_DIR"
 build_frontend
 
@@ -1151,6 +1167,9 @@ case "$TARGET" in
         ;;
     linux|win32)
         package_platform "$TARGET"
+        ;;
+    macos)
+        build_macos_dmg
         ;;
 esac
 
