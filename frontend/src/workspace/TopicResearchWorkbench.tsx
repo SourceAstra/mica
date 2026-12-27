@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   Archive,
   ArrowUpRight,
@@ -7,7 +7,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Compass,
   EyeOff,
   FileText,
   Inbox,
@@ -25,15 +24,16 @@ import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
 import type { AiOperation } from "./aiOperation";
 import { AiStopButton } from "./AiStopButton";
 import { api, message } from "./api";
-import { BranchCreateModal } from "./BranchCreateModal";
+import { BranchCreatePage } from "./BranchCreateModal";
 import { CreateOutputModal, type CreateOutputPreset, type CreationRefItem } from "./CreateOutputModal";
-import { branchMatchKey, findingDisplay } from "./deepIntel";
+import { findingDisplay } from "./deepIntel";
 import { DigKeywordsModal } from "./DigKeywordsModal";
 import { fetchAppTimeoutMs } from "./modelPool";
 import { TechnicalReadingAction } from "./TechnicalReading";
 import { TopicBriefModal } from "./TopicBriefModal";
 import { TopicSynthesisPanel } from "./TopicSynthesisPanel";
 import { KeepTopicsModal } from "./TopicTagsModal";
+import { RESEARCH_USE_LABELS } from "./types";
 import type {
   DeepIntelFinding,
   DomainBranch,
@@ -73,19 +73,19 @@ const subscribeHunt = (fn: () => void) => {
 };
 const getHuntSnapshot = () => huntSnap;
 
-async function startBackgroundHunt(targetId: string, scope?: "featured", intent: TopicResearchIntent = "auto"): Promise<void> {
+async function startBackgroundHunt(targetId: string, intent: TopicResearchIntent = "auto"): Promise<void> {
   if (huntSnap.op) return;
   const op = newAiOperation();
-  updateHunt({ target: scope === "featured" ? "featured" : targetId, op, notice: "", error: "" });
+  updateHunt({ target: targetId, op, notice: "", error: "" });
   let nextNotice = "";
   let nextError = "";
   try {
-    const timeoutMs = await fetchAppTimeoutMs("research", 30, scope === "featured" ? 3 : 1);
-    const res = await api<{ status?: string; found?: number; total_found?: number; scanned?: number; message?: string }>(
+    const timeoutMs = await fetchAppTimeoutMs("research", 30);
+    const res = await api<{ status?: string; found?: number; message?: string }>(
       "/deep-intel/run",
       {
         method: "POST",
-        body: JSON.stringify(scope === "featured" ? { scope: "featured" } : { target_type: "branch", target_id: targetId, intent }),
+        body: JSON.stringify({ target_type: "branch", target_id: targetId, intent }),
         timeoutMs,
         signal: op.controller.signal,
         operation: op.operation,
@@ -94,8 +94,6 @@ async function startBackgroundHunt(targetId: string, scope?: "featured", intent:
     const intentLabel = INTENT_LABELS[intent];
     if (res.status === "no_channel") {
       nextError = res.message || "未配置可用联网搜索或学术引擎，无法执行定向深挖。";
-    } else if (scope === "featured") {
-      nextNotice = `已完成 ${res.scanned ?? 0} 个重点专题定向深挖，发现 ${res.total_found ?? 0} 条高价值增量证据。`;
     } else if ((res.found ?? 0) > 0) {
       nextNotice = `${intentLabel ? `${intentLabel}完成：` : "定向深挖"}新增 ${res.found} 条高价值增量证据。`;
     } else {
@@ -110,7 +108,7 @@ async function startBackgroundHunt(targetId: string, scope?: "featured", intent:
         target: "",
         op: null,
         seq: huntSnap.seq + 1,
-        targetId: scope !== "featured" && targetId ? targetId : "",
+        targetId: targetId || "",
         notice: nextNotice,
         error: nextError,
       });
@@ -139,7 +137,7 @@ function TopicTimelineView({
     else grouped.push({ day, items: [item] });
   }
   if (!grouped.length) {
-    return <p className="v5-tr-empty">暂无深挖收集记录，可点击左侧「定向深挖」主动追索一手增量。</p>;
+    return <p className="v5-tr-empty">暂无深挖收集记录，可点击「定向深挖」主动追索一手增量。</p>;
   }
   return (
     <div className="v5-tr-synthesis">
@@ -204,7 +202,7 @@ function TopicEvidenceList({
     return <p className="v5-tr-empty">正在加载深挖证据…</p>;
   }
   if (!findings.length) {
-    return <p className="v5-tr-empty">该专题暂无深挖证据，可点击左侧「定向深挖」主动追索一手增量。</p>;
+    return <p className="v5-tr-empty">该专题暂无深挖证据，可点击「定向深挖」主动追索一手增量。</p>;
   }
   return (
     <section className="v5-tr-evidence-list">
@@ -526,13 +524,7 @@ export function TopicResearchWorkbench({
       : activeBranches[0]?.id || "";
   selectedTargetRef.current = effectiveTarget;
   const selectedBranch = branches.find((b) => b.id === effectiveTarget) || null;
-  const existingKeys = useMemo(
-    () => new Set(branches.map((b) => branchMatchKey(b.domain, b.name))),
-    [branches],
-  );
-  const huntingTitle = huntingTarget === "featured"
-    ? "重点专题"
-    : activeBranches.find((b) => b.id === huntingTarget)?.name;
+  const huntingTitle = activeBranches.find((b) => b.id === huntingTarget)?.name;
 
   useEffect(() => {
     void loadTopicDetail(effectiveTarget);
@@ -566,11 +558,11 @@ export function TopicResearchWorkbench({
     onChanged();
   }, [hunt.seq, hunt.consumedSeq, hunt.error, hunt.notice, hunt.targetId, loadBranches, loadTopicDetail, onChanged]);
 
-  const runHunt = (targetId: string, scope?: "featured", intent: TopicResearchIntent = "auto") => {
-    if (scope !== "featured") setSelectedTarget(targetId);
+  const runHunt = (targetId: string, intent: TopicResearchIntent = "auto") => {
+    setSelectedTarget(targetId);
     setError("");
     setNotice("");
-    void startBackgroundHunt(targetId, scope, intent);
+    void startBackgroundHunt(targetId, intent);
   };
 
   const openWritePreset = (topic: ResearchTopicView, refs: CreationRefItem[]) => {
@@ -605,6 +597,10 @@ export function TopicResearchWorkbench({
       const topic = res.topic;
       if (!topic || controller.signal.aborted) return;
       if (topic.id === selectedTargetRef.current) setTopicDetail(topic);
+      if (topic.research_scope?.private || topic.research_scope?.stale) {
+        setError("该专题仅可库内研究，无法发送到创作工坊。");
+        return;
+      }
       const keptRefs: CreationRefItem[] = topic.web_findings
         .filter((f) => f.status === "kept" && f.kept_item_id)
         .map((f) => ({ type: "item", id: f.kept_item_id!, title: f.title }));
@@ -664,6 +660,7 @@ export function TopicResearchWorkbench({
   const isDetailStale = Boolean(selectedBranch) && topicDetail?.id !== selectedBranch?.id;
   const currentFindings = topicDetail && topicDetail.id === effectiveTarget ? topicDetail.web_findings : [];
   const linkedCol = selectedBranch && topicDetail?.id === selectedBranch.id ? topicDetail.linked_column ?? null : null;
+  const researchScope = selectedBranch && topicDetail?.id === selectedBranch.id ? topicDetail.research_scope : null;
 
   const dismissFinding = async (f: DeepIntelFinding) => {
     try {
@@ -702,6 +699,25 @@ export function TopicResearchWorkbench({
     </>
   );
 
+  if (showCreateBranch) {
+    return (
+      <BranchCreatePage
+        domains={domains}
+        existingBranches={branches}
+        onClose={() => setShowCreateBranch(false)}
+        onRefresh={loadBranches}
+        onCreated={(branch, count = 1, profileSyncFailed) => {
+          setShowCreateBranch(false);
+          setBranches((previous) => [...previous.filter((item) => item.id !== branch.id), branch]);
+          setSelectedTarget(branch.id);
+          const created = count > 1 ? `已新建 ${count} 个研究专题` : `已新建研究专题「${branch.domain} / ${branch.name}」`;
+          setNotice(profileSyncFailed ? `${created}。画像同步失败。` : created);
+          onChanged();
+        }}
+      />
+    );
+  }
+
   return (
     <>
       {error && <p className="workspace-error" role="alert">{error}</p>}
@@ -713,22 +729,9 @@ export function TopicResearchWorkbench({
           icon={Layers}
           className="v5-tr-list"
           action={
-            <div className="v5-tr-card-head">
-              <AiStopButton
-                className="v5-btn primary"
-                busy={huntingTarget === "featured"}
-                busyLabel="深挖中…"
-                onStop={() => stopAiOperation(hunt.op)}
-                onClick={() => void runHunt("", "featured")}
-                disabled={Boolean(huntingTarget)}
-                icon={<Radar size={14} aria-hidden="true" />}
-              >
-                重点专题深挖
-              </AiStopButton>
-              <button type="button" className="v5-btn" onClick={() => setShowCreateBranch(true)}>
-                <Plus size={14} aria-hidden="true" /> 新建专题
-              </button>
-            </div>
+            <button type="button" className="v5-btn" onClick={() => setShowCreateBranch(true)}>
+              <Plus size={14} aria-hidden="true" /> 新建专题
+            </button>
           }
         >
           {activeBranches.length > 0 ? (
@@ -808,19 +811,6 @@ export function TopicResearchWorkbench({
                       </small>
                     </div>
                     <div className="v5-tr-card-actions" onClick={(e) => e.stopPropagation()}>
-                      <AiStopButton
-                        className="v5-btn"
-                        busy={huntingTarget === b.id}
-                        busyLabel="深挖中…"
-                        onStop={() => stopAiOperation(hunt.op)}
-                        onClick={() => void runHunt(b.id)}
-                        disabled={Boolean(huntingTarget)}
-                        title="定向深挖：跨公开检索与学术引擎追索一手增量证据"
-                        icon={<Compass size={13} className="v5-tr-ic-info" aria-hidden="true" />}
-                      >
-                        深挖
-                      </AiStopButton>
-                      <span className="v5-tr-card-div" aria-hidden="true" />
                       <button
                         type="button"
                         className="v5-btn"
@@ -943,6 +933,16 @@ export function TopicResearchWorkbench({
                 </div>
               }
             >
+              {researchScope && (
+                <div className="topic-column-candidate">
+                  {researchScope.research_use && <small className="workspace-note">{RESEARCH_USE_LABELS[researchScope.research_use]}</small>}
+                  {researchScope.public_goal && <p className="workspace-note">研究目标 · {researchScope.public_goal}</p>}
+                  <b>{researchScope.angle}</b>
+                  <p className="workspace-note">{researchScope.test}</p>
+                  {researchScope.private && <p className="workspace-note">仅限库内研究</p>}
+                  {researchScope.stale && <p className="workspace-error" role="alert">原件或提炼依据已变化，请核对资料。</p>}
+                </div>
+              )}
               <div className="v5-tr-tabs-row">
                 <Tabs
                   className="v5-segmented"
@@ -955,6 +955,18 @@ export function TopicResearchWorkbench({
                     { id: "synthesis", label: "合流研判" },
                   ]}
                 />
+                <AiStopButton
+                  className="v5-btn primary"
+                  busy={huntingTarget === selectedBranch.id}
+                  busyLabel="深挖中…"
+                  onStop={() => stopAiOperation(hunt.op)}
+                  onClick={() => void runHunt(selectedBranch.id)}
+                  disabled={Boolean(huntingTarget)}
+                  title="定向深挖：跨公开检索与学术引擎追索本专题一手增量证据"
+                  icon={<Radar size={14} aria-hidden="true" />}
+                >
+                  定向深挖
+                </AiStopButton>
               </div>
 
               {rightTab === "timeline" ? (
@@ -964,7 +976,7 @@ export function TopicResearchWorkbench({
                   topicDetail={topicDetail && topicDetail.id === selectedBranch.id ? topicDetail : null}
                   detailBusy={detailBusy}
                   huntingBusy={Boolean(huntingTarget)}
-                  onRunHunt={(intent) => void runHunt(selectedBranch.id, undefined, intent)}
+                  onRunHunt={(intent) => void runHunt(selectedBranch.id, intent)}
                   onSynthesizeSuccess={handleSynthesizeSuccess}
                   openKnowledge={openKnowledge}
                   openItemId={openItemId}
@@ -984,22 +996,6 @@ export function TopicResearchWorkbench({
           )}
         </div>
       </div>
-
-      {showCreateBranch && (
-        <BranchCreateModal
-          domains={domains}
-          allowColumnPick
-          existingKeys={existingKeys}
-          onClose={() => setShowCreateBranch(false)}
-          onCreated={(branch) => {
-            setShowCreateBranch(false);
-            setSelectedTarget(branch.id);
-            setNotice(`已新建研究专题「${branch.domain} / ${branch.name}」`);
-            loadBranches();
-            onChanged();
-          }}
-        />
-      )}
 
       {keywordTarget && (
         <DigKeywordsModal

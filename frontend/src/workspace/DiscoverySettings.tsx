@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { ChevronDown, Moon, Plus, Radio, X } from "lucide-react";
 import { api, message } from "./api";
+import type { Persona } from "./Onboarding";
 import { DiscoveryConnections } from "./DiscoveryConnections";
 import { DiscoveryPacks } from "./DiscoveryPacks";
 import { DiscoverySourceSettings } from "./DiscoverySourceSettings";
@@ -75,6 +76,7 @@ export function DiscoverySettings({
   openPrompts,
   openProfile,
   openTaste,
+  persona,
 }: {
   active: boolean;
   tab: DiscoverySettingsTab;
@@ -86,6 +88,7 @@ export function DiscoverySettings({
   openPrompts: () => void;
   openProfile?: (suggestion?: DiscoveryQuerySuggestion) => void;
   openTaste?: () => void;
+  persona: Persona;
 }) {
   return (
     <>
@@ -94,7 +97,8 @@ export function DiscoverySettings({
       <div id="discovery-settings-panel" role="tabpanel" aria-labelledby={active ? `discovery-settings-${tab}` : undefined} hidden={!active}>
         <DiscoverySchedule active={active && tab === "automation"} settingsVersion={settingsVersion} onChanged={onChanged}
           openPrompts={openPrompts} openProfile={openProfile} openTaste={openTaste} domains={domains} />
-        {active && tab === "sources" && <DiscoverySourceSettings key={sourceId} sourceId={sourceId} domains={domains} onChanged={onChanged} />}
+        {active && tab === "sources" && <DiscoverySourceSettings key={sourceId} sourceId={sourceId} domains={domains} onChanged={onChanged}
+          openProfile={openProfile} persona={persona} />}
         {active && tab === "connections" && <DiscoveryConnections domains={domains} onChanged={onChanged} />}
         {active && tab === "packs" && <DiscoveryPacks domains={domains} onChanged={onChanged} />}
       </div>

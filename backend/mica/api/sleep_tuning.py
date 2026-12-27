@@ -13,7 +13,7 @@ from mica.knowledge.workspace import WorkspaceError
 
 async def get_sleep_tuning(request: Request) -> JSONResponse:
     raw_days = request.query_params.get("window_days")
-    window_days = int(raw_days) if raw_days and raw_days.isdigit() else None
+    window_days = int(raw_days) if raw_days and raw_days.isdecimal() else None
     data = await run_in_threadpool(request.app.state.sleep_tuning.get_plan, window_days=window_days)
     return JSONResponse(data)
 

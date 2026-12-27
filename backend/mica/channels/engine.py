@@ -706,14 +706,25 @@ class ChannelEngine:
         """主动推送的信号卡在没有交互卡片的通道上要有编号才能评价、入库、精读。"""
         if plugin.manifest.capabilities.interactive_cards:
             return None
-        return max((int(e.get("slot") or 0) for e in self._peer_slots(plugin.manifest.id, peer_id)), default=0) + 1
+        def reserve(state: dict[str, Any]) -> dict[str, Any]:
+            slots = list(state.get("slots") or [])
+            slot = max((int(e.get("slot") or 0) for e in slots), default=0) + 1
+            keep = int(runtime_config.get("channels", "peer_slot_keep"))
+            return {"slots": [*slots, {"slot": slot}][-keep:]}
+
+        state = self.store.save_peer_state(plugin.manifest.id, peer_id, reserve)
+        return state["slots"][-1]["slot"]
 
     def register_signal_slot(self, plugin: ChannelPlugin, peer_id: str, view: SignalCardView, slot: int) -> None:
         """把一张已送达的信号卡追加到对端的编号槽位（沿用现有编号，只保留最近若干条）。"""
         cid = plugin.manifest.id
         keep = int(runtime_config.get("channels", "peer_slot_keep"))
-        slots = [*self._peer_slots(cid, peer_id), self._signal_slot_entry(view, slot)]
-        self.store.save_peer_state(cid, peer_id, {"slots": slots[-keep:]})
+        def register(state: dict[str, Any]) -> dict[str, Any]:
+            slots = [entry for entry in state.get("slots", []) if entry.get("slot") != slot]
+            slots.append(self._signal_slot_entry(view, slot))
+            return {"slots": sorted(slots, key=lambda entry: int(entry["slot"]))[-keep:]}
+
+        self.store.save_peer_state(cid, peer_id, register)
 
     def _claim_reading(self, key: tuple[str, str, str]) -> bool:
         with self._reading_lock:
@@ -780,11 +791,11 @@ class ChannelEngine:
             llm_on = self._llm_enabled(cfg)
 
             # 第一步（0-Token、0 网络）：优先直出电脑端已贴回的外部伴读报告
+            cand = self.state.reading_sources.candidate(target_id)
             ext = self.state.reading_sources.external_report("candidate", target_id)
             ext_md = (ext["external_report"] or {}).get("markdown", "").strip()
 
             if ext_md:
-                cand = self.state.reading_sources.candidate(target_id)
                 source = SimpleNamespace(title=cand.title, url=cand.url, visibility="public_source")
                 md = ext_md
             else:
@@ -815,7 +826,9 @@ class ChannelEngine:
                     if not md:
                         plugin.send_text(peer_id, "这篇精读仍在生成中，请稍后重试，或先在 Mica 中打开原文查看。")
                         return
-            cand = self.state.reading_sources.candidate(target_id)
+            if self.state.reading_sources.candidate(target_id).material_revision != cand.material_revision:
+                plugin.send_text(peer_id, "原文已更新，请重新发起精读。")
+                return
             self.state.usage.record_reading_completed(
                 "candidate",
                 target_id,

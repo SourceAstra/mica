@@ -252,11 +252,13 @@ def test_route_token_lifecycle_and_cleanup():
 
 def test_route_cancel_midflight_returns_499():
     gate = threading.Event()
+    started = threading.Event()
 
     async def endpoint(request: Request) -> JSONResponse:
         def work() -> dict[str, Any]:
             try:
-                gate.wait(10)                          # 模拟在途模型调用
+                started.set()
+                assert gate.wait(10)                    # 模拟在途模型调用
                 check_cancelled()                      # 网关「调用返回后作废」检查点
             except Exception:
                 # 业务代码常见的兜底分支：OperationCancelled 继承 BaseException，吞不掉
@@ -267,7 +269,12 @@ def test_route_cancel_midflight_returns_499():
 
     app = Starlette(routes=[Route("/work", endpoint, methods=["POST"])])
     client = TestClient(app)
-    threading.Timer(0.3, lambda: OPERATIONS.cancel("mid")).start()
+    def cancel_inflight():
+        assert started.wait(10)
+        assert OPERATIONS.cancel("mid")
+        gate.set()
+
+    threading.Timer(0, cancel_inflight).start()
     r = client.post("/work", headers={"X-Mica-Operation": "mid"})
     assert r.status_code == 499
     assert r.json()["cancelled"] is True

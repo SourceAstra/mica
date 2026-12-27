@@ -2419,6 +2419,13 @@ def normalize_keywords(raw: Any) -> list[str]:
     return out
 
 
+def _public_branch_clause(db: Any) -> str:
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='topic_research_scope'").fetchone():
+        return "1"
+    return """NOT EXISTS (SELECT 1 FROM topic_research_scope s
+        WHERE s.branch_id=domain_branches.id AND json_extract(s.scope_json,'$.private'))"""
+
+
 def list_active_domain_branches(
     db: Any,
     *,
@@ -2436,6 +2443,7 @@ def list_active_domain_branches(
     params: list[Any] = []
     if "archived_at" in cols:
         clauses.append("archived_at IS NULL")
+    clauses.append(_public_branch_clause(db))
     if domain:
         clauses.append("domain=?")
         params.append(domain)
@@ -2514,7 +2522,7 @@ class DomainBranchStore:
             "subtopic_title": str(row["subtopic_title"] or "") if "subtopic_title" in keys else "",
         }
 
-    def list(self, domain: str = "", *, include_archived: bool = False) -> list[dict[str, Any]]:
+    def list(self, domain: str = "", *, include_archived: bool = False, public_only: bool = False, db: Any = None) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         if not include_archived:
@@ -2522,10 +2530,12 @@ class DomainBranchStore:
         if domain:
             clauses.append("domain=?")
             params.append(domain)
-        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         order = "archived_at IS NOT NULL, created_at, name" if domain else "archived_at IS NOT NULL, domain, created_at, name"
-        with self.workspace.connection() as db:
-            rows = db.execute(f"SELECT * FROM domain_branches{where} ORDER BY {order}", params).fetchall()
+        with (self.workspace.connection() if db is None else nullcontext(db)) as conn:
+            if public_only:
+                clauses.append(_public_branch_clause(conn))
+            where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = conn.execute(f"SELECT * FROM domain_branches{where} ORDER BY {order}", params).fetchall()
         return [self._branch(r) for r in rows]
 
     def get(self, branch_id: str) -> dict[str, Any] | None:
@@ -2542,6 +2552,8 @@ class DomainBranchStore:
         keywords: list[str] | None = None,
         column_name: str = "",
         subtopic_title: str = "",
+        db: Any = None,
+        reject_existing: bool = False,
     ) -> dict[str, Any]:
         domain, name = domain.strip(), name.strip()
         if not domain or not name or max(len(domain), len(name)) > 200:
@@ -2551,12 +2563,14 @@ class DomainBranchStore:
         sub_title = (subtopic_title or "").strip()[:200] if col_name else ""
         branch_id = _id()
         ts = _now()
-        with self.workspace.connection(write=True) as db:
+        with (self.workspace.connection(write=True) if db is None else nullcontext(db)) as db:
             existing = db.execute(
                 "SELECT * FROM domain_branches WHERE domain=? AND name=?",
                 (domain, name),
             ).fetchone()
             if existing:
+                if reject_existing:
+                    raise WorkspaceError("专题已存在，请刷新专题列表后重试", 409)
                 sets: list[str] = []
                 params: list[Any] = []
                 if existing["archived_at"]:
@@ -2581,8 +2595,8 @@ class DomainBranchStore:
             row = db.execute("SELECT * FROM domain_branches WHERE id=?", (branch_id,)).fetchone()
         return self._branch(row)
 
-    def _update(self, branch_id: str, assignment: str, params: tuple[Any, ...], *, allow_archived: bool = False) -> dict[str, Any]:
-        with self.workspace.connection(write=True) as db:
+    def _update(self, branch_id: str, assignment: str, params: tuple[Any, ...], *, allow_archived: bool = False, db: Any = None) -> dict[str, Any]:
+        with (self.workspace.connection(write=True) if db is None else nullcontext(db)) as db:
             row = db.execute("SELECT * FROM domain_branches WHERE id=?", (branch_id,)).fetchone()
             if row is None:
                 raise WorkspaceError("知识分支不存在", 404)
@@ -2601,7 +2615,13 @@ class DomainBranchStore:
     def bind_column(self, branch_id: str, *, column_name: str = "", subtopic_title: str = "") -> dict[str, Any]:
         col = (column_name or "").strip()[:200]
         sub = (subtopic_title or "").strip()[:200] if col else ""
-        return self._update(branch_id, "column_name=?, subtopic_title=?", (col, sub), allow_archived=True)
+        with self.workspace.connection(write=True) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='topic_research_scope'").fetchone():
+                db.execute("""UPDATE topic_research_scope
+                    SET scope_json=json_set(scope_json,'$.retired',json('true'))
+                    WHERE branch_id=? AND EXISTS (
+                        SELECT 1 FROM domain_branches b WHERE b.id=branch_id AND b.column_name<>?)""", (branch_id, col))
+            return self._update(branch_id, "column_name=?, subtopic_title=?", (col, sub), allow_archived=True, db=db)
 
     def attach_baseline(self, domain: str, name: str, page_id: str) -> dict[str, Any]:
         return self._update(self.create(domain=domain, name=name)["id"], "baseline_page_id=?", (page_id,))

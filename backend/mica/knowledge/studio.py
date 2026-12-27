@@ -20,7 +20,7 @@ from mica.knowledge.gate import VerificationGate
 from mica.knowledge.settings import DEFAULT_DOMAIN_POLICY, DEFAULT_DOMAIN_PROMPTS
 from mica.knowledge.source_recommendations import parse_model_object
 from mica.knowledge.wechat_mp import WeChatRequestRejected
-from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
+from mica.knowledge.workspace import guard_figures, object_writer, WorkspaceError, WorkspaceStore, _id, _json, _now
 from mica.platform_compat import file_lock
 from mica.skills.spec import validate_skill_name
 
@@ -479,23 +479,6 @@ class StudioStore:
                 (_json(existing), output_id),
             )
 
-    @staticmethod
-    def _extract_local_figures(output_id: str, body: str) -> list[tuple[str, str]]:
-        from urllib.parse import unquote
-
-        refs: list[tuple[str, str]] = []
-        seen: set[str] = set()
-        for m in re.finditer(r"!\[[^\]]*\]\((/api/v1/outputs/([^/]+)/figures/([^)\s]+))\)", body):
-            raw_url, ref_oid, raw_name = m.group(1), m.group(2), m.group(3)
-            if ref_oid != output_id:
-                continue
-            fig_name = unquote(raw_name.split("?", 1)[0])
-            if fig_name in seen:
-                continue
-            seen.add(fig_name)
-            refs.append((raw_url, fig_name))
-        return refs
-
     def _inspect(
         self, snapshot: dict[str, Any], *, output_id: str = ""
     ) -> tuple[str, list[dict[str, str]], dict[str, Any] | None]:
@@ -513,9 +496,12 @@ class StudioStore:
         ):
             block("正文存在明确的待补充、配图占位或未知标记，请完成后重新审计")
         if output_id:
-            for raw_url, fig_name in self._extract_local_figures(output_id, body):
+            for ref_output, group, fig_name in self.workspace.figure_references(body):
                 try:
-                    self.workspace.get_figure_path(output_id, fig_name)
+                    if group:
+                        self.workspace.get_shared_figure_path(group, fig_name)
+                    elif ref_output == output_id:
+                        self.workspace.get_figure_path(output_id, fig_name)
                 except WorkspaceError:
                     block(f"正文引用的本地插图缺失：{fig_name}")
 
@@ -602,6 +588,7 @@ class StudioStore:
             ).fetchone()
         return json.loads(self.workspace.read_object(row[0])) if row else None
 
+    @object_writer
     def _store_audit(self, output_id: str, revision_id: str, baseline: str, audit: dict[str, Any]) -> None:
         digest = self.workspace.write_object(_json(audit).encode())
         with self.workspace.connection(write=True) as db:
@@ -883,6 +870,8 @@ class StudioStore:
         self._store_audit(output_id, revision_id, baseline, audit)
         return audit
 
+    @guard_figures
+    @object_writer
     def finalize(
         self,
         output_id: str,
@@ -926,7 +915,7 @@ class StudioStore:
                 "status": "pass",
                 "mode": "manual_skip",
                 "note": "人工撰稿/定稿流程直接定稿（无需强制 AI 审计）",
-                "revision_sha256": snapshot["revision"]["body_hash"],
+                "revision_sha256": hashlib.sha256(_json(snapshot["revision"]).encode()).hexdigest(),
                 "evidence_baseline": evidence,
                 "created_at": _now(),
             }
@@ -1106,8 +1095,9 @@ class StudioStore:
                 (output_id,),
             ).fetchall()
         return [
-            dict(json.loads(row["metadata"]), body_sha256=row["body_hash"])
+            dict(meta, created_at=meta["updated_at"], body_sha256=row["body_hash"])
             for row in rows
+            for meta in [json.loads(row["metadata"])]
         ]
 
     def get_revision(self, output_id: str, revision_id: str) -> dict[str, Any]:
@@ -1352,14 +1342,14 @@ class StudioStore:
         if max_items == 0:
             with self.workspace.connection(write=True) as db:
                 db.execute(
-                    "INSERT INTO studio_idea_batches VALUES (?,?,?,?,?,?,NULL,?)",
+                    "INSERT INTO studio_idea_batches VALUES (?,?,?,?,?,?,NULL,?) ON CONFLICT(idempotency_key) DO NOTHING",
                     (batch_id, day, trigger, idem, "skipped", "每日推荐上限已设为 0", _now()),
                 )
             return self.get_today_ideas(day)
         if not pages and not high_signals:
             with self.workspace.connection(write=True) as db:
                 db.execute(
-                    "INSERT INTO studio_idea_batches VALUES (?,?,?,?,?,?,NULL,?)",
+                    "INSERT INTO studio_idea_batches VALUES (?,?,?,?,?,?,NULL,?) ON CONFLICT(idempotency_key) DO NOTHING",
                     (batch_id, day, trigger, idem, "succeeded", "当前暂无已发布知识或高价值信号作为选题依据（不凑数）", _now()),
                 )
             return self.get_today_ideas(day)
@@ -1369,10 +1359,12 @@ class StudioStore:
         excluded = {t.lower() for t in creator["daily_ideas"]["excluded_topics"]}
 
         with self.workspace.connection(write=True) as db:
-            db.execute(
-                "INSERT INTO studio_idea_batches VALUES (?,?,?,?,?,?,?,?)",
+            inserted = db.execute(
+                "INSERT INTO studio_idea_batches VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(idempotency_key) DO NOTHING",
                 (batch_id, day, trigger, idem, "succeeded", "基于高价值信号与已发布知识生成", baseline_release, ts),
-            )
+            ).rowcount
+            if not inserted:
+                return self.get_today_ideas(day)
             rank = 0
             # V5：优先基于真实高分信号簇生成选题（不再纯靠硬编码假分数）
             for sig in high_signals:
@@ -1986,14 +1978,14 @@ class StudioStore:
         # 多材料引用保存在定稿对应的修订上，不依赖当前草稿或知识页的最新绑定。
         return db.execute(
             """SELECT s.output_id, s.id AS release_id,
-                      json_extract(r.metadata, '$.source_id') IS ?1 AS is_key
+                      json_extract(r.metadata, '$.source_id') IS :item AS is_key
                FROM studio_releases s JOIN output_revisions r ON r.revision_id=s.revision_id
-               WHERE json_extract(r.metadata, '$.source_id')=?1 OR EXISTS (
+               WHERE json_extract(r.metadata, '$.source_id')=:item OR EXISTS (
                    SELECT 1 FROM json_each(r.metadata, '$.references') ref
-                   WHERE json_extract(ref.value, '$.source_item_id')=?1
-                      OR (json_extract(ref.value, '$.type')='item' AND json_extract(ref.value, '$.id')=?1)
+                   WHERE json_extract(ref.value, '$.source_item_id')=:item
+                      OR (json_extract(ref.value, '$.type')='item' AND json_extract(ref.value, '$.id')=:item)
                )""",
-            (item_id,),
+            {"item": item_id},
         ).fetchall()
 
     def detect_impact_from_delta(self, entry: dict[str, Any]) -> None:

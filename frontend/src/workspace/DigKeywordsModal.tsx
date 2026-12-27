@@ -32,7 +32,7 @@ export function DigKeywordsModal({ branch, onClose, onSaved }: {
             <span key={term} className="v5-chip" title="来自专题名，随专题名自动更新">{term}</span>
           ))}
         </div>
-        <TermsInput label="补充关键字" value={extras} onChange={setExtras} />
+        <TermsInput label="补充关键字（最多 4 个）" value={extras} onChange={setExtras} />
         <p className="workspace-note">补充的关键字各成一条检索，排在专题名检索之后；每多一个，每次深挖多一次联网搜索。</p>
         {error && <p className="workspace-error" role="alert">{error}</p>}
         <div className="workspace-actions">

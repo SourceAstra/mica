@@ -111,6 +111,14 @@ _ARTICLE_VOTE_ALIASES = {"medium_value": "useful", "no_value": "irrelevant"}
 STORED_ARTICLE_VERDICTS = (*ARTICLE_VERDICTS, *_ARTICLE_VOTE_ALIASES)
 _ARTICLE_VOTE_SQL = ",".join("?" for _ in STORED_ARTICLE_VERDICTS)
 _KNOWN_VOTE_SQL = "(verdict='known' OR (verdict='medium_value' AND trim(reason)='已知'))"
+# 撤销前的留存不得重新成为正评；「已知」独立，引用和核验仍是独立使用事实。
+_AFTER_WITHDRAWAL = f"""NOT EXISTS (
+    SELECT 1 FROM feedback_records v WHERE v.article_key={{key}} AND v.actor='user'
+    AND v.revoked_at>=keep.at AND NOT {_KNOWN_VOTE_SQL})"""
+_LIVE_ADOPTION = _AFTER_WITHDRAWAL.format(key="keep.article_key")
+_LIVE_KEEP_EVENT = "(keep.action<>'kept_to_vault' OR " + _AFTER_WITHDRAWAL.format(
+    key="CASE WHEN json_valid(keep.meta_json) THEN json_extract(keep.meta_json,'$.article_key') END"
+) + ")"
 _FEEDBACK_EVAL_SPECS: dict[str, tuple[str, str]] = {
     "high_value": ("high_value", ""),
     "useful": ("medium_value", ""),
@@ -381,8 +389,8 @@ class UsageStore:
                 ).fetchone()
             else:
                 existing = db.execute(
-                    """SELECT * FROM usage_events
-                       WHERE target_id=? AND action=? AND at>=?
+                    f"""SELECT * FROM usage_events AS keep
+                       WHERE target_id=? AND action=? AND at>=? AND {_LIVE_KEEP_EVENT}
                        LIMIT 1""",
                     (target_id, action, window_start),
                 ).fetchone()
@@ -606,7 +614,8 @@ class UsageStore:
             ).fetchone() is None:
                 return None
             existing = db.execute(
-                """SELECT * FROM feedback_records WHERE article_key=? AND actor=? AND revoked_at IS NULL
+                f"""SELECT * FROM feedback_records AS keep WHERE article_key=? AND actor=? AND revoked_at IS NULL
+                   AND {_LIVE_ADOPTION}
                    AND json_extract(evidence_json,'$.material_revision')=?
                    AND json_extract(evidence_json,'$.candidate_id')=? ORDER BY at DESC,id DESC LIMIT 1""",
                 (key, actor, revision, candidate_id),
@@ -1154,7 +1163,8 @@ class UsageStore:
         signals = {key: item for key, item in explicit.items()
                    if item["visibility"] == "public_source" and since <= item["updated_at"] <= cutoff}
         for row in db.execute(
-            """SELECT * FROM feedback_records WHERE actor='behavior:reading_kept' AND visibility='public_source'
+            f"""SELECT * FROM feedback_records AS keep WHERE actor='behavior:reading_kept' AND visibility='public_source'
+               AND {_LIVE_ADOPTION}
                AND revoked_at IS NULL AND at BETWEEN ? AND ? ORDER BY at DESC,id DESC""", (since, cutoff),
         ):
             key = row["article_key"]
@@ -1162,7 +1172,8 @@ class UsageStore:
                 signals.setdefault(key, {"article_key": key, "verdict": "high_value", "adopted": True,
                                          "feedback_id": row["id"], "evidence": _json_dict(row["evidence_json"])})
         for row in db.execute(
-            """SELECT context_ref,meta_json FROM usage_events WHERE visibility='public_source'
+            f"""SELECT context_ref,meta_json FROM usage_events AS keep WHERE visibility='public_source'
+               AND {_LIVE_KEEP_EVENT}
                AND action IN ('kept_to_vault','cited_in_output','verify_l3') AND at BETWEEN ? AND ?
                ORDER BY at DESC,id DESC""", (since, cutoff),
         ):
@@ -1213,9 +1224,9 @@ class UsageStore:
         if not ids:
             return set()
         rows = db.execute(
-            """SELECT * FROM feedback_records WHERE id IN (SELECT value FROM json_each(?))
+            f"""SELECT * FROM feedback_records AS keep WHERE id IN (SELECT value FROM json_each(?))
                AND visibility='public_source' AND revoked_at IS NULL AND evidence_json IS NOT NULL
-               AND actor IN ('user','behavior:reading_kept')""", (json.dumps(sorted(ids)),),
+               AND (actor='user' OR (actor='behavior:reading_kept' AND {_LIVE_ADOPTION}))""", (json.dumps(sorted(ids)),),
         ).fetchall()
         evaluations = cls.fetch_evaluation_map(db, [row["article_key"] for row in rows], include_known=False)
         valid = set()
@@ -1964,7 +1975,8 @@ class UsageStore:
             events: list[dict[str, Any]] = []
             for r in db.execute(
                 f"""SELECT id, target_type, target_id, release_id, action, weight, actor, context_ref, at, visibility, meta_json
-                    FROM usage_events WHERE at BETWEEN ? AND ? {vis_sql_events} ORDER BY at DESC,id DESC""",
+                    FROM usage_events AS keep WHERE at BETWEEN ? AND ? {vis_sql_events}
+                    AND {_LIVE_KEEP_EVENT} ORDER BY at DESC,id DESC""",
                 (since, cutoff),
             ).fetchall():
                 item = dict(r)

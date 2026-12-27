@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import {
+  ArrowRight,
   Bookmark,
   ChevronDown,
   GitCompare,
@@ -162,6 +163,7 @@ export function LibraryView({
 
   useEffect(() => {
     if (tab !== "notes") return;
+    setKError("");
     const controller = new AbortController();
     api<{ notes: UserNote[] }>(
       `/notes?topic=${encodeURIComponent(domain)}`,
@@ -170,7 +172,7 @@ export function LibraryView({
       .then((d) => {
         if (!controller.signal.aborted) setNotes(d.notes);
       })
-      .catch(() => null);
+      .catch((e) => { if (!controller.signal.aborted) setKError(message(e)); });
     return () => controller.abort();
   }, [tab, domain, refreshKey]);
 
@@ -231,7 +233,7 @@ export function LibraryView({
       setNoteBody("");
       setNoteDomain("");
       setNoteFormOpen(false);
-      const d = await api<{ notes: UserNote[] }>("/notes");
+      const d = await api<{ notes: UserNote[] }>(`/notes?topic=${encodeURIComponent(domain)}`);
       setNotes(d.notes);
     } catch (err) {
       setKError(message(err));
@@ -263,13 +265,9 @@ export function LibraryView({
 
   return (
     <div className="workspace-library">
+      {kError && <div className="workspace-error" role="alert">{kError}</div>}
       {inColumnWorkbench ? (
         <>
-          {kError && (
-            <div className="workspace-error" role="alert">
-              {kError}
-            </div>
-          )}
           <ColumnWorkbench
             domain={domain}
             allDomains={domains}
@@ -375,21 +373,19 @@ export function LibraryView({
       )}
 
       {tab === "columns" && !domain && (
-        <div className="workspace-stack" style={{ gap: 14 }}>
-          <div className="v5-library-subbar" style={{ marginBottom: 0 }}>
-            <Tabs
-              className="v5-segmented"
-              label="专栏筛选"
-              active={columnFilter}
-              onChange={setColumnFilter}
-              items={[
-                { id: "all", label: "全部专栏", count: coreClusters.length },
-                { id: "active", label: "近期活跃", count: activeCount },
-                { id: "anchored", label: "已有精选", count: anchoredCount },
-                { id: "archive", label: "历史归档", count: archiveClusters.length },
-              ]}
-            />
-          </div>
+        <div className="workspace-stack v5-library-columns">
+          <Tabs
+            className="v5-segmented v5-column-filters"
+            label="专栏筛选"
+            active={columnFilter}
+            onChange={setColumnFilter}
+            items={[
+              { id: "all", label: "全部专栏", count: coreClusters.length },
+              { id: "active", label: "近期活跃", count: activeCount },
+              { id: "anchored", label: "已有精选", count: anchoredCount },
+              { id: "archive", label: "历史归档", count: archiveClusters.length },
+            ]}
+          />
 
           {clustersBusy && !clusters.length && (
             <p className="workspace-note" role="status">正在聚簇专题专栏与聚合选题…</p>
@@ -399,59 +395,42 @@ export function LibraryView({
             <div className="v5-column-grid">
               {visibleClusters.map((cl) => {
                 const subs = cl.subtopics || [];
-                const leadSub = subs[0];
-                const isRecent = (cl.recent_count ?? 0) > 0;
-                const hasAnchored = (cl.anchored_count ?? 0) > 0;
-                const statusBadge = cl.is_archive
-                  ? { label: "历史归档", tone: "neutral" }
-                  : isRecent
-                    ? { label: `近7天 +${cl.recent_count}`, tone: "neutral" }
-                    : hasAnchored
-                      ? { label: `精选 ${cl.anchored_count}`, tone: "info" }
-                      : { label: "专业专栏", tone: "neutral" };
-                const focusLine =
-                  leadSub?.title ||
-                  (cl.top_concepts.length
-                    ? `核心聚焦：${cl.top_concepts.slice(0, 4).join(" · ")}`
-                    : "点击进入专栏查看全部沉淀资料与聚合选题");
+                const leadTitle = subs[0]?.title;
+                const concepts = cl.top_concepts.slice(0, leadTitle ? 3 : 4).join(" · ");
+                const focusLine = leadTitle ? `${leadTitle}${concepts ? `（${concepts}）` : ""}` : concepts;
+                const recentCount = cl.recent_count ?? 0;
+                const activity = cl.is_archive ? "历史归档" : recentCount > 0 ? `近 7 天更新 ${recentCount} 篇` : "";
                 return (
-                  <article
-                    key={cl.topic}
-                    className="workspace-card v5-column-card"
-                    onClick={() => selectColumn(cl.topic)}
-                  >
-                    <div className="v5-column-card-top">
-                      <span className={`v5-badge ${statusBadge.tone}`}>{statusBadge.label}</span>
-                      <span className="v5-column-card-count v5-tabular">{cl.count} 篇</span>
-                    </div>
-
-                    <h3 className="v5-column-card-title">{cl.topic}</h3>
-
-                    <p className="v5-column-desc">
-                      {focusLine}
-                      {cl.top_concepts.length > 0 && leadSub ? `（${cl.top_concepts.slice(0, 3).join(" / ")}）` : ""}
-                    </p>
-
-                    <div className="v5-column-stats v5-tabular">
-                      <span>资料 {cl.count}</span>
-                      <span>·</span>
-                      <span>精选 {cl.anchored_count ?? 0}</span>
-                      <span>·</span>
-                      <span>衍生专题 {subs.length}</span>
-                    </div>
-
-                    <div className="v5-column-foot" onClick={(e) => e.stopPropagation()}>
+                  <article key={cl.topic} className="workspace-card v5-column-card">
+                    <h2 className="v5-column-card-title">
                       <button
                         type="button"
-                        className="v5-btn"
+                        className="v5-column-open"
+                        aria-label={`进入专栏 ${cl.topic}`}
                         onClick={() => selectColumn(cl.topic)}
                       >
-                        进入专栏
+                        <span>{cl.topic}</span>
+                        <ArrowRight size={18} aria-hidden="true" />
                       </button>
+                    </h2>
+
+                    {focusLine && <p className="v5-column-desc">{focusLine}</p>}
+                    {activity && (
+                      <p className={`v5-column-activity v5-tabular${cl.is_archive ? " is-archived" : ""}`}>
+                        {activity}
+                      </p>
+                    )}
+
+                    <div className="v5-column-foot">
+                      <div className="v5-column-stats v5-tabular">
+                        <span>资料 <strong>{cl.count}</strong></span>
+                        <span>精选 <strong>{cl.anchored_count ?? 0}</strong></span>
+                        <span>衍生专题 <strong>{subs.length}</strong></span>
+                      </div>
                       <button
                         type="button"
-                        className="v5-btn"
-                        title="重命名专题"
+                        className="v5-btn v5-column-rename"
+                        aria-label={`重命名 ${cl.topic}`}
                         disabled={renameBusy}
                         onClick={() => {
                           setRenameDraft(cl.topic);
@@ -694,8 +673,11 @@ export function LibraryView({
                           <button
                             className="workspace-btn"
                             onClick={async () => {
-                              await api(`/notes/${n.id}`, { method: "DELETE" });
-                              setNotes((prev) => prev.filter((x) => x.id !== n.id));
+                              if (!window.confirm(`永久删除笔记「${n.title}」？`)) return;
+                              try {
+                                await api(`/notes/${n.id}`, { method: "DELETE" });
+                                setNotes((prev) => prev.filter((x) => x.id !== n.id));
+                              } catch (e) { setKError(message(e)); }
                             }}
                           >
                             <Trash2 size={14} /> 删除

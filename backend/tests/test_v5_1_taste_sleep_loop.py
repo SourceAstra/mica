@@ -43,7 +43,7 @@ from mica.knowledge.reading_reports import ReadingReports
 from mica.knowledge.reading_sources import ReadingSources
 from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.settings import SettingsStore, input_budget_for
-from mica.knowledge.sleep_review import SleepReview
+from mica.knowledge.sleep_review import SleepReview, _LEASE_TIMEOUT
 from mica.knowledge.sources import DomainBranchStore, SourceStore
 from mica.knowledge.studio import StudioStore
 from mica.knowledge.taste import (
@@ -2278,12 +2278,15 @@ def test_sleep_timeout_restart_recovery_and_version_lock(tmp_path: Path, monkeyp
         return written
 
     after_backoff = datetime.now(timezone.utc) + timedelta(minutes=11)
-    with workspace_clock(lambda: after_backoff):
+    clock_now = {"t": after_backoff}
+    with workspace_clock(lambda: clock_now["t"]):
         with monkeypatch.context() as patch:
             patch.setattr(env.sleep_review, "_checkpoint", interrupt_after_receipt)
             with pytest.raises(SystemExit):
                 env.sleep_review.run(day=today, start=start_ts, cutoff=cutoff, use_model=True)
         assert len(model.calls) == 1
+        # 心跳租约未超时不会被启动回收，重启补跑须等租约超时
+        clock_now["t"] = after_backoff + _LEASE_TIMEOUT + timedelta(minutes=1)
         env.sleep_review.open()
         env.sleep_review.run(day=today, start=start_ts, cutoff=cutoff, use_model=True)
     assert len(model.calls) == 1  # 使用已确认回执，不重发。

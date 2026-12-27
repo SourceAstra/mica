@@ -410,13 +410,12 @@ async def reading_external_report(request: Request) -> JSONResponse:
     )
     if markdown is not None:
         if target_type == "candidate":
-            candidate = await run_in_threadpool(state.reading_sources.candidate, target_id)
             await run_in_threadpool(
                 state.usage.record_reading_completed,
                 "candidate",
                 target_id,
                 visibility="public_source",
-                release_id=str(candidate.material_revision),
+                release_id=str(result["material_revision"]),
                 meta={"external_report": True},
             )
         else:
@@ -501,8 +500,7 @@ async def evaluate_reading(request: Request) -> JSONResponse:
 
     def _rate() -> dict[str, Any]:
         observed_id = _field(body, "reading_claim_id")
-        concepts = (_cached_report_concepts(state, target_type, target_id)
-                    if target_type in ("item", "knowledge_page") or "reading_claim_id" not in body else None)
+        concepts = _cached_report_concepts(state, target_type, target_id) if "reading_claim_id" not in body else None
         with state.workspace.connection(write=True) as db:
             observed = None
             if observed_id:

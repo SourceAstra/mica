@@ -6,6 +6,9 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import contextmanager
+from queue import Empty, SimpleQueue
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -314,23 +317,98 @@ def _extract_env_name(raw: str) -> str:
 from mica.ingest.http_client import build_http_client as _build_http_client
 
 
+class _ModelIO:
+    def __init__(self, timeout: float, url: str):
+        self.client = _build_http_client(timeout, target_url=url, client_type=httpx.AsyncClient)
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self.wait(self.client.aclose(), cancellable=False)
+        finally:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join()
+            self.loop.close()
+
+    def drain(self):
+        async def finish():
+            await asyncio.gather(*(task for task in asyncio.all_tasks()
+                                   if task is not asyncio.current_task()), return_exceptions=True)
+        asyncio.run_coroutine_threadsafe(finish(), self.loop).result()
+
+    def wait(self, operation, *, cancellable=True):
+        future = asyncio.run_coroutine_threadsafe(operation, self.loop)
+        try:
+            while True:
+                if cancellable:
+                    check_cancelled()
+                try:
+                    return future.result(timeout=0.25)
+                except FutureTimeout:
+                    if future.done():
+                        return future.result()
+        except BaseException:
+            future.cancel()
+            self.drain()
+            raise
+
+    @contextmanager
+    def stream(self, endpoint, headers, payload):
+        request = self.client.build_request("POST", endpoint, headers=headers, json=payload)
+        response = self.wait(self.client.send(request, stream=True))
+        try:
+            yield response
+        finally:
+            self.wait(response.aclose(), cancellable=False)
+
+    def lines(self, response):
+        queue = SimpleQueue()
+
+        async def receive():
+            try:
+                async for line in response.aiter_lines():
+                    queue.put((line, None))
+            except BaseException as exc:
+                queue.put((None, exc))
+            finally:
+                queue.put((None, None))
+
+        future = asyncio.run_coroutine_threadsafe(receive(), self.loop)
+        try:
+            while True:
+                check_cancelled()
+                try:
+                    line, error = queue.get(timeout=0.25)
+                except Empty:
+                    continue
+                if error is not None:
+                    raise error
+                if line is None:
+                    return
+                yield line
+        finally:
+            future.cancel()
+            self.drain()
+
+
 def _post_before_deadline(url: str, endpoint: str, headers: dict[str, str],
                           payload: dict[str, Any], deadline: float) -> httpx.Response:
-    async def post() -> httpx.Response:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError
-        async with asyncio.timeout(remaining):
-            async with _build_http_client(remaining, target_url=url, client_type=httpx.AsyncClient) as client:
-                return await client.post(endpoint, headers=headers, json=payload)
-
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(post())
-    except (TimeoutError, httpx.TimeoutException) as exc:
-        raise WorkspaceError("睡梦复盘已达整次请求截止时间", 504) from exc
-    finally:
-        loop.close()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise WorkspaceError("模型调用已达请求截止时间", 504)
+    with _ModelIO(remaining, url) as io:
+        async def post():
+            async with asyncio.timeout(remaining):
+                return await io.client.post(endpoint, headers=headers, json=payload)
+        try:
+            return io.wait(post())
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise WorkspaceError("模型调用已达请求截止时间", 504) from exc
 
 
 def _truncated_reason(data: Any) -> str | None:
@@ -350,11 +428,18 @@ def _truncated_reason(data: Any) -> str | None:
     return None
 
 
+def _truncated_reply_error(reason: str, max_tokens: int) -> WorkspaceError:
+    hint = f"（{reason}，max_tokens={max_tokens}）" if max_tokens > 0 else f"（{reason}）"
+    return WorkspaceError(
+        f"模型输出被截断{hint}，结果未保存", 502,
+        code="model_output_limit",
+    )
+
+
 def _reject_truncated_reply(data: Any, *, max_tokens: int = 0) -> None:
     reason = _truncated_reason(data)
     if reason:
-        hint = f"（{reason}，max_tokens={max_tokens}）" if max_tokens > 0 else f"（{reason}）"
-        raise WorkspaceError(f"模型输出被截断{hint}，结果未保存", 502)
+        raise _truncated_reply_error(reason, max_tokens)
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -775,22 +860,6 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                         continue
                     cfg["max_age_days"] = 90
                     db.execute("UPDATE feed_sources SET config_json=? WHERE id=?", (_json(cfg), row["id"]))
-
-        # v3→v5：老用户升级后自动补搜、睡梦用模型及睡梦输入预算顺延升级
-        row = db.execute("SELECT value FROM workspace_settings WHERE key='discovery'").fetchone()
-        if row:
-            value = json.loads(row[0])
-            sleep = value.get("sleep")
-            if isinstance(sleep, dict):
-                changed = False
-                if sleep.get("auto_search") is False and (not isinstance(cur_ver, int) or cur_ver < 3):
-                    sleep["auto_search"] = True
-                    changed = True
-                if sleep.get("use_model") is not True and (not isinstance(cur_ver, int) or cur_ver < 5):
-                    sleep["use_model"] = True
-                    changed = True
-                if changed:
-                    _update("discovery", value)
 
         if not isinstance(cur_ver, int) or cur_ver < 4:
             pool_row = db.execute("SELECT value FROM workspace_settings WHERE key='model_pool'").fetchone()
@@ -1581,11 +1650,10 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
         data = None
         day = _now()[:10]
         try:
-            if deadline is None:
-                with _build_http_client(float(timeout), target_url=url) as client:
-                    resp = client.post(endpoint, headers=headers, json=payload)
-            else:
-                resp = _post_before_deadline(url, endpoint, headers, payload, deadline)
+            resp = _post_before_deadline(
+                url, endpoint, headers, payload,
+                deadline if deadline is not None else time.monotonic() + timeout,
+            )
             if resp.status_code >= 400:
                 raise ModelProviderError(resp.status_code, resp.text)
             try:
@@ -1650,13 +1718,13 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
         usage_acc: dict[str, Any] = {}
         check_cancelled()
         try:
-            with _build_http_client(float(timeout), target_url=url) as client:
+            with _ModelIO(float(timeout), url) as io:
                 active_payload = stream_payload
                 retried_without_stream_opts = False
                 while True:
-                    with client.stream("POST", endpoint, headers=headers, json=active_payload) as resp:
+                    with io.stream(endpoint, headers, active_payload) as resp:
                         if resp.status_code >= 400:
-                            err_text = resp.read().decode("utf-8", errors="replace")
+                            err_text = io.wait(resp.aread()).decode("utf-8", errors="replace")
                             if (
                                 not retried_without_stream_opts
                                 and resp.status_code == 400
@@ -1670,7 +1738,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                         ctype = (resp.headers.get("content-type") or "").lower()
                         if "application/json" in ctype:
                             try:
-                                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                                data = json.loads(io.wait(resp.aread()).decode("utf-8", errors="replace"))
                             except ValueError as exc:
                                 raise WorkspaceError("模型流式响应不是有效的 JSON", 502) from exc
                             if isinstance(data, dict) and isinstance(data.get("usage"), dict):
@@ -1682,9 +1750,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                                 yield full
                             return
                         truncated_reason: str | None = None
-                        for raw_line in resp.iter_lines():
-                            # 逐块检查停止：一旦取消就关掉上游连接，模型不再继续生成。
-                            check_cancelled()
+                        for raw_line in io.lines(resp):
                             line = raw_line.strip()
                             if not line or line.startswith(":"):
                                 continue
@@ -1740,7 +1806,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                                     if piece:
                                         yield piece
                         if require_complete and truncated_reason:
-                            raise WorkspaceError(f"模型输出被截断（{truncated_reason}，max_tokens={max_tokens}），结果未保存", 502)
+                            raise _truncated_reply_error(truncated_reason, max_tokens)
                         break
         finally:
             self._record_usage_safe(
@@ -2100,6 +2166,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                 timeout = int(app_cfg.get("timeout_seconds") or 0) or chosen["timeout_seconds"]
                 runlog.log("LLM", app or "default", "→", model=chosen["uid"],
                            chars=est_chars, max_out=max_tokens, timeout=f"{timeout}s",
+                           reasoning_effort=chosen["reasoning_fields"].get("reasoning_effort"),
                            attempt=f"{attempt + 1}/{retries + 1}")
                 with self._pool_lock:
                     self._pool_inflight[chosen["uid"]] = self._pool_inflight.get(chosen["uid"], 0) + 1
@@ -2126,7 +2193,8 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                                    dur=f"{time.monotonic() - t0:.1f}s", error=f"HTTP {exc.status} 不重试"[:120])
                         raise
                     last_error = str(exc)
-                    if isinstance(exc, ModelProviderError) and not exc.retryable:
+                    output_limit = getattr(exc, "code", "") == "model_output_limit"
+                    if output_limit or (isinstance(exc, ModelProviderError) and not exc.retryable):
                         blocked.add(chosen["uid"])
                     next_model = self._next_pool_model(candidates, index, attempt < retries, blocked)
                     runlog.log("LLM", app or "default", "✗", model=chosen["uid"],
@@ -2135,7 +2203,8 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                     if next_model is None:
                         attempted = "、".join(m["uid"] for m in candidates)
                         raise WorkspaceError(
-                            f"已尝试模型 {attempted} 均失败；最后错误：{last_error}", 502
+                            f"已尝试模型 {attempted} 均失败；最后错误：{last_error}", 502,
+                            code="model_output_limit" if output_limit else "",
                         ) from exc
                     continue
                 finally:
@@ -2260,7 +2329,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                                    error=f"{detail}（{reason}）"[:180])
                         raise
                     last_error = str(exc)
-                    if isinstance(exc, ModelProviderError) and not exc.retryable:
+                    if getattr(exc, "code", "") == "model_output_limit" or (isinstance(exc, ModelProviderError) and not exc.retryable):
                         blocked.add(chosen["uid"])
                     next_model = self._next_pool_model(candidates, index, attempt < retries, blocked)
                     runlog.log("LLM", f"{app or 'default'}~stream", "✗", model=chosen["uid"],
@@ -2269,7 +2338,8 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                     if next_model is None:
                         attempted = "、".join(m["uid"] for m in candidates)
                         raise WorkspaceError(
-                            f"已尝试模型 {attempted} 均失败；最后错误：{last_error}", 502
+                            f"已尝试模型 {attempted} 均失败；最后错误：{last_error}", 502,
+                            code=getattr(exc, "code", ""),
                         ) from exc
                     continue
                 finally:

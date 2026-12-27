@@ -49,6 +49,13 @@ async def rules(request: Request) -> JSONResponse:
     return JSONResponse(await run_in_threadpool(store.update_rules, body))
 
 
+async def decide_proposal(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    return JSONResponse(await run_in_threadpool(
+        request.app.state.delivery.decide_proposal, request.path_params["proposal_id"], body.get("downgrade")
+    ))
+
+
 async def preview(request: Request) -> JSONResponse:
     store = request.app.state.delivery
     tier = request.query_params.get("tier", "T1").upper()
@@ -125,6 +132,7 @@ def delivery_routes() -> list[Route]:
             methods=["POST"],
         ),
         Route(f"{WORKSPACE_API}/delivery/rules", rules, methods=["GET", "PUT"]),
+        Route(f"{WORKSPACE_API}/delivery/proposals/{{proposal_id}}", decide_proposal, methods=["POST"]),
         Route(f"{WORKSPACE_API}/delivery/preview", preview, methods=["GET"]),
         Route(f"{WORKSPACE_API}/delivery/history", history, methods=["GET"]),
         Route(f"{WORKSPACE_API}/delivery/process", process_outbox, methods=["POST"]),

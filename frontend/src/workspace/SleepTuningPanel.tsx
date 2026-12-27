@@ -210,7 +210,7 @@ export function SleepTuningPanel({ onApplied, openProfile }: {
   }, [plan, selectedSources, queryErrors]);
 
   const refreshNow = () => runAction(async () => {
-    const res = await api<{ status?: string; plan: SleepTuningPlan }>("/sleep/tuning/refresh", { method: "POST", body: JSON.stringify({ force: true }) });
+    const res = await api<{ status?: string; plan: SleepTuningPlan }>("/sleep/tuning/refresh", { timeoutMs: 1200000, method: "POST", body: JSON.stringify({ force: true }) });
     setPlan(res.plan);
     hydrateDrafts(res.plan);
     const badge = res.plan.analysis_badge || (res.plan.mode === "model" ? "模型分析" : "本地建议");

@@ -15,7 +15,7 @@ from mica.knowledge.releases import KnowledgeStore
 from mica.knowledge.settings import SettingsStore
 from mica.knowledge.sources import DomainBranchStore, SourceStore
 from mica.knowledge.topic_research import TopicResearchService
-from mica.knowledge.workspace import WorkspaceStore
+from mica.knowledge.workspace import WorkspaceError, WorkspaceStore
 from mica.main import create_app
 
 
@@ -198,8 +198,9 @@ def test_topic_merge_zero_duplication_and_cache_lifecycle(tmp_path: Path) -> Non
 
     # 3. 未调大模型时 synthesis 必须为 None（不拼接假结论）；未配置模型调用应显式报错
     assert first["synthesis"] is None
-    with pytest.raises(Exception):
+    with pytest.raises(WorkspaceError, match="尚未配置") as exc:
         env.topic_research.synthesize_topic(branch_id, force=False)
+    assert exc.value.status == 409
 
     # 配置模型后触发大模型合流研判 + SQLite 缓存命中
     _enable_mock_model(env.settings)

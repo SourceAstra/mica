@@ -61,6 +61,12 @@ class _DummyRuntime:
     def save_secret(self, channel_id: str, field_name: str, value: str) -> None:
         self.secrets[field_name] = value
 
+    def allow_peer(self, channel_id: str, peer_id: str) -> dict[str, Any]:
+        peers = [p for p in self.cfg.get("allowed_peers") or [] if p != peer_id]
+        peers.append(peer_id)
+        self.cfg = {**self.cfg, "allowed_peers": peers}
+        return {"config": dict(self.cfg)}
+
     def on_message(self, msg: InboundMessage) -> None:
         self.messages.append(msg)
 

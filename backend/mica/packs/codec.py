@@ -105,6 +105,18 @@ def _guess_parent(domain_name: str) -> str:
     return "humanities"
 
 
+def safe_interval_hours(raw: Any) -> int:
+    if raw is None or raw == "":
+        return 24
+    if isinstance(raw, bool):
+        raise WorkspaceError("interval_hours 须为 1-720 的整数", 422)
+    try:
+        val = int(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise WorkspaceError("interval_hours 须为 1-720 的整数", 422) from exc
+    return max(1, min(720, val))
+
+
 def render_pack_toml(
     pack: dict[str, Any],
     *,
@@ -198,7 +210,7 @@ def render_pack_toml(
                 f"title = {_toml_str(str(src.get('title') or sid))}",
                 f"url = {_toml_str(str(src.get('url') or ''))}",
                 f"adapter = {_toml_str(str(src.get('adapter') or 'rss'))}",
-                f"interval_hours = {max(1, min(720, int(src.get('interval_hours') or 24)))}",
+                f"interval_hours = {safe_interval_hours(src.get('interval_hours'))}",
                 f"kind = {_toml_str(kind)}",
                 f"tier = {_toml_str(tier)}",
                 f"reason = {_toml_str(str(src.get('reason') or f'来自知识包「{pack_name}」'))}",
@@ -348,7 +360,7 @@ def parse_pack_text(
                 "domain": dname[:200],
                 "url": str(src.get("url") or ""),
                 "adapter": str(src.get("adapter") or "rss"),
-                "interval_hours": int(src.get("interval_hours") or 24),
+                "interval_hours": safe_interval_hours(src.get("interval_hours")),
             }
             if src.get("tier"):
                 item["tier"] = str(src["tier"])

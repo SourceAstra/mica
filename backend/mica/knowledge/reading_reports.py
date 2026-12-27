@@ -9,6 +9,7 @@ from typing import Any, Iterator
 
 from mica.config import runtime_config
 from mica.core.schema import track_search_changes
+from .cancellation import LeaseHeartbeat
 from .output_language import read_value
 from . import runlog
 from .reader_prompts import DOC_KINDS, prompts_for, reader_skill_name, render_markdown_prompt, resolve_reader_skill_prompt
@@ -568,6 +569,19 @@ class ReadingReports:
                 (*key, token),
             )
 
+    def _heartbeat(self, key: tuple[Any, ...], token: str) -> LeaseHeartbeat:
+        seconds = int(runtime_config.get("reading", "report_lease_seconds"))
+
+        def renew() -> bool:
+            with self.workspace.connection(write=True) as db:
+                return bool(db.execute(
+                    """UPDATE reading_reports SET lease_until=? WHERE source_id=? AND language=?
+                       AND processor_version=? AND lease_token=? AND status='generating' AND lease_until>?""",
+                    (time.time() + seconds, *key, token, time.time()),
+                ).rowcount)
+
+        return LeaseHeartbeat(renew, max(1, seconds / 3))
+
     def generate(self, source: ReadingSource, *, model_uid: str = "") -> dict[str, Any]:
         source = source.for_reading()
         if source.coverage not in {"full_text", "excerpt"}:
@@ -583,6 +597,8 @@ class ReadingReports:
                 return self._view(source, language, row)
             previous = db.execute("SELECT report_json FROM reading_reports WHERE source_id=? AND processor_version=? AND status='ready' ORDER BY created_at DESC LIMIT 1", (source.id, PROCESSOR_VERSION)).fetchone()
             self._claim_report(db, key, token)
+        heartbeat = self._heartbeat(key, token)
+        heartbeat.start()
         try:
             t0 = time.monotonic()
             mode = "translate" if previous else "read"
@@ -609,6 +625,8 @@ class ReadingReports:
                        dur=f"{time.monotonic() - t0:.1f}s" if t0 else None)
             self._restore_report(key, token)
             raise
+        finally:
+            heartbeat.stop()
 
     def _reading_char_budget(self) -> int:
         try:
@@ -719,6 +737,8 @@ class ReadingReports:
             }
             return
 
+        heartbeat = self._heartbeat(key, token)
+        heartbeat.start()
         try:
             try:
                 text = self.workspace.read_object(source.text_hash).decode("utf-8")
@@ -835,5 +855,6 @@ class ReadingReports:
                 "language": language,
             }
         finally:
+            heartbeat.stop()
             if not saved:
                 self._restore_report(key, token)

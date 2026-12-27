@@ -146,7 +146,7 @@ export function TopicBriefModal({
 
   const copyBrief = () => {
     if (!briefMd) return;
-    void navigator.clipboard?.writeText(briefMd).then(() => {
+    void (navigator.clipboard ? navigator.clipboard.writeText(briefMd) : Promise.reject(new Error("当前环境无法复制，请下载 Markdown"))).then(() => {
       setCopied(true);
       setModalNotice("已复制简报 Markdown");
       onNotice("已复制简报 Markdown");
@@ -155,7 +155,7 @@ export function TopicBriefModal({
         copyTimerRef.current = null;
         setCopied(false);
       }, 2000);
-    });
+    }).catch((e) => setModalNotice(`复制失败：${message(e)}`));
   };
 
   const readyChannels = mobileChannels.filter((c) => c.ready);

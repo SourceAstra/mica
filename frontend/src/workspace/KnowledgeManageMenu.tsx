@@ -29,7 +29,7 @@ export function KnowledgeManageMenu({
   const [loadError, setLoadError] = useState("");
   const [dialog, setDialog] = useState<ManageDialog>(null);
   const [retractReason, setRetractReason] = useState("");
-  const [deleteSourceToo, setDeleteSourceToo] = useState(true);
+  const [deleteSourceToo, setDeleteSourceToo] = useState(false);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -91,7 +91,7 @@ export function KnowledgeManageMenu({
   const openDialog = (next: Exclude<ManageDialog, null>) => {
     setOpen(false);
     setActionError("");
-    if (next === "delete") setDeleteSourceToo(true);
+    if (next === "delete") setDeleteSourceToo(false);
     setDialog(next);
   };
 
@@ -264,7 +264,7 @@ export function KnowledgeManageMenu({
                   checked={deleteSourceToo}
                   onChange={(e) => setDeleteSourceToo(e.target.checked)}
                 />
-                <span>同时永久删除底层的原始资料文件</span>
+                <span>同时永久删除原始资料文件及由它生成的全部知识页</span>
               </label>
             )}
             <div className="workspace-actions" style={{ marginBottom: 0 }}>

@@ -73,6 +73,7 @@ export function TodayView({
   const [toast, setToast] = useState("");
   const [undoItem, setUndoItem] = useState<{ cluster: SignalCluster; effect: string } | null>(null);
   const [probeDraft, setProbeDraft] = useState("");
+  const [probeDomain, setProbeDomain] = useState("");
   const [probeBusy, setProbeBusy] = useState(false);
   const [startupStats, setStartupStats] = useState<{ total: number; done: number; running: number } | null>(null);
   const undoTimer = useRef<number | null>(null);
@@ -124,7 +125,7 @@ export function TodayView({
           const running = startups.filter((s) => ["queued", "running", "retry"].includes(s.startup_status || "")).length;
           const done = startups.filter((s) => s.startup_status === "complete").length;
           setStartupStats(startups.length ? { total: startups.length, done, running } : null);
-          if (running === 0 && startups.length > 0) loadBriefing();
+          if (running === 0 && (startupStats?.running ?? 0) > 0) loadBriefing();
         })
         .catch(() => {});
     };
@@ -155,7 +156,7 @@ export function TodayView({
   const addQuickProbe = async (e: FormEvent) => {
     e.preventDefault();
     const clean = probeDraft.trim();
-    if (!clean) return;
+    if (!clean || !(domain || probeDomain)) return;
     setProbeBusy(true);
     setError("");
     try {
@@ -164,7 +165,7 @@ export function TodayView({
         body: JSON.stringify({
           text: clean,
           keyword: clean,
-          domain: domain || domains[0] || "",
+          domain: domain || probeDomain,
           origin: "user",
         }),
       });
@@ -412,11 +413,6 @@ export function TodayView({
           <Card
             title="聚焦与问题追踪"
             icon={HelpCircle}
-            action={
-              <button type="button" className="workspace-text" onClick={() => openProfile()}>
-                调整画像 <ChevronRight size={14} />
-              </button>
-            }
           >
             <div className="v5-focus-banner">
               <span>当前核心课题</span>
@@ -468,14 +464,19 @@ export function TodayView({
             })}
 
             <form className="v5-probe-input" onSubmit={addQuickProbe}>
+              {!domain && <select aria-label="问题追踪领域" value={probeDomain} onChange={(e) => setProbeDomain(e.target.value)} style={{ minWidth: 0, maxWidth: "40%" }}>
+                <option value="">选择领域</option>
+                {domains.map((name) => <option key={name} value={name}>{name}</option>)}
+              </select>}
               <input
                 value={probeDraft}
                 onChange={(e) => setProbeDraft(e.target.value)}
                 placeholder="输入待解问题"
                 maxLength={300}
                 aria-label="新增问题追踪"
+                style={{ minWidth: 0 }}
               />
-              <button type="submit" disabled={probeBusy || !probeDraft.trim()}>
+              <button type="submit" disabled={probeBusy || !probeDraft.trim() || !(domain || probeDomain)}>
                 {probeBusy ? "保存中" : "挂起追踪"}
               </button>
             </form>

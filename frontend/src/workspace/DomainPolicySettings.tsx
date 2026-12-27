@@ -154,6 +154,7 @@ export function DomainPolicySettings({ active, domains, section: promptsTab, onS
 
   const generate = async () => {
     if (!domain || busy) return;
+    if (dirty && !window.confirm("生成领域草稿将覆盖未保存的策略修改，继续？")) return;
     setGenerating(true);
     setError("");
     const op = newAiOperation();

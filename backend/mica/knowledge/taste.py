@@ -79,6 +79,19 @@ def live_preferences(db: Any, state: dict[str, Any] | None = None) -> list[dict[
             and (not r.get("direction_id") or (r["domain"], r["direction_id"]) in directions)]
 
 
+def _project_topics(topics: list[dict[str, Any]], profile: dict[str, Any]) -> list[dict[str, Any]]:
+    domains = set(profile.get("domains") or [])
+    directions, selected, learned = [], [], []
+    for topic in topics:
+        if topic.get("direction_id"):
+            directions.append(topic)
+        elif topic["name"] in domains:
+            selected.append(topic)
+        else:
+            learned.append(topic)
+    return directions + selected + learned
+
+
 class TasteModelService:
     def __init__(
         self,
@@ -122,6 +135,7 @@ class TasteModelService:
             db.execute(
                 "CREATE INDEX IF NOT EXISTS taste_models_active ON taste_models(is_active, revision DESC)"
             )
+            db.execute("CREATE INDEX IF NOT EXISTS taste_models_source ON taste_models(source, revision DESC)")
             stale = db.execute("""SELECT 1 FROM taste_models WHERE is_active=1
                 AND COALESCE(json_extract(payload_json,'$.projection_version'),0)<?""", (TASTE_PROJECTION_VERSION,)).fetchone()
             if stale:
@@ -225,7 +239,7 @@ class TasteModelService:
                 "known_count": 0,
                 "neg_streak": 0,
             }
-            for dom in domains[:12]
+            for dom in domains
         ]
         seen_names = {t["name"].casefold() for t in topics}
         with self.workspace.connection() as db:
@@ -258,8 +272,7 @@ class TasteModelService:
             "projection_version": TASTE_PROJECTION_VERSION,
             "signal_count_30d": 0,
             "exploration_quota": 0.1,
-            "topics": [*filter(lambda t: bool(t.get("direction_id")), topics),
-                       *filter(lambda t: not t.get("direction_id"), topics)][:32],
+            "topics": _project_topics(topics, prof),
             "concept_weights": {},
             "signal_type_weights": {},
             "ranking_weights": {},
@@ -773,8 +786,7 @@ class TasteModelService:
             ][:10]
             payload = {
                 **base,
-                "topics": [*filter(lambda t: bool(t.get("direction_id")), topics),
-                           *filter(lambda t: not t.get("direction_id"), topics)][:32],
+                "topics": _project_topics(topics, prof),
                 "concept_weights": concept_weights,
                 "signal_type_weights": type_weights,
                 "active_anchors": self._collect_active_anchors(prof),
@@ -987,7 +999,7 @@ class TasteModelService:
         # 1. 重建静态主题基线（profile.domains + domain_branches）
         topics: list[dict[str, Any]] = []
         seen_names: set[str] = set()
-        for dom in domains[:12]:
+        for dom in domains:
             dname = str(dom).strip()
             if not dname or dname.casefold() in seen_names:
                 continue
@@ -1005,7 +1017,12 @@ class TasteModelService:
                 }
             )
         with self.workspace.connection() as db:
+            removed = {r[0] for r in db.execute(
+                "SELECT DISTINCT d.value FROM profile_configs p, json_each(p.payload, '$.profile.domains') d"
+            )} - set(domains)
             for row in list_active_domain_branches(db):
+                if row["domain"] in removed:
+                    continue
                 bname = str(row["name"] or "").strip()
                 if not bname or bname.casefold() in seen_names:
                     continue
@@ -1107,6 +1124,7 @@ class TasteModelService:
             seen_actions.add(dedup_key)
             ledger_items.append({**meta, "at": event["at"], "id": event["id"], "verdict": verdict})
 
+        ledger_items = [item for item in ledger_items if item.get("domain") not in removed]
         ledger_items.sort(key=lambda item: (item["at"], item["id"]))
         protected = self._protected_concepts()
         concept_weights: dict[str, dict[str, Any]] = {}
@@ -1159,7 +1177,7 @@ class TasteModelService:
         learned_concepts = learned.get("concepts") or {}
         learned_depth = learned.get("depth") or {}
         prev_cal = learned.get("calibration") or {}
-        previous_rules = [dict(r) for r in state.get("editorial_rules") or []]
+        previous_rules = [dict(r) for r in state.get("editorial_rules") or [] if r.get("domain") not in removed]
         incoming = sleep_updates or {}
         refs = {
             ref for entry in (*learned_concepts.values(), *learned_depth.values(), *previous_rules,
@@ -1185,7 +1203,7 @@ class TasteModelService:
             fresh = entry.get("day", "") >= min_day
             if entry.get("criterion") == "semantic_v1":
                 fresh = entry.get("expires_on", "") >= now_utc.date().isoformat()
-            return bool(ids and set(ids) <= valid_refs and fresh
+            return bool(ids and set(ids) <= valid_refs and fresh and entry.get("domain") not in removed
                         and (not scope or scope in directions))
 
         def valid_concept(entry: dict[str, Any]) -> bool:
@@ -1266,7 +1284,7 @@ class TasteModelService:
             },
             "domain_biases": {
                 k: v for k, v in (prev_cal.get("domain_biases") or {}).items()
-                if isinstance(v, dict) and v.get("feedback_ids") and set(v["feedback_ids"]) <= valid_refs and v.get("day", "") >= min_day
+                if k.split("|", 1)[0] not in removed and isinstance(v, dict) and v.get("feedback_ids") and set(v["feedback_ids"]) <= valid_refs and v.get("day", "") >= min_day
             },
             "feature_weights": dict(prev_cal.get("feature_weights") or {}) if (prev_cal.get("calibration_day", "") >= min_day and len(cal_refs) >= 2) else {},
             "calibration_day": prev_cal.get("calibration_day", "") if len(cal_refs) >= 2 else "",
@@ -1279,7 +1297,7 @@ class TasteModelService:
         base["sleep_learning"] = {
             "concepts": concepts_by_term,
             "depth": depth_by_topic,
-            "keyword_feedback": keyword_feedback,
+            "keyword_feedback": [v for v in keyword_feedback if v.get("domain") not in removed],
             "calibration": calibration,
         }
 
@@ -1325,6 +1343,8 @@ class TasteModelService:
 
         # 5. 回放用户白盒手动覆盖（永不被重算抹除）
         for mname, mov in manual_topics.items():
+            if mname in removed:
+                continue
             if mname.startswith("direction:"):
                 matched = next((t for t in topics if t.get("direction_id") == mname.removeprefix("direction:")), None)
                 if matched is None:
@@ -1414,8 +1434,7 @@ class TasteModelService:
         payload = {
             **base,
             "projection_version": TASTE_PROJECTION_VERSION,
-            "topics": [*filter(lambda t: bool(t.get("direction_id")), topics),
-                       *filter(lambda t: not t.get("direction_id"), topics)][:32],
+            "topics": _project_topics(topics, prof),
             "concept_weights": concept_weights,
             "signal_type_weights": type_weights,
             "ranking_weights": ranking_weights,

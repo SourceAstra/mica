@@ -99,7 +99,7 @@ function channelPill(status: ChannelStatus): {
 }
 
 function toDraft(manifest: ChannelManifest, config: Record<string, unknown>): Record<string, unknown> {
-  const draft: Record<string, unknown> = {};
+  const draft: Record<string, unknown> = { revision_id: config.revision_id };
   for (const field of manifest.config_schema) {
     const val = config[field.name];
     if (field.field_type === "secret") {
@@ -150,10 +150,13 @@ function ChannelPanel({
   const [advancedOpen, setAdvancedOpen] = useState(() => Boolean(status.last_error));
   const pollTokenRef = useRef(0);
   const configKey = JSON.stringify(config);
+  const previousConfig = useRef(config);
 
   useEffect(() => {
-    setDraft(toDraft(manifest, config));
-    // 仅在 config 实际内容变更时同步草稿，避免 3 秒状态轮询覆盖用户正在输入的凭证
+    const previousDraft = toDraft(manifest, previousConfig.current);
+    setDraft((current) => JSON.stringify(current) === JSON.stringify(previousDraft) ? toDraft(manifest, config) : current);
+    previousConfig.current = config;
+    // 轮询只更新未编辑的草稿，编辑中的草稿保留其读取版本。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [manifest.id, configKey]);
 
@@ -188,7 +191,7 @@ function ChannelPanel({
     setError("");
     setNotice("");
     try {
-      const payload: Record<string, unknown> = {};
+      const payload: Record<string, unknown> = { revision_id: draft.revision_id };
       for (const field of manifest.config_schema) {
         if (field.field_type === "readonly") continue;
         const raw = draft[field.name];
@@ -213,6 +216,7 @@ function ChannelPanel({
         body: JSON.stringify(payload),
       });
       onUpdated(next);
+      setDraft(toDraft(manifest, next.config));
       setNotice("配置已保存并应用。");
     } catch (err) {
       setError(message(err));
@@ -343,6 +347,15 @@ function ChannelPanel({
       {error && (
         <div role="alert" className="workspace-error">
           {error}
+          <button type="button" className="workspace-btn" disabled={busy} onClick={async () => {
+            if (!window.confirm("放弃当前编辑并重新读取通道配置？")) return;
+            try {
+              const next = await api<ChannelDetail>(`/channels/${cid}`);
+              setDraft(toDraft(next.manifest, next.config));
+              onUpdated(next);
+              setError("");
+            } catch (reason) { setError(message(reason)); }
+          }}>重新读取配置</button>
         </div>
       )}
       {notice && (

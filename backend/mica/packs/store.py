@@ -31,6 +31,7 @@ from .codec import (
     parse_pack_text,
     render_pack_opml,
     render_pack_toml,
+    safe_interval_hours,
     safe_pack_filename,
     slugify,
 )
@@ -77,7 +78,7 @@ class PackStore:
         ]
         all_branches = [
             b
-            for b in self.branches.list()
+            for b in self.branches.list(public_only=True)
             if b["domain"] in domain_set
         ]
 
@@ -175,18 +176,6 @@ class PackStore:
         pack, raw_toml = parse_pack_text(text, filename=filename)
         return pack, raw_toml, filename
 
-    @staticmethod
-    def _safe_interval_hours(raw: Any) -> int:
-        if raw is None or raw == "":
-            return 24
-        if isinstance(raw, bool):
-            raise WorkspaceError("interval_hours 须为 1-720 的整数", 422)
-        try:
-            val = int(raw)
-        except (TypeError, ValueError) as exc:
-            raise WorkspaceError("interval_hours 须为 1-720 的整数", 422) from exc
-        return max(1, min(720, val))
-
     def _pack_identity(self, pack: dict[str, Any]) -> tuple[str, str, str]:
         meta = pack.get("pack") if isinstance(pack.get("pack"), dict) else {}
         name = str(meta.get("name") or pack.get("name") or "未命名知识包").strip()
@@ -252,7 +241,7 @@ class PackStore:
                 "domain": str(s.get("domain", ""))[:200],
                 "url": url,
                 "adapter": adapter,
-                "interval_hours": self._safe_interval_hours(s.get("interval_hours")),
+                "interval_hours": safe_interval_hours(s.get("interval_hours")),
             }
             if s.get("tier") in catalog.TIERS:
                 source["tier"] = str(s["tier"])

@@ -82,8 +82,6 @@ function entryBadge(entry: ColumnEntry): { label: string; tone: string } {
   return { label: "文档", tone: "neutral" };
 }
 
-const relatedPreviewCache = new Map<string, RelatedDoc[]>();
-
 function RelatedHoverButton({
   targetType,
   targetId,
@@ -95,25 +93,19 @@ function RelatedHoverButton({
   onOpenAll: () => void;
   onOpenDoc: (t: "knowledge_page" | "item", id: string) => void;
 }) {
-  const cacheKey = `${targetType}:${targetId}`;
   const [open, setOpen] = useState(false);
-  const [items, setItems] = useState<RelatedDoc[] | null>(() => relatedPreviewCache.get(cacheKey) ?? null);
+  const [items, setItems] = useState<RelatedDoc[] | null>(null);
   const [loading, setLoading] = useState(false);
   const enterTimer = useRef<number | null>(null);
   const leaveTimer = useRef<number | null>(null);
 
   const loadPreview = () => {
-    if (relatedPreviewCache.has(cacheKey)) {
-      setItems(relatedPreviewCache.get(cacheKey) || []);
-      return;
-    }
     setLoading(true);
     api<{ related: RelatedDoc[] }>(
       `/library/related?target_type=${encodeURIComponent(targetType)}&target_id=${encodeURIComponent(targetId)}&limit=6`,
     )
       .then((res) => {
         const list = res.related || [];
-        relatedPreviewCache.set(cacheKey, list);
         setItems(list);
       })
       .catch(() => {
@@ -242,7 +234,7 @@ export function ColumnWorkbench({
   const [evalBusyKey, setEvalBusyKey] = useState("");
   const [topicModalEntry, setTopicModalEntry] = useState<ColumnEntry | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ColumnEntry | null>(null);
-  const [deleteSourceAlso, setDeleteSourceAlso] = useState(true);
+  const [deleteSourceAlso, setDeleteSourceAlso] = useState(false);
   const [deletingKey, setDeletingKey] = useState("");
   const [listDialog, setListDialog] = useState<
     | { kind: "create_group" }
@@ -475,7 +467,7 @@ export function ColumnWorkbench({
       try {
         await api(
           target.entryType === "knowledge_page"
-            ? `/knowledge/${encodeURIComponent(target.id)}?delete_source=1`
+            ? `/knowledge/${encodeURIComponent(target.id)}?delete_source=0`
             : `/library/${encodeURIComponent(target.id)}`,
           { method: "DELETE" },
         );
@@ -529,9 +521,6 @@ export function ColumnWorkbench({
     try {
       const res = await submitUnifiedFeedback(entry.entryType, entry.id, verdict);
       updateEntryEvaluation(entry.entryType, entry.id, res);
-      if (verdict === "high_value" || verdict === "useful") {
-        setDocs((prev) => prev.map((d) => (d.id === entry.id && d.target_type === entry.entryType ? { ...d, trust_tier: "human_verified" } : d)));
-      }
     } catch (e) {
       setDocError(message(e));
     } finally {
@@ -985,7 +974,7 @@ export function ColumnWorkbench({
                             <button type="button" className="v5-btn" onClick={() => { setDialogInput(entry.title); setListDialog({ kind: "rename_item", entry }); }}>
                               重命名
                             </button>
-                            <button type="button" className="v5-btn danger" onClick={() => { setDeleteSourceAlso(true); setDeleteTarget(entry); }}>
+                            <button type="button" className="v5-btn danger" onClick={() => { setDeleteSourceAlso(false); setDeleteTarget(entry); }}>
                               <Trash2 size={13} aria-hidden="true" /> 删除
                             </button>
                           </div>
@@ -1015,6 +1004,7 @@ export function ColumnWorkbench({
           targetId={readingTarget.id}
           initialRightPanel={readingTarget.rightPanel}
           backLabel="返回专栏"
+          onEvaluated={(_, result) => updateEntryEvaluation(readingTarget.entryType, readingTarget.id, result)}
           articles={readableEntries.map((e) => ({ id: e.id, title: e.title }))}
           onArticleChange={(nextId) => {
             const match = readableEntries.find((e) => e.id === nextId);
@@ -1104,7 +1094,7 @@ export function ColumnWorkbench({
             {deleteTarget.entryType === "knowledge_page" && deleteTarget.doc?.source_item_id && (
               <label className="v5-synth-option" style={{ padding: "6px 0" }}>
                 <input type="checkbox" checked={deleteSourceAlso} onChange={(e) => setDeleteSourceAlso(e.target.checked)} />
-                <span>同时永久删除底层的原始资料文件</span>
+                <span>同时永久删除原始资料文件及由它生成的全部知识页</span>
               </label>
             )}
             <div className="workspace-actions" style={{ margin: "4px 0 0", justifyContent: "flex-end" }}>

@@ -58,7 +58,8 @@ def test_defaults_upgrade_migrates_legacy_and_preserves_custom(tmp_path: Path) -
     assert budgets.read_limit(ws.connection().__enter__(), "model") == 500
     assert _value(ws, "search")["daily_search_cap"] == 100
     policy = _value(ws, "discovery")
-    assert policy["sleep"]["use_model"] is True
+    assert policy["sleep"]["use_model"] is False  # 升级保留显式关闭项，不再强制翻转
+    assert policy["sleep"]["auto_search"] is False
     assert policy["sleep"]["time"] == "00:30"
     models = {m["uid"]: m for m in _value(ws, "model_pool")["models"]}
     assert models["a"] == {"uid": "a", "max_output_tokens": 32768, "timeout_seconds": 300}

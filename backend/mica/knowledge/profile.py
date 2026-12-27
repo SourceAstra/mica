@@ -570,6 +570,7 @@ class ProfileStore:
         self,
         *,
         revision_id: str,
+        removed_domains: list[str] | None = None,
         local_collection_time: str | None = None,
         start_sources: bool | None = None,
     ) -> dict[str, Any]:
@@ -595,6 +596,12 @@ class ProfileStore:
             if draft["parent_revision"] != parent:
                 raise WorkspaceError("激活配置已变更，请重新保存草案", 409)
             profile = _profile(json.loads(draft["profile"]), complete=True)
+            previous = active["profile"]["domains"] if active else []
+            removed = [domain for domain in previous if domain not in profile["domains"]]
+            if removed_domains is not None and (not isinstance(removed_domains, list) or not all(isinstance(d, str) for d in removed_domains)):
+                raise WorkspaceError("待移除领域须为文本列表", 422)
+            if removed != ([] if removed_domains is None else removed_domains):
+                raise WorkspaceError("待移除的关注主题与确认内容不一致，请重新核对画像", 409)
             coverage, fingerprint = self._coverage(db, profile["domains"])
             if fingerprint != json.loads(draft["review"])["fingerprint"]:
                 raise WorkspaceError("资料已变更，请重新审阅后确认", 409)

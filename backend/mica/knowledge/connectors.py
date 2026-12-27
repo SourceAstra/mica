@@ -165,9 +165,9 @@ class ConnectorStore:
         else:
             try:
                 health_url = row["scope_ref"] + "/api/v1/health"
-                with build_http_client(5.0, target_url=health_url, allow_proxy=False, follow_redirects=True) as client:
+                with build_http_client(5.0, target_url=health_url, allow_proxy=False) as client:
                     resp = client.get(health_url, headers={"User-Agent": "Mica/0.1"})
-                    if resp.status_code >= 400:
+                    if not 200 <= resp.status_code < 300:
                         status, err = "unavailable", f"HTTP {resp.status_code}"
             except Exception as exc:
                 status, err = "unavailable", f"连接不可达：{type(exc).__name__}（不影响 Mica 核心库）"
@@ -225,7 +225,7 @@ class ConnectorStore:
             # AstraWiki 可选只读接口探测
             try:
                 topics_url = row["scope_ref"] + "/api/v1/topics"
-                with build_http_client(5.0, target_url=topics_url, allow_proxy=False, follow_redirects=True) as client:
+                with build_http_client(5.0, target_url=topics_url, allow_proxy=False) as client:
                     resp = client.get(topics_url, headers={"User-Agent": "Mica/0.1"})
                     resp.raise_for_status()
                     payload = resp.json()
@@ -387,7 +387,14 @@ class ConnectorStore:
 
     def export_bundle(self, *, domain: str = "", target_dir: str = "") -> dict[str, Any]:
         """单向独立导出到新建版本目录，绝不覆盖任何已有文件。"""
-        entries = self.knowledge.list_entries(topic=domain, query="", offset=0)["entries"]
+        entries = []
+        offset = 0
+        while True:
+            page = self.knowledge.list_entries(topic=domain, query="", offset=offset)
+            entries.extend(page["entries"])
+            offset = page["next_offset"]
+            if offset is None:
+                break
         stamp = _now().replace(":", "-").replace(".", "-")
         if target_dir.strip():
             base = self._safe_dir(target_dir)

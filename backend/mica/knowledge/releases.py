@@ -13,7 +13,7 @@ from . import material_catalog as catalog
 from .output_language import QA, read_value as read_output_language, workspace_words, template_words
 from mica.core.schema import track_search_changes
 from mica.knowledge.gate import VerificationGate
-from mica.knowledge.workspace import PAGE_SIZE, WorkspaceError, WorkspaceStore, _id, _json, _now
+from mica.knowledge.workspace import object_writer, PAGE_SIZE, WorkspaceError, WorkspaceStore, _id, _json, _now
 
 CHANGE_KINDS = {
     "NEW",
@@ -266,6 +266,7 @@ class KnowledgeStore:
             result += f"\nretraction_reason: {entry['retraction_reason']}\n"
         return result
 
+    @object_writer
     def publish(
         self,
         *,
@@ -852,6 +853,7 @@ class KnowledgeStore:
             "probe_suggestion": probe,
         }
 
+    @object_writer
     def retract(
         self,
         page_id: str,

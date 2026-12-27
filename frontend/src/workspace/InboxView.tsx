@@ -68,6 +68,18 @@ export function InboxView({
     }
   };
 
+  const decideProposal = async (entry: InboxEntry, downgrade: boolean) => {
+    setBusyRef(entry.item_ref);
+    setError("");
+    try {
+      await api(`/delivery/proposals/${encodeURIComponent(entry.target_id)}`, { method: "POST", body: JSON.stringify({ downgrade }) });
+      setNotice(downgrade ? "该规则后续提醒将并入每日精选。" : "已保留即时提醒。");
+      load();
+      onChanged?.();
+    } catch (e) { setError(message(e)); }
+    finally { setBusyRef(""); }
+  };
+
   const isPrivateOf = (entry: InboxEntry) =>
     entry.target_id in privateMap ? privateMap[entry.target_id] : Boolean(entry.is_private);
 
@@ -90,6 +102,7 @@ export function InboxView({
       onChanged?.();
     } catch (e) {
       setError(message(e));
+      if (topics) throw e;
     } finally {
       setBusyRef("");
     }
@@ -217,7 +230,11 @@ export function InboxView({
                 </div>
               )}
               <div className="workspace-actions" style={{ margin: "10px 0 0", alignItems: "center" }}>
-                {isMobile ? (
+                {entry.category === "delivery_proposal" ? <>
+                  <button className="workspace-primary" disabled={!!busyRef} onClick={() => void decideProposal(entry, true)}>改为每日精选</button>
+                  <button className="workspace-btn" disabled={!!busyRef} onClick={() => void decideProposal(entry, false)}>保留即时提醒</button>
+                  <button className="workspace-btn" disabled={!!busyRef} onClick={() => void snooze(entry.item_ref)}>延后 24 小时</button>
+                </> : isMobile ? (
                   <>
                     <label className="workspace-note" style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", marginRight: 6 }}>
                       <input

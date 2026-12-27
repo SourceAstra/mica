@@ -103,6 +103,7 @@ export function TopicSynthesisPanel({
   }
 
   const syn = topicDetail.synthesis ?? null;
+  const scope = topicDetail.research_scope;
   const activeFocus = syn ? syn[readingFocus] : null;
   const totalPicked = pickedVaultIds.length + pickedFindingIds.length;
   const keptFindings = topicDetail.web_findings.filter((f) => f.status === "kept");
@@ -122,7 +123,7 @@ export function TopicSynthesisPanel({
     synthOp.current = op;
     try {
       const timeoutMs = await fetchAppTimeoutMs("research");
-      const { result: res } = await withLocalConfirm((allowLocal) =>
+      const synthesize = (allowLocal: boolean) =>
         api<{ cached?: boolean; synthesis: TopicSynthesis | null }>(
           `/topics/${encodeURIComponent(topicDetail.id)}/synthesize`,
           {
@@ -137,8 +138,8 @@ export function TopicSynthesisPanel({
               allow_local: allowLocal,
             }),
           },
-        ),
-      );
+        );
+      const res = scope?.private ? await synthesize(false) : (await withLocalConfirm(synthesize)).result;
       onSynthesizeSuccess(topicDetail.id, res.synthesis);
       onNotice(res.cached ? "所选证据链未变更，已直接复用缓存研判结果（未消耗 Token）。" : "已完成大模型合流研判并写入缓存。");
     } catch (e) {
@@ -288,7 +289,7 @@ export function TopicSynthesisPanel({
               className="v5-btn primary"
               busy={synthBusy}
               busyLabel="大模型思考中…"
-              disabled={detailBusy || totalPicked === 0}
+              disabled={detailBusy || totalPicked === 0 || scope?.stale}
               onStop={() => stopAiOperation(synthOp.current)}
               onClick={() => void runSynthesize()}
               icon={<Sparkles size={13} aria-hidden="true" />}
@@ -322,6 +323,11 @@ export function TopicSynthesisPanel({
                 >
                   {doc.title}
                 </button>
+                {doc.brief_kind && (
+                  <p className="workspace-note">
+                    {doc.brief_kind === "reading" || doc.brief_kind === "external" ? "伴读提炼" : "摘要"} · {doc.summary}
+                  </p>
+                )}
               </span>
             </label>
           ))}
@@ -351,7 +357,7 @@ export function TopicSynthesisPanel({
         </div>
       </div>
 
-      <div className="v5-tr-hunt-bar">
+      {!scope?.private && !scope?.stale && <div className="v5-tr-hunt-bar">
         <small style={{ color: "var(--v5-muted)", fontWeight: 600 }}>按需定向追挖（补齐当前专题缺口）</small>
         <div className="v5-tr-hunt-actions">
           {INTENT_ACTIONS.map(({ id, Icon, icClass, label, hint }) => (
@@ -367,7 +373,7 @@ export function TopicSynthesisPanel({
             </button>
           ))}
         </div>
-      </div>
+      </div>}
     </div>
   );
 }

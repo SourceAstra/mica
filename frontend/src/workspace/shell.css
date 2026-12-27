@@ -176,6 +176,19 @@
   overflow: hidden;
 }
 
+.workspace-main:has(> div:not([hidden]) > .studio-page) {
+  max-width: 100%;
+  padding: 8px 14px 10px;
+  height: calc(100dvh - 58px);
+  min-height: 0;
+  overflow: hidden;
+}
+
+.workspace-main > div:not([hidden]):has(> .studio-page) {
+  height: 100%;
+  min-height: 0;
+}
+
 .workspace-main:focus {
   outline: none;
 }
@@ -283,7 +296,8 @@
     padding-block: 12px max(18px, env(safe-area-inset-bottom));
   }
 
-  .workspace-main:has(.v5-chat-page) {
+  .workspace-main:has(.v5-chat-page),
+  .workspace-main:has(> div:not([hidden]) > .studio-page) {
     height: calc(100dvh - 104px);
     padding: 0;
   }

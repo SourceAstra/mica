@@ -5,6 +5,7 @@ import {
   normalizeUnifiedVerdict,
   SignalFeedbackBar,
   submitUnifiedFeedback,
+  type EvaluateResponse,
   UNIFIED_VERDICT_LABELS,
 } from "./EvaluationBadge";
 import { LearningEvidence } from "./LearningEvidence";
@@ -109,6 +110,16 @@ export function IntelligenceCard({
   const isMutedFeedback = activeVerdict === "known" || activeVerdict === "too_shallow";
   const isHighValue = activeVerdict === "high_value";
 
+  const applyFeedback = (next: UnifiedFeedbackVerdict, res: EvaluateResponse) => {
+    setVerdict(normalizeUnifiedVerdict(res.verdict, res.evaluation));
+    setEvalState(res.evaluation ?? null);
+    if (next === "irrelevant" && onDismissed) {
+      onDismissed(entry, res.effect, res.taste_revision ?? undefined);
+    } else if (onFeedback) {
+      onFeedback(UNIFIED_VERDICT_LABELS[next], res.effect, res.taste_revision ?? undefined);
+    }
+  };
+
   const handleFeedback = async (next: UnifiedFeedbackVerdict) => {
     const claimId = readingClaim?.id ?? "";
     if (fbBusy || (next === activeVerdict && claimId === (evalState?.reading_claim_id ?? ""))) return;
@@ -116,13 +127,7 @@ export function IntelligenceCard({
     setLocalError("");
     try {
       const res = await submitUnifiedFeedback("candidate", entry.id, next, undefined, undefined, claimId);
-      setVerdict(normalizeUnifiedVerdict(res.verdict, res.evaluation));
-      setEvalState(res.evaluation ?? null);
-      if (next === "irrelevant" && onDismissed) {
-        onDismissed(entry, res.effect, res.taste_revision ?? undefined);
-      } else if (onFeedback) {
-        onFeedback(UNIFIED_VERDICT_LABELS[next], res.effect, res.taste_revision ?? undefined);
-      }
+      applyFeedback(next, res);
     } catch (e) {
       setLocalError(message(e));
     } finally {
@@ -274,6 +279,7 @@ export function IntelligenceCard({
             targetType="candidate"
             targetId={entry.id}
             label={readingActionLabel(readingClaim, hasLocalOriginal)}
+            onEvaluated={applyFeedback}
             onClaimChanged={setReadingClaim}
             onOriginalReady={() => { if (entry.paper) setPaperDownloaded(true); onOriginalReady?.(); }}
             onSummaryChanged={(nextSummary, nextTitle) => {

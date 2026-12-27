@@ -1,3 +1,4 @@
+import { useAsyncAction } from "./useAsyncAction";
 import { useEffect, useRef, useState } from "react";
 import {
   Bell,
@@ -118,6 +119,7 @@ export function StudioView({
     if (tab === "outputs" && previewHtml) document.getElementById("studio-narrow-preview")?.scrollIntoView({ block: "nearest" });
   }, [previewHtml, tab]);
   const [error, setError] = useState("");
+  const actions = useAsyncAction(setError);
   const [notice, setNotice] = useState("");
 
   // 自定义选题
@@ -133,7 +135,7 @@ export function StudioView({
   const [selChannel, setSelChannel] = useState<ChannelVariant["channel"]>(
     "wechat_official_account",
   );
-  const [accountLabel, setAccountLabel] = useState("");
+  const [accountLabel, setAccountLabel] = useState<Record<string, string>>({});
 
   // 统一发起创作弹窗
   const [createPreset, setCreatePreset] = useState<CreateOutputPreset | null>(null);
@@ -497,6 +499,7 @@ export function StudioView({
             )}
           </div>
           {renderDeleteIconButton(async () => {
+            if (!window.confirm("永久删除此选题？同源信号将不再重新生成。")) return;
             try {
               await api(`/studio/ideas/${idea.id}`, { method: "DELETE" });
               setNotice("已删除，同源信号不再重新生成。");
@@ -806,7 +809,8 @@ export function StudioView({
                       <button
                         type="button"
                         className="workspace-primary"
-                        onClick={async () => {
+                        disabled={actions.busy}
+                        onClick={() => void actions.run(async () => {
                           const res = await api<{ output: Output }>(
                             `/studio/impact-notices/${n.id}/revise`,
                             {
@@ -818,7 +822,7 @@ export function StudioView({
                           );
                           onChanged();
                           openOutput(res.output);
-                        }}
+                        })}
                       >
                         生成修订草稿
                       </button>
@@ -836,6 +840,7 @@ export function StudioView({
                       <button
                         type="button"
                         className="workspace-btn"
+                        disabled={!validReasons[n.id]?.trim()}
                         onClick={async () => {
                           try {
                             await api(`/studio/impact-notices/${n.id}/valid`, {
@@ -855,13 +860,14 @@ export function StudioView({
                       <button
                         type="button"
                         className="workspace-btn"
-                        onClick={async () => {
+                        disabled={actions.busy}
+                        onClick={() => void actions.run(async () => {
                           await api(`/studio/impact-notices/${n.id}/dismiss`, {
                             method: "POST",
                             body: JSON.stringify({}),
                           });
                           loadAll();
-                        }}
+                        })}
                       >
                         忽略
                       </button>
@@ -981,6 +987,7 @@ export function StudioView({
                   style={{ padding: "10px 12px" }}
                   onSubmit={async (e) => {
                     e.preventDefault();
+                    await actions.run(async () => {
                     await api("/studio/ideas", {
                       method: "POST",
                       body: JSON.stringify({
@@ -995,6 +1002,7 @@ export function StudioView({
                     setFPool("backup");
                     setNotice("已记入备选区。");
                     loadAll();
+                    });
                   }}
                 >
                   <input
@@ -1065,7 +1073,7 @@ export function StudioView({
             <Empty>当前筛选下暂无创作草稿。可从「创作机会」选题进入创作，或点击左侧「新建」。</Empty>
           ) : (
             <div className="workspace-list">
-              {filteredOutputs.slice(0, 8).map((o) => (
+              {filteredOutputs.map((o) => (
                 <div key={o.id} className="workspace-row">
                   <span className="workspace-fill">
                     <b>{o.title || "（未命名草稿）"}</b>
@@ -1204,15 +1212,15 @@ export function StudioView({
                   <button
                     type="button"
                     className="workspace-primary"
-                    disabled={!selRelease}
-                    onClick={async () => {
+                    disabled={!selRelease || actions.busy}
+                    onClick={() => void actions.run(async () => {
                       const [oid, rid] = selRelease.split(":");
                       await api(`/studio/masters/${oid}/${rid}/variants`, {
                         method: "POST",
                         body: JSON.stringify({ channel: selChannel }),
                       });
                       loadAll();
-                    }}
+                    })}
                   >
                     派生渠道稿
                   </button>
@@ -1248,20 +1256,22 @@ export function StudioView({
                         <button
                           type="button"
                           className="workspace-btn"
-                          onClick={async () => {
+                          disabled={actions.busy}
+                          onClick={() => void actions.run(async () => {
                             await api(`/studio/variants/${v.id}/preflight`, {
                               method: "POST",
                               body: JSON.stringify({}),
                             });
                             loadAll();
-                          }}
+                          })}
                         >
                           执行预检
                         </button>
                         <button
                           type="button"
                           className="workspace-btn"
-                          onClick={async () => {
+                          disabled={actions.busy}
+                          onClick={() => void actions.run(async () => {
                             const r = await api<{
                               safe_html: string;
                               markdown: string;
@@ -1271,14 +1281,14 @@ export function StudioView({
                               safe_html: r.safe_html,
                               markdown: r.markdown,
                             });
-                          }}
+                          })}
                         >
                           公众号预览 / 安全 HTML
                         </button>
                         <input
                           placeholder="授权目标账号说明"
-                          value={accountLabel}
-                          onChange={(e) => setAccountLabel(e.target.value)}
+                          value={accountLabel[v.id] || ""}
+                          onChange={(e) => setAccountLabel((current) => ({ ...current, [v.id]: e.target.value }))}
                         />
                         <button
                           type="button"
@@ -1288,7 +1298,7 @@ export function StudioView({
                               await api(`/studio/variants/${v.id}/approve`, {
                                 method: "POST",
                                 body: JSON.stringify({
-                                  account_label: accountLabel || "人工复制导出账号",
+                                  account_label: accountLabel[v.id] || "人工复制导出账号",
                                   confirm: true,
                                 }),
                               });

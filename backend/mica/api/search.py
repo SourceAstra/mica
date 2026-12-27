@@ -7,6 +7,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from mica.api.workspace import _object_body
+
 from mica.search.manager import PluginConfigError, get_plugin_manager
 
 
@@ -17,12 +19,7 @@ async def get_search_plugins(request: Request) -> JSONResponse:
 
 
 async def update_search_plugins(request: Request) -> JSONResponse:
-    try:
-        payload = await request.json()
-    except Exception:
-        return JSONResponse({"detail": "请求体必须为有效 JSON"}, status_code=400)
-    if not isinstance(payload, dict):
-        return JSONResponse({"detail": "插件配置必须为 JSON 对象"}, status_code=422)
+    payload = await _object_body(request)
     mgr = get_plugin_manager(request.app.state.workspace)
     try:
         res = await run_in_threadpool(
@@ -34,13 +31,8 @@ async def update_search_plugins(request: Request) -> JSONResponse:
 
 
 async def reindex_search(request: Request) -> JSONResponse:
-    full_rebuild = False
-    try:
-        body = await request.json()
-        if isinstance(body, dict):
-            full_rebuild = bool(body.get("full_rebuild", False))
-    except Exception:
-        pass
+    body = await _object_body(request)
+    full_rebuild = bool(body.get("full_rebuild", False))
     mgr = get_plugin_manager(request.app.state.workspace)
     res = await run_in_threadpool(mgr.reindex, full_rebuild=full_rebuild)
     return JSONResponse(res)

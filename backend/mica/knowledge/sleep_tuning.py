@@ -2341,12 +2341,12 @@ class SleepTuningService:
                             self._add_cooldown(db, _cooldown_key("exclude", target_id, w), target_id, "user_reverted", now_iso)
                             cur = db.execute(
                                 """DELETE FROM discovery_screenings
-                                   WHERE decision = 'filtered' AND reason LIKE ? AND screened_at >= ?
+                                   WHERE decision = 'filtered' AND instr(reason,?)=1 AND screened_at >= ?
                                      AND candidate_id IN (
                                          SELECT c.id FROM feed_candidates c JOIN feed_sources s ON s.id = c.source_id
                                          WHERE LOWER(TRIM(s.domain)) = ?
                                      )""",
-                                (f"{L1_EXCLUDE_HIT_PREFIX}{w}」%", reopen_since, dk_target),
+                                (f"{L1_EXCLUDE_HIT_PREFIX}{w}」", reopen_since, dk_target),
                             )
                             reopened += max(0, int(cur.rowcount or 0))
                 if conflict_msg:

@@ -29,12 +29,15 @@ _WECHAT_ERR_HINTS = {
 
 
 def _inline_fmt(text: str, *, link_color: str = "#2d6a4f", target_blank: bool = False) -> str:
-    escaped = html.escape(text)
-    escaped = re.sub(
-        r"`([^`]+)`",
-        r'<code style="background:#eef4f0;color:#1e523b;padding:1px 5px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:0.9em;">\1</code>',
-        escaped,
+    parts = re.split(r"`([^`]+)`", text)
+    return "".join(
+        f'<code style="background:#eef4f0;color:#1e523b;padding:1px 5px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:0.9em;">{html.escape(part)}</code>'
+        if i % 2 else _inline_text(html.escape(part), link_color, target_blank)
+        for i, part in enumerate(parts)
     )
+
+
+def _inline_text(escaped: str, link_color: str, target_blank: bool) -> str:
     escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
     escaped = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", escaped)
     link_attrs = ' target="_blank" rel="noopener noreferrer"' if target_blank else ""

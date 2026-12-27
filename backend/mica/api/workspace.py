@@ -77,6 +77,10 @@ async def _chunks(request: Request, limit: int) -> AsyncIterator[bytes]:
         yield chunk
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(value)
+
+
 async def _object_body(request: Request, limit: int = MAX_JSON_BYTES) -> dict[str, Any]:
     if (
         request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -87,7 +91,7 @@ async def _object_body(request: Request, limit: int = MAX_JSON_BYTES) -> dict[st
     try:
         async for chunk in _chunks(request, limit):
             body.extend(chunk)
-        value = json.loads(body)
+        value = json.loads(body, parse_constant=_reject_json_constant)
     except BodyTooLarge as exc:
         raise WorkspaceError("请求内容超过大小限制", 413) from exc
     except (ValueError, RecursionError) as exc:
@@ -147,7 +151,7 @@ async def _upload_form(request: Request) -> FormData:
             raise MultiPartException("上传已中断") from exc
 
     parser = MultiPartParser(
-        request.headers, stream(), max_files=1, max_fields=2, max_part_size=4096
+        request.headers, stream(), max_files=1, max_fields=4, max_part_size=4096
     )
     try:
         return await parser.parse()
@@ -351,6 +355,7 @@ async def activate_profile(request: Request) -> JSONResponse:
         _activate_and_configure_sources,
         request,
         revision_id=_field(body, "revision_id"),
+        removed_domains=body.get("removed_domains"),
         local_collection_time=body.get("local_collection_time"),
         start_sources=body.get("start_sources"),
         high_keywords=body.get("high_keywords") if "high_keywords" in body else None,
@@ -598,6 +603,8 @@ async def notes_collection(request: Request) -> JSONResponse:
         return JSONResponse(result)
     body = await _object_body(request)
     raw_citations = body.get("citations") if isinstance(body.get("citations"), list) else []
+    if any(not isinstance(citation, dict) for citation in raw_citations):
+        raise WorkspaceError("citations 应为对象数组", 422)
     # 伴读笔记把来源目标身份随 citations 持久化（免改表），供智库笔记卡回链原文与重开双栏伴读。
     target_type = body.get("reading_target_type")
     target_id = body.get("reading_target_id")

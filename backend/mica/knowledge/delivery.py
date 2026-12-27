@@ -14,8 +14,10 @@ import re
 import secrets
 import smtplib
 from mica.ingest.http_client import build_http_client
+from mica.platform_compat import file_lock
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any, Callable
 
 from mica.knowledge.sources import public_url
@@ -173,6 +175,10 @@ class DeliveryStore:
                 if r in ("R1", "R2", "R3", "R4", "R5")
             ],
         }
+        try:
+            ZoneInfo(updated["timezone"])
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise WorkspaceError("送达时区无效", 422) from exc
         with self.workspace.connection(write=True) as db:
             db.execute(
                 "INSERT OR REPLACE INTO delivery_rules VALUES ('default',?,?)",
@@ -339,10 +345,28 @@ class DeliveryStore:
             release_id=release_id, rule_id=rule_id, actor=actor, connection=connection,
         )
 
+    def decide_proposal(self, proposal_id: str, downgrade: bool) -> dict[str, Any]:
+        if type(downgrade) is not bool:
+            raise WorkspaceError("请选择是否降低即时提醒频率", 422)
+        with self.workspace.connection(write=True) as db:
+            row = db.execute("SELECT rule_id FROM delivery_proposals WHERE id=? AND status='pending'", (proposal_id,)).fetchone()
+            if not row:
+                raise WorkspaceError("该建议已处理或不存在，请刷新待办", 409)
+            if downgrade:
+                rules = json.loads(db.execute("SELECT payload FROM delivery_rules WHERE id='default'").fetchone()[0])
+                rules["enabled_rules"] = [rule for rule in rules["enabled_rules"] if rule != row["rule_id"]]
+                db.execute("UPDATE delivery_rules SET payload=?,updated_at=? WHERE id='default'", (_json(rules), _now()))
+            status = "accepted" if downgrade else "declined"
+            db.execute("UPDATE delivery_proposals SET status=? WHERE id=?", (status, proposal_id))
+            return {"status": status}
+
     @staticmethod
     def _check_disturbance(db: Any, rule_id: str | None) -> None:
         """连续 5 条同规则 T0 被标不相关时，生成降级建议待办，绝不自动静默。"""
-        if not rule_id:
+        if rule_id not in DEFAULT_RULES["enabled_rules"]:
+            return
+        rules = json.loads(db.execute("SELECT payload FROM delivery_rules WHERE id='default'").fetchone()[0])
+        if rule_id not in rules["enabled_rules"]:
             return
         rows = db.execute(
             "SELECT verdict FROM feedback_records WHERE rule_id=? ORDER BY at DESC LIMIT 5",
@@ -372,7 +396,7 @@ class DeliveryStore:
             qe = str(rules.get("quiet_end") or "").strip()
             if not (re.fullmatch(r"\d{2}:\d{2}", qs) and re.fullmatch(r"\d{2}:\d{2}", qe)):
                 return False
-            now_hm = datetime.now().strftime("%H:%M")
+            now_hm = datetime.now(ZoneInfo(rules.get("timezone") or "Asia/Shanghai")).strftime("%H:%M")
             if qs <= qe:
                 return qs <= now_hm < qe
             return now_hm >= qs or now_hm < qe
@@ -432,7 +456,7 @@ class DeliveryStore:
                 payload = {"title": title, "body": body, "idempotency_key": idempotency_key}
             timeout_sec = float(get_worker_settings(self.workspace)["value"]["webhook_timeout_seconds"])
             try:
-                with build_http_client(timeout_sec, target_url=url, allow_proxy=True, follow_redirects=True) as client:
+                with build_http_client(timeout_sec, target_url=url, allow_proxy=True) as client:
                     resp = client.post(
                         url,
                         content=_json(payload).encode("utf-8"),
@@ -489,12 +513,13 @@ class DeliveryStore:
         urgent: bool = False,
     ) -> dict[str, Any]:
         rules = self.get_rules()["rules"]
-        today = _now()[:10]
-        resolved_tier = tier
+        zone = ZoneInfo(rules["timezone"])
+        today = datetime.now(zone).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
+        resolved_tier = "T1" if tier == "T0" and rule_id in DEFAULT_RULES["enabled_rules"] and rule_id not in rules["enabled_rules"] else tier
         with self.workspace.connection() as db:
             if resolved_tier == "T0":
                 sent_today = db.execute(
-                    "SELECT COUNT(*) FROM delivery_items WHERE tier='T0' AND substr(created_at,1,10)=?",
+                    "SELECT COUNT(*) FROM delivery_items WHERE tier='T0' AND created_at>=?",
                     (today,),
                 ).fetchone()[0]
                 if sent_today >= int(rules["t0_daily_cap"]):
@@ -668,24 +693,46 @@ class DeliveryStore:
         )
 
     def process_outbox(self, limit: int = 10) -> int:
+        try:
+            with file_lock(self.workspace.root / ".delivery.lock", blocking=False):
+                return self._process_outbox(limit)
+        except BlockingIOError:
+            return 0
+
+    def _process_outbox(self, limit: int) -> int:
         channels = [c for c in self.list_channels() if c["enabled"]]
         if not channels:
             return 0
         rules = self.get_rules()["rules"]
         in_quiet = self._in_quiet_hours(rules)
+        now = datetime.now(ZoneInfo(rules.get("timezone") or "Asia/Shanghai"))
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
         with self.workspace.connection() as db:
+            sent_counts = dict(db.execute(
+                "SELECT i.tier, COUNT(DISTINCT r.item_id) FROM delivery_receipts r JOIN delivery_items i ON i.id=r.item_id WHERE r.state='sent' AND r.at>=? GROUP BY i.tier",
+                (day_start,),
+            ).fetchall())
+            tiers = ["T0", "T3"]
+            if now.strftime("%H:%M") >= rules["t1_time"]:
+                tiers.append("T1")
+            if now.weekday() == rules["t2_weekday"] and now.strftime("%H:%M") >= rules["t2_time"]:
+                tiers.append("T2")
+            tiers = [tier for tier in tiers if tier not in ("T0", "T1") or sent_counts.get(tier, 0) < int(rules[f"{tier.lower()}_daily_cap"])]
             rows = db.execute(
-                "SELECT * FROM delivery_items WHERE status IN ('queued','deferred_quiet') ORDER BY created_at ASC LIMIT ?",
-                (limit,),
+                "SELECT * FROM delivery_items WHERE status IN ('queued','deferred_quiet') AND tier IN ("
+                + ",".join("?" for _ in tiers)
+                + ") AND (?=0 OR urgent=1) ORDER BY created_at ASC LIMIT ?",
+                (*tiers, int(in_quiet), max(0, limit)),
             ).fetchall()
         processed = 0
         for row in rows:
+            tier = row["tier"]
+            if tier in ("T0", "T1") and sent_counts.get(tier, 0) >= int(rules[f"{tier.lower()}_daily_cap"]):
+                continue
             item = dict(row) | {
                 "is_restricted": bool(row["is_restricted"]),
                 "urgent": bool(row["urgent"]),
             }
-            if item["status"] == "deferred_quiet" and in_quiet and not item["urgent"]:
-                continue
             any_ok = False
             for ch in channels:
                 with self.workspace.connection() as db:
@@ -728,6 +775,8 @@ class DeliveryStore:
                     "UPDATE delivery_items SET status=? WHERE id=?",
                     ("sent" if any_ok else "failed", item["id"]),
                 )
+            if any_ok:
+                sent_counts[tier] = sent_counts.get(tier, 0) + 1
             processed += 1
         return processed
 
@@ -752,7 +801,7 @@ class DeliveryStore:
             t0_ids = {
                 r["target_id"]
                 for r in db.execute(
-                    "SELECT target_id FROM delivery_items WHERE tier='T0' AND substr(created_at,1,10)=?",
+                    "SELECT target_id FROM delivery_items WHERE tier='T0' AND created_at>=?",
                     (today,),
                 )
             }

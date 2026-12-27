@@ -190,6 +190,7 @@ export function SearchChatView({
   };
 
   const removeSession = async (targetId: string) => {
+    if (sending || !window.confirm("永久删除此科研对话及全部消息？")) return;
     setError("");
     try {
       await api(`/chat/sessions/${encodeURIComponent(targetId)}`, {

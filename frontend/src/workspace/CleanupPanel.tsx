@@ -23,6 +23,7 @@ type Category = {
   count: number;
   bytes: number;
   items: CleanupItem[];
+  snapshot: string;
   truncated: boolean;
   default_checked: boolean;
 };
@@ -67,10 +68,8 @@ export function CleanupPanel({ onDone, onNotice, onError }: {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [windows, setWindows] = useState({ filtered_days: 14, stale_days: 30 });
-  // 每类的选择状态：all=整类（含预览截断的 200+ 项）；否则按 keys 逐项
-  const [checked, setChecked] = useState<Record<string, boolean>>({});
-  const [picked, setPicked] = useState<Record<string, Set<string>>>({});
+  const [windows, setWindows] = useState({ filtered_days: "14", stale_days: "30" });
+  const [picked, setPicked] = useState<Record<string, Set<string> | "all">>({});
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [journal, setJournal] = useState<JournalEntry[]>([]);
   const [expandedCat, setExpandedCat] = useState<string>("");
@@ -84,11 +83,7 @@ export function CleanupPanel({ onDone, onNotice, onError }: {
         timeoutMs: 120000,
       });
       setPreview(p);
-      setChecked((prev) => {
-        const next: Record<string, boolean> = {};
-        for (const c of p.categories) next[c.id] = prev[c.id] ?? c.default_checked;
-        return next;
-      });
+      setPicked(Object.fromEntries(p.categories.filter((c) => c.default_checked).map((c) => [c.id, "all" as const])));
       const j = await api<{ journal: JournalEntry[] }>("/storage/cleanup/journal");
       setJournal(j.journal || []);
     } catch (e) {
@@ -109,19 +104,17 @@ export function CleanupPanel({ onDone, onNotice, onError }: {
     return m;
   }, [preview]);
 
-  const isCatOn = (c: Category) => Boolean(checked[c.id] && c.count > 0);
-
   const selected = useMemo(() => {
     const cats: string[] = [];
     const keys: Record<string, string[]> = {};
     let bytes = 0;
     let count = 0;
     for (const c of preview?.categories || []) {
-      if (!checked[c.id] || c.count === 0) continue;
       const ks = picked[c.id];
-      if (c.tier === "backup" || (ks && ks.size > 0 && ks.size < c.items.length)) {
+      if (!ks || c.count === 0) continue;
+      if (ks !== "all") {
         // 备份必须逐项；其他类若只勾了明细子集也按子集
-        const pickedItems = c.items.filter((i) => ks?.has(i.key));
+        const pickedItems = c.items.filter((i) => ks.has(i.key));
         if (!pickedItems.length) continue;
         cats.push(c.id);
         keys[c.id] = pickedItems.map((i) => i.key);
@@ -135,29 +128,31 @@ export function CleanupPanel({ onDone, onNotice, onError }: {
       }
     }
     return { cats, keys, bytes, count };
-  }, [preview, checked, picked]);
+  }, [preview, picked]);
 
+  const needsPreview = !preview || windows.filtered_days !== String(preview.windows.filtered_days) || windows.stale_days !== String(preview.windows.stale_days);
   const execute = async () => {
-    if (busy) return;
+    if (busy || loading || !preview || needsPreview) return;
     setBusy(true);
     setConfirmOpen(false);
     try {
-      const res = await api<{ results: Record<string, { count: number; bytes: number; detail: string }>; total_bytes: number }>(
+      const res = await api<{ results: Record<string, { count: number; bytes: number; detail: string }>; total_bytes: number; warnings: string[] }>(
         "/storage/cleanup/execute",
         {
           method: "POST",
           body: JSON.stringify({
             categories: selected.cats,
             keys: selected.keys,
-            ...windows,
+            snapshots: Object.fromEntries(preview.categories.map((c) => [c.id, c.snapshot])),
+            ...preview.windows,
             confirm: true,
           }),
           timeoutMs: 600000,
         },
       );
       const parts = Object.entries(res.results).map(([id, r]) => `${preview?.categories.find((c) => c.id === id)?.label || id} ${r.count} 项`);
-      onNotice(`清理完成，释放 ${fmtBytes(res.total_bytes)}：${parts.join("、")}`);
-      setPicked({});
+      if (res.warnings.length) onError(res.warnings.join("；"));
+      else onNotice(`清理完成，文件释放 ${fmtBytes(res.total_bytes)}：${parts.join("、")}`);
       await load();
       onDone();
     } catch (e) {
@@ -167,29 +162,14 @@ export function CleanupPanel({ onDone, onNotice, onError }: {
     }
   };
 
-  const togglePick = (cid: string, key: string) => {
-    setPicked((prev) => {
-      const n = new Set(prev[cid] || []);
-      if (n.has(key)) n.delete(key); else n.add(key);
-      return { ...prev, [cid]: n };
-    });
-  };
-  // 全选 = 清空逐项集合并打开整类开关（这样被预览截断的 200+ 项也会被包含）
-  const selectAll = (c: Category) => {
-    setChecked((p) => ({ ...p, [c.id]: true }));
-    setPicked((p) => ({ ...p, [c.id]: new Set(c.items.map((i) => i.key)) }));
-  };
-  const selectNone = (cid: string) => {
-    setChecked((p) => ({ ...p, [cid]: false }));
-    setPicked((p) => ({ ...p, [cid]: new Set() }));
-  };
-  const invertPick = (c: Category) => {
-    setChecked((p) => ({ ...p, [c.id]: true }));
-    setPicked((p) => {
-      const cur = new Set(p[c.id] || []);
-      const n = new Set(c.items.map((i) => i.key).filter((k) => !cur.has(k)));
-      return { ...p, [c.id]: n };
-    });
+  const pick = (id: string, value: Set<string> | "all") => setPicked((prev) => ({ ...prev, [id]: value }));
+  const selectAll = (c: Category, displayed = false) =>
+    pick(c.id, displayed || c.tier === "backup" ? new Set(c.items.map((i) => i.key)) : "all");
+  const selectNone = (id: string) => pick(id, new Set());
+  const togglePick = (cid: string, key: string, current: Set<string>) => {
+    const next = new Set(current);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    pick(cid, next);
   };
 
   return (
@@ -219,17 +199,17 @@ export function CleanupPanel({ onDone, onNotice, onError }: {
         <span>保留窗口</span>
         <label>
           已降噪候选
-          <input type="number" min={1} max={365} value={windows.filtered_days}
-            onChange={(e) => setWindows((w) => ({ ...w, filtered_days: Number(e.target.value) || 14 }))} />
+          <input type="number" min={0} max={3650} value={windows.filtered_days}
+            onChange={(e) => setWindows((w) => ({ ...w, filtered_days: e.target.value }))} />
           天
         </label>
         <label>
           未入库候选
-          <input type="number" min={1} max={365} value={windows.stale_days}
-            onChange={(e) => setWindows((w) => ({ ...w, stale_days: Number(e.target.value) || 30 }))} />
+          <input type="number" min={0} max={3650} value={windows.stale_days}
+            onChange={(e) => setWindows((w) => ({ ...w, stale_days: e.target.value }))} />
           天
         </label>
-        <button type="button" className="workspace-btn" disabled={loading} onClick={() => void load()}>应用</button>
+        <button type="button" className="workspace-btn" disabled={busy || loading} onClick={() => void load()}>应用</button>
       </div>
 
       {/* 三档分类 */}
@@ -250,8 +230,9 @@ export function CleanupPanel({ onDone, onNotice, onError }: {
             </header>
             {cats.map((c) => {
               const hasItems = c.items.length > 0;
-              const ks = picked[c.id] || new Set<string>();
-              const on = isCatOn(c) && (c.tier !== "backup" || ks.size > 0);
+              const selection = picked[c.id];
+              const ks = selection === "all" ? new Set(c.items.map((i) => i.key)) : selection ?? new Set<string>();
+              const on = c.count > 0 && (selection === "all" || ks.size > 0);
               const allPicked = hasItems && ks.size >= c.items.length;
               const somePicked = ks.size > 0 && !allPicked;
               // 备份类必须显式逐项；其他类勾整类 = 全部（含截断），也可展开逐项挑
@@ -262,7 +243,7 @@ export function CleanupPanel({ onDone, onNotice, onError }: {
                     {canWhole && (
                       <input
                         type="checkbox"
-                        checked={isCatOn(c)}
+                        checked={on}
                         // 部分勾选时显示为 indeterminate
                         ref={(el) => { if (el) el.indeterminate = somePicked; }}
                         disabled={busy || c.count === 0}
@@ -277,7 +258,7 @@ export function CleanupPanel({ onDone, onNotice, onError }: {
                       {hasItems && (
                         <>
                           <button type="button" className="workspace-btn" disabled={busy}
-                            onClick={() => selectAll(c)} title="全选此类全部项（含未展示的）">
+                            onClick={() => selectAll(c)} title={canWhole ? "全选此类全部项（含未展示的）" : "全选已展示的备份"}>
                             全选
                           </button>
                           <button type="button" className="workspace-btn" disabled={busy}
@@ -285,7 +266,7 @@ export function CleanupPanel({ onDone, onNotice, onError }: {
                             清空
                           </button>
                           <button type="button" className="workspace-btn" disabled={busy}
-                            onClick={() => invertPick(c)} title="反选已展示的项">
+                            onClick={() => pick(c.id, new Set(c.items.map((i) => i.key).filter((k) => !ks.has(k))))} title="反选已展示的项">
                             反选
                           </button>
                           <button
@@ -313,7 +294,7 @@ export function CleanupPanel({ onDone, onNotice, onError }: {
                             checked={allPicked}
                             ref={(el) => { if (el) el.indeterminate = somePicked; }}
                             disabled={busy}
-                            onChange={(e) => (e.target.checked ? selectAll(c) : selectNone(c.id))} />
+                            onChange={(e) => (e.target.checked ? selectAll(c, true) : selectNone(c.id))} />
                           <span className="v5-cleanup-itemlabel v5-cleanup-itemalllabel">
                             {allPicked ? "已全选" : somePicked ? `已选 ${ks.size} 项` : "全选此项列表"}
                           </span>
@@ -323,7 +304,7 @@ export function CleanupPanel({ onDone, onNotice, onError }: {
                         <li key={it.key}>
                           <label className="v5-cleanup-itemrow">
                             <input type="checkbox" checked={ks.has(it.key)} disabled={busy}
-                              onChange={() => togglePick(c.id, it.key)} />
+                              onChange={() => togglePick(c.id, it.key, ks)} />
                             <span className="v5-cleanup-itemlabel" title={it.path || it.label || it.digest}>
                               {it.label || (it.digest ? `${it.digest.slice(0, 16)}…` : it.candidate_id?.slice(0, 12))}
                             </span>
@@ -334,7 +315,7 @@ export function CleanupPanel({ onDone, onNotice, onError }: {
                       ))}
                       {c.truncated && (
                         <li className="workspace-note v5-cleanup-truncated">
-                          仅展示前 {c.items.length} 项；点「全选」会把此类全部 {c.count} 项都纳入。
+                          仅展示前 {c.items.length} 项。{canWhole ? `分类全选包含全部 ${c.count} 项。` : "仅清理已勾选的备份。"}
                         </li>
                       )}
                     </ul>
@@ -355,10 +336,10 @@ export function CleanupPanel({ onDone, onNotice, onError }: {
         <button
           type="button"
           className="workspace-primary"
-          disabled={busy || selected.cats.length === 0}
+          disabled={busy || loading || needsPreview || selected.cats.length === 0}
           onClick={() => setConfirmOpen(true)}
         >
-          <Trash2 size={14} aria-hidden="true" /> {busy ? "清理中…" : "清理所选"}
+          <Trash2 size={14} aria-hidden="true" /> {busy ? "清理中…" : needsPreview ? "请先应用保留窗口" : "清理所选"}
         </button>
       </div>
 
@@ -393,7 +374,7 @@ export function CleanupPanel({ onDone, onNotice, onError }: {
                   if (ks) {
                     const n = ks.length;
                     const b = c.items.filter((i) => ks.includes(i.key)).reduce((s, i) => s + i.size_bytes, 0);
-                    return <li key={id}>{c.label}：{n} 项（{fmtBytes(b)}）{c.truncated && n >= c.items.length ? `，另含未展示的 ${c.count - n} 项` : ""}</li>;
+                    return <li key={id}>{c.label}：{n} 项（{fmtBytes(b)}）</li>;
                   }
                   return <li key={id}>{c.label}：{c.count} 项（{fmtBytes(c.bytes)}）</li>;
                 })}

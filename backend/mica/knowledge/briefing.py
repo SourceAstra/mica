@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from mica.platform_compat import file_lock
 from mica.knowledge.cover_extract import save_candidate_cover, schedule_web_cover_backfill
 from mica.knowledge.discovery_papers import arxiv_id, paper_state
 from mica.knowledge.discovery_preferences import assess_candidate, evaluate_sleep_evidence, evidence_ranking_direction, prepare_ranking_scopes
@@ -384,6 +385,10 @@ class BriefingService:
         return utc_now().astimezone(ZoneInfo(zone_name)).date().isoformat()
 
     def build_due(self, *, force: bool = False, day: str | None = None, synthesize: bool = True) -> dict[str, Any]:
+        with file_lock(self.workspace.root / ".briefing.lock"):
+            return self._build_due(force=force, day=day, synthesize=synthesize)
+
+    def _build_due(self, *, force: bool, day: str | None, synthesize: bool) -> dict[str, Any]:
         local_day = self._local_day()
         target_day = day or local_day
         is_historical_day = target_day != local_day
@@ -1864,6 +1869,7 @@ class BriefingService:
     def keep_candidate_l2(
         self, source_id: str, candidate_id: str, *, request_id: str = "",
         topics: list[str] | None = None, article_only: bool = False,
+        domain_hint: str = "",
     ) -> dict[str, Any]:
         """将采集条目收入智库。旧调用可沿用信号簇，文章收藏绑定当前条目。"""
         filename = f"candidate-{candidate_id}.txt"
@@ -1939,6 +1945,7 @@ class BriefingService:
             conflict_page_id=None,
             conflict_summary="",
             request_id=request_id or f"keep-candidate:{candidate_id}",
+            domain_hint=domain_hint,
             topics=topics,
             candidate_id=candidate_id,
         )

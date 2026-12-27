@@ -434,6 +434,7 @@ def activate_and_configure_sources(
     state: Any,
     *,
     revision_id: str,
+    removed_domains: list[str] | None = None,
     high_keywords: Any = None,
     exclude_keywords: Any = None,
     local_collection_time: str | None = None,
@@ -441,6 +442,7 @@ def activate_and_configure_sources(
 ) -> dict[str, Any]:
     snap = state.profiles.activate(
         revision_id=revision_id,
+        removed_domains=removed_domains,
         local_collection_time=local_collection_time,
         start_sources=start_sources,
     )
@@ -563,6 +565,7 @@ def create_output_service(state: Any, body: dict[str, Any], active: dict[str, An
                 return (doc.get("text") or "").strip() or None, doc["item"].get("title")
             return None, None
         generated_body, generated_title = _prefill()
+        generated_title = _field(body, "title").strip() or generated_title
         if generated_body and len(references) > 1:
             used_primary_id = prefill_id or (references[0]["id"] if references else "")
             extra = [ref for ref in references if ref["id"] != used_primary_id]

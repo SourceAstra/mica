@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import sqlite3
-from typing import Any
+from typing import Any, Callable
+from mica.platform_compat import file_lock
 
 from mica.channels.protocol import ChannelManifest, FieldSpec
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
@@ -170,19 +171,27 @@ class ChannelStore:
         base = dict(default or {})
         with self.workspace.connection() as db:
             row = db.execute(
-                "SELECT value FROM workspace_settings WHERE key=?",
+                "SELECT value, revision_id FROM workspace_settings WHERE key=?",
                 (_channel_setting_key(channel_id),),
             ).fetchone()
         if row is not None:
             try:
                 parsed = json.loads(row["value"])
                 if isinstance(parsed, dict):
-                    return {**base, **parsed}
+                    return {**base, **parsed, "revision_id": row["revision_id"]}
             except ValueError:
                 pass
-        return base
+        return {**base, "revision_id": ""}
 
     def save_config_raw(self, channel_id: str, config: dict[str, Any]) -> None:
+        with file_lock(self.workspace.root / ".channel-config.lock"):
+            self._save_config_raw(channel_id, config)
+
+    def _save_config_raw(self, channel_id: str, config: dict[str, Any]) -> None:
+        current = self.get_config_raw(channel_id)
+        if "revision_id" in config and config["revision_id"] != current["revision_id"]:
+            raise WorkspaceError("通道配置已变化，请刷新后重试", 409)
+        config = {key: value for key, value in config.items() if key != "revision_id"}
         with self.workspace.connection(write=True) as db:
             db.execute(
                 "INSERT OR REPLACE INTO workspace_settings VALUES (?,?,?,?)",
@@ -215,7 +224,7 @@ class ChannelStore:
 
     def get_public_config(self, manifest: ChannelManifest) -> dict[str, Any]:
         raw = self.get_config_raw(manifest.id, manifest.default_config)
-        out: dict[str, Any] = {}
+        out: dict[str, Any] = {"revision_id": raw["revision_id"]}
         for spec in manifest.config_schema:
             if spec.field_type == "secret":
                 out[f"{spec.name}_configured"] = bool(self.get_secret(manifest.id, spec.name))
@@ -247,8 +256,14 @@ class ChannelStore:
         body: dict[str, Any],
         validator: Any = None,
     ) -> dict[str, Any]:
+        with file_lock(self.workspace.root / ".channel-config.lock"):
+            return self._update_config(manifest, body, validator)
+
+    def _update_config(self, manifest: ChannelManifest, body: dict[str, Any], validator: Any = None) -> dict[str, Any]:
         cur = self.get_public_config(manifest)
         raw_cur = self.get_config_raw(manifest.id, manifest.default_config)
+        if "revision_id" in body and body["revision_id"] != raw_cur["revision_id"]:
+            raise WorkspaceError("通道配置已变化，请刷新后重试", 409)
         next_cfg: dict[str, Any] = dict(raw_cur)
         pending_secrets: dict[str, str] = {}
 
@@ -294,18 +309,19 @@ class ChannelStore:
 
         for k, v in pending_secrets.items():
             self.save_secret(manifest.id, k, v)
-        self.save_config_raw(manifest.id, next_cfg)
+        self._save_config_raw(manifest.id, next_cfg)
         return self.get_public_config(manifest)
 
     def allow_peer(self, manifest: ChannelManifest, peer_id: str, validator: Any = None) -> dict[str, Any]:
         clean = peer_id.strip()
         if not clean:
             raise WorkspaceError(f"缺少有效的 {manifest.peer_label}", 422)
-        cur = self.get_public_config(manifest)
-        peers = list(cur.get("allowed_peers") or [])
-        if clean not in peers:
-            peers.append(clean)
-        return self.update_config(manifest, {"allowed_peers": peers}, validator=validator)
+        with file_lock(self.workspace.root / ".channel-config.lock"):
+            cur = self.get_public_config(manifest)
+            peers = list(cur.get("allowed_peers") or [])
+            if clean not in peers:
+                peers.append(clean)
+            return self._update_config(manifest, {"allowed_peers": peers}, validator)
 
     def claim_event(self, channel_id: str, event_id: str) -> bool:
         if not event_id:
@@ -363,12 +379,20 @@ class ChannelStore:
         except ValueError:
             return {}
 
-    def save_peer_state(self, channel_id: str, peer_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+    def save_peer_state(self, channel_id: str, peer_id: str, patch: dict[str, Any] | Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
         if not peer_id:
             return {}
-        cur = self.get_peer_state(channel_id, peer_id)
-        cur.update(patch)
         with self.workspace.connection(write=True) as db:
+            row = db.execute(
+                "SELECT state_json FROM im_peer_state WHERE channel_id=? AND peer_id=?",
+                (channel_id, peer_id),
+            ).fetchone()
+            try:
+                cur = json.loads(row["state_json"]) if row else {}
+            except ValueError:
+                cur = {}
+            cur = cur if isinstance(cur, dict) else {}
+            cur.update(patch(cur) if callable(patch) else patch)
             db.execute(
                 "INSERT OR REPLACE INTO im_peer_state VALUES (?,?,?,?)",
                 (channel_id, peer_id, _json(cur), _now()),
@@ -391,13 +415,20 @@ class ChannelStore:
                 (_id(), channel_id, peer_id, kind, ref_id[:160], status, error[:300], _now()),
             )
 
-    def has_delivery(self, channel_id: str, peer_id: str, kind: str, ref_id: str) -> bool:
+    def delivery_blocked(self, channel_id: str, peer_id: str, kind: str, ref_id: str) -> bool:
         with self.workspace.connection() as db:
             row = db.execute(
-                "SELECT 1 FROM im_delivery_log WHERE channel_id=? AND peer_id=? AND kind=? AND ref_id=? AND status='ok' LIMIT 1",
+                "SELECT status, created_at FROM im_delivery_log WHERE channel_id=? AND peer_id=? AND kind=? AND ref_id=? ORDER BY created_at DESC",
                 (channel_id, peer_id, kind, ref_id[:160]),
-            ).fetchone()
-        return row is not None
+            ).fetchall()
+        if any(item["status"] == "ok" for item in row):
+            return True
+        if not row:
+            return False
+        if len(row) >= 5:
+            return True
+        last = datetime.fromisoformat(row[0]["created_at"])
+        return (datetime.now(timezone.utc) - last).total_seconds() < 60 * 2 ** len(row)
 
     def count_deliveries_since(self, channel_id: str, peer_id: str, kind: str, since_iso: str) -> int:
         with self.workspace.connection() as db:

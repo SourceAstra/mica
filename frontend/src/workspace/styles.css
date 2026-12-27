@@ -439,39 +439,68 @@ body.mica-workspace-body.theme-light {
   position: fixed;
   inset: 0;
   z-index: 100;
-  background: #06110cb3;
-  backdrop-filter: blur(6px);
+  background: rgba(6, 17, 12, 0.64);
+  backdrop-filter: blur(8px);
   display: flex;
   justify-content: center;
   align-items: center;
-  padding: 26px;
+  padding: 24px;
+}
+.theme-light .workspace-backdrop {
+  background: rgba(14, 24, 20, 0.38);
+}
+.workspace-backdrop:has(> .workspace-confirm-dialog) {
+  z-index: 120;
 }
 .workspace-dialog {
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 14px;
-  padding: 18px 21px;
-  width: 800px;
+  border-radius: 16px;
+  padding: 18px 22px 20px;
+  width: 780px;
   max-width: 100%;
   max-height: 90dvh;
   overflow: auto;
-  box-shadow: 0 30px 120px #0005;
+  box-shadow: 0 24px 64px -16px rgba(0, 0, 0, 0.38), 0 0 0 1px rgba(255, 255, 255, 0.04);
   outline: 0;
+}
+.workspace-confirm-dialog {
+  width: 460px;
+}
+.workspace-confirm-msg {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.workspace-confirm-hint {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--field);
+  font-size: 12.5px;
+  color: var(--muted);
 }
 .workspace-dialoghead {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 12px;
-  margin-bottom: 12px;
+  padding-bottom: 12px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--line);
 }
 .workspace-dialoghead h2 {
-  font-size: 21px;
+  font-size: 17px;
+  font-weight: 600;
   margin: 0;
   overflow-wrap: anywhere;
 }
 .workspace-dialoghead .workspace-icon {
-  align-self: flex-start;
+  width: 32px;
+  height: 32px;
 }
 .workspace-form {
   display: flex;
@@ -896,9 +925,9 @@ body.mica-workspace-body.theme-light {
   align-items: center;
   gap: 10px;
 }
-/* 创作台全功能工作区 */
+/* 创作台全功能工作区（高度随主视口锁死，避免顶出底部按钮） */
 .studio-page {
-  height: calc(100dvh - 42px);
+  height: 100%;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
@@ -908,12 +937,6 @@ body.mica-workspace-body.theme-light {
   color: var(--text);
   display: flex;
   flex-direction: column;
-}
-
-@media (max-width: 760px) {
-  .studio-page {
-    height: calc(100dvh - 83px);
-  }
 }
 /* 全屏阅读/编辑共用基类（高于顶栏 18/42，低于伴读浮层 60 与弹窗 100） */
 .workspace-fullscreen {
@@ -1966,38 +1989,80 @@ body.mica-workspace-body.theme-light {
   font-size: 11px;
   color: var(--muted);
 }
+.studio-live-pill {
+  max-width: 100%;
+}
+.studio-audit-live {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--v5-mica-border, var(--green));
+  background: var(--v5-mica-soft, var(--soft));
+}
+.studio-audit-live small {
+  flex: 1 1 160px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.studio-audit-live .workspace-btn {
+  min-height: 30px;
+  padding: 3px 10px;
+  font-size: 12px;
+}
+.studio-thinking {
+  padding: 8px 10px;
+  background: var(--surface);
+}
 .studio-composer {
-  padding: 10px 12px;
+  flex: none;
+  padding: 8px 10px;
   border-top: 1px solid var(--line);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
+}
+.studio-composer.is-working {
+  border-top-color: var(--v5-mica, var(--green));
+  box-shadow: inset 0 2px 0 var(--v5-mica-soft, var(--soft));
 }
 .studio-composer textarea {
   width: 100%;
+  min-height: 48px;
+  max-height: 140px;
   border-radius: 8px;
   border: 1px solid var(--line);
   background: var(--field);
   color: var(--text);
-  padding: 8px;
+  padding: 6px 8px;
   font-family: inherit;
+  font-size: 13px;
   resize: vertical;
 }
 .studio-composerbar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
 }
+.studio-composerbar :is(.workspace-btn, .workspace-primary) {
+  min-height: 30px;
+  padding: 3px 10px;
+  font-size: 12px;
+}
 .studio-composer-model {
-  max-width: 220px;
-  min-width: 150px;
+  flex: 1 1 115px;
+  min-width: 108px;
+  max-width: 165px;
+  height: 30px;
   border-radius: 8px;
   border: 1px solid var(--line);
   background: var(--field);
   color: var(--text);
-  padding: 5px 8px;
-  font-size: 12.5px;
+  padding: 2px 7px;
+  font-size: 12px;
 }
 /* 配图 dock 双分区：本篇配图 / 公共图库 */
 .studio-figsubtabs {

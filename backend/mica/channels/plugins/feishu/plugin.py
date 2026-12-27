@@ -21,7 +21,7 @@ from mica.channels.protocol import (
     FieldSpec,
     QrLoginState,
 )
-from mica.knowledge.workspace import WorkspaceError
+from mica.knowledge.workspace import WorkspaceError, max_source_bytes
 
 LOGGER = logging.getLogger(__name__)
 
@@ -252,6 +252,9 @@ class FeishuPlugin(BaseChannelPlugin):
         return self._get_bootstrap().poll(qr_id)
 
     def _on_ws_message(self, data: Any) -> None:
+        self._rt().submit(self._handle_ws_message, data)
+
+    def _handle_ws_message(self, data: Any) -> None:
         header = getattr(data, "header", None)
         event_id = str(getattr(header, "event_id", "") or "")
         event = getattr(data, "event", None)
@@ -439,7 +442,11 @@ class FeishuPlugin(BaseChannelPlugin):
         resp = self._get_rest_client().im.v1.message_resource.get(req)
         if not resp.success() or not getattr(resp, "file", None):
             raise WorkspaceError(f"飞书下载文件失败 ({resp.code}): {resp.msg}", 502)
-        return resp.file.read()
+        limit = max_source_bytes()
+        data = resp.file.read(limit + 1)
+        if len(data) > limit:
+            raise WorkspaceError("飞书文件超过系统大小限制", 413)
+        return data
 
     def send_file(self, peer_id: str, filename: str, data: bytes, *, reply_to: str = "") -> str:
         from lark_oapi.api.im.v1 import CreateFileRequest, CreateFileRequestBody

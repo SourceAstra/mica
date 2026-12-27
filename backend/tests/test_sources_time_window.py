@@ -71,4 +71,4 @@ def test_source_window_roundtrip_and_validation(tmp_path: Path) -> None:
             raise SystemExit(f"should reject {bad!r}")
         except WorkspaceError as exc:
             assert exc.status == 422
-    _normalize_max_age(None) is None
+    assert _normalize_max_age(None) is None

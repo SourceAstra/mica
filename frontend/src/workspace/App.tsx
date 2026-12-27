@@ -21,7 +21,7 @@ import { TasteModelDrawer } from "./TasteModelDrawer";
 import { TechnicalReadingWorkbench } from "./TechnicalReading";
 import { KeepTopicsModal } from "./TopicTagsModal";
 import { TodayView } from "./TodayView";
-import { Modal, WorkspaceDetail } from "./ui";
+import { ConfirmDialogHost, Modal, WorkspaceDetail } from "./ui";
 import { libraryLocation, outputLocation, readerLocation, readWorkspaceLocation, settingsLocation } from "./routes";
 import type { SettingsSubtab, SettingsTab, WorkspaceRoute } from "./routes";
 import { WorkspaceShell } from "./WorkspaceShell";
@@ -424,10 +424,10 @@ export function WorkspaceApp({
           modelTab={screen.modelTab} preferenceTab={screen.preferenceTab} dataTab={screen.dataTab}
           modelApp={screen.modelApp} sourceId={screen.sourceId} settingsVersion={settingsVersion}
           onTabChange={openSettings} backHref={settingsBackId ? outputLocation(settingsBackId) : undefined}
-          domains={domains} profileDomains={profile.domains} onChanged={() => { refresh(); setSettingsVersion((value) => value + 1); }}
+          domains={domains} profileDomains={profile.domains} persona={profile} onChanged={() => { refresh(); setSettingsVersion((value) => value + 1); }}
           openProfile={openProfile}
           openTaste={() => { setTasteInitialTab("consolidation"); setTasteOpen(true); }} />}
-        {route === "inbox" && <InboxView onChanged={refresh} navigate={(target, entry) => {
+        {route === "inbox" && <InboxView domains={domains} onChanged={refresh} navigate={(target, entry) => {
           if (entry.category === "pending_review_item") navigate(libraryLocation("materials", entry.target_id));
           else if (entry.category === "disputed_knowledge") openKnowledge(entry.target_id);
           else if (entry.category === "source_ready" || entry.category === "locked_source_failed") {
@@ -508,6 +508,7 @@ export function WorkspaceApp({
         />
       )}
 
+      <ConfirmDialogHost />
     </div>
   );
 }

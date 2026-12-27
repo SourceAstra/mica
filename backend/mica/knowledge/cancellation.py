@@ -9,9 +9,12 @@ POST /api/v1/operations/{id}/cancel。这里登记令牌，模型网关在每次
 from __future__ import annotations
 
 import contextvars
+import logging
+import inspect
+from functools import wraps
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 STOPPED_MESSAGE = "操作已停止"
@@ -120,3 +123,60 @@ class OperationRegistry:
 
 
 OPERATIONS = OperationRegistry()
+
+
+class LeaseHeartbeat:
+    def __init__(self, renew: Callable[[], bool], interval: float) -> None:
+        self._renew = renew
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            try:
+                if not self._renew():
+                    return
+            except Exception:
+                logging.getLogger(__name__).exception("租约续期失败")
+
+
+_task_lock = threading.Lock()
+_active_tasks: set[tuple] = set()
+
+
+def exclusive_task(key: Callable):
+    def decorate(function):
+        @contextmanager
+        def claim(args, kwargs):
+            from .workspace import WorkspaceError
+            identity = (id(args[0]), function.__name__, key(*args, **kwargs))
+            with _task_lock:
+                if identity in _active_tasks:
+                    raise WorkspaceError("该任务正在进行，请等待当前任务完成", 409)
+                _active_tasks.add(identity)
+            try:
+                yield
+            finally:
+                with _task_lock:
+                    _active_tasks.discard(identity)
+
+        @wraps(function)
+        def call(*args, **kwargs):
+            with claim(args, kwargs):
+                return function(*args, **kwargs)
+
+        @wraps(function)
+        def stream(*args, **kwargs):
+            with claim(args, kwargs):
+                yield from function(*args, **kwargs)
+
+        return stream if inspect.isgeneratorfunction(function) else call
+    return decorate

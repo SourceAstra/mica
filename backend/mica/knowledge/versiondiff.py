@@ -397,18 +397,17 @@ def diff_texts(text_old: str, text_new: str) -> dict[str, Any]:
     units_a, units_b = parse(text_old), parse(text_new)
     old, new = _sections(units_a), _sections(units_b)
     back, score = _pair_sections(old, new)
-    placed = set(back.values())
+    placed = {i: j for j, i in back.items()}
     following: dict[int, int | None] = {}
     target: int | None = None
     for i in reversed(range(len(old))):
         following[i] = target
         if i in placed:
-            target = i
+            target = placed[i]
     inserts: dict[int | None, list[int]] = {}
     for i in range(len(old)):
         if i not in placed:
-            key = back.get(following[i]) if following[i] is not None else None
-            inserts.setdefault(key, []).append(i)
+            inserts.setdefault(following[i], []).append(i)
     items: list[dict[str, Any]] = []
     for j in range(len(new)):
         items.extend(_make_item(i, None, old, new, units_a, units_b, score, back) for i in inserts.get(j, []))

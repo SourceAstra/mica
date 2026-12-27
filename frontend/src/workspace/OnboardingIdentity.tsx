@@ -24,6 +24,9 @@ type Props = {
 export function OnboardingIdentity({ profile, onChange, catalog, roles, hasModel, onConnectModel, onExtract, active, querySuggestion }: Props) {
   const availableRoles = roles?.length ? roles : roleTemplates;
   const directions = (profile.discovery_directions ?? []).filter((direction) => profile.domains.includes(direction.domain));
+  const roleSelected = (role: RoleTemplate) => active
+    ? directions.some((direction) => direction.id === `role-${role.id}`)
+    : profile.occupation === role.occupation;
   const avoidTerms = [...new Set(directions.flatMap((direction) => direction.avoid_terms))];
   const update = <K extends keyof Persona,>(key: K, value: Persona[K]) =>
     onChange((current) => ({ ...current, [key]: value }));
@@ -44,8 +47,7 @@ export function OnboardingIdentity({ profile, onChange, catalog, roles, hasModel
     const nextCat = firstDomain?.parent || firstDomain?.group || "";
     if (nextCat) setFocusState((prev) => ({ cat: nextCat, n: prev.n + 1 }));
     onChange((current) => {
-      // 切换预设角色时，替换上一个预设角色自动带入的主题与方向，保留用户手动自选的主题。
-      const prevRole = availableRoles.find((item) => item.occupation === current.occupation && item.id !== role.id);
+      const prevRole = !active && availableRoles.find((item) => item.occupation === current.occupation && item.id !== role.id);
       const prevRoleTopics = prevRole ? new Set(resolveRoleTopics(prevRole, current.domains)) : new Set<string>();
       const baseDomains = current.domains.filter((name) => !prevRoleTopics.has(name));
       const topics = resolveRoleTopics(role, baseDomains);
@@ -58,10 +60,12 @@ export function OnboardingIdentity({ profile, onChange, catalog, roles, hasModel
         !keptDirections.some((direction) => direction.id === id);
       return {
         ...current,
-        occupation: role.occupation,
-        goal: role.goal,
-        depth: role.depth,
-        description: roleExample(role),
+        ...(!active && {
+          occupation: role.occupation,
+          goal: role.goal,
+          depth: role.depth,
+          description: roleExample(role),
+        }),
         domains,
         discovery_directions: addDirection ? [...keptDirections, {
           id, domain: topics[0], name: role.focus, question: role.goal,
@@ -76,13 +80,13 @@ export function OnboardingIdentity({ profile, onChange, catalog, roles, hasModel
     <>
       <section className="onb-role-templates" aria-labelledby="onb-role-title">
         <div className="onb-role-header">
-          <h2 id="onb-role-title">我是……（点一个，自动选好主题）</h2>
-          <p className="onb-muted">一键填好角色、目标和关注主题，之后都可以改。</p>
+          <h2 id="onb-role-title">{active ? "按角色追加关注主题" : "我是……（点一个，自动选好主题）"}</h2>
+          <p className="onb-muted">{active ? "可选多个角色，保留已有身份、目标、主题和研究方向。" : "一键填好角色、目标和关注主题，之后都可以改。"}</p>
         </div>
         <div className="onb-role-grid">
           {availableRoles.map((role, index) => (
-            <button key={role.id} type="button" className={`onb-role-card${profile.occupation === role.occupation ? " active" : ""}`}
-              aria-pressed={profile.occupation === role.occupation}
+            <button key={role.id} type="button" className={`onb-role-card${roleSelected(role) ? " active" : ""}`}
+              aria-pressed={roleSelected(role)}
               onClick={() => applyRole(index)}>
               <strong>{role.occupation}</strong>
               <small>{role.focus}</small>

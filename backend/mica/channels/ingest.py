@@ -15,7 +15,7 @@ from mica.knowledge import web_capture
 from mica.knowledge.discovery_papers import arxiv_id, has_pdf_attachment
 from mica.knowledge.reading_sources import ReadingSources
 from mica.knowledge.sources import _https_get, public_url
-from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _now, max_source_bytes, source_too_large
+from mica.knowledge.workspace import object_writer, WorkspaceError, WorkspaceStore, _id, _now, max_source_bytes, source_too_large
 
 LOGGER = logging.getLogger(__name__)
 
@@ -120,6 +120,7 @@ def _classify_fail_reason(exc: Exception) -> str:
     return "capture_failed"
 
 
+@object_writer
 def ingest_mobile_url(
     app_state: Any, store: ChannelStore, *,
     raw_url: str, title_hint: str = "", note: str = "", channel_id: str = "feishu",
@@ -189,6 +190,7 @@ def ingest_mobile_url(
         return _save_pending(_classify_fail_reason(exc))
 
 
+@object_writer
 def ingest_mobile_file(
     app_state: Any, store: ChannelStore, *,
     file_name: str, data: bytes, channel_id: str = "feishu", note: str = "",

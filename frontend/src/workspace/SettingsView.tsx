@@ -1,7 +1,9 @@
+import { useAsyncAction } from "./useAsyncAction";
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { ArrowLeft } from "lucide-react";
 import { api, date, message } from "./api";
+import type { Persona } from "./Onboarding";
 
 type NotebookLMStep = {
   id: "install_cli" | "install_browser" | "login";
@@ -179,6 +181,7 @@ export function SettingsView({
   backHref,
   domains,
   profileDomains,
+  persona,
   onChanged,
   openProfile,
   openTaste,
@@ -195,6 +198,7 @@ export function SettingsView({
   backHref?: string;
   domains: string[];
   profileDomains: string[];
+  persona: Persona;
   onChanged: () => void;
   openProfile?: (suggestion?: DiscoveryQuerySuggestion) => void;
   openTaste?: () => void;
@@ -203,6 +207,7 @@ export function SettingsView({
   const [promptsTab, setPromptsTab] = useState<DomainPolicySection>("keywords");
   const [deliveryTab, setDeliveryTab] = useState<(typeof deliveryTabs)[number]["id"]>("im");
   const [error, setError] = useState("");
+  const actions = useAsyncAction(setError);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [loadedOtherTabs, setLoadedOtherTabs] = useState(false);
@@ -437,6 +442,7 @@ export function SettingsView({
           }}
           openProfile={openProfile}
           openTaste={openTaste}
+          persona={persona}
         />
       {tab === "preferences" && (
         <div className="workspace-stack">
@@ -953,12 +959,9 @@ export function SettingsView({
         </div>
       )}
 
-      <ModelSettings active={tab === "models"} mode="main" tab={modelTab}
-        onTabChange={(section, app) => selectTab("models", section, app)}
+      <ModelSettings active={tab === "models" || tab === "routes"} mode={tab === "routes" ? "routes" : "main"} tab={modelTab} application={modelApp}
+        onTabChange={(section, app) => selectTab(tab === "routes" ? "routes" : "models", section, app)}
         onOpenRoutes={(app) => selectTab("routes", undefined, app)} onChanged={onChanged} />
-
-      <ModelSettings active={tab === "routes"} mode="routes" application={modelApp}
-        onTabChange={(_section, app) => selectTab("routes", undefined, app)} onChanged={onChanged} />
 
       <DomainPolicySettings active={tab === "preferences" && preferenceTab === "prompts"} domains={profileDomains} section={promptsTab}
         onSectionChange={setPromptsTab} onChanged={onChanged} />
@@ -1161,7 +1164,8 @@ export function SettingsView({
               {gcPlan.candidate_count > 0 && (
                 <button
                   className="workspace-primary"
-                  onClick={async () => {
+                  disabled={actions.busy}
+                  onClick={() => void actions.run(async () => {
                     try {
                       const res = await api<{ deleted_objects: number }>(
                         `/storage/gc/${gcPlan.id}/approve`,
@@ -1176,7 +1180,7 @@ export function SettingsView({
                     } catch (err) {
                       setError(message(err));
                     }
-                  }}
+                  })}
                 >
                   获取独占维护锁并执行安全清理
                 </button>

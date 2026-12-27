@@ -1,8 +1,9 @@
 import { LearningEvidence } from "./LearningEvidence";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { ChevronDown, Database, Filter, FlaskConical, Plus, Radar, Radio, Search, Sparkles } from "lucide-react";
+import { Database, Filter, FlaskConical, Plus, Radar, Radio, Search, Sparkles } from "lucide-react";
 import { api, message } from "./api";
+import type { Persona } from "./Onboarding";
 import { isStopped, newAiOperation, stopAiOperation } from "./aiOperation";
 import type { AiOperation } from "./aiOperation";
 import { AiStopButton } from "./AiStopButton";
@@ -32,7 +33,10 @@ const newSource = (domains: string[]): SourceDraft => ({
   max_age_days: 90,
 });
 
-export function DiscoverySourceSettings({ domains, sourceId, onChanged }: { domains: string[]; sourceId?: string; onChanged: () => void }) {
+export function DiscoverySourceSettings({ domains, sourceId, onChanged, openProfile, persona }: {
+  domains: string[]; sourceId?: string; onChanged: () => void;
+  openProfile?: () => void; persona: Persona;
+}) {
   const [sources, setSources] = useState<FeedSource[]>([]);
   const [sourceHealth, setSourceHealth] = useState<SourceHealthItem[]>([]);
   const [selectedSourceIds, setSelectedSourceIds] = useState<string[]>([]);
@@ -467,7 +471,6 @@ export function DiscoverySourceSettings({ domains, sourceId, onChanged }: { doma
     ? (persistedSuggestions.length ? persistedSuggestions : scheduled?.result.sources) : []) ?? [])
     .filter((source) => !existing.has(source.url));
   const picked = visible.filter((source) => !unselected.includes(source.url));
-
   const discardUnusedRecommendations = async (keepUrls: string[]) => {
     const discarded = visible.filter((source) => !keepUrls.includes(source.url));
     if (discarded.length) {
@@ -534,41 +537,75 @@ export function DiscoverySourceSettings({ domains, sourceId, onChanged }: { doma
         </div>
       )}
       {notice && <p className="workspace-banner" role="status">{notice}</p>}
+      <div className="settings-panel" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "10px 14px" }}>
+        <div style={{ minWidth: 0 }}>
+          <strong>调整画像</strong>
+          <p className="workspace-note" style={{ margin: "2px 0 0" }}>
+            {[persona.occupation, persona.goal].filter(Boolean).join(" · ") || "尚未填写身份与目标"}
+            {persona.task_title ? ` · 核心课题：${persona.task_title}` : ""}
+          </p>
+          {persona.domains.length > 0 && (
+            <div className="model-chiprow" style={{ marginTop: 6 }}>
+              {persona.domains.slice(0, 10).map((dom) => <span key={dom} className="model-chip">{dom}</span>)}
+              {persona.domains.length > 10 && <span className="model-chip">+{persona.domains.length - 10} 个领域</span>}
+            </div>
+          )}
+        </div>
+        {openProfile && (
+          <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={openProfile}>编辑</button>
+        )}
+      </div>
       {discoveryOverview && (
-        <div className="settings-panel" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "10px 14px" }}>
+        <div className="settings-panel" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12, padding: "10px 14px" }}>
           <div>
-            <strong>AI 寻源推荐</strong>
-            <p className="workspace-note" style={{ margin: "2px 0 0" }}>每日睡梦发现方向缺口时自动推荐新来源进入待采纳列表。</p>
+            <strong>AI 寻源</strong>
+            <p className="workspace-note" style={{ margin: "2px 0 0" }}>支持睡梦夜间自动寻源，也可随时主动 AI 寻源；调整画像可重选内置知识源。</p>
           </div>
-          <label className="settings-check" style={{ margin: 0 }}>
-            <input
-              type="checkbox"
-              disabled={autoRecommendBusy || Boolean(busy)}
-              checked={discoveryOverview.value.collection.auto_recommend !== false}
-              onChange={async (event) => {
-                const checked = event.target.checked;
-                setAutoRecommendBusy(true);
-                setError("");
-                try {
-                  const next = await api<DiscoveryOverview>("/settings/discovery", {
-                    method: "PUT",
-                    body: JSON.stringify({
-                      ...discoveryOverview.value,
-                      collection: { ...discoveryOverview.value.collection, auto_recommend: checked },
-                      revision_id: discoveryOverview.revision_id,
-                    }),
-                  });
-                  setDiscoveryOverview(next);
-                  setNotice(checked ? "已开启 AI 寻源推荐。" : "已关闭 AI 寻源推荐。");
-                } catch (err) {
-                  setError(message(err));
-                } finally {
-                  setAutoRecommendBusy(false);
-                }
-              }}
-            />
-            {discoveryOverview.value.collection.auto_recommend !== false ? "已开启" : "已关闭"}
-          </label>
+          <div className="discovery-source-actions">
+            <label className="settings-check" style={{ margin: 0 }}>
+              <input
+                type="checkbox"
+                disabled={autoRecommendBusy || Boolean(busy)}
+                checked={discoveryOverview.value.collection.auto_recommend !== false}
+                onChange={async (event) => {
+                  const checked = event.target.checked;
+                  setAutoRecommendBusy(true);
+                  setError("");
+                  try {
+                    const next = await api<DiscoveryOverview>("/settings/discovery", {
+                      method: "PUT",
+                      body: JSON.stringify({
+                        ...discoveryOverview.value,
+                        collection: { ...discoveryOverview.value.collection, auto_recommend: checked },
+                        revision_id: discoveryOverview.revision_id,
+                      }),
+                    });
+                    setDiscoveryOverview(next);
+                    setNotice(checked ? "已开启每日自动 AI 寻源。" : "已关闭每日自动 AI 寻源。");
+                  } catch (err) {
+                    setError(message(err));
+                  } finally {
+                    setAutoRecommendBusy(false);
+                  }
+                }}
+              />
+              {discoveryOverview.value.collection.auto_recommend !== false ? "夜间自动推荐：开启" : "夜间自动推荐：关闭"}
+            </label>
+            <AiStopButton
+              className="workspace-primary"
+              busy={busy === "recommend"}
+              busyLabel="寻源中…"
+              onStop={() => stopAiOperation(aiOp.current)}
+              onClick={() => void findSources(false)}
+              disabled={Boolean(busy)}
+              icon={<Sparkles size={15} aria-hidden="true" />}
+            >
+              立即 AI 寻源
+            </AiStopButton>
+            <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void findSources(true)}>
+              {busy === "catalog" ? "匹配中…" : "匹配精选来源"}
+            </button>
+          </div>
         </div>
       )}
       <Card title="知识源" icon={Radio} className="discovery-source-list discovery-source-settings"
@@ -662,35 +699,16 @@ export function DiscoverySourceSettings({ domains, sourceId, onChanged }: { doma
               </label>
             </div>
           )}
-            <details className="settings-disclosure discovery-source-more">
-              <summary>更多操作 <ChevronDown size={15} aria-hidden="true" /></summary>
-              <div className="discovery-source-actions">
-                <AiStopButton
-                  className="workspace-btn"
-                  busy={busy === "recommend"}
-                  busyLabel="推荐中…"
-                  onStop={() => stopAiOperation(aiOp.current)}
-                  onClick={() => void findSources(false)}
-                  disabled={Boolean(busy)}
-                  icon={<Sparkles size={15} aria-hidden="true" />}
-                >
-                  AI 推荐
-                </AiStopButton>
-                <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void findSources(true)}>
-                  {busy === "catalog" ? "匹配中…" : "匹配精选来源"}
-                </button>
-                <AiStopButton
-                  className="workspace-btn"
-                  busy={busy === "rescreen"}
-                  busyLabel="重筛中…"
-                  onStop={() => stopAiOperation(aiOp.current)}
-                  onClick={() => void rescreenRecent()}
-                  disabled={Boolean(busy)}
-                >
-                  高级降噪重筛
-                </AiStopButton>
-              </div>
-            </details>
+            <AiStopButton
+              className="workspace-btn"
+              busy={busy === "rescreen"}
+              busyLabel="重筛中…"
+              onStop={() => stopAiOperation(aiOp.current)}
+              onClick={() => void rescreenRecent()}
+              disabled={Boolean(busy)}
+            >
+              高级降噪重筛
+            </AiStopButton>
           </div>
           {sources.length > 0 && (
             <div className={selectedSources.length ? "discovery-source-bulk has-selection" : "discovery-source-bulk"}
@@ -1013,6 +1031,7 @@ export function DiscoverySourceSettings({ domains, sourceId, onChanged }: { doma
               </button>
               {!source.locked && (
                 <button type="button" className="workspace-btn" disabled={Boolean(busy)} onClick={() => void run("remove", async () => {
+                  if (!window.confirm(`永久删除来源「${source.title}」及其候选线索？`)) return;
                   await api(`/sources/${source.id}?revision_id=${encodeURIComponent(source.revision_id)}`, { method: "DELETE" });
                   if (editing?.id === source.id) setDraft(null);
                   await load();

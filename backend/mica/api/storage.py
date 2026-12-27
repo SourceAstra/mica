@@ -58,6 +58,8 @@ def _window_days(value: object, default: int) -> int:
     if value is None:
         return default
     try:
+        if isinstance(value, (bool, float)):
+            raise ValueError
         n = int(value)
     except (TypeError, ValueError):
         raise WorkspaceError("保留窗口须为整数天数", 422)
@@ -80,12 +82,14 @@ async def cleanup_execute(request: Request) -> JSONResponse:
     body = await _object_body(request)
     raw_cats = body.get("categories")
     cats = [str(c) for c in raw_cats if str(c).strip()] if isinstance(raw_cats, list) else []
-    raw_keys = body.get("keys")
-    keys = (
-        {str(k): [str(x) for x in v] for k, v in raw_keys.items() if isinstance(v, list)}
-        if isinstance(raw_keys, dict)
-        else None
-    )
+    snapshots = body.get("snapshots")
+    if not isinstance(snapshots, dict) or any(not snapshots.get(c) for c in cats):
+        raise WorkspaceError("请重新预览清理范围", 409)
+    keys = body.get("keys", {})
+    if not isinstance(keys, dict) or not all(
+        isinstance(v, list) and all(isinstance(k, str) for k in v) for v in keys.values()
+    ):
+        raise WorkspaceError("清理明细格式无效", 422)
     # 备份类别必须显式逐项给出 key，不允许整类清空
     if "backups" in cats and not (keys and keys.get("backups")):
         raise WorkspaceError("备份清理必须逐项指定要删除的文件", 422)
@@ -93,6 +97,7 @@ async def cleanup_execute(request: Request) -> JSONResponse:
         request.app.state.storage.cleanup_execute,
         categories=cats,
         keys=keys,
+        snapshots=snapshots,
         filtered_days=_window_days(body.get("filtered_days"), 14),
         stale_days=_window_days(body.get("stale_days"), 30),
         confirm=body.get("confirm") is True,

@@ -238,12 +238,6 @@ def _invalidate_topic_cache(request: Request, *, topic_key: str = "", domain: st
 
 async def run_deep_intel(request: Request) -> JSONResponse:
     body = await _object_body(request)
-    if _field(body, "scope") == "featured":
-        res = await run_in_threadpool(request.app.state.deep_intel.hunt_featured_branches)
-        for item in res.get("results") or []:
-            if (item.get("found") or 0) > 0 and item.get("branch_id"):
-                await run_in_threadpool(_invalidate_topic_cache, request, topic_key=str(item["branch_id"]))
-        return JSONResponse(res)
     target_type, target_id, model_uid, extra_gaps, intent = _deep_intel_params(body)
     res = await run_in_threadpool(
         request.app.state.deep_intel.hunt,
@@ -609,6 +603,7 @@ async def branches(request: Request) -> JSONResponse:
         keywords=keywords,
         column_name=_field(body, "column_name"),
         subtopic_title=_field(body, "subtopic_title"),
+        reject_existing=body.get("reject_existing") is True,
     )
     await run_in_threadpool(request.app.state.taste.sync_static_profile)
     return JSONResponse({"branch": _branch_view(branch)})

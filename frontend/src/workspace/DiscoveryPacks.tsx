@@ -126,7 +126,7 @@ export function DiscoveryPacks({ domains, onChanged }: Props) {
     e.preventDefault();
     setError("");
     setNotice("");
-    const targetDomains = selectedDomains.length ? selectedDomains : domains;
+    const targetDomains = selectedDomains;
     if (!targetDomains.length) {
       setError("请至少选择一个领域后再导出知识包。");
       return;

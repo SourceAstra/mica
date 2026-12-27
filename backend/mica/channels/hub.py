@@ -254,6 +254,8 @@ class ChannelHub:
         return [c["manifest"]["id"] for c in self.list_channels() if self.is_channel_ready(c)]
 
     def update_channel(self, channel_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        if "revision_id" not in body:
+            raise WorkspaceError("缺少通道配置版本，请刷新后重试", 409)
         plugin = self._require_plugin(channel_id)
         cfg = self.store.update_config(
             plugin.manifest,

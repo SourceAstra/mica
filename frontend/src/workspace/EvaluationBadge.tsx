@@ -122,7 +122,7 @@ export function SignalFeedbackBar({
       </div>
       <button
         type="button"
-        className="v5-fb-btn danger"
+        className={`v5-fb-btn danger${value === "irrelevant" ? " picked" : ""}`}
         disabled={busy}
         aria-pressed={value === "irrelevant"}
         title={irrelevantOption.title}

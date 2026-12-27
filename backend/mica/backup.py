@@ -90,7 +90,12 @@ def _connect(path: Path):
 
 
 def metadata_digests(db: sqlite3.Connection) -> Iterator[str]:
-    """统一枚举 JSON 内 CAS 引用；可选结构字段缺省，损坏数据阻断删除。"""
+    """统一枚举可选 CAS 引用；可选结构字段缺省，损坏数据阻断删除。"""
+    if any(row[1] == "original_hash" for row in db.execute("PRAGMA table_info(mobile_inbox_items)")):
+        for (digest,) in db.execute("SELECT DISTINCT original_hash FROM mobile_inbox_items WHERE original_hash<>''"):
+            if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
+                raise BackupError("手机收件箱原件摘要无效")
+            yield digest
     for table, column in (("item_revisions", "metadata"), ("knowledge_revisions", "metadata"), ("reading_source_revisions", "extraction_json")):
         columns = {row[1] for row in db.execute(f'PRAGMA table_info("{table}")')}
         if column not in columns:

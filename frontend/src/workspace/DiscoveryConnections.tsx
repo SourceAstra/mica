@@ -1,3 +1,4 @@
+import { useAsyncAction } from "./useAsyncAction";
 import { useEffect, useState } from "react";
 import { FolderGit2 } from "lucide-react";
 import { api, message } from "./api";
@@ -9,6 +10,7 @@ type AccessProps = { domains: string[]; onChanged: () => void };
 export function DiscoveryConnections({ domains, onChanged }: AccessProps) {
   const [connectors, setConnectors] = useState<Connector[]>([]);
   const [error, setError] = useState("");
+  const actions = useAsyncAction(setError);
   const [notice, setNotice] = useState("");
   // 外部连接器
   const [connName, setConnName] = useState("");
@@ -92,7 +94,8 @@ export function DiscoveryConnections({ domains, onChanged }: AccessProps) {
           <div style={{ marginTop: 18 }}>
             <button
               className="workspace-btn"
-              onClick={async () => {
+              disabled={actions.busy}
+              onClick={() => void actions.run(async () => {
                 const res = await api<{ target_dir: string; page_count: number }>(
                   "/exports",
                   {
@@ -103,7 +106,7 @@ export function DiscoveryConnections({ domains, onChanged }: AccessProps) {
                 setNotice(
                   `已单向导出 ${res.page_count} 篇知识至独立目录：${res.target_dir}`,
                 );
-              }}
+              })}
             >
               单向导出知识库 Markdown 包（不覆盖旧文件）
             </button>
@@ -135,10 +138,11 @@ export function DiscoveryConnections({ domains, onChanged }: AccessProps) {
                 <div className="workspace-actions" style={{ margin: "8px 0" }}>
                   <button
                     className="workspace-btn"
-                    onClick={async () => {
+                    disabled={actions.busy}
+                    onClick={() => void actions.run(async () => {
                       await api(`/connectors/${c.id}/probe`, { method: "POST" });
                       loadAll();
-                    }}
+                    })}
                   >
                     探测
                   </button>
@@ -183,10 +187,11 @@ export function DiscoveryConnections({ domains, onChanged }: AccessProps) {
                   </button>
                   <button
                     className="workspace-btn"
-                    onClick={async () => {
+                    disabled={actions.busy}
+                    onClick={() => void actions.run(async () => {
                       await api(`/connectors/${c.id}/revoke`, { method: "POST" });
                       loadAll();
-                    }}
+                    })}
                   >
                     撤销授权
                   </button>
@@ -204,7 +209,8 @@ export function DiscoveryConnections({ domains, onChanged }: AccessProps) {
               </p>
               <button
                 className="workspace-primary"
-                onClick={async () => {
+                disabled={actions.busy}
+                onClick={() => void actions.run(async () => {
                   const res = await api<{ imported_count: number }>(
                     `/imports/${dryRunResult.id}/approve`,
                     {
@@ -217,7 +223,7 @@ export function DiscoveryConnections({ domains, onChanged }: AccessProps) {
                   setNotice(`已导入 ${res.imported_count} 份外部参考资料`);
                   setDryRunResult(null);
                   onChanged();
-                }}
+                })}
               >
                 确认导入为参考候选
               </button>

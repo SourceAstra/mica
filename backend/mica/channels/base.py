@@ -457,6 +457,7 @@ class AsyncLoopRunner:
         self._stop_requested = False
         self._running = False
         self._before_stop: Callable[[], Any] | None = None
+        self._shutdown_task: asyncio.Task | None = None
 
     @property
     def running(self) -> bool:
@@ -516,6 +517,7 @@ class AsyncLoopRunner:
             with self._lock:
                 self._running = False
                 self._loop = None
+                self._shutdown_task = None
 
     def stop(self, *, timeout: float = 4.0) -> None:
         with self._lock:
@@ -539,13 +541,16 @@ class AsyncLoopRunner:
                         await asyncio.gather(*pending, return_exceptions=True)
                     loop.stop()
 
-                asyncio.ensure_future(_close(), loop=loop)
+                if self._shutdown_task is None or self._shutdown_task.done():
+                    self._shutdown_task = loop.create_task(_close())
 
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(_shutdown)
-        if thread is not None and thread.is_alive():
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=timeout)
         with self._lock:
+            if thread is not None and thread.is_alive():
+                return
             self._thread = None
             self._loop = None
             self._running = False
@@ -607,12 +612,7 @@ class BaseChannelPlugin:
                 return False
             self._auto_bind_until = 0.0
         rt = self._rt()
-        cfg = self._raw_config()
-        peers = [str(p).strip() for p in (cfg.get("allowed_peers") or []) if str(p).strip()]
-        if clean not in peers:
-            peers.append(clean)
-            cfg["allowed_peers"] = peers
-            rt.save_config_raw(self.manifest.id, cfg)
+        rt.allow_peer(self.manifest.id, clean)
         return True
 
     def _raw_config(self) -> dict[str, Any]:
@@ -689,7 +689,7 @@ class BaseChannelPlugin:
             raise WorkspaceError(f"{self.manifest.name}文件缺少有效下载地址", 422)
         limit = max_source_bytes()
         too_large = f"{self.manifest.name}文件大小超过系统设置 {limit / 1048576:g} MB 限制"
-        with self._http_client().stream("GET", public_url(clean)) as resp:
+        with self._http_client().stream("GET", public_url(clean), follow_redirects=False) as resp:
             if resp.status_code != 200:
                 raise WorkspaceError(f"{self.manifest.name}下载文件失败 ({resp.status_code})", 502)
             length = resp.headers.get("content-length")

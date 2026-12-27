@@ -63,7 +63,7 @@ flowchart LR
 ### 1. Dual-Pane AI Technical Reader: Source on Left, Deep Breakdown on Right — Plus 0-Token Chrome Gemini Paste-Back
 - **End unverified secondhand AI summaries**: Keep the full source on the left (web or segmented text) alongside a structured engineering breakdown on the right—key claims, quantitative tables, trade-offs, and source critique—with every statement **anchored to exact source lines**.
 - **Dual-mode, zero wasted tokens**: Stream live Q&A with your local/cloud model, or **read with Chrome's free Gemini side panel and paste back into Mica in one click (0 model tokens!)**—still indexed with line numbers and unified in your vault.
-- **Feedback while reading**: Rate right from the reader across 5 tiers (`High Value / Useful / Too Shallow / Known / Not Useful`) and save in one click—every reading session directly trains your personal model.
+- **Feedback while reading**: Choose `High Value / Useful / Too Shallow / Known / Not Useful` in the reader, or leave without rating. Opening or generating a report never counts as a positive rating.
 
 <p align="center">
   <img src="docs/screenshots/03-reading.png" alt="Mica Dual-Pane AI Technical Reading Workbench with 0-Token Gemini Paste-Back and 5-Tier Ratings" width="100%" />

@@ -1,11 +1,14 @@
 """本地知识发布、历史、Diff、有据问答、基线与独立 Markdown 下载边界。"""
 
+import logging
+
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from mica.api import Route
 from mica.api.reading_reports import (
+    _sse_stream,
     evaluate_reading,
     reader_chat_stream,
     reading_external_report,
@@ -390,14 +393,14 @@ async def unified_library_endpoint(request: Request) -> JSONResponse:
         tier=q.get("tier", "all"),
         scope=q.get("scope", "active"),
         offset=_cursor(request, "offset"),
-        limit=min(200, max(1, int(q.get("limit", "40") or "40"))) if q.get("limit", "40").isdigit() else 40,
+        limit=min(200, max(1, int(q.get("limit", "40") or "40"))) if q.get("limit", "40").isdecimal() else 40,
     )
     return JSONResponse(data)
 
 
 async def related_documents_endpoint(request: Request) -> JSONResponse:
     q = request.query_params
-    lim = min(10, max(1, int(q.get("limit", "8")))) if q.get("limit", "8").isdigit() else 8
+    lim = min(10, max(1, int(q.get("limit", "8")))) if q.get("limit", "8").isdecimal() else 8
     docs = await run_in_threadpool(
         related_documents,
         request.app.state.workspace,
@@ -413,19 +416,22 @@ async def related_documents_endpoint(request: Request) -> JSONResponse:
 
 async def library_clusters_endpoint(request: Request) -> JSONResponse:
     q = request.query_params
-    lim = int(q.get("limit", "24")) if q.get("limit", "24").isdigit() else 24
+    lim = int(q.get("limit", "24")) if q.get("limit", "24").isdecimal() else 24
     include_archive = q.get("include_archive", "1").lower() not in ("0", "false", "no")
     clusters = await run_in_threadpool(
         topic_clusters,
         request.app.state.workspace,
         limit=max(1, min(30, lim)),
         include_archive=include_archive,
+        column_name=q.get("column_name", "").strip(),
     )
     return JSONResponse({"clusters": clusters})
 
 
 async def library_topics(request: Request) -> JSONResponse:
-    topics = await run_in_threadpool(request.app.state.workspace.list_library_topics)
+    load = (request.app.state.topic_research.columns.columns if request.query_params.get("include_counts") == "1"
+            else request.app.state.workspace.list_library_topics)
+    topics = await run_in_threadpool(load)
     return JSONResponse({"topics": topics})
 
 
@@ -447,6 +453,39 @@ async def research_topic_detail(request: Request) -> JSONResponse:
         request.path_params["topic_id"],
     )
     return JSONResponse({"topic": topic})
+
+
+async def research_topic_suggest_from_column(request: Request) -> Response:
+    body = await _object_body(request)
+    columns = request.app.state.topic_research.columns
+    params = dict(
+        column_name=_field(body, "column_name"),
+        count=body.get("count", 4),
+        refresh=body.get("refresh", False),
+        privacy_mode=body.get("privacy_mode", "default"),
+        research_use=body.get("research_use", "engineering"),
+        public_goal=_field(body, "public_goal"),
+    )
+    if "text/event-stream" in request.headers.get("accept", ""):
+        return _sse_stream(lambda: columns.suggest_events(**params), task="TOPIC", error_label="专题提炼")
+    return JSONResponse(await run_in_threadpool(columns.suggest_from_column, **params))
+
+
+async def research_topic_create_from_column(request: Request) -> JSONResponse:
+    from mica.api.sources import _branch_view
+
+    body = await _object_body(request)
+    branches = await run_in_threadpool(
+        request.app.state.topic_research.columns.create_from_column,
+        column_name=_field(body, "column_name"), result_id=_field(body, "result_id"), candidate_ids=body.get("candidate_ids"),
+    )
+    result = {"branches": [_branch_view(b) for b in branches]}
+    try:
+        await run_in_threadpool(request.app.state.taste.sync_static_profile)
+    except Exception:
+        logging.getLogger(__name__).warning("专题已立项，画像同步失败", exc_info=True)
+        result["profile_sync_failed"] = True
+    return JSONResponse(result)
 
 
 async def research_topic_synthesize(request: Request) -> JSONResponse:
@@ -483,6 +522,9 @@ async def research_topic_brief_push_mobile(request: Request) -> JSONResponse:
     allow_local = body.get("allow_local") is True
     tr = request.app.state.topic_research
     topic = await run_in_threadpool(tr.get_topic, topic_id)
+    scope = topic.get("research_scope") or {}
+    if scope.get("private") or scope.get("stale"):
+        raise WorkspaceError("专题范围仅限库内使用，无法推送", 403)
     if tr.topic_has_local(topic):
         if await run_in_threadpool(request.app.state.settings.is_local_external_forbidden):
             raise WorkspaceError("P01 绝对禁止：系统已开启「绝对禁止外发本地私有资料」，禁止发送至手机通道。", 403)
@@ -561,6 +603,8 @@ def knowledge_routes() -> list[Route]:
         Route("/api/v1/library/clusters", library_clusters_endpoint, methods=["GET"]),
         Route("/api/v1/library/topics", library_topics, methods=["GET"]),
         Route("/api/v1/library/topics/rename", library_topic_rename, methods=["POST"]),
+        Route("/api/v1/topics/suggest-from-column", research_topic_suggest_from_column, methods=["POST"]),
+        Route("/api/v1/topics/create-from-column", research_topic_create_from_column, methods=["POST"]),
         Route("/api/v1/topics/{topic_id:path}/synthesize", research_topic_synthesize, methods=["POST"]),
         Route("/api/v1/topics/{topic_id:path}/brief/push-mobile", research_topic_brief_push_mobile, methods=["POST"]),
         Route("/api/v1/topics/{topic_id:path}/brief", research_topic_brief, methods=["POST"]),

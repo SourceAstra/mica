@@ -24,7 +24,8 @@ import { LocalBadge } from "./ui";
 import { newAiOperation, stopAiOperation } from "./aiOperation";
 import type { AiOperation } from "./aiOperation";
 import { StopGlyph } from "./AiStopButton";
-import { EvaluationBadge, normalizeUnifiedVerdict } from "./EvaluationBadge";
+import { EvaluationBadge, LOCAL_ONLY_EVAL_NOTE, normalizeUnifiedVerdict, SignalFeedbackBar, submitUnifiedFeedback } from "./EvaluationBadge";
+import type { EvaluateResponse } from "./EvaluationBadge";
 import { DiscoveryPaperActions } from "./DiscoveryPaperActions";
 import { GeminiReading } from "./GeminiReading";
 import type { ExternalReadingReport } from "./GeminiReading";
@@ -38,7 +39,7 @@ import { ReadingReportEditor } from "./ReadingReportEditor";
 import { libraryLocation, settingsLocation } from "./routes";
 import type { ReaderTargetType } from "./routes";
 import { KeepTopicsModal } from "./TopicTagsModal";
-import type { ReaderChatMessage, ReadingCardClaim, ReadingEvaluation } from "./types";
+import type { ReaderChatMessage, ReadingCardClaim, ReadingEvaluation, UnifiedFeedbackVerdict } from "./types";
 import { useReaderChat } from "./useReaderChat";
 import "./technicalReading.css";
 
@@ -93,14 +94,36 @@ export type ReadingWorkspaceResponse = {
   source_id?: string | null;
 };
 
-function ReadingCollectionActions({ ws, onKept }: { ws: ReadingWorkspaceResponse; onKept: (id: string) => void }) {
+type Evaluated = (verdict: UnifiedFeedbackVerdict, result: EvaluateResponse) => void;
+
+function ReadingActions({ ws, reportVersion, onKept, onEvaluated }: {
+  reportVersion?: string;
+  ws: ReadingWorkspaceResponse; onKept: (id: string) => void; onEvaluated: Evaluated;
+}) {
   const [pickingTopics, setPickingTopics] = useState(false);
-  if (ws.target_type !== "candidate") return null;
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const candidate = ws.target_type === "candidate";
+  const verdict = normalizeUnifiedVerdict(null, ws.evaluation);
+  const claimId = reportVersion && ws.reading_claim?.report_key === reportVersion ? ws.reading_claim.id : "";
+  const rate = async (next: UnifiedFeedbackVerdict) => {
+    if (saving || (next === verdict && (!claimId || claimId === ws.evaluation?.reading_claim_id))) return;
+    setSaving(true);
+    setError("");
+    try {
+      onEvaluated(next, await submitUnifiedFeedback(ws.target_type, ws.target_id, next, undefined, undefined, claimId));
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const paper = ws.attachment.kind === "pdf";
-  const showPaper = paper && ws.attachment.downloaded && Boolean(ws.kept_item_id || ws.source_id);
-  const showWeb = !paper && normalizeUnifiedVerdict(null, ws.evaluation) === "high_value" && (ws.kept_item_id || ws.source_id);
-  if (!showPaper && !showWeb) return null;
+  const showPaper = candidate && paper && ws.attachment.downloaded && Boolean(ws.kept_item_id || ws.source_id);
+  const showWeb = candidate && !paper && verdict === "high_value" && (ws.kept_item_id || ws.source_id);
+  const canRate = !candidate || Boolean(ws.source_id);
+  if (!canRate && !showPaper && !showWeb) return null;
 
   const handleKeep = async (topics: string[], domain: string) => {
     if (!ws.source_id) return;
@@ -115,21 +138,24 @@ function ReadingCollectionActions({ ws, onKept }: { ws: ReadingWorkspaceResponse
   };
 
   return (
-    <section className="tr-eval-ribbon-wrap" aria-label="智库收藏">
+    <section className="tr-eval-ribbon-wrap" aria-label="阅读评价与收藏">
       <div className="tr-eval-feedback">
+        {canRate && <SignalFeedbackBar value={verdict} busy={saving} onSelect={rate} />}
+        {ws.visibility === "local_only" && <span className="tr-eval-hint">{LOCAL_ONLY_EVAL_NOTE}</span>}
         {showPaper ? (
           <DiscoveryPaperActions
             paper={{ candidate_id: ws.target_id, downloaded: true, item_id: ws.attachment.item_id ?? null }}
             title={ws.title} suggestedDomain={ws.domain} openInNewTab onSaved={onKept}
           />
-        ) : ws.kept_item_id ? (
+        ) : showWeb && ws.kept_item_id ? (
           <span className="v5-badge mica"><Check size={12} aria-hidden="true" /> 已收入智库</span>
-        ) : (
+        ) : showWeb && (
           <button type="button" className="v5-btn primary" onClick={() => setPickingTopics(true)}>
             <BookmarkPlus size={14} aria-hidden="true" /> 收入智库
           </button>
         )}
       </div>
+      {error && <p className="workspace-error" role="alert">{error}</p>}
       {pickingTopics && (
         <KeepTopicsModal title={ws.title} suggestedDomain={ws.domain}
           onClose={() => setPickingTopics(false)} onConfirm={handleKeep} />
@@ -172,6 +198,7 @@ type Target = {
   modelUid?: string;
   onSavedNote?: () => void;
   onClaimChanged?: (claim: ReadingCardClaim | null) => void;
+  onEvaluated?: Evaluated;
   onSummaryChanged?: (summary: string, title?: string) => void;
   onOriginalReady?: () => void;
 };
@@ -278,6 +305,7 @@ export function TechnicalReadingWorkbench({
   onArticleChange,
   onSavedNote,
   onClaimChanged,
+  onEvaluated,
   onSummaryChanged,
   onOriginalReady,
   onKept,
@@ -297,6 +325,7 @@ export function TechnicalReadingWorkbench({
   onArticleChange?: (id: string) => void;
   onSavedNote?: () => void;
   onClaimChanged?: Target["onClaimChanged"];
+  onEvaluated?: Evaluated;
   onSummaryChanged?: Target["onSummaryChanged"];
   onOriginalReady?: Target["onOriginalReady"];
   onKept?: (itemId: string, kind: "snapshot" | "paper") => void;
@@ -356,8 +385,13 @@ export function TechnicalReadingWorkbench({
   const reportAbortRef = useRef<AiOperation | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const aiScrollRef = useRef<HTMLDivElement | null>(null);
+  const reportEditDirty = useRef(false);
   const requestCloseRef = useRef(onClose);
-  requestCloseRef.current = onClose;
+  const requestClose = () => {
+    if (editingReport && reportEditDirty.current && !window.confirm("放弃尚未保存的伴读编辑并退出？")) return;
+    onClose();
+  };
+  requestCloseRef.current = requestClose;
 
   const base = `/reader/${encodeURIComponent(targetType)}/${encodeURIComponent(targetId)}`;
 
@@ -403,7 +437,7 @@ export function TechnicalReadingWorkbench({
   const applyWorkspace = useCallback((next: ReadingWorkspaceResponse) => {
     setWs((current) => !current ? next : {
       ...next,
-      evaluation: current.evaluation ?? next.evaluation,
+      evaluation: (current.evaluation?.updated_at ?? "") > (next.evaluation?.updated_at ?? "") ? current.evaluation : next.evaluation,
       kept_item_id: current.kept_item_id || next.kept_item_id,
       external_report: editedExternalRevision.current &&
         current.external_revision === editedExternalRevision.current && next.external_revision === current.external_revision
@@ -624,6 +658,7 @@ export function TechnicalReadingWorkbench({
   };
 
   const clearChat = () => {
+    if (!window.confirm("永久清空当前文章的追问记录？")) return;
     void clearChatHistory();
   };
 
@@ -642,6 +677,8 @@ export function TechnicalReadingWorkbench({
   const showInternal = mode === "internal" && Boolean(ws);
   const showGemini = mode === "gemini" && Boolean(ws && (!source.needsDownload || ws.external_report));
   const hasSavedReading = Boolean(savedMode(ws));
+  const reportVersion = layoutMode === "source" || rightPanel !== "ai" || mode === "choose"
+    ? undefined : editableReport(ws, mode === "gemini" ? "external" : "internal")?.version;
   const sourceUrl = originalLink(ws);
   const badge = coverageLabel(ws);
   const title = ws?.title || articles?.find((article) => article.id === targetId)?.title || "AI 伴读";
@@ -659,6 +696,7 @@ export function TechnicalReadingWorkbench({
   const canAsk = canStart && Boolean(ws?.passages.length) && !streaming;
 
   function beginReportEdit(kind: EditableReport["kind"]) {
+    reportEditDirty.current = false;
     if (source.busy || streaming || chatStreaming || noteBusy) return;
     setNotice("");
     setEditingReport(editableReport(ws, kind));
@@ -668,6 +706,7 @@ export function TechnicalReadingWorkbench({
   const currentEdit = editingReport && editableReport(ws, editingReport.kind);
   const editor = editingReport && (
     <ReadingReportEditor initialMarkdown={editingReport.markdown}
+      onDirtyChange={(dirty) => { reportEditDirty.current = dirty; }}
       revision={currentEdit && currentEdit.version === editingReport.version && currentEdit.revision === editingReport.revision
         ? currentEdit.revision : null}
       onCancel={() => setEditingReport(null)}
@@ -686,8 +725,8 @@ export function TechnicalReadingWorkbench({
   );
 
   function back() {
-    if (mode === "choose" || hasSavedReading) {
-      onClose();
+    if (layoutMode === "source" || mode === "choose" || hasSavedReading) {
+      requestClose();
       return;
     }
     stopAiOperation(reportAbortRef.current);
@@ -735,7 +774,7 @@ export function TechnicalReadingWorkbench({
     ) : null;
 
   return (
-    <div className="tr-overlay" role="dialog" aria-modal="true" aria-label="AI 伴读工作台" onClick={onClose}>
+    <div className="tr-overlay" role="dialog" aria-modal="true" aria-label="AI 伴读工作台" onClick={requestClose}>
       <div className="tr-shell" onClick={(e) => e.stopPropagation()}>
         <header className={`tr-topbar${layoutMode === "source" ? " is-source" : ""}`}>
           <div className="tr-topbar-left">
@@ -892,8 +931,11 @@ export function TechnicalReadingWorkbench({
           </label>
         )}
 
-        {ws && !loading && layoutMode !== "source" && (
-          <ReadingCollectionActions ws={ws} onKept={(itemId) => {
+        {ws && !loading && (
+          <ReadingActions ws={ws} reportVersion={reportVersion} onEvaluated={(next, result) => {
+            setWs((current) => current && { ...current, evaluation: result.evaluation });
+            onEvaluated?.(next, result);
+          }} onKept={(itemId) => {
             const isPaper = ws.attachment.kind === "pdf";
             setWs((current) => current && {
               ...current, kept_item_id: itemId,
@@ -1217,6 +1259,7 @@ export function TechnicalReadingWorkbench({
 }
 
 export function TechnicalReadingAction({
+  onEvaluated,
   targetType, targetId, modelUid, onSavedNote, onClaimChanged, onSummaryChanged, onOriginalReady, articles, onKept, onClose, className = "v5-btn soft", label = "AI 伴读",
 }: Target & {
   articles?: ReadingArticle[];
@@ -1227,8 +1270,14 @@ export function TechnicalReadingAction({
 }) {
   const [activeId, setActiveId] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  // 推迟外层卡片更新，避免「没用」移除卡片时连同伴读一起卸载。
+  const session = useRef<{ notify?: () => void } | null>(null);
+  const latestEvaluationAt = useRef("");
   const close = useCallback(() => {
     setActiveId(null);
+    const notify = session.current?.notify;
+    session.current = null;
+    notify?.();
     onClose?.();
     triggerRef.current?.focus({ preventScroll: true });
   }, [onClose]);
@@ -1237,7 +1286,7 @@ export function TechnicalReadingAction({
       <button ref={triggerRef} type="button" className={className} aria-haspopup="dialog"
         aria-label={articles && articles.length > 1 ? `${label}，${articles.length} 篇来源` : label}
         title={label}
-        onClick={() => setActiveId(targetId)}
+        onClick={() => { session.current = {}; setActiveId(targetId); }}
       >
         <BookOpen size={14} aria-hidden="true" /> <span className="tr-entry-label">{label}</span>
         {articles && articles.length > 1 && <span className="tr-source-count">{articles.length} 篇</span>}
@@ -1253,9 +1302,16 @@ export function TechnicalReadingAction({
             onArticleChange={setActiveId}
             onSavedNote={onSavedNote}
             onClaimChanged={activeId === targetId ? onClaimChanged : undefined}
+            onEvaluated={activeId === targetId && onEvaluated ? (next, result) => {
+              const at = result.evaluation?.updated_at ?? "";
+              if (at < latestEvaluationAt.current) return;
+              latestEvaluationAt.current = at;
+              if (session.current) session.current.notify = () => onEvaluated(next, result);
+              else onEvaluated(next, result);
+            } : undefined}
             onSummaryChanged={activeId === targetId ? onSummaryChanged : undefined}
             onOriginalReady={activeId === targetId ? onOriginalReady : undefined}
-            onKept={onKept}
+            onKept={activeId === targetId ? onKept : undefined}
             onClose={close}
           />,
           document.querySelector(".workspace-app") || document.body,

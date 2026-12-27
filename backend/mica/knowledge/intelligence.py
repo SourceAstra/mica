@@ -116,6 +116,10 @@ class PreprocessedEntry:
     rule_id: str = ""
 
 
+class ScreeningContextChanged(Exception):
+    """旧输入已失效，换模型或拆条重试均无法恢复。"""
+
+
 class PartialScreeningFailure(Exception):
     def __init__(self, error: WorkspaceError, entries: list[PreprocessedEntry]):
         super().__init__(str(error))
@@ -393,7 +397,7 @@ def _screen_shard(
 
     def authorize(db: Any) -> None:
         if not observation_ids <= {r["id"] for r in live_preferences(db)}:
-            raise WorkspaceError("睡梦偏好或授权已变化，请重新筛选", 409)
+            raise ScreeningContextChanged("睡梦偏好或授权已变化，请重新筛选")
 
     t0 = time.monotonic()
     # 单条无从再拆：不复验，交给模型侧裁决，避免保守估算把长摘永久挡在门外

@@ -280,6 +280,7 @@ export function TasteModelDrawer({
 
   const rollbackTo = async (targetRevision: number) => {
     if (!taste || busy) return;
+    if (!window.confirm(`将认知画像回滚至 v${targetRevision}？当前版本仍保留在历史中。`)) return;
     setBusy(true);
     setError("");
     setNotice("");

@@ -1473,6 +1473,7 @@ export type ColumnSubtopicDoc = {
   summary: string;
   trust_tier?: "human_verified" | "ai_anchored" | "archived_vault";
   visibility?: "local_only" | "public_source";
+  brief_kind?: string;
 };
 
 export type ColumnSubtopic = {
@@ -1762,6 +1763,14 @@ export type TopicLinkedColumn = {
   explicit: boolean;
 };
 
+export const RESEARCH_USE_LABELS = {
+  engineering: "工程研发",
+  science: "科学研究",
+  evaluation: "技术评估",
+} as const;
+
+export type ResearchUse = keyof typeof RESEARCH_USE_LABELS;
+
 export type ResearchTopicView = {
   id: string;
   column_name: string;
@@ -1778,4 +1787,26 @@ export type ResearchTopicView = {
   web_findings: DeepIntelFinding[];
   synthesis_limits?: { vault: number; findings: number };
   synthesis: TopicSynthesis | null;
+  research_scope?: {
+    angle: string; test: string; private: boolean; stale: boolean;
+    research_use?: ResearchUse; public_goal?: string;
+  } | null;
+};
+
+export type TopicColumnSuggestions = {
+  result_id: string;
+  total_docs: number;
+  sampled_docs: number;
+  private: boolean;
+  public_only: boolean;
+  rejected_count: number;
+  empty_reason: "" | "insufficient_evidence" | "covered" | "no_open_question";
+  candidates: {
+    candidate_id: string;
+    name: string;
+    angle: string;
+    test: string;
+    keywords: string[];
+    evidence: { item_id: string; title: string; quote: string; brief_kind: string }[];
+  }[];
 };

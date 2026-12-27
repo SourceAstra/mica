@@ -12,8 +12,11 @@ import hashlib
 import json
 from typing import Any
 
+from mica.knowledge.cancellation import exclusive_task
 from mica.knowledge.deep_intel import branch_base_terms
 from mica.knowledge.relations import topic_clusters
+from mica.knowledge.topic_column import TopicColumnService, match_key as _match_key, read_scope
+from mica.knowledge.topic_column_prompts import SYNTHESIZE, research_prompt
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _now
 from mica.llm.runtime import parse_model_object
 
@@ -28,17 +31,15 @@ _CACHE_TABLE_SQL = """CREATE TABLE IF NOT EXISTS topic_synthesis_cache (
 )"""
 
 
-def _match_key(domain: str, title: str) -> str:
-    return f"{domain.strip().lower()}::{title.strip().lower()}"
-
-
 def _md_cell(val: Any) -> str:
     return str(val or "").replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").strip()
 
 
-def _evidence_hash(vault_docs: list[dict[str, Any]], findings: list[dict[str, Any]]) -> str:
+def _evidence_hash(vault_docs: list[dict[str, Any]], findings: list[dict[str, Any]], scope=None) -> str:
     parts = [f"v:{d.get('id')}:{d.get('page_id') or ''}:{d.get('updated_at') or ''}" for d in vault_docs]
     parts += [f"f:{f.get('id')}:{f.get('status')}:{f.get('impact')}:{f.get('created_at') or ''}" for f in findings]
+    if scope:
+        parts.append(json.dumps(scope, sort_keys=True, ensure_ascii=False))
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
 
 
@@ -50,10 +51,12 @@ class TopicResearchService:
         self.branches = branches
         self.deep_intel = deep_intel
         self.settings = settings
+        self.columns = TopicColumnService(workspace, branches, settings)
 
     def open(self) -> None:
         with self.workspace.connection(write=True) as db:
             db.execute(_CACHE_TABLE_SQL)
+            self.columns.open(db)
 
     def invalidate_cache(self, *, topic_key: str = "", domain: str = "") -> None:
         if topic_key:
@@ -93,8 +96,10 @@ class TopicResearchService:
         latest = self._read_latest_cache(topic_key)
         return latest[1] if latest and latest[0] == ev_hash else None
 
-    def _write_cache(self, topic_key: str, ev_hash: str, payload: dict[str, Any]) -> None:
+    def _write_cache(self, topic_key: str, ev_hash: str, payload: dict[str, Any], *, recheck=None) -> None:
         with self.workspace.connection(write=True) as db:
+            if recheck:
+                recheck(db)
             db.execute(
                 """INSERT INTO topic_synthesis_cache (topic_key, evidence_hash, payload_json, updated_at)
                    VALUES (?, ?, ?, ?)
@@ -141,9 +146,14 @@ class TopicResearchService:
         kept_item_ids = {str(f.get("kept_item_id") or "") for f in b_findings if f.get("status") == "kept" and f.get("kept_item_id")}
 
         # 仅匹配真实存在于智库的知识专栏与原始子专题，并排除已出现在 web_findings 中的同一篇文章
-        clusters = topic_clusters(self.workspace, limit=30, include_archive=False)
+        with self.workspace.connection() as db:
+            db.execute("BEGIN")
+            scope = read_scope(db, topic_id, bound_col)
+        clusters = topic_clusters(
+            self.workspace, limit=1, include_archive=False, column_name=bound_col or branch["domain"],
+        ) if scope is None else []
         col_cluster = next((c for c in clusters if c["topic"] == (bound_col or branch["domain"])), None)
-        col_name = col_cluster["topic"] if col_cluster is not None else branch["domain"]
+        col_name = bound_col if scope is not None else (col_cluster["topic"] if col_cluster else branch["domain"])
         col_docs = list(col_cluster.get("sample_docs") or []) if col_cluster else []
         sub_target = bound_sub or branch["name"]
         matched_sub = next(
@@ -161,7 +171,12 @@ class TopicResearchService:
             else None
         )
 
-        if matched_sub:
+        if scope is not None:
+            raw_vault = scope["evidence"]
+            tags = list(branch.get("keywords") or [])
+            if bound_col:
+                linked_column = {"column_name": bound_col, "subtopic_title": "", "doc_count": len(raw_vault), "explicit": True}
+        elif matched_sub:
             raw_vault = list(matched_sub.get("docs") or [])
             tags = list(dict.fromkeys(list(matched_sub.get("concepts") or []) + list(branch.get("keywords") or [])))
         else:
@@ -170,20 +185,29 @@ class TopicResearchService:
             raw_vault = (matched or col_docs)[:8]
             tags = list(dict.fromkeys(list(branch.get("keywords") or []) + branch_base_terms(branch["name"], col_name)[:4]))
 
-        vault_docs = self._enrich_vault_docs([d for d in raw_vault if str(d.get("id") or "") not in kept_item_ids])
+        unique_vault = [d for d in raw_vault if str(d.get("id") or "") not in kept_item_ids]
+        vault_docs = self._enrich_vault_docs(unique_vault) if scope is None else [
+            {k: doc[k] for k in ("id", "title", "summary", "trust_tier", "visibility", "brief_kind", "updated_at")}
+            for doc in unique_vault
+        ]
+        scope_view = {
+            "angle": scope["angle"], "test": scope["test"], "private": scope["private"], "stale": scope["stale"],
+            **{k: scope[k] for k in ("research_use", "public_goal") if scope.get(k)},
+            "version": _evidence_hash([], [], scope),
+        } if scope is not None else None
 
-        ev_hash = _evidence_hash(vault_docs, b_findings)
-        kept_hash = _evidence_hash(vault_docs, [f for f in b_findings if f.get("status") == "kept"])
+        ev_hash = _evidence_hash(vault_docs, b_findings, scope_view)
+        kept_hash = _evidence_hash(vault_docs, [f for f in b_findings if f.get("status") == "kept"], scope_view)
         cached: dict[str, Any] | None = None
         latest = self._read_latest_cache(topic_id)
-        if latest and latest[1].get("mode") == "model":
+        if latest and latest[1].get("mode") == "model" and not (scope_view or {}).get("stale"):
             c_hash, c_payload = latest
             v_ids = c_payload.get("selected_vault_ids")
             f_ids = c_payload.get("selected_finding_ids")
             if isinstance(v_ids, list) and isinstance(f_ids, list):
                 cur_v = [d for d in vault_docs if str(d.get("id") or "") in set(v_ids)]
                 cur_f = [f for f in b_findings if str(f.get("id") or "") in set(f_ids)]
-                stale = len(cur_v) != len(v_ids) or len(cur_f) != len(f_ids) or _evidence_hash(cur_v, cur_f) != c_hash
+                stale = len(cur_v) != len(v_ids) or len(cur_f) != len(f_ids) or _evidence_hash(cur_v, cur_f, scope_view) != c_hash
             else:
                 stale = c_hash not in (ev_hash, kept_hash)
             cached = {**c_payload, "stale": stale}
@@ -205,17 +229,20 @@ class TopicResearchService:
             "evidence_hash": ev_hash,
             "synthesis_limits": {"vault": MAX_SYNTHESIS_VAULT, "findings": MAX_SYNTHESIS_FINDINGS},
             "synthesis": cached,
+            "research_scope": scope_view,
         }
 
     @staticmethod
     def topic_has_local(topic: dict[str, Any]) -> bool:
         return any(d.get("visibility") != "public_source" for d in topic.get("vault_evidence") or []) or bool(
-            (topic.get("synthesis") or {}).get("has_local_only")
+            (topic.get("synthesis") or {}).get("has_local_only") or (topic.get("research_scope") or {}).get("private")
+            or (topic.get("research_scope") or {}).get("stale")
         )
 
     def has_local_vault(self, topic_id: str) -> bool:
         return self.topic_has_local(self.get_topic(topic_id))
 
+    @exclusive_task(lambda self, topic_id, **kwargs: topic_id)
     def synthesize_topic(
         self,
         topic_id: str,
@@ -227,6 +254,15 @@ class TopicResearchService:
         allow_local: bool = False,
     ) -> dict[str, Any]:
         topic = self.get_topic(topic_id)
+        scope = topic.get("research_scope")
+        if scope and scope["stale"]:
+            raise WorkspaceError("专题依据已变化，请核对原件", 409)
+
+        def recheck(db):
+            row = db.execute("SELECT column_name FROM domain_branches WHERE id=?", (topic_id,)).fetchone()
+            current = read_scope(db, topic_id, row[0]) if row else None
+            if not current or current["stale"] or _evidence_hash([], [], current) != scope["version"]:
+                raise WorkspaceError("专题依据已变化，请核对原件", 409)
         selected_vault = (
             [d for d in topic["vault_evidence"] if str(d.get("id") or "") in set(vault_ids)]
             if vault_ids is not None
@@ -237,7 +273,7 @@ class TopicResearchService:
             if finding_ids is not None
             else list(topic["web_findings"])
         )
-        ev_hash = _evidence_hash(selected_vault, selected_findings)
+        ev_hash = _evidence_hash(selected_vault, selected_findings, scope)
         if not force:
             cached = self._read_cache(topic["id"], ev_hash)
             if cached:
@@ -246,7 +282,7 @@ class TopicResearchService:
         if not (selected_vault or selected_findings):
             raise WorkspaceError("请至少勾选 1 篇库内原件或外网证据后再启动大模型合流研判。", 400)
 
-        has_local_only = any(d.get("visibility") != "public_source" for d in selected_vault)
+        has_local_only = bool(scope and scope["private"]) or any(d.get("visibility") != "public_source" for d in selected_vault)
         feed_vault = selected_vault[:MAX_SYNTHESIS_VAULT]
         feed_findings = selected_findings[:MAX_SYNTHESIS_FINDINGS]
         truncated = {
@@ -279,23 +315,31 @@ class TopicResearchService:
                 for f in feed_findings
             ],
         }
+        if scope:
+            payload.update(core_question=scope["angle"], gaps_to_verify=scope["test"])
+            if scope.get("public_goal"):
+                payload["public_goal"] = scope["public_goal"]
+        rubric = research_prompt(SYNTHESIZE, scope.get("research_use", ""), "synthesize") if scope else (
+            "提炼时间演进、关键实证参数、路线分歧与对比矩阵，每条结论尽量落到具体证据与指标。"
+        )
         try:
             reply = self.settings.invoke_pool_model(
                 app="research",
                 usage_app="research",
                 model_uid=model_uid,
                 has_local_only=has_local_only,
-                allow_local=allow_local,
+                allow_local=allow_local and not (scope and scope["private"]),
                 strict_model=False,
                 validate_reply=lambda raw: parse_model_object(raw, overview=dict),
                 system=(
                     "你是个人知识库专题研究合流研判助手（领域无关）。请综合库内原件与按时间收集的外网证据链，"
-                    "提炼时间演进、关键实证参数、路线分歧与对比矩阵，避免泛泛套话，每条结论尽量落到具体证据与指标。"
-                    "严格只输出 JSON："
+                    + rubric
+                    + "\n严格只输出 JSON："
                     '{"overview":{"headline":"","bullets":[]},"deep":{"headline":"","bullets":[]},'
                     '"debate":{"headline":"","bullets":[]},"comparison_matrix":[{"dimension":"","summary":"","evidence_source":""}]}'
                 ),
                 messages=[{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+                **({"before_send": recheck} if scope else {}),
             )
         except WorkspaceError:
             raise
@@ -339,7 +383,7 @@ class TopicResearchService:
             "stale": False,
             "updated_at": _now(),
         }
-        self._write_cache(topic["id"], ev_hash, synthesis)
+        self._write_cache(topic["id"], ev_hash, synthesis, recheck=recheck if scope else None)
         return {"topic_id": topic["id"], "cached": False, "synthesis": synthesis}
 
     def generate_brief(

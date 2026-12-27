@@ -30,7 +30,7 @@ import type {
   Output,
   SourceSuggestion,
 } from "./types";
-import { MicaLogoMark } from "./ui";
+import { confirmDialog, MicaLogoMark } from "./ui";
 import "./onboarding.css";
 
 export type Persona = {
@@ -614,10 +614,17 @@ export function WorkspaceEntry({
     },
     receive: async () => {
       const wasActive = Boolean(snapshot?.active);
+      const removed = snapshot?.active?.profile.domains.filter((domain) => !snapshot.draft?.profile.domains.includes(domain)) ?? [];
+      if (removed.length && !await confirmDialog({
+        title: "确认移除关注主题",
+        message: `将从画像移除「${removed.join("」、「")}」，对应的研究方向和睡梦偏好将不再参与筛选。确定移除吗？`,
+        confirmLabel: "移除并保存", cancelLabel: "取消", danger: true,
+      })) return;
       const activated = await api<Snapshot>("/onboarding/activate", {
         method: "POST",
         body: JSON.stringify({
           revision_id: revision,
+          removed_domains: removed,
           start_sources: selectedSources.length > 0,
           ...(keywordOverride !== null || (!wasActive && selectedKeywords.length) ? { high_keywords: selectedKeywords } : {}),
           ...(!wasActive && sourcePlan?.exclude_keywords.length ? { exclude_keywords: sourcePlan.exclude_keywords } : {}),
@@ -751,6 +758,11 @@ export function WorkspaceEntry({
           <span className="onb-brand-sub">Personal AI Think Tank</span>
         </a>
         <div className="onb-header-tools">
+          {snapshot?.active && (
+            <button type="button" disabled={busy} onClick={() => setEditing(false)}>
+              返回
+            </button>
+          )}
           <a className="onb-guide-link" href="/#help">
             使用指南
           </a>
@@ -1200,11 +1212,6 @@ export function WorkspaceEntry({
             </button>
           )}
           {snapshot?.draft && <span>草案已保存在本机</span>}
-          {snapshot?.active && (
-            <button type="button" disabled={busy} onClick={() => setEditing(false)}>
-              返回当前已生效配置
-            </button>
-          )}
         </footer>
       </main>
     </div>

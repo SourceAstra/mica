@@ -11,7 +11,9 @@ import shutil
 import sqlite3
 import tempfile
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from functools import wraps
+from threading import local
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -181,6 +183,32 @@ def _validate_figure_bytes(ext: str, data: bytes) -> None:
         raise WorkspaceError("图片文件已损坏或无法解码", 422) from exc
 
 
+def object_writer(func):
+    """首次落盘才取共享锁，直到引用事务结束；嵌套写入共用最外层作用域。"""
+    @wraps(func)
+    def protected(owner, *args, **kwargs):
+        workspace = owner if isinstance(owner, WorkspaceStore) else owner.workspace
+        scope = workspace._object_scope
+        if hasattr(scope, "stack"):
+            return func(owner, *args, **kwargs)
+        with ExitStack() as scope.stack:
+            try:
+                return func(owner, *args, **kwargs)
+            finally:
+                del scope.stack
+
+    return protected
+
+
+def guard_figures(func):
+    @wraps(func)
+    def guarded(owner, *args, **kwargs):
+        workspace = owner if isinstance(owner, WorkspaceStore) else owner.workspace
+        with file_lock(workspace.root / ".figures.lock"):
+            return func(owner, *args, **kwargs)
+    return guarded
+
+
 class WorkspaceStore:
     """每次操作独立连接；CAS 先持久化，SQLite 短事务只提交引用。"""
 
@@ -188,6 +216,7 @@ class WorkspaceStore:
         from mica.config import runtime_config
 
         self.root = Path(root)
+        self._object_scope = local()
         runtime_config.set_data_root(self.root)
         self.db_path = self.root / "runtime.sqlite"
         self.objects = self.root / "objects" / "sha256"
@@ -289,9 +318,17 @@ class WorkspaceStore:
 
     @contextmanager
     def object_maintenance(self, *, exclusive: bool) -> Iterator[None]:
+        scope = self._object_scope
+        if not exclusive and getattr(scope, "shared", False):
+            yield
+            return
         try:
             with file_lock(self.root / ".gc-maintenance.lock", exclusive=exclusive, blocking=False):
-                yield
+                scope.shared = not exclusive
+                try:
+                    yield
+                finally:
+                    del scope.shared
         except BlockingIOError as exc:
             raise WorkspaceError("对象存储正在读写或维护，请稍后重试", 409) from exc
 
@@ -304,16 +341,21 @@ class WorkspaceStore:
         self._sync_dir(path.parent)
 
     @contextmanager
-    def connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    def connection(self, *, write: bool = False, deferred: bool = False) -> Iterator[sqlite3.Connection]:
         db = sqlite3.connect(self.db_path, timeout=30)
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA synchronous=FULL")
             if write:
-                db.execute("BEGIN IMMEDIATE")
+                db.execute("BEGIN" if deferred else "BEGIN IMMEDIATE")
             yield db
             db.commit()
+        except sqlite3.OperationalError as exc:
+            db.rollback()
+            if deferred and getattr(exc, "sqlite_errorcode", 0) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_BUSY_SNAPSHOT):
+                raise WorkspaceError("复核期间数据已变化，请重试", 409) from exc
+            raise
         except BaseException:
             db.rollback()
             raise
@@ -465,6 +507,9 @@ class WorkspaceStore:
         return data
 
     def write_object(self, data: bytes) -> str:
+        scope = self._object_scope
+        if hasattr(scope, "stack") and not getattr(scope, "shared", False):
+            scope.stack.enter_context(self.object_maintenance(exclusive=False))
         digest = hashlib.sha256(data).hexdigest()
         target = self._path(digest)
         self._mkdir(target.parent)
@@ -651,6 +696,7 @@ class WorkspaceStore:
         self.read_object(item["source_sha256"])
         return self._path(item["source_sha256"]), item["filename"], item["media_type"]
 
+    @object_writer
     def import_item(
         self,
         *,
@@ -912,6 +958,7 @@ class WorkspaceStore:
             self.sync_search(item_id=item_id)
         return updated
 
+    @object_writer
     def reconcile_item_texts(self) -> None:
         """信任元数据按批迁移，仅正文变化时读取 CAS；并发冲突保留重试入口。"""
         from . import runlog
@@ -988,6 +1035,7 @@ class WorkspaceStore:
             with self.connection(write=True) as db:
                 db.execute("INSERT OR IGNORE INTO workspace_meta(key,value) VALUES (?,?)", (marker, "1"))
 
+    @object_writer
     def import_anchored_item(
         self,
         *,
@@ -1155,6 +1203,8 @@ class WorkspaceStore:
             ts = _now()
             meta.update(visibility=visibility, updated_at=ts)
             db.execute("UPDATE item_revisions SET metadata=? WHERE revision_id=?", (_json(meta), meta["revision_id"]))
+            if visibility == "local_only":
+                catalog.invalidate_item_derivations(db, item_id)
             # 派生知识页随源资料声明同步：可见性是其从本条资料继承的严格化结果
             if self._knowledge_tables(db):
                 pages = db.execute(
@@ -1329,6 +1379,16 @@ class WorkspaceStore:
                     db.execute("DELETE FROM library_topics WHERE topic=?", (old,))
             else:
                 db.execute("UPDATE library_topics SET topic=? WHERE topic=?", (new, old))
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='topic_column_suggest_cache'").fetchone():
+                db.execute("DELETE FROM topic_column_suggest_cache WHERE column_name IN (?,?)", (old, new))
+            if not db.execute("SELECT 1 FROM library_topics WHERE topic=?", (old,)).fetchone():
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='domain_branches'").fetchone():
+                    db.execute("UPDATE domain_branches SET column_name=? WHERE column_name=?", (new, old))
+                db.execute("UPDATE user_notes SET topic=? WHERE topic=?", (new, old))
+                try:
+                    db.execute("UPDATE item_groups SET topic=? WHERE topic=?", (new, old))
+                except sqlite3.IntegrityError as exc:
+                    raise WorkspaceError("目标专栏存在同名分组，请先重命名分组", 409) from exc
         if renamed_items or pages:
             self.sync_search(reconcile=True)
         return {"topic": old, "new_topic": new, "items": len(renamed_items), "skipped_items": len(skipped_items), "pages": pages}
@@ -1510,7 +1570,7 @@ class WorkspaceStore:
         if not name or len(name) > 60:
             raise WorkspaceError("分组名须为1至60字符", 422)
         with self.connection(write=True) as db:
-            row = db.execute("SELECT domain FROM item_groups WHERE id=?", (group_id,)).fetchone()
+            row = db.execute("SELECT topic FROM item_groups WHERE id=?", (group_id,)).fetchone()
             if not row:
                 raise WorkspaceError("分组不存在", 404)
             if db.execute(
@@ -1618,6 +1678,7 @@ class WorkspaceStore:
             if "delivery_receipts" in tables:
                 db.execute("DELETE FROM delivery_receipts WHERE item_id=?", (item_id,))
             db.execute("DELETE FROM item_revisions WHERE item_id=?", (item_id,))
+            catalog.invalidate_item_derivations(db, item_id)
             db.execute("DELETE FROM items WHERE id=?", (item_id,))
         self.sync_search(item_id=item_id, reconcile=bool(linked_page_ids))
         return {"deleted": item_id, "deleted_page_ids": linked_page_ids}
@@ -1903,6 +1964,7 @@ class WorkspaceStore:
             if (norm := cls._normalize_output_title(str(row["title"] or "")))
         }
 
+    @object_writer
     def create_output(
         self,
         *,
@@ -2122,6 +2184,7 @@ class WorkspaceStore:
             else {"output": output, "body": body}
         )
 
+    @object_writer
     def update_output(
         self,
         output_id: str,
@@ -2198,6 +2261,7 @@ class WorkspaceStore:
                 (item["revision_id"], ts, item_id),
             )
             db.execute("DELETE FROM material_briefs WHERE item_id=?", (item_id,))
+            catalog.invalidate_item_derivations(db, item_id)
         self.sync_search(item_id=item_id, reconcile=True)
         for hook in self._withdraw_hooks:
             hook(item)
@@ -2250,6 +2314,12 @@ class WorkspaceStore:
             "next_offset": offset + len(notes) if offset + len(notes) < total else None,
         }
 
+    @staticmethod
+    def _note_citations(value: Any) -> list[dict[str, Any]]:
+        if not isinstance(value, list) or any(not isinstance(c, dict) or not isinstance(c.get("excerpt", ""), str) for c in value):
+            raise WorkspaceError("笔记引用应为对象数组，摘录应为文本", 422)
+        return value
+
     def create_note(
         self,
         *,
@@ -2267,7 +2337,7 @@ class WorkspaceStore:
             raise WorkspaceError("笔记标题与正文不能为空或超出长度限制", 422)
         ts = _now()
         note_id = _id()
-        clean_citations = citations if isinstance(citations, list) else []
+        clean_citations = self._note_citations(citations if citations is not None else [])
         with self.connection(write=True) as db:
             db.execute(
                 "INSERT INTO user_notes VALUES (?,?,?,?,?,?,?,?)",
@@ -2340,7 +2410,7 @@ class WorkspaceStore:
             if row is None:
                 raise WorkspaceError("笔记不存在", 404)
         words = workspace_words(self)
-        citations = json.loads(row["citations_json"])
+        citations = self._note_citations(json.loads(row["citations_json"]))
         source_id = next((c.get("source_item_id") for c in citations if c.get("source_item_id")), None)
         title = f"{words['research_memo']}: {row['title']}"
         cite_lines = "\n".join(
@@ -2621,37 +2691,30 @@ class WorkspaceStore:
             raise WorkspaceError("配图不存在", 404)
         return target
 
-    def delete_figure(self, output_id: str, name: str) -> dict[str, Any]:
+    @staticmethod
+    def figure_references(body: str) -> Iterator[tuple[str, str, str]]:
         from urllib.parse import unquote
 
-        target = self.get_figure_path(output_id, name)
+        for match in re.finditer(r"!\[[^\]]*\]\(/api/v1/(?:outputs/([^/]+)/figures|figures/shared/([^/]+))/([^)\s]+)\)", body):
+            output, group, name = match.groups()
+            yield output, group, Path(unquote(name.split("?", 1)[0]).replace("\\", "/")).name
+
+    def _check_figure_references(self, owner: str, names: set[str] | None = None, *, shared: bool = True) -> None:
+
         with self.connection() as db:
-            has_releases = db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='studio_releases'"
-            ).fetchone()
-            if has_releases:
-                rows = db.execute(
-                    """SELECT r.body_hash
-                       FROM studio_releases sr
-                       JOIN output_revisions r ON r.revision_id = sr.revision_id
-                       WHERE sr.output_id=?""",
-                    (output_id,),
-                ).fetchall()
-                for (body_hash,) in rows:
-                    try:
-                        body_text = self.read_object(body_hash).decode("utf-8")
-                    except Exception:
-                        continue
-                    for m in re.finditer(
-                        r"!\[[^\]]*\]\(/api/v1/outputs/([^/]+)/figures/([^)\s]+)\)",
-                        body_text,
-                    ):
-                        ref_oid = m.group(1)
-                        ref_name = unquote(m.group(2).split("?", 1)[0])
-                        if ref_oid == output_id and Path(ref_name.replace("\\", "/")).name == target.name:
-                            raise WorkspaceError(
-                                f"配图「{target.name}」已被定稿版本引用，禁止删除", 409
-                            )
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='studio_releases'").fetchone():
+                return
+            rows = db.execute("""SELECT DISTINCT r.body_hash FROM studio_releases s
+                                 JOIN output_revisions r ON r.revision_id=s.revision_id""").fetchall()
+        for (digest,) in rows:
+            for output, group, name in self.figure_references(self.read_object(digest).decode("utf-8")):
+                if (group if shared else output) == owner and (names is None or name in names):
+                    raise WorkspaceError(f"配图「{name}」已被定稿版本引用，禁止删除", 409)
+
+    @guard_figures
+    def delete_figure(self, output_id: str, name: str) -> dict[str, Any]:
+        target = self.get_figure_path(output_id, name)
+        self._check_figure_references(output_id, {target.name}, shared=False)
         target.unlink()
         return {"deleted": target.name}
 
@@ -2712,9 +2775,12 @@ class WorkspaceStore:
         d = self._shared_root() / group_id
         return sum(1 for p in d.iterdir() if p.is_file() and not p.is_symlink()) if d.is_dir() else 0
 
+    @guard_figures
     def delete_figure_group(self, group_id: str, *, delete_files: bool = True) -> dict[str, Any]:
         if not re.fullmatch(r"[0-9a-f]{32}", group_id or ""):
             raise WorkspaceError("配图分组标识无效", 422)
+        if delete_files:
+            self._check_figure_references(group_id)
         with self.connection(write=True) as db:
             if db.execute("SELECT 1 FROM figure_groups WHERE id=?", (group_id,)).fetchone() is None:
                 raise WorkspaceError("配图分组不存在", 404)
@@ -2787,6 +2853,8 @@ class WorkspaceStore:
         }
 
     def get_shared_figure_path(self, group_id: str, name: str) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{32}", group_id or ""):
+            raise WorkspaceError("配图分组标识无效", 422)
         clean = Path(name.replace("\\", "/")).name
         if not clean or clean in (".", ".."):
             raise WorkspaceError("配图名称无效", 400)
@@ -2796,13 +2864,15 @@ class WorkspaceStore:
             raise WorkspaceError("配图不存在", 404)
         return target
 
+    @guard_figures
     def delete_shared_figures(self, group_id: str, names: list[str]) -> dict[str, Any]:
         if not re.fullmatch(r"[0-9a-f]{32}", group_id or ""):
             raise WorkspaceError("配图分组标识无效", 422)
         deleted: list[str] = []
         missing: list[str] = []
-        for n in names[:200]:
-            clean = Path(str(n).replace("\\", "/")).name
+        targets = [Path(str(n).replace("\\", "/")).name for n in names[:200]]
+        self._check_figure_references(group_id, set(targets))
+        for clean in targets:
             try:
                 target = self.get_shared_figure_path(group_id, clean)
             except WorkspaceError:

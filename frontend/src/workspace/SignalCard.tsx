@@ -12,6 +12,7 @@ import { api, message } from "./api";
 import {
   normalizeUnifiedVerdict,
   submitUnifiedFeedback,
+  type EvaluateResponse,
   SignalFeedbackBar,
   UNIFIED_VERDICT_LABELS,
 } from "./EvaluationBadge";
@@ -135,6 +136,17 @@ export function SignalCard({
   const isMutedFeedback = activeVerdict === "known" || activeVerdict === "too_shallow";
   const isHighValue = activeVerdict === "high_value";
 
+  const applyFeedback = (next: UnifiedFeedbackVerdict, res: EvaluateResponse) => {
+    const resolved = normalizeUnifiedVerdict(res.verdict, res.evaluation) ?? next;
+    setVerdict(resolved);
+    setEvalState(res.evaluation ?? null);
+    if (next === "irrelevant" && onDismissed) {
+      onDismissed(signal, res.effect, res.taste_revision ?? undefined);
+    } else {
+      onFeedback(UNIFIED_VERDICT_LABELS[next], res.effect, res.taste_revision ?? undefined, resolved, res.evaluation ?? null);
+    }
+  };
+
   const handleFeedback = async (next: UnifiedFeedbackVerdict) => {
     const claimId = readingClaim?.id ?? "";
     if (busy || (next === activeVerdict && claimId === (evalState?.reading_claim_id ?? ""))) return;
@@ -144,14 +156,7 @@ export function SignalCard({
     if (next !== "irrelevant") setVerdict(next);
     try {
       const res = await submitUnifiedFeedback("signal_cluster", signal.id, next, undefined, undefined, claimId);
-      const resolved = normalizeUnifiedVerdict(res.verdict, res.evaluation) ?? next;
-      setVerdict(resolved);
-      setEvalState(res.evaluation ?? null);
-      if (next === "irrelevant" && onDismissed) {
-        onDismissed(signal, res.effect, res.taste_revision ?? undefined);
-      } else {
-        onFeedback(UNIFIED_VERDICT_LABELS[next], res.effect, res.taste_revision ?? undefined, resolved, res.evaluation ?? null);
-      }
+      applyFeedback(next, res);
     } catch (e) {
       setVerdict(prevVerdict);
       setLocalError(message(e));
@@ -356,6 +361,7 @@ export function SignalCard({
                   id: member.candidate_id,
                   title: member.title,
                 }))}
+                onEvaluated={applyFeedback}
                 onClaimChanged={setReadingClaim}
                 onOriginalReady={() => setOriginalFetched(true)}
                 onSummaryChanged={(nextSummary, nextTitle) => {

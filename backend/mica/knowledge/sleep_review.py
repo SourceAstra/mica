@@ -14,6 +14,7 @@ from typing import Any, Callable, Protocol
 from urllib.parse import parse_qs, urlsplit
 
 from . import runlog
+from .cancellation import LeaseHeartbeat
 from .adapters import CI_BUILD_TAG_REASON, get_adapter_cap, search_budget_adapter_names
 from .domain_policy import policy_for
 from .discovery_lineage import approved_recommendation_scope, approved_search_scope, domain_gap_version, profile_query, query_version, search_route, version_of
@@ -283,14 +284,14 @@ class SleepReview:
             )""")
             run_columns = {row[1] for row in db.execute("PRAGMA table_info(sleep_review_runs)")}
             for name, spec in (("attempts", "INTEGER NOT NULL DEFAULT 0"), ("lease_id", "TEXT"),
-                               ("retry_at", "TEXT"), ("checkpoint_json", "TEXT")):
+                               ("retry_at", "TEXT"), ("checkpoint_json", "TEXT"), ("heartbeat_at", "TEXT")):
                 if name not in run_columns:
                     db.execute(f"ALTER TABLE sleep_review_runs ADD COLUMN {name} {spec}")
             # 启动恢复被进程中断的未完成运行，确保同日可补跑。
             db.execute(
                 """UPDATE sleep_review_runs SET finished_at=COALESCE(started_at,:now),lease_id=NULL,
-                   retry_at=:now,result_json=:result WHERE finished_at IS NULL""",
-                {"now": _now(), "result": _json({"status": "failed", "error": "服务重启中断，未复盘项保留待补跑"})},
+                   retry_at=:now,result_json=:result WHERE finished_at IS NULL AND COALESCE(heartbeat_at,started_at)<:stale""",
+                {"now": _now(), "stale": (datetime.fromisoformat(_now()) - _LEASE_TIMEOUT).isoformat(timespec="microseconds"), "result": _json({"status": "failed", "error": "服务重启中断，未复盘项保留待补跑"})},
             )
             db.execute("""CREATE TABLE IF NOT EXISTS sleep_review_state (
                 id INTEGER PRIMARY KEY CHECK (id=1),
@@ -744,7 +745,7 @@ class SleepReview:
             stale = (datetime.fromisoformat(now) - _LEASE_TIMEOUT).isoformat(timespec="microseconds")
             db.execute(
                 """UPDATE sleep_review_runs SET finished_at=?,lease_id=NULL,result_json=?
-                   WHERE day<? AND finished_at IS NULL AND started_at<?""",
+                   WHERE day<? AND finished_at IS NULL AND COALESCE(heartbeat_at,started_at)<?""",
                 (now, _json({"status": "failed", "error": "睡梦运行超时，未发布的反馈留待下次巩固"}), day, stale),
             )
             if row:
@@ -752,7 +753,7 @@ class SleepReview:
                 retryable = status in ("failed", "partially_reviewed", *_RETRYABLE_REVIEWS)
                 if row["finished_at"] and (not retryable or not row["retry_at"]):
                     return None
-                if (not row["finished_at"] and row["started_at"] > stale) or (row["retry_at"] or "") > now:
+                if (not row["finished_at"] and (row["heartbeat_at"] or row["started_at"]) > stale) or (row["retry_at"] or "") > now:
                     return None
                 if row["attempts"] >= 4:
                     db.execute(
@@ -778,8 +779,8 @@ class SleepReview:
             else:
                 initial = {"at": start, "id": ""}
             db.execute(
-                """UPDATE sleep_review_runs SET started_at=?,finished_at=NULL,lease_id=?,retry_at=NULL,
-                   attempts=attempts+1,result_json='{}' WHERE day=?""", (now, lease, day),
+                """UPDATE sleep_review_runs SET started_at=?,heartbeat_at=?,finished_at=NULL,lease_id=?,retry_at=NULL,
+                   attempts=attempts+1,result_json='{}' WHERE day=?""", (now, now, lease, day),
             )
             return initial, json.loads(row["checkpoint_json"] or "{}") if row else {}
 
@@ -815,7 +816,7 @@ class SleepReview:
         stale = (datetime.fromisoformat(_now()) - _LEASE_TIMEOUT).isoformat(timespec="microseconds")
         updated = db.execute("""UPDATE sleep_review_runs SET checkpoint_json=json_set(
             checkpoint_json,'$.requests',COALESCE(json_extract(checkpoint_json,'$.requests'),0)+1)
-            WHERE day=? AND lease_id=? AND started_at>? AND json_extract(checkpoint_json,'$.state')='started'
+            WHERE day=? AND lease_id=? AND COALESCE(heartbeat_at,started_at)>? AND json_extract(checkpoint_json,'$.state')='started'
               AND COALESCE(json_extract(checkpoint_json,'$.requests'),0)<?""",
             (day, lease, stale, calls_budget),
         ).rowcount
@@ -856,11 +857,13 @@ class SleepReview:
             if row.get("verdict") != "known" and not row.get("revoked") and ev.get("title") and ev.get("domain"):
                 pre_excerpts[row["article_key"]] = self._article_excerpt(ev)
         now = _now()
-        ingested = 0
         needs_reconcile = False
         with self.workspace.connection(write=True) as db:
-            if not db.execute("SELECT 1 FROM sleep_review_runs WHERE day=? AND lease_id=?", (day, lease)).fetchone():
+            run = db.execute("""SELECT json_extract(checkpoint_json,'$.ingested') FROM sleep_review_runs
+                                WHERE day=? AND lease_id=?""", (day, lease)).fetchone()
+            if run is None:
                 return None
+            ingested = run[0] or 0
             sleep_cfg = self._sleep_runtime_config(db)
             if not sleep_cfg["enabled"]:
                 db.execute(
@@ -951,6 +954,9 @@ class SleepReview:
                    ON CONFLICT(id) DO UPDATE SET cursor_at=excluded.cursor_at, cursor_id=excluded.cursor_id, updated_at=excluded.updated_at""",
                 (cursor["at"], cursor["id"], now),
             )
+            db.execute("""UPDATE sleep_review_runs SET checkpoint_json=json_set(
+                       COALESCE(checkpoint_json,'{}'),'$.ingested',?) WHERE day=? AND lease_id=?""",
+                       (ingested, day, lease))
             return {
                 "ingested": ingested,
                 "cursor": cursor,
@@ -1280,12 +1286,24 @@ class SleepReview:
                 break
         return plans
 
+    def _renew_run(self, day: str, lease: str) -> bool:
+        now = _now()
+        stale = (datetime.fromisoformat(now) - _LEASE_TIMEOUT).isoformat(timespec="microseconds")
+        with self.workspace.connection(write=True) as db:
+            return bool(db.execute(
+                """UPDATE sleep_review_runs SET heartbeat_at=? WHERE day=? AND lease_id=?
+                   AND finished_at IS NULL AND COALESCE(heartbeat_at,started_at)>?""",
+                (now, day, lease, stale),
+            ).rowcount)
+
     def run(self, *, day: str, start: str, cutoff: str, use_model: bool = False, auto_search: bool | None = None) -> None:
         started, lease = _now(), _id()
         claim = self._claim(day, start, started, lease)
         if not claim:
             return
         cursor, checkpoint = claim
+        heartbeat = LeaseHeartbeat(lambda: self._renew_run(day, lease), _LEASE_TIMEOUT.total_seconds() / 3)
+        heartbeat.start()
         try:
             ingested_info = self._ingest_queue(day, cursor, cutoff, lease)
             if ingested_info is None:
@@ -1467,8 +1485,9 @@ class SleepReview:
                     ],
                 )
                 model_fb_ids = {row["id"] for row in model_samples if row["id"] in live_fb_ids}
-                result["reviews"], result["articles"] = reviewed_rows, len(reviewed_articles)
-                result["model_articles"] = len(model_fb_ids)
+                result["reviews"] = checkpoint.get("reviews", []) + reviewed_rows
+                result["articles"] = len(result["reviews"])
+                result["model_articles"] = checkpoint.get("model_articles", 0) + len(model_fb_ids)
                 result["local_articles"] = max(0, result["articles"] - result["model_articles"])
                 result["model_batch_sends"] = len(completed_batches)
                 result["model_chunk_sends"] = sum(
@@ -1576,9 +1595,14 @@ class SleepReview:
                         replay_gate=changelog.get("replay_gate") or {},
                         rule_replay=changelog.get("rule_replay") or {},
                     )
+                # 仅累计已提交的统计，重试时不重复应用旧贡献。
+                counters = ("effective_changes", "model_batch_sends", "model_chunk_sends")
+                for key in counters:
+                    result[key] += checkpoint.get(key, 0)
                 resume = _json({
                     **{key: result[key] for key in (
                         "requests", "input_tokens", "output_tokens", "estimated_input_tokens",
+                        "ingested", "reviews", "model_articles", *counters,
                     )},
                 }) if retry_at else None
                 db.execute("""UPDATE sleep_review_runs SET finished_at=?,cursor_at=?,cursor_id=?,result_json=?,
@@ -1600,6 +1624,9 @@ class SleepReview:
                            retry_at=CASE WHEN attempts<4 THEN ? ELSE NULL END,result_json=?
                            WHERE day=? AND lease_id=?""",
                            (now, retry, _json({"status": "failed", "error": "睡梦结果未发布，反馈保留供重试"}), day, lease))
+
+        finally:
+            heartbeat.stop()
 
     @staticmethod
     def _sleep_flags(db: Any) -> dict[str, Any]:

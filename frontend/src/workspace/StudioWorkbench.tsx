@@ -1,3 +1,4 @@
+import { useAsyncAction } from "./useAsyncAction";
 import { createPortal } from "react-dom";
 import { TechnicalReadingWorkbench } from "./TechnicalReading";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -63,7 +64,7 @@ import { StudioActions } from "./StudioActions";
 import { CUSTOM_PPT_SKILL, PptGenerateModal, StudioPptPreview, sortPptSkills } from "./StudioPptPreview";
 import type { PptEngine, PptSkillMeta, PresentationStatus } from "./StudioPptPreview";
 import { VersionCompareView } from "./VersionCompareView";
-import { Empty, FullscreenButton, LocalBadge, Modal, StatusPill, WorkspaceDetail, useFullscreen, withLocalConfirm } from "./ui";
+import { Empty, FullscreenButton, LocalBadge, Modal, StatusPill, WorkspaceDetail, confirmDialog, useElapsedSeconds, useFullscreen, withLocalConfirm } from "./ui";
 
 type CanvasView =
   | "read"
@@ -194,6 +195,7 @@ export function StudioWorkbench({
   const [savedAt, setSavedAt] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const actions = useAsyncAction(setError);
   const [notice, setNotice] = useState("");
 
   const [canvasView, setCanvasView] = useState<CanvasView>(() =>
@@ -221,7 +223,7 @@ export function StudioWorkbench({
   const [variants, setVariants] = useState<ChannelVariant[]>([]);
   const [selChannel, setSelChannel] = useState<ChannelVariant["channel"]>("wechat_official_account");
   const [variantBusy, setVariantBusy] = useState("");
-  const [variantAccountLabel, setVariantAccountLabel] = useState("");
+  const [variantAccountLabel, setVariantAccountLabel] = useState<Record<string, string>>({});
   const [variantPreview, setVariantPreview] = useState<{ title: string; safe_html: string } | null>(null);
 
   // 配图、拖拽与截图插入
@@ -234,6 +236,8 @@ export function StudioWorkbench({
 
   // 右侧工作台：AI 助手 / 关联智库 / 配图
   const [poolModels, setPoolModels] = useState<ModelPoolEntry[]>([]);
+  const [poolApps, setPoolApps] = useState<Record<string, string[]>>({});
+  const [poolActiveUid, setPoolActiveUid] = useState("");
   const [selectedModelUid, setSelectedModelUid] = useState("");
   const [chatMsgs, setChatMsgs] = useState<StudioChatMessage[]>([]);
   const [chatInput, setChatInput] = useState("");
@@ -472,6 +476,12 @@ export function StudioWorkbench({
   const titleDirty = title.trim() !== (record.title || "").trim();
   const isAiStreaming = aiPhase === "drafting";
   const isAiBusy = aiPhase === "drafting" || aiPhase === "auditing" || aiPhase === "finalizing";
+  const aiElapsedSec = useElapsedSeconds(isAiBusy || chatBusy);
+  const writingModelLabel = useMemo(() => {
+    const raw = (aiPhase === "drafting" && aiStreamModel) || selectedModelUid || poolApps.writing?.[0] || poolActiveUid || "";
+    const hit = raw ? poolModels.find((m) => m.uid === raw || m.model_id === raw || m.label === raw) : undefined;
+    return hit ? modelChoiceLabel(hit, poolModels) : raw || "默认写作模型";
+  }, [aiPhase, aiStreamModel, selectedModelUid, poolApps, poolActiveUid, poolModels]);
   const shareUrl = dirty || isAiStreaming || needsRelease ? undefined : `/api/v1/outputs/${encodeURIComponent(outputId)}/share-html?download=1`;
   const hasPpt = Boolean(pptStatus?.decks.length);
   const showPptAction = !pptStatus || hasPpt || pptStatus.generation_enabled;
@@ -480,18 +490,23 @@ export function StudioWorkbench({
   // 审计严格度与定稿范围按文档用途自动判定，与 AI 流水线同一条规则（公众号类 = 对外）
   const outlet = brief?.doc_type === "wechat_article" ? "external" : "internal";
 
+  const applyModelPool = useCallback((poolRes: ModelPoolResponse) => {
+    const enabled = (poolRes.models || []).filter((m) => m.enabled);
+    setPoolModels(enabled);
+    setPoolApps(poolRes.apps || {});
+    setPoolActiveUid(poolRes.active_model_uid || "");
+    const nextUid = enabled.some((m) => m.uid === selectedModelUid) ? selectedModelUid : "";
+    setSelectedModelUid(nextUid);
+    return nextUid;
+  }, [selectedModelUid]);
+
   const refreshModels = useCallback(async () => {
     try {
-      const poolRes = await api<ModelPoolResponse>("/models/pool");
-      const enabledModels = (poolRes.models || []).filter((m) => m.enabled);
-      setPoolModels(enabledModels);
-      setSelectedModelUid((prev) =>
-        enabledModels.some((m) => m.uid === prev) ? prev : "",
-      );
+      applyModelPool(await api<ModelPoolResponse>("/models/pool"));
     } catch {
       // ignore transient settings refresh error
     }
-  }, []);
+  }, [applyModelPool]);
 
   const loadOutputBundle = useCallback(async () => {
     const request = ++bundleRequest.current;
@@ -558,10 +573,7 @@ export function StudioWorkbench({
       setFigures(figRes.figures || []);
       setChatMsgs(chatRes.messages || []);
       setVariants((varRes.variants || []).filter((v) => v.output_id === outputId));
-      const enabledModels = (poolRes.models || []).filter((m) => m.enabled);
-      setPoolModels(enabledModels);
-      const chosenModel = enabledModels.some((m) => m.uid === selectedModelUid) ? selectedModelUid : "";
-      setSelectedModelUid(chosenModel);
+      const chosenModel = applyModelPool(poolRes);
       return {
         output: doc.output,
         brief: briefRes.brief,
@@ -572,7 +584,7 @@ export function StudioWorkbench({
       if (request === bundleRequest.current) setError(message(e));
       return null;
     }
-  }, [outputId, selectedModelUid]);
+  }, [applyModelPool, outputId]);
 
   const runAuditAndFinalizePipeline = useCallback(
     async (
@@ -779,6 +791,9 @@ export function StudioWorkbench({
       bundleRequest.current += 1;
       // 离开工坊时连服务端一起停：在途的撰稿/审计不再烧 Token。
       stopAiOperation(pipelineOp.current);
+      stopAiOperation(chatOp.current);
+      stopAiOperation(deepOp.current);
+      stopAiOperation(pptOp.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [outputId]);
@@ -1029,8 +1044,8 @@ export function StudioWorkbench({
   }, [active, outputId, settingsVersion, refreshModels]);
 
   useEffect(() => {
-    if (active && (chatMsgs.length || huntRuns.length)) chatBottomRef.current?.scrollIntoView({ block: "nearest" });
-  }, [active, chatMsgs.length, huntRuns]);
+    if (active && (chatMsgs.length || huntRuns.length || chatBusy)) chatBottomRef.current?.scrollIntoView({ block: "nearest" });
+  }, [active, chatMsgs.length, huntRuns, chatBusy]);
 
   useEffect(() => {
     onDirtyChange(outputId, dirty);
@@ -1122,6 +1137,11 @@ export function StudioWorkbench({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [active, saveDraft]);
+
+  useEffect(() => {
+    setAnchorEndLine(null);
+    setSelectedExcerpt("");
+  }, [body]);
 
   const mdBlocks = useMemo(() => splitMarkdownBlocks(body), [body]);
   const mergedOutputs = useMemo(() => {
@@ -1353,7 +1373,11 @@ export function StudioWorkbench({
 
   const handleImportMarkdown = async (file: File) => {
     if (busy || isAiStreaming) return;
-    if (dirty && !window.confirm("导入将替换未保存的修改，确定继续？")) return;
+    if (dirty && !(await confirmDialog({
+      title: "确认导入草稿",
+      message: "导入 Markdown 将替换当前未保存的修改，是否继续？",
+      confirmLabel: "继续导入",
+    }))) return;
     const version = draftEdit.current.version;
     if (!record?.revision_id) {
       setError("请等待稿件加载完成后再导入");
@@ -1393,8 +1417,12 @@ export function StudioWorkbench({
 
   const deleteSelectedRevisions = async (revIds: string[]) => {
     if (!revIds.length) return;
-    if (!window.confirm(`确定删除选中的 ${revIds.length} 份历史草稿吗？`))
-      return;
+    if (!(await confirmDialog({
+      title: "删除历史草稿",
+      message: `确定永久删除选中的 ${revIds.length} 份历史草稿吗？`,
+      confirmLabel: "确认删除",
+      danger: true,
+    }))) return;
     setError("");
     try {
       await api(`/outputs/${encodeURIComponent(outputId)}/revisions/delete`, {
@@ -1409,7 +1437,11 @@ export function StudioWorkbench({
   };
 
   const loadRevisionAsDraft = async (revId: string) => {
-    if (dirty && !window.confirm("载入历史版本将替换未保存的修改，确定继续？")) return;
+    if (dirty && !(await confirmDialog({
+      title: "载入历史版本",
+      message: "载入历史版本将替换当前未保存的修改，是否继续？",
+      confirmLabel: "确认载入",
+    }))) return;
     const version = draftEdit.current.version;
     try {
       const res = await api<{ body: string; output: Output }>(
@@ -1436,7 +1468,7 @@ export function StudioWorkbench({
   ) => {
     const text = (overrideText ?? chatInput).trim();
     const excerpt = overrideExcerpt !== undefined ? overrideExcerpt : selectedExcerpt;
-    if (!text || chatBusy || isAiStreaming) return;
+    if (!text || chatBusy || isAiBusy) return;
     const version = draftEdit.current.version;
     if (dirty && mode === "revise") {
       setError("改稿前请先保存当前手工修改，以免版本冲突。");
@@ -1476,6 +1508,7 @@ export function StudioWorkbench({
         }
         return body;
       });
+      if (isStopped(op)) return;
       setChatMsgs((prev) => [
         ...prev,
         data.user_message,
@@ -1509,7 +1542,8 @@ export function StudioWorkbench({
     } catch (e) {
       // 用户点了停止：这轮讨论/改稿不落任何消息与版本。
       if (timedOut) setError("模型响应超时，请重试或切换响应更快的模型");
-      else if (!isStopped(op)) setError(message(e));
+      else if (isStopped(op)) setNotice("已停止讨论或改稿。");
+      else setError(message(e));
     } finally {
       window.clearTimeout(timer);
       if (chatOp.current === op) chatOp.current = null;
@@ -1556,6 +1590,7 @@ export function StudioWorkbench({
   };
 
   const clearChat = async () => {
+    if (chatBusy || huntRuns.some((run) => run.status === "running") || !window.confirm("永久清空此文稿的对话与检索记录？")) return;
     try {
       await api(`/outputs/${encodeURIComponent(outputId)}/chat`, {
         method: "DELETE",
@@ -1910,17 +1945,18 @@ export function StudioWorkbench({
             </div>
 
             <div className="studio-flowstatus" role="status">
-              {isAiBusy ? (
-                <>
-                  <span className="tr-stream-dot" aria-hidden="true" />
-                  <strong>
-                    {aiPhase === "drafting"
-                      ? `流式撰稿中 · 已生成 ${body.length} 字${aiStreamModel ? ` · ${aiStreamModel}` : ""}`
-                      : aiPhase === "auditing"
-                        ? "初稿完成 → 自动推进独立审计…"
-                        : "审计通过 → 正在定稿…"}
-                  </strong>
-                </>
+              {isAiBusy || chatBusy ? (
+                <span className="v5-chat-live-pill studio-live-pill" title={writingModelLabel}>
+                  <span className="v5-chat-live-dot" aria-hidden="true" />
+                  {aiPhase === "drafting"
+                    ? `AI 撰稿中 · ${body.length} 字 · ${writingModelLabel}`
+                    : aiPhase === "auditing"
+                      ? `AI 独立审计中 · ${writingModelLabel}`
+                      : aiPhase === "finalizing"
+                        ? "审计通过 → 正在定稿"
+                        : `AI 助手处理中 · ${writingModelLabel}`}
+                  {aiElapsedSec > 0 ? ` · ${aiElapsedSec}s` : ""}
+                </span>
               ) : aiPhase === "error" ? (
                 <span className="studio-flowerr">
                   流水线中断：{aiPipelineError || "请检查模型配置后重试"}
@@ -2365,12 +2401,15 @@ export function StudioWorkbench({
                 <StudioActions
                   record={record}
                   section={canvasView === "stage_audit" ? "audit" : "finalize"}
-                  disabled={dirty || busy || isAiBusy}
+                  disabled={dirty || busy}
                   isAiLocked={isAiLocked}
                   pinnedLocal={pinnedLocal}
                   outlet={outlet}
                   refreshTrigger={actionsRefreshTick}
                   deepHunting={deepHunting}
+                  aiPhase={aiPhase}
+                  activeModelLabel={writingModelLabel}
+                  onStopPipeline={() => stopAiOperation(pipelineOp.current)}
                   pinnedContext={auditContext(boundRefs)}
                   modelUid={selectedModelUid}
                   onGoToAudit={() => setCanvasView("stage_audit")}
@@ -2579,30 +2618,32 @@ export function StudioWorkbench({
                               <button
                                 type="button"
                                 className="workspace-btn"
-                                onClick={async () => {
+                                disabled={actions.busy}
+                                onClick={() => void actions.run(async () => {
                                   await api(`/studio/variants/${v.id}/preflight`, {
                                     method: "POST",
                                     body: JSON.stringify({}),
                                   });
                                   await loadOutputBundle();
-                                }}
+                                })}
                               >
                                 执行预检
                               </button>
                               <button
                                 type="button"
                                 className="workspace-btn"
-                                onClick={async () => {
+                                disabled={actions.busy}
+                                onClick={() => void actions.run(async () => {
                                   const r = await api<{ safe_html: string }>(`/studio/variants/${v.id}/render`);
                                   setVariantPreview({ title: v.title, safe_html: r.safe_html });
-                                }}
+                                })}
                               >
                                 预览 HTML
                               </button>
                               <input
                                 placeholder="发布账号说明"
-                                value={variantAccountLabel}
-                                onChange={(e) => setVariantAccountLabel(e.target.value)}
+                                value={variantAccountLabel[v.id] || ""}
+                                onChange={(e) => setVariantAccountLabel((current) => ({ ...current, [v.id]: e.target.value }))}
                                 style={{ maxWidth: 160 }}
                               />
                               <button
@@ -2613,7 +2654,7 @@ export function StudioWorkbench({
                                     await api(`/studio/variants/${v.id}/approve`, {
                                       method: "POST",
                                       body: JSON.stringify({
-                                        account_label: variantAccountLabel || "个人账号发布",
+                                        account_label: variantAccountLabel[v.id] || "个人账号发布",
                                         confirm: true,
                                       }),
                                     });
@@ -3110,8 +3151,12 @@ export function StudioWorkbench({
                           <button
                             type="button"
                             className="workspace-btn"
-                            onClick={() => {
-                              if (dirty && !window.confirm("设为草稿将替换未保存的修改，确定继续？")) return;
+                            onClick={async () => {
+                              if (dirty && !(await confirmDialog({
+                                title: "设为草稿",
+                                message: "设为草稿将替换当前未保存的修改，是否继续？",
+                                confirmLabel: "确认覆盖",
+                              }))) return;
                               setBody(m.content);
                               setDirty(true);
                               setCanvasView("edit");
@@ -3146,12 +3191,20 @@ export function StudioWorkbench({
                   }
                 />
               ))}
+              {chatBusy && (
+                <div className="studio-bubble assistant studio-thinking" role="status" aria-live="polite">
+                  <span className="v5-chat-live-pill">
+                    <span className="v5-chat-live-dot" aria-hidden="true" />
+                    {writingModelLabel} 正在思考生成{aiElapsedSec > 0 ? ` · ${aiElapsedSec}s` : "…"}
+                  </span>
+                </div>
+              )}
               <div ref={chatBottomRef} />
             </div>
 
-            <div className="studio-composer">
+            <div className={`studio-composer${chatBusy || isAiBusy ? " is-working" : ""}`}>
               <textarea
-                rows={3}
+                rows={2}
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -3212,6 +3265,7 @@ export function StudioWorkbench({
                   <button
                     type="button"
                     className="workspace-btn"
+                    disabled={chatBusy || huntRuns.some((run) => run.status === "running")}
                     onClick={clearChat}
                   >
                     清空
@@ -3291,14 +3345,13 @@ export function StudioWorkbench({
                               type="button"
                               className="workspace-btn"
                               style={{ padding: "1px 7px", fontSize: 11 }}
-                              onClick={async (e) => {
-                                e.stopPropagation();
+                              onClick={(e) => { e.stopPropagation(); void actions.run(async () => {
                                 await api(
                                   `/outputs/${encodeURIComponent(outputId)}/figures/${encodeURIComponent(fig.name)}`,
                                   { method: "DELETE" },
                                 );
                                 setFigures((prev) => prev.filter((x) => x.name !== fig.name));
-                              }}
+                              }); }}
                             >
                               删除
                             </button>
@@ -3417,7 +3470,7 @@ export function StudioWorkbench({
             <div className="workspace-two">
               <label>
                 文章标题
-                <input value={title} maxLength={64} onChange={(e) => setTitle(e.target.value)} />
+                <input value={title} maxLength={64} onChange={(e) => { setTitle(e.target.value); setDirty(true); }} />
               </label>
               <label>
                 作者署名

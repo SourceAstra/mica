@@ -5,7 +5,7 @@ import type { AiOperation } from "./aiOperation";
 import { AiStopButton } from "./AiStopButton";
 import { MarkdownView } from "./MarkdownView";
 import type { AuditIssue, MissingEvidence, Output, VerificationCheck } from "./types";
-import { StatusPill, Tabs, withLocalConfirm } from "./ui";
+import { StatusPill, Tabs, useElapsedSeconds, withLocalConfirm } from "./ui";
 
 type Audit = {
   id: string;
@@ -100,6 +100,9 @@ export function StudioActions({
   isAiLocked = false,
   refreshTrigger = 0,
   deepHunting = false,
+  aiPhase = "idle",
+  activeModelLabel = "",
+  onStopPipeline,
   onReviseFromAudit,
   onHuntGap,
   onActionDone,
@@ -117,6 +120,9 @@ export function StudioActions({
   isAiLocked?: boolean;
   refreshTrigger?: number;
   deepHunting?: boolean;
+  aiPhase?: "idle" | "drafting" | "auditing" | "finalizing" | "error";
+  activeModelLabel?: string;
+  onStopPipeline?: () => void;
   onReviseFromAudit?: (instruction: string) => void;
   onHuntGap?: (gapQuery: string) => void;
   onActionDone?: () => void;
@@ -182,8 +188,13 @@ export function StudioActions({
     return () => mutation.current?.abort();
   }, [base, record.revision_id]);
 
+  const auditingNow = busy === "audit" || aiPhase === "auditing";
+  const finalizingNow = busy === "finalize" || aiPhase === "finalizing";
+  const pipelineLock = Boolean(aiPhase && aiPhase !== "idle" && aiPhase !== "error");
+  const elapsedSec = useElapsedSeconds(auditingNow || finalizingNow);
+
   const perform = async (action: "audit" | "human_audit" | "finalize") => {
-    if (disabled || busy || loading) return;
+    if (disabled || busy || loading || pipelineLock) return;
     if (action === "human_audit" && !humanVerdict) return;
     if (action === "finalize" && !canFinalizeNow) return;
     // AI 审计可被用户主动停止：请求带操作 id，后端在检查点中止，不落审计结论。
@@ -310,7 +321,7 @@ export function StudioActions({
     }
   };
 
-  const blocked = disabled || loading || Boolean(busy);
+  const blocked = disabled || loading || Boolean(busy) || pipelineLock;
   // 经 AI 或人工评审过（仅基础检查不算）；AI 撰稿首次定稿必须满足
   const reviewed = Boolean(audit && audit.scope !== "local_structural");
   const canFinalizeNow = !isAiLocked || (audit?.status === "pass" && reviewed);
@@ -323,6 +334,34 @@ export function StudioActions({
   const statusLines = (
     <>
       {disabled && <p role="status">请先保存当前修改，再执行审计或定稿。</p>}
+      {aiPhase === "drafting" && !disabled && section === "audit" && (
+        <p role="status">AI 正在流式撰稿中，初稿完成后将自动执行独立审计。</p>
+      )}
+      {auditingNow && section === "audit" && (
+        <div className="studio-audit-live" role="status" aria-live="polite">
+          <span className="v5-chat-live-pill">
+            <span className="v5-chat-live-dot" aria-hidden="true" />
+            AI 独立审计中 · {activeModelLabel || "写作默认模型"}{elapsedSec > 0 ? ` · ${elapsedSec}s` : ""}
+          </span>
+          <small>正在隔离文稿与依据执行四维评分与核查…</small>
+          <button
+            type="button"
+            className="workspace-btn"
+            onClick={() => (busy === "audit" ? stopAiOperation(auditOp.current) : onStopPipeline?.())}
+          >
+            停止审计
+          </button>
+        </div>
+      )}
+      {finalizingNow && section === "finalize" && (
+        <div className="studio-audit-live" role="status" aria-live="polite">
+          <span className="v5-chat-live-pill">
+            <span className="v5-chat-live-dot" aria-hidden="true" />
+            正在自动定稿{elapsedSec > 0 ? ` · ${elapsedSec}s` : "…"}
+          </span>
+          <small>正在保存不可变定稿快照…</small>
+        </div>
+      )}
       {error && (
         <div className="workspace-error" role="alert">
           {error}
@@ -353,7 +392,14 @@ export function StudioActions({
               { id: "human", label: "人工审计" },
             ]}
           />
-          <StatusPill tone={pill.tone}>{pill.text}</StatusPill>
+          {auditingNow ? (
+            <span className="v5-chat-live-pill">
+              <span className="v5-chat-live-dot" aria-hidden="true" />
+              AI 审计中
+            </span>
+          ) : (
+            <StatusPill tone={pill.tone}>{pill.text}</StatusPill>
+          )}
         </div>
         {statusLines}
 
@@ -362,16 +408,18 @@ export function StudioActions({
             <div className="workspace-stack">
               <div className="workspace-actions" style={{ margin: 0 }}>
                 <small className="workspace-fill">审计于 {date(audit.created_at)}</small>
-                <AiStopButton
-                  className="workspace-btn"
-                  busy={busy === "audit"}
-                  busyLabel="正在审计…"
-                  onStop={() => stopAiOperation(auditOp.current)}
-                  onClick={() => void perform("audit")}
-                  disabled={blocked}
-                >
-                  重新审计
-                </AiStopButton>
+                {!auditingNow && (
+                  <AiStopButton
+                    className="workspace-btn"
+                    busy={busy === "audit"}
+                    busyLabel="正在审计…"
+                    onStop={() => stopAiOperation(auditOp.current)}
+                    onClick={() => void perform("audit")}
+                    disabled={blocked}
+                  >
+                    重新审计
+                  </AiStopButton>
+                )}
               </div>
 
               {audit.four_dim_scores && (() => {
@@ -509,18 +557,20 @@ export function StudioActions({
             </div>
           ) : (
             <div className="workspace-stack">
-              <div className="workspace-actions" style={{ margin: 0 }}>
-                <AiStopButton
-                  className="workspace-primary"
-                  busy={busy === "audit"}
-                  busyLabel="正在审计…"
-                  onStop={() => stopAiOperation(auditOp.current)}
-                  onClick={() => void perform("audit")}
-                  disabled={blocked}
-                >
-                  开始 AI 审计
-                </AiStopButton>
-              </div>
+              {!auditingNow && (
+                <div className="workspace-actions" style={{ margin: 0 }}>
+                  <AiStopButton
+                    className="workspace-primary"
+                    busy={busy === "audit"}
+                    busyLabel="正在审计…"
+                    onStop={() => stopAiOperation(auditOp.current)}
+                    onClick={() => void perform("audit")}
+                    disabled={blocked}
+                  >
+                    开始 AI 审计
+                  </AiStopButton>
+                </div>
+              )}
               {audit?.scope === "local_structural" && (
                 <p className="workspace-note" style={{ margin: 0 }}>
                   {audit.ai_error

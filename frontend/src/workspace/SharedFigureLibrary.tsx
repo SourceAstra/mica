@@ -55,7 +55,7 @@ export function SharedFigureLibrary({
   useEffect(() => {
     void loadGroups().then((gs) => {
       if (gs.length && !activeGroupId) setActiveGroupId(gs[0].id);
-    });
+    }).catch((e) => setError(message(e)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -144,6 +144,7 @@ export function SharedFigureLibrary({
 
   const deleteSelected = async () => {
     if (!activeGroupId || selection.size === 0 || busy) return;
+    if (!window.confirm(`永久删除所选 ${selection.size} 张公共配图？引用这些图片的草稿将无法显示它们。`)) return;
     setBusy(true);
     setError("");
     try {

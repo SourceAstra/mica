@@ -197,7 +197,7 @@ class AutonomyAndChannelsMixin:
         estimated_input_tokens: int = 0,
         before_send: Callable[[sqlite3.Connection], None] | None = None,
     ) -> dict[str, Any]:
-        with self.workspace.connection(write=True) as db:
+        with self.workspace.connection(write=True, deferred=before_send is not None) as db:
             pricing_map = self._custom_pricing_map(db) if kind == "model" else None
             kwargs: dict[str, Any] = {}
             if kind == "model" and model is not None:

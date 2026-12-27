@@ -635,6 +635,67 @@ def _attach_mobile_origin(db: Any, docs: list[dict[str, Any]], item_urls: dict[s
         if sid in mobile_item_ids or (u and u in mobile_urls):
             d["from_mobile"] = True
 
+
+def item_reading_briefs(db: Any, item_ids: list[str], *, current_only: bool = False) -> dict[str, Any]:
+    if not item_ids:
+        return {}
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    sources = "reading_item_sources ris"
+    linked = "reading_item_external_revisions ris"
+    if current_only:
+        current = """JOIN items i ON i.id=ris.item_id
+            JOIN item_revisions ir ON ir.revision_id=i.revision_id
+            AND ris.item_source_hash=json_extract(ir.metadata,'$.source_sha256')"""
+        sources += " " + current + """ JOIN reading_source_revisions rs ON rs.id=ris.source_id
+            AND rs.source_hash=ris.item_source_hash AND rs.text_hash=ir.text_hash"""
+        linked += " " + current
+    queries = (
+        ({"reading_item_sources", "reading_reports"} | ({"reading_source_revisions"} if current_only else set()),
+         "reading", "rr.report_json", sources,
+         "JOIN reading_reports rr ON rr.source_id=ris.source_id AND rr.status='ready' AND rr.report_json IS NOT NULL",
+         "rr.created_at DESC, rr.id"),
+        ({"reading_item_external_revisions", "external_reading_reports"},
+         "external", "er.markdown", linked,
+         "JOIN external_reading_reports er ON er.revision=ris.external_revision", "er.updated_at DESC, er.revision"),
+        ({"reading_item_sources", "external_reading_reports"} | ({"reading_source_revisions"} if current_only else set()),
+         "external", "er.markdown", sources,
+         "JOIN external_reading_reports er ON er.revision IN ('source:' || ris.source_id, 'original:' || ris.item_source_hash)",
+         "er.updated_at DESC, er.revision"),
+    )
+    result = {}
+    for required, kind, field, source, join, order in queries:
+        if not required <= tables:
+            continue
+        missing = [iid for iid in item_ids if iid not in result]
+        for offset in range(0, len(missing), 500):
+            ids = missing[offset:offset + 500]
+            ph = ",".join("?" for _ in ids)
+            for iid, value in db.execute(
+                f"SELECT ris.item_id,{field} FROM {source} {join} WHERE ris.item_id IN ({ph}) ORDER BY {order}", ids
+            ):
+                if iid in result:
+                    continue
+                if kind == "reading":
+                    try:
+                        report = json.loads(value)
+                    except (ValueError, TypeError, AttributeError):
+                        continue
+                    if not isinstance(report, dict):
+                        continue
+                    thesis = report.get("thesis")
+                    value = report.get("edited_markdown") or report.get("markdown") or ""
+                    if current_only and not value and isinstance(thesis, dict):
+                        findings = [str(f.get("text") or "") for f in report.get("findings") or [] if isinstance(f, dict)]
+                        brief = (str(thesis.get("text") or ""), findings[:3])
+                        if any(brief):
+                            result[iid] = (kind, brief)
+                        continue
+                brief = _extract_reading_brief(value if isinstance(value, str) else "")
+                if any(brief):
+                    result[iid] = (kind, brief)
+    return result
+
+
 def _attach_reading_and_covers(workspace: Any, db: Any, docs: list[dict[str, Any]], item_urls: dict[str, str]) -> None:
     """为当前页智库文档批量挂载 reading_oneliner / reading_claims / cover_hash（0 Token）。"""
     item_ids = sorted({str(d.get("source_item_id") or "") for d in docs if d.get("source_item_id")})
@@ -643,58 +704,7 @@ def _attach_reading_and_covers(workspace: Any, db: Any, docs: list[dict[str, Any
         for d in docs
         if (d.get("origin_url") or item_urls.get(str(d.get("source_item_id") or ""), "")).strip()
     })
-    brief_by_item: dict[str, tuple[str, list[str]]] = {}
-    if item_ids:
-        ph = ",".join("?" for _ in item_ids)
-        try:
-            for row in db.execute(
-                f"""SELECT ris.item_id, rr.report_json
-                    FROM reading_item_sources ris
-                    JOIN reading_reports rr ON rr.source_id = ris.source_id
-                    WHERE ris.item_id IN ({ph}) AND rr.status = 'ready' AND rr.report_json IS NOT NULL
-                    ORDER BY rr.created_at DESC""",
-                item_ids,
-            ).fetchall():
-                iid = str(row["item_id"])
-                if iid in brief_by_item:
-                    continue
-                try:
-                    md = str(json.loads(row["report_json"]).get("markdown") or "")
-                except Exception:
-                    md = ""
-                brief = _extract_reading_brief(md)
-                if brief[0] or brief[1]:
-                    brief_by_item[iid] = brief
-        except Exception:
-            pass
-
-        missing_ext = [iid for iid in item_ids if iid not in brief_by_item]
-        if missing_ext:
-            ph2 = ",".join("?" for _ in missing_ext)
-            for sql in (
-                f"""SELECT rir.item_id, er.markdown
-                    FROM reading_item_external_revisions rir
-                    JOIN external_reading_reports er ON er.revision = rir.external_revision
-                    WHERE rir.item_id IN ({ph2})
-                    ORDER BY er.updated_at DESC""",
-                f"""SELECT ris.item_id, er.markdown
-                    FROM reading_item_sources ris
-                    JOIN external_reading_reports er
-                      ON er.revision = ('source:' || ris.source_id)
-                      OR er.revision = ('original:' || ris.item_source_hash)
-                    WHERE ris.item_id IN ({ph2})
-                    ORDER BY er.updated_at DESC""",
-            ):
-                try:
-                    for row in db.execute(sql, missing_ext).fetchall():
-                        iid = str(row["item_id"])
-                        if iid in brief_by_item:
-                            continue
-                        brief = _extract_reading_brief(str(row["markdown"] or ""))
-                        if brief[0] or brief[1]:
-                            brief_by_item[iid] = brief
-                except Exception:
-                    pass
+    brief_by_item = {key: brief for key, (_, brief) in item_reading_briefs(db, item_ids).items()}
 
     cover_by_url: dict[str, tuple[str, str]] = {}
     cand_id_by_url: dict[str, str] = {}
@@ -1015,10 +1025,13 @@ def topic_clusters(
     *,
     limit: int = 24,
     include_archive: bool = True,
+    column_name: str = "",
 ) -> list[dict[str, Any]]:
     """汇总智库专题专栏与专栏内高价值聚合选题（按 search_generation 复用 topic_cluster_cache）。"""
-    cap = max(1, min(30, limit))
+    cap = 1 if column_name else max(1, min(30, limit))
     cache_key = f"topic_clusters:v1:{int(bool(include_archive))}:{cap}"
+    if column_name:
+        cache_key += f":{column_name}"
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     src_gen = -1
     rt = None
@@ -1040,11 +1053,13 @@ def topic_clusters(
         rt = None
 
     with workspace.connection() as db:
+        column_filter = f"AND {catalog.DOMAIN}" if column_name else ""
         rows = db.execute(
             f"""SELECT ir.metadata FROM items i
                JOIN item_revisions ir ON ir.revision_id=i.revision_id
                {catalog.JOIN}
-               WHERE {catalog.SCOPES['active']} ORDER BY i.updated_at DESC"""
+               WHERE {catalog.SCOPES['active']} {column_filter} ORDER BY i.updated_at DESC""",
+            catalog.domain_args(column_name) if column_name else (),
         ).fetchall()
         tables = {
             r[0]
@@ -1079,7 +1094,7 @@ def topic_clusters(
         )
         is_recent = (m.get("updated_at") or "") >= recent_cutoff
         for dom in all_topics:
-            if not dom or dom == "未分类":
+            if not dom or dom == "未分类" or (column_name and dom != column_name):
                 continue
             is_archive = dom.startswith("旧版") or dom == "历史情报"
             if not include_archive and is_archive:
@@ -1103,7 +1118,7 @@ def topic_clusters(
     tier_rank = {"human_verified": 3, "ai_anchored": 2, "archived_vault": 1}
     clusters: list[dict[str, Any]] = []
 
-    for dom, entries in sorted_domains[: max(1, min(30, limit))]:
+    for dom, entries in sorted_domains[:cap]:
         is_archive = dom.startswith("旧版") or dom == "历史情报"
         anchored_count = sum(1 for _, p, _, _ in entries if p is not None)
         l3_count = sum(1 for _, _, tier, _ in entries if tier == "human_verified")
@@ -1166,7 +1181,7 @@ def topic_clusters(
                 ],
             }
         )
-    if rt is not None and src_gen >= 0:
+    if rt is not None and src_gen >= 0 and (clusters or not column_name):
         try:
             with rt.catalog.connection(write=True) as idx_db:
                 idx_db.execute(

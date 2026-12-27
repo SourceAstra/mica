@@ -221,7 +221,9 @@ async def generate_ideas(request: Request) -> JSONResponse:
 async def generate_column_ideas(request: Request) -> JSONResponse:
     body = await _object_body(request)
     raw_count = body.get("count", 3)
-    count = int(raw_count) if isinstance(raw_count, (int, float)) else 3
+    if type(raw_count) is not int:
+        raise WorkspaceError("count 必须为整数", 422)
+    count = raw_count
     res = await run_in_threadpool(
         _store(request).generate_column_ideas,
         domain=_field(body, "domain"),

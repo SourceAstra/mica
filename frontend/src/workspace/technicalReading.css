@@ -909,9 +909,19 @@
   color: var(--v5-danger);
 }
 
-/* Stage 1: 伴读顶栏下方常驻三档价值评价带与智库静默价值徽章 */
 .tr-eval-ribbon-wrap {
   flex: none;
+  border-bottom: 1px solid var(--v5-line);
+  padding: 5px clamp(8px, 2vw, 16px);
+}
+
+@media (max-width: 760px) {
+  .tr-eval-feedback :is(.v5-fb-seg, .v5-fb-btn) { min-height: 40px; padding-inline: 6px; }
+}
+
+@media (max-width: 440px) {
+  .tr-eval-feedback .ev-icon { display: none; }
+  .tr-eval-feedback .v5-feedback-right { width: 100%; justify-content: space-between; }
 }
 
 .tr-eval-ribbon {
@@ -1104,9 +1114,9 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 12px;
-  padding-top: 4px;
 }
 
+.tr-eval-feedback .v5-fb-btn.danger.picked { border-color: var(--v5-danger-border); background: var(--v5-danger-bg); }
 .tr-eval-effect {
   font-size: 12.5px;
   color: var(--v5-mica-strong);

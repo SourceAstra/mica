@@ -1535,9 +1535,9 @@ def push_output_wechat_draft_doc(app_state: Any, output_id: str, body: dict[str,
     doc = ws.get_output(output_id)
     out = doc["output"]
     content_md = studio.finalized_content(output_id, doc)
-    _assert_external_privacy(ws, doc, content_md, allow_local=False, target_label="微信公众号草稿箱")
     if strip_private:
         content_md = strip_private_sections(content_md)
+    _assert_external_privacy(ws, doc, content_md, allow_local=False, check_text=True, target_label="微信公众号草稿箱")
     final_title = title_override or out.get("title") or "技术深度解析"
     pushed = push_wechat_draft_common(
         app_state,
@@ -1562,7 +1562,7 @@ def push_variant_wechat_draft_doc(app_state: Any, variant_id: str, body: dict[st
     credentials = app_state.settings.resolve_wechat_credentials()
     v = studio.require_variant_wechat_ready(variant_id, credentials[0])
     parent_doc = ws.get_output(v["output_id"])
-    _assert_external_privacy(ws, parent_doc, v["body"], allow_local=False, target_label="微信公众号草稿箱")
+    _assert_external_privacy(ws, parent_doc, v["body"], allow_local=False, check_text=True, target_label="微信公众号草稿箱")
     pushed = push_wechat_draft_common(
         app_state,
         ws,

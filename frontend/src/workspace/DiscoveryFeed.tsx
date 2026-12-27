@@ -191,7 +191,7 @@ export function DiscoveryFeed({
   const total = counts ? Object.values(counts).reduce((sum, count) => sum + count, 0) : null;
   const unprocessedCount = counts ? counts.pending + counts.needs_excerpt : null;
   const filteredCount = counts ? counts.filtered : null;
-  const activeFilters = [domain, sourceId, unratedOnly].filter(Boolean).length;
+  const activeFilters = [domain, sourceId, unratedOnly, queryDraft || query].filter(Boolean).length;
 
   return (
     <section className="workspace-card intelligence-reader" aria-label="原始采集流水">
@@ -269,6 +269,8 @@ export function DiscoveryFeed({
           disabled={!activeFilters}
           onClick={() => {
             setDomain("");
+            setQueryDraft("");
+            setQuery("");
             changeSource("");
             onUnratedChange(false);
           }}

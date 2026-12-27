@@ -845,6 +845,16 @@ def match_workspace_catalog(
         user_dir=_user_catalog_dir(_db_workspace_root(db)), key_status=key_status)
 
 
+def find_catalog_source_by_url(db: Any, url: str) -> dict[str, Any] | None:
+    """按 URL 从内置与扩展目录反查源元数据，供删除/撤回恢复时补全。"""
+    for cat in load_catalog(_user_catalog_dir(_db_workspace_root(db))):
+        for src in cat["sources"]:
+            if src["url"] == url:
+                return {**src, "domain": cat["name"], "keywords": list(src.get("filter_keywords") or []),
+                        "selected": True, "origin": "builtin_catalog", "source_kind": src.get("kind")}
+    return None
+
+
 _POLICY_BASELINE_CACHE: dict[int, tuple[dict[str, Any], dict[str, dict[str, Any]]]] = {}  # 持有 bundle 引用防止 id 复用命中陈旧索引
 
 

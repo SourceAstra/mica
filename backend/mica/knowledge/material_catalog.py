@@ -82,6 +82,22 @@ def catalog_item_view(row, *, detail=False, policy=None):
     return attach_curation(item, row)
 
 
+def scope_table(db) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_master WHERE name='topic_research_scope'").fetchone() is not None
+
+
+# 置于本模块是为守卫单向依赖：workspace 与 topic_column 互禁导入，失效清理只能落在底层（workspace.py 可直接调用）
+def invalidate_item_derivations(db, item_id: str) -> None:
+    if not scope_table(db):
+        return
+    db.execute("""DELETE FROM topic_column_suggest_cache
+        WHERE EXISTS (SELECT 1 FROM json_each(payload_json,'$.input_ids') WHERE value=?)""", (item_id,))
+    db.execute("""UPDATE topic_research_scope SET scope_json=json_set(scope_json,'$.private',json('true'),'$.retired',json('true'))
+        WHERE EXISTS (SELECT 1 FROM json_each(scope_json,'$.input_ids') WHERE value=?)""", (item_id,))
+    db.execute("""DELETE FROM topic_synthesis_cache WHERE topic_key IN (
+        SELECT branch_id FROM topic_research_scope WHERE json_extract(scope_json,'$.retired'))""")
+
+
 def attach_curation(item, row):
     if row["catalog_disposition"]:
         item["curation"] = {

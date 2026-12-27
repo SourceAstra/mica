@@ -21,7 +21,7 @@ from .output_language import read_value
 from .reading_reports import CLAIM_VERIFICATION_VERSION, ReadingReports, ReadingSource, is_placeholder_title, report_card_thesis, report_card_title, report_review_quotes, report_review_sections
 from .releases import KnowledgeStore
 from .sources import public_url
-from .workspace import MAX_TEXT_BYTES, WorkspaceError, WorkspaceStore, _json, _now, max_source_bytes, utc_now
+from .workspace import object_writer, MAX_TEXT_BYTES, WorkspaceError, WorkspaceStore, _json, _now, max_source_bytes, utc_now
 
 _EMPTY_TEXT = hashlib.sha256(b"").hexdigest()
 
@@ -348,6 +348,7 @@ class ReadingSources:
             runlog.log("SEARCH", "target", "deferred", target=target_id, error=type(exc).__name__)
 
     def save_external_report(self, target_type: str, target_id: str, *, revision: str, markdown: str | None) -> dict[str, Any]:
+        candidate = None
         if markdown is not None and (not markdown.strip() or len(markdown.encode("utf-8")) > MAX_TEXT_BYTES):
             raise WorkspaceError("外部报告不能为空且不能超过正文大小上限", 422)
         with self.workspace.connection(write=True) as db:
@@ -363,6 +364,7 @@ class ReadingSources:
                 if not saved.rowcount:
                     raise WorkspaceError("伴读结果已导入，请重新打开后编辑", 409)
                 if target_type == "candidate":
+                    candidate = self._candidate(db, target_id)
                     self._backfill_candidate_summary(
                         db, target_id, page_title=report_card_title(report["markdown"]), title_origin="reading_inferred",
                     )
@@ -370,7 +372,7 @@ class ReadingSources:
                         """SELECT i.id, i.source_hash FROM items i JOIN item_revisions ir ON ir.revision_id=i.revision_id
                            WHERE json_extract(ir.metadata,'$.origin_url')=? AND json_extract(ir.metadata,'$.visibility')='public_source'
                              AND COALESCE(json_extract(ir.metadata,'$.status'),'')!='withdrawn'""",
-                        (self._candidate(db, target_id).url,),
+                        (candidate.url,),
                     ).fetchall()
                 else:
                     iid = target_id if target_type == "item" else str(KnowledgeStore._entry(KnowledgeStore._current(db, target_id)).get("source_item_id") or "")
@@ -382,7 +384,7 @@ class ReadingSources:
                         (row["id"], row["source_hash"], revision),
                     )
         self._sync_search_target(target_type, target_id)
-        return {"external_report": report}
+        return {"external_report": report, **({"material_revision": candidate.material_revision} if candidate else {})}
 
     def edit_report(self, target_type: str, target_id: str, *, kind: str, revision: str, version: str, markdown: str) -> None:
         markdown = markdown.strip()
@@ -489,6 +491,7 @@ class ReadingSources:
         with self.workspace.connection() as db:
             return self._item_source(db, target_type, target_id)[0].url
 
+    @object_writer
     def prepare(
         self, target_type: str, target_id: str, *, upgrade_excerpt: bool = False, strict: bool = False,
         preserve_external: bool = False, visible: bool = False, refresh: bool = False, budget: float | None = None,
@@ -841,6 +844,7 @@ class ReadingSources:
                         db.execute("UPDATE discovery_screenings SET brief_json=? WHERE candidate_id=?", (json.dumps(brief, ensure_ascii=False), candidate_id))
         return new_title
 
+    @object_writer
     def capture(
         self, candidate: ReadingCandidate, text: str, *, original_hash: str = "", force: bool = False,
         preserve_external: bool = False,

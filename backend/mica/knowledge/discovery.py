@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from mica.packs.catalog import find_catalog_source_by_url
 from mica.config import runtime_config
 from .budgets import BudgetExhausted
 from .cancellation import (
@@ -26,7 +27,7 @@ from .intelligence import (
     BRIEF_READY_SQL, BRIEF_VERSION, LEGACY_TASTE_FILTER_PATTERN,
     SCREENING_INCOMPLETE_SQL, SCREENING_PENDING_SQL,
     IntelligenceBrief, PartialScreeningFailure, PreprocessedEntry, _fallback_cluster_key,
-    preprocess_batch, screening_score, screening_wave_size,
+    ScreeningContextChanged, preprocess_batch, screening_score, screening_wave_size,
 )
 from .screening_rules import (
     L1_UNMATCHED_TOPIC_REASON, TASTE_SUPPRESSION_REASON,
@@ -250,7 +251,7 @@ class DiscoveryService:
             for name, declaration in (("attempts", "INTEGER NOT NULL DEFAULT 0"), ("next_attempt_at", "TEXT")):
                 if name not in job_cols:
                     db.execute(f"ALTER TABLE discovery_jobs ADD COLUMN {name} {declaration}")
-            # 进程重启后旧任务必然已死，但其租约可能仍未到期，会阻塞同 stage 新任务直到自然过期（最长一个 JOB_LEASE）。
+            # 仅回收已过期任务，保留其他实例仍在续期的租约。
             self._release_orphan_leases(db, _now())
         self.excerpts.open()
         if self.sleep_review is not None:
@@ -260,10 +261,10 @@ class DiscoveryService:
 
     @staticmethod
     def _release_orphan_leases(db: Any, now: str) -> int:
-        """把上一个进程遗留的未结束任务标记为中断并释放租约，让调度器下一拍即可接续。"""
+        """回收已过期的未结束任务。"""
         released = 0
         for row in db.execute(
-            "SELECT stage,token FROM discovery_jobs WHERE finished_at IS NULL AND lease_until IS NOT NULL",
+            "SELECT stage,token FROM discovery_jobs WHERE finished_at IS NULL AND lease_until<=?", (now,),
         ).fetchall():
             cur = db.execute(
                 """UPDATE discovery_jobs SET lease_until=NULL,finished_at=?,error='interrupted',
@@ -745,8 +746,8 @@ class DiscoveryService:
                 changed = db.execute("""UPDATE discovery_source_decisions SET state='restored',changed_at=?
                     WHERE url=? AND state IN ('dismissed','revoked')""", (_now(), url)).rowcount
                 row = db.execute("SELECT proposal_json FROM discovery_source_decisions WHERE url=?", (url,)).fetchone()
-                source = json.loads(row[0]) if row and row[0] else None
-                if changed and source and self._proposal_current(db, source) and not db.execute(
+                source = json.loads(row[0]) if row and row[0] else find_catalog_source_by_url(db, url)
+                if changed and source and (source.get("origin") == "builtin_catalog" or self._proposal_current(db, source)) and not db.execute(
                     "SELECT 1 FROM feed_sources WHERE url=?", (url,),
                 ).fetchone():
                     set_source_decision(db, url, "proposed")
@@ -1132,8 +1133,10 @@ class DiscoveryService:
                      AND EXISTS(SELECT 1 FROM discovery_jobs WHERE stage='screening' AND token=? AND lease_until>?)""",
                 (cutoff, token, now),
             )
+            protected_ids, protected_urls = self._protected_candidates(db)
             rejected = [
                 (r["id"], reason, now, r["material_revision"]) for r in releases
+                if r["id"] not in protected_ids and canonical_article_key(url=r["url"]) not in protected_urls
                 if (reason := release_noise_reason(r["url"], r["excerpt"], r["title"]))
             ]
             db.executemany(
@@ -1349,7 +1352,7 @@ class DiscoveryService:
             with self.workspace.connection(write=True) as db:
                 self._screen_progress(db, token, "supplementing", progress)
             supplemented = self.excerpts.supplement(token, stage=stage, cutoff=candidate_cutoff,
-                                                    profile_revision=active.get("revision_id"))
+                                                    profile_revision=active.get("revision_id"), protected_candidates=self._protected_candidates)
             progress.update(supplemented=supplemented["supplemented"], excerpt_failed=supplemented["failed"])
             if supplemented["supplemented"] and not (outcome.get("error") or outcome.get("budget_exhausted")):
                 outcome = self._screen_pending(stage, model_uid, language, token, cutoff, progress,
@@ -1640,6 +1643,9 @@ class DiscoveryService:
                         protected_ids=chunk_protected_ids,
                         renew_lease=lambda: self._renew_job_lease(token),
                     )
+                except ScreeningContextChanged as exc:
+                    runlog.log("SCREEN", "BATCH", "interrupted", error=str(exc))
+                    return {"interrupted": True}
                 except PartialScreeningFailure as exc:
                     decisions = exc.entries
                     batch_error = exc.error

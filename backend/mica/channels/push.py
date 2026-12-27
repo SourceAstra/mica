@@ -6,10 +6,10 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
-import threading
-from typing import Any
+from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from mica.platform_compat import file_lock
 from mica.knowledge.workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 
 LOGGER = logging.getLogger(__name__)
@@ -134,7 +134,6 @@ class ChannelPushScheduler:
         self.store = store
         self.engine = engine
         self.hub = hub
-        self._lock = threading.Lock()
 
     def _build_public_weekly_text(self, iso_label: str) -> str:
         week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="microseconds")
@@ -195,9 +194,22 @@ class ChannelPushScheduler:
                 matched.append(sig)
         return matched
 
+    def _prepare(self, prepare: Callable[[], Any], channel_id: str, peers: list[str], kind: str, ref_id: str) -> Any:
+        try:
+            return prepare()
+        except Exception as exc:
+            for peer in peers:
+                self.store.log_delivery(channel_id, peer, kind, ref_id=ref_id, status="error", error=str(exc))
+            raise
+
     def run_tick(self, *, force: bool = False) -> dict[str, Any]:
-        if not self._lock.acquire(blocking=False):
+        try:
+            with file_lock(self.state.workspace.root / ".channel-push.lock", blocking=False):
+                return self._run_tick(force=force)
+        except BlockingIOError:
             return {"skipped": "busy", "sent": 0, "errors": 0}
+
+    def _run_tick(self, *, force: bool) -> dict[str, Any]:
         try:
             policy = get_push_policy(self.state.workspace)
             if not policy["enabled"] and not force:
@@ -236,10 +248,10 @@ class ChannelPushScheduler:
                 # 1. 每日简报
                 if cfg.get("push_daily_briefing") and (force or now_hhmm >= policy["daily_time"]):
                     daily_ref = f"day:{day_str}"
-                    pending_peers = [p for p in peers if not self.store.has_delivery(cid, p, "auto_daily", daily_ref)]
+                    pending_peers = [p for p in peers if not self.store.delivery_blocked(cid, p, "auto_daily", daily_ref)]
                     if pending_peers:
                         if today_briefing_cache is None:
-                            today_briefing_cache = self.state.briefing.today_briefing()
+                            today_briefing_cache = self._prepare(self.state.briefing.today_briefing, cid, pending_peers, "auto_daily", daily_ref)
                         has_signals = bool(today_briefing_cache.get("signals"))
                         if has_signals or not policy["skip_empty_daily"]:
                             for peer in pending_peers:
@@ -286,7 +298,7 @@ class ChannelPushScheduler:
                             if (
                                 not cluster_id
                                 or cluster_id in daily_sent.get((cid, peer), ())
-                                or self.store.has_delivery(cid, peer, "auto_t0", ref_id)
+                                or self.store.delivery_blocked(cid, peer, "auto_t0", ref_id)
                             ):
                                 continue
                             # 没有交互卡片的通道（微信）靠编号操作，即时推送的信号也要占一个编号
@@ -320,10 +332,10 @@ class ChannelPushScheduler:
                 # 3. 待审收件箱定时提醒
                 if cfg.get("push_inbox_digest") and (force or now_hhmm >= policy["inbox_time"]):
                     inbox_ref = f"inbox:{day_str}"
-                    pending_peers = [p for p in peers if not self.store.has_delivery(cid, p, "auto_inbox", inbox_ref)]
+                    pending_peers = [p for p in peers if not self.store.delivery_blocked(cid, p, "auto_inbox", inbox_ref)]
                     if pending_peers:
                         if inbox_items_cache is None:
-                            inbox_items_cache = list(self.state.inbox.list_items(limit=5).get("items") or [])
+                            inbox_items_cache = self._prepare(lambda: list(self.state.inbox.list_items(limit=5).get("items") or []), cid, pending_peers, "auto_inbox", inbox_ref)
                         if inbox_items_cache:
                             for peer in pending_peers:
                                 try:
@@ -339,10 +351,10 @@ class ChannelPushScheduler:
                     force or (now_local.weekday() == policy["weekly_weekday"] and now_hhmm >= policy["weekly_time"])
                 ):
                     week_ref = f"week:{week_label}"
-                    pending_peers = [p for p in peers if not self.store.has_delivery(cid, p, "auto_weekly", week_ref)]
+                    pending_peers = [p for p in peers if not self.store.delivery_blocked(cid, p, "auto_weekly", week_ref)]
                     if pending_peers:
                         if weekly_text_cache is None:
-                            weekly_text_cache = self._build_public_weekly_text(week_label)
+                            weekly_text_cache = self._prepare(lambda: self._build_public_weekly_text(week_label), cid, pending_peers, "auto_weekly", week_ref)
                         for peer in pending_peers:
                             try:
                                 self.engine._send_text_split(plugin, peer, weekly_text_cache)
@@ -356,5 +368,3 @@ class ChannelPushScheduler:
         except Exception as exc:
             LOGGER.warning("IM 主动推送检查失败：%s", exc)
             return {"ok": False, "sent": 0, "errors": 1, "error": str(exc)}
-        finally:
-            self._lock.release()

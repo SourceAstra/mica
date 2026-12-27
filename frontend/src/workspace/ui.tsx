@@ -222,6 +222,85 @@ export function LocalBadge({ label = "仅本地", compact = false }: { label?: s
   );
 }
 
+export type ConfirmDialogOptions = {
+  title: string;
+  message: string;
+  hint?: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  privacy?: boolean;
+};
+
+type ConfirmRequest = { opts: ConfirmDialogOptions; resolve: (ok: boolean) => void };
+const confirmQueue: ConfirmRequest[] = [];
+let confirmListener: (() => void) | null = null;
+let confirmHostCount = 0;
+
+export function confirmDialog(opts: ConfirmDialogOptions): Promise<boolean> {
+  if (confirmHostCount <= 0) {
+    const suffix = opts.hint ? `\n\n${opts.hint}` : "";
+    return Promise.resolve(window.confirm(`${opts.message}${suffix}`));
+  }
+  return new Promise<boolean>((resolve) => {
+    confirmQueue.push({ opts, resolve });
+    confirmListener?.();
+  });
+}
+
+export function ConfirmDialogHost() {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    confirmHostCount += 1;
+    confirmListener = () => setTick((v) => v + 1);
+    return () => {
+      confirmHostCount -= 1;
+      if (confirmHostCount <= 0) confirmListener = null;
+    };
+  }, []);
+  const current = confirmQueue[0];
+  if (!current) return null;
+  const finish = (ok: boolean) => {
+    if (confirmQueue[0] === current) confirmQueue.shift();
+    current.resolve(ok);
+    setTick((v) => v + 1);
+  };
+  const { opts } = current;
+  return (
+    <Modal title={opts.title} className="workspace-confirm-dialog" close={() => finish(false)}>
+      <div className="workspace-form">
+        {opts.privacy && <LocalBadge label="P01 本地隐私边界" />}
+        <p className="workspace-confirm-msg">{opts.message}</p>
+        {opts.hint && <p className="workspace-confirm-hint">{opts.hint}</p>}
+        <div className="workspace-dialog-actions">
+          <button type="button" className="workspace-btn" onClick={() => finish(false)}>
+            {opts.cancelLabel || "取消"}
+          </button>
+          <button
+            type="button"
+            className={opts.danger ? "v5-btn danger" : "workspace-primary"}
+            onClick={() => finish(true)}
+          >
+            {opts.confirmLabel || "确定"}
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+export function useElapsedSeconds(active: boolean): number {
+  const [sec, setSec] = useState(0);
+  useEffect(() => {
+    if (!active) { setSec(0); return; }
+    const start = Date.now();
+    setSec(0);
+    const id = window.setInterval(() => setSec(Math.floor((Date.now() - start) / 1000)), 1000);
+    return () => window.clearInterval(id);
+  }, [active]);
+  return sec;
+}
+
 export async function withLocalConfirm<T>(
   run: (allowLocal: boolean) => Promise<T>,
 ): Promise<{ result: T; allowedOnce: boolean }> {
@@ -230,7 +309,15 @@ export async function withLocalConfirm<T>(
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e || "");
     if (!msg.startsWith("P01 隐私拦截：")) throw e;
-    if (!window.confirm(`${msg}\n\n是否【仅本次】允许外发相关 local_only 本地资料？（不保存为全局设置）`)) {
+    const ok = await confirmDialog({
+      title: "P01 本地隐私外发确认",
+      message: msg.replace(/^P01 隐私拦截：\s*/, "") || msg,
+      hint: "仅对本次 AI 调用放行相关 local_only 资料，不会修改或保存为全局外发设置。",
+      cancelLabel: "取消",
+      confirmLabel: "仅本次允许外发",
+      privacy: true,
+    });
+    if (!ok) {
       throw e;
     }
     return { result: await run(true), allowedOnce: true };

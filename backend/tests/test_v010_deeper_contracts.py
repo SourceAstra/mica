@@ -73,6 +73,25 @@ def test_library_unified_hits_after_keep(app: Any, client: TestClient, monkeypat
     assert miss.json()["total"] == 0
 
 
+def test_keep_candidate_anchored_domain_hint(app: Any, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 回归 v0.1.11：重构漏加 domain_hint 形参，anchored 收藏必挂 TypeError
+    from mica.knowledge import web_capture
+
+    snapshot = "<html><body><article>光模块实测正文</article></body></html>"
+    monkeypatch.setattr(web_capture, "capture", lambda url, **_kw: web_capture.Page("光模块实测正文", snapshot))
+    cid = _seed_candidate(app, url="https://example.org/optics", title="光模块指南", excerpt="功耗实测。")
+    app.state.reading_sources.prepare("candidate", cid)
+    src_id = app.state.sources.list()[0]["id"]
+    first = app.state.briefing.keep_candidate_l2(src_id, cid, request_id="keep-hint-1")
+    again = app.state.briefing.keep_candidate_l2(
+        src_id, cid, request_id="keep-hint-2", topics=["功耗"], domain_hint="光模块"
+    )
+    assert again["item"]["id"] == first["item"]["id"]
+    with app.state.workspace.connection() as db:
+        row = db.execute("SELECT domain FROM library_topics WHERE topic=?", ("功耗",)).fetchone()
+    assert row and row["domain"] == "光模块"
+
+
 # ---------------------------------------------------------------------------
 # 收件箱：普通待办动作语义 + 手机条目接受/丢弃
 # ---------------------------------------------------------------------------

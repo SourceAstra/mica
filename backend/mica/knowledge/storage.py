@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -181,26 +183,43 @@ class StorageService:
         },
     }
 
+    @staticmethod
+    def _snapshot(items: list[dict[str, Any]]) -> str:
+        return hashlib.sha256(_json(sorted(items, key=lambda item: item["key"])).encode()).hexdigest()
+
+    def _scan_cleanup(self, db, wanted, inv, backups, filtered_days, stale_days):
+        rows = {}
+        if "cas_orphans" in wanted:
+            refs, _ = self._referenced_digests(db)
+            rows["cas_orphans"] = [
+                {"key": f"cas_orphans:{d}", "digest": d, "size_bytes": inv[d][1]}
+                for d in sorted(inv.keys() - refs)
+            ]
+        if "dangling_downloads" in wanted:
+            rows["dangling_downloads"] = self._scan_dangling_downloads(db, inv)
+        if "filtered_candidates" in wanted:
+            rows["filtered_candidates"] = self._scan_filtered_candidates(db, older_than_days=filtered_days)
+        if "stale_selected" in wanted:
+            rows["stale_selected"] = self._scan_stale_selected_candidates(db, older_than_days=stale_days)
+        if "orphan_clusters" in wanted:
+            rows["orphan_clusters"] = self._scan_orphan_clusters(db)
+        if "temp_ideas_expired" in wanted:
+            rows["temp_ideas_expired"] = self._scan_temp_ideas_expired(db)
+        rows["backups"] = backups
+        rows["db_bloat"] = []
+        return rows
+
     def cleanup_preview(
         self,
         *,
         filtered_days: int = 14,
         stale_days: int = 30,
     ) -> dict[str, Any]:
-        """只读扫描，返回每个类别的候选数量与可回收字节。绝不删除任何东西。"""
         inv = self._cas_inventory()
-        with self.workspace.connection() as db:
-            refs, _ = self._referenced_digests(db)
-            dangling = self._scan_dangling_downloads(db)
-            filtered = self._scan_filtered_candidates(db, older_than_days=filtered_days)
-            stale = self._scan_stale_selected_candidates(db, older_than_days=stale_days)
-            clusters = self._scan_orphan_clusters(db)
-            expired_ideas = self._scan_temp_ideas_expired(db)
-            db_bloat = self._estimate_db_reclaim(db)
-        # CAS 孤儿要排除"悬空下载还在引用"的那部分，它们归 dangling 类别管
-        dangling_digests = {d["digest"] for d in dangling}
-        orphans = [d for d in inv if d not in refs and d not in dangling_digests]
         backups = self._scan_backups()
+        with self.workspace.connection() as db:
+            rows = self._scan_cleanup(db, self.CLEANUP_CATEGORIES, inv, backups, filtered_days, stale_days)
+            db_bloat = self._estimate_db_reclaim(db)
 
         def _cat(cid: str, items: list[dict[str, Any]], size: int | None = None) -> dict[str, Any]:
             meta = self.CLEANUP_CATEGORIES[cid]
@@ -210,7 +229,8 @@ class StorageService:
                 "label": meta["label"],
                 "tier": meta["tier"],
                 "desc": meta["desc"],
-                "count": len(items),
+                "count": 1 if cid == "db_bloat" else len(items),
+                "snapshot": self._snapshot(items),
                 "bytes": int(total),
                 "items": items[:200],
                 "truncated": len(items) > 200,
@@ -218,14 +238,8 @@ class StorageService:
             }
 
         categories = [
-            _cat("cas_orphans", [{"key": f"cas_orphans:{d}", "digest": d, "size_bytes": inv[d][1]} for d in sorted(orphans)]),
-            _cat("dangling_downloads", dangling),
-            _cat("db_bloat", [], db_bloat),
-            _cat("filtered_candidates", filtered),
-            _cat("stale_selected", stale),
-            _cat("temp_ideas_expired", expired_ideas),
-            _cat("orphan_clusters", clusters),
-            _cat("backups", backups),
+            _cat(cid, rows[cid], db_bloat if cid == "db_bloat" else None)
+            for cid in self.CLEANUP_CATEGORIES
         ]
         return {
             "categories": categories,
@@ -240,15 +254,12 @@ class StorageService:
         *,
         categories: list[str],
         keys: dict[str, list[str]] | None = None,
+        snapshots: dict[str, str] | None = None,
         filtered_days: int = 14,
         stale_days: int = 30,
         confirm: bool = False,
     ) -> dict[str, Any]:
-        """执行清理：重新扫描 → 与调用方指定的 key 求交集 → 逐类删除 → 写日志。
-
-        fail-closed：任何类别扫描失败或引用关系变化即中止，不会半删。
-        `keys` 为 None 表示整类清；给了则只清列出的 key（用于备份逐项勾选）。
-        """
+        """先核验全部快照，文件改名暂存至引用事务提交，随后独立回收磁盘空间。"""
         if confirm is not True:
             raise WorkspaceError("执行清理必须明确确认", 422)
         unknown = [c for c in categories if c not in self.CLEANUP_CATEGORIES]
@@ -262,7 +273,10 @@ class StorageService:
 
         results: dict[str, dict[str, Any]] = {}
         journal_items: list[dict[str, Any]] = []
-        with self.workspace.object_maintenance(exclusive=True):
+        staged: list[Path] = []
+        with self.workspace.object_maintenance(exclusive=True), ExitStack() as rollback:
+            inv = self._cas_inventory() if {"cas_orphans", "dangling_downloads"}.intersection(wanted) else {}
+            backups = self._scan_backups() if "backups" in wanted else []
             with self.workspace.connection(write=True) as db:
                 active = db.execute(
                     "SELECT COUNT(*) FROM feed_sources WHERE lease_until>?", (_now(),)
@@ -277,11 +291,18 @@ class StorageService:
                     raise WorkspaceError(
                         "存在活跃备份任务持锁，禁止清理 CAS 对象（fail closed），请稍后再试", 409
                     )
-                # ---- 执行前复核：重新计算每类的实际集合，与预览求交 ----
+                rows = self._scan_cleanup(db, wanted, inv, backups, filtered_days, stale_days)
                 for cid in wanted:
-                    res = self._execute_category(
-                        db, cid, set(keys.get(cid, [])), filtered_days, stale_days
-                    )
+                    if snapshots is not None and snapshots.get(cid) != self._snapshot(rows[cid]):
+                        raise WorkspaceError("清理集合已变化，请重新预览", 409)
+                    if cid in keys or cid == "backups":
+                        selected = set(keys.get(cid, []))
+                        rows[cid] = [item for item in rows[cid] if item["key"] in selected]
+                    for item in rows[cid]:
+                        if item.get("error"):
+                            raise WorkspaceError(f"备份不完整，禁止清理：{item['label']}：{item['error']}", 409)
+                for cid in wanted:
+                    res = self._execute_category(db, cid, rows[cid], filtered_days, stale_days, staged, rollback)
                     results[cid] = res
                     journal_items.append(
                         {
@@ -295,7 +316,7 @@ class StorageService:
                 total_count = sum(r["count"] for r in results.values())
                 if total_count == 0:
                     # 什么都没删（如 key 全部未命中）就不留执行记录，避免历史里出现空条目
-                    return {"results": results, "total_bytes": 0, "note": "没有符合条件的数据被删除"}
+                    return {"results": results, "total_bytes": 0, "warnings": [], "note": "没有符合条件的数据被删除"}
                 db.execute(
                     "INSERT INTO cleanup_journal VALUES (?,?,?,?,?,?,?)",
                     (
@@ -308,146 +329,87 @@ class StorageService:
                         _now(),
                     ),
                 )
-        return {"results": results, "total_bytes": total_bytes}
+            rollback.pop_all()
+            warnings = []
+            for path in staged:
+                try:
+                    path.unlink()
+                except OSError:
+                    warnings.append(f"暂存文件未能释放：{path}")
+            if "db_bloat" in wanted:
+                try:
+                    from mica.search.pipeline import get_search_runtime
+
+                    with self.workspace.connection() as db:
+                        db.execute("VACUUM")
+                    get_search_runtime(self.workspace).coordinator.maintenance("optimize")
+                except Exception as exc:
+                    warnings.append(f"数据库或索引优化未完成：{exc}")
+        return {"results": results, "total_bytes": total_bytes, "warnings": warnings}
 
     def _execute_category(
-        self,
-        db: sqlite3.Connection,
-        cid: str,
-        only_keys: set[str],
-        filtered_days: int,
-        stale_days: int,
+        self, db: sqlite3.Connection, cid: str, rows: list[dict[str, Any]],
+        filtered_days: int, stale_days: int, staged: list[Path], rollback: ExitStack,
     ) -> dict[str, Any]:
-        """在调用方已持有写锁 + 独占维护锁的前提下执行单个类别。"""
-        count = 0
+        def stage(path: Path) -> int:
+            size = path.stat().st_size
+            temp = path.with_name(f".pending-cleanup-{_id()}")
+            path.rename(temp)
+            rollback.callback(temp.rename, path)
+            staged.append(temp)
+            return size
+
+        count = len(rows)
         size = 0
         detail = ""
         if cid == "cas_orphans":
-            # 预览只带前 200 条，执行必须按实时全量集合算，否则会漏删
-            inv = self._cas_inventory()
-            refs, _ = self._referenced_digests(db)
-            dangling = {d["digest"] for d in self._scan_dangling_downloads(db)}
-            targets = [{"digest": d} for d in sorted(inv) if d not in refs and d not in dangling]
-            # 调用方勾了子集就只删子集（key 形如 cas_orphans:<digest>）
-            if only_keys:
-                wanted = {k.split(":", 1)[1] for k in only_keys if k.startswith("cas_orphans:")}
-                targets = [t for t in targets if t["digest"] in wanted]
-            for it in targets:
-                d = it["digest"]
-                p = self.workspace._path(d)
-                if p.exists() and not p.is_symlink():
-                    size += p.stat().st_size
-                    p.unlink()
-                    count += 1
+            for it in rows:
+                size += stage(self.workspace._path(it["digest"]))
         elif cid == "temp_ideas_expired":
-            rows = self._scan_temp_ideas_expired(db)
-            if only_keys:
-                wanted = {k.split(":", 1)[1] for k in only_keys if k.startswith("temp_ideas_expired:")}
-                rows = [r for r in rows if r["idea_id"] in wanted]
             for it in rows:
                 db.execute("DELETE FROM studio_idea_appearances WHERE idea_id=?", (it["idea_id"],))
                 db.execute("DELETE FROM studio_ideas WHERE id=?", (it["idea_id"],))
-                count += 1
-        elif cid == "dangling_downloads":
-            rows = self._scan_dangling_downloads(db)
-            if only_keys:
-                wanted = {k.split(":", 1)[1] for k in only_keys if k.startswith("dangling_download:")}
-                rows = [r for r in rows if r["candidate_id"] in wanted]
-            kept = 0
-            for it in rows:
-                db.execute(
-                    "DELETE FROM paper_downloads WHERE candidate_id=?", (it["candidate_id"],)
-                )
-                d = it["digest"]
-                # 删记录后重算引用：原件若仍被精读修订等引用则保留文件
-                refs, _ = self._referenced_digests(db)
-                if d not in refs:
-                    p = self.workspace._path(d)
-                    if p.exists() and not p.is_symlink():
-                        size += p.stat().st_size
-                        p.unlink()
-                else:
-                    kept += 1
-                count += 1
-            detail = f"移除 {count} 条悬空下载记录" + (f"，{kept} 个原件仍被其他记录引用已保留" if kept else "")
+        elif cid == "dangling_downloads" and rows:
+            db.executemany("DELETE FROM paper_downloads WHERE candidate_id=?", [(it["candidate_id"],) for it in rows])
+            refs, _ = self._referenced_digests(db)
+            for digest in {it["digest"] for it in rows} - refs:
+                size += stage(self.workspace._path(digest))
         elif cid == "db_bloat":
-            before = self.workspace.db_path.stat().st_size
-            try:
-                db.execute("DROP TABLE IF EXISTS item_search")
-                db.commit()
-            except sqlite3.Error:
-                pass
-            db.execute("VACUUM")
-            after = self.workspace.db_path.stat().st_size
-            try:
-                from mica.search.pipeline import get_search_runtime
-
-                get_search_runtime(self.workspace).coordinator.maintenance("optimize")
-            except Exception:
-                pass
-            size = max(0, before - after)
+            db.execute("DROP TABLE IF EXISTS item_search")
             count = 1
-            detail = f"数据库 {before / 1024 / 1024:.1f} MB → {after / 1024 / 1024:.1f} MB（已优化独立检索索引）"
-        elif cid == "filtered_candidates":
-            rows = self._scan_filtered_candidates(db, older_than_days=filtered_days)
-            if only_keys:
-                wanted = {k.split(":", 1)[1] for k in only_keys if k.startswith("filtered:")}
-                rows = [r for r in rows if r["candidate_id"] in wanted]
+            detail = "提交后单独优化数据库和索引，释放量不计入文件统计"
+        elif cid in ("filtered_candidates", "stale_selected"):
             for it in rows:
                 self._delete_candidate(db, it["candidate_id"])
-                count += 1
-            detail = f"保留窗口 {filtered_days} 天"
-        elif cid == "stale_selected":
-            rows = self._scan_stale_selected_candidates(db, older_than_days=stale_days)
-            if only_keys:
-                wanted = {k.split(":", 1)[1] for k in only_keys if k.startswith("stale_selected:")}
-                rows = [r for r in rows if r["candidate_id"] in wanted]
-            for it in rows:
-                self._delete_candidate(db, it["candidate_id"])
-                count += 1
-            detail = f"保留窗口 {stale_days} 天"
+            detail = f"保留窗口 {filtered_days if cid == 'filtered_candidates' else stale_days} 天"
         elif cid == "orphan_clusters":
-            rows = self._scan_orphan_clusters(db)
-            if only_keys:
-                wanted = {k.split(":", 1)[1] for k in only_keys if k.startswith("orphan_cluster:")}
-                rows = [r for r in rows if r["cluster_id"] in wanted]
             for it in rows:
                 db.execute("DELETE FROM signal_cluster_members WHERE cluster_id=?", (it["cluster_id"],))
                 db.execute("DELETE FROM signal_clusters WHERE id=?", (it["cluster_id"],))
-                count += 1
         elif cid == "backups":
-            # 持维护锁重新读取主清单，分卷与主包只能作为一个清理单位。
-            for it in self._scan_backups():
-                if it["key"] not in only_keys:
-                    continue
-                if it.get("error"):
-                    raise WorkspaceError(f"备份不完整，禁止清理：{it['label']}：{it['error']}", 409)
-                p = Path(it["path"])
-                # 安全：路径必须落在 backups/ 或 .data/migrations/ 下
-                allowed = p.is_file() and not p.is_symlink() and (
-                    self.backup_dir in p.parents
-                    or (self.workspace.root / "migrations") in p.parents
-                )
-                if not allowed:
-                    continue
-                for member in it.get("members", [str(p)]):
+            for it in rows:
+                for member in it.get("members", [it["path"]]):
                     target = Path(member)
-                    if target.is_file() and not target.is_symlink():
-                        size += target.stat().st_size
-                        target.unlink()
-                count += 1
+                    if target.is_symlink() or not target.is_file() or not any(
+                        root in target.resolve().parents for root in (self.backup_dir, self.workspace.root / "migrations")
+                    ):
+                        raise WorkspaceError("备份文件路径无效", 409)
+                    size += stage(target)
         return {"count": count, "bytes": size, "detail": detail}
 
     def _delete_candidate(self, db: sqlite3.Connection, candidate_id: str) -> None:
         """删一条发现候选及其派生记录。引用该候选的信号簇成员一并移除。"""
         db.execute("DELETE FROM discovery_screenings WHERE candidate_id=?", (candidate_id,))
         db.execute("DELETE FROM discovery_excerpt_attempts WHERE candidate_id=?", (candidate_id,))
+        db.execute(
+            """DELETE FROM signal_clusters WHERE id IN (
+                 SELECT cluster_id FROM signal_cluster_members WHERE candidate_id=?)
+               AND NOT EXISTS (SELECT 1 FROM signal_cluster_members m
+                               WHERE m.cluster_id=signal_clusters.id AND m.candidate_id<>?)""",
+            (candidate_id, candidate_id),
+        )
         db.execute("DELETE FROM signal_cluster_members WHERE candidate_id=?", (candidate_id,))
         db.execute("DELETE FROM feed_candidates WHERE id=?", (candidate_id,))
-        db.execute(
-            "DELETE FROM signal_clusters WHERE NOT EXISTS ("
-            "SELECT 1 FROM signal_cluster_members m WHERE m.cluster_id = signal_clusters.id)"
-        )
 
     def cleanup_journal(self, limit: int = 20) -> list[dict[str, Any]]:
         with self.workspace.connection() as db:
@@ -688,7 +650,7 @@ class StorageService:
                 )
         return out
 
-    def _scan_dangling_downloads(self, db: sqlite3.Connection) -> list[dict[str, Any]]:
+    def _scan_dangling_downloads(self, db: sqlite3.Connection, inv: dict[str, tuple[Path, int]]) -> list[dict[str, Any]]:
         """候选和智库条目均不存在的论文下载残留。"""
         if db.execute(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('paper_downloads','feed_candidates')"
@@ -701,7 +663,6 @@ class StorageService:
             "WHERE c.id IS NULL AND i.id IS NULL"
         ).fetchall()
         out = []
-        inv = self._cas_inventory()
         for cand, digest in rows:
             if isinstance(digest, str) and DIGEST_RE.fullmatch(digest) and digest in inv:
                 out.append(

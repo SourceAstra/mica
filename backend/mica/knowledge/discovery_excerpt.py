@@ -6,6 +6,7 @@ from .discovery_limits import JOB_LEASE, backoff_minutes, stage_limits
 from .intelligence import SCREENING_PENDING_SQL
 from .intelligence_feed import candidate_visibility_sql
 from .source_excerpt import clip_excerpt
+from .usage import canonical_article_key
 from .workspace import WorkspaceError, _id, _now
 
 
@@ -27,7 +28,7 @@ class CandidateExcerpts:
                     SET attempts=MAX(0,attempts-1),next_attempt_at=NULL,error=NULL,exhausted=0
                     WHERE error='公开材料抽取失败：AttributeError'""")
 
-    def supplement(self, token, limit=None, *, stage=None, cutoff=None, profile_revision=None):
+    def supplement(self, token, limit=None, *, stage=None, cutoff=None, profile_revision=None, protected_candidates=None):
         stage = stage_limits("screening", stage)
         limit = stage["excerpt_limit"] if limit is None else limit
         counts = {"supplemented": 0, "failed": 0}
@@ -83,4 +84,22 @@ class CandidateExcerpts:
                     db.execute("UPDATE feed_candidates SET excerpt=?,excerpt_kind='web',material_revision=material_revision+1 WHERE id=?", (excerpt, row['id']))
                     db.execute('DELETE FROM discovery_excerpt_attempts WHERE candidate_id=?', (row['id'],))
                     counts['supplemented'] += 1
+        with self.workspace.connection(write=True) as db:
+            now = _now()
+            exhausted = db.execute(f"""SELECT c.id,c.url,c.material_revision,a.error
+                FROM discovery_excerpt_attempts a JOIN feed_candidates c ON c.id=a.candidate_id
+                JOIN feed_sources s ON s.id=c.source_id
+                LEFT JOIN discovery_screenings f ON f.candidate_id=c.id AND f.material_revision=c.material_revision
+                WHERE c.excerpt='' AND s.status<>'paused' AND a.attempts>=:attempts AND c.seen_at<=:cutoff
+                  AND f.candidate_id IS NULL {candidate_visibility_sql(db)}
+                  AND EXISTS(SELECT 1 FROM discovery_jobs WHERE stage='screening' AND token=:token AND lease_until>:now)""",
+                {"attempts": stage["excerpt_attempts"], "cutoff": cutoff or now, "token": token, "now": now}).fetchall()
+            if exhausted:
+                ids, urls = protected_candidates(db) if protected_candidates else (set(), set())
+                db.executemany("""INSERT OR REPLACE INTO discovery_screenings
+                    (candidate_id,decision,reason,model_uid,screened_at,material_revision)
+                    VALUES (?,'filtered',?,'',?,?)""", (
+                    (r["id"], "公开原文补摘已达上限，可打开原文或手动捞回：" + (r["error"] or "未取得正文"), now, r["material_revision"])
+                    for r in exhausted if r["id"] not in ids and canonical_article_key(url=r["url"]) not in urls
+                ))
         return counts

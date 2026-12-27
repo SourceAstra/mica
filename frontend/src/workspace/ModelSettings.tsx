@@ -195,7 +195,7 @@ export function ModelSettings({ active, mode = "main", tab = "pool", application
     const controller = new AbortController();
     void api<{ budget: NonNullable<typeof budget> }>("/usage", { signal: controller.signal })
       .then(({ budget: next }) => { if (!controller.signal.aborted) setBudget(next); })
-      .catch(() => undefined);
+      .catch((error) => { if (!controller.signal.aborted) setSaveError(message(error)); });
     return () => controller.abort();
   }, [readUsage, usageKey]);
 
@@ -354,6 +354,7 @@ export function ModelSettings({ active, mode = "main", tab = "pool", application
                   const num = Number(raw);
                   converted[key] = Number.isFinite(num) ? trimDecimal(num * ratio, 4) : raw;
                 }
+                patch((current) => ({ pricingValues: { ...current.pricingValues, [uid]: converted } }));
               }
             }} />
         </>}
@@ -378,6 +379,7 @@ export function ModelSettings({ active, mode = "main", tab = "pool", application
             }} />
         )}
         {!isRoutes && tab === "usage" && <>
+          {!editsModels && saveError && <p className="workspace-error" role="alert">{saveError}</p>}
           {budget && (
             <dl className="settings-budget" aria-label="今日使用量">
               {([["model", "模型调用"], ["search", "搜索"]] as const).map(([key, label]) => (

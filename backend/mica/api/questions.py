@@ -5,6 +5,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from mica.api import Route
+from mica.knowledge.workspace import WorkspaceError
 from mica.api.workspace import _field, _object_body
 
 
@@ -77,6 +78,8 @@ async def dismiss(request: Request) -> JSONResponse:
 async def insufficient(request: Request) -> JSONResponse:
     body = await _object_body(request)
     reason = _field(body, "reason")
+    if type(body.get("cooldown_days", 14)) is not int:
+        raise WorkspaceError("cooldown_days 必须为整数", 422)
     question = await run_in_threadpool(
         request.app.state.questions.mark_insufficient,
         request.path_params["question_id"],

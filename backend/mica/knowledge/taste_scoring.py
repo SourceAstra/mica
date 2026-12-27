@@ -21,7 +21,7 @@ from mica.knowledge.workspace import utc_now
 
 HALF_LIFE_DAYS = 30.0
 DECAY_LAMBDA = math.log(2.0) / HALF_LIFE_DAYS
-TASTE_PROJECTION_VERSION = 7
+TASTE_PROJECTION_VERSION = 9
 KNOWN_FEEDBACK_REVISION_SOURCE = "known_feedback"
 # 方向 topic 的唯一基线亲和度：从未评价、评过又撤销、改评后三个状态共用同一默认值。
 DIRECTION_TOPIC_BASELINE_AFFINITY = 0.55
