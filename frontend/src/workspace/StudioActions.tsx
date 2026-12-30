@@ -2,12 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { api, date, message } from "./api";
 import { newAiOperation, stopAiOperation } from "./aiOperation";
 import type { AiOperation } from "./aiOperation";
-import { AiStopButton } from "./AiStopButton";
+import { StudioEvidence, type GapCheck, type Hunt, type Review, type Selection } from "./StudioEvidence";
 import { MarkdownView } from "./MarkdownView";
 import type { AuditIssue, MissingEvidence, Output, VerificationCheck } from "./types";
-import { StatusPill, Tabs, useElapsedSeconds, withLocalConfirm } from "./ui";
+import { StatusPill, Tabs, useElapsedSeconds } from "./ui";
 
-type Audit = {
+export type Audit = {
   id: string;
   revision_id: string;
   status: "pass" | "revise" | "block";
@@ -28,6 +28,8 @@ type Audit = {
   summary?: string;
   issues?: AuditIssue[];
   missing_evidence?: MissingEvidence[];
+  review?: Review;
+  gap_checks?: GapCheck[];
   scope?: string;
   mode?: string;
   ai_error?: string;
@@ -37,7 +39,7 @@ type Audit = {
   created_at: string;
   revision_sha256: string;
 };
-type Release = {
+export type Release = {
   id: string;
   revision_id: string;
   created_at: string;
@@ -93,18 +95,19 @@ export function StudioActions({
   record,
   section,
   disabled,
-  pinnedContext = "",
-  pinnedLocal = false,
-  modelUid = "",
+  audit,
+  releases,
+  loading,
+  onAudit,
   outlet = "internal",
   isAiLocked = false,
-  refreshTrigger = 0,
   deepHunting = false,
   aiPhase = "idle",
   activeModelLabel = "",
   onStopPipeline,
   onReviseFromAudit,
   onHuntGap,
+  chatBusy,
   onActionDone,
   onGoToAudit,
   onGoToPublish,
@@ -113,80 +116,57 @@ export function StudioActions({
   record: Output;
   section: "audit" | "finalize";
   disabled: boolean;
-  pinnedContext?: string;
-  pinnedLocal?: boolean;
-  modelUid?: string;
+  audit: Audit | null;
+  releases: Release[];
+  loading: boolean;
+  onAudit: (op: AiOperation) => Promise<Audit>;
   outlet?: "internal" | "external";
   isAiLocked?: boolean;
-  refreshTrigger?: number;
   deepHunting?: boolean;
   aiPhase?: "idle" | "drafting" | "auditing" | "finalizing" | "error";
   activeModelLabel?: string;
   onStopPipeline?: () => void;
-  onReviseFromAudit?: (instruction: string) => void;
-  onHuntGap?: (gapQuery: string) => void;
-  onActionDone?: () => void;
+  onReviseFromAudit: (instruction: string, selection?: Selection) => void;
+  onHuntGap: (request: Hunt) => void;
+  chatBusy: boolean;
+  onActionDone?: (result?: Audit) => void;
   onGoToAudit?: () => void;
   onGoToPublish?: () => void;
   onGoToCompare?: () => void;
 }) {
-  const [audit, setAudit] = useState<Audit | null>(null);
-  const [releases, setReleases] = useState<Release[]>([]);
   const [appendixText, setAppendixText] = useState("");
   const [shareText, setShareText] = useState("");
   const [auditMode, setAuditMode] = useState<AuditMode>("ai");
   const [humanVerdict, setHumanVerdict] = useState<"pass" | "revise" | "">("");
   const [humanNote, setHumanNote] = useState("");
   const [savedTimeBand, setSavedTimeBand] = useState("");
-  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [refresh, setRefresh] = useState(0);
-  const mutation = useRef<AbortController | null>(null);
-  const auditOp = useRef<AiOperation | null>(null);
+  const mutation = useRef<AiOperation | null>(null);
   const base = `/outputs/${encodeURIComponent(record.id)}`;
 
   useEffect(() => {
-    const controller = new AbortController();
-    setAudit(null);
-    setReleases([]);
-    setLoading(true);
-    setError("");
-    Promise.all([
-      api<{ audit: Audit | null }>(`${base}/audit`, { signal: controller.signal }),
-      api<{ releases: Release[] }>(`${base}/releases`, { signal: controller.signal }),
-    ])
-      .then(([a, r]) => {
-        if (controller.signal.aborted) return;
-        const current = a.audit?.revision_id === record.revision_id ? a.audit : null;
-        setAudit(current);
-        setReleases(r.releases);
-        // 已有人工结论时默认停在人工页签，并把上次结论带回表单
-        if (current?.scope === "human_review") {
-          setAuditMode("human");
-          setHumanVerdict(current.status === "pass" ? "pass" : "revise");
-          setHumanNote(current.summary || "");
-        }
-      })
-      .catch((e) => {
-        if (!controller.signal.aborted) setError(message(e));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [base, record.revision_id, refresh, refreshTrigger]);
-
-  useEffect(() => {
     setNotice("");
+    setError("");
     setAppendixText("");
     setShareText("");
     setBusy("");
     setHumanVerdict("");
     setHumanNote("");
-    return () => mutation.current?.abort();
+    return () => {
+      mutation.current?.controller.abort();
+      mutation.current = null;
+    };
   }, [base, record.revision_id]);
+
+  useEffect(() => {
+    if (audit?.scope === "human_review") {
+      setAuditMode("human");
+      setHumanVerdict(audit.status === "pass" ? "pass" : "revise");
+      setHumanNote(audit.summary || "");
+    } else if (audit) setAuditMode("ai");
+  }, [audit?.id]);
 
   const auditingNow = busy === "audit" || aiPhase === "auditing";
   const finalizingNow = busy === "finalize" || aiPhase === "finalizing";
@@ -194,40 +174,23 @@ export function StudioActions({
   const elapsedSec = useElapsedSeconds(auditingNow || finalizingNow);
 
   const perform = async (action: "audit" | "human_audit" | "finalize") => {
-    if (disabled || busy || loading || pipelineLock) return;
+    if (blocked) return;
     if (action === "human_audit" && !humanVerdict) return;
     if (action === "finalize" && !canFinalizeNow) return;
     // AI 审计可被用户主动停止：请求带操作 id，后端在检查点中止，不落审计结论。
     const op = newAiOperation();
-    if (action === "audit") auditOp.current = op;
-    const controller = op.controller;
-    mutation.current?.abort();
-    mutation.current = controller;
+    const { controller } = op;
+    mutation.current?.controller.abort();
+    mutation.current = op;
     setBusy(action);
     setError("");
     setNotice("");
     try {
+      let result: Audit | undefined;
       if (action === "audit") {
-        await withLocalConfirm((allowLocal) =>
-          api(`${base}/audit`, {
-            method: "POST",
-            signal: controller.signal,
-            operation: op.operation,
-            timeoutMs: 120000,
-            body: JSON.stringify({
-              revision_id: record.revision_id,
-              outlet,
-              mode: "ai",
-              pinned_context: pinnedContext,
-              pinned_local: pinnedLocal,
-              model_uid: modelUid,
-              allow_local: allowLocal,
-            }),
-          }),
-        );
-        if (controller.signal.aborted) return;
+        result = await onAudit(op);
       } else if (action === "human_audit") {
-        await api(`${base}/audit`, {
+        const saved = await api<{ audit: Audit }>(`${base}/audit`, {
           method: "POST",
           signal: controller.signal,
           timeoutMs: 30000,
@@ -239,51 +202,31 @@ export function StudioActions({
             note: humanNote,
           }),
         });
-        if (controller.signal.aborted) return;
-        setNotice("已保存人工审计结论。");
+        result = saved.audit;
       } else {
-        // 当前修订有「评审过且通过」的审计就带上；否则走直接定稿（人工撰稿 / 已定稿过的 AI 稿）
-        const withAudit = reviewed && audit?.status === "pass" ? audit : null;
+        const auditId = reviewed && audit?.status === "pass" ? audit.id : "";
         await api(`${base}/finalize`, {
           method: "POST",
           signal: controller.signal,
           timeoutMs: 30000,
-          body: JSON.stringify(
-            withAudit
-              ? {
-                  revision_id: record.revision_id,
-                  audit_id: withAudit.id,
-                  confirm: true,
-                  outlet,
-                  saved_time_band: savedTimeBand,
-                }
-              : {
-                  revision_id: record.revision_id,
-                  audit_id: "",
-                  skip_audit: true,
-                  confirm: true,
-                  outlet,
-                  saved_time_band: savedTimeBand,
-                },
-          ),
+          body: JSON.stringify({
+            revision_id: record.revision_id, audit_id: auditId, skip_audit: !auditId,
+            confirm: true, outlet, saved_time_band: savedTimeBand,
+          }),
         });
-        if (controller.signal.aborted) return;
-        setNotice(`已定稿（${OUTLET_LABELS[outlet] ?? outlet}）。`);
       }
-      setRefresh((value) => value + 1);
-      onActionDone?.();
+      if (controller.signal.aborted) return;
+      if (action === "human_audit") setNotice("已保存人工审计结论。");
+      if (action === "finalize") setNotice(`已定稿（${OUTLET_LABELS[outlet] ?? outlet}）。`);
+      onActionDone?.(result);
     } catch (e) {
-      // 用户点了停止：请求已中止但没被更新的操作顶替（顶替时 mutation.current 已换人）。
-      const stopped = controller.signal.aborted && mutation.current === controller;
-      if (stopped) {
-        if (action === "audit") setNotice("已停止 AI 审计。");
-      } else if (!controller.signal.aborted) {
-        setError(message(e));
-      }
+      if (!controller.signal.aborted) setError(message(e));
+      else if (mutation.current === op && action === "audit") setNotice("已停止 AI 审计。");
     } finally {
-      const stopped = controller.signal.aborted && mutation.current === controller;
-      if (!controller.signal.aborted || stopped) setBusy("");
-      if (auditOp.current === op) auditOp.current = null;
+      if (mutation.current === op) {
+        mutation.current = null;
+        setBusy("");
+      }
     }
   };
 
@@ -321,7 +264,7 @@ export function StudioActions({
     }
   };
 
-  const blocked = disabled || loading || Boolean(busy) || pipelineLock;
+  const blocked = disabled || loading || Boolean(busy) || pipelineLock || deepHunting || chatBusy;
   // 经 AI 或人工评审过（仅基础检查不算）；AI 撰稿首次定稿必须满足
   const reviewed = Boolean(audit && audit.scope !== "local_structural");
   const canFinalizeNow = !isAiLocked || (audit?.status === "pass" && reviewed);
@@ -347,7 +290,7 @@ export function StudioActions({
           <button
             type="button"
             className="workspace-btn"
-            onClick={() => (busy === "audit" ? stopAiOperation(auditOp.current) : onStopPipeline?.())}
+            onClick={() => (busy === "audit" ? stopAiOperation(mutation.current) : onStopPipeline?.())}
           >
             停止审计
           </button>
@@ -379,7 +322,7 @@ export function StudioActions({
         <p className="workspace-description">
           {isAiLocked
             ? "AI 撰稿须先通过审计才能定稿；AI 审计和人工审计任选其一。"
-            : "可选。审一遍当前版本，发现问题可以直接让 AI 修订。"}
+            : "AI 审计可定位证据缺口。深挖后由你选择依据，确认改稿后自动独立复审。"}
         </p>
         <div className="studio-audithead">
           <Tabs<AuditMode>
@@ -403,25 +346,18 @@ export function StudioActions({
         </div>
         {statusLines}
 
+        {auditMode === "ai" && (
+          <div className="workspace-actions" style={{ margin: 0 }}>
+            {audit?.scope === "ai_isolated" && <small className="workspace-fill">审计于 {date(audit.created_at)}</small>}
+            {!auditingNow && <button type="button" disabled={blocked} onClick={() => void perform("audit")}
+              className={audit?.scope === "ai_isolated" ? "workspace-btn" : "workspace-primary"}>
+              {audit?.scope === "ai_isolated" ? "重新审计" : "开始 AI 审计"}
+            </button>}
+          </div>
+        )}
         {auditMode === "ai" &&
           (audit?.scope === "ai_isolated" ? (
             <div className="workspace-stack">
-              <div className="workspace-actions" style={{ margin: 0 }}>
-                <small className="workspace-fill">审计于 {date(audit.created_at)}</small>
-                {!auditingNow && (
-                  <AiStopButton
-                    className="workspace-btn"
-                    busy={busy === "audit"}
-                    busyLabel="正在审计…"
-                    onStop={() => stopAiOperation(auditOp.current)}
-                    onClick={() => void perform("audit")}
-                    disabled={blocked}
-                  >
-                    重新审计
-                  </AiStopButton>
-                )}
-              </div>
-
               {audit.four_dim_scores && (() => {
                 const w = audit.audit_weights || { accuracy: 30, rigor: 25, depth: 25, clarity: 20 };
                 const totalW = (w.accuracy || 0) + (w.rigor || 0) + (w.depth || 0) + (w.clarity || 0) || 100;
@@ -443,83 +379,9 @@ export function StudioActions({
                 );
               })()}
 
-              {audit.issues && audit.issues.length > 0 && (
-                <div className="workspace-card" style={{ padding: "10px 12px" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-                    <strong>需要修改 ({audit.issues.length})</strong>
-                    {onReviseFromAudit && (
-                      <button
-                        type="button"
-                        className="workspace-primary"
-                        onClick={() =>
-                          onReviseFromAudit(
-                            "请逐条修复以下独立审计指出的问题，保持事实严谨且不删减已有关键证据：\n" +
-                              audit.issues!
-                                .map((it, idx) => `${idx + 1}. [${it.section}] ${it.problem} -> 建议：${it.fix_action}`)
-                                .join("\n"),
-                          )
-                        }
-                      >
-                        一键修复全部问题
-                      </button>
-                    )}
-                  </div>
-                  {audit.issues.map((it, idx) => (
-                    <div key={idx} className="workspace-row" style={{ alignItems: "flex-start" }}>
-                      <span className="workspace-fill">
-                        <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 2 }}>
-                          <StatusPill tone={it.severity === "block" ? "danger" : "warn"}>
-                            {it.severity === "block" ? "必须改" : "建议改"}
-                          </StatusPill>
-                          <b>{it.section}</b>
-                        </div>
-                        <small style={{ display: "block" }}>问题：{it.problem}</small>
-                        {it.quote && <small style={{ display: "block", opacity: 0.75 }}>原句：「{it.quote}」</small>}
-                        <small style={{ display: "block", color: "var(--v5-mica-strong)" }}>改法：{it.fix_action}</small>
-                      </span>
-                      {onReviseFromAudit && (
-                        <button
-                          type="button"
-                          className="workspace-btn"
-                          onClick={() =>
-                            onReviseFromAudit(
-                              `请针对「${it.section}」修改以下问题：${it.problem}。修改建议：${it.fix_action}`,
-                            )
-                          }
-                        >
-                          AI 修订
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {audit.missing_evidence && audit.missing_evidence.length > 0 && (
-                <div className="workspace-card" style={{ padding: "10px 12px" }}>
-                  <strong style={{ display: "block", marginBottom: 6 }}>
-                    待补证 ({audit.missing_evidence.length})
-                  </strong>
-                  {audit.missing_evidence.map((me, idx) => (
-                    <div key={idx} className="workspace-row">
-                      <span className="workspace-fill">
-                        <b>{me.gap}</b>
-                        {me.suggested_query && <small>推荐检索词：{me.suggested_query}</small>}
-                      </span>
-                      {onHuntGap && (
-                        <button
-                          type="button"
-                          className="workspace-btn"
-                          disabled={deepHunting}
-                          onClick={() => onHuntGap(me.suggested_query || me.gap)}
-                        >
-                          {deepHunting ? "深挖补证中…" : "联网深挖补证"}
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
+              <StudioEvidence key={audit.review?.id ?? audit.id} auditId={audit.id}
+                issues={audit.issues ?? []} gaps={audit.missing_evidence ?? []} review={audit.review}
+                checks={audit.gap_checks} blocked={blocked} hunt={onHuntGap} revise={onReviseFromAudit} />
 
               <details className="v5-fold-panel">
                 <summary>基础检查明细</summary>
@@ -557,20 +419,6 @@ export function StudioActions({
             </div>
           ) : (
             <div className="workspace-stack">
-              {!auditingNow && (
-                <div className="workspace-actions" style={{ margin: 0 }}>
-                  <AiStopButton
-                    className="workspace-primary"
-                    busy={busy === "audit"}
-                    busyLabel="正在审计…"
-                    onStop={() => stopAiOperation(auditOp.current)}
-                    onClick={() => void perform("audit")}
-                    disabled={blocked}
-                  >
-                    开始 AI 审计
-                  </AiStopButton>
-                </div>
-              )}
               {audit?.scope === "local_structural" && (
                 <p className="workspace-note" style={{ margin: 0 }}>
                   {audit.ai_error

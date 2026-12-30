@@ -15,6 +15,7 @@ import type { WorkspaceEntryState } from "./Onboarding";
 import { SearchChatView } from "./SearchChatView";
 import { SettingsView } from "./SettingsView";
 import type { ThemeSynthesisPayload } from "./RelatedDocsPanel";
+import { usePipelineRuns } from "./PipelineReport";
 import { StudioView } from "./StudioView";
 import { StudioWorkbench } from "./StudioWorkbench";
 import { TasteModelDrawer } from "./TasteModelDrawer";
@@ -78,6 +79,7 @@ export function WorkspaceApp({
   const route = screen.page;
   const activeOutputId = screen.page === "outputs" ? screen.id : undefined;
   const editorActive = !!output && activeOutputId === output.id;
+  const pipeline = usePipelineRuns(screen.page === "outputs", refreshKey);
 
   const load = useCallback(() => {
     workspaceRequest.current?.abort();
@@ -188,40 +190,20 @@ export function WorkspaceApp({
   const go = (page: WorkspaceRoute) => navigate(`#${page}`);
   const openItemId = (id: string) => navigate(readerLocation("item", id));
   const openKnowledge = (id: string) => navigate(readerLocation("knowledge_page", id));
-  const openSynthesisPreset = (p: {
-    pageIds: string[];
-    itemIds: string[];
-    refs?: CreationRefItem[];
-    title: string;
-    instructions?: string;
-    docType?: "tech_doc" | "wechat_article" | "comparison" | "architecture_rfc";
-    prefill?: boolean;
-    prefillId?: string;
-  }) => {
+  const launchSynthesis = (p: ThemeSynthesisPayload) => {
     const fallbackRefs: CreationRefItem[] = [
       ...p.pageIds.map((id) => ({ type: "knowledge_page" as const, id, title: id })),
       ...p.itemIds.map((id) => ({ type: "item" as const, id, title: id })),
     ];
     setCreatePreset({
       refs: p.refs && p.refs.length ? p.refs : fallbackRefs,
-      title: p.title || "",
-      instructions: p.instructions || "",
+      title: p.defaultTitle,
+      instructions: p.defaultInstructions,
       docType: p.docType || "tech_doc",
       prefill: p.prefill !== false,
       prefillId: p.prefillId,
-      defaultKind: profile.output_kind,
     });
   };
-  const launchSynthesis = (p: ThemeSynthesisPayload) => openSynthesisPreset({
-    pageIds: p.pageIds,
-    itemIds: p.itemIds,
-    refs: p.refs,
-    title: p.defaultTitle,
-    instructions: p.defaultInstructions,
-    docType: p.docType,
-    prefill: p.prefill,
-    prefillId: p.prefillId,
-  });
   const openOutput = (item: Output) => {
     editorHint.current = item;
     navigate(outputLocation(item.id));
@@ -335,6 +317,7 @@ export function WorkspaceApp({
             refreshKey={refreshKey}
             onTasteRevision={setTasteRevision}
             openKnowledge={openKnowledge}
+            openItemId={openItemId}
             openOutput={openOutput}
             openInbox={() => go("inbox")}
             openProfile={openProfile}
@@ -353,6 +336,7 @@ export function WorkspaceApp({
               initialTopicId={screen.tab === "topics" ? screen.id : undefined}
               onDomainChange={setLibraryColumn}
               openItemId={openItemId} openOutput={openOutput}
+              openCreate={setCreatePreset} launchSynthesis={launchSynthesis}
               openKnowledge={openKnowledge}
               openTopic={(topicId) => navigate(libraryLocation("topics", topicId))}
               importFile={() => setImportOpen(true)}
@@ -367,7 +351,6 @@ export function WorkspaceApp({
               sourceId: source.id,
               prefill: source.media_type !== "application/pdf",
               prefillId: source.id,
-              defaultKind: profile.output_kind,
             })}
             onDeleted={() => { refresh(); navigate(libraryLocation("columns")); }}
             openItemId={openItemId} openKnowledge={openKnowledge}
@@ -389,11 +372,11 @@ export function WorkspaceApp({
         )}
 
         {screen.page === "outputs" && <div hidden={!!screen.id}>
-          <StudioView
+          <StudioView pipeline={pipeline}
             domains={domains}
             refreshKey={refreshKey}
             openOutput={openOutput}
-            openCreate={() => setCreatePreset({ refs: [], defaultKind: profile.output_kind })}
+            openCreate={setCreatePreset}
             openLibraryColumn={(dom) => {
               setLibraryColumn(dom);
               navigate(libraryLocation("columns"));
@@ -415,7 +398,7 @@ export function WorkspaceApp({
           </WorkspaceDetail>
         )}
         {output && <div hidden={!editorActive}>
-          <StudioWorkbench key={output.id} output={output} active={editorActive}
+          <StudioWorkbench pipeline={pipeline} key={output.id} output={output} active={editorActive}
             allOutputs={workspace?.outputs || []} onSelectOutput={openOutput}
             close={() => go("outputs")} updated={refresh}
             onDirtyChange={updateEditorDirty} settingsVersion={settingsVersion} />
@@ -498,11 +481,15 @@ export function WorkspaceApp({
 
       {createPreset && (
         <CreateOutputModal
-          preset={createPreset}
+          preset={{ defaultKind: profile.output_kind, ...createPreset }}
           close={() => setCreatePreset(null)}
-          created={(o) => {
+          complete={(result) => {
             setCreatePreset(null);
-            openOutput(o);
+            if ("output" in result) openOutput(result.output);
+            else {
+              createPreset.onQueued?.();
+              go("outputs");
+            }
             refresh();
           }}
         />

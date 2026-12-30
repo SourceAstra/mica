@@ -171,6 +171,7 @@ _DEEP_INTEL_TABLE_SQL = """CREATE TABLE IF NOT EXISTS deep_intel_findings (
     status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'kept', 'dismissed')),
     kept_item_id TEXT NOT NULL DEFAULT '',
     detached_from_topic INTEGER NOT NULL DEFAULT 0,
+    search_excerpt TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 )"""
 
@@ -209,6 +210,8 @@ class DeepIntelService:
                 )
                 db.execute("DROP TABLE _deep_intel_findings_old")
             cols = {r["name"] for r in db.execute("PRAGMA table_info(deep_intel_findings)").fetchall()}
+            if "search_excerpt" not in cols:
+                db.execute("ALTER TABLE deep_intel_findings ADD COLUMN search_excerpt TEXT NOT NULL DEFAULT ''")
             if "detached_from_topic" not in cols:
                 db.execute("ALTER TABLE deep_intel_findings ADD COLUMN detached_from_topic INTEGER NOT NULL DEFAULT 0")
             db.execute(
@@ -296,14 +299,16 @@ class DeepIntelService:
         return "\n".join(f"- {t[:100]}：{ex[:200]}" for _, t, ex in scored[:2])[:800]
 
     def _target_context(
-        self, target_type: Literal["branch", "output", "question"], target_id: str, extra_gaps: str = ""
+        self, target_type: Literal["branch", "output", "question"], target_id: str, extra_gaps: str = "",
+        audit_queries: list[str] | None = None, audit_revision: str = "",
     ) -> dict[str, Any]:
         with self.workspace.connection() as db:
             db.execute("BEGIN")
             existing_urls = {
                 canonical_signal_url(r["url"]) or r["url"]
                 for r in db.execute(
-                    "SELECT url FROM deep_intel_findings WHERE target_type=? AND target_id=?",
+                    """SELECT url FROM deep_intel_findings WHERE target_type=? AND target_id=?
+                       AND (target_type!='output' OR search_excerpt!='' OR status='dismissed')""",
                     (target_type, target_id),
                 ).fetchall()
             }
@@ -398,27 +403,35 @@ class DeepIntelService:
                 raise WorkspaceError("目标文稿不存在", 404)
             metadata = json.loads(self.workspace._output(db, target_id)["metadata"])
             domain = self.workspace.output_policy_domain(db, metadata)
-            brief_raw = out_row["brief_json"] if "brief_json" in out_row.keys() else "{}"
-            try:
-                brief = json.loads(brief_raw or "{}")
-            except ValueError:
-                brief = {}
-            audit_gaps: list[str] = []
-            audit_row = db.execute(
-                "SELECT object_hash FROM studio_audits WHERE output_id=? AND revision_id=? ORDER BY rowid DESC LIMIT 1",
-                (target_id, out_row["revision_id"]),
-            ).fetchone()
-            if audit_row:
-                try:
-                    audit_doc = json.loads(self.workspace.read_object(audit_row[0]).decode("utf-8"))
-                    for me in audit_doc.get("missing_evidence") or []:
-                        if isinstance(me, dict) and (me.get("suggested_query") or me.get("gap")):
-                            audit_gaps.append(str(me.get("suggested_query") or me.get("gap")))
-                except Exception:
-                    pass
-            # P01：仅读取公开检索安全字段（title/question/falsifier_and_gaps/suggested_query），绝不读取 local_only 正文
+            # 公开检索只接受脱敏查询，不把审计原句或正文发送给搜索服务。
             focus_gap = extra_gaps.strip()
-            gaps = " ".join(p for p in [focus_gap, str(brief.get("falsifier_and_gaps") or ""), *audit_gaps] if p).strip()
+            if audit_queries:
+                if audit_revision and audit_revision != out_row["revision_id"]:
+                    raise WorkspaceError("文稿已变更，请重新审计", 409)
+                groups = [[q.strip() for q in query.split(";") if q.strip()] for query in audit_queries]
+                terms = groups[0][:MAX_EXTRA_KEYWORDS] if len(groups) == 1 else [g[0] for g in groups if g]
+                if not terms:
+                    raise WorkspaceError("审计未提供有效的公开检索词", 422)
+                keywords = list(dict.fromkeys(terms))
+                question, gaps = " · ".join(audit_queries), " ".join(audit_queries)
+            else:
+                try:
+                    brief = json.loads(out_row["brief_json"] or "{}")
+                except (ValueError, IndexError):
+                    brief = {}
+                row = db.execute(
+                    "SELECT object_hash FROM studio_audits WHERE output_id=? AND revision_id=? ORDER BY rowid DESC LIMIT 1",
+                    (target_id, out_row["revision_id"]),
+                ).fetchone()
+                try:
+                    audit = json.loads(self.workspace.read_object(row[0])) if row else {}
+                    queries = [g.get("suggested_query") for g in audit.get("missing_evidence") or [] if isinstance(g, dict)]
+                except (WorkspaceError, ValueError, TypeError, AttributeError) as exc:
+                    LOGGER.warning("文稿 %s 的审计不可读，继续按契约检索: %s", target_id, exc)
+                    queries = []
+                gaps = " ".join(str(q) for q in [focus_gap, brief.get("falsifier_and_gaps"), *queries] if q)
+                question = focus_gap or str(brief.get("question") or metadata["title"])
+                keywords = [focus_gap[:120]] if focus_gap else []
             known_baseline = self._load_known_baseline(
                 db, domain=domain, baseline_page_id=None, query_hint=f"{metadata['title']} {gaps}"
             )
@@ -427,10 +440,10 @@ class DeepIntelService:
                 "target_id": target_id,
                 "title": metadata["title"],
                 "domain": domain,
-                "question": focus_gap or str(brief.get("question") or metadata["title"]),
+                "question": question,
                 "gaps": gaps,
                 "focus_gap": focus_gap,
-                "extra_keywords": [focus_gap[:120]] if focus_gap else [],
+                "extra_keywords": keywords,
                 "known_baseline": known_baseline,
                 "existing_urls": existing_urls,
             }
@@ -491,9 +504,11 @@ class DeepIntelService:
         model_uid: str = "",
         extra_gaps: str = "",
         intent: str = "auto",
+        audit_queries: list[str] | None = None,
+        audit_revision: str = "",
     ) -> Iterator[dict[str, Any]]:
         check_cancelled()
-        ctx = self._target_context(target_type, target_id, extra_gaps=extra_gaps)
+        ctx = self._target_context(target_type, target_id, extra_gaps, audit_queries, audit_revision)
         scope = ctx.get("research_scope")
         research_use = (scope or {}).get("research_use", "")
 
@@ -545,12 +560,14 @@ class DeepIntelService:
             if q:
                 seen_q.add(key)
             merged_base.append((q, au))
-        query_pairs = merged_base[:7]
+        query_pairs = [] if audit_queries else merged_base[:7]
         for keyword in extras:
-            arxiv_url = _format_query_pair(*_extract_terms(keyword), keyword)[1] if research_use and "arxiv" in engines else ""
+            arxiv_url = _format_query_pair(*_extract_terms(keyword), keyword)[1] if (research_use or audit_queries) and "arxiv" in engines else ""
             if arxiv_url and any(url == arxiv_url for _, url in query_pairs):
                 arxiv_url = ""
             query_pairs.append((keyword, arxiv_url))
+        if audit_queries:
+            query_pairs.extend(pair for pair in merged_base[:7] if pair[0] not in extras)
         channels = [
             *(["公开检索"] if web_ready else []),
             *(["PubMed"] if "pubmed" in engines else []),
@@ -620,8 +637,8 @@ class DeepIntelService:
                 fetcher()
                 success = True
                 successful_steps += 1
-            except Exception:
-                LOGGER.warning("DeepIntel %s 检索失败", channel)
+            except Exception as exc:
+                LOGGER.warning("DeepIntel %s 检索失败: %s", channel, exc)
             check_cancelled()
             step_idx += 1
             return {
@@ -713,6 +730,7 @@ class DeepIntelService:
                     validate_reply=lambda raw: parse_model_object(raw, items=list),
                     system=(
                         "你是个人 AI 智库的高级专业情报分析师（I4 专题定向深挖）。坚持严苛去重与宁缺毋滥原则。\n"
+                        "仅按给定检索目标筛选，只有主题相似、对象或测试口径不同不能认定填补缺口。\n"
                         "只保留对目标核心问题或待补证缺口有**实质推进**的新证据，对照 known_baseline 已覆盖结论或常识科普/营销报道一律丢弃，若无真增量必须返回 {\"items\": []}，绝不凑数！\n"
                         "仅保留推翻/修正基线的 counter_evidence、刷新指标的 data_update、填补 gaps_to_verify 的 gap_fill 与一手 new_evidence。"
                         f"\n{research_prompt(CURATE, research_use, 'curate')}\n"
@@ -762,7 +780,7 @@ class DeepIntelService:
                     impact = str(entry.get("impact") or "new_evidence").strip()
                     if impact not in _IMPACTS:
                         impact = "new_evidence"
-                    ev_level = str(entry.get("evidence_level") or ("secondary" if research_use else "primary")).strip()
+                    ev_level = str(entry.get("evidence_level") or ("secondary" if research_use or target_type == "output" else "primary")).strip()
                     if ev_level not in _EVIDENCE_LEVELS:
                         ev_level = "secondary"
                     curated.append(
@@ -833,6 +851,15 @@ class DeepIntelService:
                         ts,
                     ),
                 ).rowcount
+                if target_type == "output":
+                    excerpt = candidates_by_url[item["url"]]["excerpt"]
+                    row = db.execute(
+                        """UPDATE deep_intel_findings SET search_excerpt=? WHERE target_type='output'
+                           AND target_id=? AND url=? AND status!='dismissed' AND search_excerpt='' AND ?!=''
+                           RETURNING id""", (excerpt, target_id, item["url"], excerpt),
+                    ).fetchone()
+                    if row:
+                        changed, fid = True, row["id"]
                 if changed:
                     row = db.execute("SELECT * FROM deep_intel_findings WHERE id=?", (fid,)).fetchone()
                     if row:

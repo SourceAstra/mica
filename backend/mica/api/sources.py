@@ -253,7 +253,11 @@ async def run_deep_intel(request: Request) -> JSONResponse:
 
 
 async def stream_deep_intel(request: Request) -> StreamingResponse:
-    target_type, target_id, model_uid, extra_gaps, intent = _deep_intel_params(await _object_body(request))
+    body = await _object_body(request)
+    target_type, target_id, model_uid, extra_gaps, intent = _deep_intel_params(body)
+    focus = {}
+    if target_type == "output" and (aid := _field(body, "audit_id")):
+        focus = await run_in_threadpool(request.app.state.studio.hunt_focus, target_id, aid, body.get("gap_index"))
 
     def _events():
         for ev in request.app.state.deep_intel.hunt_stream(
@@ -262,6 +266,7 @@ async def stream_deep_intel(request: Request) -> StreamingResponse:
             model_uid=model_uid,
             extra_gaps=extra_gaps,
             intent=intent,
+            **focus,
         ):
             if ev.get("type") == "done" and target_type == "branch" and (ev.get("found") or 0) > 0:
                 _invalidate_topic_cache(request, topic_key=target_id)

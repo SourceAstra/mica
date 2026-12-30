@@ -160,14 +160,25 @@ def _ensure_workspace_settings(db: sqlite3.Connection) -> None:
     )
 
 
+_PAPER_DOWNLOADS_SQL = """CREATE TABLE paper_downloads (
+    candidate_id TEXT PRIMARY KEY,
+    source_hash TEXT NOT NULL,
+    item_id TEXT REFERENCES items(id) ON DELETE SET NULL
+)"""
+
+
 def _ensure_paper_downloads(db: sqlite3.Connection) -> None:
-    db.execute(
-        """CREATE TABLE IF NOT EXISTS paper_downloads (
-            candidate_id TEXT PRIMARY KEY REFERENCES feed_candidates(id) ON DELETE CASCADE,
-            source_hash TEXT NOT NULL,
-            item_id TEXT REFERENCES items(id) ON DELETE SET NULL
-        )"""
-    )
+    existing = db.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='paper_downloads'"
+    ).fetchone()
+    if existing is None:
+        db.execute(_PAPER_DOWNLOADS_SQL)
+    elif "REFERENCES feed_candidates" in str(existing[0] or ""):
+        # 深挖证据的 PDF 下载同用此表：candidate_id 不再外链订阅候选，重建旧表去约束
+        db.execute("ALTER TABLE paper_downloads RENAME TO _paper_downloads_old")
+        db.execute(_PAPER_DOWNLOADS_SQL)
+        db.execute("INSERT INTO paper_downloads SELECT candidate_id,source_hash,item_id FROM _paper_downloads_old")
+        db.execute("DROP TABLE _paper_downloads_old")
     db.execute("CREATE INDEX IF NOT EXISTS paper_downloads_item ON paper_downloads(item_id)")
 
 

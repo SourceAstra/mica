@@ -245,6 +245,20 @@ class ChannelPushScheduler:
 
                 limit = max(1, min(10, int(cfg.get("briefing_card_limit", 5))))
 
+                def deliver(targets, kind, ref, text):
+                    nonlocal sent, errors
+                    for peer in targets:
+                        try:
+                            if isinstance(text, str):
+                                self.engine._send_text_split(plugin, peer, text)
+                            else:
+                                plugin.send_card(peer, text)
+                            self.store.log_delivery(cid, peer, kind, ref_id=ref, status="ok")
+                            sent += 1
+                        except Exception as exc:
+                            errors += 1
+                            self.store.log_delivery(cid, peer, kind, ref_id=ref, status="error", error=str(exc))
+
                 # 1. 每日简报
                 if cfg.get("push_daily_briefing") and (force or now_hhmm >= policy["daily_time"]):
                     daily_ref = f"day:{day_str}"
@@ -355,14 +369,13 @@ class ChannelPushScheduler:
                     if pending_peers:
                         if weekly_text_cache is None:
                             weekly_text_cache = self._prepare(lambda: self._build_public_weekly_text(week_label), cid, pending_peers, "auto_weekly", week_ref)
-                        for peer in pending_peers:
-                            try:
-                                self.engine._send_text_split(plugin, peer, weekly_text_cache)
-                                self.store.log_delivery(cid, peer, "auto_weekly", ref_id=week_ref, status="ok")
-                                sent += 1
-                            except Exception as exc:
-                                errors += 1
-                                self.store.log_delivery(cid, peer, "auto_weekly", ref_id=week_ref, status="error", error=str(exc))
+                        deliver(pending_peers, "auto_weekly", week_ref, weekly_text_cache)
+
+                if cfg.get("push_studio") and policy["enabled"] and not is_quiet_now(policy, now_local):
+                    from .studio_reports import notifications
+                    for ref, text in notifications(self.state, plugin.manifest.capabilities.interactive_cards):
+                        deliver([p for p in peers if not self.store.delivery_blocked(cid, p, "auto_studio", ref)],
+                                "auto_studio", ref, text)
 
             return {"ok": True, "sent": sent, "errors": errors}
         except Exception as exc:

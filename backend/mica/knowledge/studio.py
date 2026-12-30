@@ -8,6 +8,7 @@ import hashlib
 import html
 import json
 import re
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from sqlite3 import Connection
 from typing import Any, Callable
@@ -19,17 +20,17 @@ from mica.knowledge.domain_policy import policy_for, single_policy_domain
 from mica.knowledge.gate import VerificationGate
 from mica.knowledge.settings import DEFAULT_DOMAIN_POLICY, DEFAULT_DOMAIN_PROMPTS
 from mica.knowledge.source_recommendations import parse_model_object
+from . import studio_evidence
 from mica.knowledge.wechat_mp import WeChatRequestRejected
 from mica.knowledge.workspace import guard_figures, object_writer, WorkspaceError, WorkspaceStore, _id, _json, _now
 from mica.platform_compat import file_lock
 from mica.skills.spec import validate_skill_name
 
 RULE_VERSION = "mica.studio-audit/v0.3"
-# 生成类选题（高分信号 / 增量 / 历史合成）统一落临时区
-_GENERATED_IDEA_INSERT = """INSERT INTO studio_ideas(
+_IDEA_INSERT = """INSERT INTO studio_ideas(
     id,topic_key,title,angle,domain,origin,reason,score,score_breakdown,
-    readiness_json,knowledge_refs,gaps_json,created_at,updated_at,pool,expires_at)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+    readiness_json,knowledge_refs,gaps_json,created_at,updated_at,pool,expires_at,saved)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
 DEFAULT_CREATOR_PROFILE = {
     "enabled": False,
     "identity": "专业研发 / 研究者",
@@ -45,6 +46,22 @@ DEFAULT_CREATOR_PROFILE = {
         "excluded_topics": [],
     },
 }
+
+
+def brief_hash(brief):
+    return hashlib.sha256(_json(brief).encode()).hexdigest()
+
+
+def page_topic_key(meta):
+    return hashlib.sha256(f"{meta['primary_topic']}|{meta['id']}".encode()).hexdigest()[:20]
+
+
+def _appear(db, batch_id, idea_id, day, rank):
+    db.execute(
+        "INSERT INTO studio_idea_appearances(id,batch_id,idea_id,local_date,rank) VALUES (?,?,?,?,?)",
+        (_id(), batch_id, idea_id, day, rank + 1),
+    )
+    return rank + 1
 
 
 def _idea_tombstoned(db, topic_key: str) -> bool:
@@ -90,6 +107,12 @@ class StudioStore:
             )
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_studio_audits_lookup ON studio_audits(output_id, revision_id, baseline_hash)"
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS studio_evidence (
+                    revision_id TEXT NOT NULL REFERENCES output_revisions(revision_id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL CHECK(kind IN ('review','applied')), payload TEXT NOT NULL,
+                    PRIMARY KEY(revision_id,kind))"""
             )
             db.execute(
                 """CREATE TABLE IF NOT EXISTS studio_releases (
@@ -162,6 +185,36 @@ class StudioStore:
                     rank INTEGER NOT NULL
                 )"""
             )
+            if "skipped" not in {r[1] for r in db.execute("PRAGMA table_info(studio_idea_appearances)")}:
+                db.execute("ALTER TABLE studio_idea_appearances ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0")
+            db.execute("""CREATE TABLE IF NOT EXISTS studio_pipeline_runs(
+                id TEXT PRIMARY KEY, source_key TEXT NOT NULL UNIQUE, output_id TEXT NOT NULL UNIQUE,
+                revision_id TEXT NOT NULL, evidence TEXT NOT NULL, brief_hash TEXT NOT NULL,
+                model_revision TEXT NOT NULL, delivery TEXT NOT NULL, figures TEXT, profile_revision TEXT NOT NULL, target_length TEXT NOT NULL, max_rounds INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued', stage TEXT NOT NULL DEFAULT 'drafting',
+                rounds INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
+            )""")
+            run_columns = {r[1] for r in db.execute("PRAGMA table_info(studio_pipeline_runs)")}
+            if "candidate_body" not in run_columns:
+                db.execute("ALTER TABLE studio_pipeline_runs ADD COLUMN candidate_body TEXT")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS studio_clear_candidate AFTER UPDATE OF revision_id ON outputs
+                WHEN OLD.revision_id <> NEW.revision_id BEGIN
+                    UPDATE studio_pipeline_runs SET candidate_body=NULL
+                    WHERE output_id=NEW.id AND candidate_body IS NOT NULL;
+                END""")
+            if "idea_id" in run_columns:
+                db.execute("ALTER TABLE studio_pipeline_runs RENAME COLUMN idea_id TO source_key")
+            if "page_id" in run_columns:
+                db.execute("ALTER TABLE studio_pipeline_runs RENAME COLUMN page_id TO evidence")
+                db.execute("ALTER TABLE studio_pipeline_runs RENAME COLUMN page_revision TO brief_hash")
+                for row in db.execute("""SELECT t.*,r.metadata FROM studio_pipeline_runs t
+                        LEFT JOIN knowledge_revisions r ON r.revision_id=t.brief_hash""").fetchall():
+                    page = json.loads(row["metadata"] or "{}")
+                    refs = [dict(type="knowledge_page", id=row["evidence"], revision_id=row["brief_hash"],
+                                 live_revision=page.get("source_revision_id"))]
+                    brief = dict(target_length=row["target_length"], instructions=page.get("conditions"))
+                    db.execute("UPDATE studio_pipeline_runs SET evidence=?,brief_hash=? WHERE id=?",
+                               (_json(refs), brief_hash(brief), row["id"]))
             # 删除选题的墓碑：同 topic_key 的信号/专栏再刷新不重建
             db.execute(
                 """CREATE TABLE IF NOT EXISTS studio_idea_tombstones (
@@ -224,6 +277,7 @@ class StudioStore:
                     receipt_json TEXT)"""
             )
         self._migrate_studio_audits_drop_unique()
+        self.workspace.inherit_revision = studio_evidence.inherit_applied
 
     def _migrate_studio_audits_drop_unique(self) -> None:
         """兼容存量库：移除早期 studio_audits 遗留的 UNIQUE(output_id, revision_id, baseline_hash) 约束。"""
@@ -345,46 +399,74 @@ class StudioStore:
                 "primary_ref_id": str(parsed.get("primary_ref_id") or ""),
                 "target_length": str(parsed.get("target_length") or ""),
                 "wechat_draft": parsed.get("wechat_draft") if isinstance(parsed.get("wechat_draft"), dict) else None,
+                "external_drafts": parsed.get("external_drafts") if isinstance(parsed.get("external_drafts"), dict) else None,
                 "updated_at": str(parsed.get("updated_at") or row["updated_at"]),
             }
 
+    def _mutate_brief_json(
+        self, db: Connection, output_id: str, mutator: Callable[[dict[str, Any]], None]
+    ) -> dict[str, Any]:
+        # 单事务内读改写，防止并发更新覆盖 wechat_draft / external_drafts 回执。
+        row = db.execute("SELECT brief_json FROM outputs WHERE id=?", (output_id,)).fetchone()
+        if row is None:
+            raise WorkspaceError("工作区文稿不存在", 404)
+        try:
+            existing = json.loads((row["brief_json"] if "brief_json" in row.keys() else "{}") or "{}")
+        except ValueError:
+            existing = {}
+        if not isinstance(existing, dict):
+            existing = {}
+        mutator(existing)
+        existing["updated_at"] = _now()
+        db.execute("UPDATE outputs SET brief_json=? WHERE id=?", (_json(existing), output_id))
+        return existing
+
     def update_brief(self, output_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        with self.workspace.connection() as db:
-            row = db.execute("SELECT brief_json FROM outputs WHERE id=?", (output_id,)).fetchone()
-            if row is None:
-                raise WorkspaceError("工作区文稿不存在", 404)
-            try:
-                existing = json.loads((row["brief_json"] if "brief_json" in row.keys() else "{}") or "{}")
-            except ValueError:
-                existing = {}
-        doc_type = str(body.get("doc_type") or existing.get("doc_type") or "tech_doc").strip()
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", doc_type):
-            raise WorkspaceError("文档类型无效", 422)
-        skill_name = str(body.get("skill_name") if "skill_name" in body else existing.get("skill_name", "")).strip()
-        if skill_name:
-            validate_skill_name(skill_name)
-        payload = {
-            "doc_type": doc_type,
-            "question": str(body.get("question") if "question" in body else existing.get("question", "")).strip()[:500],
-            "audience": str(body.get("audience") if "audience" in body else existing.get("audience", "")).strip()[:300],
-            "falsifier_and_gaps": str(body.get("falsifier_and_gaps") if "falsifier_and_gaps" in body else existing.get("falsifier_and_gaps", "")).strip()[:800],
-            "instructions": str(body.get("instructions") if "instructions" in body else existing.get("instructions", "")).strip()[:2000],
-            "model_uid": str(body.get("model_uid") if "model_uid" in body else existing.get("model_uid", "")).strip()[:120],
-            "skill_name": skill_name,
-            "use_primary_as_draft": bool(body["use_primary_as_draft"]) if "use_primary_as_draft" in body else bool(existing.get("use_primary_as_draft", False)),
-            "primary_ref_id": str(body.get("primary_ref_id") if "primary_ref_id" in body else existing.get("primary_ref_id", "")).strip()[:120],
-            "target_length": str(body.get("target_length") if "target_length" in body else existing.get("target_length", "")).strip()[:16],
-            "wechat_draft": existing.get("wechat_draft") if isinstance(existing.get("wechat_draft"), dict) else None,
-            "updated_at": _now(),
-        }
+        def _apply(existing: dict[str, Any]) -> None:
+            doc_type = str(body.get("doc_type") or existing.get("doc_type") or "tech_doc").strip()
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", doc_type):
+                raise WorkspaceError("文档类型无效", 422)
+            skill_name = str(body.get("skill_name") if "skill_name" in body else existing.get("skill_name", "")).strip()
+            if skill_name:
+                validate_skill_name(skill_name)
+            payload = {
+                "doc_type": doc_type,
+                "question": str(body.get("question") if "question" in body else existing.get("question", "")).strip()[:500],
+                "audience": str(body.get("audience") if "audience" in body else existing.get("audience", "")).strip()[:300],
+                "falsifier_and_gaps": str(body.get("falsifier_and_gaps") if "falsifier_and_gaps" in body else existing.get("falsifier_and_gaps", "")).strip()[:800],
+                "instructions": str(body.get("instructions") if "instructions" in body else existing.get("instructions", "")).strip()[:2000],
+                "model_uid": str(body.get("model_uid") if "model_uid" in body else existing.get("model_uid", "")).strip()[:120],
+                "skill_name": skill_name,
+                "use_primary_as_draft": bool(body["use_primary_as_draft"]) if "use_primary_as_draft" in body else bool(existing.get("use_primary_as_draft", False)),
+                "primary_ref_id": str(body.get("primary_ref_id") if "primary_ref_id" in body else existing.get("primary_ref_id", "")).strip()[:120],
+                "target_length": str(body.get("target_length") if "target_length" in body else existing.get("target_length", "")).strip()[:16],
+                "wechat_draft": existing.get("wechat_draft") if isinstance(existing.get("wechat_draft"), dict) else None,
+                "external_drafts": existing.get("external_drafts") if isinstance(existing.get("external_drafts"), dict) else None,
+            }
+            existing.clear()
+            existing.update(payload)
+
         with self.workspace.connection(write=True) as db:
-            changed = db.execute(
-                "UPDATE outputs SET brief_json=? WHERE id=?",
-                (_json(payload), output_id),
-            ).rowcount
-            if not changed:
-                raise WorkspaceError("工作区文稿不存在", 404)
+            payload = self._mutate_brief_json(db, output_id, _apply)
         return {"output_id": output_id, **payload}
+
+    def record_external_drafts(self, output_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        ts = _now()
+
+        def _apply(existing: dict[str, Any]) -> None:
+            drafts = dict(existing["external_drafts"]) if isinstance(existing.get("external_drafts"), dict) else {}
+            for item in items:
+                drafts[item["platform"]] = {
+                    "display_name": item["display_name"],
+                    "draft_url": item["draft_url"],
+                    "synced_at": ts,
+                    "revision_id": item["revision_id"],
+                }
+            existing["external_drafts"] = drafts
+
+        with self.workspace.connection(write=True) as db:
+            payload = self._mutate_brief_json(db, output_id, _apply)
+        return payload["external_drafts"]
 
     @staticmethod
     def _unconfirmed_wechat_push(attempt_id: str) -> WorkspaceError:
@@ -393,58 +475,84 @@ class StudioStore:
             409, code="wechat_draft_unconfirmed", details={"retry_token": attempt_id},
         )
 
-    def send_wechat_draft(
-        self, output_id: str, variant_id: str, app_id: str, fingerprint: str, retry_token: str,
-        send: Callable[[Callable[[], None]], dict[str, Any]],
-    ) -> dict[str, Any]:
+    @contextmanager
+    def _wechat_lock(self, output_id: str, busy_msg: str):
         lock = self.workspace.root / ".wechat-locks" / f"{output_id}.lock"
         try:
             with file_lock(lock, blocking=False):
-                with self.workspace.connection() as db:
-                    row = db.execute(
-                        "SELECT attempt_id, receipt_json FROM studio_wechat_pushes WHERE fingerprint=?", (fingerprint,)
-                    ).fetchone()
-                if row and row["receipt_json"] is not None:
-                    draft = json.loads(row["receipt_json"])
-                    if variant_id:
-                        with self.workspace.connection(write=True) as db:
-                            self._record_wechat_push(db, output_id, variant_id, app_id, draft, reused=True)
-                    return {**draft, "reused": True}
-                if row and retry_token != row["attempt_id"]:
-                    raise self._unconfirmed_wechat_push(row["attempt_id"])
-                if not row and retry_token:
-                    raise WorkspaceError("文稿或公众号配置已变更，请重新确认推送。", 409)
-                attempt_id = _id()
-                submitted = False
-
-                def reserve() -> None:
-                    nonlocal submitted
-                    with self.workspace.connection(write=True) as db:
-                        db.execute(
-                            "INSERT OR REPLACE INTO studio_wechat_pushes VALUES (?,?,?,NULL)",
-                            (fingerprint, output_id, attempt_id),
-                        )
-                    submitted = True
-
-                try:
-                    draft = send(reserve)
-                except WeChatRequestRejected:
-                    if submitted:
-                        with self.workspace.connection(write=True) as db:
-                            db.execute("DELETE FROM studio_wechat_pushes WHERE fingerprint=?", (fingerprint,))
-                    raise
-                except WorkspaceError as exc:
-                    if submitted:
-                        raise self._unconfirmed_wechat_push(attempt_id) from exc
-                    raise
-                with self.workspace.connection(write=True) as db:
-                    self._record_wechat_push(db, output_id, variant_id, app_id, draft)
-                    db.execute(
-                        "UPDATE studio_wechat_pushes SET receipt_json=? WHERE fingerprint=?", (_json(draft), fingerprint)
-                    )
-                return draft
+                yield
         except BlockingIOError as exc:
-            raise WorkspaceError("此文稿正在推送微信草稿箱，请稍后查询结果。", 409) from exc
+            raise WorkspaceError(busy_msg, 409) from exc
+
+    def send_wechat_draft(
+        self, output_id: str, variant_id: str, app_id: str, fingerprint: str, retry_token: str,
+        send: Callable[[Callable[[], None]], dict[str, Any]],
+        *, validate_submission: Callable[[Connection], None] | None = None,
+    ) -> dict[str, Any]:
+        with self._wechat_lock(output_id, "此文稿正在推送微信草稿箱，请稍后查询结果。"):
+            with self.workspace.connection() as db:
+                row = db.execute(
+                    "SELECT attempt_id, receipt_json FROM studio_wechat_pushes WHERE fingerprint=?", (fingerprint,)
+                ).fetchone()
+            if row and row["receipt_json"] is not None:
+                draft = json.loads(row["receipt_json"])
+                if variant_id:
+                    with self.workspace.connection(write=True) as db:
+                        self._record_wechat_push(db, output_id, variant_id, app_id, draft, reused=True)
+                return {**draft, "reused": True}
+            if row and retry_token != row["attempt_id"]:
+                raise self._unconfirmed_wechat_push(row["attempt_id"])
+            if not row and retry_token:
+                raise WorkspaceError("文稿或公众号配置已变更，请重新确认推送。", 409)
+            attempt_id = _id()
+            submitted = False
+
+            def reserve() -> None:
+                nonlocal submitted
+                with self.workspace.connection(write=True) as db:
+                    if validate_submission:
+                        validate_submission(db)
+                    db.execute(
+                        "INSERT OR REPLACE INTO studio_wechat_pushes VALUES (?,?,?,NULL)",
+                        (fingerprint, output_id, attempt_id),
+                    )
+                submitted = True
+
+            try:
+                draft = send(reserve)
+            except WeChatRequestRejected:
+                if submitted:
+                    with self.workspace.connection(write=True) as db:
+                        db.execute("DELETE FROM studio_wechat_pushes WHERE fingerprint=?", (fingerprint,))
+                raise
+            except WorkspaceError as exc:
+                if submitted:
+                    raise self._unconfirmed_wechat_push(attempt_id) from exc
+                raise
+            with self.workspace.connection(write=True) as db:
+                self._record_wechat_push(db, output_id, variant_id, app_id, draft)
+                db.execute(
+                    "UPDATE studio_wechat_pushes SET receipt_json=? WHERE fingerprint=?", (_json(draft), fingerprint)
+                )
+            return draft
+
+    def delete_wechat_draft(
+        self, output_id: str, delete_remote: Callable[[dict[str, Any]], dict[str, Any]]
+    ) -> dict[str, Any]:
+        with self._wechat_lock(output_id, "此文稿正在操作微信草稿箱，请稍后重试。"):
+            draft = self.get_brief(output_id).get("wechat_draft")
+            media_id = str(draft.get("media_id") or "").strip() if isinstance(draft, dict) else ""
+            if not media_id:
+                raise WorkspaceError("当前文稿没有可删除的微信公众号草稿记录", 404)
+            res = delete_remote(draft)
+            with self.workspace.connection(write=True) as db:
+                self._mutate_brief_json(db, output_id, lambda existing: existing.__setitem__("wechat_draft", None))
+                # 同步清理对应指纹缓存，避免删稿后再推同文时误复用已删除的 media_id。
+                db.execute(
+                    "DELETE FROM studio_wechat_pushes WHERE output_id=? AND json_extract(receipt_json, '$.media_id')=?",
+                    (output_id, media_id),
+                )
+            return {**res, "wechat_draft": None}
 
     def _record_wechat_push(
         self, db: Connection, output_id: str, variant_id: str, app_id: str, draft: dict[str, Any], *, reused: bool = False
@@ -463,24 +571,26 @@ class StudioStore:
                 (status, _json(approval), _now(), variant_id),
             )
         else:
-            row = db.execute("SELECT brief_json FROM outputs WHERE id=?", (output_id,)).fetchone()
-            if row is None:
-                raise WorkspaceError("工作区文稿不存在", 404)
-            try:
-                existing = json.loads(row["brief_json"] or "{}")
-            except ValueError:
-                existing = {}
-            existing["wechat_draft"] = {
-                "media_id": draft["media_id"], "pushed_at": draft["pushed_at"], "title": draft["title"], "app_id": app_id,
-            }
-            existing["updated_at"] = _now()
-            db.execute(
-                "UPDATE outputs SET brief_json=? WHERE id=?",
-                (_json(existing), output_id),
-            )
+            def _apply(existing: dict[str, Any]) -> None:
+                existing["wechat_draft"] = {
+                    "media_id": draft["media_id"], "pushed_at": draft["pushed_at"], "title": draft["title"], "app_id": app_id,
+                }
+
+            self._mutate_brief_json(db, output_id, _apply)
+
+    def check_illustration(self, output_id: str, revision_id: str) -> None:
+        with self.workspace.connection() as db:
+            db.execute("BEGIN")
+            snapshot = self._snapshot(db, output_id, revision_id)
+        if snapshot["current_revision_id"] != revision_id:
+            raise WorkspaceError("稿件版本已变化，请刷新后恢复", 409)
+        _, findings, _ = self._inspect(snapshot, output_id=output_id, preparing_images=True)
+        for finding in findings:
+            if finding["severity"] == "block":
+                raise WorkspaceError(finding["message"], 409)
 
     def _inspect(
-        self, snapshot: dict[str, Any], *, output_id: str = ""
+        self, snapshot: dict[str, Any], *, output_id: str = "", preparing_images: bool = False
     ) -> tuple[str, list[dict[str, str]], dict[str, Any] | None]:
         findings: list[dict[str, str]] = []
 
@@ -492,7 +602,8 @@ class StudioStore:
         if not body.strip():
             block("正文为空")
         if re.search(
-            r"待补充|待补证|请回到原文核对摘录|\[配图占位\]|\bTODO\b|\bunknown\b", body, re.IGNORECASE
+            r"待补充|待补证|请回到原文核对摘录|\[配图占位\]|\bTODO\b|\bunknown\b",
+            re.sub(r"(?m)^[ \t]*\[配图占位\]", "", body) if preparing_images else body, re.IGNORECASE
         ):
             block("正文存在明确的待补充、配图占位或未知标记，请完成后重新审计")
         if output_id:
@@ -570,15 +681,49 @@ class StudioStore:
                 )
         return body, findings, evidence
 
-    def get_audit(self, output_id: str) -> dict[str, Any] | None:
+    def current_audit_row(self, db: Connection, output_id: str, expected: str = ""):
+        snap = self._snapshot(db, output_id)
+        baseline = self._baseline(snap)
+        # 补证必须核对该版最后一次审计，防止材料恢复后旧研判重新生效。
+        rows = db.execute(
+            """SELECT a.id,a.revision_id,a.object_hash,a.baseline_hash,s.audit_id AS release_audit
+               FROM studio_audits a LEFT JOIN studio_releases s
+                 ON s.output_id=a.output_id AND s.revision_id=a.revision_id AND s.audit_id=a.id
+               WHERE a.output_id=? AND a.revision_id=? AND (? OR a.baseline_hash=?) ORDER BY a.rowid DESC""",
+            (output_id, snap["current_revision_id"], bool(expected), baseline),
+        )
+        # 免审定稿凭据只用于追溯 release，不能遮住同版的真实审计。
+        row = next((r for r in rows if not r["release_audit"] or
+                    json.loads(self.workspace.read_object(r["object_hash"])).get("mode") != "manual_skip"), None)
+        if expected and (not row or row["id"] != expected or row["baseline_hash"] != baseline):
+            raise WorkspaceError("文稿、材料或审计已变化，请刷新后重新补证", 409)
+        return row
+
+    def get_audit(self, output_id: str, expected: str = "") -> dict[str, Any] | None:
         with self.workspace.connection() as db:
             db.execute("BEGIN")
-            snapshot = self._snapshot(db, output_id)
-            row = db.execute(
-                "SELECT object_hash FROM studio_audits WHERE output_id=? AND revision_id=? AND baseline_hash=? ORDER BY rowid DESC LIMIT 1",
-                (output_id, snapshot["current_revision_id"], self._baseline(snapshot)),
-            ).fetchone()
-        return json.loads(self.workspace.read_object(row[0])) if row else None
+            row = self.current_audit_row(db, output_id, expected)
+            if not row:
+                return None
+            review = studio_evidence.read_evidence(db, row["revision_id"], "review")
+        audit = json.loads(self.workspace.read_object(row["object_hash"]))
+        if review and review["audit_id"] == audit["id"]:
+            audit["review"] = review
+        return audit
+
+    def hunt_focus(self, output_id: str, audit_id: str, index: int | None) -> dict[str, Any]:
+        audit = self.get_audit(output_id, audit_id)
+        if not audit:
+            raise WorkspaceError("当前版本尚未审计，请先审计", 409)
+        gaps = audit["missing_evidence"]
+        if index is not None:
+            if type(index) is not int or not 0 <= index < len(gaps):
+                raise WorkspaceError("待补证项不存在", 422)
+            gaps = [gaps[index]]
+        queries = [g["suggested_query"] for g in gaps if g["suggested_query"]]
+        if not queries:
+            raise WorkspaceError("缺少可公开检索词，请先重新审计", 422)
+        return dict(audit_queries=queries, audit_revision=audit["revision_id"])
 
     def get_audit_by_id(self, audit_id: str) -> dict[str, Any] | None:
         with self.workspace.connection() as db:
@@ -617,6 +762,7 @@ class StudioStore:
         with self.workspace.connection() as db:
             db.execute("BEGIN")
             snapshot = self._snapshot(db, output_id, revision_id)
+            applied = studio_evidence.read_evidence(db, revision_id, "applied")
             refs = self.workspace._resolve_bound_references(db, json.loads(snapshot["revision"]["metadata"]))
             domain = single_policy_domain(ref.get("domain") for ref in refs)
         if snapshot["current_revision_id"] != revision_id:
@@ -718,6 +864,7 @@ class StudioStore:
                             "你是 Mica 创作台的独立隔离多维质量审计官（不参与前面任何写稿对话，完全客观独立审查，适用于医学/科研/工程/金融等各类专业文档）。\n"
                             f"当前文档用途类型：{doc_spec.get('label', brief['doc_type'])}（本类文体评审侧重点：{doc_spec.get('rubric', '')}）\n"
                             + (f"所属领域核查准则：{audit_rubric_custom}\n" if audit_rubric_custom else "")
+                            + (studio_evidence.RECHECK if applied else "")
                             + f"请对以下文稿做四维打分（0.0-10.0 分）并加权计算 overall_score："
                             f"accuracy(事实准确性与溯源 {pct['accuracy']}%)、rigor(因果逻辑与边界严谨性 {pct['rigor']}%)、"
                             f"depth(专业深度与认知含金量 {pct['depth']}%)、clarity(结构节奏与表达质感 {pct['clarity']}%)。\n"
@@ -729,7 +876,9 @@ class StudioStore:
                             '  "four_dim_scores": {"accuracy": 8.5, "rigor": 8.2, "depth": 8.6, "clarity": 8.3},\n'
                             '  "summary": "2-3句客观总评",\n'
                             '  "issues": [{"severity": "block|revise", "section": "涉及章节", "quote": "原句摘录", "problem": "具体问题", "fix_action": "可执行修改建议"}],\n'
-                            '  "missing_evidence": [{"gap": "待补证的具体事实细节或样本/实验数据", "suggested_query": "2-6个脱敏英文/中文公开检索词"}]\n'
+                            + ('  "gap_checks": [{"index": 0, "status": "resolved|partial|unresolved", '
+                               '"quote": "新版原句", "reason": "复核依据与剩余缺口"}],\n' if applied else "")
+                            + '  "missing_evidence": [{"gap": "待补证的具体事实细节或样本/实验数据", "suggested_query": "2-6个脱敏英文/中文公开检索词"}]\n'
                             "}"
                         ),
                         messages=[
@@ -746,6 +895,7 @@ class StudioStore:
                                         },
                                         "pinned_evidence": pinned_context[:6000] if pinned_context else "",
                                         "draft_body": body,
+                                        **({"evidence_review": applied} if applied else {}),
                                     }
                                 ),
                             }
@@ -793,6 +943,7 @@ class StudioStore:
                             "summary": str(parsed.get("summary") or "")[:500],
                             "issues": issues,
                             "missing_evidence": missing_ev,
+                            "gap_checks": studio_evidence.recheck(parsed, applied, body, missing_ev) if applied else [],
                         }
                         audit_scope = "ai_isolated"
                         used_model = str(reply.get("model_uid") or "")
@@ -855,6 +1006,7 @@ class StudioStore:
             summary=ai_summary,
             issues=issues,
             missing_evidence=missing_ev,
+            gap_checks=ai_result["gap_checks"] if ai_result else [],
             findings=findings,
             evidence_baseline=evidence,
             verification_id=gate_result["id"],
@@ -883,6 +1035,7 @@ class StudioStore:
         saved_time_band: str = "",
         key_claims: list[dict[str, Any]] | None = None,
         skip_audit: bool = False,
+        before_release: Callable[[Connection], None] | None = None,
     ) -> dict[str, Any]:
         if confirm is not True:
             raise WorkspaceError("内部定稿需要明确确认", 422)
@@ -924,7 +1077,7 @@ class StudioStore:
             if record is None:
                 raise WorkspaceError("审计与所选修订不匹配", 409)
             audit = json.loads(self.workspace.read_object(record["object_hash"]))
-            if audit["status"] != "pass" or baseline != record["baseline_hash"]:
+            if audit.get("mode") == "manual_skip" or audit["status"] != "pass" or baseline != record["baseline_hash"]:
                 raise WorkspaceError("审计未通过或已失效，请重新审计当前修订", 409)
             if requires_review and audit.get("scope") not in ("ai_isolated", "human_review"):
                 raise WorkspaceError("AI 撰稿须经 AI 审计或人工审计通过后才可定稿", 409)
@@ -989,6 +1142,8 @@ class StudioStore:
                 )
 
         with self.workspace.connection(write=True) as db:
+            if before_release:
+                before_release(db)
             latest = self._snapshot(db, output_id)
             if latest["current_revision_id"] != revision_id or self._baseline(latest) != baseline:
                 raise WorkspaceError("稿件或证据版本已变更，请重新审计", 409)
@@ -1246,7 +1401,7 @@ class StudioStore:
         creator = self.get_creator_profile()["profile"]
         with self.workspace.connection() as db:
             batch = db.execute(
-                "SELECT * FROM studio_idea_batches WHERE local_date=? ORDER BY created_at DESC LIMIT 1",
+                "SELECT * FROM studio_idea_batches WHERE local_date=? AND trigger!='pipeline' ORDER BY created_at DESC LIMIT 1",
                 (day,),
             ).fetchone()
             items: list[dict[str, Any]] = []
@@ -1309,6 +1464,8 @@ class StudioStore:
         local_date: str | None = None,
     ) -> dict[str, Any]:
         day = local_date or datetime.now().strftime("%Y-%m-%d")
+        if trigger == "pipeline":
+            raise WorkspaceError("请使用流水线入口", 422)
         creator = self.get_creator_profile()["profile"]
         max_items = int(creator["daily_ideas"]["max_items"])
         idem = (
@@ -1355,7 +1512,6 @@ class StudioStore:
             return self.get_today_ideas(day)
         ts = _now()
         baseline_release = json.loads(pages[0]["metadata"])["revision_id"] if pages else None
-        created_ideas: list[str] = []
         excluded = {t.lower() for t in creator["daily_ideas"]["excluded_topics"]}
 
         with self.workspace.connection(write=True) as db:
@@ -1399,7 +1555,7 @@ class StudioStore:
                     )
                 else:
                     db.execute(
-                        _GENERATED_IDEA_INSERT,
+                        _IDEA_INSERT,
                         (
                             idea_id,
                             topic_key,
@@ -1416,93 +1572,93 @@ class StudioStore:
                             ts,
                             ts,
                             "temp",
-                            self._temp_expiry(),
+                            self._temp_expiry(), 0,
                         ),
                     )
-                rank += 1
-                db.execute(
-                    "INSERT INTO studio_idea_appearances VALUES (?,?,?,?,?)",
-                    (_id(), batch_id, idea_id, day, rank),
-                )
-                created_ideas.append(idea_id)
+                rank = _appear(db, batch_id, idea_id, day, rank)
 
-            for p_row in pages:
-                if rank >= max_items:
-                    break
-                meta = json.loads(p_row["metadata"])
-                if any(ex in meta["title"].lower() for ex in excluded):
-                    continue
-                topic_key = hashlib.sha256(
-                    f"{meta['primary_topic']}|{meta['id']}".encode()
-                ).hexdigest()[:20]
-                if _idea_tombstoned(db, topic_key):
-                    continue
-                existing_idea = db.execute(
-                    "SELECT * FROM studio_ideas WHERE topic_key=? LIMIT 1", (topic_key,)
-                ).fetchone()
-                if existing_idea and (
-                    existing_idea["dismissed"] or existing_idea["project_ref"]
-                ):
-                    continue
-                is_today = meta.get("updated_at", "")[:10] == day
-                origin = "delta" if is_today else "history_synthesis"
-                idea_title = idea_words[0 if is_today else 1].format(title=meta['title'])
-                # S02d：不虚构百分比，无完整论点列表时 readiness 标 unknown 或按实有证据计数
-                claims = meta.get("claims") or []
-                readiness = (
-                    {
-                        "status": "ready" if meta["status"] == "active" else "partial",
-                        "covered": len(claims),
-                        "required": len(claims),
-                    }
-                    if claims
-                    else {"status": "unknown", "covered": None, "required": None}
-                )
-                breakdown = {
-                    "relevance": 0.25,
-                    "novelty": 0.22 if is_today else 0.16,
-                    "readiness": 0.18 if meta["status"] == "active" else 0.1,
-                    "audience_value": 0.13,
-                    "feasibility": 0.09,
-                    "timeliness": 0.05 if is_today else 0.02,
-                }
-                score = round(sum(breakdown.values()) * 100, 1)
-                if existing_idea:
-                    idea_id = existing_idea["id"]
-                    db.execute(
-                        "UPDATE studio_ideas SET updated_at=?, readiness_json=?, score=? WHERE id=?",
-                        (ts, _json(readiness), score, idea_id),
-                    )
-                else:
-                    idea_id = _id()
-                    db.execute(
-                        _GENERATED_IDEA_INSERT,
-                        (
-                            idea_id,
-                            topic_key,
-                            idea_title,
-                            meta.get("conditions", ""),
-                            meta["primary_topic"],
-                            origin,
-                            idea_words[2 if is_today else 3],
-                            score,
-                            _json(breakdown),
-                            _json(readiness),
-                            _json([{"page_id": meta["id"], "revision_id": meta["revision_id"], "title": meta["title"]}]),
-                            _json([idea_words[4]] if meta["status"] != "active" else []),
-                            ts,
-                            ts,
-                            "temp",
-                            self._temp_expiry(),
-                        ),
-                    )
-                rank += 1
-                db.execute(
-                    "INSERT INTO studio_idea_appearances VALUES (?,?,?,?,?)",
-                    (_id(), batch_id, idea_id, day, rank),
-                )
-                created_ideas.append(idea_id)
+            self._add_page_ideas(db, batch_id, day, ts, (json.loads(p["metadata"]) for p in pages),
+                                 max_items, excluded, idea_words, rank)
         return self.get_today_ideas(day)
+
+    def _add_page_ideas(self, db, batch_id, day, ts, pages, max_items, excluded, idea_words,
+                        rank=0, *, pipeline=False, plans=None):
+        groups = plans if plans is not None else (([page], None) for page in pages)
+        for group, plan in groups:
+            meta = group[0]
+            if rank >= max_items:
+                break
+            if any(ex in meta["title"].lower() for ex in excluded):
+                continue
+            topic_key = page_topic_key(meta)
+            if plan:
+                topic_key = hashlib.sha256(("plan|" + "|".join(sorted(p["id"] for p in group))).encode()).hexdigest()[:20]
+            if _idea_tombstoned(db, topic_key):
+                continue
+            existing_idea = db.execute(
+                "SELECT * FROM studio_ideas WHERE topic_key=? LIMIT 1", (topic_key,)
+            ).fetchone()
+            if existing_idea and (
+                existing_idea["dismissed"] or existing_idea["project_ref"]
+            ):
+                continue
+            refs = [dict(page_id=p["id"], revision_id=p["revision_id"], title=p["title"]) for p in group]
+            if pipeline and existing_idea and json.loads(existing_idea["knowledge_refs"]) != refs:
+                continue
+            is_today = meta.get("updated_at", "")[:10] == day
+            origin = "delta" if is_today else "history_synthesis"
+            idea_title = idea_words[0 if is_today else 1].format(title=meta['title'])
+            # S02d：不虚构百分比，无完整论点列表时 readiness 标 unknown 或按实有证据计数
+            claims = [claim for p in group for claim in p.get("claims") or []]
+            readiness = (
+                {
+                    "status": "ready" if meta["status"] == "active" else "partial",
+                    "covered": len(claims),
+                    "required": len(claims),
+                }
+                if claims
+                else {"status": "unknown", "covered": None, "required": None}
+            )
+            breakdown = {
+                "relevance": 0.25,
+                "novelty": 0.22 if is_today else 0.16,
+                "readiness": 0.18 if meta["status"] == "active" else 0.1,
+                "audience_value": 0.13,
+                "feasibility": 0.09,
+                "timeliness": 0.05 if is_today else 0.02,
+            }
+            score = round(sum(breakdown.values()) * 100, 1)
+            if existing_idea:
+                idea_id = existing_idea["id"]
+                db.execute(
+                    "UPDATE studio_ideas SET updated_at=?, readiness_json=?, score=? WHERE id=?",
+                    (ts, _json(readiness), score, idea_id),
+                )
+            else:
+                idea_id = _id()
+                db.execute(
+                    _IDEA_INSERT,
+                    (
+                        idea_id,
+                        topic_key,
+                        plan["title"] if plan else idea_title,
+                        plan["angle"] if plan else ("" if pipeline else meta.get("conditions", "")),
+                        meta["primary_topic"],
+                        "pipeline_ai" if plan else origin,
+                        plan["reason"] if plan else idea_words[2 if is_today else 3],
+                        score,
+                        _json(breakdown),
+                        _json(readiness),
+                        _json(refs),
+                        _json([idea_words[4]] if meta["status"] != "active" else []),
+                        ts,
+                        ts,
+                        "temp",
+                        self._temp_expiry(), 0,
+                    ),
+                )
+            rank = _appear(db, batch_id, idea_id, day, rank)
+        return rank
 
     def generate_column_ideas(
         self,
@@ -1734,7 +1890,7 @@ class StudioStore:
                 else:
                     idea_id = _id()
                     db.execute(
-                        _GENERATED_IDEA_INSERT,
+                        _IDEA_INSERT,
                         (
                             idea_id,
                             topic_key,
@@ -1751,7 +1907,7 @@ class StudioStore:
                             ts,
                             ts,
                             "temp",
-                            self._temp_expiry(),
+                            self._temp_expiry(), 0,
                         ),
                     )
                 row = db.execute(
@@ -1797,34 +1953,19 @@ class StudioStore:
         title, angle, domain = title.strip(), angle.strip(), domain.strip()
         if not title or not domain:
             raise WorkspaceError("选题标题与领域不能为空", 422)
-        idea_id = _id()
-        ts = _now()
-        topic_key = hashlib.sha256(f"user|{domain}|{title}".encode()).hexdigest()[:20]
         with self.workspace.connection(write=True) as db:
-            db.execute(
-                """INSERT INTO studio_ideas(
-                       id,topic_key,title,angle,domain,origin,reason,score,score_breakdown,
-                       readiness_json,knowledge_refs,gaps_json,saved,created_at,updated_at,pool)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)""",
-                (
-                    idea_id,
-                    topic_key,
-                    title,
-                    angle or "用户自建创作角度",
-                    domain,
-                    "user_manual",
-                    "用户手动提出选题",
-                    80.0,
-                    _json({"relevance": 0.25, "audience_value": 0.15}),
-                    _json({"status": "unknown", "covered": None, "required": None}),
-                    _json(refs or []),
-                    _json([] if refs else ["待关联已核验知识页与原文摘录"]),
-                    ts,
-                    ts,
-                    "backup",
-                ),
-            )
-            row = db.execute("SELECT * FROM studio_ideas WHERE id=?", (idea_id,)).fetchone()
+            return self._insert_manual(db, title, angle, domain, refs)
+
+    def _insert_manual(self, db, title, angle, domain, refs):
+        idea_id, ts = _id(), _now()
+        topic_key = hashlib.sha256(f"user|{domain}|{title}".encode()).hexdigest()[:20]
+        db.execute(_IDEA_INSERT, (
+            idea_id, topic_key, title, angle or "用户自建创作角度", domain, "user_manual", "用户手动提出选题",
+            80.0, _json({"relevance": 0.25, "audience_value": 0.15}),
+            _json({"status": "unknown", "covered": None, "required": None}),
+            _json(refs or []), _json([] if refs else ["待关联已核验知识页与原文摘录"]), ts, ts, "backup", None, 1,
+        ))
+        row = db.execute("SELECT * FROM studio_ideas WHERE id=?", (idea_id,)).fetchone()
         return self._idea_view(row)
 
     def update_idea(
@@ -1888,6 +2029,7 @@ class StudioStore:
         request_id: str,
         kind: str = "research_memo",
         task_profile: dict[str, Any],
+        validate: Callable[[Connection, dict], None] | None = None,
     ) -> dict[str, Any]:
         with self.workspace.connection() as db:
             row = db.execute("SELECT * FROM studio_ideas WHERE id=?", (idea_id,)).fetchone()
@@ -1904,19 +2046,30 @@ class StudioStore:
                 ).fetchone()
                 if kr:
                     source_id = json.loads(kr["metadata"]).get("source_item_id")
-        created = self.workspace.create_output(
+
+        def bind(db, output):
+            if validate:
+                validate(db, output)
+            self.bind_idea(db, idea_id, row, output)
+
+        return self.workspace.create_output(
             kind=kind,
             title=row["title"],
             source_id=source_id,
             request_id=request_id or f"promote:{idea_id}",
             task_profile=task_profile,
+            references=[{"type": "knowledge_page", "id": r["page_id"]} for r in refs if r.get("page_id")] if validate else None,
+            on_created=bind,
         )
-        with self.workspace.connection(write=True) as db:
-            db.execute(
-                "UPDATE studio_ideas SET project_ref=?, updated_at=? WHERE id=?",
-                (created["output"]["id"], _now(), idea_id),
-            )
-        return created
+
+    @staticmethod
+    def bind_idea(db, idea_id, row, output):
+        if not db.execute(
+            """UPDATE studio_ideas SET project_ref=?, updated_at=? WHERE id=? AND project_ref IS NULL
+               AND knowledge_refs=? AND title=?""",
+            (output["id"], _now(), idea_id, row["knowledge_refs"], row["title"]),
+        ).rowcount:
+            raise WorkspaceError("选题已变化，请刷新", 409)
 
     # ---- P04 双锚点活文档 + 无 Delta 证据撤回反查 ----
 

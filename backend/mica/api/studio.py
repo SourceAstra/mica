@@ -19,19 +19,26 @@ from mica.api.workspace import (
     _upload_form,
 )
 from mica.knowledge.studio import StudioStore
+from mica.knowledge.studio_evidence import assess
+from mica.knowledge.studio_pipeline import report as pipeline_report
+from mica.knowledge.studio_worker import preview_events
 from mica.knowledge.studio_service import (
     _effective_ppt_engine,
     _effective_ppt_skill_name,
+    _illustrated_ppt,
     _matching_ppt_deck,
     _ppt_file_info,
     _ppt_fingerprint,
     _read_ppt_manifest,
     diagnose_output_visuals,
+    delete_output_wechat_draft_doc,
     generate_ppt_for_output,
+    prepare_external_publish_payload,
     prepare_output_stream_draft,
     push_output_wechat_draft_doc,
     push_variant_wechat_draft_doc,
     record_cited_pages_usage,
+    record_external_draft_receipts,
     record_output_refs_usage,
     render_output_share_html,
     run_studio_chat,
@@ -71,6 +78,15 @@ async def audit_output(request: Request) -> JSONResponse:
             allow_local=body.get("allow_local") is True,
         )
     return JSONResponse({"audit": audit})
+
+
+async def assess_evidence(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    review = await run_in_threadpool(
+        assess, request.app.state, request.path_params["output_id"], _field(body, "audit_id"),
+        _field(body, "model_uid"), body.get("allow_local") is True,
+    )
+    return JSONResponse({"review": review})
 
 
 async def output_brief(request: Request) -> JSONResponse:
@@ -169,6 +185,30 @@ async def creator_profile(request: Request) -> JSONResponse:
     return JSONResponse(
         await run_in_threadpool(_store(request).update_creator_profile, body)
     )
+
+
+async def studio_pipeline(request: Request) -> Response:
+    body = await _object_body(request) if request.method == "POST" else {}
+    action = body.get("action", "view")
+    if action in ("preview", "candidate", "retry", "cancel"):
+        run_id, version = _field(body, "run"), _field(body, "updated_at")
+        if not run_id or not version:
+            raise WorkspaceError("需要任务编号与版本", 422)
+        if action == "preview":
+            profile = request.state.active_profile["revision_id"]
+            return _sse_stream(
+                lambda: preview_events(request.app.state, run_id, version, profile),
+                task="STUDIO", error_label="实时预览",
+            )
+    if action not in ("view", "save", "skip", "generate", "promote", "queue", "prepare", "write", "merge",
+                      "runs", "candidate", "retry", "cancel"):
+        raise WorkspaceError("未知报告操作", 422)
+    if action in ("skip", "promote", "queue") and not (_field(body, "appearance") and _field(body, "batch")):
+        raise WorkspaceError("需要选题记录编号", 422)
+    return JSONResponse(await run_in_threadpool(
+        pipeline_report, _store(request), request.state.active_profile["profile"], action, body,
+        request.state.active_profile, topics=request.app.state.topic_research
+    ))
 
 
 async def today_ideas(request: Request) -> JSONResponse:
@@ -471,32 +511,6 @@ def _ws(request: Request) -> WorkspaceStore:
     return request.app.state.workspace
 
 
-def _run_studio_chat(
-    request: Request,
-    *,
-    output_id: str,
-    message: str,
-    model_uid: str,
-    mode: str,
-    selected_excerpt: str,
-    strip_private: bool,
-    pinned_refs: list[dict] | None = None,
-    allow_local: bool = False,
-) -> dict:
-    return run_studio_chat(
-        request.app.state,
-        output_id=output_id,
-        message=message,
-        model_uid=model_uid,
-        mode=mode,
-        selected_excerpt=selected_excerpt,
-        strip_private=strip_private,
-        pinned_refs=pinned_refs,
-        allow_local=allow_local,
-        active_profile=getattr(request.state, "active_profile", None),
-    )
-
-
 async def diff_revisions(request: Request) -> JSONResponse:
     from_id = (request.query_params.get("from") or "").strip()
     to_id = (request.query_params.get("to") or "").strip()
@@ -706,10 +720,14 @@ async def output_chat(request: Request) -> JSONResponse:
         mode = "discuss"
     pinned_refs = body.get("pinned_refs") if isinstance(body.get("pinned_refs"), list) else []
     res = await run_in_threadpool(
-        _run_studio_chat,
-        request,
+        run_studio_chat,
+        request.app.state,
+        active_profile=getattr(request.state, "active_profile", None),
         output_id=output_id,
         message=msg,
+        revision_id=_field(body, "revision_id"),
+        evidence_review=body.get("evidence_review"),
+        audit_fix=body.get("audit_fix") is True,
         model_uid=_field(body, "model_uid"),
         mode=mode,
         selected_excerpt=_field(body, "selected_excerpt"),
@@ -798,10 +816,26 @@ async def share_output_html(request: Request) -> Response:
 
 async def push_output_wechat_draft(request: Request) -> JSONResponse:
     output_id = request.path_params["output_id"]
+    if request.method == "DELETE":
+        return JSONResponse(await run_in_threadpool(delete_output_wechat_draft_doc, request.app.state, output_id))
     body = await _object_body(request)
     if body.get("confirm_public") is not True:
         raise WorkspaceError("推送到微信公众号草稿箱前，必须先确认本文可公开发布（P01 守恒）", 422)
     return JSONResponse(await run_in_threadpool(push_output_wechat_draft_doc, request.app.state, output_id, body))
+
+
+async def prepare_output_publish_payload(request: Request) -> JSONResponse:
+    output_id = request.path_params["output_id"]
+    body = await _object_body(request)
+    if body.get("confirm_public") is not True:
+        raise WorkspaceError("同步到外部平台草稿箱前，必须先确认本文可公开发布（P01 守恒）", 422)
+    return JSONResponse(await run_in_threadpool(prepare_external_publish_payload, request.app.state, output_id, body))
+
+
+async def record_output_external_drafts(request: Request) -> JSONResponse:
+    output_id = request.path_params["output_id"]
+    body = await _object_body(request)
+    return JSONResponse(await run_in_threadpool(record_external_draft_receipts, request.app.state, output_id, body))
 
 
 async def push_variant_wechat_draft(request: Request) -> JSONResponse:
@@ -817,7 +851,8 @@ async def output_ppt_status(request: Request) -> JSONResponse:
 
     def _read() -> dict:
         decks = find_slide_decks(state.workspace, output_id)
-        ppt_cfg = state.settings.get_studio_channels()["ppt"]
+        cfg = state.settings.get_studio_channels()
+        ppt_cfg = cfg["ppt"]
         default_engine = _effective_ppt_engine(ppt_cfg)
         default_skill = _effective_ppt_skill_name(ppt_cfg)
         manifest = _read_ppt_manifest(decks)
@@ -847,6 +882,9 @@ async def output_ppt_status(request: Request) -> JSONResponse:
                 active_skill = default_skill
                 active_engine = default_engine
             matching = _matching_ppt_deck(decks, fp) if fp else None
+            if fp and not matching:
+                matching = _illustrated_ppt(state, doc, decks, cfg, skill_name=custom_skill,
+                                            engine=custom_engine, custom_prompt=custom_prompt)
             if matching is not None:
                 decks = [matching, *[deck for deck in decks if deck != matching]]
         return {
@@ -902,6 +940,7 @@ async def generate_output_ppt(request: Request) -> JSONResponse:
 def studio_routes() -> list[Route]:
     prefix = f"{WORKSPACE_API}/outputs/{{output_id}}"
     return [
+        Route(f"{prefix}/evidence-review", assess_evidence, methods=["POST"]),
         Route(f"{prefix}/audit", audit_output, methods=["GET", "POST"]),
         Route(f"{prefix}/brief", output_brief, methods=["GET", "PATCH"]),
         Route(f"{prefix}/draft/stream", stream_output_draft, methods=["POST"]),
@@ -945,12 +984,15 @@ def studio_routes() -> list[Route]:
         ),
         Route(f"{prefix}/chat", output_chat, methods=["GET", "POST", "DELETE"]),
         Route(f"{prefix}/share-html", share_output_html, methods=["GET"]),
-        Route(f"{prefix}/wechat-draft", push_output_wechat_draft, methods=["POST"]),
+        Route(f"{prefix}/wechat-draft", push_output_wechat_draft, methods=["POST", "DELETE"]),
+        Route(f"{prefix}/publish-payload", prepare_output_publish_payload, methods=["POST"]),
+        Route(f"{prefix}/external-drafts", record_output_external_drafts, methods=["POST"]),
         Route(
             f"{prefix}/releases/{{release_id}}/export", export_release, methods=["GET"]
         ),
         Route(f"{WORKSPACE_API}/creator/profile", creator_profile, methods=["GET", "PUT"]),
         Route(f"{WORKSPACE_API}/studio/synthesize", synthesize_output, methods=["POST"]),
+        Route(f"{WORKSPACE_API}/studio/pipeline", studio_pipeline, methods=["GET", "POST"]),
         Route(f"{WORKSPACE_API}/studio/ideas/today", today_ideas, methods=["GET"]),
         Route(f"{WORKSPACE_API}/studio/ideas", ideas_collection, methods=["GET", "POST"]),
         Route(f"{WORKSPACE_API}/studio/ideas/dismiss-subtopic", dismiss_subtopic, methods=["POST"]),

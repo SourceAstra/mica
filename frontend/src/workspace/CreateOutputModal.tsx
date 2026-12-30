@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from "react";
 import { Crown, FileText, PenLine, Ruler, Sparkles, X } from "lucide-react";
 import { api, message } from "./api";
-import type { Output, OutputKind } from "./types";
+import { queueWriting } from "./PipelineReport";
+import type { Output, OutputKind, StudioIdea } from "./types";
 import { Modal } from "./ui";
 
 export type CreationDocType =
@@ -29,7 +30,18 @@ export type CreationRefItem = {
   trust_tier?: string;
 };
 
+export function creationRefs(docs: StudioIdea["knowledge_refs"]): CreationRefItem[] {
+  return docs.flatMap((doc): CreationRefItem[] => {
+    const type = doc.page_id ? "knowledge_page" : doc.type || "item";
+    const id = doc.page_id || doc.id || doc.item_id;
+    return id ? [{ type, id, title: doc.title || id, trust_tier: doc.trust_tier }] : [];
+  });
+}
+
 export type CreateOutputPreset = {
+  pipeline?: { idea: string; updated_at: string } | { topic: string; evidence_hash: string };
+  onQueued?: () => void;
+  notice?: string;
   refs?: CreationRefItem[];
   title?: string;
   docType?: CreationDocType;
@@ -62,11 +74,11 @@ function docTypeToKind(docType: CreationDocType, fallback?: OutputKind): OutputK
 export function CreateOutputModal({
   preset,
   close,
-  created,
+  complete,
 }: {
   preset: CreateOutputPreset;
   close: () => void;
-  created: (output: Output) => void;
+  complete: (result: { output: Output } | { queued: true }) => void;
 }) {
   const [refs, setRefs] = useState<CreationRefItem[]>(() => {
     const seen = new Set<string>();
@@ -110,6 +122,7 @@ export function CreateOutputModal({
   const noteIds = refs.filter((r) => r.type === "note").map((r) => r.id);
 
   const removeRef = (r: CreationRefItem) => {
+    setError("");
     const k = `${r.type}:${r.id}`;
     setRefs((prev) => {
       const next = prev.filter((x) => `${x.type}:${x.id}` !== k);
@@ -120,18 +133,19 @@ export function CreateOutputModal({
     });
   };
 
+  const automatic = authorMode === "ai" && preset.pipeline;
+  const missingEvidence = !!preset.pipeline && !refs.length;
+  const tooMany = !!preset.pipeline && refs.length > 24;
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (busy) return;
+    if (busy || tooMany || (automatic && missingEvidence)) return;
     setBusy(true);
     setError("");
     try {
       // 人工撰稿：以主文为底稿 = 草稿直接预填主文正文；
       // AI 撰稿：以主文为底稿 = 后端 brief 记 use_primary_as_draft，主文占更大上下文并按底稿策略生成。
       const usePrefill = prefillSource && refs.length > 0;
-      const res = await api<{ output: Output }>("/outputs", {
-        method: "POST",
-        body: JSON.stringify({
+      const payload = {
           kind: docTypeToKind(docType, preset.defaultKind),
           doc_type: docType,
           title: title.trim(),
@@ -146,9 +160,13 @@ export function CreateOutputModal({
           prefill_id: usePrefill && primaryRef ? primaryRef.id : "",
           target_length: authorMode === "ai" ? targetLength : "",
           request_id: requestId,
-        }),
-      });
-      created(res.output);
+      };
+      if (automatic) {
+        if (await queueWriting({ ...payload, ...automatic })) complete({ queued: true });
+        return;
+      }
+      const res = await api<{ output: Output }>("/outputs", { method: "POST", body: JSON.stringify(payload) });
+      complete(res);
     } catch (err) {
       setError(message(err));
     } finally {
@@ -164,6 +182,8 @@ export function CreateOutputModal({
       }}
     >
       <form className="workspace-form v5-create-form" onSubmit={submit}>
+        {preset.notice && <p className="workspace-note">{preset.notice}</p>}
+        {tooMany && <p className="workspace-error" role="alert">单篇最多关联 24 份证据，请移除 {refs.length - 24} 份或更多。</p>}
         {refs.length > 0 && (
           <div className="v5-create-refs" aria-label="主文与关联文章">
             <div className="v5-create-refs-head">
@@ -225,7 +245,7 @@ export function CreateOutputModal({
             aria-checked={authorMode === "manual"}
             className={`v5-create-mode${authorMode === "manual" ? " active" : ""}`}
             disabled={busy}
-            onClick={() => setAuthorMode("manual")}
+            onClick={() => { setError(""); setAuthorMode("manual"); }}
           >
             <div className="v5-create-mode-title">
               <PenLine size={14} aria-hidden="true" />
@@ -239,14 +259,16 @@ export function CreateOutputModal({
             role="radio"
             aria-checked={authorMode === "ai"}
             className={`v5-create-mode${authorMode === "ai" ? " active" : ""}`}
-            disabled={busy}
+            disabled={busy || missingEvidence}
             onClick={() => setAuthorMode("ai")}
           >
             <div className="v5-create-mode-title">
               <Sparkles size={14} aria-hidden="true" />
               <strong>AI 撰稿</strong>
             </div>
-            <small>进入后实时流式生成正文，按「撰稿 → 审计 → 定稿 → 发布」流水线自动推进</small>
+            <small>{missingEvidence ? "请先关联可核验的公开原文，或选择人工撰稿"
+              : preset.pipeline ? "后台起草、独立审计和定稿，提交前确认交付目标，可在创作区查看进度"
+              : "进入编辑器后流式撰稿，自动审计和定稿"}</small>
           </button>
         </div>
 
@@ -359,11 +381,11 @@ export function CreateOutputModal({
         )}
 
         <div className="workspace-actions" style={{ marginBottom: 0 }}>
-          <button type="submit" className="workspace-primary" disabled={busy}>
+          <button type="submit" className="workspace-primary" disabled={busy || tooMany}>
             {authorMode === "ai" ? (
               <>
                 <Sparkles size={14} aria-hidden="true" />{" "}
-                {busy ? "正在初始化流水线…" : "进入创作区并开始 AI 撰稿"}
+                {busy ? "正在初始化流水线…" : automatic ? "确认自动写作" : "进入创作区并开始 AI 撰稿"}
               </>
             ) : (
               <>

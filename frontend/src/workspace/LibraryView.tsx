@@ -21,7 +21,8 @@ import type {
 } from "./types";
 import { ColumnWorkbench } from "./ColumnWorkbench";
 import { TopicResearchWorkbench } from "./TopicResearchWorkbench";
-import { CreateOutputModal, type CreateOutputPreset, type CreationRefItem } from "./CreateOutputModal";
+import { creationRefs, type CreateOutputPreset, type CreationRefItem } from "./CreateOutputModal";
+import type { ThemeSynthesisPayload } from "./RelatedDocsPanel";
 import { MaterialProcessing } from "./MaterialProcessing";
 import { MarkdownView } from "./MarkdownView";
 import { TechnicalReadingAction } from "./TechnicalReading";
@@ -38,6 +39,8 @@ export function LibraryView({
   onDomainChange,
   openItemId,
   openOutput,
+  openCreate,
+  launchSynthesis,
   openKnowledge,
   openTopic,
   importFile,
@@ -52,6 +55,8 @@ export function LibraryView({
   onDomainChange?: (domain: string) => void;
   openItemId: (id: string) => void;
   openOutput: (o: Output) => void;
+  openCreate: (preset: CreateOutputPreset) => void;
+  launchSynthesis: (payload: ThemeSynthesisPayload) => void;
   openKnowledge: (id: string) => void;
   openTopic?: (topicId?: string) => void;
   importFile: () => void;
@@ -64,7 +69,6 @@ export function LibraryView({
   const [columnFilter, setColumnFilter] = useState<ColumnFilter>("all");
 
   const [kError, setKError] = useState("");
-  const [createPreset, setCreatePreset] = useState<CreateOutputPreset | null>(null);
 
   // 专题专栏与高价值聚合选题
   const [clusters, setClusters] = useState<VaultTopicCluster[]>([]);
@@ -176,27 +180,9 @@ export function LibraryView({
     return () => controller.abort();
   }, [tab, domain, refreshKey]);
 
-  const openSubtopicSynthesize = (sub: {
-    title: string;
-    doc_type?: "tech_doc" | "comparison";
-    docs: { id: string; page_id?: string | null; title?: string; trust_tier?: string }[];
-  }) => {
-    const refs: CreationRefItem[] = sub.docs
-      .filter((d) => Boolean(d.page_id || d.id))
-      .map((d) => ({
-        type: d.page_id ? ("knowledge_page" as const) : ("item" as const),
-        id: (d.page_id || d.id) as string,
-        title: d.title || d.id,
-        trust_tier: d.trust_tier,
-      }));
-    if (!refs.length) return;
-    setCreatePreset({
-      refs,
-      title: sub.title,
-      docType: sub.doc_type === "comparison" ? "comparison" : "tech_doc",
-      instructions: "",
-      prefill: true,
-    });
+  const openSubtopicSynthesize = (sub: ColumnSubtopic) => {
+    const refs = creationRefs(sub.docs);
+    if (refs.length) openCreate({ refs, title: sub.title, docType: sub.doc_type, prefill: true });
   };
 
   const runCompare = async (pageIds: string[]) => {
@@ -257,10 +243,6 @@ export function LibraryView({
   const visibleClusters =
     columnFilter === "archive" ? archiveClusters : filteredCoreClusters;
 
-  const openColumnSynthesis = (sub: ColumnSubtopic) => {
-    openSubtopicSynthesize(sub);
-  };
-
   const inColumnWorkbench = tab === "columns" && Boolean(domain);
 
   return (
@@ -279,30 +261,8 @@ export function LibraryView({
               selectColumn("");
             }}
             onImport={importFile}
-            onSynthesizeSubtopic={openColumnSynthesis}
-            onSynthesizeWithTheme={({
-              pageIds,
-              itemIds,
-              refs,
-              defaultTitle,
-              defaultInstructions,
-              docType,
-              prefill,
-              prefillId,
-            }) => {
-              const fallbackRefs: CreationRefItem[] = [
-                ...pageIds.map((id) => ({ type: "knowledge_page" as const, id, title: id })),
-                ...itemIds.map((id) => ({ type: "item" as const, id, title: id })),
-              ];
-              setCreatePreset({
-                refs: refs && refs.length ? refs : fallbackRefs,
-                title: defaultTitle,
-                docType,
-                instructions: defaultInstructions,
-                prefill: prefill === true,
-                prefillId,
-              });
-            }}
+            onSynthesizeSubtopic={openSubtopicSynthesize}
+            onSynthesizeWithTheme={launchSynthesis}
             onCompareSelected={(pageIds) => void runCompare(pageIds)}
             onOpenTopicResearch={(sub) => {
               void (async () => {
@@ -367,7 +327,7 @@ export function LibraryView({
           }}
           openKnowledge={openKnowledge}
           openItemId={openItemId}
-          openOutput={openOutput}
+          openCreate={openCreate}
           onChanged={onChanged}
         />
       )}
@@ -658,7 +618,7 @@ export function LibraryView({
                                   });
                                 }
                               }
-                              setCreatePreset({
+                              openCreate({
                                 refs,
                                 title: n.title,
                                 docType: "tech_doc",
@@ -695,18 +655,6 @@ export function LibraryView({
         </div>
       )}
         </>
-      )}
-
-      {createPreset && (
-        <CreateOutputModal
-          preset={createPreset}
-          close={() => setCreatePreset(null)}
-          created={(out) => {
-            setCreatePreset(null);
-            onChanged();
-            openOutput(out);
-          }}
-        />
       )}
 
       {renamingColumn && (

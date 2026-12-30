@@ -63,6 +63,8 @@ from mica.knowledge.sleep_tuning import SleepTuningService
 from mica.knowledge.sources import DomainBranchStore, SourceStore
 from mica.knowledge.storage import StorageService
 from mica.knowledge.studio import StudioStore
+from mica.knowledge.studio_worker import run_one
+from mica.knowledge.studio_pipeline import report as pipeline_report
 from mica.knowledge.taste import TasteModelService
 from mica.knowledge.usage import UsageStore
 from mica.knowledge.worker_settings import DEFAULT as DEFAULT_WORKER_SETTINGS, get_settings as get_worker_settings
@@ -433,6 +435,8 @@ def create_app() -> Starlette:
                 ("检索索引维护", lambda _: app.state.search.coordinator.drain_relation_queue(), None),
                 ("刷新问题追踪", lambda _: questions.refresh_due(), None),
                 ("处理送达队列", lambda _: delivery.process_outbox(get_worker_settings(store)["value"]["delivery_background_batch_size"]), None),
+                ("工坊本地写稿", lambda _: run_one(app.state), None),
+                ("工坊公开选题", lambda profile: pipeline_report(studio, profile, "tick"), None),
                 ("手机主动推送", lambda _: channel_hub.run_push_tick(), None),
             )
         ]

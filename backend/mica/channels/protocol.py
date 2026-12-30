@@ -83,6 +83,7 @@ COMMON_PUSH_SCHEMA: tuple[FieldSpec, ...] = (
     FieldSpec("push_daily_briefing", "主动推送：每日简报", "boolean", default=True),
     FieldSpec("push_t0_signals", "主动推送：T0 高优即时信号", "boolean", default=True),
     FieldSpec("push_inbox_digest", "主动推送：待审收件箱提醒", "boolean", default=False),
+    FieldSpec("push_studio", "主动推送：工坊公开选题及私聊处置", "boolean", default=False),
     FieldSpec("push_weekly_review", "主动推送：每周趋势复盘", "boolean", default=False),
     FieldSpec("briefing_card_limit", "每日简报推送条数上限", "integer", default=5, min_value=1, max_value=10),
 )
@@ -93,6 +94,7 @@ COMMON_PUSH_DEFAULTS: dict[str, Any] = {
     "push_t0_signals": True,
     "push_inbox_digest": False,
     "push_weekly_review": False,
+    "push_studio": False,
     "briefing_card_limit": 5,
 }
 

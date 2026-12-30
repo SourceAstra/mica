@@ -1,59 +1,86 @@
-# 脉格（Mica）总体设计文档
+# 脉格（Mica）产品设计文档
 
 > **让知识主动到来，让知识创造价值。**
 >
-> 脉格（Mica）—— 装在你电脑上的个人 AI 智库（取“理知识之**脉**，格证据之**格**”之意，亦如云母层理分明、通透可鉴）：单机运行，零 Docker，SQLite 加内容寻址对象库（CAS），配独立两级 FTS5 派生检索库。它围绕用户确认的方向持续追踪信源，把高价值变化筛出来、讲清楚、送到手边；再让读过的每一条知识带着原文位置与核验状态进入问答、写作和 IDE，并在新证据动摇旧结论时指出受影响的成果。
+> 脉格（Mica）—— 装在你电脑上的个人 AI 智库（取「理知识之**脉**，格证据之**格**」之意，亦如云母层理分明、通透可鉴）：单机运行，零 Docker，SQLite 加内容寻址对象库，配独立全文检索库。它围绕用户确认的方向持续追踪信源，把高价值变化筛出来、讲清楚、送到手边；再让读过的每一条知识带着原文位置与核验状态进入问答、写作和 IDE，在新证据动摇旧结论时指出受影响的成果。
 
 | 文档属性 | 内容 |
 | --- | --- |
-| 架构代际 | v5.0 模块化架构 + 零配置分层配置中心 + 10W 级存储检索底座加固（`backend/mica/__init__.py` 当前待发版号 `0.1.10`） |
-| 审查基线 | 2026-12-14，实码基线 `f3b1c74`（整合 v5.0 三壳一核重构、零配置与 `runtime.toml` 配置中心、定向深挖与问题追踪重构、10W 级存储与检索加固） |
-| 规模 | 后端 `backend/mica` 161 个 Python 文件约 7.3 万行（含 66 个测试文件）；前端 `frontend/src` 100 个文件约 5.6 万行；主库 `runtime.sqlite` 106 张表 + 独立派生检索库 `search_index.db`；API 路由模块 17 个（另含 `channels/api.py` 与 `main.py`）；常驻后台调度器 10 个；标准 MCP 工具 8 个 |
-| 证据口径 | 未加标注的描述均来自 `f3b1c74` 源码与自动化回归核对（642/642 业务用例通过）；标「目标」或「待验收」的为后续演进与压测项，第 8 章集中列出已知边界 |
-| 相关文档 | `README.md` · `mica_taste_sleep_design.md`（认知画像与每日睡梦专题） · `mica_mobile_design.md`（手机连接、IM 通道与远程运维专题） |
+| 产品版本 | v0.1.11（`backend/mica/__init__.py`），架构代际 v5.0「三壳一核」五层模块化 |
+| 文档基线 | 2026-12-27 复核。行为描述按本地 `master`（`5cadb26`）加工作区未提交改动逐模块核对，每节末尾给出源码位置 |
+| 规模 | 后端 `backend/mica` 166 个 Python 文件约 7.8 万行；测试 `backend/tests` 77 个文件约 3.0 万行、727 个用例；前端 `frontend/src` 107 个文件约 5.9 万行；主库 120 张表 + 独立检索库 + 对象库；17 个业务路由模块加通道路由共 292 条路由；10 个后台调度器；8 个 MCP 工具；运行参数 67 键 |
+| 阅读顺序 | 第 1 章看全貌 → 第 2 章看它怎么搭起来 → 第 3 章看它怎么运转 → 第 4 章按需查每个功能 → 第 5、6 章看保障与边界 |
+| 配套文档 | `mica_taste_sleep_design.md`（认知画像与每日睡梦专题，含全部阈值与权重表） |
 
-## 1. 核心理念
+**目录**
 
-### 1.1 为谁解决什么
+1. 产品总览
+2. 软件架构
+3. 核心工作流程
+4. 功能详解
+5. 数据、安全与可控性
+6. 现状与边界
+- 附录 · 术语表
 
-Mica 服务「事实错误代价高、需要结合自身约束做专业判断或深度表达」的专业人士：研发工程师、架构师、独立研究者、知识创作者。它不服务泛资讯消费，也不做通用聊天。
+---
 
-它解决两个首尾相接的问题：
+## 1. 产品总览
 
-- **在还有决策窗口时知道发生了什么。** 用户给出关注领域、掌握深度和待解问题。Mica 按早晚双档节奏采集、两段异步接力筛选，把报道同一变化的多篇材料聚成一条，说清发生了什么、为什么与你有关、证据看到哪一步；对细分专题和久攻不下的问题，按需触发基线感知的「定向深挖」。
-- **在做判断、写方案、维护既有成果时拿到可复核的依据。** 读过的内容不是存进收藏夹就结束，而是带着原文修订、段落与页码位置成为知识页，经统一证据契约进入问答、写作、问题追踪和 IDE。新证据动摇旧结论时，Mica 指出哪些成果受影响。
+### 1.1 Mica 是什么
+
+一句话：**一个会自己去找、会筛选、会被你的阅读习惯训练、还能帮你把读过的东西做成成果的个人知识工作台。**
+
+展开说是三件事：
+
+- **Engine · 让知识主动到来**：你给出关注领域、掌握深度和待解问题，Mica 按早晚双档采集上千种公开信源，把报道同一变化的多篇材料聚成一条，说清发生了什么、为什么与你有关、证据看到哪一步，每天把少而精的一批送到你面前。
+- **Vault · 把读过的变成可核验的资产**：读到的内容不是存进收藏夹就结束，而是带着原文、页码、段落位置成为知识页，带着「谁核验过、来源是一手还是二手」的信任标记，进入问答、写作和 IDE。
+- **Studio · 让知识创造价值**：从高分信号、知识页或本机资料起草，经独立审计、不可变定稿、多平台发布；定稿之后由「活文档守卫」持续盯着——新证据推翻旧结论时，告诉你哪篇成果受影响。
+
+连接三者的，是**认知画像**与**使用账本**：你读什么、评什么、引用什么，都在训练它；而它学到的每一条偏好都摊开给你看、可改、可撤回。
+
+### 1.2 为谁解决什么
+
+Mica 服务「事实错误代价高、需要结合自身约束做专业判断或深度表达」的人：研发工程师、架构师、独立研究者、知识创作者。它不服务泛资讯消费，也不做通用聊天。
+
+| 用户的痛点 | Mica 的回答 |
+| --- | --- |
+| 信源太多看不完，重要的变化淹没在噪音里 | 两级筛选漏斗 + 跨源聚簇 + 每日 6 条头条 + 探索位；噪音在花模型费之前就被规则挡掉 |
+| 「不感兴趣」一点，整个硬核领域都被推荐系统降权 | 白盒认知画像：「太浅」只抬深度水位，「已知」只记熟悉度，都不降主题权重 |
+| AI 总结看着像那么回事，一查原文对不上 | 每条结论绑定原文逐字引文、页码与行号；数字、引文、比较关系逐项核验，对不上就不落库 |
+| 收藏了上千篇，真要写东西时一篇都用不上 | 读过的成为带证据位置的知识页，问答、写作、IDE 共用同一套证据契约 |
+| 写出去的方案/文章，半年后依据过时了没人知道 | 活文档守卫：新证据与定稿引用的论断冲突时发出影响提醒，可一键生成复核修订 |
+| 把本机资料喂给公网模型换便利，隐私没保障 | `local_only` 资料只可路由到私有边界模型，否则硬拦截；出站报文剥离私有内容 |
+| 推荐系统是黑盒，越用越窄 | 画像每一项可看、可改、可遗忘、可回滚；夜间学习先过反事实回放门禁，负增益不上线 |
 
 Mica 不替用户下判断。它承诺持续获得值得了解、能够使用、可以信任的专业知识；不承诺全网覆盖、全自动专家判断或零幻觉。
 
-### 1.2 两句主张是同一个闭环
+### 1.3 两句主张是同一个闭环
 
 ```mermaid
 flowchart TB
     subgraph IN["输入"]
         P["人物画像<br/>职业 · 领域 · 深度 · 任务"]
-        D["发现方向与专题深挖<br/>匹配词 · 补充关键字 · 校准样本"]
-        Q["问题追踪<br/>待解问题 · 0-Token 巡检"]
+        D["发现方向与专题<br/>匹配词 · 校准样本 · 补充关键字"]
+        Q["待解问题<br/>公开检索词须确认"]
         LOCAL["本机资料<br/>local_only"]
     end
     subgraph ENG["Engine · 让知识主动到来"]
-        EXT["公开信源<br/>RSS · 网页 · arXiv · OpenAlex · PubMed · Releases · 搜索"] --> C["采集 Collect<br/>早晚双档 · 异步并发"] -->|"feed_candidates 水位线 + screen_wake"| S["筛选 Screen<br/>L1 规则闸门 → 模型提炼"] --> B["聚簇排序 Briefing<br/>五因子 · T0 至 T3"]
-        D -.->|"按需出击"| DI["定向深挖 DeepIntel<br/>基线感知增量搜证"]
+        SRC["知识源<br/>目录 · 配置包 · AI 寻源"] --> C["采集<br/>早晚双档 · 异步并发"]
+        C -->|"候选水位线 + 即时唤醒"| S["筛选<br/>L1 规则闸门 → 模型提炼 → 核验"]
+        S --> B["聚簇排序<br/>五因子打分 · T0 至 T3 · MMR 多样性"]
+        DI["定向深挖<br/>对照基线只留真增量"] -.->|"暂存 → 精读入库"| R
         Q -.->|"一键升级外搜"| DI
-        DI -->|"暂存资料 → 精读入库"| R
     end
-    P --> C
-    D --> S
-    Q --> B
-    B --> T["今日 / 发现"]
-    T --> R["精读伴读<br/>原文对照 · 段落与页码定位 · 证据核验"]
-    R --> K["收入智库<br/>不可变修订 · 双轴信任状态"]
-    LOCAL --> K
-    K --> V["知识页修订<br/>证据门禁"]
-    V -->|"0-Token 刷新命中"| Q
-
+    subgraph VAULT["Vault · 读透并沉淀"]
+        B --> T["今日 / 发现"]
+        T --> R["精读伴读<br/>原文对照 · 页码定位"]
+        R --> K["收入智库<br/>不可变修订 · 双轴信任"]
+        LOCAL --> K
+        K --> V["知识页修订<br/>七维核验门禁"]
+    end
     subgraph STU["Studio · 让知识创造价值"]
-        V --> W["有据问答 · 8 原语 MCP · 创作工坊"]
-        W --> O["定稿 · 审计 · 发布"]
+        V --> W["有据问答 · 创作工坊 · 8 原语 MCP"]
+        W --> O["审计 · 定稿 · 发布"]
     end
     V -->|"知识发布事件"| I["活文档影响提醒"]
     O -.->|"定稿引用关系"| I
@@ -61,112 +88,109 @@ flowchart TB
     R --> L
     W --> L
     L --> TM["认知画像<br/>30 天全量重放 · 版本化"]
-    L --> Z["每日睡梦巩固<br/>跨文章软规则 · 夜间补搜 · AI 寻源"]
+    L --> Z["每日睡梦<br/>巩固 → 调优 → AI 寻源"]
     Z --> TM
-    Z --> TU["睡梦调优引擎<br/>排除词增量 · Query 重写 · 低价值源屏蔽"]
-    TU -->|"用户显式勾选并确认"| S
-    TU -->|"用户显式勾选并确认"| C
-    TM -->|"深度 · 偏好 · 软规则"| S
+    TM -->|"偏好 · 深度 · 软规则"| S
     TM -->|"排序与探索配额"| B
-    Z -->|"补搜 · 寻源缺口"| C
-    T --> PU["分级送达 · 飞书 / 微信"]
+    T --> PU["分级送达 · 手机 / IM"]
     I --> PU
-    Q -->|"问题回响"| PU
+    V -->|"命中待解问题"| PU
 ```
 
-前半环由 **Engine** 支柱兑现「让知识主动到来」：输入 → 采集 → 异步接力筛选 → 聚簇排序 → 送达 → 阅读，并辅以「专题深挖 + 问题追踪」的主动搜证闭环。后半环由 **Studio** 支柱兑现「让知识创造价值」：统一证据契约检索 → 问答/写作/MCP → 产出 → 活文档守卫。
+顶部导航「今日 → 发现 → 智库 → 工坊」就是这条闭环的顺序；右上角的收件箱、搜索、设置是横跨各页的工具。
 
-连接两半的是**使用账本**，它是系统里唯一的反馈总线。顶部导航「今日 → 发现 → 智库 → 工坊」即对应这条闭环的顺序。
+### 1.4 功能全景
 
-### 1.3 推演公式与核心设计公理
+| 组 | 功能 | 入口 | 一句话 |
+| --- | --- | --- | --- |
+| 开始使用 | 引导与零配置冷启动 | 首次启动向导 | 填 1 个模型 Key、选领域，几分钟内看到第一批情报 |
+| | 模型池与预算 | 设置 · 模型与费用 | 多模型主备/池化路由、每日费用护栏、用量统计 |
+| | 分层配置中心 | 设置 · 数据与关于 | 界面设置与底层运行参数分离，`runtime.toml` 热生效 |
+| 让知识主动到来 | 知识源体系 | 设置 · 知识源与更新 | 内置目录 + 配置包 + 7 类适配器 + 探针试采 + AI 寻源 |
+| | 采集引擎 | 后台 | 早晚双档定时、首采、补摘、去重、退避 |
+| | 两级筛选漏斗 | 后台 | 0 Token 规则闸门 → 模型提炼 → 逐字段核验 |
+| | 今日页与每日简报 | 今日 | 信号卡、头条、综述、研判切入点、昨夜学习 |
+| | 发现页 | 发现 | 原始采集视图与问题追踪视图；手动采集、萃取、停止 |
+| | 评价与使用账本 | 各页 | 五态评价 + 使用事件权重，训练画像 |
+| | 认知画像与每日睡梦 | 顶栏画像抽屉 | 白盒可编辑画像；夜间巩固、调优、寻源（4.2.7） |
+| 主动去找知识 | 问题追踪 | 发现 · 问题追踪 | 0 Token 持续巡检待解问题，命中即「问题回响」 |
+| | 定向深挖 | 智库 · 专题研究；发现；工坊 | 对照已知基线去外网狙击一手增量 |
+| | 专题研究工作台 | 智库 · 专题研究 | 专栏 AI 提炼立项、库内外证据合流研判、简报导出 |
+| 读透并沉淀 | 阅读器与精读伴读 | 任意文档 | 内嵌浏览器取原文、PDF 定位、流式伴读、追问 |
+| | 智库 | 智库 | 知识专栏、专题研究、最近变化、收藏与笔记；顶部「导入资料」直达导入与解析 |
+| | 知识页发布与信任 | 阅读器 · 收入智库 | 证据门禁、七维核验、不可变修订、双轴信任 |
+| | 有据问答与检索 | 全局搜索（`Ctrl/Cmd+K`） | 「仅本地智库 0 Token」或「AI 智能融合」两种模式，答案带可点击引用；五槽位检索微内核 |
+| | 收件箱 | 右上角 | 聚合所有「等你拿主意」的事项 |
+| 让知识创造价值 | 创作工坊 | 工坊 | 选题库、撰稿、审计、定稿、发布、演讲 PPT、活文档守卫 |
+| 送到手边与开放 | 分级送达 | 设置 · 推送与手机 | T0–T3 四档、R1–R5 规则、四类通道、免打扰 |
+| | 手机连接与 IM 通道 | 设置 · 推送与手机 | 飞书/企微/钉钉/微信：早报、投喂、精读、对话、远程运维 |
+| | MCP 与 Skills | 设置 · 高级 | 8 个只读原语接入 IDE；声明式提示词技能热加载 |
+| 运维 | 数据与运维 | 设置 · 数据与关于 | 对象存储、备份恢复、清理中心、结构化日志、更新检查 |
 
-**智库推演价值 = 持续核验的外部一手证据 × 用户本地一手资料与私有约束上下文**
+### 1.5 设计原则
 
-| 公理 | 含义 | 在代码里的落点 |
+| 原则 | 含义 | 落点 |
 | --- | --- | --- |
-| 领域无关 | 内核不绑定任何学科，领域只是配置 | 内置知识源目录为数据层 TOML（`packs/catalog.d`）；人物画像的 `domains` 与发现方向由用户给定 |
-| 分层配置化 | 界面设置与底层运行参数严格分离，一类键只归一层 | 界面设置存 SQLite `workspace_settings`；59 个底层数值与上限统一收口至 `config/defaults.toml` + `<数据目录>/runtime.toml` 热生效 |
-| 零配置开箱即用 | 填 1 个模型 Key、选领域即可在几分钟内首采并出结果 | 引导激活后自动首采（每源 5 条）→ `screen_wake` 即时筛选；每日费用上限默认 `¥1`；睡梦用模型与 AI 寻源默认开启 |
-| 主动获取与精准狙击 | 订阅增量、夜间补搜、问题追踪盯防、基线感知定向深挖 | 10 个常驻调度器；`questions.py` 0-Token 巡检；`deep_intel.py` 对照专题基线只留真增量 |
-| 少而精 | 以相对已有知识的有效增量为目标，控制重复、低质和注意力成本 | 两级筛选漏斗 → 跨源聚簇 → 每日 6 条头条加探索位 → T0 每日上限；睡梦调优将高频垃圾前移到 L1 |
-| 持续建设与可撤销 | 新证据更新既有知识，策略随反馈演进，重大修改可回滚 | 认知画像按版本保存；睡梦调优单事务原子提交与一键差量撤销；资料全文升级走不可变新 `item_revisions` |
-| 开放消费 | 数据属于用户，不强制用 Mica 界面 | 只读 MCP 8 个原语（强制 `public_source` 过滤）、Markdown 导出、配置包、外部知识库只读接入 |
-| 单机奥卡姆剃刀 | 无 GPU、少依赖、无模型可降级 | SQLite WAL + CAS 对象库 + 独立两级 FTS5 索引；规则闸门、词法检索与调优本地底座 0 Token |
-| 独立内核与单向依赖 | 自有知识库是唯一发布权威，后端五层严格单向依赖 | `KnowledgeStore.publish` 为知识页唯一入口；`WorkspaceStore` 为 `items` 单写者；8 条 AST 架构守卫自动拦截越权依赖 |
-| 以使用定义价值 | 价值由被阅读、引用、用于决策与产出的程度衡量 | 使用账本动作权重；每周被使用的有效知识（`weekly_uvk`）；聊天仅按实际引用编号计使用事件 |
+| 领域无关 | 内核不绑定任何学科，领域只是数据 | 知识源目录是 TOML 数据；提示词按领域注入策略；`term_synonyms`、`evidence_rubric` 均为配置 |
+| AI 提出、程序执行 | 模型只做需要理解和比较的部分；闸门、预算、租约、校验、回放、排序、落库全是确定性代码 | 全部模型调用走结构化输出 + `validate_reply` 校验；失败降级到本地规则而不阻断 |
+| 少而精 | 以「相对已有知识的有效增量」为目标 | L1 规则 → L2 模型 → L3 代码门槛 → 聚簇 → MMR → 每日 6 条头条；深挖对照基线只留四类增量 |
+| 没有原文位置的 AI 总结只是新垃圾 | 结论必须能回溯到原文 | 伴读报告 `[pN]` + 逐字引文协议；筛选简报数字/引文核验；知识页证据行号锚定 |
+| 隐私边界内建 | 数据属于用户 | 双可见性 `public_source` / `local_only`；MCP 强制过滤；出站剥离私有字段 |
+| 不可变 + 可撤销 | 历史不被覆盖，修改产生新版本 | 四类修订表追加写；评价墓碑、画像回滚、调优差量撤销 |
+| 单机奥卡姆剃刀 | 无 GPU、少依赖、无模型可降级 | SQLite WAL + CAS；规则闸门与本地重算 0 Token |
+| 以使用定义价值 | 价值由被阅读、引用、用于决策与产出的程度衡量 | 使用账本权重；北极星指标「每周被使用的有效知识」 |
+| 架构不腐化 | 五层单向依赖 | 10 条 AST 架构守卫随每次回归强制执行 |
 
-### 1.4 三条产品信条与 AI 分工原则
+---
 
-| 信条 | 反对的做法 | 实现 |
-| --- | --- | --- |
-| 已知 ≠ 不感兴趣 | 黑盒推荐把「跳过入门科普」当成「不感兴趣」，把硬核领域一并降权 | 「已知」仅记录熟悉度惩罚；「太浅」抬高深度水位 `+0.5`；「没兴趣」取消自动概念硬抑制，改为 `_keyword_feedback` 温和降权与显式调优确认 |
-| 没有原文位置的 AI 总结只是新垃圾 | 收藏即吃灰，AI 结论无法核证，概览回退冒充精准证据 | 流式 Markdown 伴读落库前经 `_verify_markdown_evidence` 严校 `[pN]`、引文与数值并防降级覆写；所有检索消费者共用 `retrieval_evidence.py` 契约，区分 `evidence_hit` 与 `overview_fallback` |
-| 私有文档不该为云端模型打工 | 把本机资料喂给公网模型换取便利 | `local_only` 材料仅可路由至私有边界模型，否则 403「P01 隐私拦截」；睡梦调优与定向深挖出站报文剥离本地 `reason` 与私有正文 |
+## 2. 软件架构
 
-**AI 提出策略，确定性程序执行。** 模型只做需要理解、比较和推理的部分；规则闸门、预算扣减与预留、租约、证据校验、0 误杀回放、检索词编解码、双轴信任状态与排序送达全部由确定性代码执行。
+### 2.1 总体形态
 
-### 1.5 自治分级
+Mica 是一个**单机、单进程**应用：
 
-| 级别 | 行为 | 现状 |
-| --- | --- | --- |
-| 默认自动 | 规则筛选、采集后异步接力筛选、聚簇排序、简报生成、问题追踪刷新、封面补抓、关联图队列维护、送达队列处理 | 10 个后台调度器（每 60 秒一拍，`AI筛选与提炼` 另挂专属 `screen_wake` 即时唤醒） |
-| 一次授权后自动 | 早晚双档定时采集（默认 `06:30`/`18:30`）；每日睡梦（默认 `00:30`，含睡梦巩固、睡梦调优与 AI 寻源推荐，默认用模型）；手机推送 | 均有开关、时间与每日费用/次数护栏；无模型时自动静默降级为本地规则 |
-| 逐项授权 | 问题追踪的公开检索词须确认后才参与外搜；睡梦调优所有排除词/改词/屏蔽建议默认不勾选，由用户按区显式勾选应用 | 未授权项留在本机 |
-| 准入门槛 | AI 撰稿首次定稿须审计通过；推送到公众号须显式确认公开；手机远程运维的高危动作须 60 秒内输入 4 位验证码 | 代码硬拦截 |
-| 可撤回 | 评价可撤销（tombstone 防复活），画像可回滚到任意历史版本，睡梦调优支持一键差量撤销，知识页可撤回，问题追踪可重开 | 均产生新版本或差量回退，不破坏历史 |
+- 后端一个 Python 进程（Starlette + uvicorn），只监听回环地址，默认端口 `8961`；中间件校验 Host、Origin、代理头与客户端 IP，拒绝一切非本机访问。
+- 前端是 React 19 单页应用（hash 路由），构建为静态资源由同一个进程托管——没有单独的前端服务器。
+- 存储三件套全在用户数据目录（默认 `.data`，可用 `MICA_DATA_DIR` 指定）：主库 `runtime.sqlite`（WAL 模式，工作区唯一事实源）、对象库 `objects/sha256/…`（不可变原始文件与抽取结果，内容寻址）、派生检索库 `search_index.db`（可随时删除重建）。
+- 无 Docker、无外部数据库、无 GPU 依赖；没有模型时整套流程降级为「0 Token 规则模式」照常运转。
 
-## 2. 核心价值与度量
+| 层面 | 选型 |
+| --- | --- |
+| 后端 | Python ≥ 3.12、Starlette、uvicorn、httpx、websockets、BeautifulSoup、PyMuPDF、python-pptx、Pillow、lark-oapi、cryptography |
+| 前端 | React 19、TypeScript 5.7、Vite 6、Tailwind 4、KaTeX、mermaid、lucide-react |
+| 存储 | SQLite（WAL + FTS5）+ 内容寻址对象库 |
+| 交付 | Windows NSIS 安装包、Linux `.deb`（amd64 / arm64），后端经 Cython 编译 |
 
-### 2.1 四大核心能力
-
-- **零配置白盒认知画像、睡梦巩固与睡梦调优**：填 1 个模型 Key 即可跑通完整闭环；画像可读、可改、可回滚；夜间「睡梦巩固」跨文章归纳正向软规则、补搜线索并衔接 AI 寻源，「睡梦调优」聚焦去噪与源头提纯，由用户在双 Tab 抽屉中显式勾选、分区独立应用并支持一键差量撤销。
-- **砍掉噪音，冲突、专题深挖与问题追踪闭环**：报道同一变化的多篇材料聚成信号卡；智库答不出或写稿缺证据的问题挂成「问题追踪」0-Token 持续巡检，久攻不下可一键转「定向深挖」对照专题基线去外网狙击一手增量，暂存精读发布后反向点亮问题并推送「问题回响」。
-- **双模伴读、结构定位与双轴信任模型**：内置流式伴读与外部 Chrome Gemini 伴读双轨并存；PDF 抽取保留页码、半开字符区间与结构对象（独立存 CAS）；来源属性（`origin`）与核验状态（`verification_state` / `trust_tier`）显式解耦，未核验导入不再冒充人工核验。
-- **让知识变成产出**：从高分信号、知识页或本机资料起草，经审计、定稿、多平台发布，定稿由活文档守卫盯防前提变化；8 原语只读 MCP 与声明式 `skills/` 注册表让写作、伴读与 IDE Agent 共用同一套可热调试的知识与提示词体系。
-
-### 2.2 三类长期资产与价值度量
-
-| 资产 | 内容 | 落在哪里 |
-| --- | --- | --- |
-| 个人知识资产 | 原始资料、结构化抽取对象、精读报告、知识页修订、证据、笔记、问题追踪 | `items`、`item_revisions`、`reading_reports`、`knowledge_pages`、`knowledge_revisions`、`knowledge_claims`、`user_notes`、`knowledge_questions` |
-| 知识获取能力资产 | 人物画像、发现方向、专题深挖与补充关键字、知识源网络、认知画像、调优批次、信源健康 | `profile_configs`、`domain_branches`、`feed_sources`、`taste_models`、`sleep_review_queries`、`sleep_tuning_batches`、`deep_intel_findings` |
-| 知识产出与作品资产 | 文稿修订、审计记录、不可变定稿、渠道变体、配图、论点与证据引用关系、使用谱系 | `outputs`、`output_revisions`、`studio_audits`、`studio_releases`、`channel_variants`、`figure_groups`、`output_claim_refs`、`usage_events` |
-
-北极星指标维持**每周被使用的有效知识（`weekly_uvk`）**（`backend/mica/knowledge/usage.py`）：近 7 天发布且处于稳定期的有效知识修订中，30 天内累计使用权重不低于 `0.5` 的条数（定稿引用/人工核证 `1.0`、收藏/深挖采纳/高价值评价 `0.8–0.9`、问答实际引用/MCP 取用/有用评价 `0.5–0.6`、打开/追问 `0.2–0.4`、已知 `0`、负评/撤回 `-0.3 至 -0.8`）。聊天仅按答案中实际引用的编号记录使用事件，防止检索曝光虚高统计。
-
-## 3. 总体架构（v5.0 “三壳一核”五层单向依赖）
-
-### 3.1 五层架构全景
+### 2.2 五层单向依赖（「三壳一核」）
 
 ```mermaid
 flowchart TB
-    subgraph L4["L4 驱动入口层"]
-        API["api/ (17 业务路由模块，含 search.py · skills.py · sleep_tuning.py)"]
-        IM["channels/ (飞书 · 微信 · 钉钉 · 企微 + commands.py 注册表)"]
-        MCP["mcp_server.py (8 标准只读工具)"]
-        SCH["10 个后台调度器 (含专属 screen_wake)"]
+    subgraph L4["L4 驱动入口层 · 三壳"]
+        API["api/ · 17 个业务路由模块"]
+        IM["channels/ · 飞书 · 企微 · 钉钉 · 微信"]
+        MCP["mcp_server.py · 8 个只读工具"]
+        SCH["main.py · 10 个后台调度器"]
     end
     subgraph L3["L3 领域业务层 · knowledge/"]
-        ENG["discovery · sources · deep_intel · briefing · questions"]
-        LRN["usage · taste + taste_scoring · sleep_review · sleep_tuning + query_codec · profile"]
-        LIB["reading_sources · reading_reports · releases · retrieval_evidence · chat · relations"]
-        STU["studio + studio_service · delivery · inbox · workspace_service · settings (+ops/prompts/tavily)"]
+        ENG["发现引擎<br/>discovery · sources · intelligence · briefing · deep_intel · questions · topic_*"]
+        LRN["学习与画像<br/>taste · taste_scoring · sleep_review · sleep_tuning · usage · profile"]
+        LIB["知识库<br/>releases · relations · reading_* · reader · chat · connectors · inbox"]
+        STU["创作<br/>studio · studio_service · ppt_native · delivery · settings"]
     end
     subgraph L2["L2 轻扩展层"]
-        SRCH["search/ (5 槽位插件化检索微内核 · search_index.db)"]
-        SKL["skills/ (3 域声明式模板注册表 · reader/studio/ppt)"]
-        PCK["packs/ (配置化知识源目录 catalog.d)"]
-        CFG["config/ (defaults.toml + runtime.toml 分层配置中心)"]
+        SRCH["search/ · 5 槽位检索微内核"]
+        SKL["skills/ · 声明式技能注册表"]
+        PCK["packs/ · 知识源目录与配置包"]
+        CFG["config/ · 分层配置中心"]
     end
     subgraph L1["L1 基础设施层"]
-        WSP["WorkspaceStore (items 单写者 · SQLite WAL + CAS)"]
-        ING["ingest/ (http_client 安全网关 · html_clean · doc_extract)"]
-        LLM["llm/ (providers 热加载 · runtime 分片与路由)"]
+        WSP["WorkspaceStore<br/>items 单写者 · SQLite + CAS"]
+        ING["ingest/ · HTTP 安全网关 · 文档抽取"]
+        LLM["llm/ · 厂商热加载 · 分片装包 · JSON 解析"]
     end
-    subgraph L0["L0 零依赖内核层 · core/"]
-        CORE["primitives · schema (共享表唯一 DDL) · events (EventBus) · ext (HotDirectoryLoader · PluginRegistry)"]
+    subgraph L0["L0 零依赖内核 · core/"]
+        CORE["primitives · schema · events · ext"]
     end
-
     L4 --> L3
     L3 --> L2
     L3 --> L1
@@ -176,153 +200,1144 @@ flowchart TB
     L3 --> L0
 ```
 
-### 3.2 目录与职责分布（`f3b1c74` 实测）
+「三壳」是 L4 的三个入口——网页 API、IM 通道、MCP——它们共用同一个「一核」（L3 领域层与下面的底座），所以在手机上问的问题、在 IDE 里查的知识、在网页上做的评价，看到的是同一份数据、同一套规则。
 
-| 层级 | 目录 / 文件 | 职责 | 规模 |
+| 层 | 目录 | 职责 | 规模 |
 | --- | --- | --- | --- |
-| L0 | `backend/mica/core/` | 共享错误原语、共享表唯一 DDL（`schema.py` + `search_changelog` v4 触发器）、线程安全 `EventBus`、`HotDirectoryLoader` 与 `PluginRegistry` | 5 文件 |
-| L1 | `backend/mica/ingest/` · `llm/` · `knowledge/workspace.py` | 唯一外部 HTTP 安全网关（SSRF 防护）、HTML 清洗、结构化 PDF/DOCX 抽取；自定义厂商 TOML/JSON 热加载与 LLM 分片路由；`WorkspaceStore`（`items` 单写者） | 8 文件 |
-| L2 | `backend/mica/search/` · `skills/` · `packs/` · `config/` | 5 槽位检索微内核（`search_index.db`）；3 域 14 文件声明式 Skills 注册表；8 大类知识源目录；59 键 `defaults.toml` + `runtime.toml` 热配置中心 | 40+ 文件 |
-| L3 | `backend/mica/knowledge/` | 发现、画像与纯函数打分（`taste_scoring.py`）、睡梦巩固与调优、定向深挖、问题追踪、伴读与统一证据契约、知识发布、问答、工坊编排（`studio_service.py`）、引导（`workspace_service.py`）与配置拆分 | 67 文件 |
-| L4 | `backend/mica/api/` · `channels/` · `mcp_server.py` · `main.py` | 17 个核心 API 路由模块（`api/skills.py` 严格只读）、IM 通道子系统（28 文件，含 `commands.py` 声明式指令注册表）、8 原语 MCP、应用装配与 10 调度器 | 47 文件 |
-| 前端 | `frontend/src/workspace/` · `channels/` | React 19 + TypeScript 5.7 + Vite 6 单页应用，5 组 + 折叠高级设置页、专题深挖与问题追踪同页闭环、双 Tab 认知画像与睡梦调优面板 | 100 文件，约 5.6 万行 |
-| 运维工具 | `backup.py` · `gc.py` · `migrate_legacy.py` | v1/v2/v3 流式分卷备份与恢复（带 `.backup-holds` GC 删除屏障）、可达性 GC、旧版迁移 | 3 文件 |
+| L0 | `core/` | 共享错误与时钟原语、共享表唯一 DDL 与检索同步触发器、线程安全事件总线、热目录加载器与插件注册表 | 5 文件 |
+| L1 | `ingest/` · `llm/` · `knowledge/workspace.py` | 唯一外部 HTTP 安全网关（SSRF 防护）、HTML 清洗、PDF/DOCX 结构化抽取；自定义厂商热加载、Token 估算与双预算装箱、JSON 容错解析；`WorkspaceStore`（资料与修订的唯一写者） | 8 文件 + 1 |
+| L2 | `search/` · `skills/` · `packs/` · `config/` | 5 槽位检索微内核；3 域 22 个内置技能的注册表；三层知识源目录与配置包编解码；`defaults.toml` + `runtime.toml` | 27 文件 |
+| L3 | `knowledge/` | 发现、筛选、聚簇、画像与睡梦、深挖与问题追踪、伴读与证据、知识发布、问答、工坊编排、送达、设置 | 72 文件，约 5.2 万行 |
+| L4 | `api/` · `channels/` · `mcp_server.py` · `main.py` | 17 个路由模块（只做参数校验与分发，禁止写库 SQL）；4 个 IM 插件与统一指令注册表；MCP 服务；应用装配与调度 | 47 文件 |
+| 之外 | `backup.py` · `gc.py` · `migrate_legacy.py` | 分卷备份与恢复、可达性垃圾回收、旧版迁移 | 3 文件 |
 
-### 3.3 8 条 AST 架构守卫（`tests/test_architecture_guards.py`）
+### 2.3 各层关键模块
 
-后端五层单向依赖由自动化 AST 守卫在每次回归中强制校验：
+**L1 基础设施**
+
+- `ingest/http_client.py`：全库唯一 HTTP 出口（守卫强制）。`trust_env=False`、不自动跟随重定向；目标地址必须是全球单播地址，拦截组播、保留段、链路本地与透明代理 Fake-IP 网段。
+- `ingest/doc_extract.py`：PDF 用 PyMuPDF 逐页取块，带页码、半开字符区间与 bbox，页间 `\f` 分隔，识别扫描件（每页 <12 字节）与表格；DOCX 防 XXE 与解压炸弹。
+- `llm/runtime.py`：保守 Token 估算（非 ASCII ×1.25 + ASCII ×0.3）、`greedy_dual_budget` 输入/输出双预算装箱、`parse_json_block` 多级容错（代码围栏 → 花括号截取 → 修复尾逗号与非法转义）。
+- `knowledge/workspace.py`（`WorkspaceStore`，约 2900 行）：资料 `items` 与不可变修订 `item_revisions`、专题绑定、可见性、对象读写、全文升级；`items` 表只允许它写（守卫 3）。
+
+**L2 轻扩展层**（详见 4.4.4、4.6.3、4.2.1）
+
+- `search/`：`port.py` 定义 5 个 Protocol（processor / lexical / vector / ranker / relation），`manager.py` 负责插件发现、配置持久化、健康预检与失败回滚，`pipeline.py` 是查询编排与增量同步。
+- `skills/`：`spec.py` 定义 SKILL.md 规范，`loader.py` 三层热加载（extra > user > builtin），`registry.py` 只读注册表。
+- `packs/`：`catalog.py` 三层目录合并与 0 Token 匹配，`codec.py` 配置包导入导出（toml / json / opml）与脱敏校验，`store.py` 原子安装。
+- `config/runtime_config.py`：67 键的 SCHEMA（类型、上下界、枚举），`mtime_ns` 缓存热生效，越界回退默认并记告警。
+
+**L3 领域层**按业务线分 6 组，每组的核心模块：
+
+| 业务线 | 模块 | 一句话职责 |
+| --- | --- | --- |
+| 发现引擎 | `sources.py` | 7 类适配器采集、来源状态机、租约与退避、试采、补搜 |
+| | `discovery.py` | 采集/筛选/睡梦三个调度入口，作业租约、断点续跑、本地重评 |
+| | `intelligence.py` · `screening_rules.py` · `domain_policy.py` | L1 八条规则、L2 模型简报与核验、领域策略单一事实源 |
+| | `briefing.py` | 跨源聚簇、五因子打分、分层、MMR、综述合成、一键入库 |
+| | `deep_intel.py` · `questions.py` · `topic_research.py` · `topic_column.py` | 定向深挖、问题追踪、专题研究 |
+| 学习与画像 | `taste.py` · `taste_scoring.py` · `sleep_review.py` · `sleep_tuning.py` | 认知画像与打分、睡梦巩固、睡梦调优 |
+| | `usage.py` · `profile.py` | 使用账本与文章身份、人物画像与发现方向 |
+| 知识库 | `releases.py` · `gate.py` | 知识页发布、修订、断言、七维核验门禁 |
+| | `reading_sources.py` · `reading_reports.py` · `reader.py` · `web_capture.py` | 原文取回、精读报告与证据协议、阅读器对话、自持浏览器 |
+| | `relations.py` · `chat.py` · `connectors.py` · `inbox.py` | 统一智库视图与专题簇、有据问答、外部知识库、收件箱 |
+| 创作 | `studio.py` · `studio_service.py` | 文稿/审计/定稿/变体/影响提醒；起草、改稿、PPT 编排 |
+| | `ppt_native.py` · `ppt_template.py` · `notebooklm_cli.py` | 原生 PPT 渲染与母版、NotebookLM CLI |
+| 送达与设置 | `delivery.py` | T0–T3 分级、R1–R5 规则、四类通道、一次性反馈短链 |
+| | `settings.py` 及其 Mixin | 模型池与 6 应用路由、预算、联网搜索、自治、领域策略 |
+
+### 2.4 运行时装配
+
+`main.py` 的 `lifespan` 按依赖顺序构造约 35 个服务对象并挂到 `app.state`，全部通过**构造函数注入**依赖，跨模块调用只依赖 `Protocol` 声明的接口（如 `DiscoveryModels`、`FeedbackReader`、`CollectionSearch`），因此每个服务都能脱离应用单独测试。
+
+装配顺序（后者可依赖前者）：
+
+1. 存储：`WorkspaceStore` → `MaterialBriefStore` → `ProfileStore` → `VerificationGate` → `UsageStore` → `SettingsStore` → `KnowledgeStore`
+2. 发现链：`SourceStore` → `ReadingSources` / `ReadingReports` → `QuestionStore` → `TasteModelService` → `SleepReview` → `SleepTuningService` → `DiscoveryService` → `DomainBranchStore`
+3. 输出链：`DeliveryStore` → `StudioStore` → `InboxService` → `BriefingService` → `DeepIntelService` → `TopicResearchService` → `DocumentReaderService`
+4. 检索与消费：检索运行时 → `SkillRegistry` → `ResearchChatService` → `ConnectorStore` → `PackStore` → `StorageService` → `MicaMCPService` → `ChannelHub`
+
+随后注册事件订阅、启动调度器；关闭时依次停止浏览器内核、通道与全部调度器。启动横幅把版本、数据库路径、模型池与 6 应用路由状态写入运行日志。
+
+### 2.5 事件驱动：跨支柱联动
+
+跨模块联动全部收口到进程内 `EventBus`（同步、线程安全、单订阅者异常隔离）。各 Store 只保留一个 `add_*_hook`，由 `main.py` 把钩子转成事件：
+
+| 事件 | 触发时机 | 订阅者（做什么） |
+| --- | --- | --- |
+| `discovery.screened` | 一轮筛选结束 | `briefing.build_due`（有新简报则顺带合成综述） |
+| `sleep.applied` | 睡梦调优被用户应用或撤销 | `briefing.build_due`（重建简报） |
+| `knowledge.published` | 知识页发布 | `studio.detect_impact_from_delta`（活文档守卫）；`delivery.on_knowledge_published`（评估 T0/T1 送达）；`questions.refresh_due`（问题巡检） |
+| `item.withdrawn` | 资料被撤回 | `studio.detect_impact_from_withdrawal`（全部按高危提醒） |
+| `question.satisfied` | 问题命中新证据 | `delivery.on_question_satisfied`（T0「问题回响」） |
+| `studio.impact_detected` | 影响提醒产生 | `delivery.on_impact_detected`（高危即 T0 点破提醒） |
+
+### 2.6 后台调度：10 个调度器
+
+所有调度器共用 `_scheduler_loop`：默认每 60 秒一拍（`workers.scheduler_interval_seconds`，可在 `runtime.toml` 调整），每拍在确认「人物画像已激活」后执行；异常只记日志并在一个间隔后重试，不会拖垮其他调度器。
+
+| 调度器 | 每拍做什么 | 节流与保护 |
+| --- | --- | --- |
+| 主动采集 | 先处理已授权的首采队列，再在每日档位窗口（默认 `06:30` / `18:30`）内采集到期来源 | 每拍最多 12 个来源、全局 4 个并发租约；单源租约 60 秒 |
+| AI 筛选与提炼 | 按候选水位线启动一轮筛选 | 专属 `screen_wake` 事件即时唤醒（先 `clear()` 再 `tick()`，不丢唤醒）；作业租约 + 心跳续租 |
+| 每日睡梦 | 档位内（默认 `00:30`）跑巩固 → 调优 → AI 寻源 | 三步各自异常隔离；巩固/调优各有 20 分钟租约与幂等键 |
+| 跨源聚簇与简报 | 重建当日简报 | 筛选/睡梦事件也会强制触发 |
+| 网页封面 | 为缺图候选补抓封面 | 非阻塞，网络抓取 6 小时冷却 |
+| 整理本机资料 | 处理待解析的导入资料 | 每批 256 条 |
+| 检索索引维护 | 消费关联队列，增量同步检索库 | 每批 32 个作品 |
+| 刷新问题追踪 | 对 `checked_seq` 落后的问题做 0-Token 巡检 | 每批 6 个（上限 20） |
+| 处理送达队列 | 发送到期的 T0–T3 送达项 | 后台每批 5 条、手动每批 10 条 |
+| 手机主动推送 | 评估早报 / T0 即时 / 待审提醒 / 周报 | `file_lock` 防并发，`im_delivery_log` 去重 |
+
+作业类长任务统一用「租约 + 心跳」防重复执行：`discovery_jobs`、`sleep_review_runs`、`sleep_tuning_runs`、`reading_reports` 都带 `lease_token` / `lease_until`，进程崩溃后租约过期即可重跑；需要分轮完成的筛选把续跑计划写进 `result_json.continuation`，下一拍接着做。
+
+### 2.7 可停止的 AI 操作
+
+所有与模型交互的操作都支持用户主动停止：前端为每个请求带 `X-Mica-Operation` 头，用户点停止即 `POST /api/v1/operations/{id}/cancel`；`OperationCancelled` 继承自 `BaseException`（状态码 499），能穿透业务代码里的 `except Exception`；模型调用在发送前、响应后与流式每一块都检查取消。同名任务用 `exclusive_task` 互斥（例如同一专题不能并行跑两次深挖，返回 409）；NotebookLM 子进程被取消时立即杀掉进程树。
+
+### 2.8 数据架构
+
+| 存储 | 内容 | 特性 |
+| --- | --- | --- |
+| `runtime.sqlite` | 120 张表：资料与修订、候选与筛选、信号簇与简报、画像与睡梦、知识页与断言、文稿与审计、送达与通道、使用账本、配置 | WAL + `synchronous=FULL`；工作区唯一事实源；`workspace_meta.workspace_epoch` 标记库代际 |
+| `objects/sha256/<2hex>/<62hex>` | 原始文件、抽取正文、PDF 结构 JSON、知识页正文、审计与定稿对象 | 内容寻址、不可变；垃圾回收按可达性 |
+| `search_index.db` | 24 张表：`indexed_docs`、`doc_fts` / `chunk_fts`（FTS5）、`chunks`、`doc_concepts`、`doc_relations`、`topic_cluster_cache`、预留的向量表 | 可随时重建；正文不落索引库，按 `(doc_key, text_hash)` 回读源库 |
+
+**检索索引同步是触发器驱动的**：`core/schema.py` 为 12 张源表安装 `search-doc-v4` 触发器，任何写入都记入 `search_changelog(seq, doc_key, op)` 并推进 `search_generation`；`IndexCoordinator.ensure_indexed()` 用 `(workspace_epoch, last_synced_seq)` 幂等消费，代际或签名变化则全量重建，每事务 300 篇，已消费日志保留最近 1000 条。
+
+**四类不可变修订**贯穿全库：资料修订 `item_revisions`、知识页修订 `knowledge_revisions`、文稿修订 `output_revisions`、不可变定稿 `studio_releases`。所有证据锚点都指向「修订号 + 内容哈希 + 行号」，所以全文升级、重新抽取、改评都不会让历史引用悄悄失效——失效会被检测出来并显式标记。
+
+### 2.9 配置架构
+
+界面能改的与底层运行参数严格分离、键集不重叠：
+
+- **界面设置**（SQLite `workspace_settings`）：模型池与 6 应用路由、每日费用上限、知识源、采集时间、睡梦开关、推送、创作台、领域关注词、自治模式。
+- **运行参数**（`config/defaults.toml` + `<数据目录>/runtime.toml`）：67 键，分 14 段（采集吞吐、筛选、作业重试、预算、睡梦、工作线程、简报、通道、阅读、写作、浏览器、对话召回等）。`runtime.toml` 只写要改的键，按 `mtime_ns` 热生效；语法错整段回退、越界单键回退并记告警；「设置 → 数据与关于」可只读查看覆写与告警。
+
+### 2.10 扩展机制
+
+| 扩展点 | 机制 | 默认实现 |
+| --- | --- | --- |
+| 检索插件 | 5 个槽位各一个 Protocol；`SearchPluginRegistry` 声明式注册；`<数据目录>/plugins/search/*.py` 与入口点 `mica.search_plugins` 热发现 | `default_text` 处理器、SQLite FTS5 词法索引、`null` 向量、`bm25_business` + `mmr_diversity` 排序、`sqlite_idf_graph` 关联图 |
+| 通道插件 | `ChannelPlugin` 契约（manifest / bind / start / stop / send_text + 8 类卡片渲染）与 17 个运行时回调；入口点 `mica.channels` | 飞书、企业微信、钉钉、个人微信 |
+| 模型厂商 | `<数据目录>/llm_providers/*.{toml,json}` 热加载，删除即反注册 | 内置 20 个厂商预设 |
+| 技能 | SKILL.md 声明式；三层覆盖：`MICA_EXTRA_SKILLS_DIR` > `<数据目录>/skills` > 内置 | reader 3、studio 8、ppt 11 |
+| 知识源目录 | 内置底座 + `catalog.d/packs/` 官方扩展包 + `<数据目录>/catalog.d/` 用户层，按 `mtime_ns` 重载 | 10 个分类文件 + 4 个官方包 |
+
+### 2.11 架构守卫与单一真相源
+
+后端五层单向依赖由 `backend/tests/test_architecture_guards.py` 的 10 条 AST 守卫在每次回归中强制校验：
 
 1. 非 `api/` 包禁止反向 `import mica.api`；
-2. `mica/api/` 禁止执行 `INSERT/UPDATE/DELETE` 写库 SQL；
-3. 除 `knowledge/workspace.py` 外禁止直写 `items` 表（`items` 单写者）；
-4. 全库非 `__init__` 模块顶层循环依赖 = 0（Tarjan SCC）；
-5. `channels/engine.py` 与 `channels/control.py` 禁止硬编码 `if intent/action ==` 分发链；
-6. L0–L3 模块禁止依赖 `starlette`；
-7. `mica/api/studio.py` 禁止直连 `invoke_pool_model` / `stream_pool_model` / `WeChatMPClient`；
-8. 除 `ingest/http_client.py` 外禁止构造裸 `httpx.Client` 或 `urlopen`。
+2. `mica/api/` 禁止执行 `INSERT/UPDATE/DELETE`（路由层不得绕过 Store 写库）；
+3. 除 `knowledge/workspace.py` 外禁止直写 `items` 表；
+4. `knowledge/workspace.py` 不得与任何模块形成双向循环导入；
+5. `channels/engine.py` 的消息分发禁止硬编码 `if intent ==` 分支链（必须走声明式注册表）；
+6. `channels/control.py` 的动作分发禁止硬编码 `if action ==` 分支链；
+7. L0–L3、`skills`、`llm`、`ingest`、`mcp_server` 禁止依赖 `starlette`；
+8. 全库非 `__init__` 模块顶层循环依赖 = 0（Tarjan 强连通分量）；
+9. `api/studio.py` 禁止直连模型调用或公众号客户端（必须经 `studio_service`）；
+10. 除 `ingest/http_client.py` 外禁止构造裸 `httpx.Client` 或 `urlopen`。
 
-### 3.4 全库单一真相源（SSOT）与技术栈
+**单一真相源**（同一件事只有一处定义）：共享表 DDL 在 `core/schema.py`；技能槽位白名单在 `skills/spec.py:VALID_SKILL_SLOTS`（同时驱动 MCP Schema 与备份白名单）；公开 URL 归一化在 `usage.py:canonical_signal_url()`；L1 规则在 `screening_rules.py:evaluate_l1_verdict()`；领域策略合并在 `domain_policy.py:policy_for()`；L2 代码门槛在 `evaluate_l2_verdict()`；LLM JSON 解析在 `llm/runtime.py:parse_json_block()`；外部 HTTP 在 `ingest/http_client.py:build_http_client()`；全部运行数值在 `config/runtime_config.py`。
 
-- **SSOT 收口**：共享表 DDL 收口至 `core/schema.py`；技能槽位白名单收口至 `skills/spec.py:VALID_SKILL_SLOTS`（动态驱动 MCP Schema 与 `backup.py` 白名单）；公开 URL 归一化收口至 `usage.py:canonical_signal_url()`；检索源库读连接收口至 `IndexCoordinator._open_source_db()`；LLM JSON 解析收口至 `llm/runtime.py:parse_json_block()`；外部 HTTP 请求收口至 `ingest/http_client.py:build_http_client()`；全部底层数值参数收口至 `config/runtime_config.py`。
-- **技术栈**：Python 3.12、Starlette、uvicorn、httpx、PyMuPDF、SQLite（WAL + FTS5）+ CAS；前端 React 19、TypeScript 5.7、Vite 6、KaTeX、lucide-react；Cython 编译后端交付 NSIS/zip/deb。
+### 2.12 关键设计决策与取舍
 
-## 4. 核心技术
+| 决策 | 为什么 | 代价与应对 |
+| --- | --- | --- |
+| SQLite + 对象库，不用服务型数据库 | 零部署、数据完全在用户手里、备份即拷文件 | 单写者：靠 WAL、短事务、按行租约与「单写者」守卫控制并发 |
+| 一切修订不可变，视图全部派生 | 历史引用不断裂；回滚 = 指向旧修订 | 存储只增不减：用可达性 GC 与清理中心控制体积 |
+| 模型输出一律结构化 + 确定性校验 | 模型会编造；只有能对上原文的才落库 | 校验失败要重试：隔离到单条、退避重试、最终降级为原文展示 |
+| 规则先行、模型在后 | 规则 0 Token、可解释、可回放 | 规则有误杀：L1 拦截可重开，0 误杀回放做门禁 |
+| 检索库独立成派生库 | 可随时重建、不影响事实源、便于换插件 | 需要同步：触发器 + 增量游标 + 代际校验 |
+| 纯词法检索为默认，向量预留 | 0 模型、0 GPU、启动即用 | 同义与跨语种召回弱：`vector` 槽位与 RRF 融合已预留，按需接入 |
+| 进程内同步事件总线 | 单机单进程，无需消息队列 | 订阅者异常必须隔离：`emit` 逐个捕获并记录 |
+| 分层配置 | 界面简洁，底层仍可调 | 两处配置可能不一致：键集不重叠 + 诊断面板 |
+| 隐私边界内建而非外挂 | 外发一旦发生无法撤回 | `local_only` 流程更繁琐：显式授权「仅此一次」放行 |
 
-### 4.1 分层配置中心与零配置流水线
+---
 
-界面设置与运行参数严格分层、键集不重叠：
+## 3. 核心工作流程
 
-- **SQLite `workspace_settings`（界面设置）**：模型池、每日费用上限（默认 **`¥1`**，未定价模型统一按 `¥0` 放行并受次数保护）、知识源、早晚双档采集时间（`collection.times`，默认 `06:30`/`18:30`）、睡梦开关与时间、推送、语言与显示、创作台、领域关注词、联网搜索、自治模式、**4 场景模型路由**（`screening`/`reading`/`writing`/`sleep`，已摘除 `collection` 槽位）。
-- **`config/defaults.toml` + `<数据目录>/runtime.toml`（运行参数，59 键）**：涵盖 `[schedule]`、`[collection]`、`[screening]`、`[jobs]`、`[budget]`（`daily_requests_cap = 500`，`budgets.read_limit(db, "model")` 纯读 TOML 不再被旧库遮蔽）、`[sleep]`、`[workers]`、`[briefing]`、`[channels]`、`[reading]`、`[writing]`、`[browser]`。按 `mtime_ns` 热生效，语法错或越界回退默认值并告警，可在「设置 → 数据与关于」只读查看诊断。
-- **采集→筛选两段异步接力**：对外合为一条「自动更新」流水线，对内保留独立协程。筛选端以 `feed_candidates` 满足待筛条件的 `MAX(seen_at)` 作唯一事实源水位线；定时档位内若仍有到期源且积压未满 `screening.round_limit`（80）则攒批防简报重复合成；手动采集（后台异步并发，支持停止取消）、首次试采（每源 5 条）及保存模型池后，通过前置 `clear()` 的专属 `screen_wake` 事件即时唤醒开筛。
+Mica 的运转可以概括为：**三条日间流程**（冷启动、知识到来、读透沉淀）、**一条创作流程**、**一条夜间流程**、**两条主动流程**（问题追踪与定向深挖、送达与手机）。下面每条流程一张图加分步说明。
 
-### 4.2 两级筛选漏斗、跨源聚簇与五因子排序
+### 3.1 从安装到第一批情报（冷启动）
 
-候选先过零 Token L1 规则闸门（已确认方向校准样本 → 版本发布噪音 → `domain_policy.py` 动态合并全局与领域增量排除词 → 通用商业噪音 → 宽泛综合源正向门禁），再由模型提炼 22 字段 JSON 并执行数字与引文核验。
+```mermaid
+flowchart LR
+    A["1 连接模型<br/>可跳过"] --> B["2 身份与主题"]
+    B --> C["3 精选信源"]
+    C --> D["4 确认启用"]
+    D --> E["5 连接手机<br/>可跳过"]
+    D -.-> F["首采<br/>每源 5 条 · 0 Token"]
+    F -.-> G["自动唤醒筛选"]
+    G -.-> H["今日页出现首批精选"]
+```
 
-`BriefingService.build_due` 在 72 小时窗口内构建信号簇，按五因子 + 睡梦校准与睡梦证据加分（`+0.35`，封顶 `9.9`）划分 T0–T3，MMR 贪心选 6 条头条加跨界探索位，并由 `reading_sources.backfill_web_covers` 非阻塞补抓高分辨率图文封面（缺图时前端以 `MetricCover.tsx` 兜底）。
+1. **连接模型（可跳过）**：在模型池里接入一个或多个模型，或直接跳过走「公开订阅 · 0 Token」模式。保存了可用模型的模型池会立即唤醒一次筛选。
+2. **身份与主题**：选一个内置角色范例，或直接勾选关注领域、自定义主题、填写角色与目标；有模型时可点「AI 提取关注主题与研究方向」生成草案。角色范例与 AI 建议都只是草案，方向的公开检索词默认**未授权**。
+3. **精选信源**：系统按领域从目录匹配候选（0 Token），每条可「探针预览」看真实样本，按需配置检索词或学术数据库凭据，也可发起 AI 寻源。超容量会提示。
+4. **确认启用**：核对主题、来源与首选更新时间（默认 `06:30`，自动配对出 `18:30`）。激活后：草稿成为生效画像 → 每个关注领域自动建一个同名默认专题 → 批准的来源排入首采队列（每源只收 5 条，不花模型）→ 来源取到有效条目后自动启用 → 每批有新条目落库就即时唤醒筛选。没有模型时首采照常运行，采到的原文在今日/发现页等待配置模型后再筛。
+5. **连接手机（可跳过）**：飞书、企业微信、钉钉扫码接入，个人微信按引导连接。
 
-### 4.3 认知画像、每日睡梦巩固与睡梦调优
+> 源码：`workspace_service.py:activate_and_configure_sources`、`sources.py:run_startups`、`discovery.py:set_screen_wake`、`frontend/src/workspace/Onboarding*.tsx`
 
-- **白盒认知画像（`taste.py` + `taste_scoring.py`）**：投影版本 `6`，五态互斥反馈统一触发 30 天公开账本全量重放（`revoked_at` 作 tombstone 防复活）；纯函数打分引擎已抽离至 `taste_scoring.py`。
-- **每日睡梦巩固（`sleep_review.py`）** 与 **睡梦调优（`sleep_tuning.py` + `query_codec.py`）**：默认 `00:30` 运行且默认开启用模型（无模型时一次降级不重试）。`discovery.sleep_due()` 顺序串联：睡梦巩固（正向软规则 + 补搜）→ 睡梦调优（外层 `try/except` 隔离，3 个最高 ROI 去噪动作：领域排除词增量、检索源保参改词、低价值源屏蔽，双 Tab 抽屉显式勾选分区应用与一键差量撤销）→ AI 寻源推荐（`recommend_due`，走 `app="sleep"` 模型路由）。专题展开见 `mica_taste_sleep_design.md`。
+### 3.2 知识到来：采集 → 筛选 → 聚簇 → 简报
 
-### 4.4 定向深挖与问题追踪闭环
+```mermaid
+flowchart TB
+    T["定时档位 06:30 / 18:30<br/>或手动「采集并萃取」"] --> C1["到期来源并发抓取<br/>每拍 ≤12 源 · 4 并发 · 单源 ≤15 条"]
+    C1 --> C2["缺摘要的条目排入补抓队列<br/>每轮 ≤15 条 · 最多 6 次"]
+    C2 --> W["候选写入 feed_candidates<br/>唤醒筛选 screen_wake"]
+    W --> S0["筛选作业：抢租约 · 续心跳"]
+    S0 --> S1["① 画像/策略变化先本地重评<br/>≤24 条 · 0 Token"]
+    S1 --> S2["② 标题去重<br/>近 14 天已精选 · Jaccard ≥ 0.78"]
+    S2 --> S3["③ L1 八条规则闸门<br/>0 Token"]
+    S3 -->|拦截| F["filtered · 记录原因与规则号"]
+    S3 -->|放行| S4["④ 分片送模型<br/>每片 ≤5 条 · 带画像与方向提示"]
+    S4 --> S5["⑤ 逐字段核验<br/>数字 · 引文 · 关系 · 语言"]
+    S5 -->|不过| R["退避重试 · 单条隔离"]
+    S5 --> S6["⑥ L2 代码门槛<br/>相关性 ≥3.0 · 深度 ≥2"]
+    S6 --> D["discovery_screenings<br/>事件 discovery.screened"]
+    F --> D
+    D --> B1["72 小时窗口内聚簇<br/>cluster_key + 标题相似"]
+    B1 --> B2["五因子打分 → T0–T3"]
+    B2 --> B3["MMR 选 6 条头条 + 探索槽"]
+    B3 --> B4["综述合成<br/>Top5 → 综述 + 2 个研判切入点"]
+    B4 --> O["今日页 / 发现页 / 送达评估"]
+```
 
-原「关注领域」「问题探针」统一收敛为「**专题深挖**」与「**问题追踪**」，并移除功能重叠的 `WatchTargetStore`（`/watch-targets`）：
+1. **采集**。调度器每拍先处理已授权的首采，再在档位窗口内推进到期来源（`collection.round_limit = 12`、`concurrency = 4`、单源每次最多 15 条）。单源租约 60 秒；失败按 `1h × 2^失败次数` 指数退避，上限 30 天；网络限制为单次 20 秒、总时限 55 秒、最多 3 次重定向、Feed ≤5 MiB、原件 ≤50 MiB。
+2. **接力**。每批有新条目落库即 `screen_wake.set()`；筛选调度器被唤醒后先 `clear()` 再执行，避免吞掉运行期间到达的唤醒。定时档位内如果还有到期源在采、且待筛不足一批（80 条），先攒批，避免简报被反复重排。
+3. **筛选作业**抢到租约后按六步走：本地重评 → 标题去重（版本号不同不算重复）→ L1 规则 → 补抓缺摘要 → 分片送模型 → 核验与 L2 门槛。分片大小由输出预算决定（默认每片 5 条，`(8192 − 64) / 1500`），模型池配置了 `workers` 时按波次并行。任何一步可被用户「停止」，停止后未完成的候选保留，可「继续萃取」。
+4. **聚簇**。`BriefingService.build_due` 取 72 小时内已筛选候选（上限 200 条），按模型给出的 `cluster_key` 与标题相似度聚成信号簇，跨源互相印证的簇获得质量加分。
+5. **打分与分层**。五因子打分（详见专题文档第 8 节）后分层：≥8.6 且命中问题探针或与智库已有结论冲突为 T0；≥6.4 为 T1；≥4.8 为 T2；其余 T3。头条从评分 ≥5.6 且方向无需复核的候选（最多 48 条）里按 MMR 贪心选 6 条——与已选条目标题越像、同域同源越多，惩罚越重；其余原 T0/T1 降为 T2，供发现页「候补与探索」承接。再按画像的探索槽配额（默认 10%，1–3 条）补高含金量的跨域线索。
+6. **合成**。有模型时把头条前 5 条交给 `screening` 路由的模型，生成 ≤800 字的「今日态势综述」和至多 2 个「跨信号研判切入点」；头条集合没变时复用上次的综述，不重复计费。
 
-- **定向深挖（`deep_intel.py`）**：
-  - **基线感知真增量**：`_load_known_baseline()` 读取分支 `baseline_page_id` 及最多 4 条 `is_key=1` 的 `knowledge_claims`（无基线页时取同域相关性最高页面摘要，上限 800 字、0 额外模型调用），对照基线仅保留 `counter_evidence`/`data_update`/`gap_fill`/`new_evidence`。
-  - **领域学术引擎路由与无通道引导**：`_resolve_academic_engines()` 仅在命中生物医学/理工特征词时启用 PubMed/arXiv，非理工非医学分支不再盲绑 arXiv；无联网搜索且无学术引擎时显式返回 `status="no_channel"` 引导配置。
-  - **正交查询、放宽语法与补充关键字**：拆出主查询、缺口查询、子专题查询，arXiv 语法放宽为 `主词 AND (词2 OR 词3 OR 词4)` 并补 URL 编码；用户可通过 `domain_branches.keywords`（最多 4 个）追加独立检索词；`_add_hit()` 合并 `canonical_signal_url` 与标题 Jaccard `>= 0.8` 去重，支持 `target_type="branch" | "output" | "question"`。
-- **问题追踪（`questions.py`）**：
-  - 复用统一检索内核（`search_docs(..., limit=15)`）初筛 Top-15 正式知识页，再在固定读快照内执行**双语覆盖率校验**（英文/数字锚点命中率 `>= 0.8` 且中文 2-gram 覆盖率 `>= 0.6`）与 P04 哈希/行号核验，彻底解决中文无空格 0 命中与全表读盘问题。
-  - 发现页 `DiscoveryFocus.tsx` 同页打通：「问题追踪」卡片一键发起「定向深挖」→ 暂存资料写入 `kept_item_id` → 一键「阅读正文」精读发布为 L3 知识页 → 自动触发 `questions.refresh_due()` 并推送「问题回响」；重点专题采用 `Pin`/`PinOff` 标识。
+> 源码：`sources.py:run_due`、`discovery.py:collect_due / screen_due / _process / _screen_pending`、`intelligence.py:preprocess_batch`、`briefing.py:build_due / _synthesize_briefing`
 
-### 4.5 五槽位检索微内核与 10W 级存储检索底座
+### 3.3 读透并沉淀：伴读 → 收入智库 → 知识页 → 联动
 
-- **五槽位插件化架构（`mica/search/`）**：独立派生索引库 `search_index.db`（WAL + 256MB mmap + 64MB cache），提供 `processor`（`default_text` 2-gram + 英文词元）、`lexical`（两级 FTS5：`doc_fts` + 去标题 `chunk_fts`）、`vector`（默认 0 模型 `null` 占位，已预留 `doc_vectors`/`chunk_vectors` int8 量化表与 RRF 融合）、`ranker`（`bm25_business` + `mmr_diversity`）与 `relation`（`sqlite_idf_graph` 异步关联队列）。
-- **并发召回与防挤占**：对支持并发读的 SQLite 插件并行查文档与块；全局块检索先做稀缺词分层（`_select_rare_expr`），再分轮排除已满作品防止长文刷屏。
-- **持久化增量同步与代际校验**：`core/schema.py` 安装 `search-doc-v4` 触发器向 `search_changelog(seq, doc_key, op)` 记录 `items`、`knowledge_pages` 与间接关联的 `reading_reports`/`external_reading_reports` 变更；`IndexCoordinator.ensure_indexed()` 绑定 `(workspace_epoch, last_synced_seq)` 幂等增量消费，代际或签名变化时自动全量重建。
-- **统一证据契约与不可变修订**：
-  - 全文升级与 PDF 重抽取走不可变新 `item_revisions`（同步推进 `library_curation.revision_id`，保护历史知识页 P04 不断裂），显式分离来源属性（`origin`）与核验状态（`verification_state` / `trust_tier`）；
-  - `doc_extract.py` 修复 PDF 超 2 MiB 静默返空问题，抽取结果附带页码、半开字符区间与结构信息（结构对象独立存 CAS）；
-  - `retrieval_evidence.py` 统一问答、研究对话、伴读与工坊的证据契约，区分精准命中（`evidence_hit`）与单篇长文回退概览（`overview_fallback`），全库检索无命中严禁塞入无关正文；
-  - `sqlite_idf_graph.py` 改为按 `doc_key` 分存概念并按作品有效成员确定性聚合，关联证据须在同修订正文中核对完整概念词元。
-- **业务查询 SQL 化与分卷备份**：`relations.py`（`unified_library` / `topic_clusters`）与 `releases.py`（`qa` / `list_entries`）接入 SQL 分页、专题缓存与统一检索内核，消除 50 条盲区与全库 Python 分页；`backup.py` 新增 **`v3` 流式分卷归档（`SHARDED_FORMAT`）**，用 `.backup-holds/` 文件锁屏障隔离并发 GC 删除，恢复校验改用 SQLite 临时磁盘表替代全量内存 `set`，同时向后兼容 `v1`/`v2` 归档。
+```mermaid
+flowchart TB
+    A["信号卡 / 候选 / 资料"] --> B["阅读器<br/>左原文 · 右伴读"]
+    B --> B1["取回原文<br/>直连 / PDF 原件 / 内嵌浏览器"]
+    B1 --> B2["流式精读<br/>五个固定章节 · [pN] + 逐字引文"]
+    B2 --> B3{"落库前核验<br/>引文逐字 · 数字 ⊆ 原文 · 关系不矛盾"}
+    B3 -->|不过| B2
+    B3 -->|通过| C["追问 · 评价（绑定证据）· 存为笔记"]
+    C --> D1["收入智库<br/>原件入库 + 摘录行号锚定"]
+    D1 --> D2["发布 ai_anchored 知识页"]
+    C --> D3["提交为知识页<br/>写适用条件 · 选变化类型"]
+    D3 --> E1{"证据门<br/>来源可信 · SHA 链 · 行号复验"}
+    E1 -->|通过| E2{"七维核验<br/>完整 · 归因 · 蕴含 · 适用 · 独立 · 时效 · 矛盾"}
+    E2 --> E3["新修订 + 断言<br/>NEW / UPDATE / CONTRADICT …"]
+    D2 --> P["事件 knowledge.published"]
+    E3 --> P
+    P --> P1["活文档守卫<br/>对照定稿引用"]
+    P --> P2["送达评估 T0 / T1"]
+    P --> P3["问题巡检"]
+    P --> P4["检索索引增量同步"]
+```
 
-### 4.6 声明式 Skills 注册表、4 场景模型路由与知识源目录
+1. **取回原文**。阅读器左边是原文、右边是伴读。网页先直连抓取，被拦截或需登录时用 Mica 自持的内嵌浏览器——无头自动取，失败则弹可见窗口让用户完成验证后取回；PDF 保留原件与逐页结构。任何地方「收藏即原件」，取不到原件只保留摘要快照并明示。
+2. **精读伴读**。模型按技能模板（技术文章 / 学术论文 / 财报）流式输出 Markdown 报告，强制五个二级章节，证据协议是 `[pN]`（第 N 段）加 `> 原文逐字引文`。报告落库前逐项核验：引用的段落必须存在、引文必须逐字属于该段、论点里的数字必须全部出现在引文里、数值大小/条件/基线关系不得与引文矛盾、输出语言必须匹配；任何一项不过就不落库，已核验的旧报告不会被一份丢失证据的新报告覆盖。伴读报告有 15 分钟租约防重复生成，可随时停止、可追问、可编辑、可存为笔记。也可以把外部模型（如 Gemini）生成的阅读报告导入为「外部阅读报告」，与内置报告同级使用。
+3. **收入智库**。一键把候选沉淀为资料：原件入库、定位摘录的精确行号、发布为 `ai_anchored`（AI 锚定）层级的知识页。桌面端不联网取件（须先取回原文），从手机发起则自动取件。
+4. **提交为知识页**。对需要人判断的资料，用户写「适用条件」、选变化类型后发布。证据门只接受已审核摘录或 AI 锚定的来源，拒绝仅靠 feed 元数据，逐项复验原文 SHA 链与摘录行号；随后七维核验门禁给出 PASS / FAIL / UNKNOWN / CONFLICT / NOT_APPLICABLE，有阻断项不得通过；检测到与已有知识矛盾且未显式允许争议时拒发。每次发布新增一条不可变修订与至多 10 条断言（可标 `is_key`）；内容完全相同的 `NO_CHANGE` 不写新修订。
+5. **联动**。发布事件同时触发四件事：活文档守卫对照定稿引用；送达引擎评估是否值得即时提醒；问题追踪立即巡检；检索索引通过变更日志增量同步，使新知识马上可被问答、MCP 检索到。
 
-- **声明式 Skills（`mica/skills/`）**：`reader/`（技术/学术/财报伴读与 `references/chat_system.md`）、`studio/`（8 种写作体裁）、`ppt/`（`default_deck`）共 14 个内置 `.md` 文件按 `mtime_ns` 热加载，支持 `.data/skills` 局部覆盖自动回退内置引用与预设；`api/skills.py` 仅提供只读 `GET`，MCP 通过 `list_skills` / `get_skill` 暴露，纳入 `backup.py` 与双端打包。
-- **4 场景模型路由与预算**：`SettingsStore` 收敛为 `screening`、`reading`（输入 128K / 单篇 80K 字符 / 超时 240s）、`writing`（输入 128K / 单篇 40K 字符）、`sleep`（重试 1 / 输入 32K / 输出 4K，承接睡梦巩固、睡梦调优与 AI 寻源）。支持主备故障切换与 `local_only` 私有边界硬拦截；每日费用上限默认 `¥1`，次数上限 `500`（纯读 TOML）。
-- **知识源目录（`packs/catalog.d`）**：双层 TOML 热重载（内置层 + `.data/catalog.d` 用户层），Scopus/WoS/IEEE 授权数据库凭证走本机密钥库。
+> 源码：`web_capture.py`、`reading_reports.py`（`stream_markdown`、`_verify_markdown_evidence`）、`reading_sources.py`、`briefing.py:keep_signal / _keep_original / _anchor_and_publish_l2`、`releases.py:publish`、`gate.py`
 
-### 4.7 IM 通道、送达与独立审计
+### 3.4 创造价值：选题 → 撰稿 → 审计 → 定稿 → 发布
 
-- **IM 通道（`channels/`）**：平台无关插件契约 + `channels/commands.py` 声明式指令注册表（含 `/skill` 桥接）+ 飞书（主力工作台）、个人微信（前置采集口）及钉钉/企微插件目录 + `enable_builtin_llm` 0-Token 门控 + `im:mobile_submit` 三轨分流 + 飞书公开 PDF 直传 + 远程运维（专题见 `mica_mobile_design.md`）。
-- **独立审计与活文档守卫**：AI 审计与本地结构阻断隔离；定稿生成不可变 `studio_releases` 与 `output_claim_refs`；知识页变更或撤权触发 `detect_impact_from_delta`。
+```mermaid
+flowchart TB
+    subgraph IDEA["选题来源"]
+        I1["高分信号刷新<br/>0 Token"]
+        I2["AI 精炼专栏选题"]
+        I3["手动记录 / 专题研究简报 / 问答引用 / 笔记"]
+    end
+    IDEA --> POOL["选题库<br/>临时区 7 天 · 备选区 · 精选"]
+    POOL --> CRT["起草<br/>带材料进创作台 · 写作契约 Brief"]
+    CRT --> W["AI 流式撰稿 或 人工撰稿"]
+    W --> CH["共创改稿<br/>可带定向深挖 · 引用入库"]
+    CH --> AU{"审计<br/>AI 四维打分 或 人工结论"}
+    AU -->|未过| CH
+    AU -->|通过| FIN["定稿<br/>不可变发布 + 论断引用登记"]
+    FIN --> PUB["发布中心<br/>渠道变体：生成 → 预检 → 批准 → 推草稿 → 已发布"]
+    FIN --> PPT["演讲 PPT<br/>原生引擎 / NotebookLM"]
+    FIN --> EXP["导出<br/>Markdown · 分享页 · 证据附录 · 分享卡"]
+    FIN -.-> G["活文档守卫<br/>新证据冲突 → 影响提醒 → 复核修订草稿"]
+```
 
-## 5. 模块串联关系与前端信息架构
+1. **选题**。选题库分临时区与备选区：「添加选题」有三个入口——基于高分信号刷新（确定性规则、0 Token，近 20 篇活跃知识页 + 近 10 条 T0/T1 信号）、AI 精炼专栏选题（`writing` 路由，每次 3 条）、手动记录。生成类选题先进临时区，7 天不处理自动清理；移入备选区长期保留；「精选」置顶；删除写墓碑，同一选题不会因刷新复生。
+2. **起草**。任何入口（信号卡、阅读器关联文档、专栏多选、笔记、问答引用、专题简报）都先带材料进创作台：选择体裁（专业文档 / 深度方案 / 文献精读 / 多方案对比 / 公众长文等 8 种技能）、填写作要求、钉选至多 6 条材料；创作台先生成一份「写作契约」（核心问题、需证伪的缺口），审计与深挖都围绕它。语料按类型截断后总量不超过 40,000 字；篇幅档位（短 800–1500 字到超长 10000–16000 字）写进提示词。没有模型时只落「骨架汇总」，不冒充 AI 稿。
+3. **撰稿与改稿**。AI 撰稿流式输出；「共创改稿」对话可要求局部修改（锚定段落须全文唯一）、可顺手发起定向深挖补证、把深挖证据或知识页引用进稿。材料含 `local_only` 资料而模型不是私有边界时，须用户显式「仅此一次」放行，否则 403 且不降级落库。
+4. **审计**。两种模式：AI 审计由独立模型按准确 / 严谨 / 深度 / 清晰四维打分（默认权重 30 / 25 / 25 / 20），通过线 8.0、退回线 6.0，服务端按加权分重算结论，模型虚高不放过，AI 调用失败一律不判通过；人工审计只记录通过/退回结论。本地结构检查（证据与配图）照常执行，阻断项挂上。
+5. **定稿**。每个（文稿，修订）只产生一份不可变发布，同时登记稿件引用了哪些知识页与断言（`output_claim_refs`）——这是活文档守卫的依据。AI 撰稿的首次定稿必须经 AI 审计或人工审计通过且审计基线未失效（稿件或证据一变，旧审计作废）；人工撰稿可直接定稿，系统生成一条「人工跳过审计」的记录。
+6. **发布与产出**。发布中心为每个渠道生成变体，走「生成 → 预检 → 批准 → 推送草稿 → 人工标记已发布」，内容或公众号配置变化会把已批准打回；推送到公众号须预检通过、授权快照一致，且结果未人工核对前不允许重推。同一份定稿还可生成演讲 PPT、导出 Markdown / 分享页 / 证据附录 / 分享卡。
+7. **活文档守卫**。知识页发生 UPDATE / SUPERSEDE / CONTRADICT / RETRACT 时，按论断 ID、章节锚点、证据条目三路匹配已定稿的引用：关键论断被推翻/取代为高危，关键论断被更新为中危，其余低危；资料被撤权一律高危。用户可「生成修订草稿」（只新建草稿，绝不自动改定稿）、「标记仍然有效」（必填理由）或忽略。
 
-### 5.1 10 个常驻后台调度器（`main.py`）
+> 源码：`studio.py`（`generate_idea_batch`、`generate_column_ideas`、`run_audit`、`finalize`、`detect_impact_from_delta`）、`studio_service.py`（`prepare_synthesis_context`、`run_studio_chat`、PPT 编排）、`frontend/src/workspace/StudioView.tsx`、`StudioWorkbench.tsx`、`StudioActions.tsx`
 
-应用 `lifespan` 按依赖顺序初始化全部服务、注册 `EventBus` 钩子并启动 10 个后台循环：
-1. **主动采集**（`discovery.collect_due`）
-2. **AI筛选与提炼**（`discovery.screen_due`，挂专属 `screen_wake` 事件先 `clear()` 后 `tick()`）
-3. **每日睡梦**（`discovery.sleep_due`，顺序串联 `sleep_review` → `sleep_tuning` → `recommend_due`）
-4. **跨源聚簇与合成每日简报**（`briefing.build_due`）
-5. **网页封面**（`reading_sources.backfill_web_covers`）
-6. **整理本机资料**（`materials.process_pending`）
-7. **检索索引维护**（`search.coordinator.drain_relation_queue`）
-8. **刷新问题追踪**（`questions.refresh_due`）
-9. **处理送达队列**（`delivery.process_outbox`）
-10. **手机主动推送**（`channel_hub.run_push_tick`）
+### 3.5 夜间学习：睡梦巩固 → 睡梦调优 → AI 寻源
 
-### 5.2 前端信息架构
+```mermaid
+flowchart LR
+    H["00:30 档位"] --> A["睡梦巩固<br/>读反馈 → 入队 → 分组 → 归纳偏好<br/>→ 反事实回放门禁 → 发布画像"]
+    A --> A2["执行已授权补搜"]
+    A2 --> B["睡梦调优<br/>扫金/银池 → 本地规则 → 模型两阶段 → 草案"]
+    B --> C["AI 寻源<br/>方向缺口 → 模型推荐 → 探针验真 → 候选"]
+    A -.-> T["今日页「昨夜学习」"]
+    B -.-> T
+```
 
-前端为 React 19 + hash 路由单页应用，完成零配置与闭环体验定型：
-- **今日与发现（`TodayView` / `DiscoverView` / `DiscoveryFocus`）**：默认未评价置顶、评价乐观高亮与跨页同步；空状态卡复用展示首采与筛选进度；「专题深挖」支持 `Pin`/`PinOff` 重点追踪与 `DigKeywordsModal` 补充关键字，「问题追踪」卡片直接发起「定向深挖」并可从已暂存证据一键跳转「阅读正文」。
-- **统一阅读器、智库与工坊**：无边框沉浸式阅读器与 PDF 截断/扫描状态显式提示；智库专栏区分「精选文章」「手机投喂」等资产类型；创作工坊采用侧轨工作台。
-- **精简设置页（5 组 + 折叠高级）**：
-  1. **模型与费用**（模型池、默认 `¥1` 费用护栏、未定价弱提示、用量、联网搜索）
-  2. **知识源与更新**（知识源与 AI 寻源开关、配置包、早晚双档自动定时、每日睡梦）
-  3. **推送与手机**（IM 通道、主动推送、远程运维）
-  4. **偏好与创作**（通用与显示、创作台、领域关注词）
-  5. **数据与关于**（存储与备份、版本更新、`runtime.toml` 运行参数诊断面板）
-  6. **高级（默认折叠）**（4 场景模型路由、MCP、自治模式）
-  - 原「后台任务（`WorkerSettings.tsx`）」整页移除。
+三步顺序执行、各自异常隔离。巩固把当天的评价归纳成可检验的「选材偏好」与深度/关键词/校准调整，先过两道回放门禁再发布新画像版本；调优只产草案，等用户在抽屉里勾选应用；寻源只在出现新缺口且用户授权的范围内外发。完整机制见专题文档 `mica_taste_sleep_design.md`。
 
-## 6. 数据模型与安全隐私
+### 3.6 主动去找知识：问题追踪与定向深挖闭环
 
-### 6.1 双库加对象存储模型
+```mermaid
+flowchart TB
+    Q0["新建待解问题<br/>问题 + 领域 + 脱敏公开检索词"] --> Q1["巡检<br/>每拍 ≤6 个 · 0 Token"]
+    Q1 -->|无命中| Q2["保持 open"]
+    Q1 -->|有相关线索| Q3["candidate · 记为进展"]
+    Q1 -->|用户判定| Q4["insufficient<br/>冷却 14–30 天"]
+    Q3 -->|用户确认某修订回答了它| Q5["answered → 问题回响 T0"]
+    Q1 -.->|"久攻不下"| D0["定向深挖<br/>目标 = 问题 / 专题 / 文稿"]
+    D0 --> D1["取上下文：基线 · 缺口 · 已有 URL"]
+    D1 --> D2["规划检索：规则拆词 + 模型规划 ≤4 条"]
+    D2 --> D3["多渠道检索<br/>公开检索 / PubMed / arXiv"]
+    D3 --> D4["去重合并 → 最多 24 条候选"]
+    D4 --> D5["模型精筛 ≤6 条<br/>对照基线只留四类增量"]
+    D5 --> D6["deep_intel_findings"]
+    D6 -->|暂存| D7["原件入库 → 阅读正文 → 精读发布"]
+    D7 -.-> Q1
+    D6 -->|忽略| D8["dismissed · 记负向使用事件"]
+```
 
-- **主库 `runtime.sqlite`（106 张表，WAL + `synchronous=FULL`）**：工作区唯一事实源，承载 `items`/`item_revisions`/`library_curation`、`reading_reports`、`knowledge_pages`/`knowledge_revisions`/`knowledge_claims`、`feed_sources`/`feed_candidates`/`discovery_screenings`/`daily_briefings`、`taste_models`/`sleep_review_*`/`sleep_tuning_*`、`domain_branches`/`knowledge_questions`/`deep_intel_findings`、`outputs`/`studio_*`、`im_*`/`mobile_inbox_items`、`search_changelog`、`workspace_meta`（`workspace_epoch`）与 `workspace_settings`。
-- **内容寻址对象库 `objects/sha256/<2hex>/<62hex>`**：存放不可变原始文件、抽取正文与独立 PDF 结构 JSON。
-- **派生索引库 `search_index.db`**：可随时删除重建，存放 `indexed_docs`、`doc_fts`、`chunks`、`chunk_fts`、`doc_domains`、`doc_concepts`、`doc_relations`、`topic_cluster_cache` 及预留的 `doc_vectors`/`chunk_vectors`。
+问题追踪负责「库里有没有答案」，定向深挖负责「外面有没有新证据」，两者以 `target_type = question` 衔接：问题卡上「加入专题研究」或发起深挖，取回的证据暂存、精读并发布为知识页后，下一拍巡检就会命中并触发「问题回响」。两个功能的完整说明见 4.3.1 与 4.3.2。
 
-### 6.2 安全与隐私红线
+### 3.7 送到手边：分级送达与手机推送
 
-保持回环监听、Host/Origin 守卫、`ingest/http_client.py` 唯一外部网关与 SSRF 拦截、P01 私有边界模型硬拦截、MCP 全 8 原语强制 `public_source` 过滤、密钥隔离不进数据库明文、使用记录仅存本地；睡梦调优与定向深挖严格剔除本地 `reason` 与私有正文；`api/skills.py` 严格只读 405 防写盘，Skills 引用读取防御路径穿越与符号链接逃逸。
+```mermaid
+flowchart LR
+    E1["知识发布"] --> Q{"命中规则？"}
+    E2["问题回响"] --> Q
+    E3["影响提醒"] --> Q
+    Q -->|"R1 已有文稿相关的新变化 / R2 锁定来源 / R3 活文档高危 / R4 问题回响"| T0["T0 即时"]
+    Q -->|其余稳定期新知识| T1["T1 每日 08:00"]
+    Q --> T2["T2 每周一 08:30"]
+    Q --> T3["T3 仅入队列"]
+    T0 --> CH["Webhook 飞书/企微/钉钉/Slack · SMTP · 私有 RSS · 每日 Markdown"]
+    T1 --> CH
+    T2 --> CH
+    CH --> FB["一次性反馈短链<br/>高价值 / 有用 / 没用"]
+```
 
-## 7. 实现现状与已知边界（2026-12-14 / `f3b1c74` 复核）
+送达引擎与手机通道推送是两套互补的管道：前者面向用户配置的外部通道，按 T0–T3 分档、受每日上限（T0 2 条、T1 5 条）与免打扰时段（22:00–08:00，紧急项除外）约束；后者面向已连接的 IM 机器人，默认 `08:30` 发早报、T0（评分 ≥8.0 或含冲突，每日最多 3 条）即时推、`18:00` 发待审提醒、周一 `09:00` 发周报，用 `im_delivery_log` 保证同一信号不重复推。收到的人点一次性反馈短链即可评价，评价直接进入使用账本。
 
-| 级别 | 事项 | 现状 | 下一步目标 |
+### 3.8 手机投喂：从 IM 消息到入库
+
+```mermaid
+flowchart LR
+    M["IM 消息<br/>链接 / 文件 / 文本"] --> R{"三轨分流"}
+    R -->|PDF 链接| A["直接取回原件<br/>captured"]
+    R -->|网页且正文 ≥120 字| B["预抓正文<br/>captured"]
+    R -->|公众号页 / 需验证 / 超时| C["待处理<br/>pending"]
+    A --> IN["收件箱"]
+    B --> IN
+    C --> IN
+    IN -->|"勾选私密 + 选专题"| K["入本机智库<br/>local_only"]
+    IN -->|送入发现| F["发现精选候选"]
+    IN -->|丢弃| X["丢弃"]
+```
+
+文件附件默认私密且仅留本地；超 50 MiB 拒收；受限页面的条目会在收件箱里提示「送发现后在伴读打开取回正文」。
+
+### 3.9 一天的节奏
+
+| 时间 | 发生什么 |
+| --- | --- |
+| `00:30` | 睡梦档位：巩固 → 补搜 → 调优 → AI 寻源；今日页随后出现「昨夜学习」 |
+| 每 60 秒 | 10 个调度器各执行一拍（采集、筛选、聚簇、封面、资料整理、索引、问题巡检、送达、手机推送） |
+| `06:30` / `18:30` | 采集档位（可配 1–6 个时刻），采完即时接力筛选 |
+| `08:00` | T1 每日精选送达 |
+| `08:30` | 手机早报 |
+| `18:00` | 手机待审提醒 |
+| 周一 `08:30` / `09:00` | T2 每周汇总送达 / 手机周报 |
+| `22:00–08:00` | 免打扰（T0 紧急项延后到时段结束） |
+
+---
+
+## 4. 功能详解
+
+每一项功能按同一口径写：**是什么 → 用户怎么用 → 实现原理 → 核心价值**。按用户动线分六组：开始使用、让知识主动到来、主动去找知识、读透并沉淀、让知识创造价值、送到手边与开放。
+
+### 4.1 开始使用
+
+#### 4.1.1 引导与零配置冷启动
+
+**是什么**：五步向导，目标是「填 1 个模型 Key、选领域，几分钟内看到第一批情报」。
+
+| 步骤 | 用户做什么 | 背后发生什么 |
+| --- | --- | --- |
+| 连接模型（可跳过） | 接入模型，或选「公开订阅 · 0 Token」 | 模型池保存成功即唤醒一次筛选 |
+| 身份与主题 | 选角色范例（内置 9 个）或直接勾选领域、自定义主题、填角色与目标；可用 AI 提取研究方向 | 角色范例与 AI 建议都只是草案；方向的公开检索词默认未授权 |
+| 精选信源 | 看按领域匹配的候选、探针预览样本、配置检索词或数据库凭据、发起 AI 寻源 | 目录匹配与样本预览不花模型；选中项进入审阅版本 |
+| 确认启用 | 核对主题、来源、首选更新时间 | 画像生效 → 每个领域自动建同名默认专题 → 来源排入首采（每源 5 条）→ 自动接力筛选 |
+| 连接手机（可跳过） | 飞书 / 企业微信 / 钉钉扫码，个人微信按引导连接 | 建立长连接，可接收早报与投喂 |
+
+零配置默认值（都能在设置里改）：
+
+| 项 | 默认 |
+| --- | --- |
+| 采集 | 开启，`06:30` 与 `18:30` 双档；单源每次 ≤15 条，首采 5 条 |
+| 筛选 | 采集后自动接力；有模型先规则后模型，无模型只走规则 |
+| 每日睡梦 | 开启，`00:30`；用模型归纳、自动补搜、睡梦调优均开启 |
+| AI 寻源 | 开启，并入睡梦档位末尾 |
+| 费用护栏 | 每日费用上限 ¥1；每日模型请求上限 500 次 |
+| 简报 | 每日 6 条头条 + 探索槽（默认 10%） |
+
+**核心价值**：不填模型也能用；填了模型不必懂参数；第一次采集刻意只取 5 条，防止新用户被灌几百条。
+
+> 源码：`workspace_service.py`、`discovery.py:DEFAULT_POLICY / DEFAULT_SLEEP`、`config/defaults.toml`
+
+#### 4.1.2 模型池与预算
+
+**是什么**：统一管理多个大模型，按「用途」分别路由，并用费用与次数两道护栏控成本。
+
+**用户怎么用**（设置 → 模型与费用；高级 → 选择模型）：
+
+- **模型池**：增删模型、填写或发现端点（在线发现 `/models/discover`）、连通测试；每条模型可设上下文窗口、最大输出、超时、自定义价目、请求头身份。
+- **每日预算**：设每日费用上限。
+- **用量统计**：按天、按应用查看 Token 与费用（K / M / B 紧凑显示）。
+- **搜索服务**：联网检索提供商（Tavily / Brave / SearXNG）；Tavily 支持密钥池（测试 / 暂停 / 恢复单个 Key）。
+- **选择模型（高级）**：为 6 个应用分别配置模型列表与策略。
+
+**实现原理**：
+
+模型池是一个版本化的 JSON：`models[]`、`active_model_uid`、`apps{应用: [模型 uid…]}`、`app_configs{应用: 参数}`、`app_workers`。API Key 单独存放，池里只返回「是否已配置」，界面不回显明文。约束：非本机地址必须 HTTPS，本机地址默认视为「私有边界」模型，最多 100 条，别名唯一。
+
+| 应用 | 作用 | 输出上限 | 超时 | 输入上限 | 单条材料上限 |
+| --- | --- | --- | --- | --- | --- |
+| 信息处理 `screening` | 筛选提炼、摘要提纯、简报综述 | 8,192 | 120s | 64K | 4,000 字 |
+| 精读伴读 `reading` | 技术伴读、追问、资料简报 | 16,000 | 240s | 128K | 80,000 字 |
+| 智库搜索 `chat` | 有据问答与多文档推导 | 8,192 | 180s | 128K | 80,000 字 |
+| 工坊写作 `writing` | 多文档融合创作、审计、PPT 规划、专栏选题 | 16,000 | 180s | 128K | 40,000 字 |
+| 专题研究 `research` | 深挖规划与精筛、合流研判、专栏提炼 | 12,000 | 600s | 128K | 40,000 字 |
+| 睡梦复盘 `sleep` | 睡梦巩固、睡梦调优、AI 寻源 | 4,096 | 120s | 32K | 4,000 字 |
+
+- **路由策略**：`primary_backup`（主模型不可用切备模型）或 `pool`（轮询 + 在途请求最少者优先）；信息处理可配 1–8 个并发 Worker（>1 时强制池策略），按波次并行筛选。
+- **故障切换规则**：按候选顺序逐个尝试；403 / 409 / 429 不触发换模（那是授权或预算问题）；不可重试的错误把该候选拉黑；重试 ≤3 轮；流式输出已开始后不再换模。
+- **预算**：每日费用上限默认 ¥1；每次外发前原子校验并预留；`budget_ledger` 按天记账；内置人民币每百万 Token 价目表，美元价按 7.25 折算，按模型名最长前缀匹配；未定价模型按 ¥0 计入金额护栏，但仍受每日 500 次请求上限保护，并在用量页提示。
+- **推理参数**：每个应用可设思考开关与推理力度；候选模型不支持时记录为拒绝，不静默换成别的模型。
+- **隐私边界**：材料含 `local_only` 时，候选只剩「私有边界」模型；用户未显式放行则 403。
+
+**核心价值**：贵模型只用在需要它的地方（写作、研判），便宜模型跑量大的筛选；预算失控时系统自动停而不是账单爆炸。
+
+> 源码：`settings.py`（`MODEL_APPS`、`DEFAULT_APP_CONFIGS`、`invoke_pool_model`、`_resolve_pool_candidates`）、`budgets.py`、`model_pricing.py`、`model_usage.py`、`llm/runtime.py`
+
+#### 4.1.3 分层配置中心
+
+界面设置与底层运行参数分属两层、键集不重叠（架构见 2.9）。用户日常只需「设置」页；进阶用户可在 `<数据目录>/runtime.toml` 只写要改的键，例如把每轮筛选条数从 80 调到 120、把睡梦每晚调用上限从 4 调到 6。改完即生效，不用重启；写错了会在「设置 → 数据与关于 → 关于与诊断」看到告警并自动回退默认值。
+
+> 源码：`config/runtime_config.py`、`config/defaults.toml`
+
+### 4.2 让知识主动到来
+
+#### 4.2.1 知识源体系
+
+**是什么**：Mica 知道「去哪里找」的全部知识——内置目录、可分享的配置包、用户自建来源，以及发现供给缺口时自动推荐新来源。
+
+**用户怎么用**（设置 → 知识源与更新）：
+
+- **订阅源**：新增 / 编辑 / 删除来源；「探测」看真实返回；「采集一次」「暂停 / 启用」；为 Scopus、Web of Science、IEEE 等付费学术库填凭据；「AI 推荐来源」按画像生成候选。
+- **配置包**：查看已安装包；导入前先「预览」会新增哪些领域与来源，再「应用」；可卸载。支持导出自己的配置分享给别人。
+- **外部接入**：把外部知识库只读接入——探测、扫描、试导入、撤销。
+- **信源质量**（发现页）：每个来源近 30 天的捕获数、精选数、个人采纳数、信噪比与健康评价，据此决定留或停。
+
+**实现原理**：
+
+- **三层目录**：内置底座（10 个分类文件：8 大类 + 国内精选 + 研究期刊，共 100 个领域条目、222 个来源）→ `packs/` 官方扩展包（4 个：AI 工程、金融股票、法律实务、政策产业，共 12 个领域、37 个来源）→ `<数据目录>/catalog.d/` 用户层；同名领域跨层合并，按 `mtime_ns` 重载。
+- **7 类适配器 + 付费源**：`rss`、`web`（单页变更）、`academic_arxiv`、`openalex`、`pubmed_eutils`、`git_releases`、`tavily_search`，以及 Scopus / WoS / IEEE 授权库（凭据走本机密钥库，源本身不进目录）。
+- **来源校验**：必填 id / 标题 / URL / 适配器 / 间隔 / 类型 / 层级 / 理由；`interval_hours` 1–720；来源类型 10 种（主题、期刊目录、预印本、会议录、工作论文、标准、发布、新闻、博客、检索）；层级 5 种（一手 / 权威 / 官方 / 厂商 / 检索）。
+- **0-Token 目录匹配**：领域名在目录里直接命中；未知领域回退 OpenAlex，生物医学加 PubMed，ASCII 领域加 arXiv。
+- **配置包**：格式版本 2，导出 toml / json / opml，≤512 KiB；导入三重校验——脱敏（黑名单 api_key / secret / token / password / private_constraints / usage_events / local_only，加可执行片段正则拦截）、语法、完整目录试解析；OPML 禁 DOCTYPE / ENTITY；安装走「临时文件 + 原子替换」，同 ID 覆盖升级，锁定源不覆盖。
+- **来源状态机**：新建 → 待启用；试采通过 → `ready`（进收件箱等用户确认）→ `active`；失败按指数退避；可 `paused`。锁定来源永不被自动删除。
+
+**核心价值**：新用户不必自己找源；领域知识是数据不是代码；配置包让「一套好信源」可以在人与人之间传递，且不会夹带密钥。
+
+> 源码：`packs/catalog.py`、`packs/codec.py`、`packs/store.py`、`knowledge/sources.py`、`knowledge/source_probe.py`、`knowledge/licensed_sources.py`、`knowledge/connectors.py`
+
+#### 4.2.2 采集引擎
+
+**是什么**：按节奏把所有来源的新条目取回来，去重、补全正文，交给筛选。
+
+**用户怎么用**：通常是全自动的。需要干预时在发现页点「采集并萃取」（后台异步，可停止）、「仅萃取」或「继续萃取」；发现页顶部的四层漏斗——原始采集 → 待 AI 筛选 → 已过滤降噪 → AI 精选信号——点击任一层即切换到对应视图。
+
+**实现原理**：
+
+- **调度**：每拍先处理已授权的首采队列，再在档位窗口（`schedule.slot_max_age_hours = 24`，过期档位不补）内推进到期来源；每拍 ≤12 源、全局 4 个并发租约、单源租约 60 秒。
+- **防洪与容错**：单源每次 ≤15 条；单源历史候选保留 ≤2000 条；失败退避 `1h × 2^失败次数`（上限 30 天）；HTTP 限制见 3.2。
+- **缺摘要补抓**：只有标题没有正文的候选进入补抓队列，每轮 ≤15 条、单条最多 6 次、单次 25 秒、失败退避 5 分钟起（上限 24 小时）。补抓有新结果会再触发一轮筛选。
+- **噪音前置**：版本发布类来源的 CI 构建、补丁号小版本等噪音在筛选前单独过滤。
+- **作业可靠性**：`discovery_jobs` 记录租约、心跳、进度与续跑计划；用户「停止」即撤销租约，运行中的那轮在下次续租时发现租约没了就退出，之后所有写入都带租约条件不会落库。
+- **补搜**：睡梦产出的补搜计划与深挖以外的临时检索走同一采集通道（`collect_supplemental_search`），结果作为候选进入正常筛选。
+
+**核心价值**：网络再差也不会把来源搞坏；「停止」是真的停；每一层漏斗的数字都对得上。
+
+> 源码：`sources.py`（`run_startups`、`run_due`、`_next_collection`）、`discovery.py`（`collect_due`、`_run_collect_batch`、`stop_screening`）、`discovery_excerpt.py`
+
+#### 4.2.3 两级筛选漏斗
+
+**是什么**：把每条候选先过一遍不花钱的规则，再让模型做需要理解力的判断，最后用代码再卡一次门槛——三道关都留痕。
+
+**用户怎么用**：全自动。想看「为什么被过滤」时，发现页信号流里每张卡片都有阶段徽标（未采集 / AI 提炼 / 规则匹配 / 已过滤）、过滤依据、当时用的画像版本。
+
+**实现原理——L1 规则闸门（0 Token，按顺序）**：
+
+| 序 | 规则 | 做什么 | 可重开 |
 | --- | --- | --- | --- |
-| 已收口 | v5.0 模块化与 8 条 AST 架构守卫 | 五层单向依赖、L0–L2 新建子系统、SSOT 收口全部落地，全量 642 业务测试通过 | 保持 |
-| 已收口 | 零配置与分层配置中心 | 59 键 `defaults.toml` + `runtime.toml` 热生效、5 组设置页、4 场景路由、¥1 费用护栏、两段异步接力全部落地；v0.1.10 存量库升级仿真实测通过 | 保持 |
-| 已收口 | 定向深挖与问题追踪闭环 | SQL 500 修复、基线感知增量、领域路由、正交/放宽查询、补充关键字、双语覆盖率匹配、同页闭环落地，移除 `WatchTargetStore` | 保持 |
-| 已收口 | 10W 级存储检索 P0 & P1-9 代码加固 | 不可变修订与双轴信任、并发双通道召回、结构化 PDF、`retrieval_evidence.py`、`search_changelog` v4 触发器、SQL 分页、v3 分卷备份与 GC 屏障全部合入 | 构造真实 10W 篇数据集执行端到端压测与人工标注集验收 |
-| P1 待修 | `deep_intel.py:753` `keep_finding()` 幂等保护 | 重复点击「暂存」可能重复下载 PDF 并二次入库覆盖 `kept_item_id` | 入口校验 `status == 'kept'` 与现存 `kept_item_id` 直接返回 |
-| P1 待修 | `search_changelog` 定期裁剪 | `search/pipeline.py` 只消费不删除，长期运行表体持续增长 | 在 `ensure_indexed()` 推进 `last_synced_seq` 后按安全水位定期清理旧日志 |
-| P1 待修 | `discovery.py:584` `manual_round_limit` 上限与版本号同步 | 手动采集仍硬截断至 100（与 TOML 500 冲突）；`__version__` 仍为 `0.1.10` | 放开硬截断与 `SCHEMA` 对齐；打新 Tag 前同步更新版本号 |
-| 中 | 推荐净增益 10/18 门禁与送达/IM 双管道统一 | 简报单来源硬上限 3 未区分聚合入口；`delivery.py` 与 `channels/` 仍为两套投递管道 | 区分聚合入口上限跑通真模型 A/B/C 门禁；统一持久投递队列 |
-| P2 规划 | 可选多语言向量通道 | `search_index.db` 已预留 `doc_vectors`/`chunk_vectors` 与 RRF 融合，默认 `vector="none"`（纯词法 0 模型） | 1W 篇以上同义/跨语种语义召回需求明确时，接入轻量本地/API Embedding 插件挂入 `vector` 槽位 |
+| 1 | 画像显式排除 | 命中用户标为「方向无关」的校准样本，或已确认方向的降级词 | 是 |
+| 2 | 适配器前置过滤 | 如版本发布源的 CI / 补丁噪音 | 否 |
+| 3 | 黑名单域名与非正文路径 | 招聘、定价页、活动报名等；路径拦截豁免一手来源与锁定来源 | 是 |
+| 4 | 最短摘要阈值 | 默认关闭 | 是 |
+| 5 | 领域排除词 | 全局默认 + 领域增量（`exclude_keywords_add` / `remove`）动态合并；未归类领域不套用 | 是 |
+| 6 | 手动概念抑制 | 用户在画像里手动标为「降噪」的概念 | 是 |
+| 7 | 通用噪音 | 跨学科营销、招聘、带货、商业软文（一手来源的财经标题豁免） | 否 |
+| 8 | 宽泛来源正向门禁 | 综合类来源必须命中至少 1 个正向词或领域词，且已有 ≥4 个正向词、未命中任何方向 | 是 |
+
+被规则拦下但带实证内容的少量条目会获得「实证准入」名额继续送模型（每批最多 3 条，约 1/12），避免规则误杀真正的一手数据。
+
+**实现原理——L2 模型提炼**：
+
+- **输入**：每条候选带标题、正文（≤4000 字）、领域、来源名；命中已确认方向时标 `matches_confirmed_focus`；带该方向的深度底线 `depth_floor`、从同范围反馈归纳的关注词、至多 4 条排序建议 `direction_guidance`；若本范围有睡梦归纳出的选材偏好，附上至多 3 条「观察规则」并把正文切成编号片段 `S001…`，要求模型逐条标注命中 / 未命中并给出片段内逐字引文。
+- **输出**（严格 JSON，每条必须有 `index`、`keep`、`reason`）：结论型标题、1–3 句核心增量摘要、专题、至多 3 条原文逐字要点、相关性（0–5）、新颖度（0–5）、深度（1–4）、信号类型（突变 / 基准 / 深度 / 矛盾 / 趋势 / 例行）、证据等级（一手 / 二手 / 噪音）、专题分支、知识增量类型、关联理由（≤60 字）、聚簇键、至多 4 个量化标签、概念、核心论点与主要结论及其逐字证据、结构化量化断言。
+- **分片与预算**：输出预算默认 8192，每条估算 1500，故每片 5 条；按实际参与筛选的模型声明窗口预收紧输入预算，避免整片被网关拒收；配置了 Worker 则按波次并行。
+- **逐字段核验**（`_editorial_brief`）：标题或摘要里出现原文没有的数字 → 回退为原文标题摘要；与原文在数值大小 / 条件 / 基线上矛盾 → 拒收；标题为空、摘要与标题相同、中文模式输出不是中文 → 拒收等待重生成；要点必须是正文里逐字存在的 ≤180 字片段；指标标签里的数字必须来自原文且不与原文矛盾；一手来源的结构化断言逐条核验（指标、值、基线须逐字抄自原文）。
+
+**实现原理——L2 代码门槛**（模型判完后程序再卡）：证据等级为噪音 → 过滤；相关性 <3.0 或深度 <2（且非已确认方向）→ 过滤；例行信号且相关性 <3.8 → 过滤；浅层二手且既无核心结论又无原文依据 → 过滤。
+
+**失败处理**：核验不过的条目标记「等待重新生成」，单条异常隔离延后重试，不影响同片其他条目；没有模型时按来源原文展示并注明「未配置模型」。
+
+**核心价值**：噪音在花钱之前被挡掉；模型说的每个数字都能回到原文；用户看到的每条过滤都有原因和规则号。
+
+> 源码：`screening_rules.py`（`evaluate_l1_verdict`、`select_l1_empirical_admissions`、`evaluate_l2_verdict`）、`intelligence.py`（`preprocess_batch`、`_screen_shard`、`_editorial_brief`、`screening_wave_size`）、`domain_policy.py`、`discovery.py:_screen_pending`
+
+#### 4.2.4 今日页与每日简报
+
+**是什么**：每天打开 Mica 先看到的页面——今天值得看的少数几条、一段综述、你的课题与专题进展。
+
+**用户怎么用**：
+
+| 区块 | 操作 |
+| --- | --- |
+| 领域频道条 | 按领域切换；「导出」生成晨报 Markdown |
+| 昨夜学习 | 展开看昨夜画像变化、深度调整、补搜建议；放弃 / 恢复建议 |
+| 今日态势综述 | 模型写的 ≤800 字综述 |
+| 信号卡 | 点价值分展开评分明细（客观含金量 / 个人偏好 / 智库关联 / 课题探针 / 时效信源 / 已知惩罚 / 偏好命中）；五档评价；收入智库（先取回原文、再选专题）；精读；打开原文；冲突卡「对比冲突」；手机端右滑收入、左滑没用 |
+| 聚焦与问题追踪 | 显示核心课题与问题命中；快捷挂起新问题 |
+| 专题研究 | 前 4 个专题卡（重点 / 新线索 / 已研判）直达专题工作台 |
+| 专栏近期作品 | 最近产出直达工坊，带「打磨中 / 已定稿 / 已分发」状态 |
+| 需你拍板 | 高优先级待办直达收件箱 |
+
+**实现原理**：
+
+- **聚簇**：72 小时内已筛选候选按模型聚簇键与标题相似度成簇（簇内按标题去重，Jaccard ≥0.78）；同一事件跨源被多家报道时合并为一张卡，并在评分中获得「额外独立来源」加分。
+- **打分**：`score_cluster_with_taste`——总分 = 2.7 + 质量 + 品味 + 智库关联 + 课题锚点 + 新鲜度 + 校准 + 睡梦证据加分 − 已知惩罚，范围 1.0–9.9（公式见专题文档第 8 节）；评分明细直接存进 `score_breakdown`，前端逐项展示。
+- **「为什么与你有关」的优先级**：与智库已有结论冲突 > 命中问题探针 > 符合睡梦选材偏好 > 命中方向 > 贴合偏好概念 > 延伸智库沉淀 > 命中关注词 > 多源交叉印证 > 一手来源 > 贴合关注领域。
+- **分层与选头**：T0 需 ≥8.6 且命中探针或冲突；头条 MMR 贪心；探索槽按画像配额补跨域高含金量线索。
+- **综述**：头条前 5 条 → `screening` 路由模型 → 综述 + ≤2 个「跨信号研判切入点」；头条集合未变则复用。
+- **曝光记录**：`signal_exposures` 记下每张卡每天给谁看过，供「沉默疲劳」降温使用。
+- **封面**：PDF 取带题注的图，网页过滤图标与 logo；无图候选由 `MetricCover` 从标题提取「−xx% / +xx% / 规格」渲染成数据封面。
+
+**核心价值**：一屏看清今天有什么、为什么值得看、证据到哪一步；每张卡的分数不是黑盒。
+
+> 源码：`briefing.py`、`cover_extract.py`、`frontend/src/workspace/TodayView.tsx`、`SignalCard.tsx`、`IntelligenceCard.tsx`、`MetricCover.tsx`、`SleepLearningSummary.tsx`
+
+#### 4.2.5 发现页
+
+**是什么**：采集与筛选的「白盒控制台」——从原始采集到精选信号的每一步都可查看、可干预。
+
+**用户怎么用**：左栏是雷达心跳（源健康 / 采集中 / 异常）与三个标签——**信号流**、**信源质量**、**问题追踪**；可按领域、时间范围、信源筛选。
+
+- **信号流**：四层漏斗点击切换；卡片显示阶段徽标、过滤依据、所用画像版本、来源与处理记录；可只看「未评价」；可入库、评价、伴读、下载论文 PDF。
+- **信源质量**：逐源 30 日统计；「采集一次」「暂停 / 启用」「线索」（跳到该源的原始采集）。
+- **问题追踪**：见 4.3.1。
+
+**实现原理**：`/discovery/funnel` 给出四层计数；`/discovery/candidates` 按状态分页；`/sources/health` 计算 30 日信噪比；筛选进行中每几秒轮询 `/discovery/process` 显示进度；「停止」撤销租约。每张被过滤的卡片都带着 `reason` 与 `rule_id`。
+
+**核心价值**：推荐系统最常见的抱怨是「凭什么给我看这个 / 不给我看那个」——这里每一条都能点开看原因。
+
+> 源码：`frontend/src/workspace/DiscoverView.tsx`、`DiscoveryFeed.tsx`、`RadarCollection.tsx`、`useScreeningStatus.ts`、`api/sources.py`
+
+#### 4.2.6 评价与使用账本
+
+五档评价（高价值 / 有用 / 太浅 / 已知 / 没用）加上使用事件（收入智库、被引用、打开原文、MCP 取用、深挖暂存或忽略、选题采纳或忽略……）共同构成训练画像的唯一事实源。权重、防虚高规则、撤销墓碑与文章身份归一化见专题文档第 2 节。要点：同一目标同一动作 30 天只记一次；聊天只对答案里实际出现的引用编号记账；评价可撤销，撤销后等同于从未评价。
+
+> 源码：`usage.py`、`frontend/src/workspace/EvaluationBadge.tsx`
+
+#### 4.2.7 认知画像与每日睡梦
+
+**是什么**：Mica「越用越懂你」的部分。三层职责严格分开——**认知画像**是「现在对你的判断」；**每日睡梦巩固**是「每晚从你的评价里学出想看什么」；**睡梦调优**与**AI 寻源**是「把噪音挡在花钱的模型筛选之前」和「缺料时去找新来源」。模型只提建议，闸门、预算、校验、落库全由确定性代码执行。
+
+**用户怎么用**：
+
+| 入口 | 能做什么 |
+| --- | --- |
+| 顶栏「认知画像」抽屉 · 睡梦巩固 | 看每个主题的亲和度与深度底线；置顶 / 隐藏 / 调深度；调探索槽配额（0 / 10 / 20 / 30%）；概念可翻转、遗忘、手动添加；筛选准则可编辑可锁定；历史版本（最近 10 版）一键回滚；近 7 日巩固日志 |
+| 今日页「昨夜学习」摘要卡 | 一行摘要（复盘几篇、新增几条偏好 / 降噪 / 校准），展开直达巩固日志；补搜建议可「放弃 / 恢复」 |
+| 抽屉 · 睡梦调优 | 三分区：领域排除词、知识源采集调优、近期调优历史（每批可撤销）；建议默认不勾选 |
+| 设置「知识源与更新 → 更新与睡梦」 | 睡梦开关与时间（默认 `00:30`）、用模型归纳、自动补搜、逐领域联网找源授权、诊断明细 |
+
+**实现原理**：
+
+1. **画像是一份版本化的 JSON 投影**（`taste_models`，当前投影版本 9），存主题、概念与形态偏好、筛选准则、睡梦学习结果、域名信号、手动覆盖、追踪锚点。每次评价、改评、撤销都触发 **30 天公开账本全量重放**：按（领域，方向）隔离累计、半衰期 30 天衰减，再合并睡梦学习、回放手动覆盖。「没用」只做形态负票与排序惩罚，不扣概念分；「太浅」只抬深度水位，不降兴趣——所以不会越用越窄。
+2. **每晚睡梦巩固六步**（`sleep_review.py`，协议版本 4「语义偏好」）：入队——从前一自然日的反馈里按 7 个条件筛出可复盘项（公开、本人评价或有伴读证据、未撤销、证据已绑定……）；分组——按（领域，方向）建池，每组至少 2 篇正评、最多 6 正 + 3 负对照，同一篇只出现一次；装包——引文按 1600 → 600 → 240 → 96 字逐级截短；归纳——模型最多提 2 条**可被新材料证伪的选材偏好**，每条写明「偏好描述 / 什么算命中 / 什么不够 / 支持引文」；解码——逐项严校（引文必须逐字出现在该篇原文里、至少 2 篇不同事件的正评、不得引用同篇两次……），不合格即拒；提交——同一事务内标记样本、写诊断与补搜计划、发布新画像版本。任一评价在提交前被撤销，依赖它的结果一律丢弃。
+3. **两道回放门禁**：睡梦产出不直接生效。**反事实回放**取近 30 天已评样本，比较「加上 / 去掉这个新概念」的排序目标（0.7 × 成对排序分离度 + 0.3 × Top-5 效用），去掉后更好就剔除；**准则回放**用准则没见过的留出样本比较加与不加的胜率和 NDCG@5，任一下降即拒绝。通过后偏好加分沿 0.35 → 0.6 → 0.9 → 1.2 阶梯上调，有效期 30 天、靠新的正评续期。
+4. **睡梦调优**（`sleep_tuning.py`）：扫 7 天证据（人工评价「金池」、被筛掉的噪音「银池」、不限窗口的正向保护集）；先用本地规则 0 Token 出一版草案（新增领域排除词、问题检索源改词、建议屏蔽 / 降频）；有模型时再做两阶段提炼（按领域提炼排除词 → 按来源提炼改词，领域匿名化为 `d1`、`d2`，每晚 ≤12 次请求、20 万 Token）。改词须经检索词编解码校验并**试采通过**；应用前五道门禁（草案未过期、不撞保护词、屏蔽不丢独家好文、改词有试采回执、组合变更不断供）在一个事务里过完；每批可按差量撤销，撤销项 14 天冷却。
+5. **AI 寻源**（`source_recommendations.py`）：只在方向诊断发现「连续两周供给不足」的新缺口、或用户逐领域明确授权时才联网；只外发 8 个公开画像字段（方向用匿名名）；每领域推荐 2–3 个真实来源并逐条探针验真，未通过整批不落库；结果进候选，由用户登记、放弃或试采。
+
+**运行保障**：20 分钟租约 + 心跳续期；巩固每晚最多 4 次模型调用，单项最多 5 次尝试、指数退避；崩溃后未复盘项保留到下一轮补跑，不重复计费；无模型时本地规则照常提交，模型归纳一步标记降级。
+
+**核心价值**：推荐理由摊开给你看、改一处立即生效；学到的是「判断标准」而不是关键词；负增益的「学习」上不了线。
+
+> 源码：`taste.py`、`taste_scoring.py`、`sleep_review.py`、`sleep_tuning.py`、`query_codec.py`、`source_recommendations.py`、`discovery.py`（`sleep_due`）、`api/briefing.py`、`api/sleep_tuning.py`、`frontend/src/workspace/TasteModelDrawer.tsx`、`SleepLearningSummary.tsx`、`SleepTuningPanel.tsx`。全部阈值、权重表与诊断规则见专题文档 `mica_taste_sleep_design.md`。
+
+### 4.3 主动去找知识
+
+订阅与筛选是「等知识来」。这一组的三个功能是「出去找」：先确认库里有没有答案（问题追踪），没有就去外面找增量（定向深挖），找到的东西与库内证据一起研判（专题研究）。
+
+#### 4.3.1 问题追踪
+
+**是什么**：把「我现在需要答案、但智库还答不出」的问题挂起来。Mica 每分钟用 0 Token 在本地巡检一遍；一旦有新发布的知识页或新入库的资料能回答它，就提醒你，你确认后它归档为已回答。
+
+**用户怎么用**（发现页 → 问题追踪；今日页「聚焦与问题追踪」卡可快捷挂起）：
+
+| 操作 | 说明 |
+| --- | --- |
+| 新建待解问题 | 填问题本身（≤4000 字）、所属领域、一组**脱敏公开检索词**（≤500 字）。检索词是之后匹配与外搜的唯一依据，所以不要写内部项目代号 |
+| 查询知识库 | 立即巡检一次，不等下一拍 |
+| 标记无资料 | 转「证据不足」并进入 14 天冷却（可设 14–30 天），期间不重复提醒 |
+| 加入专题研究 | 把问题立项为一个专题，进入专题工作台持续补证 |
+| 发起定向深挖 | 以此问题为目标去外网找证据（见 4.3.2） |
+| 命中项 → 伴读精读 / 确认回答 | 打开命中的知识页精读；确认「这个修订回答了我的问题」 |
+| 重新追踪 | 对已回答 / 已证据不足的问题重开，旧答复移入历史 |
+| 月度关注回顾 | 命中率、冷却中数量、近 30 天未找到线索的主题 Top-5、60 天零使用的冷专题（锁定专题仅提示） |
+
+问题的一生：
+
+| 状态 | 含义 | 去向 |
+| --- | --- | --- |
+| `suggested` | 建议探针，等待用户确认公开检索词 | 确认 → `open`；忽略 → `dismissed`（90 天内不再建议） |
+| `open` | 追踪中，暂无线索 | 巡检命中 → `candidate` |
+| `candidate` | 有相关线索，记为「进展」 | 用户确认某修订 → `answered` |
+| `answered`（显示为已解决） | 已确认回答，触发过「问题回响」 | 可重开 / 归档 |
+| `insufficient` | 用户判定当前证据不足，冷却中 | 冷却结束或有新线索 → 恢复追踪 |
+| `dismissed` / `archived` | 已忽略 / 已归档 | — |
+
+**实现原理**：
+
+- **数据**：`knowledge_questions(id, revision_id, metadata, checked_seq)`，问题内容全在 `metadata`：文本、公开检索词、是否已确认、来源（`user` 用户手动 / `qa_miss` 问答未命中 / `studio_gap` 审计缺证）、关联信号、是否命中即通知、进展匹配、答复与答复历史、冷却与抑制时间。同一（文本，领域）的活跃问题自动去重。系统保留了把问答未命中、审计缺证自动挂成「建议探针」的通道（`POST /questions/suggest`），仍须用户确认公开检索词后才激活。
+- **巡检调度**：每拍取 `checked_seq` 落后于最新知识修订序号的问题，每批 6 个（上限 20）——没有新知识就不耗资源。
+- **匹配**（`_valid_matches`）：用统一检索内核做两次召回——同领域 Top-10 + 全库 Top-20，来源限知识页与入库资料；合并后在**固定读快照**内逐条复验：知识页须为 active、未被核验阻断，其证据摘录 / SHA / 行号须与来源资料当前修订完全一致；资料须未撤回、未归档。再做**覆盖率校验**：
+
+| 检索词构成 | 通过条件 |
+| --- | --- |
+| 纯英文 | 英文 / 数字锚点命中率 ≥0.5 |
+| ≥2 个英文锚点 + 中文 | 锚点命中率 ≥0.6 |
+| 纯中文 | 中文 2-gram 覆盖率 ≥0.4 |
+| 中英混合（其余） | 锚点 ≥0.5 且中文 ≥0.4 |
+
+  连字符 / 点连接的复合词按部件全部命中计。最多保留 15 条，同领域优先。全程只有本地全文检索与确定性校验，**0 Token**。
+- **命中与回响**（`check`）：出现「之前没见过的修订」且问题尚无答复时，触发 `question.satisfied` → 送达引擎以 **T0 / R4「问题回响」**即时提醒；同一修订靠进展记录去重，不会反复打扰。已确认答复所依赖的修订一旦变化、被撤回或不再有效，答复自动移入 `answer_history` 并重开追踪。
+- **确认回答**（`answer`）：须显式确认；所指修订必须在当前有效匹配里；必须是知识页——如果命中的是资料线索，要先精读发布为知识页。
+- **与其他功能的联动**：已确认的公开检索词成为画像的「追踪锚点」（外发时以「探针：」形式出现）；信号卡命中问题探针时直接具备 T0 资格；问题也是定向深挖的三种目标之一。
+
+**核心价值**：把「过阵子再查一下」这种最容易忘的事交给系统；它只在真正有新答案时出声，而且不花一分钱。
+
+> 源码：`questions.py`、`api/questions.py`、`delivery.py:on_question_satisfied`、`search/primitives.py:query_token_coverage`、`frontend/src/workspace/DiscoveryFocus.tsx`
+
+#### 4.3.2 定向深挖
+
+**是什么**：针对一个专题、一个待解问题或一篇文稿，去公开检索与学术引擎找「库里还没有的一手增量」，对照你已知的结论筛掉重复、科普与转述，产出可以直接暂存入库的证据线索。
+
+**入口**：
+
+- 智库 → 专题研究 → 选中专题 → 右栏「深挖证据」页签 →「定向深挖」（只挖当前专题）；
+- 发现页 / 今日页的问题卡 →「加入专题研究」→ 立项后在专题工作台深挖；
+- 工坊文稿工作台 → 针对当前文稿深挖（补齐审计指出的缺失证据）。
+
+**用户怎么用**：
+
+1. 发起时可选**意图**：`auto`（默认）、`evidence`（找实证、基准、案例、局限）、`latest`（找最新进展与版本）、`debate`（找反方质疑与替代路线）；可填一段「聚焦缺口」，可指定模型。
+2. 看进度：先出「计划」（渠道、将执行的检索、总步数），然后每一步检索实时报「成功 / 新增几条 / 累计几条」，再进入「精筛」，最后逐条吐出线索。全程可停止。
+3. 每条线索显示标题、来源、日期、影响类型、证据等级、关键参数、核心发现、为什么相关、建议动作。可以「入库」（暂存到智库，选专题）或「移出」（忽略）。
+4. 入库的线索出现在专题的「深挖证据」列表里，点「阅读正文」直接打开伴读工作台。
+
+**实现原理（十步）**：
+
+1. **取目标上下文**（`_target_context`）
+   - 专题：名称、所属专栏、子专题、研究范围（见 4.3.3）、该领域已确认的公开探针词、补充关键字（至多 4 个）、已知基线、本专题已有的线索 URL。已归档专题不可深挖（409）。
+   - 问题：须已确认公开检索词，否则 422。
+   - 文稿：标题、写作契约里「需证伪的缺口」、最近一次审计指出的缺失证据检索建议。只读公开安全字段，绝不读 `local_only` 正文。
+2. **加载已知基线**（`_load_known_baseline`）：专题若绑定了基线页，取其标题、摘要与至多 4 条关键断言；没绑定时取同专题最近 40 个知识页里与查询最相似的 2 篇摘要。上限 800 字，不调模型。
+3. **解析渠道**：命中生物医学特征词启用 PubMed，命中理工特征词启用 arXiv，两者都有则都用；联网搜索按搜索服务配置判断可用性。既无联网也无学术引擎时直接返回 `no_channel` 并引导配置。
+4. **规划检索**：规则拆词给出主查询（英文技术词 ≤6 个，不足 2 个时补 1 个中文词消歧）、缺口查询、子专题双词组、意图后缀，最多 7 条；再由模型（`research` 路由）围绕对象与条件补充至多 4 条正交查询——**模型只拿到标题、领域、专栏、子专题、缺口与补充词，绝不拿到基线**。补充关键字各自独立成一条，排在基线查询之后。
+5. **多渠道检索**：每条查询 × {公开检索， PubMed（6 条）， arXiv（6 条）}；意图为 `latest` 时前两条改用新闻主题。同一目标同一时刻只允许一次深挖（`exclusive_task`，否则 409）；每一步前检查用户是否已停止、研究范围的快照是否仍然有效。
+6. **去重合并**：URL 经 `canonical_signal_url` 归一，已有线索直接跳过；标题 Jaccard ≥0.8 视为同一篇合并，并累计被几次查询命中。
+7. **模型精筛**：最多 24 条候选（摘录截到 300 字）交给 `research` 路由的模型，对照已知基线与待核缺口，**只保留四类增量**——推翻 / 修正基线的 `counter_evidence`、刷新指标的 `data_update`、填补缺口的 `gap_fill`、一手的 `new_evidence`——最多 6 条，每条写明新提供了哪个观察、改变了哪项判断。无模型时走规则兜底：命中专题关键词且包含量化数据或来自学术来源，最多 3 条。绑定研究范围的专题模式下，`key_params` 必须逐字出自候选摘录，否则丢弃。
+8. **落库**：写入 `deep_intel_findings`（按目标 + URL 唯一，重复深挖不会重复入库），状态 `new`。
+9. **入库**（`keep_finding`）：每条线索独立的锁保证连点 / 超时重试只下载一次；已入库的直接返回。正文来源优先级：已取回的全文 > PDF 原件（下载并结构化抽取，保留页码）> 摘要快照并明示。带 `require_original` 时取不到原件即 409，提示先在阅读器「取回原文」。入库同时把线索标为 `kept`。
+10. **移出**（`dismiss_finding`）：未入库的标 `dismissed` 并记一条负向使用事件（喂给画像）；已入库的只从本专题证据链剥离（`detached_from_topic`），不删原件、不计负反馈。
+
+有新线索入库时，该专题的「合流研判」缓存随即失效，下次研判会纳入新证据。
+
+**核心价值**：不是「搜一下」，而是「知道你已经知道什么，只把能改变判断的东西带回来」；宁缺毋滥（没有真增量就明确告诉你 0 条）；带回的是原件不是二手摘要。
+
+> 源码：`deep_intel.py`、`api/sources.py`（`/deep-intel/*` 5 个端点）、`topic_column_prompts.py`（`PLAN`、`CURATE`）、`frontend/src/workspace/TopicResearchWorkbench.tsx`
+
+#### 4.3.3 专题研究工作台与专栏 AI 提炼
+
+**是什么**：把智库里的一个专栏变成持续追踪的「专题」——先用 AI 从专栏资料里提炼出值得长期追问的研究问题，立项后把库内证据与外网证据放在一张桌子上研判，最后导出简报或带进创作台。
+
+**用户怎么用**（智库 → 专题研究）：
+
+- **新建专题**：手填，或选一个知识专栏让 AI 提炼候选。提炼时可指定数量（1–5）、研究用途（工程研发 / 科学研究 / 技术评估）、隐私模式（默认 / 仅公开资料 / 仅此一次允许本机资料）、公开研究目标（≤200 字）。每个候选带名称、核心问题、需要核查的证据、1–4 条检索词、以及**出自专栏资料的逐字引文**。勾选后立项。
+- **专题工作台**：左栏是专题列表（新建、绑定专栏、补充检索词、钉选、归档 / 恢复）；右栏三个页签——**深挖证据**（库内原件与外网线索两组，可勾选）、「收集时间线」、**合流研判**（核心态势 / 深度拆解与边界 / 分歧与下一步 + 对比矩阵）。
+- **产出**：「简报」导出一页结论、对比分析表或汇报大纲，可推送到手机；「报告」把已入库的证据带进创作台起草。
+
+**实现原理**：
+
+- **专栏提炼**（`TopicColumnService.suggest_events`）：读取专栏下活跃资料，取每篇的伴读提炼或短摘（≤150 / 220 字）；按信任层级（人工核验 > AI 锚定 > 智库沉淀）与新鲜度排序，近重复合并，取前 20 篇 + 8 篇尾部；总输入不超过 5200 Token，超了逐篇剔除。提示词要求：找到具体观察、找出一个会改变判断的未知量、写成可回答的问题并说明什么证据会支持或削弱它；不得凭单篇推导跨来源分歧；输出前按已有专题的名称与核心问题排重。返回后逐条校验：字段长度上限（名称 60、问题 160、核查 200 字）、检索词 1–4 条、引文必须是所引资料短摘里 ≤120 字的连续原话并记录偏移。合格候选带快照哈希缓存；立项时再次校验快照未变（资料、专题或语言变了就要求重新提炼），建专题并写入版本化的研究范围 `topic_research_scope`（核心问题、核查项、证据引用、是否私有、研究用途）。
+- **研究范围的作用**：立项时引用的每篇资料按（修订号、可见性、短摘哈希）登记。之后每次深挖或研判前重新核对——任何一篇的修订变了、被改了可见性、短摘变了，范围即标记 `stale` 并拒绝继续（409「专题依据已变化，请核对原件」）。私有范围强制走本地模型，不允许「仅此一次」放行。
+- **合流研判**（`synthesize_topic`）：把勾选的库内证据（≤12 篇：标题、日期、摘要）与外网线索（≤20 条：时间线、影响类型、关键参数、摘要、关联理由）交给 `research` 路由模型，输出三段结论与 ≤6 行对比矩阵；没有实质分歧时不编造对立路线。结果按「证据哈希」缓存，证据没变直接复用。
+- **专题视图**（`get_topic`）：一次查询聚合同专题的库内证据（含可见性）、外网线索、冲突数、已有研判。
+
+**核心价值**：让「我对这个方向到底不知道什么」变成一张可执行的清单；每条研究问题都站在专栏里真实资料的原文之上；依据一变就提醒你复核，不会拿着过期的引文继续研判。
+
+> 源码：`topic_column.py`、`topic_research.py`、`topic_column_prompts.py`、`api/knowledge.py`（`/topics/*` 6 个端点）、`frontend/src/workspace/BranchCreateModal.tsx`、`TopicResearchWorkbench.tsx`、`TopicSynthesisPanel.tsx`、`TopicBriefModal.tsx`
+
+### 4.4 读透并沉淀
+
+#### 4.4.1 阅读器与精读伴读
+
+**是什么**：一个覆盖全屏的「AI 伴读工作台」——左边原文，右边伴读。原文是原件（网页正文、PDF 原件），伴读的每句话都能点回原文位置。
+
+**用户怎么用**（从任何信号卡、候选、资料、知识页点「精读 / 阅读正文」进入）：
+
+| 操作 | 说明 |
+| --- | --- |
+| 取回原文 | 全文 / 仅摘录 / 用浏览器打开（可见窗口，完成登录或人机验证后保存）/ 重新抓取；论文可重新抓 PDF |
+| 伴读 | 生成（流式，可停止、可重新伴读）、按技能模板（技术 / 学术 / 财报）、直接编辑报告、存为精读笔记 |
+| 定位 | 点伴读里的引用，左侧原文滚动并高亮对应段落；PDF 按页码定位 |
+| 追问 | 针对本篇继续提问；追问一律记为本机内容 |
+| 评价 / 收入智库 | 五档评价（绑定当前报告里的证据）；候选可直接「收入智库」 |
+| 外部阅读报告 | 取提示词去外部模型（如 Gemini）生成，再导入为外部报告，与内置报告同级使用 |
+| 关联文档 | 按概念筛选相关资料，多选后一键带进创作台 |
+| 多来源切换 | 信号簇有多个成员时下拉或上下篇切换 |
+| 知识页管理 | 专题标签、导出 Markdown、撤回、删除（可连带原始资料） |
+
+**实现原理**：
+
+- **原文取回**（`web_capture.py`，全库唯一入口）：先直连；被拦截、需登录或需验证时启动 Mica 自持的浏览器实例——优先无头自动取，失败则弹可见窗口让用户完成后取回。自动检测 Chrome / Edge / Chromium 内核，浏览器配置目录放在数据目录下（保留登录态、不进备份），闲置 15 分钟自动退出。
+- **证据协议**：流式 Markdown 报告强制五个二级章节；引用写成 `[pN]`（原文第 N 段，原文按约 1800 字切段）加 `> 原文逐字引文`；协议版本号随报告保存，升级后旧报告的引文按需重核。
+- **落库前核验**（`_verify_markdown_evidence`）：引用的段落必须存在；引文必须逐字属于该段；论点中的数字集合必须 ⊆ 引文中的数字集合；与引文在数值大小 / 条件 / 基线上的关系不得矛盾；重新生成的报告若丢了原有已核验证据，拒绝覆盖。核验版本 `CLAIM_VERIFICATION_VERSION = 6`。
+- **防重与恢复**：报告有 15 分钟租约（`reading.report_lease_seconds`），心跳续期，进程崩溃后自动恢复或清理；同一报告缓存复用。
+- **证据绑定**：评价时把当时看到的报告 ID 与引文写入 `observed_reading`，评价卡会显示证据覆盖度（短摘 / 外部 / 抽样 / 全文）。
+- **原件与修订**：取回的网页全文、PDF 原件、外部报告各自登记为不可变修订（`reading_source_revisions`、`reading_item_external_revisions`），全文升级走新修订，历史知识页的证据锚点不断裂。
+
+**核心价值**：AI 总结不再是「看着像」——每句都能一键跳回原文；拿不到原件时会明说，而不是拿摘要冒充。
+
+> 源码：`web_capture.py`、`reading_reports.py`、`reading_sources.py`、`reader.py`、`reader_prompts.py`、`api/reading_reports.py`、`frontend/src/workspace/TechnicalReading.tsx`、`ReadingOriginalPane.tsx`、`RelatedDocsPanel.tsx`
+
+#### 4.4.2 智库
+
+**是什么**：所有沉淀下来的东西的组织方式——领域之下挂专题，专题聚合资料、知识页、笔记与手机投喂。
+
+**用户怎么用**（智库页头 4 个标签 + 顶部「导入资料」）：
+
+- **知识专栏**：专栏卡片墙（按近期活跃 / 已有精选 / 历史归档筛选，可重命名）。点进专栏是左右栏工作台：左栏按资产类型（在库 / 核心 / 归档 × 精选文章 / 手机投喂 / PDF / 文档 / 笔记）、资料分组（增删改名）、本栏专题（「整合写文档」「进入专题研究」）筛选；右栏卡片流支持批量勾选（生成对比矩阵、去创作台、删除）、阅读正文、关联文章悬浮预览、五档评价、移入分组、专题标签、重命名、删除。
+- **专题研究**：见 4.3.3。
+- **最近变化**：按时间列出知识页的新增 / 更新 / 取代 / 矛盾等变化，含阶段与状态，已撤回标红。
+- **收藏与笔记**：Markdown 笔记带引用来源；可回伴读、可带进创作平台；笔记标注「AI 不可改写」。
+- **导入与解析**：导入本地文件或 HTTPS 网页；先选专题再提交；可勾选可见性（默认仅本机）。顶部状态条显示解析进度，可「继续整理 / 重试失败项」。资料详情页可审核摘录、标记为公开来源、本地化语言、提交为知识页、撤回、删除。
+
+**实现原理**：
+
+- **领域 / 专题两级模型**：领域由 `library_topics(topic, domain)` 绑定派生；资料与知识页上的 `primary_topic` 装的是**专题**，多专题写 `item_topics`（首位为主专题）。激活画像时为每个关注领域自动建同名默认专题；导入或手机投喂入库时未选专题就落到领域同名专题。
+- **可见性**：`local_only` / `public_source`。导入弹窗默认勾选仅本机；详情页「标记为公开来源」可放开，切回本机会同步收紧派生知识页的可见性并失效专栏派生缓存。
+- **资料整理**（`library_curation`）：处置档位 core / keep / review / merge / archive，整批原子应用与恢复，不改动文档修订；merge / archive 的资料会隐藏，被引用时拒绝处置。
+- **统一视图**（`unified_library`）：知识页与资料在 SQL 层 UNION 后统一过滤、计数、分页，按信任层级（L3 权威 / L2 锚定 / 智库沉淀 / 争议 / 本机）计数，不存在「只看前 50 条」的盲区。
+- **导入**：`import_item` 写入原件到对象库、生成首个不可变修订、抽取正文与结构；待核对摘录的资料状态为 `pending_review`，进收件箱提醒。
+
+**核心价值**：东西多了也不乱——领域管「大方向」，专题管「具体问题」；本机资料与公开资料从导入那一刻就分开管理。
+
+> 源码：`workspace.py`（`import_item`、`ensure_default_topics`、`update_item_visibility`）、`library_curation.py`、`relations.py`、`material_catalog.py`、`material_briefs.py`、`api/knowledge.py`、`frontend/src/workspace/LibraryView.tsx`、`ColumnWorkbench.tsx`、`ItemDetailView.tsx`
+
+#### 4.4.3 知识页发布与信任
+
+**是什么**：把一篇资料升格为「可被引用的知识」的正式手续——写清适用条件，过证据门与七维核验，产生一条不可变修订和若干条断言。
+
+**用户怎么用**：在资料详情或阅读器里「提交为知识页」：写适用条件（≤10000 字），选变化类型（新增、更新、加强、矛盾、取代、补充、关联、缺口 8 种；内容未变时系统判为「无变化」、不落新修订），确认发布。之后可「人工核验」升格、撤回、导出 Markdown、打专题标签。
+
+**实现原理**：
+
+- **双轴信任**——「来源是什么」与「被谁核验过」是两个独立维度：
+
+| 维度 | 取值 |
+| --- | --- |
+| 来源 `origin` | `user_provided` 用户导入 · `feed_metadata` 仅订阅元数据 · `external_readonly` 外部只读 · `studio_derived` 创作派生 · `signal_snapshot` 信号快照 |
+| 核验状态 `verification_state` | `unverified` · `ai_anchored` AI 锚定 · `human_verified` 人工核验 |
+| 信任层级 `trust_tier` | `human_verified` · `ai_anchored` · `archived_vault` |
+
+  未核验的导入不会因为「在库里」就冒充人工核验而获得排序加权。
+- **证据门**：只接受已审核摘录或 AI 锚定的来源，拒绝仅凭订阅元数据；逐项复验原文 SHA 链与摘录行号，任何一项不符即拒绝。
+- **七维核验门禁**（`VerificationGate`）：完整性、归因、蕴含、适用性、独立性、时效性、矛盾性七个维度，加访问与分发两项裁决；每个维度给 PASS / FAIL / UNKNOWN / CONFLICT / NOT_APPLICABLE；存在阻断裁决不得判通过。检测到矛盾且未显式允许「争议并列」时拒发。
+- **修订**：每次发布新增 `knowledge_revisions`（内容完全相同的 `NO_CHANGE` 不写）；页面含机制、方案与条件、权衡、开放问题四节，至多 10 条断言（可标关键）；阶段 `baseline` → `baseline_recent` → `steady`，基线期产物不参与送达与北极星指标；`payload_hash` 幂等防重复提交。
+- **升格与撤回**：人工核验升为 `human_verified` 并同步来源资料；撤回写入修订而非删除；撤权（资料被删或改回本机）会让依赖它的知识页显式失效并触发活文档守卫。
+- **派生可见性**：派生知识页取来源中更严的可见性。
+
+**核心价值**：智库里的东西分得清「一手还是二手」「谁核验过」；一条知识从诞生起就带着可复验的证据链。
+
+> 源码：`releases.py`（`publish`、`verify_to_l3`）、`gate.py`、`versiondiff.py`、`api/knowledge.py`
+
+#### 4.4.4 有据问答、检索内核与搜索
+
+**是什么**：全局搜索（`Ctrl/Cmd+K`）既是本地全文检索，也是带引用的 AI 问答。答案是「基于哪几篇」说清楚的。
+
+**用户怎么用**：
+
+- 左栏会话历史；顶部切换**「仅本地智库 · 0 Token」**或**「AI 智能融合」**，可限定专题范围、选择模型；提问可随时停止。
+- 右栏「关联参考文章」列出被引用的编号、标题、信任层级徽章与摘要，点击跳阅读器。
+- 回答可「存入笔记」（带引用）或「带 N 篇引用进工坊」直接起草。
+- 输入框下方是从专题簇生成的建议问题。问「库里有几篇…」这类统计问题直接 0 Token 回答。
+
+**实现原理**：
+
+- **五槽位检索微内核**：`processor`（分词、建查询、抽概念）→ `lexical`（两级 FTS5：文档级 + 块级）→ `vector`（默认空实现，预留 int8 量化表与 RRF 融合）→ `ranker`（`bm25_business` → `mmr_diversity`）→ `relation`（关联图）。插件经 Protocol 注册，可热替换。
+- **召回**：块检索上限 `max(limit×4, 48)`；文档与块两路并发；词法侧先按文档频次挑 2–3 个稀缺词做分层（库内低频词 > 英文 / 型号词 > 未入库中文），再分轮排除已满的作品（每作品最多 `max(2, min(4, limit/4))` 块），候选不足时回退到宽松表达式扩召回。
+- **业务加权**：FTS5 列权重标题 5.0、小标题 2.5、概念 3.0、摘要 1.5；`bm25_business` 对人工核验 ×1.25、AI 锚定 ×1.10、核心资料 ×1.15、知识页 ×1.08、标题命中正向词最多 +0.35；多路结果按 RRF（1/(60+名次)）融合；成稿结果每个作品最多 2 块；标题 Jaccard ≥0.72 且判定同题的通报折叠为一条。
+- **关联图**：以「概念 TF-IDF 余弦 ×0.78 + 标题 Jaccard ×0.35 + 共享概念数加成」打分，硬门槛是「≥2 个高 IDF 共享概念」或「1 个 + 标题 Jaccard ≥0.25」，得分 ≥0.28 才建边；边分反例证据 / 跨领域 / 同题纵深三类，每作品保留 12 条边，由「检索索引维护」调度器异步消化建边队列。
+- **增量同步**：触发器 + 变更日志 + `(库代际, 已同步序号)`（见 2.8）；日志保留最近 1000 条。
+- **对话**：`chat.retrieval_limit = 50`（上限 200）、`context_chars = 80000`（再按模型上下文窗口的 1.2 倍封顶、不低于 6000）、`excerpt_chars = 1800`；先取 `max(240, 2×limit)` 个块，按作品去重、同一作品只留一条（伴读报告让位于原始文档），带上最近 8 轮对话；系统提示要求智库优先、必须用 `[N]` 式编号、无命中转自由模式且禁止伪造编号。
+- **记账**：正则抓出答案里实际出现的编号，只对这些记 `cited_in_answer`；无命中记 miss（`qa_miss` / `mcp_miss`），进入近 30 天「未找到线索的主题」，供月度回顾与追踪锚点使用。
+- **隐私**：命中 `local_only` 而模型不允许时，自动改为仅公开重新检索，并在回答里声明跳过了 N 篇本机资料。
+
+**核心价值**：一个搜索框同时满足「快查」与「想清楚」；检索质量随核验状态分级，而不是谁字多谁排前；回答的每条依据都可点开核对。
+
+> 源码：`search/`（`port.py`、`manager.py`、`pipeline.py`、`plugins/*`）、`chat.py`、`retrieval_evidence.py`、`core/schema.py`、`frontend/src/workspace/SearchChatView.tsx`
+
+#### 4.4.5 收件箱
+
+**是什么**：所有「等你拿主意」的事的统一入口。它是派生视图——各业务对象里处于待决策状态的事项自动聚合，只持久化「延后」记录。
+
+| 类别 | 触发 | 你要决定什么 | 默认行为 |
+| --- | --- | --- | --- |
+| 定稿成果受影响 | 活文档守卫产生高 / 中危提醒 | 审阅影响，生成修订草稿或声明仍有效 | 高危永不自动批准 |
+| 存在冲突证据 | 知识页被核验门禁判为争议 | 核查双方证据，决定并列保留或补证 | 保持争议隔离，不自动升格 |
+| 锁定来源连续失败 | 锁定来源连续失败 ≥3 次 | 检查入口、网络或改为手工导入 | 保留锁定状态，指数退避，绝不自动删除 |
+| 待启用知识源 | 试采通过、等待正式启用 | 是否纳入周期采集 | 保持暂停 |
+| 打扰治理提案 | 某 T0 规则触发过多 | 是否降级为每日精选 | 保持原规则，不自动静默 |
+| 待核对原文摘录 | 用户导入的资料尚未绑定摘录 | 阅读原文并核对摘录，方可发布或对外定稿 | 保持本机待核对 |
+| 手机投喂条目 | 手机发来的链接或文件 | 勾选私密则入本机智库，否则送发现精选，或丢弃 | 仅暂存 |
+
+按影响分排序（高危 > 中危 > 低危），默认显示前 5 条，可展开全部；每条可「延后 24 小时」（1–720 小时）。手机条目按来源渠道分标签（飞书 / 微信 / 企业微信 / 钉钉 / 其他）。
+
+**核心价值**：需要人的地方一定找到人，不需要人的地方绝不打扰；每条都写明「不处理会怎样」。
+
+> 源码：`inbox.py`、`api/inbox.py`、`frontend/src/workspace/InboxView.tsx`
+
+### 4.5 让知识创造价值：创作工坊
+
+**是什么**：把高分信号、知识页、本机资料、问答引用变成可审计、可定稿、可发布、可做成演讲的成果；定稿之后继续替你盯着它的依据。
+
+工坊有三个工作面：**创作区**（进行中的草稿）、**创作机会**（选题库与活文档回响）、**我的产出**（全部 / 草稿 / 已定稿 / 已分发）。编辑器里是一条五阶段流水线：**2.撰稿 → 3.审计 → 4.定稿 → 5.发布**，画布可在阅读 / 编辑 / 差异 / PPT 之间切换。贯穿的原则是：**所有 AI 创作必须先带材料进创作台，不存在原地凭空生成。**
+
+#### 4.5.1 选题库
+
+- **备选区 / 临时区**：生成类选题先进临时区，`studio.temp_idea_retention_days`（默认 7 天）不处理自动清理（已开写或已收藏的除外）；手动新建进备选区长期保留；可互移。
+- **三个来源**：基于高分信号刷新（确定性规则，0 Token；数据为近 20 篇活跃 / 争议知识页 + 近 10 条 T0/T1 信号）；AI 精炼专栏选题（`writing` 路由，每次 3 条，失败回退到信号簇）；手动记录。
+- **精选与删除**：「精选」置顶；删除写墓碑 `studio_idea_tombstones`，同一选题键不会因刷新复生。
+- **去向**：升为专题研究，或起草。
+
+#### 4.5.2 起草与写作契约
+
+从信号卡、阅读器关联文档、专栏多选、笔记、问答引用、专题简报任一处点「去创作」，弹出统一的起草框：选文档形态（5 种：团队技术分享文档、微信公众号长文、架构技术调研备忘、多方案横向对比、文献 / 论文精读）、目标读者、目标篇幅（短 / 中 / 长 / 超长 4 档）、撰稿方式（人工 / AI）、写作要求，并指定一篇主文与其余关联文章。创建时写入一份**写作简报**（核心问题、目标读者、证伪条件与缺口），后续撰稿、审计与深挖都以它为准；文档形态决定审计侧重（对比类看同口径正面比较，方案类看权衡取舍与回退机制）。
+
+材料装填按类型截断（作主文时：知识页 10000 字、原文节选 6000、资料 12000、笔记 10000；仅作关联时约减半），总语料不超过 `writing.max_item_chars`（默认 40000）；篇幅档位（短 800–1500 / 中 2500–4000 / 长 5000–8000 / 超长 10000–16000 字）写进提示词。AI 撰稿流式输出，标 `author_mode = ai`；无模型时落「骨架汇总」并注明。
+
+#### 4.5.3 共创改稿
+
+编辑器内的对话（`writing` 路由）：可钉选 ≤6 条知识页 / 笔记 / 资料作核心参考（合计 16000 字）；可要求局部修改（锚定段落须在全文唯一，否则 409）、整篇改写、扩写或压缩；局部改稿带防回声检测（模型若把未要求改动的段落也重写，则拒收）；每次带最近 12 轮；每轮改动产出结构化差异卡（+x / −y 行）。对话里可以顺手发起定向深挖，把深挖证据「引用入库」，或引用知识页。含本机资料而模型非私有边界时须「仅此一次」放行，否则 403 且不降级落库。
+
+#### 4.5.4 审计
+
+| | AI 审计 | 人工审计 |
+| --- | --- | --- |
+| 做法 | 独立模型按准确 / 严谨 / 深度 / 清晰四维打分 | 只记录通过 / 退回结论与备注 |
+| 判定 | 默认权重 30 / 25 / 25 / 20，通过线 8.0，退回线 6.0；结论三态 pass / revise / block，服务端按加权分重算；门禁按出口不同（内部稿 `work_output`、对外稿 `studio_publication`） | 用户结论 |
+| 硬规则 | 模型调用失败一律不判通过；本地结构检查（证据、配图）照常执行并挂阻断项 | 同左 |
+
+审计绑定「修订 + 来源 + 证据快照」的基线哈希；稿件或证据一变，审计失效，必须重审。
+
+#### 4.5.5 定稿
+
+每个（文稿，修订）只产生一份不可变发布（重复调用返回既有对象），并登记稿件引用了哪些知识页与断言（`output_claim_refs`）。规则：存在阻断项不得定稿；AI 撰稿的**首次**定稿必须经 AI 审计或人工审计通过且审计未失效，不允许跳过；人工撰稿可直接定稿，系统生成一条「人工跳过审计」的合成记录。定稿须声明用途（内部 / 对外）。AI 稿对外发送前强制校验「最新发布与当前修订一致」。历史版本可查看、回退、对比（分栏 / 统一视图）、删除。
+
+#### 4.5.6 发布中心
+
+为每个渠道从定稿生成**渠道变体**，状态机：`variant_draft → preflight_passed → approved → pushed_to_draft → published_manually`；内容或公众号配置一变，已批准的变体被打回重做。
+
+- **渠道**：微信公众号、Markdown 博客、微博。
+- **公众号**：在设置里填 AppID、作者与密钥并可测试；推送前须预检通过、授权快照与正文哈希一致、AppID 匹配；按内容指纹 + 重试令牌 + 每文稿文件锁去重；推送结果未经人工核对前重推返回 409。
+- 可回填配图回执，标记「已人工发布」。
+
+#### 4.5.7 演讲 PPT
+
+- **引擎二选一**：请求指定 > 创作台设置 > 默认 NotebookLM。
+  - **原生引擎**：模型（`writing` 路由）先输出严格 JSON 大纲（封面 + 正文 ≤16 页，版式限 7 种：KPI 卡片、双栏、三栏、对比表、架构分层、时间线、总结行动），再用 python-pptx 渲染成**全页可编辑**的 16:9 PPTX；4 套内置主题色板；讲者风格 6–9 页，其余风格 9–13 页。
+  - **NotebookLM**：经官方 CLI 走「建笔记本 → 加来源 → 等待就绪 → 生成幻灯片（最长 10 分钟）→ 下载」；外发前做隐私拦截；可自动删除远端笔记本；产物可再套企业母版。
+- **风格技能**：内置 11 个风格目录，每个是一份声明式提示词——锐利建筑感极简、反重力极简 AI 产物、现代新经济媒体、轻熟杂志图文编辑、维他命数字新波普、构成主义科技蓝图、新复古像素开发者、运动竞技高能冲击、苹果棚拍样机高端、默认演讲，以及私有母版「盛科企业官方底版」；frontmatter 的 `engines` 声明适用引擎（仅默认、极简、现代媒体、企业母版 4 个支持原生引擎，其余只走 NotebookLM）；也支持纯自定义提示词。
+- **企业母版**：私有风格 `centec_corporate` 带 `template.json` 与母版 `.pptx`——指定封面 / 正文 / 结尾版式名、是否替换封面与追加结尾、上下边距与裁底比例（裁掉外部工具的水印）。该目录列入私有路径，公开发布时剔除。
+- **缓存**：按「修订 + 正文哈希 + 格式 + 风格 + 技能 + 提示词 + 语言 + 引擎 + 母版」指纹复用产物；预览由 LibreOffice 转 PDF 缓存。
+
+#### 4.5.8 配图库与导出
+
+- **配图库**：共享图组（建组 / 改名 / 删除、上传、批量删除），文稿配图上传与引用。
+- **导出**：Markdown、分享 HTML、证据附录、分享卡。
+
+#### 4.5.9 活文档守卫
+
+- **触发**：知识页发生 UPDATE / SUPERSEDE / CONTRADICT / RETRACT，或资料被撤权。
+- **匹配**：按论断 ID、章节 + 家族锚点、证据条目三路匹配 `output_claim_refs`。
+- **分级**：关键论断被推翻 / 取代 / 撤回 → 高；关键论断被更新 → 中；其余低；撤权一律高。
+- **处置**：「生成修订草稿」（只新建「影响复核修订」草稿，绝不自动改定稿）、「标记仍然有效」（必填理由 ≤2000 字）、忽略。高危同时触发 T0 点破提醒（R3）。
+
+#### 设计中、尚未实现
+
+`docs/mica_studio_auto_pipeline_design.md` 描述的「工坊自动流水线」（按计划自动选题 → 起草 → 审计）目前是设计稿：代码中没有流水线运行表与定时触发，选题批生成仍是确定性规则且无调度入口。
+
+**核心价值**：AI 写的每一步都留痕、可审计、可回退；「定稿」不是终点而是守卫的起点。
+
+> 源码：`studio.py`、`studio_service.py`、`ppt_native.py`、`ppt_template.py`、`notebooklm_cli.py`、`studio_ppt.py`、`wechat_mp.py`、`api/studio.py`、`frontend/src/workspace/StudioView.tsx`、`StudioWorkbench.tsx`、`StudioActions.tsx`、`StudioPptPreview.tsx`、`SharedFigureLibrary.tsx`、`VersionCompareView.tsx`
+
+### 4.6 送到手边与开放
+
+#### 4.6.1 分级送达
+
+**是什么**：决定「哪条现在就叫你、哪条等早报、哪条根本不用提」的一套规则，加上把消息真正送出去的通道。
+
+**用户怎么用**：设置「推送与手机 → 主动推送」里选通道、填凭据、测试；每条规则可开关、可改时间与上限。手机上收到的每条消息附一个一次性反馈短链，点一下就完成「高价值 / 有用 / 没用」评价并写回账本。
+
+**四档节奏**（默认值，均可调）：
+
+| 档位 | 何时送 | 每日上限 | 送什么 |
+| --- | --- | --- | --- |
+| T0 点破 | 发生即送 | 2 | ① 你已有相关文稿的知识被更新 / 取代 / 矛盾 ② 锁定来源发了新内容 ③ 定稿成果受高危影响 ④ 追踪的问题有了回响 |
+| T1 每日精选 | 每天 08:00 | 5 | 其余稳定期新知识，按简报头条挑 |
+| T2 周报 | 每周一 08:30 | — | 固定七段式周报 |
+| T3 | 预留 | — | — |
+
+- 免打扰 22:00–08:00：期间的非紧急 T0 标记「免打扰顺延」，到期一并送出。
+- 通道四类：IM webhook（飞书 / 企业微信 / 钉钉 / Slack / 通用 5 种模板）、邮件 SMTP、私密 RSS、每日 Markdown 文件。
+- 某条 T0 规则触发过密时，收件箱会出现「降级为每日精选」的提案——只提议，不自动静默。
+
+**实现原理**：
+
+- 事件驱动：订阅「知识已发布」事件，`on_knowledge_published` 按规则定档并落 `delivery_items`；T0 立即投递，T1 进 `daily_briefings` 池等窗口。
+- 基线期产物与「无变化」不送达。
+- 规则与通道存 `delivery_rules` / `delivery_channels`，运行期调整留痕到 `delivery_proposals`。
+- 投递以 `.delivery.lock` 文件锁串行，`delivery_receipts` 记幂等回执——重启、重试都不会重复发。
+- 受限通知去敏（P01）：`local_only` 内容不向第三方渠道发送标题、摘要或相关性，只提示「有新内容，请到桌面查看」。
+- 排程器每分钟一拍：检查免打扰是否结束、是否到了 T1 / T2 窗口，再按各档剩余上限取出到期的「已排队 / 免打扰顺延」条目发送。
+
+**核心价值**：打扰次数有硬上限；每条消息都说得清「为什么现在告诉你」。
+
+> 源码：`knowledge/delivery.py`、`api/delivery.py`、`frontend/src/channels/PushPolicySettings.tsx`
+
+#### 4.6.2 手机连接与 IM 通道
+
+**是什么**：Mica 的手机侧——把手机上刷到的东西喂进来，把提醒、简报、收件箱和远程控制带到手边。
+
+**支持平台**：飞书（长连接卡片）、个人微信、企业微信、钉钉。
+
+**用户怎么用**：
+
+- **连接**：设置「推送与手机 → 即时通信」选平台、扫码或填凭据，测试通过后启用。
+- **投喂**：把链接、文件、文字转发给机器人。可勾选「私密」（只入本机智库）；入库要选领域与专题。文件直取 PDF 原件；网页自动取正文（≥120 字）；取不到的受限站点进收件箱，由你在桌面取回。
+- **收推送**：默认 08:30 早报；T0 评分 ≥8.0 即时推（每天最多 3 条）；18:00 推收件箱待办；周一 09:00 周报。
+- **对话**：引用回复一条推送继续追问；`/skill` 按技能精读；直接提问（未开启内置模型时走 0 Token 本地检索）；用编号选候选。
+- **远程控制**：设置「推送与手机 → 远程运维」开启。状态、健康、切换模型、立即采集、刷新简报、改推送策略、重启服务等 15 个动作；高危动作需在 60 秒内输入 4 位验证码。
+- **评价**：卡片上的三档下拉（高价值 / 有用 / 没用），与桌面同一套词。
+
+**实现原理**：
+
+- **插件契约**：`ChannelPlugin` 规定 17 个运行时回调（收消息、发文本 / 卡片、按钮回调、健康检查等），`channels/hub.py` 按配置装载；飞书走 WebSocket 长连接，不需要公网地址。
+- **引擎流水线**（`channels/engine.py`，按优先级）：附件 → 高危动作确认 → URL 投喂（单条消息 ≤5 个）→ 引用回复追问 → `/skill` → 控制命令 → 编号槽位 → 未开模型时本地检索 → 自由问答。
+- **去重与状态**：`im_event_dedup` 按事件 ID 去重；`im_peer_state` / `im_message_contexts` 记会话；`im_delivery_log` 记投递。
+- **平台差异由适配器吸收**：飞书卡片 ≤3800 字、个人微信文本 + 槽位 ≤3200、企业微信 ≤4096、钉钉 Markdown ≤4000；附件大小跟随系统设置的原件上限（默认 50 MB）。
+- 所有 AI 回复受统一取消与预算约束；关闭内置模型时只做本地检索。
+
+**核心价值**：手机既是入口也是遥控器；喂进来的东西走的是和桌面完全相同的筛选—入库—可见性链路。
+
+> 源码：`channels/`（`base.py`、`hub.py`、`engine.py`、`ingest.py`、`push.py`、`control.py`、`commands.py`、`store.py`、`ops.py`、`plugins/`）、`channels/api.py`、`frontend/src/channels/ChannelsSettings.tsx`、`PushPolicySettings.tsx`、`RemoteOpsSettings.tsx`
+
+#### 4.6.3 MCP 与 Skills
+
+**是什么**：对外的两个口——MCP 让别的 AI 助手读你的智库；Skills 让你用 Markdown 文件改写 Mica 的 AI 行为。
+
+**MCP：8 个只读工具**
+
+| 工具 | 作用 |
+| --- | --- |
+| `search_knowledge` | 检索知识页与资料块 |
+| `get_knowledge` | 取知识页当前内容与修订 |
+| `get_evidence` | 取断言对应的原文证据 |
+| `list_changes` | 列最近变化 |
+| `get_domain_brief` | 取某专题简报 |
+| `verify_statement` | 核验一句话是否被智库支持 |
+| `list_skills` / `get_skill` | 列出 / 读取技能 |
+
+- 接入方式：HTTP JSON-RPC（`/api/v1/mcp`）或 stdio；设置「高级 → MCP」可查看工具清单与连接信息。
+- **红线**：所有读取强制按 `public_source` 过滤，本机资料永不出 MCP；工具只读。
+
+**Skills**
+
+- 一个技能 = 一个目录 + 一份 `SKILL.md`（YAML frontmatter：`name`、`description`、`engines` 等 + 指令正文），≤128KiB；解析与安全校验只用标准库。
+- 三层来源、同名覆盖：内置 `skills/builtin` → 用户目录 → 额外目录；目录热加载，改文件即生效。
+- 三个槽位：`reader`（伴读精读范式）、`studio`（写作与审计范式）、`ppt`（演示风格，11 个）；共 22 个内置技能。
+- 使用处：阅读器「按技能伴读」、IM `/skill`、创作台选风格；也可经 MCP 读取。
+
+**核心价值**：不改代码就能调教 AI 的做法；对外只给「读」，且只给公开的部分。
+
+> 源码：`mcp_server.py`、`api/mcp.py`、`api/skills.py`、`skills/`（`loader.py`、`registry.py`、`spec.py`、`builtin/`）
+
+### 4.7 运维：数据、备份、清理、日志、更新
+
+**数据都在哪**：全部在数据目录 `.data/` 下，整目录可搬走。
+
+| 路径 | 内容 |
+| --- | --- |
+| `runtime.sqlite` | 主库（WAL 模式，120 张表）：知识、信号、画像、睡梦、创作、送达、配置 |
+| `search_index.db` | 派生检索库（24 张表）：FTS5、关联图、变更日志；可随时重建 |
+| `objects/sha256/xx/…` | 内容寻址对象库（原件、PDF、网页快照），同内容只存一份 |
+| `catalog.d/`、`figures/`、`skills/`、`llm_providers/` | 目录配置、配图、用户技能、模型厂商配置 |
+| `.mica-browser/` | 内嵌浏览器 profile（保留登录态，不进备份） |
+| `backups/` | 备份包 |
+
+**备份**（设置「数据与关于 → 备份」）：单卷格式 v2 与分卷格式 v3，v1 旧包仍可读；分卷每卷 4GiB，总量 ≤20GiB、≤10 万个文件；清单逐文件 sha256（清单 ≤32MiB）；恢复时逐文件校验，不符即止。备份期间落 `.backup-holds` 屏障——GC 与清理不得回收对象，避免备份到一半对象被删。
+
+**清理中心**（设置「数据与关于 → 清理」）：8 类可清理项分三档——
+
+| 档 | 类别 | 默认 |
+| --- | --- | --- |
+| 安全 | 无引用的内容对象 · 无归属的论文下载残留 · 全文索引碎片与数据库空闲页 | 勾选 |
+| 数据 | 发现页已降噪候选 · 发现页长期未入库候选 · 选题库临时区过期 · 孤儿信号簇 | 不勾选 |
+| 备份 | 历史备份与迁移遗留 | 不勾选 |
+
+流程固定为 预览 → 执行 → 记 `cleanup_journal`；预览之后数据若已变化则拒绝执行（fail-closed）。
+
+**GC**：对象回收按「可达性」——从资料修订、知识页、阅读来源出发标记，不可达才进 `gc_plans`，执行留 `gc_journal`。
+
+**日志与用量**：统一 `mica.log` 加 `runlog` 结构化打点（方括号内为英文任务名，模型显示别名）；`usage_events`（检索命中 / 未命中）、`model_token_usage_daily`（按应用记 Token 与费用）、`budget_ledger`（预算流水）。
+
+**更新**：右下角更新弹窗定时调 `/updates/check`（GitHub / Gitee 的 latest.json）；档位为「仅提醒」，按平台给直链。
+
+**核心价值**：数据是普通文件；删任何东西之前先预演；备份不会被并发清理破坏。
+
+> 源码：`knowledge/storage.py`、`backup.py`、`api/storage.py`、`knowledge/runlog.py`、`frontend/src/workspace/CleanupPanel.tsx`
+
+## 5. 数据、安全与可控性
+
+### 5.1 数据模型
+
+主库 120 张表按域分组（检索库另有 24 张派生表，可重建）：
+
+| 域 | 主要表 |
+| --- | --- |
+| 资料与修订 | `items`、`item_revisions`、`item_topics`、`item_groups`、`library_topics`、`library_curation`、`external_documents`、`external_connectors` |
+| 阅读与证据 | `reading_item_sources`、`reading_source_revisions`、`reading_source_captures`、`reading_reports`、`reading_item_external_revisions`、`external_reading_reports`、`reading_evaluations`、`document_reader_chats` |
+| 知识页 | `knowledge_pages`、`knowledge_revisions`、`knowledge_claims`、`knowledge_questions`、`knowledge_requests`、`verification_results`、`user_notes` |
+| 信号与发现 | `signal_clusters`、`signal_cluster_members`、`signal_exposures`、`feed_sources`、`feed_candidates`、`feed_daily_budget`、`discovery_*`（9 张）、`source_collect_outcomes`、`source_startups`、`daily_briefings`、`supplemental_searches`、`paper_downloads`、`probe_triggers` |
+| 深挖、问题与问答 | `deep_intel_findings`、`miss_events`、`topic_research_scope`、`topic_synthesis_cache`、`topic_column_suggest_cache`、`research_chat_sessions`、`research_chat_messages` |
+| 品味与睡梦 | `taste_models`、`taste_recheck_scopes`、`profile_*`（4 张）、`domain_branches`、`sleep_review_*`（5 张）、`sleep_query_cooldowns`、`sleep_tuning_*`（4 张）、`autonomy_logs` |
+| 创作 | `outputs`、`output_revisions`、`output_chat_messages`、`output_claim_refs`、`studio_ideas`、`studio_idea_batches`、`studio_idea_appearances`、`studio_idea_tombstones`、`studio_audits`、`studio_releases`、`studio_wechat_pushes`、`channel_variants`、`figure_groups`、`creator_profile`、`material_briefs`、`impact_notices` |
+| 送达与通道 | `delivery_rules`、`delivery_channels`、`delivery_items`、`delivery_proposals`、`delivery_receipts`、`feedback_records`、`feedback_tokens`、`im_*`（4 张）、`mobile_inbox_items`、`inbox_snooze` |
+| 运行 | `workspace_settings`、`workspace_meta`、`storage_quota`、`usage_events`、`model_token_usage_daily`、`budget_ledger`、`gc_plans`、`gc_journal`、`cleanup_journal`、`import_runs`、`export_runs`、`search_changelog`、`search_generation` |
+
+### 5.2 安全与隐私红线
+
+| 红线 | 落点 |
+| --- | --- |
+| 只监听本机 | 默认 `127.0.0.1:8961`；校验 Host 头，非回环主机名一律拒绝，防 DNS 重绑定 |
+| 本机资料不外发（P01） | 模型未声明「私有执行边界」时：问答自动剔除 `local_only` 并声明跳过 N 篇；深挖只读公开安全字段、绝不读本机正文；工坊可「仅此一次」确认外发，否则 403 且不降级落库；开启「绝对禁止外发本地私有资料」后无模型可用即拒发 |
+| 不靠删字段外发 | 公开分享卡、对比矩阵若混入本机私有推演，禁止「删掉私有字段就发」，必须基于公开来源单独生成 |
+| 对外只读 | MCP 仅 8 个只读工具，强制公开过滤；Skills 为只读 API |
+| 通知去敏 | 第三方渠道不接收 `local_only` 的标题、摘要与相关性 |
+| 可见性继承 | 派生知识页取来源中更严的可见性；资料切回本机时连带收紧 |
+| 远程操作二次确认 | IM 高危动作 60 秒验证码；公众号推送需人工授权快照且与正文哈希一致 |
+| 凭据与日志 | 模型厂商配置存数据目录 `llm_providers/`（热加载），通道配置存通道 store；日志只打模型别名 |
+
+### 5.3 可控性：自治分级与护栏
+
+**自治模式**（设置「高级 → 自治模式」）：二选一——**默认自动演进**（按采集与使用情况应用允许自动处理的配置变更）或**严格手动**（所有变更由你确认）；另有独立开关「绝对禁止外发本地私有资料」。
+
+**自动动作留痕可撤销**：`autonomy_logs` 记录三类自动动作——调整来源采集间隔、新源试采转正、更新推送规则；严格手动模式下这些只成为提案；每条都可撤销。通用的 `log_auto_action` 记录函数目前没有调用方，为后续更多自动动作预留。
+
+**护栏**：
+
+- 所有 AI 操作可停止（见 2.7）。
+- 预算硬上限：每日费用与请求数封顶，超限停发模型请求（见 4.1.2）。
+- 长任务有租约 + 心跳 + 断点续跑，进程崩溃不留半成品状态。
+- 关键写入带幂等键与文件锁，重复提交返回既有对象。
+- 高危事项永不自动批准；清理、撤权、外发都要人点头。
+
+### 5.4 升级与兼容
+
+- 表结构迁移在启动时幂等执行（缺表建表、缺列补列），不删表、不改语义。
+- 配置以 `defaults_version` 做升级迁移：只替换仍是旧默认值的项，用户自定义保留。
+- 从 v0.1.10 升到 v5 架构线数据零迁移；备份格式向前兼容（v1 可读）。
+
+## 6. 现状与边界
+
+**已实现**：第 3、4 章所述流程与功能均在当前代码中可运行。
+
+**预留、尚未启用**：
+
+- 向量检索槽位默认是空实现（int8 量化表与 RRF 融合接口已留），当前召回完全依赖词法 + 业务加权。
+- 送达 T3 档位预留。
+- 创作工坊自动流水线仍是设计稿（见 4.5 末）。
+- 通用自动动作日志 `log_auto_action` 暂无调用方。
+
+**边界**：
+
+- 定位是单机单用户的个人智库：不做多租户、账号与细粒度权限。
+- 外部依赖：模型 API（必需）、搜索服务（定向深挖用，可配）、NotebookLM CLI 与 LibreOffice（演讲 PPT 可选）。
+- 规模：3 万篇实测检索约 0.33 秒；10 万篇下唯一的硬瓶颈是智库统一列表每页要做 3 次全表扫描。
+- 安装包覆盖 Windows 与 Linux（amd64 / arm64）。
 
 ## 附录 术语表
 
-- **分层配置中心（`runtime_config`）**：界面设置存 SQLite、59 个底层运行参数存 `defaults.toml` 并由 `<数据目录>/runtime.toml` 按 `mtime_ns` 局部覆写热生效的双层配置架构。
-- **两段异步接力（`feed_candidates` 水位线 + `screen_wake`）**：采集与筛选对外合并为一条自动更新流水线，对内通过待筛最大 `seen_at` 水位线与专属 `asyncio.Event` 实现零竞态接力。
-- **专题深挖（`deep_intel`）与问题追踪（`questions`）**：前者对照分支基线页与核心断言按需外搜真增量证据；后者在本地智库 0-Token 增量巡检待解问题，命中后推送「问题回响」。
-- **睡梦巩固（`sleep_review`）与睡梦调优（`sleep_tuning`）**：夜间正交双层学习架构——前者管正向兴趣软权重与补搜，后者管去噪与源头提纯（领域排除词增量、检索源 Query 重写、低价值源屏蔽）。
-- **声明式 Skills（`mica/skills/`）**：`reader`/`studio`/`ppt` 三域内置提示词模板热加载注册表，支持本地目录局部覆盖且只读暴露。
-- **双轴信任模型**：将资料来源属性（`origin`）与核验状态（`verification_state` / `trust_tier`）分离，确保未核验导入不冒充人工核验参与检索排序加权。
+| 术语 | 含义 |
+| --- | --- |
+| 信号 / 信号簇 | 一条采集到的内容 / 同一事件的多条信号合并成的簇 |
+| 候选 / 精选 / 头条 | 通过筛选的信号 / 进入简报候选池的 / 简报顶部重点条目 |
+| 认知画像 / 投影 | 由评价与使用账本重放得到的偏好模型 / 其可读的标签与权重视图 |
+| 睡梦 / 调优 | 夜间对信号的语义偏好归纳 / 提炼并校验新偏好规则的两阶段过程 |
+| 资料 Item / 修订 | 入库的一手材料 / 其不可变版本 |
+| 知识页 / 断言 | 从资料升格出的结构化知识 / 其中可单独核验的陈述 |
+| 信任层级 | `human_verified` 人工核验 > `ai_anchored` AI 锚定 > `archived_vault` 未核验 |
+| 证据门 / 七维核验 | 发布前的来源与摘录校验 / 完整性、归因、蕴含、适用性、独立性、时效性、矛盾性 |
+| 领域 / 专题 / 专栏 | 画像里的大方向 / 挂在领域下的具体问题 / 专题在智库里的呈现 |
+| 定向深挖 / 问题追踪 | 针对专题主动去找增量知识 / 长期跟踪一个未解决的问题 |
+| 活文档 | 已定稿、仍被守卫盯着依据是否变化的成果 |
+| T0–T3 | 送达四档：点破 / 每日精选 / 周报 / 预留 |
+| `local_only` / `public_source` | 仅本机可见 / 可进入模型与外部通道 |
+| P01 | 本机私有资料不外发的隐私规则 |
+| 租约 | 长任务的占用凭证，带心跳与超时回收 |
+| L0–L4 | 五层单向依赖架构（见第 2 章） |
+
+
+
+

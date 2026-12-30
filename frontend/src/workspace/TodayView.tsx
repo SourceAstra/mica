@@ -38,6 +38,7 @@ export function TodayView({
   refreshKey,
   onTasteRevision,
   openKnowledge,
+  openItemId,
   openOutput,
   openInbox,
   openProfile,
@@ -55,6 +56,7 @@ export function TodayView({
   refreshKey: number;
   onTasteRevision: (rev: number) => void;
   openKnowledge: (id: string) => void;
+  openItemId: (id: string) => void;
   openOutput: (o: Output) => void;
   openInbox: () => void;
   openProfile: (suggestion?: DiscoveryQuerySuggestion) => void;
@@ -426,7 +428,10 @@ export function TodayView({
 
             {(briefing?.probes || []).slice(0, 3).map((q) => {
               const hit = q.demand_state === "satisfied" || Boolean(q.answer?.knowledge_id) || (q.matches && q.matches.length > 0);
-              const targetKnowledgeId = q.answer?.knowledge_id || q.matches?.[0]?.id;
+              // 命中可能是资料库条目：按 source_type 分流路由，恒按知识页会打开不存在的页面
+              const target = q.answer?.knowledge_id
+                ? { id: q.answer.knowledge_id, source_type: "knowledge_page" as const }
+                : q.matches?.[0];
               return (
                 <div
                   key={q.id}
@@ -440,12 +445,12 @@ export function TodayView({
                   }}
                 >
                   <div style={{ minWidth: 0 }}>
-                    {hit && targetKnowledgeId ? (
+                    {hit && target?.id ? (
                       <button
                         type="button"
                         className="workspace-text"
                         style={{ textAlign: "left", whiteSpace: "normal", padding: 0, fontWeight: 600 }}
-                        onClick={() => openKnowledge(targetKnowledgeId)}
+                        onClick={() => (target.source_type === "item" ? openItemId(target.id) : openKnowledge(target.id))}
                       >
                         {q.text} →
                       </button>

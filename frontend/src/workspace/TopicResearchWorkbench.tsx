@@ -25,7 +25,7 @@ import type { AiOperation } from "./aiOperation";
 import { AiStopButton } from "./AiStopButton";
 import { api, message } from "./api";
 import { BranchCreatePage } from "./BranchCreateModal";
-import { CreateOutputModal, type CreateOutputPreset, type CreationRefItem } from "./CreateOutputModal";
+import { creationRefs, type CreateOutputPreset } from "./CreateOutputModal";
 import { findingDisplay } from "./deepIntel";
 import { DigKeywordsModal } from "./DigKeywordsModal";
 import { fetchAppTimeoutMs } from "./modelPool";
@@ -37,7 +37,6 @@ import { RESEARCH_USE_LABELS } from "./types";
 import type {
   DeepIntelFinding,
   DomainBranch,
-  Output,
   ResearchTopicView,
   TopicLinkedColumn,
   TopicResearchIntent,
@@ -412,6 +411,29 @@ function TopicBindColumnModal({
   );
 }
 
+function writingPreset(topic: ResearchTopicView): CreateOutputPreset {
+  if (topic.research_scope?.private || topic.research_scope?.stale) {
+    throw new Error("该专题仅可库内研究，无法发送到创作工坊。");
+  }
+  const kept = topic.web_findings.filter(f => f.status === "kept" && f.kept_item_id);
+  const unkept = topic.web_findings.length - kept.length;
+  const synthesis = unkept || topic.synthesis?.stale ? null : topic.synthesis;
+  const lines = [`专题：${topic.title}（归属专栏：${topic.column_name}）`];
+  if (synthesis?.overview.headline) lines.push(`【核心态势】${synthesis.overview.headline}`);
+  for (const row of synthesis?.comparison_matrix || []) {
+    lines.push(`- ${row.dimension}：${row.summary}（来源：${row.evidence_source}）`);
+  }
+  if (synthesis?.debate.headline) lines.push(`【分歧与边界】${synthesis.debate.headline}`);
+  return {
+    pipeline: { topic: topic.id, evidence_hash: topic.evidence_hash },
+    refs: creationRefs([...topic.vault_evidence, ...kept.map(f => ({ id: f.kept_item_id, title: f.title }))]),
+    notice: unkept ? `${unkept} 条外网证据尚未入库，本次只带入智库原件。` : undefined,
+    title: topic.title,
+    docType: synthesis?.comparison_matrix?.length ? "comparison" : "tech_doc",
+    instructions: lines.join("\n"),
+  };
+}
+
 export function TopicResearchWorkbench({
   domains,
   initialTopicId,
@@ -420,7 +442,7 @@ export function TopicResearchWorkbench({
   openColumn,
   openKnowledge,
   openItemId,
-  openOutput,
+  openCreate,
 }: {
   domains: string[];
   initialTopicId?: string;
@@ -429,7 +451,7 @@ export function TopicResearchWorkbench({
   openColumn: (columnName: string, subtopicTitle?: string) => void;
   openKnowledge: (pageId: string) => void;
   openItemId: (itemId: string) => void;
-  openOutput: (output: Output) => void;
+  openCreate: (preset: CreateOutputPreset) => void;
 }) {
   const [branches, setBranches] = useState<DomainBranch[]>([]);
   const [selectedTarget, setSelectedTarget] = useState(initialTopicId || "");
@@ -442,16 +464,13 @@ export function TopicResearchWorkbench({
   const [showCreateBranch, setShowCreateBranch] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
   const [briefOpen, setBriefOpen] = useState(false);
-  const [createPreset, setCreatePreset] = useState<CreateOutputPreset | null>(null);
-  const [writeConfirm, setWriteConfirm] = useState<{ topic: ResearchTopicView; refs: CreationRefItem[]; unkept: number } | null>(null);
-  const [writeBusy, setWriteBusy] = useState(false);
   const [bindOpen, setBindOpen] = useState(false);
   const [rightTab, setRightTab] = useState<"evidence" | "timeline" | "synthesis">("evidence");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const branchesReqRef = useRef<AbortController | null>(null);
   const detailReqRef = useRef<AbortController | null>(null);
-  const writeReqRef = useRef<AbortController | null>(null);
+  const writeTarget = useRef("");
   const selectedTargetRef = useRef("");
 
   const loadBranches = useCallback(() => {
@@ -473,6 +492,7 @@ export function TopicResearchWorkbench({
 
   const loadTopicDetail = useCallback(async (topicId: string): Promise<ResearchTopicView | null> => {
     detailReqRef.current?.abort();
+    if (writeTarget.current !== topicId) writeTarget.current = "";
     if (!topicId) {
       detailReqRef.current = null;
       setTopicDetail(null);
@@ -489,6 +509,7 @@ export function TopicResearchWorkbench({
       if (!controller.signal.aborted) {
         const t = res.topic || null;
         setTopicDetail(t);
+        if (t && t.id === writeTarget.current && t.id === selectedTargetRef.current) openCreate(writingPreset(t));
         return t;
       }
     } catch (e) {
@@ -496,11 +517,12 @@ export function TopicResearchWorkbench({
     } finally {
       if (detailReqRef.current === controller) {
         detailReqRef.current = null;
+        writeTarget.current = "";
         setDetailBusy(false);
       }
     }
     return null;
-  }, []);
+  }, [openCreate]);
 
   useEffect(() => {
     if (initialTopicId) setSelectedTarget(initialTopicId);
@@ -513,7 +535,6 @@ export function TopicResearchWorkbench({
   useEffect(() => () => {
     branchesReqRef.current?.abort();
     detailReqRef.current?.abort();
-    writeReqRef.current?.abort();
   }, []);
 
   const activeBranches = branches.filter((b) => !b.archived).sort((a, b) => Number(b.locked) - Number(a.locked));
@@ -563,71 +584,6 @@ export function TopicResearchWorkbench({
     setError("");
     setNotice("");
     void startBackgroundHunt(targetId, intent);
-  };
-
-  const openWritePreset = (topic: ResearchTopicView, refs: CreationRefItem[]) => {
-    const lines: string[] = [`专题：${topic.title}（归属专栏：${topic.column_name}）`];
-    if (topic.synthesis?.overview?.headline) lines.push(`\n【核心态势】\n${topic.synthesis.overview.headline}`);
-    if (topic.synthesis?.comparison_matrix?.length) {
-      lines.push("\n【对比维度与指标】");
-      for (const row of topic.synthesis.comparison_matrix.slice(0, 6)) {
-        lines.push(`- ${row.dimension}：${row.summary}（来源：${row.evidence_source}）`);
-      }
-    }
-    if (topic.synthesis?.debate?.headline) lines.push(`\n【分歧与边界】\n${topic.synthesis.debate.headline}`);
-    setCreatePreset({
-      refs,
-      title: topic.title,
-      docType: topic.synthesis?.comparison_matrix?.length ? "comparison" : "tech_doc",
-      instructions: lines.join("\n"),
-    });
-  };
-
-  const openWriteModal = async (branch: DomainBranch | null = selectedBranch) => {
-    if (!branch || writeBusy) return;
-    writeReqRef.current?.abort();
-    const controller = new AbortController();
-    writeReqRef.current = controller;
-    setWriteBusy(true);
-    setError("");
-    try {
-      const res = await api<{ topic: ResearchTopicView }>(`/topics/${encodeURIComponent(branch.id)}`, {
-        signal: controller.signal,
-      });
-      const topic = res.topic;
-      if (!topic || controller.signal.aborted) return;
-      if (topic.id === selectedTargetRef.current) setTopicDetail(topic);
-      if (topic.research_scope?.private || topic.research_scope?.stale) {
-        setError("该专题仅可库内研究，无法发送到创作工坊。");
-        return;
-      }
-      const keptRefs: CreationRefItem[] = topic.web_findings
-        .filter((f) => f.status === "kept" && f.kept_item_id)
-        .map((f) => ({ type: "item", id: f.kept_item_id!, title: f.title }));
-      const vaultRefs: CreationRefItem[] = topic.vault_evidence.map((d) => ({
-        type: d.page_id ? "knowledge_page" : "item",
-        id: d.page_id || d.id,
-        title: d.title,
-        trust_tier: d.trust_tier,
-      }));
-      const seenRef = new Set<string>();
-      const refs: CreationRefItem[] = [...vaultRefs, ...keptRefs]
-        .filter((r) => (seenRef.has(r.id) ? false : (seenRef.add(r.id), true)))
-        .slice(0, 8);
-      const unkeptCount = topic.web_findings.filter((f) => f.status !== "kept").length;
-      if (unkeptCount > 0) {
-        setWriteConfirm({ topic, refs, unkept: unkeptCount });
-        return;
-      }
-      openWritePreset(topic, refs);
-    } catch (e) {
-      if (!controller.signal.aborted) setError(message(e));
-    } finally {
-      if (writeReqRef.current === controller) {
-        writeReqRef.current = null;
-        setWriteBusy(false);
-      }
-    }
   };
 
   const handleSynthesizeSuccess = useCallback((topicId: string, synthesis: TopicSynthesis | null) => {
@@ -825,11 +781,13 @@ export function TopicResearchWorkbench({
                       <button
                         type="button"
                         className="v5-btn primary"
-                        disabled={writeBusy}
+                        disabled={detailBusy}
                         title="带已入智库证据进入工坊撰写报告"
                         onClick={() => {
-                          setSelectedTarget(b.id);
-                          void openWriteModal(b);
+                          setError("");
+                          writeTarget.current = b.id;
+                          if (effectiveTarget === b.id) void loadTopicDetail(b.id);
+                          else setSelectedTarget(b.id);
                         }}
                       >
                         <PenLine size={13} aria-hidden="true" /> 报告
@@ -1041,45 +999,6 @@ export function TopicResearchWorkbench({
             setNotice(text);
             refreshCurrent();
             onChanged();
-          }}
-        />
-      )}
-
-      {writeConfirm && (
-        <Modal title="确认撰写报告" close={() => setWriteConfirm(null)}>
-          <div className="workspace-form">
-            <p style={{ margin: 0, lineHeight: 1.6 }}>
-              该专题还有 <strong>{writeConfirm.unkept}</strong> 条外网证据未存入智库，本次撰写只会携带已入库的{" "}
-              <strong>{writeConfirm.refs.length}</strong> 篇原件。
-            </p>
-            <div className="workspace-actions" style={{ marginBottom: 0 }}>
-              <button type="button" className="v5-btn" onClick={() => setWriteConfirm(null)}>
-                取消
-              </button>
-              <button
-                type="button"
-                className="v5-btn primary"
-                onClick={() => {
-                  const pending = writeConfirm;
-                  setWriteConfirm(null);
-                  openWritePreset(pending.topic, pending.refs);
-                }}
-              >
-                继续撰写
-              </button>
-            </div>
-          </div>
-        </Modal>
-      )}
-
-      {createPreset && (
-        <CreateOutputModal
-          preset={createPreset}
-          close={() => setCreatePreset(null)}
-          created={(created) => {
-            setCreatePreset(null);
-            onChanged();
-            openOutput(created);
           }}
         />
       )}

@@ -19,6 +19,9 @@ dependencies = [
   "cryptography",
 ]
 
+[project.optional-dependencies]
+studio-ocr = ["rapidocr-onnxruntime>=1.4.4,<2"]
+
 [project.scripts]
 mica = "mica.__main__:main"
 

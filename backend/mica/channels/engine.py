@@ -1336,6 +1336,12 @@ class ChannelEngine:
 
     def _dispatch_message(self, plugin: ChannelPlugin, msg: InboundMessage, cfg: dict[str, Any]) -> None:
         cid = plugin.manifest.id
+        if msg.msg_type == "text" and msg.text.strip().startswith("工坊 "):
+            from .studio_reports import command
+            live = self.store.get_public_config(plugin.manifest)
+            if live.get("enabled") and live.get("push_studio") and msg.chat_type == "dm" and msg.peer_id in live["allowed_peers"]:
+                plugin.send_text(msg.peer_id, command(self.state, msg.text.strip()), reply_to=msg.message_id)
+            return
         if msg.msg_type == "file" and msg.file_key:
             self._ingest_mobile_file(plugin, msg)
             return
@@ -1495,6 +1501,12 @@ class ChannelEngine:
         payload = act.payload or {}
 
         try:
+            if act.action == "studio":
+                from .studio_reports import command
+                if not cfg.get("enabled") or not cfg.get("push_studio"):
+                    return ActionResult("error", "工坊通知未启用")
+                text = f"工坊 {payload.get('op', '')} {payload.get('token', '')}"
+                return ActionResult("info", command(self.state, text))
             if act.action == "cmd":
                 cmd = str(payload.get("cmd") or "")
                 if cmd == "inbox":

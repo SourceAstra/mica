@@ -495,6 +495,27 @@ def test_question_check_bilingual_and_cross_domain_recall(tmp_path: Path) -> Non
     assert mrc_item["id"] in ids_mrc and len(ids_mrc) >= 2
 
 
+def test_question_echo_r4_links_item_hit_as_item(tmp_path: Path) -> None:
+    """命中只有资料库条目时，R4 回响深链按 item 发，不再指向不存在的知识页。"""
+    env = _setup(tmp_path)
+    mrc_item = env.workspace.import_item(
+        filename="mrc-usid.txt",
+        title="SRv6 uSID and MRC for AI Data Centers",
+        domain="MRC",
+        media_type="text/plain",
+        data="Detailed analysis of MRC and SRv6 uSID packet spraying.".encode("utf-8"),
+        text="Detailed analysis of MRC and SRv6 uSID packet spraying.",
+        origin="user_provided",
+        visibility="public_source",
+    )
+    q = env.questions.create(text="MRC新动向", keyword="MRC uSID", domain="交换芯片技术")
+    checked = env.questions.check(q["id"], revision_id=q["revision_id"])
+    assert [m["id"] for m in checked["matches"]] == [mrc_item["id"]]
+    with env.workspace.connection() as db:
+        rows = db.execute("SELECT target_type, target_id FROM delivery_items WHERE rule_id='R4'").fetchall()
+    assert len(rows) == 1 and rows[0]["target_type"] == "item" and rows[0]["target_id"] == mrc_item["id"]
+
+
 def test_deep_intel_query_planner_p01_and_tavily_time_range(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = _setup(tmp_path)
     branch = env.branches.create(

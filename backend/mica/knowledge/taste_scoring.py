@@ -173,6 +173,7 @@ _VALUE_EVENT_TO_VERDICT: dict[str, str] = {
     "idea_adopted": "idea_adopted",
     "idea_dismissed": "idea_dismissed",
     "wechat_pushed": "wechat_pushed",
+    "external_synced": "wechat_pushed",
 }
 
 

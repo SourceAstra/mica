@@ -31,6 +31,7 @@ ACTION_WEIGHTS: dict[str, float] = {
     "verify_l3": 1.0,
     "deep_intel_keep": 0.9,
     "wechat_pushed": 0.9,
+    "external_synced": 0.9,
     "feedback_high_value": 0.9,
     "kept_to_vault": 0.8,
     "cited_in_answer": 0.6,
@@ -399,7 +400,7 @@ class UsageStore:
 
             if vis == "public_source" and (
                 (target_type in ("knowledge_page", "item", "evidence")
-                 and action in ("verify_l3", "retract", "cited_in_output", "cited_in_answer", "mcp_fetched", "wechat_pushed"))
+                 and action in ("verify_l3", "retract", "cited_in_output", "cited_in_answer", "mcp_fetched", "wechat_pushed", "external_synced"))
                 or (target_type == "signal_cluster" and is_output_citation)
             ):
                 identity_type, identity_id = (

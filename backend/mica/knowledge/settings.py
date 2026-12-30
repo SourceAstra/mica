@@ -1699,7 +1699,12 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
         custom_pricing: dict[str, Any] | None = None,
         user_agent: str = "",
         require_complete: bool = False,
+        on_reasoning: Callable[[str], None] | None = None,
     ) -> Iterator[str]:
+        def emit_reasoning(value: Any) -> None:
+            if on_reasoning and isinstance(value, str) and value:
+                on_reasoning(value)
+
         url, endpoint, headers, payload = self._prepare_chat_request(
             base_url=base_url,
             protocol=protocol,
@@ -1782,6 +1787,8 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                                         usage_acc.update(delta_usage)
                                 elif ev_type == "content_block_delta":
                                     delta = event.get("delta") or {}
+                                    if delta.get("type") == "thinking_delta":
+                                        emit_reasoning(delta.get("thinking"))
                                     if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
                                         if delta["text"]:
                                             yield delta["text"]
@@ -1794,6 +1801,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                                 choices = event.get("choices")
                                 if isinstance(choices, list) and choices:
                                     delta = (choices[0] or {}).get("delta") or {}
+                                    emit_reasoning(delta.get("reasoning_content") or delta.get("reasoning"))
                                     piece = delta.get("content")
                                     if isinstance(piece, str) and piece:
                                         yield piece
@@ -2240,6 +2248,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
         allow_local: bool = False,
         strict_model: bool = False,
         require_complete: bool = False,
+        on_reasoning: Callable[[str], None] | None = None,
     ) -> Iterator[dict[str, Any]]:
         candidates, policy, app_cfg = self._resolve_pool_candidates(
             model_uid=model_uid,
@@ -2305,6 +2314,7 @@ class SettingsStore(TavilyPoolMixin, DomainPromptsMixin, AutonomyAndChannelsMixi
                         custom_pricing=chosen.get("pricing"),
                         user_agent=str(chosen.get("user_agent") or ""),
                         **({"require_complete": True} if require_complete else {}),
+                        **({"on_reasoning": on_reasoning} if on_reasoning else {}),
                     ):
                         parts.append(chunk)
                         if not emitted_any:

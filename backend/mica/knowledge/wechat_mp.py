@@ -6,6 +6,7 @@ import hashlib
 import html
 import json
 import re
+from collections import namedtuple
 from pathlib import Path
 from typing import Any, Callable
 
@@ -15,6 +16,14 @@ from mica.knowledge.settings import _build_http_client
 from mica.knowledge.workspace import WorkspaceError, _now
 
 WECHAT_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg")
+
+_Layout = namedtuple("_Layout", "label limit size leading gap accent tint heading")
+LAYOUTS = {
+    "technical": _Layout("技术报告 · 松青", 180, 16, 1.8, 16, "#146451", "#edf6f2", "padding-left:11px;border-left:3px solid;"),
+    "reading": _Layout("深度长文 · 靛蓝", 120, 17, 1.95, 20, "#364f7d", "#f1f4fa", "font-family:Songti SC,SimSun,serif;letter-spacing:1px;"),
+    "brief": _Layout("商务简报 · 石墨", 150, 15, 1.7, 12, "#384757", "#f1f3f5", "padding-bottom:6px;border-bottom:1px solid #ccd3da;"),
+    "": _Layout("沿用原排版", 0, 15.5, 1.85, 15, "#2d6a4f", "#f4f8f5", "padding-left:10px;border-left:4px solid #2d6a4f;"),
+}
 
 _WECHAT_ERR_HINTS = {
     40164: "当前服务器出口 IP 不在微信公众号后台 IP 白名单内，请到微信公众平台「开发 -> 基本配置」添加当前出口 IP",
@@ -29,10 +38,18 @@ _WECHAT_ERR_HINTS = {
 
 
 def _inline_fmt(text: str, *, link_color: str = "#2d6a4f", target_blank: bool = False) -> str:
-    parts = re.split(r"`([^`]+)`", text)
+    # 转义标点先编码为字符实体，防止星号和反引号再次参与排版。行内代码按原样转义 HTML。
+    def encode(match):
+        token = match[0]
+        if token.startswith("\\") and len(token) == 2:
+            return f"&#{ord(token[1])};"
+        return html.escape(token)
+
+    escaped = re.sub(r"\\[!-/:-@\[-`{-~]|`[^`]+`|[^\\`]+|.", encode, text)
+    parts = re.split(r"`([^`]+)`", escaped)
     return "".join(
-        f'<code style="background:#eef4f0;color:#1e523b;padding:1px 5px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:0.9em;">{html.escape(part)}</code>'
-        if i % 2 else _inline_text(html.escape(part), link_color, target_blank)
+        f'<code style="background:#eef4f0;color:#1e523b;padding:1px 5px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:0.9em;">{part}</code>'
+        if i % 2 else _inline_text(part, link_color, target_blank)
         for i, part in enumerate(parts)
     )
 
@@ -49,17 +66,25 @@ def _inline_text(escaped: str, link_color: str, target_blank: bool) -> str:
     return escaped
 
 
+def _table_cells(row: str) -> list[str]:
+    cells = re.split(r"(?<!\\)\|", row)
+    return [cell.strip() for cell in cells[int(cells[0] == ""):len(cells) - int(cells[-1] == "")]]
+
+
 def _parse_markdown_blocks(
     markdown_text: str,
     *,
     mode: str = "wechat",
     image_uploader: Callable[[str], str | None] | None = None,
     target_blank: bool = False,
+    layout: str = "",
 ) -> list[str]:
     lines = (markdown_text or "").replace("\r\n", "\n").split("\n")
     out: list[str] = []
     i = 0
-    link_color = "#2d6a4f" if mode == "wechat" else "#235c44"
+    style = LAYOUTS[layout]
+    link_color = style.accent if mode == "wechat" else "#235c44"
+    list_size = style.size if layout else 15
 
     while i < len(lines):
         line = lines[i]
@@ -100,14 +125,14 @@ def _parse_markdown_blocks(
         # Markdown 表格
         if "|" in stripped and i + 1 < len(lines) and re.match(r"^\s*\|?[\s:-]+\|[\s|:-]*$", lines[i + 1]):
             table_rows: list[list[str]] = []
-            headers = [c.strip() for c in stripped.strip("|").split("|")]
+            headers = _table_cells(stripped)
             i += 2
             while i < len(lines) and "|" in lines[i].strip():
-                row_cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                row_cells = _table_cells(lines[i].strip())
                 table_rows.append(row_cells)
                 i += 1
             th_html = "".join(
-                f'<th style="padding:8px 10px;border:1px solid #d5dfd9;background:#eff4f0;text-align:left;font-weight:600;color:#16231f;">{_inline_fmt(h, link_color=link_color, target_blank=target_blank)}</th>'
+                f'<th style="padding:8px 10px;border:1px solid #d5dfd9;background:{style.tint if layout else "#eff4f0"};text-align:left;font-weight:600;color:{style.accent if layout else "#16231f"};">{_inline_fmt(h, link_color=link_color, target_blank=target_blank)}</th>'
                 for h in headers
             )
             body_html = ""
@@ -117,9 +142,9 @@ def _parse_markdown_blocks(
                     for idx in range(len(headers))
                 )
                 body_html += f"<tr>{tds}</tr>"
-            out.append(
-                f'<table style="width:100%;border-collapse:collapse;margin:14px 0;font-size:14px;"><thead><tr>{th_html}</tr></thead><tbody>{body_html}</tbody></table>'
-            )
+            width = f"min-width:{len(headers) * 92}px;" if layout and len(headers) > 3 else ""
+            table = f'<table style="width:100%;{width}border-collapse:collapse;margin:14px 0;font-size:14px;"><thead><tr>{th_html}</tr></thead><tbody>{body_html}</tbody></table>'
+            out.append(f'<section style="overflow-x:auto;">{table}</section>' if width else table)
             continue
 
         # 标题
@@ -131,7 +156,7 @@ def _parse_markdown_blocks(
                 out.append(f'<h1 style="font-size:22px;font-weight:700;color:#16231f;margin:22px 0 12px;line-height:1.35;">{txt}</h1>')
             elif lvl == 2:
                 out.append(
-                    f'<h2 style="font-size:18px;font-weight:700;color:#1e523b;margin:24px 0 10px;padding-left:10px;border-left:4px solid #2d6a4f;line-height:1.4;">{txt}</h2>'
+                    f'<h2 style="font-size:{style.size + 3 if layout else 18}px;font-weight:700;color:{style.accent if layout else "#1e523b"};margin:{style.gap + 9}px 0 10px;{style.heading}line-height:1.4;">{txt}</h2>'
                 )
             else:
                 out.append(f'<h3 style="font-size:16px;font-weight:680;color:#16231f;margin:18px 0 8px;line-height:1.4;">{txt}</h3>')
@@ -146,7 +171,7 @@ def _parse_markdown_blocks(
                 i += 1
             q_html = "<br/>".join(_inline_fmt(q, link_color=link_color, target_blank=target_blank) for q in q_lines if q)
             out.append(
-                f'<blockquote style="margin:14px 0;padding:10px 14px;background:#f4f8f5;border-left:4px solid #2d6a4f;border-radius:0 8px 8px 0;color:#3d5047;font-size:14.5px;line-height:1.75;">{q_html}</blockquote>'
+                f'<blockquote style="margin:14px 0;padding:10px 14px;background:{style.tint};border-left:4px solid {style.accent};border-radius:0 8px 8px 0;color:#3d5047;font-size:14.5px;line-height:1.75;">{q_html}</blockquote>'
             )
             continue
 
@@ -157,7 +182,7 @@ def _parse_markdown_blocks(
                 item_txt = re.sub(r"^\s*[-*+]\s+", "", lines[i]).strip()
                 items.append(f'<li style="margin:5px 0;line-height:1.75;">{_inline_fmt(item_txt, link_color=link_color, target_blank=target_blank)}</li>')
                 i += 1
-            out.append(f'<ul style="margin:10px 0 14px;padding-left:20px;color:#223029;font-size:15px;">{"".join(items)}</ul>')
+            out.append(f'<ul style="margin:10px 0 14px;padding-left:20px;color:#223029;font-size:{list_size}px;">{"".join(items)}</ul>')
             continue
 
         # 有序列表
@@ -167,7 +192,7 @@ def _parse_markdown_blocks(
                 item_txt = re.sub(r"^\s*\d+\.\s+", "", lines[i]).strip()
                 items.append(f'<li style="margin:5px 0;line-height:1.75;">{_inline_fmt(item_txt, link_color=link_color, target_blank=target_blank)}</li>')
                 i += 1
-            out.append(f'<ol style="margin:10px 0 14px;padding-left:20px;color:#223029;font-size:15px;">{"".join(items)}</ol>')
+            out.append(f'<ol style="margin:10px 0 14px;padding-left:20px;color:#223029;font-size:{list_size}px;">{"".join(items)}</ol>')
             continue
 
         # 分隔线
@@ -197,7 +222,8 @@ def _parse_markdown_blocks(
                 )
                 i += 1
                 continue
-            cap = f'<figcaption style="font-size:12px;color:#5a6b63;margin-top:4px;">{html.escape(alt)}</figcaption>' if alt else ""
+            caption = "font-size:13px;line-height:1.6;text-align:center;margin-top:8px;" if layout else "font-size:12px;margin-top:4px;"
+            cap = f'<figcaption style="{caption}color:#5a6b63;">{html.escape(alt)}</figcaption>' if alt else ""
             out.append(
                 f'<figure style="margin:14px 0;text-align:center;"><img src="{html.escape(src_out)}" alt="{html.escape(alt)}" style="max-width:100%;border-radius:8px;"/>{cap}</figure>'
             )
@@ -215,7 +241,7 @@ def _parse_markdown_blocks(
             para_lines.append(lines[i].strip())
             i += 1
         para_html = _inline_fmt(" ".join(para_lines), link_color=link_color, target_blank=target_blank)
-        out.append(f'<p style="margin:0 0 15px;font-size:15.5px;line-height:1.85;color:#223029;letter-spacing:0.2px;">{para_html}</p>')
+        out.append(f'<p style="margin:0 0 {style.gap}px;font-size:{style.size}px;line-height:{style.leading};color:#223029;letter-spacing:0.2px;">{para_html}</p>')
 
     return out
 
@@ -225,16 +251,17 @@ def markdown_to_wechat_html(
     title: str = "",
     *,
     image_uploader: Callable[[str], str | None] | None = None,
+    layout: str = "",
 ) -> str:
     """生成可直接写入微信公众号草稿箱或粘贴到公众号后台的内联样式 HTML。"""
-    blocks = _parse_markdown_blocks(markdown_text, mode="wechat", image_uploader=image_uploader)
+    blocks = _parse_markdown_blocks(markdown_text, mode="wechat", image_uploader=image_uploader, layout=layout)
     title_block = (
         f'<p style="font-size:13px;color:#5a6b63;margin:0 0 16px;">本文由 Mica 个人 AI 智库辅助深度研读与沉淀</p>'
         if title
         else ""
     )
     return (
-        '<section style="max-width:677px;margin:0 auto;padding:6px 4px;font-family:-apple-system,BlinkMacSystemFont,\'PingFang SC\',\'Helvetica Neue\',sans-serif;">'
+        '<section style="max-width:677px;margin:0 auto;padding:6px 4px;overflow-wrap:anywhere;font-family:-apple-system,BlinkMacSystemFont,\'PingFang SC\',\'Helvetica Neue\',sans-serif;">'
         f"{title_block}"
         f'{"".join(blocks)}'
         "</section>"
@@ -296,6 +323,10 @@ def markdown_to_share_html(markdown_text: str, title: str, subtitle: str = "") -
 class WeChatRequestRejected(WorkspaceError):
     """微信明确拒绝了本次请求。"""
 
+    def __init__(self, message: str, status: int = 502, *, errcode: int = 0) -> None:
+        super().__init__(message, status)
+        self.errcode = errcode
+
 
 class WeChatMPClient:
     """微信公众号官方草稿箱 API 防腐层（仅在用户明确授权推送时发起 HTTPS 请求）。"""
@@ -304,6 +335,7 @@ class WeChatMPClient:
     MATERIAL_URL = "https://api.weixin.qq.com/cgi-bin/material/add_material"
     UPLOAD_IMG_URL = "https://api.weixin.qq.com/cgi-bin/media/uploadimg"
     DRAFT_ADD_URL = "https://api.weixin.qq.com/cgi-bin/draft/add"
+    DRAFT_DELETE_URL = "https://api.weixin.qq.com/cgi-bin/draft/delete"
 
     @classmethod
     def _raise_wx_error(cls, data: dict[str, Any], action: str) -> None:
@@ -314,7 +346,7 @@ class WeChatMPClient:
         if code == 0:
             return
         hint = _WECHAT_ERR_HINTS.get(code) or str(data.get("errmsg") or "未知微信接口错误")
-        raise WeChatRequestRejected(f"微信公众号{action}失败（{code}）：{hint}", 502)
+        raise WeChatRequestRejected(f"微信公众号{action}失败（{code}）：{hint}", 502, errcode=code)
 
     @classmethod
     def _request_json(
@@ -400,6 +432,26 @@ class WeChatMPClient:
         return cls._upload_media(access_token, cls.UPLOAD_IMG_URL, image_path, "url", "上传正文图片")
 
     @classmethod
+    def delete_draft(cls, *, app_id: str, app_secret: str, media_id: str) -> dict[str, Any]:
+        clean_media_id = (media_id or "").strip()
+        if not clean_media_id:
+            raise WorkspaceError("缺少微信公众号草稿 media_id", 422)
+        token = cls.get_access_token(app_id, app_secret)
+        body_bytes = json.dumps({"media_id": clean_media_id}, ensure_ascii=False).encode("utf-8")
+        try:
+            cls._request_json(
+                "POST", cls.DRAFT_DELETE_URL, 15.0, "删除草稿",
+                params={"access_token": token}, content=body_bytes,
+                headers={"Content-Type": "application/json; charset=utf-8"},
+            )
+        except WeChatRequestRejected as exc:
+            # 40007 表示远端草稿已被手动删除，视为幂等成功并继续清理本地记录。
+            if exc.errcode == 40007:
+                return {"media_id": clean_media_id, "already_missing": True}
+            raise
+        return {"media_id": clean_media_id, "already_missing": False}
+
+    @classmethod
     def push_draft(
         cls,
         *,
@@ -413,6 +465,8 @@ class WeChatMPClient:
         cover_image_path: Path | None = None,
         image_resolver: Callable[[str], Path | None] | None = None,
         allow_inline_cover: bool = True,
+        preserve_text: bool = False,
+        layout: str = "",
         need_open_comment: int = 1,
         only_fans_can_comment: int = 0,
         before_submit: Callable[[], None] | None = None,
@@ -457,12 +511,17 @@ class WeChatMPClient:
                 try:
                     uploaded_cache[img_path] = cls.upload_article_image(token, img_path)
                 except WorkspaceError:
+                    if preserve_text:
+                        raise
                     if img_path.name not in skipped_images:
                         skipped_images.append(img_path.name)
                     return None
             return uploaded_cache[img_path]
 
-        html_body = markdown_to_wechat_html(content_md, title=clean_title, image_uploader=_upload_inline)
+        html_body = markdown_to_wechat_html(content_md, title="" if preserve_text else clean_title,
+                                            image_uploader=_upload_inline, layout=layout)
+        if preserve_text and skipped_images:
+            raise WorkspaceError("正文配图缺失，未提交公众号草稿，请核对配图后恢复", 409)
 
         payload = {
             "articles": [

@@ -221,6 +221,7 @@ class WorkspaceStore:
         self.db_path = self.root / "runtime.sqlite"
         self.objects = self.root / "objects" / "sha256"
         self._withdraw_hooks: list[Callable[[dict[str, Any]], None]] = []
+        self.inherit_revision: Callable[[sqlite3.Connection, str, str], None] | None = None
         self.search_page_entry: Callable[..., dict[str, Any]] | None = None
 
     def sync_search(self, *, item_id: str = "", page_id: str = "", reconcile: bool = False,
@@ -1783,13 +1784,17 @@ class WorkspaceStore:
                         char_count, excerpt = 0, ""
                     v_total, v_pub = var_counts.get(oid, (0, 0))
                     wechat_pushed = False
+                    ext_count = 0
                     if has_brief_col:
                         try:
                             brief_obj = json.loads(r["brief_json"] or "{}")
                             wd = brief_obj.get("wechat_draft") or {}
                             wechat_pushed = bool(wd.get("media_id") and wd.get("pushed_at"))
+                            ed = brief_obj.get("external_drafts")
+                            ext_count = len(ed) if isinstance(ed, dict) else 0
                         except ValueError:
                             wechat_pushed = False
+                            ext_count = 0
                     meta.setdefault("author_mode", "manual")
                     meta["has_local_source"] = any(ref.get("visibility") == "local_only" for ref in self._resolve_bound_references(db, meta))
                     meta["revision_count"] = rev_counts.get(oid, 1)
@@ -1797,7 +1802,7 @@ class WorkspaceStore:
                     meta["excerpt"] = excerpt
                     meta["release_count"] = rel_counts.get(oid, 0)
                     meta["variant_count"] = v_total
-                    meta["published_count"] = max(v_pub, 1 if wechat_pushed else 0)
+                    meta["published_count"] = max(v_pub, (1 if wechat_pushed else 0) + ext_count)
                     meta["open_impact_count"] = impact_counts.get(oid, 0)
                     meta["claim_ref_count"] = claim_counts.get(oid, 0)
                     outputs.append(meta)
@@ -1978,6 +1983,7 @@ class WorkspaceStore:
         references: list[dict[str, Any]] | None = None,
         author_mode: str = "manual",
         ai_draft_state: str | None = None,
+        on_created: Callable[[sqlite3.Connection, dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         words = workspace_words(self)
         title = title.strip()
@@ -2178,6 +2184,8 @@ class WorkspaceStore:
                     "INSERT INTO requests VALUES (?,?,?)",
                     (request_id, payload_hash, output["revision_id"]),
                 )
+                if on_created:
+                    on_created(db, output)
         return (
             self._output_response(receipt)
             if receipt is not None
@@ -2193,6 +2201,7 @@ class WorkspaceStore:
         title: str,
         body: str,
         ai_draft_state: str | None = None,
+        on_revision: Callable[[sqlite3.Connection, dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         title = title.strip()
         body_bytes = body.encode("utf-8")
@@ -2220,6 +2229,10 @@ class WorkspaceStore:
                     output["source_revision_id"],
                 ),
             )
+            if on_revision:
+                on_revision(db, output)
+            elif ai_draft_state is None and self.inherit_revision:
+                self.inherit_revision(db, revision_id, output["revision_id"])
             db.execute(
                 "UPDATE outputs SET revision_id=?,updated_at=? WHERE id=?",
                 (output["revision_id"], output["updated_at"], output_id),
@@ -2609,6 +2622,11 @@ class WorkspaceStore:
                 db.execute("DELETE FROM studio_releases WHERE output_id=?", (output_id,))
             if "studio_audits" in tables:
                 db.execute("DELETE FROM studio_audits WHERE output_id=?", (output_id,))
+            if "studio_pipeline_runs" in tables:
+                if db.execute("SELECT 1 FROM studio_pipeline_runs WHERE output_id=? AND status IN ('queued','running')",
+                              (output_id,)).fetchone():
+                    raise WorkspaceError("请先取消自动写作或等待任务结束", 409)
+                db.execute("DELETE FROM studio_pipeline_runs WHERE output_id=?", (output_id,))
             if "studio_ideas" in tables:
                 db.execute(
                     "UPDATE studio_ideas SET project_ref=NULL, updated_at=? WHERE project_ref=?",

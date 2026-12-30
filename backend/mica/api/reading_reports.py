@@ -168,13 +168,18 @@ def _workspace_state(state: Any, target_type: str, target_id: str) -> tuple[dict
         if row is None:
             with state.workspace.connection() as db:
                 frow = db.execute(
-                    "SELECT domain, kept_item_id FROM deep_intel_findings WHERE id=?",
+                    """SELECT f.domain, f.kept_item_id, p.source_hash, p.item_id AS download_item_id
+                       FROM deep_intel_findings f
+                       LEFT JOIN paper_downloads p ON p.candidate_id=f.id
+                       WHERE f.id=?""",
                     (target_id,),
                 ).fetchone()
         domain = row["domain"] if row else (str(frow["domain"] or "") if frow else "")
         source_id = row["source_id"] if row else ""
-        source_hash = row["source_hash"] if row else None
-        item_id = row["item_id"] if row else (str(frow["kept_item_id"] or "") or None if frow else None)
+        source_hash = row["source_hash"] if row else (frow["source_hash"] if frow else None)
+        item_id = row["item_id"] if row else (
+            (frow["download_item_id"] or str(frow["kept_item_id"] or "") or None) if frow else None
+        )
         cluster_id = cluster_row["cluster_id"] if cluster_row else None
         cluster_summary = str(cluster_row["cluster_summary"] or "").strip() if cluster_row else ""
         kept_item_id = item_id or anchored_id

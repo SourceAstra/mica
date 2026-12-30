@@ -657,12 +657,14 @@ class DeliveryStore:
             else {}
         )
         rel_id = ans.get("knowledge_revision_id", question["revision_id"])
+        # 命中可能是资料库条目（source_type=item）：按其分流深链，恒按知识页会指向不存在的页面
+        top_is_item = not question.get("answer") and isinstance(top, dict) and top.get("source_type") == "item"
         self.enqueue_item(
             tier="T0",
             rule_id="R4",
             source_ref=question["id"],
-            target_type="knowledge_page",
-            target_id=ans.get("knowledge_id", question["id"]),
+            target_type="item" if top_is_item else "knowledge_page",
+            target_id=top.get("id", "") if top_is_item else ans.get("knowledge_id", question["id"]),
             release_id=rel_id,
             title=f"{words['qa_note']}: {question['text'][:80]}",
             summary=f"{words['evidence']}: {ans.get('title', '')}",

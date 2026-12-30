@@ -55,12 +55,14 @@ import type { DataSettingsTab, DiscoverySettingsTab, ModelSettingsTab, Preferenc
 import type { DiscoveryOverview, DiscoveryQuerySuggestion } from "./types";
 import { Empty, StatusPill, Tabs, WorkspacePageHeader } from "./ui";
 import "./pages.css";
+import { PipelineReport } from "./PipelineReport";
 import "./settings.css";
 
 const studioTabs = [
   { id: "ppt", label: "演讲 PPT" },
   { id: "wechat", label: "微信公众号" },
   { id: "profile", label: "创作画像" },
+  { id: "pipeline", label: "自动流水线" },
 ] as const;
 
 const deliveryTabs = [
@@ -494,6 +496,7 @@ export function SettingsView({
                 onChange={setStudioTab}
                 label="创作台设置分区"
               />
+              {studioTab === "pipeline" && <PipelineReport />}
               {studioTab === "ppt" && (
           <section className="settings-panel workspace-form" aria-label="演讲 PPT">
             <div className="workspace-toolbar">

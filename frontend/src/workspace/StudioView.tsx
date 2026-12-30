@@ -1,3 +1,4 @@
+import { finishedRun, MergeIdeas, PipelineReport, PipelineRuns, type PipelineState } from "./PipelineReport";
 import { useAsyncAction } from "./useAsyncAction";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -19,7 +20,7 @@ import type { AiOperation } from "./aiOperation";
 import { AiStopButton } from "./AiStopButton";
 import { BranchCreateModal } from "./BranchCreateModal";
 import { findActiveBranch } from "./deepIntel";
-import { CreateOutputModal, type CreateOutputPreset, type CreationDocType, type CreationRefItem } from "./CreateOutputModal";
+import { creationRefs, type CreateOutputPreset } from "./CreateOutputModal";
 import type {
   ChannelVariant,
   DomainBranch,
@@ -42,6 +43,8 @@ const VARIANT_STATUS_LABELS: Record<string, string> = {
   published_manually: "已手动发布",
   pushed_to_draft: "已推至公众号草稿箱",
 };
+
+const isAiIdea = (idea: StudioIdea) => ["column_ai", "pipeline_ai"].includes(idea.origin);
 
 const ORIGIN_LABELS: Record<string, string> = {
   delta: "来自智库新变化",
@@ -74,6 +77,7 @@ type ReleaseItem = {
 };
 
 export function StudioView({
+  pipeline,
   domains,
   refreshKey,
   openOutput,
@@ -82,10 +86,11 @@ export function StudioView({
   onDeletedOutput,
   onChanged,
 }: {
+  pipeline: PipelineState;
   domains: string[];
   refreshKey: number;
   openOutput: (o: Output) => void;
-  openCreate: () => void;
+  openCreate: (preset: CreateOutputPreset) => void;
   openLibraryColumn?: (domain: string) => void;
   openTopicResearch?: (branchId?: string) => void;
   onDeletedOutput?: (id: string) => void;
@@ -97,6 +102,7 @@ export function StudioView({
   const [studioLayout, setStudioLayout] = useState<"two" | "one">("two");
   const [featuredDomain, setFeaturedDomain] = useState("");
   const [manualIdeaOpen, setManualIdeaOpen] = useState(false);
+  const [mergeIds, setMergeIds] = useState<string[]>([]);
   const [variantWxBusy, setVariantWxBusy] = useState("");
   const [variantWxRetry, setVariantWxRetry] = useState<{ id: string; token: string } | null>(null);
   const [outputs, setOutputs] = useState<Output[]>([]);
@@ -136,9 +142,6 @@ export function StudioView({
     "wechat_official_account",
   );
   const [accountLabel, setAccountLabel] = useState<Record<string, string>>({});
-
-  // 统一发起创作弹窗
-  const [createPreset, setCreatePreset] = useState<CreateOutputPreset | null>(null);
 
   // 微信公众号草稿箱配置
 
@@ -189,7 +192,9 @@ export function StudioView({
     </button>
   );
 
+  const listRequest = useRef(0);
   const loadAll = () => {
+    const request = ++listRequest.current;
     setError("");
     Promise.all([
       api<{ outputs: Output[] }>("/outputs?offset=0"),
@@ -201,6 +206,7 @@ export function StudioView({
       api<{ branches: DomainBranch[] }>("/domains/branches").catch(() => ({ branches: [] })),
     ])
       .then(([out, ti, pool, im, rel, vr, br]) => {
+        if (request !== listRequest.current) return;
         setOutputs(out.outputs);
         setTodayData(ti);
         setIdeaPool(pool.ideas);
@@ -212,12 +218,13 @@ export function StudioView({
           setSelRelease(`${rel.releases[0].output_id}:${rel.releases[0].id}`);
         }
       })
-      .catch((e) => setError(message(e)));
+      .catch((e) => { if (request === listRequest.current) setError(message(e)); });
   };
 
+  const progress = pipeline.runs.map(t => t.revision_id + t.status).join();
   useEffect(() => {
     loadAll();
-  }, [refreshKey]);
+  }, [refreshKey, progress]);
 
   useEffect(() => {
     if (!addMenuOpen) return;
@@ -261,31 +268,12 @@ export function StudioView({
     }
   };
 
-
-  const openSynthesizeModal = (preselect?: {
-    refs?: CreationRefItem[];
-    pageIds?: string[];
-    itemIds?: string[];
-    title?: string;
-    docType?: CreationDocType;
-    instructions?: string;
-  }) => {
-    setError("");
-    const fallbackRefs: CreationRefItem[] = [
-      ...(preselect?.pageIds || []).map((id) => ({ type: "knowledge_page" as const, id, title: id })),
-      ...(preselect?.itemIds || []).map((id) => ({ type: "item" as const, id, title: id })),
-    ];
-    const refs = preselect?.refs && preselect.refs.length ? preselect.refs : fallbackRefs;
-    setCreatePreset({
-      refs,
-      title: preselect?.title || "",
-      docType: preselect?.docType || "tech_doc",
-      instructions: preselect?.instructions || "",
-      prefill: refs.length > 0,
-    });
+  const showPipeline = () => {
+    setStudioQuery("");
+    setOutputStage("all");
+    setTab("studio");
+    window.scrollTo({ top: 0 });
   };
-
-  // 其它视图（资料详情等）的带材料创作交接由 App 层 openSynthesisPreset 直接打开统一创作弹窗。
 
   const generateColumnIdeas = async (colDomain: string) => {
     if (!colDomain || generatingCol) return;
@@ -370,7 +358,9 @@ export function StudioView({
     { draft: 0, released: 0, published: 0 },
   );
   const normStudioQ = studioQuery.trim().toLowerCase();
+  const activeOutputs = new Set(pipeline.runs.filter(r => !finishedRun(r)).map(r => r.output_id));
   const filteredOutputs = outputs.filter((o) => {
+    if (tab === "studio" && activeOutputs.has(o.id)) return false;
     if (outputStage !== "all" && getOutputStage(o) !== outputStage) return false;
     if (!normStudioQ) return true;
     return (
@@ -400,7 +390,7 @@ export function StudioView({
       if (seenTitles.has(key)) continue;
       seenTitles.add(key);
       const sourceTag: FeaturedEntry["sourceTag"] =
-        idea.origin === "column_ai"
+        isAiIdea(idea)
           ? "ai"
           : idea.origin === "user_manual" || idea.origin === "user"
             ? "saved"
@@ -443,6 +433,7 @@ export function StudioView({
     );
   });
 
+  const mergeIdeas = visibleFeaturedEntries.map(e => e.idea).filter(i => mergeIds.includes(i.id));
   const opportunityCount =
     openImpacts.length + allFeaturedEntries.length;
 
@@ -454,28 +445,18 @@ export function StudioView({
 
   const renderIdeaCard = (idea: StudioIdea, highlightTag?: string) => {
     const refs = idea.knowledge_refs || [];
-    const creationRefs: CreationRefItem[] = refs
-      .map((r) => {
-        const type =
-          r.type === "knowledge_page" || r.page_id
-            ? ("knowledge_page" as const)
-            : ("item" as const);
-        const id = (type === "knowledge_page" ? r.id || r.page_id : r.item_id || r.id) || "";
-        return {
-          type,
-          id,
-          title: r.title || id,
-          trust_tier: r.trust_tier,
-        };
-      })
-      .filter((r) => Boolean(r.id));
-    const refCount = creationRefs.length;
+    const articles = creationRefs(refs);
+    const refCount = articles.length;
+    const existing = outputs.find(o => o.id === idea.project_ref);
     const docType = idea.readiness?.doc_type || "tech_doc";
-    const isAi = idea.origin === "column_ai";
+    const isAi = isAiIdea(idea);
     return (
       <article key={idea.id} className="workspace-card v5-studio-opcard">
         <div className="v5-studio-ophead">
           <div className="v5-cluster-badges v5-tabular">
+            {refCount > 0 && <input type="checkbox" title="选择合并" aria-label={`合并选题 ${idea.title}`}
+              checked={mergeIds.includes(idea.id)} onChange={e => setMergeIds(e.target.checked
+                ? [...mergeIds, idea.id] : mergeIds.filter(id => id !== idea.id))} />}
             <span className="v5-badge solid-mica">{idea.domain}</span>
             {isAi ? (
               <span className="v5-badge mica">AI 精炼</span>
@@ -529,17 +510,19 @@ export function StudioView({
           <button
             type="button"
             className="v5-btn primary"
-            onClick={() =>
-              openSynthesizeModal({
-                refs: creationRefs,
-                title: idea.title,
-                docType,
-                instructions: idea.angle || idea.reason,
-              })
-            }
+            onClick={() => idea.project_ref ? void actions.run(async () => {
+              openOutput(existing ?? (await api<{ output: Output }>(`/outputs/${idea.project_ref}`)).output);
+            }) : openCreate({
+              pipeline: { idea: idea.id, updated_at: idea.updated_at },
+              onQueued: showPipeline,
+              refs: articles,
+              title: idea.title,
+              docType,
+              instructions: ["delta", "history_synthesis"].includes(idea.origin) ? "" : idea.angle || idea.reason,
+            })}
           >
             <Layers size={13} aria-hidden="true" />{" "}
-            {refCount > 0 ? `带 ${refCount} 篇证据开写` : "进入创作"}
+            {idea.project_ref ? "打开已有稿件" : refCount > 0 ? `带 ${refCount} 篇证据开写` : "进入创作"}
           </button>
           <div className="v5-fb-group">
             <button
@@ -589,7 +572,7 @@ export function StudioView({
                 type="button"
                 className="v5-btn primary"
                 style={{ minHeight: 28, padding: "0 10px", fontSize: 12, whiteSpace: "nowrap" }}
-                onClick={openCreate}
+                onClick={() => openCreate({})}
               >
                 <Plus size={13} aria-hidden="true" /> 新建
               </button>
@@ -883,6 +866,7 @@ export function StudioView({
           {/* 选题库：备选区 / 临时区 与添加按钮同行，左栏只留筛选 */}
           {tab === "opportunities" && (
             <section className="v5-studio-sec" aria-label="选题库">
+              <PipelineReport onGenerate={onChanged} onQueued={showPipeline} />
               <div className="v5-studio-sec-head">
                 <div className="v5-library-subbar-left">
                   <Tabs
@@ -900,6 +884,15 @@ export function StudioView({
                   )}
                 </div>
                 <div className="v5-library-subbar-right">
+                  {mergeIdeas.length === 1 && <small>再选一题即可合并</small>}
+                  <MergeIdeas ideas={mergeIdeas} merged={() => {
+                    setMergeIds([]);
+                    setFPool("backup");
+                    setFeaturedFilter("all");
+                    setFeaturedDomain("");
+                    setStudioQuery("");
+                    loadAll();
+                  }} />
                   <div className="v5-menu-wrap">
                     <AiStopButton
                       className="v5-btn primary"
@@ -1061,16 +1054,14 @@ export function StudioView({
           <div className="workspace-toolbar">
             <div className="workspace-fill">
               <h2 style={{ margin: 0 }}>创作区</h2>
-              <p className="workspace-note" style={{ margin: "4px 0 0" }}>
-                直接进入正在进行的创作草稿继续编辑；「进入创作平台」的入口都会落在这里。
-              </p>
             </div>
-            <button type="button" className="workspace-primary" onClick={openCreate}>
+            <button type="button" className="workspace-primary" onClick={() => openCreate({})}>
               <Plus size={15} aria-hidden="true" /> 新建空白草稿
             </button>
           </div>
+          <PipelineRuns pipeline={pipeline} openOutput={openOutput} />
           {filteredOutputs.length === 0 ? (
-            <Empty>当前筛选下暂无创作草稿。可从「创作机会」选题进入创作，或点击左侧「新建」。</Empty>
+            activeOutputs.size ? null : <Empty>当前筛选下暂无创作草稿。可从「创作机会」选题进入创作，或点击左侧「新建」。</Empty>
           ) : (
             <div className="workspace-list">
               {filteredOutputs.map((o) => (
@@ -1406,18 +1397,6 @@ export function StudioView({
       )}
         </div>
       </div>
-
-      {createPreset && (
-        <CreateOutputModal
-          preset={createPreset}
-          close={() => setCreatePreset(null)}
-          created={(out) => {
-            setCreatePreset(null);
-            onChanged();
-            openOutput(out);
-          }}
-        />
-      )}
 
       {deleteTarget && (
         <Modal

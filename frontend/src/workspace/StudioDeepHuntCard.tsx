@@ -14,23 +14,27 @@ export type DeepHuntStep = {
 export type DeepHuntRun = {
   id: string;
   focusGap: string;
-  status: "running" | "done" | "stopped" | "error";
+  status: "running" | "curating" | "assessing" | "done" | "stopped" | "error";
   channels: string[];
   queries: string[];
   steps: DeepHuntStep[];
   totalSteps: number;
-  curating: boolean;
+  auditId?: string;
   candidateCount: number;
   findings: DeepIntelFinding[];
   summary: string;
   error?: string;
 };
 
+export const isHunting = ({ status }: DeepHuntRun) =>
+  status === "running" || status === "curating" || status === "assessing";
+
 export function StudioDeepHuntCard({
   run,
   keepingId,
   chatBusy,
   onStop,
+  onReview,
   onKeep,
   onInsertCitation,
   onReviseWithFinding,
@@ -39,11 +43,12 @@ export function StudioDeepHuntCard({
   keepingId: string;
   chatBusy: boolean;
   onStop: () => void;
+  onReview: () => void;
   onKeep: (f: DeepIntelFinding) => void;
   onInsertCitation: (f: DeepIntelFinding) => void;
   onReviseWithFinding: (f: DeepIntelFinding) => void;
 }) {
-  const running = run.status === "running";
+  const running = isHunting(run);
   const statusPill = run.status === "done"
     ? <span className="v5-badge ok">深挖完成 · {run.findings.length} 条</span>
     : run.status === "stopped"
@@ -62,7 +67,8 @@ export function StudioDeepHuntCard({
           [{s.index}/{s.total}] {s.channel} · <code>{s.query}</code> → 新增 {s.added} 篇（累计 {s.total_candidates}）
         </div>
       ))}
-      {run.curating && (
+      {run.status === "assessing" && <strong>正在对照正文逐项研判证据…</strong>}
+      {run.status === "curating" && (
         <div style={{ color: "var(--v5-mica-strong)" }}>
           正在对照已有知识基线精筛 {run.candidateCount} 篇候选…
         </div>
@@ -99,7 +105,7 @@ export function StudioDeepHuntCard({
           {(run.steps.length > 0 || run.channels.length > 0) && (
             <details style={{ fontSize: 12 }}>
               <summary style={{ cursor: "pointer", color: "var(--v5-muted)" }}>
-                执行 {run.steps.length}/{run.totalSteps || run.steps.length} 条检索 · 扫描 {run.candidateCount} 篇候选 · 筛出 {run.findings.length} 条证据
+                执行 {run.steps.length}/{run.totalSteps || run.steps.length} 条检索 · 扫描 {run.candidateCount} 篇候选 · 筛出 {run.findings.length} 条线索
               </summary>
               <div style={{ marginTop: 6 }}>{progressSteps}</div>
             </details>
@@ -107,14 +113,15 @@ export function StudioDeepHuntCard({
         </>
       )}
 
+      {run.auditId && run.status === "done" && <button type="button" className="workspace-btn" onClick={onReview}>查看审计与补证研判</button>}
       {run.findings.map((f) => {
         const { tone, impactLabel: label } = findingDisplay(f);
         const keeping = keepingId === f.id;
         return (
           <div key={f.id} className="workspace-card" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 5 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <span className={`v5-badge ${tone}`}>{label}</span>
-              <small style={{ color: "var(--v5-muted)" }}>{f.source}{f.published_at ? ` · ${f.published_at.slice(0, 10)}` : ""}</small>
+              <span className={`v5-badge ${tone}`}>{run.auditId ? "候选线索" : label}</span>
+              <small style={{ color: "var(--v5-muted)" }}>{f.evidence_level === "primary" ? "一手" : "二手"}线索 · {f.source}{f.published_at ? ` · ${f.published_at.slice(0, 10)}` : ""}</small>
               {f.status === "kept" && (
                 <span className="v5-badge ok" style={{ marginLeft: "auto" }}>✅ 已入智库</span>
               )}
@@ -144,7 +151,7 @@ export function StudioDeepHuntCard({
               >
                 ＋ 插入引用
               </button>
-              <button
+              {!run.auditId && <button
                 type="button"
                 className="v5-btn"
                 style={{ padding: "3px 9px", fontSize: 11 }}
@@ -152,7 +159,7 @@ export function StudioDeepHuntCard({
                 onClick={() => onReviseWithFinding(f)}
               >
                 <Wand2 size={11} aria-hidden="true" /> 按此证据改稿
-              </button>
+              </button>}
             </div>
           </div>
         );

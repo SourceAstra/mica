@@ -125,6 +125,13 @@ class DiscoveryPapers:
                LEFT JOIN paper_downloads p ON p.candidate_id=c.id WHERE c.id=?""",
             (candidate_id,),
         ).fetchone()
+        if row is None:  # 深挖证据不在订阅候选表，同键回退（口径与 ReadingSources._candidate 一致）
+            row = db.execute(
+                """SELECT f.title, f.url, f.domain, p.source_hash, p.item_id
+                   FROM deep_intel_findings f LEFT JOIN paper_downloads p ON p.candidate_id=f.id
+                   WHERE f.id=?""",
+                (candidate_id,),
+            ).fetchone()
         if row is None:
             raise WorkspaceError("这条发现记录已不存在", 404)
         if not has_pdf_attachment(row["url"]):

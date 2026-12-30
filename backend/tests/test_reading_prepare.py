@@ -14,7 +14,8 @@ if str(_BACKEND_ROOT) not in sys.path:
 
 from tests.test_v5_1_taste_sleep_loop import _make_env, _seed_candidate, _seed_cluster
 from mica.ingest.doc_extract import _collect_pdf_pages
-from mica.knowledge import reading_sources as rs_mod, web_capture
+from mica.knowledge import discovery_papers as dp_mod, reading_sources as rs_mod, web_capture
+from mica.knowledge.deep_intel import DeepIntelService
 from mica.knowledge.reading_reports import ReadingSource
 from mica.knowledge.reading_sources import ExternalReadingBound
 from mica.knowledge.workspace import WorkspaceError
@@ -448,3 +449,57 @@ def test_prepare_knowledge_page_upgrades_excerpt_and_preserves_audit_pin(
     refreshed = rs.prepare("knowledge_page", page_id, strict=True, refresh=True)
     assert refreshed.id != upgraded.id
     assert rs.item_source("knowledge_page", page_id).id == refreshed.id
+
+
+def test_finding_paper_downloads_and_card_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """深挖证据的论文走同一论文通道：下载原件、登记全文，工作台读卡显示已下载。"""
+    from types import SimpleNamespace
+
+    from mica.api.reading_reports import _workspace_state
+
+    env = _make_env(tmp_path)
+    DeepIntelService(env.workspace, env.settings, env.sources, env.knowledge).open()
+    fid = "finding-1"
+    with env.workspace.connection(write=True) as db:
+        db.execute(
+            """INSERT INTO deep_intel_findings
+               (id,target_type,target_id,target_title,domain,title,url,source,published_at,
+                impact,summary,why_relevant,created_at)
+               VALUES ('finding-1','branch','b1','102.4T','交换芯片与无损传输','CBFC 论文',
+                       'https://arxiv.org/abs/2612.27735','arXiv',NULL,'new_evidence','CBFC 摘要','补证','2026-12-28')"""
+        )
+    monkeypatch.setattr(dp_mod, "download_arxiv_pdf_bytes", lambda _u, _t="": (b"%PDF-1.4\n%%EOF", "arxiv.pdf"))
+    monkeypatch.setattr(rs_mod, "extract_pdf_structured", lambda _b: _collect_pdf_pages(["CBFC full text"], 2 ** 21, "test"))
+
+    source = env.reading_sources.prepare("candidate", fid)
+    assert source.coverage == "full_text" and source.has_original
+
+    state = SimpleNamespace(
+        workspace=env.workspace, usage=env.usage, settings=env.settings,
+        reading_sources=env.reading_sources, reading_reports=env.reading_reports,
+    )
+    card, doc_kind = _workspace_state(state, "candidate", fid)
+    assert doc_kind == "paper" and card["prepared"] is True
+    assert card["domain"] == "交换芯片与无损传输"
+    assert card["attachment"]["downloaded"] is True
+    assert card["attachment"]["download_url"] == f"/api/v1/discovery/papers/{fid}/pdf"
+    assert card["attachment"]["pdf_url"].startswith(f"/api/v1/reader/candidate/{fid}/original.pdf")
+
+
+def test_paper_downloads_migration_relaxes_candidate_fk(tmp_path: Path) -> None:
+    """旧表 candidate_id 外链订阅候选：迁移重建去约束后，深挖证据的下载行可直接写入。"""
+    from mica.core.schema import ensure_shared_schema
+
+    env = _make_env(tmp_path)
+    digest = env.workspace.write_object(b"%PDF-1.4\n%%EOF")
+    with env.workspace.connection(write=True) as db:
+        db.execute("DROP TABLE paper_downloads")
+        db.execute("""CREATE TABLE paper_downloads (
+            candidate_id TEXT PRIMARY KEY REFERENCES feed_candidates(id) ON DELETE CASCADE,
+            source_hash TEXT NOT NULL,
+            item_id TEXT REFERENCES items(id) ON DELETE SET NULL)""")
+    with env.workspace.connection(write=True) as db:
+        ensure_shared_schema(db)
+        db.execute("INSERT INTO paper_downloads VALUES('finding-1',?,NULL)", (digest,))
+        sql = db.execute("SELECT sql FROM sqlite_master WHERE name='paper_downloads'").fetchone()[0]
+    assert "REFERENCES feed_candidates" not in sql

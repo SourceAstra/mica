@@ -134,6 +134,9 @@ class TopicResearchService:
         return out
 
     def get_topic(self, topic_id: str) -> dict[str, Any]:
+        return self._topic_detail(topic_id)[1]
+
+    def _topic_detail(self, topic_id: str):
         branch = self.branches.get(topic_id)
         if branch is None:
             raise WorkspaceError(f"未找到专题：{topic_id}", 404)
@@ -212,7 +215,7 @@ class TopicResearchService:
                 stale = c_hash not in (ev_hash, kept_hash)
             cached = {**c_payload, "stale": stale}
 
-        return {
+        return branch, {
             "id": topic_id,
             "column_name": col_name,
             "linked_column": linked_column,
@@ -239,6 +242,37 @@ class TopicResearchService:
             or (topic.get("research_scope") or {}).get("stale")
         )
 
+    @staticmethod
+    def _check_scope(db, topic_id, scope):
+        row = db.execute("""SELECT name,domain,column_name,subtopic_title,archived_at
+            FROM domain_branches WHERE id=?""", (topic_id,)).fetchone()
+        current = read_scope(db, topic_id, row["column_name"]) if row else None
+        if (not row or bool(current) != bool(scope)
+                or current and (current["stale"] or _evidence_hash([], [], current) != scope["version"])):
+            raise WorkspaceError("专题依据已变化，请核对原件", 409)
+        return row
+
+    def writing_source(self, topic_id: str, evidence_hash: str):
+        branch, topic = self._topic_detail(topic_id)
+        if self.topic_has_local(topic):
+            raise WorkspaceError("专题含本地材料或依据已变化，无法自动写作", 409)
+        if topic["evidence_hash"] != evidence_hash:
+            raise WorkspaceError("专题证据已更新，请重新选择", 409)
+        findings = [f for f in topic["web_findings"] if f["status"] == "kept" and f["kept_item_id"]]
+        kept = {f["id"]: f["kept_item_id"] for f in findings}
+        refs = [*topic["vault_evidence"], *(dict(type="item", id=f["kept_item_id"], title=f["title"]) for f in findings)]
+
+        def references(db):
+            row = self._check_scope(db, topic_id, topic["research_scope"])
+            current = dict(db.execute("""SELECT id,kept_item_id FROM deep_intel_findings
+                WHERE target_type='branch' AND target_id=? AND status='kept'
+                AND detached_from_topic=0 AND kept_item_id!=''""", (topic_id,)))
+            if row["archived_at"] or any(row[k] != branch[k] for k in row.keys()) or kept != current:
+                raise WorkspaceError("专题或入库证据已变化，请重新选择", 409)
+            return refs
+
+        return references
+
     def has_local_vault(self, topic_id: str) -> bool:
         return self.topic_has_local(self.get_topic(topic_id))
 
@@ -259,10 +293,8 @@ class TopicResearchService:
             raise WorkspaceError("专题依据已变化，请核对原件", 409)
 
         def recheck(db):
-            row = db.execute("SELECT column_name FROM domain_branches WHERE id=?", (topic_id,)).fetchone()
-            current = read_scope(db, topic_id, row[0]) if row else None
-            if not current or current["stale"] or _evidence_hash([], [], current) != scope["version"]:
-                raise WorkspaceError("专题依据已变化，请核对原件", 409)
+            self._check_scope(db, topic_id, scope)
+
         selected_vault = (
             [d for d in topic["vault_evidence"] if str(d.get("id") or "") in set(vault_ids)]
             if vault_ids is not None

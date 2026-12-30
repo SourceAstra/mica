@@ -1508,6 +1508,13 @@ export type VaultTopicCluster = {
 
 export type OutputDocType = string;
 
+export type ExternalDraftReceipt = {
+  display_name: string;
+  draft_url?: string;
+  synced_at: string;
+  revision_id?: string;
+};
+
 export type OutputBrief = {
   output_id: string;
   doc_type: OutputDocType;
@@ -1527,6 +1534,7 @@ export type OutputBrief = {
     pushed_at: string;
     title?: string;
   } | null;
+  external_drafts?: Record<string, ExternalDraftReceipt> | null;
   updated_at: string;
 };
 
@@ -1773,6 +1781,7 @@ export type ResearchUse = keyof typeof RESEARCH_USE_LABELS;
 
 export type ResearchTopicView = {
   id: string;
+  evidence_hash: string;
   column_name: string;
   linked_column?: TopicLinkedColumn | null;
   title: string;

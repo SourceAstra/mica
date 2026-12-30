@@ -1,27 +1,16 @@
 #!/bin/bash
 set -euo pipefail
 
+# 用法 ./deploy.sh [deploy|status|stop] [PORT] [--skip-build]；前端源码未变时自动跳过构建
 MICA_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 PORT=8961
 ACTION=deploy
 SKIP_BUILD=false
-
 for arg in "$@"; do
     case "$arg" in
         deploy|status|stop) ACTION="$arg" ;;
         --skip-build) SKIP_BUILD=true ;;
-        -h|--help)
-            printf '%s\n' '用法 ./deploy.sh [deploy|status|stop] [PORT] [--skip-build]'
-            exit 0
-            ;;
-        *)
-            if [[ "$arg" =~ ^[1-9][0-9]{0,4}$ ]] && (( arg <= 65535 )); then
-                PORT="$arg"
-            else
-                printf '未知参数 %s\n' "$arg" >&2
-                exit 1
-            fi
-            ;;
+        *) PORT="$arg" ;;
     esac
 done
 
@@ -31,7 +20,8 @@ LOG_DIR="$MICA_ROOT/logs"
 MICA_LOG="$LOG_DIR/mica.log"
 URL="http://127.0.0.1:${PORT}"
 
-find_workspace_pids() {
+# 只认本工作区的 uvicorn：cwd 校验防误杀 deb 实例（8970）与其他项目
+workspace_pids() {
     local pid
     for pid in $(pgrep -f "^python3 -m uvicorn mica\.[[:alnum:]_]+:app --host 127\.0\.0\.1 --port ${PORT}( |$)" || true); do
         if [[ "$(readlink "/proc/${pid}/cwd" 2>/dev/null)" == "$MICA_ROOT/backend" ]]; then
@@ -41,18 +31,13 @@ find_workspace_pids() {
 }
 
 stop_workspace() {
-    local pid attempt
-    local -a pids=()
-    mapfile -t pids < <(find_workspace_pids)
-    if (( ${#pids[@]} == 0 )); then
-        return
-    fi
-    for pid in "${pids[@]}"; do
+    local pid
+    for pid in $(workspace_pids); do
         kill "$pid" 2>/dev/null || true
     done
-    for (( attempt=0; attempt<15; attempt++ )); do
-        if [[ -z "$(find_workspace_pids)" ]]; then
-            return
+    for _ in {1..15}; do
+        if [[ -z "$(workspace_pids)" ]]; then
+            return 0
         fi
         sleep 1
     done
@@ -81,45 +66,38 @@ if [[ "$ACTION" == stop ]]; then
     exit 0
 fi
 
-BUILD_STAGE=""
-cleanup_frontend_build() {
-    if [[ -z "$BUILD_STAGE" ]]; then
-        return
-    fi
-    if [[ -e "$BUILD_STAGE/previous" && ! -e "$FRONTEND_DIST" ]]; then
-        if ! mv -T -- "$BUILD_STAGE/previous" "$FRONTEND_DIST"; then
-            printf '上一份前端产物位于 %s/previous\n' "$BUILD_STAGE" >&2
-            return
-        fi
-    fi
-    rm -rf -- "$BUILD_STAGE"
+frontend_hash() {
+    (cd "$FRONTEND_DIR" && find src index.html logo public package.json package-lock.json vite.config.ts tsconfig.json -type f 2>/dev/null \
+        | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -d' ' -f1)
 }
-trap cleanup_frontend_build EXIT
 
+BUILD_STAGE=""
 if [[ "$SKIP_BUILD" == false ]]; then
-    BUILD_STAGE=$(mktemp -d "$FRONTEND_DIR/.deploy-build.XXXXXX")
-    (
-        cd "$FRONTEND_DIR"
-        if [[ ! -d node_modules ]]; then
-            npm ci
+    HASH=$(frontend_hash)
+    if [[ "$(cat "$FRONTEND_DIST/.build-stamp" 2>/dev/null)" == "$HASH" ]]; then
+        printf '%s\n' '前端源码未变，跳过构建。'
+    else
+        BUILD_STAGE=$(mktemp -d "$FRONTEND_DIR/.deploy-build.XXXXXX")
+        (
+            cd "$FRONTEND_DIR"
+            if [[ ! -d node_modules ]]; then
+                npm ci
+            fi
+            npm run build -- --outDir "$BUILD_STAGE/output"
+        )
+        if [[ ! -s "$BUILD_STAGE/output/index.html" ]]; then
+            printf '前端构建未产出 index.html，新产物保留在 %s\n' "$BUILD_STAGE" >&2
+            exit 1
         fi
-        npm run build -- --outDir "$BUILD_STAGE/output"
-    )
-    BUILT_INDEX="$BUILD_STAGE/output/index.html"
-else
-    BUILT_INDEX="$FRONTEND_DIST/index.html"
-fi
-if [[ ! -s "$BUILT_INDEX" ]]; then
-    printf '找不到前端产物 %s\n' "$BUILT_INDEX" >&2
-    exit 1
+        printf '%s\n' "$HASH" > "$BUILD_STAGE/output/.build-stamp"
+    fi
 fi
 
 stop_workspace
 if [[ -n "$BUILD_STAGE" ]]; then
-    if [[ -e "$FRONTEND_DIST" ]]; then
-        mv -T -- "$FRONTEND_DIST" "$BUILD_STAGE/previous"
-    fi
+    rm -rf -- "$FRONTEND_DIST"
     mv -T -- "$BUILD_STAGE/output" "$FRONTEND_DIST"
+    rm -rf -- "$BUILD_STAGE"
 fi
 
 (
