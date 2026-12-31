@@ -29,8 +29,8 @@ usage() {
   win32            仅生成 Windows 安装程序 (Setup.exe，NSIS/LZMA；内嵌 Python 运行时免装免网，
                    需本机 makensis，无则自动跳过安装器；随附发行资产形态的 Setup.zip + sha256)
   --skip-frontend  跳过前端构建，直接复用现有的 frontend/build
-  --offline        仅 win32：不构建内嵌运行时（回退目标机 Python 3.12+ 模式）
-  --native         若当前环境已安装 PyInstaller，额外构建当前宿主 OS 原生免 Python 应用
+  --offline        仅 win32：只生成便携 ZIP，安装时需要目标机 Python 3.12+ 和网络
+  --native         额外构建当前宿主 OS 原生应用（构建机需要 PyInstaller 和项目依赖）
                    （PyInstaller 不支持交叉编译：Windows .exe 必须在 Windows 上
                     用 Git Bash 运行 ./build.sh --native 构建）
   -h, --help       显示本帮助信息
@@ -67,17 +67,8 @@ if [[ -z "$PYTHON_BIN" ]]; then
         fi
     done
 fi
-if [[ -z "$PYTHON_BIN" ]]; then
-    for cand in python3 python; do
-        if command -v "$cand" >/dev/null 2>&1 \
-            && "$cand" -c 'import sys' >/dev/null 2>&1; then
-            PYTHON_BIN="$(command -v "$cand")"
-            break
-        fi
-    done
-fi
-if [[ -z "$PYTHON_BIN" ]]; then
-    printf '错误: 未找到可用的 python3 / python（建议使用 Python 3.12+）。\n' >&2
+if [[ -z "$PYTHON_BIN" ]] || ! "$PYTHON_BIN" -c 'import sys; raise SystemExit(sys.version_info < (3, 12))' >/dev/null 2>&1; then
+    printf '错误: 构建需要 Python 3.12+，可通过 MICA_PYTHON 指定解释器。\n' >&2
     exit 1
 fi
 
@@ -142,6 +133,11 @@ print(m.group(1) if m else "0.1.2")
 PY
 )"
 
+write_checksum() (
+    cd -- "${1%/*}"
+    sha256sum -- "${1##*/}" >"${1##*/}.sha256"
+)
+
 build_frontend() {
     if [[ "$SKIP_FRONTEND" == true ]]; then
         if [[ ! -s "$FRONTEND_DIST/index.html" ]]; then
@@ -189,50 +185,76 @@ to_native_path() {
     fi
 }
 
-copy_app_payload() {
-    local dest="$1"
-    local platform_key="${2:-}"
-    mkdir -p "$dest/app/backend" "$dest/app/frontend"
-    "$PYTHON_BIN" - "$BACKEND_DIR" "$dest/app/backend" <<'PY'
+read_runtime_deps() {
+    # 从 pyproject.toml 单一真源读取并按目标 sys_platform 过滤依赖。
+    local platform_key="$1"
+    "$PYTHON_BIN" - "$BACKEND_DIR/pyproject.toml" "$platform_key" <<'PY'
+import re, sys, tomllib
+data = tomllib.loads(open(sys.argv[1], "rb").read().decode("utf-8"))
+plat = sys.argv[2]
+requirements = []
+for raw in data.get("project", {}).get("dependencies", []):
+    pkg, sep, marker = raw.partition(";")
+    pkg = pkg.strip()
+    if not pkg:
+        continue
+    if sep:
+        m = re.fullmatch(r"""\s*sys_platform\s*(==|!=)\s*['"]([^'"]+)['"]\s*""", marker)
+        if not m:
+            raise SystemExit(f"Unsupported dependency marker in pyproject.toml: {raw}")
+        if (plat == m.group(2)) != (m.group(1) == "=="):
+            continue
+    requirements.append(pkg)
+if not requirements:
+    raise SystemExit(f"No runtime dependencies found in pyproject.toml for {plat}")
+print("\n".join(requirements))
+PY
+}
+
+read_optional_dep() {
+    local extra="$1"
+    "$PYTHON_BIN" - "$BACKEND_DIR/pyproject.toml" "$extra" <<'PY'
+import sys, tomllib
+data = tomllib.loads(open(sys.argv[1], "rb").read().decode("utf-8"))
+items = data.get("project", {}).get("optional-dependencies", {}).get(sys.argv[2], [])
+if items:
+    print(items[0])
+PY
+}
+
+copy_backend_payload() {
+    "$PYTHON_BIN" - "$BACKEND_DIR" "$1" "$MICA_ROOT/.private-paths" <<'PY'
 import shutil, sys
 from pathlib import Path
 
-src = Path(sys.argv[1])
-dst = Path(sys.argv[2])
+src, dst, priv_file = Path(sys.argv[1]), Path(sys.argv[2]).resolve(), Path(sys.argv[3])
 ignore = shutil.ignore_patterns(
-    "__pycache__", "*.pyc", "*.pyo", ".pytest_cache", "*.egg-info", "tests", ".venv"
+    "__pycache__", "*.pyc", "*.pyo", ".pytest_cache", "*.egg-info", "tests", ".venv", ".~*"
 )
 shutil.copytree(src, dst, ignore=ignore, dirs_exist_ok=True)
+if priv_file.is_file():
+    for line in priv_file.read_text("utf-8").splitlines():
+        spec = line.strip().lstrip("/")
+        if not spec or spec.startswith(("#", "!")):
+            continue
+        if spec.startswith("backend/"):
+            rel = spec[len("backend/"):].rstrip("/")
+            target = (dst / rel).resolve()
+            if rel and target.is_relative_to(dst):
+                if target.is_dir():
+                    shutil.rmtree(target)
+                elif target.exists():
+                    target.unlink()
 PY
+}
+
+copy_app_payload() {
+    local dest="$1"
+    mkdir -p "$dest/app/frontend"
+    copy_backend_payload "$dest/app/backend"
     cp -R "$FRONTEND_DIST" "$dest/app/frontend/build"
     [[ -f "$MICA_ROOT/LICENSE" ]] && cp "$MICA_ROOT/LICENSE" "$dest/LICENSE"
     [[ -f "$MICA_ROOT/README.md" ]] && cp "$MICA_ROOT/README.md" "$dest/README.md"
-}
-
-download_wheels() {
-    local platform_key="$1"
-    local wheel_dir="$2"
-    if [[ "$OFFLINE" == true ]]; then
-        return
-    fi
-    if ! "$PYTHON_BIN" -m pip --version >/dev/null 2>&1; then
-        printf '  [提示] 当前 Python 无 pip 模块，跳过预下载 %s wheels（安装脚本将在线安装）。\n' "$platform_key"
-        return
-    fi
-    mkdir -p "$wheel_dir"
-    local -a pkgs=("starlette" "uvicorn" "python-multipart" "httpx" "websockets" "beautifulsoup4[html5lib]" "soupsieve" "lark-oapi" "cryptography")
-    local -a plat_args=()
-    case "$platform_key" in
-        win32)
-            pkgs+=("tzdata" "PyMuPDF<2")
-            plat_args=(--platform win_amd64 --python-version 3.12 --only-binary=:all:)
-            ;;
-    esac
-    printf '  -> 尝试预下载 %s wheels（失败将自动降级为目标机在线安装）...\n' "$platform_key"
-    if ! "$PYTHON_BIN" -m pip download --quiet --dest "$wheel_dir" --find-links "$wheel_dir" "${plat_args[@]}" "${pkgs[@]}" 2>/dev/null; then
-        rm -rf "$wheel_dir"
-        printf '  [提示] %s 预下载未完全成功，已转为安装时联网获取依赖。\n' "$platform_key"
-    fi
 }
 
 # Windows cmd 按系统 OEM 代码页（简体中文系统为 GBK/cp936）解码批处理文件，
@@ -267,7 +289,10 @@ build_win_installer() {
         printf '  [提示] 未安装 makensis（apt install nsis 或 Windows NSIS），跳过 Setup.exe，仅产出 zip 便携版。\n'
         return 0
     fi
-    local out_exe="$DIST_DIR/Mica-Setup-${VERSION}-x64.exe"
+    local ocr_pkg
+    ocr_pkg="$(read_optional_dep studio-ocr)"
+    ocr_pkg="${ocr_pkg:-rapidocr-onnxruntime>=1.4.4,<2}"
+    local out_exe="$stage_root/Mica-Setup-${VERSION}-x64.exe"
     local nsi="$stage_root/mica-setup.nsi"
     local icon="$MICA_ROOT/docs/assets/mica.ico"
     local nsi_icon nsi_out_exe nsi_pkg_dir nsi_stage_dir nsi_path nsi_stop_script
@@ -303,6 +328,9 @@ Var MicaLaunchArgs
 !define MUI_FINISHPAGE_RUN_FUNCTION LaunchMica
 !define MUI_FINISHPAGE_RUN_TEXT "安装完成后立即启动 Mica"
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_COMPONENTSPAGE_SMALLDESC
+!define MUI_COMPONENTSPAGE_TEXT_TOP "选择要安装的组件。推荐按需勾选「图片型 PPT 本地 OCR 识别」，可本地离线识别图片型/扫描版 PPT 文字，让创作台自动配图更精准且不上传私有内容。"
+!insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -347,20 +375,28 @@ Function LaunchMica
   ExecShell "open" "\$SMPROGRAMS\\Mica\\Mica.lnk"
 FunctionEnd
 
-Section "Mica"
+Section "Mica 主程序（必需）" SEC_CORE
+  SectionIn RO
   !insertmacro MicaStatus "正在准备安装…"
   !insertmacro StopMica
-  IfFileExists "\$INSTDIR\\app" 0 install_payload
+  IfFileExists "\$INSTDIR\\app" 0 check_old_registration
   IfFileExists "\$INSTDIR\\app\\backend\\mica\\__init__.py" replace_old_app
+check_old_registration:
   ReadRegStr \$0 HKCU "Software\\Mica" "InstallDir"
   StrCmp \$0 "\$INSTDIR" replace_old_app
-  MessageBox MB_OK|MB_ICONSTOP "所选位置已有无法识别的 app 目录。请选择其他安装位置。" /SD IDOK
+  IfFileExists "\$INSTDIR\\app" install_conflict
+  IfFileExists "\$INSTDIR\\runtime" install_conflict
+  IfFileExists "\$INSTDIR\\.venv" install_conflict install_payload
+install_conflict:
+  MessageBox MB_OK|MB_ICONSTOP "所选位置已有无法识别的程序目录。请选择其他安装位置。" /SD IDOK
   SetErrorLevel 1
   Abort
 replace_old_app:
   ; 整个替换程序目录，避免旧 .pyd 覆盖同名新 .py 的导入。
   ClearErrors
   !insertmacro RemoveMicaDirectory "app" install_cleanup_failed
+  !insertmacro RemoveMicaDirectory "runtime" install_cleanup_failed
+  !insertmacro RemoveMicaDirectory ".venv" install_cleanup_failed
   IfFileExists "\$INSTDIR\\app" install_cleanup_failed install_payload
 install_cleanup_failed:
   MessageBox MB_OK|MB_ICONSTOP "无法移除旧版 Mica 程序文件。请关闭占用文件的程序后重试。" /SD IDOK
@@ -400,6 +436,20 @@ register_mica:
   CreateShortCut "\$DESKTOP\\Mica.lnk" "\$MicaLauncher" "\$MicaLaunchArgs" "\$INSTDIR\\mica.ico"
 SectionEnd
 
+Section /o "图片型 PPT 本地 OCR 识别（可选，联网安装约 45MB）" SEC_OCR
+  !insertmacro MicaStatus "正在联网安装本地 OCR 组件（约 45MB，视网速需 1-3 分钟）…"
+  nsExec::Exec /TIMEOUT=600000 '"\$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "\$INSTDIR\\Install-OCR.ps1" -InstallDir "\$INSTDIR" -Package "${ocr_pkg}"'
+  Pop \$0
+  StrCmp \$0 "0" ocr_done
+  MessageBox MB_OK|MB_ICONINFORMATION "可选 OCR 组件联网安装未完成（可能因网络超时或离线）。Mica 主程序已正常安装，联网后可随时双击安装目录中的 Install-OCR.bat 补装。" /SD IDOK
+ocr_done:
+SectionEnd
+
+!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+  !insertmacro MUI_DESCRIPTION_TEXT \${SEC_CORE} "Mica 个人 AI 智库主程序与内置运行环境（免装 Python、离线可用）。"
+  !insertmacro MUI_DESCRIPTION_TEXT \${SEC_OCR} "可选组件，不内置在安装包中。安装后可本地离线识别图片型/扫描版 PPT 页面文字，提升创作台自动配图与选图准确度，且私有内容全程不上传。不勾选不影响主程序使用，后续可运行安装目录内的 Install-OCR.bat 随时补装。"
+!insertmacro MUI_FUNCTION_DESCRIPTION_END
+
 Section "Uninstall"
   !insertmacro MicaStatus "正在关闭 Mica…"
   !insertmacro StopMica
@@ -408,6 +458,7 @@ Section "Uninstall"
   ClearErrors
   ; 仅移除程序目录和随包文件，.data 和运行日志留在原处。
   !insertmacro RemoveMicaDirectory "runtime" uninstall_failed
+  !insertmacro RemoveMicaDirectory "extras" uninstall_failed
   !insertmacro RemoveMicaDirectory ".venv" uninstall_failed
   !insertmacro RemoveMicaDirectory "app" uninstall_failed
   !insertmacro RemoveMicaDirectory "wheels" uninstall_failed
@@ -416,6 +467,8 @@ Section "Uninstall"
   Delete "\$INSTDIR\\Stop-Mica.ps1"
   Delete "\$INSTDIR\\Uninstall-Mica.bat"
   Delete "\$INSTDIR\\install.bat"
+  Delete "\$INSTDIR\\Install-OCR.bat"
+  Delete "\$INSTDIR\\Install-OCR.ps1"
   Delete "\$INSTDIR\\mica.ico"
   Delete "\$INSTDIR\\说明.txt"
   Delete "\$INSTDIR\\LICENSE"
@@ -456,13 +509,15 @@ p.write_bytes(b"\xff\xfe" + text.encode("utf-16-le"))
 PY
     printf '  -> 生成 Windows 安装器（NSIS/LZMA，约 1-3 分钟）...\n'
     if "$makensis_bin" "$nsi_path" >"$stage_root/makensis.log" 2>&1; then
+        mv "$out_exe" "$DIST_DIR/" || return 1
+        out_exe="$DIST_DIR/$(basename "$out_exe")"
         printf '  -> 已生成 %s\n' "$out_exe"
-        sha256sum "$out_exe" >"$out_exe.sha256"   # 发行校验和（同 HopMio release 惯例）
+        write_checksum "$out_exe"
         printf '  -> SHA256 已写入 %s.sha256\n' "$(basename "$out_exe")"
     else
-        printf '  [警告] makensis 失败，仅产出 zip 便携版；日志：\n' >&2
+        printf '  [错误] makensis 失败；日志：\n' >&2
         tail -20 "$stage_root/makensis.log" >&2
-        return 0
+        return 1
     fi
 }
 
@@ -499,7 +554,7 @@ PY
         done
     fi
     if [[ ! -s "$zip_cache" ]]; then
-        printf '  [提示] 内嵌 Python 下载失败，本包回退为「目标机需 Python 3.12+」模式。\n'
+        printf '  [提示] 内嵌 Python 下载失败。\n'
         return 1
     fi
     rm -rf "$stage/runtime"
@@ -515,13 +570,13 @@ PY
     then
         rm -f "$zip_cache"
         rm -rf "$stage/runtime"
-        printf '  [提示] 内嵌 Python 解压失败，回退为「目标机需 Python 3.12+」模式。\n'
+        printf '  [提示] 内嵌 Python 解压失败。\n'
         return 1
     fi
     if [[ ! -f "$runtime_root/python.exe" ]]; then
         ls -la "$runtime_root" 2>/dev/null | head -5 >&2
         rm -rf "$stage/runtime"
-        printf '  [提示] 内嵌 Python 解压失败（缺 python.exe），回退为「目标机需 Python 3.12+」模式。\n'
+        printf '  [提示] 内嵌 Python 解压失败（缺 python.exe）。\n'
         return 1
     fi
     # ._pth 生效时 PYTHONPATH 被忽略，直接登记包内后端和依赖的相对路径。
@@ -531,19 +586,23 @@ import sys
 path = sys.argv[1]
 data = open(path, "rb").read()
 patched = data.replace(b"#import site", b"import site")
-for entry in (b"../../app/backend", b"Lib/site-packages"):
+for entry in (b"../../app/backend", b"../../extras", b"Lib/site-packages"):
     if entry not in patched.splitlines():
         patched = patched.rstrip(b"\r\n") + b"\r\n" + entry + b"\r\n"
 open(path, "wb").write(patched)
 PY
-    printf '  -> 预装依赖到内嵌运行时（win_amd64 wheels，约 30MB）...\n'
+    printf '  -> 预装依赖到内嵌运行时（win_amd64 wheels，约 45MB）...\n'
     ensure_build_pip
+    local deps
+    deps="$(read_runtime_deps win32)" || return 1
+    local -a pkgs=()
+    mapfile -t pkgs <<< "$deps"
     local ok=false
     for attempt in 1 2 3; do
         if "$PIP_BIN" -m pip install --no-compile --target "$runtime_root/Lib/site-packages" \
             --timeout 60 --retries 5 \
             --platform win_amd64 --python-version 3.12 --only-binary=:all: \
-            starlette uvicorn python-multipart httpx websockets tzdata "beautifulsoup4[html5lib]" soupsieve lark-oapi cryptography "PyMuPDF<2"; then
+            "${pkgs[@]}"; then
             ok=true
             break
         fi
@@ -556,7 +615,7 @@ PY
     neutralize_pip_scripts "$runtime_root/Lib/site-packages"
     if [[ "$ok" != true ]]; then
         rm -rf "$stage/runtime"
-        printf '  [提示] 依赖预装失败，本包回退为「目标机需 Python 3.12+」模式。\n'
+        printf '  [提示] 依赖预装失败。\n'
         return 1
     fi
     printf '  -> 内嵌运行时就绪：目标机免装 Python、安装免联网。\n'
@@ -564,7 +623,11 @@ PY
 
 write_win32_scripts() {
     local stage="$1"
+    local ocr_pkg
+    ocr_pkg="$(read_optional_dep studio-ocr)"
+    ocr_pkg="${ocr_pkg:-rapidocr-onnxruntime>=1.4.4,<2}"
     cp "$MICA_ROOT/scripts/windows/Stop-Mica.ps1" "$stage/Stop-Mica.ps1"
+    cp "$MICA_ROOT/scripts/windows/Install-OCR.ps1" "$stage/Install-OCR.ps1"
     cat >"$stage/install.bat" <<'BAT'
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
@@ -599,6 +662,9 @@ if exist "%SRC_DIR%\README.md" copy /Y "%SRC_DIR%\README.md" "%INSTALL_DIR%\READ
 copy /Y "%SRC_DIR%\Mica.bat" "%INSTALL_DIR%\Mica.bat" >nul
 copy /Y "%SRC_DIR%\Stop-Mica.bat" "%INSTALL_DIR%\Stop-Mica.bat" >nul
 copy /Y "%SRC_DIR%\Uninstall-Mica.bat" "%INSTALL_DIR%\Uninstall-Mica.bat" >nul
+copy /Y "%SRC_DIR%\Install-OCR.bat" "%INSTALL_DIR%\Install-OCR.bat" >nul
+copy /Y "%SRC_DIR%\Install-OCR.ps1" "%INSTALL_DIR%\Install-OCR.ps1" >nul
+if exist "%SRC_DIR%\mica.ico" copy /Y "%SRC_DIR%\mica.ico" "%INSTALL_DIR%\mica.ico" >nul
 
 echo [2/3] 复制内置 Python 运行时（目标机无需安装 Python）...
 if exist "%INSTALL_DIR%\runtime" (rmdir /s /q "%INSTALL_DIR%\runtime" || goto install_failed)
@@ -608,10 +674,10 @@ echo [3/3] 创建桌面与开始菜单快捷方式...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$s = New-Object -ComObject WScript.Shell; " ^
   "$lnk1 = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Mica.lnk'; " ^
-  "$sc1 = $s.CreateShortcut($lnk1); $sc1.TargetPath = '%INSTALL_DIR%\Mica.bat'; $sc1.WorkingDirectory = '%INSTALL_DIR%'; $sc1.Save(); " ^
+  "$sc1 = $s.CreateShortcut($lnk1); $sc1.TargetPath = '%INSTALL_DIR%\Mica.bat'; $sc1.WorkingDirectory = '%INSTALL_DIR%'; $sc1.IconLocation = '%INSTALL_DIR%\mica.ico'; $sc1.Save(); " ^
   "$sm = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Mica'; " ^
   "New-Item -ItemType Directory -Force -Path $sm | Out-Null; " ^
-  "$sc2 = $s.CreateShortcut((Join-Path $sm 'Mica.lnk')); $sc2.TargetPath = '%INSTALL_DIR%\Mica.bat'; $sc2.WorkingDirectory = '%INSTALL_DIR%'; $sc2.Save();"
+  "$sc2 = $s.CreateShortcut((Join-Path $sm 'Mica.lnk')); $sc2.TargetPath = '%INSTALL_DIR%\Mica.bat'; $sc2.WorkingDirectory = '%INSTALL_DIR%'; $sc2.IconLocation = '%INSTALL_DIR%\mica.ico'; $sc2.Save();"
 
 echo.
 echo 安装完成！可双击桌面「Mica」快捷方式启动，或直接运行：
@@ -639,6 +705,7 @@ if "%PY_CMD%"=="" (
     exit /b 1
 )
 
+if exist "%INSTALL_DIR%\runtime" (rmdir /s /q "%INSTALL_DIR%\runtime" || goto install_failed)
 echo [1/4] 复制应用程序文件（保留已有 .data）...
 if exist "%INSTALL_DIR%\app" (rmdir /s /q "%INSTALL_DIR%\app" || goto install_failed)
 xcopy "%SRC_DIR%\app" "%INSTALL_DIR%\app\" /E /I /Y /Q >nul || goto install_failed
@@ -647,6 +714,9 @@ if exist "%SRC_DIR%\README.md" copy /Y "%SRC_DIR%\README.md" "%INSTALL_DIR%\READ
 copy /Y "%SRC_DIR%\Mica.bat" "%INSTALL_DIR%\Mica.bat" >nul
 copy /Y "%SRC_DIR%\Stop-Mica.bat" "%INSTALL_DIR%\Stop-Mica.bat" >nul
 copy /Y "%SRC_DIR%\Uninstall-Mica.bat" "%INSTALL_DIR%\Uninstall-Mica.bat" >nul
+copy /Y "%SRC_DIR%\Install-OCR.bat" "%INSTALL_DIR%\Install-OCR.bat" >nul
+copy /Y "%SRC_DIR%\Install-OCR.ps1" "%INSTALL_DIR%\Install-OCR.ps1" >nul
+if exist "%SRC_DIR%\mica.ico" copy /Y "%SRC_DIR%\mica.ico" "%INSTALL_DIR%\mica.ico" >nul
 
 echo [2/4] 准备 Python 独立虚拟环境...
 if not exist "%INSTALL_DIR%\.venv\Scripts\python.exe" (
@@ -680,16 +750,20 @@ echo [4/4] 创建桌面与开始菜单快捷方式...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$s = New-Object -ComObject WScript.Shell; " ^
   "$lnk1 = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Mica.lnk'; " ^
-  "$sc1 = $s.CreateShortcut($lnk1); $sc1.TargetPath = '%INSTALL_DIR%\Mica.bat'; $sc1.WorkingDirectory = '%INSTALL_DIR%'; $sc1.Save(); " ^
+  "$sc1 = $s.CreateShortcut($lnk1); $sc1.TargetPath = '%INSTALL_DIR%\Mica.bat'; $sc1.WorkingDirectory = '%INSTALL_DIR%'; $sc1.IconLocation = '%INSTALL_DIR%\mica.ico'; $sc1.Save(); " ^
   "$sm = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Mica'; " ^
   "New-Item -ItemType Directory -Force -Path $sm | Out-Null; " ^
-  "$sc2 = $s.CreateShortcut((Join-Path $sm 'Mica.lnk')); $sc2.TargetPath = '%INSTALL_DIR%\Mica.bat'; $sc2.WorkingDirectory = '%INSTALL_DIR%'; $sc2.Save();"
+  "$sc2 = $s.CreateShortcut((Join-Path $sm 'Mica.lnk')); $sc2.TargetPath = '%INSTALL_DIR%\Mica.bat'; $sc2.WorkingDirectory = '%INSTALL_DIR%'; $sc2.IconLocation = '%INSTALL_DIR%\mica.ico'; $sc2.Save();"
 
 echo.
 echo 安装完成！可双击桌面「Mica」快捷方式启动，或直接运行：
 
 :finish
 echo   "%INSTALL_DIR%\Mica.bat"
+echo.
+echo [可选组件提醒] 图片型 PPT 本地 OCR 识别（默认未内置，不占安装包体积）
+echo   好处：离线识别图片型/扫描版 PPT 文字，创作台自动配图更精准，且私有内容不上传。
+echo   按需联网安装（约 45MB）：双击运行 "%INSTALL_DIR%\Install-OCR.bat"
 pause
 exit /b 0
 
@@ -739,6 +813,28 @@ if errorlevel 1 exit /b 1
 echo 已停止此安装目录中的 Mica 后台服务。
 BAT
 
+    cat >"$stage/Install-OCR.bat" <<BAT
+@echo off
+setlocal EnableExtensions
+set "APP_DIR=%~dp0"
+if "%APP_DIR:~-1%"=="\\" set "APP_DIR=%APP_DIR:~0,-1%"
+echo ==================================================
+echo   Mica 可选组件：图片型 PPT 本地 OCR 识别
+echo ==================================================
+echo 好处：本地离线识别图片型/扫描版 PPT 页面文字，提升创作台自动配图准确度，且私有内容全程不上传。
+echo 说明：需联网下载约 45MB，视网速需 1-3 分钟。
+echo.
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%APP_DIR%\\Install-OCR.ps1" -InstallDir "%APP_DIR%" -Package "${ocr_pkg}"
+if errorlevel 1 (
+    echo [提示] 本地 OCR 安装未完成，请检查网络后重试。Mica 主程序不受影响。
+    pause
+    exit /b 1
+)
+echo 本地 OCR 组件安装完成！重启 Mica 或重新执行配图任务即可生效。
+pause
+exit /b 0
+BAT
+
     cat >"$stage/Uninstall-Mica.bat" <<'BAT'
 @echo off
 setlocal EnableExtensions
@@ -748,8 +844,12 @@ if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"
 
 call "%APP_DIR%\Stop-Mica.bat" || goto uninstall_failed
 if exist "%APP_DIR%\runtime" (rmdir /s /q "%APP_DIR%\runtime" || goto uninstall_failed)
+if exist "%APP_DIR%\extras" (rmdir /s /q "%APP_DIR%\extras" || goto uninstall_failed)
 if exist "%APP_DIR%\.venv" (rmdir /s /q "%APP_DIR%\.venv" || goto uninstall_failed)
 if exist "%APP_DIR%\app" (rmdir /s /q "%APP_DIR%\app" || goto uninstall_failed)
+if exist "%APP_DIR%\Install-OCR.bat" del /f /q "%APP_DIR%\Install-OCR.bat"
+if exist "%APP_DIR%\Install-OCR.ps1" del /f /q "%APP_DIR%\Install-OCR.ps1"
+if exist "%APP_DIR%\mica.ico" del /f /q "%APP_DIR%\mica.ico"
 
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$d = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Mica.lnk'; if (Test-Path $d) { Remove-Item -Force $d }; " ^
@@ -782,10 +882,16 @@ Git Bash 与 PyInstaller 后，于源码目录执行：
     ./build.sh win32 --native
 （PyInstaller 不支持交叉编译，Windows .exe 只能在 Windows 上构建。）
 
+可选组件：图片型 PPT 本地 OCR 识别
+----------------------------------
+默认未内置以控制安装包体积。安装后可本地离线识别图片型/扫描版 PPT 页面文字，
+提升创作台自动配图与选图准确度，且私有内容全程不上传。
+如需启用，联网后双击安装目录中的 Install-OCR.bat（约 45MB）。
+
 卸载：运行 Uninstall-Mica.bat；你的智库数据保留在安装目录的 .data 下。
 TXT
 
-    for f in install.bat Mica.bat Stop-Mica.bat Uninstall-Mica.bat; do
+    for f in install.bat Mica.bat Stop-Mica.bat Uninstall-Mica.bat Install-OCR.bat; do
         to_windows_text "$stage/$f"
     done
     to_windows_text "$stage/说明.txt"
@@ -836,16 +942,24 @@ prepare_linux_runtime() {
         return 1
     fi
     tar -xzf "$LINUX_EMBED_CACHE" -C "$runtime_root"
+    if [[ ! -x "$runtime_root/python/bin/python3.12" ]]; then
+        printf '错误: Linux 运行时归档缺少可执行的 python3.12。\n' >&2
+        return 1
+    fi
 
     printf '  -> 预装依赖到内嵌运行时（manylinux wheels）...\n'
     ensure_build_pip
     local sp="$runtime_root/python/lib/python3.12/site-packages"
+    local deps
+    local -a pkgs=()
+    deps="$(read_runtime_deps linux)"
+    mapfile -t pkgs <<<"$deps"
     ok=false
     for attempt in 1 2 3; do
         if "$PIP_BIN" -m pip install --no-compile --target "$sp" \
             --timeout 60 --retries 5 \
             --platform "$LINUX_WHEEL_PLATFORM" --python-version 3.12 --only-binary=:all: \
-            starlette uvicorn python-multipart httpx websockets tzdata "beautifulsoup4[html5lib]" soupsieve lark-oapi cryptography "PyMuPDF<2"; then
+            "${pkgs[@]}"; then
             ok=true
             break
         fi
@@ -857,17 +971,18 @@ prepare_linux_runtime() {
         return 1
     fi
     find "$sp" -type d \( -name "__pycache__" -o -name "tests" \) -prune -exec rm -rf {} + 2>/dev/null || true
+    rm -rf "$sp/pymupdf/mupdf-devel" "$sp/fitz/mupdf-devel" 2>/dev/null || true
     neutralize_pip_scripts "$sp"
 
     # 瘦身：PBS 全量 CPython 裁成「只跑 mica」的最小集（对齐 win32 内嵌包的最小哲学）。
     # 实测未瘦身 352MB：python3.12 二进制 66MB + libpython3.12.so 114MB（都带调试符号未 strip）、
-    # pip 及其 vendor、tkinter/tcl/tk 全家、idle/lib2to3/ensurepip/pydoc/unittest 等开发件。
+    # pip 及其 vendor、tkinter/tcl/tk 全家、idle/lib2to3/ensurepip/pydoc 等开发件（保留 unittest 供 numpy/onnxruntime 导入）。
     local py_root="$runtime_root/python"
     rm -rf "$py_root/lib/python3.12/site-packages/pip" \
            "$py_root/lib/python3.12/idlelib" "$py_root/lib/python3.12/tkinter" \
            "$py_root/lib/python3.12/turtledemo" "$py_root/lib/python3.12/lib2to3" \
            "$py_root/lib/python3.12/ensurepip" "$py_root/lib/python3.12/pydoc_data" \
-           "$py_root/lib/python3.12/unittest" "$py_root/lib/python3.12"/config-* \
+           "$py_root/lib/python3.12"/config-* \
            "$py_root/lib/tcl9.0" "$py_root/lib/tk9.0" "$py_root/lib/tcl9" \
            "$py_root/lib"/libtcl* "$py_root/lib"/libtk* "$py_root/lib"/thread3* \
            "$py_root/lib"/pkgconfig "$py_root/lib"/libpython3.12.a \
@@ -886,12 +1001,18 @@ write_linux_deb_payload() {
     # .deb 载荷：/opt/mica（app + 内嵌运行时）+ /usr/bin/mica + 桌面入口。
     local stage="$1"
     local debroot="$stage/debroot"
-    mkdir -p "$debroot/DEBIAN" "$debroot/opt/mica" "$debroot/usr/bin" "$debroot/usr/share/applications"
+    local ocr_pkg
+    ocr_pkg="$(read_optional_dep studio-ocr)"
+    ocr_pkg="${ocr_pkg:-rapidocr-onnxruntime>=1.4.4,<2}"
+    mkdir -p "$debroot/DEBIAN" "$debroot/opt/mica" "$debroot/usr/bin" "$debroot/usr/share/applications" "$debroot/usr/share/icons/hicolor/scalable/apps"
 
     # app 与 runtime 归位到 /opt/mica
     cp -R "$stage/app" "$debroot/opt/mica/app"
     cp -R "$stage/opt/mica/runtime" "$debroot/opt/mica/runtime"
     cp "$MICA_ROOT/scripts/linux/run_mica.py" "$debroot/opt/mica/run_mica.py"
+    cp "$MICA_ROOT/scripts/linux/install-ocr.sh" "$debroot/opt/mica/install-ocr.sh"
+    chmod +x "$debroot/opt/mica/install-ocr.sh"
+    cp "$MICA_ROOT/frontend/public/icon.svg" "$debroot/usr/share/icons/hicolor/scalable/apps/mica.svg"
     [[ -f "$MICA_ROOT/LICENSE" ]] && cp "$MICA_ROOT/LICENSE" "$debroot/opt/mica/LICENSE"
     [[ -f "$MICA_ROOT/README.md" ]] && cp "$MICA_ROOT/README.md" "$debroot/opt/mica/README.md"
 
@@ -900,18 +1021,19 @@ write_linux_deb_payload() {
 set -euo pipefail
 APP_HOME="${MICA_HOME:-/opt/mica}"
 DATA_DIR="${MICA_DATA_DIR:-$HOME/.local/share/mica/.data}"
+USER_EXTRAS="$(dirname "$DATA_DIR")/extras"
 LEGACY_DATA_DIR="$APP_HOME/app/.data"
 if [[ -z "${MICA_DATA_DIR:-}" && ! -e "$DATA_DIR" && -O "$LEGACY_DATA_DIR/runtime.sqlite" ]]; then
     # 旧包未导出数据路径。仅首次查找时沿用当前用户已有的工作区。
     DATA_DIR="$LEGACY_DATA_DIR"
 fi
 export MICA_DATA_DIR="$DATA_DIR"
-export PYTHONPATH="$APP_HOME/app/backend${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$APP_HOME/app/backend:$USER_EXTRAS:$APP_HOME/extras${PYTHONPATH:+:$PYTHONPATH}"
 PY="$APP_HOME/runtime/python/bin/python3.12"
 if [[ ! -x "$PY" ]]; then
     PY="$(command -v python3 || command -v python)"
 fi
-exec "$PY" "$APP_HOME/run_mica.py" "$@"
+exec "$PY" -B "$APP_HOME/run_mica.py" "$@"
 EOF
     chmod +x "$debroot/opt/mica/mica.sh"
 
@@ -922,12 +1044,20 @@ exec /opt/mica/mica.sh "$@"
 EOF
     chmod +x "$debroot/usr/bin/mica"
 
+    cat >"$debroot/usr/bin/mica-install-ocr" <<EOF
+#!/usr/bin/env bash
+export MICA_HOME="/opt/mica"
+exec /opt/mica/install-ocr.sh "\${1:-${ocr_pkg}}"
+EOF
+    chmod +x "$debroot/usr/bin/mica-install-ocr"
+
     cat >"$debroot/usr/share/applications/mica.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=Mica
 Comment=Personal AI Knowledge Workspace
 Exec=/usr/bin/mica --open
+Icon=mica
 Terminal=false
 Categories=Utility;Office;
 EOF
@@ -954,7 +1084,12 @@ chmod +x /opt/mica/mica.sh /opt/mica/runtime/python/bin/python3.12 2>/dev/null |
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database /usr/share/applications 2>/dev/null || true
 fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor 2>/dev/null || true
+fi
 echo "mica 安装完成：命令 mica（如 mica --open 启动并打开界面）；数据目录 ~/.local/share/mica/.data"
+echo "可选组件提醒：图片型 PPT 本地 OCR 识别默认未内置。安装后可离线识别图片型/扫描版 PPT 文字，提升创作台自动配图准确度且私有内容不上传。"
+echo "如需启用（免 sudo，升级保留）：执行 mica-install-ocr"
 EOF
 
     # 既要覆盖当前包卸载，也要覆盖没有停止逻辑的旧包升级。
@@ -1018,39 +1153,37 @@ build_linux_deb() {
         return 1
     fi
     local out_deb="$DIST_DIR/mica_${VERSION}_${LINUX_ARCH}.deb"
-    dpkg-deb --build --root-owner-group "$stage/debroot" "$out_deb" >/dev/null
-    sha256sum "$out_deb" >"$out_deb.sha256"
+    dpkg-deb -Zxz --build --root-owner-group "$stage/debroot" "$out_deb" >/dev/null
+    write_checksum "$out_deb"
     printf '  -> 已生成 %s（%s）\n' "$out_deb" "$(du -h "$out_deb" | cut -f1)"
 }
 
-package_platform() {
+package_platform() (
     local platform_key="$1"
     local pkg_name="mica-${VERSION}-${platform_key}"
     local stage_root
     stage_root="$(mktemp -d "$DIST_DIR/.stage-${platform_key}.XXXXXX")"
+    trap 'rm -rf -- "$stage_root"' EXIT
     local stage="$stage_root/$pkg_name"
     mkdir -p "$stage"
 
     printf '==> 打包 %s (%s)...\n' "$platform_key" "$pkg_name"
-    copy_app_payload "$stage" "$platform_key"
+    copy_app_payload "$stage"
 
     case "$platform_key" in
         win32)
+            local setup_exe="$DIST_DIR/Mica-Setup-${VERSION}-x64.exe"
+            rm -f "$setup_exe" "$setup_exe.sha256" "${setup_exe%.exe}.zip" "${setup_exe%.exe}.zip.sha256" \
+                "$DIST_DIR/$pkg_name.zip" "$DIST_DIR/$pkg_name.zip.sha256"
             if [[ "$OFFLINE" == true ]]; then
                 printf '  [提示] --offline 模式不构建内嵌运行时，包回退为「目标机需 Python 3.12+」模式。\n'
-                download_wheels "$platform_key" "$stage/wheels"
-            elif prepare_win_runtime "$stage"; then
-                if [[ -f "$stage/runtime/python/pythonw.exe" ]]; then
-                    cp "$stage/runtime/python/pythonw.exe" "$stage/runtime/python/Mica.exe"
-                fi
-                # 内嵌运行时已预装全部依赖，无需 wheels 目录
             else
-                download_wheels "$platform_key" "$stage/wheels"
+                prepare_win_runtime "$stage"
+                cp "$stage/runtime/python/pythonw.exe" "$stage/runtime/python/Mica.exe"
             fi
             write_win32_scripts "$stage"
             cp "$MICA_ROOT/docs/assets/mica.ico" "$stage/mica.ico"
-            local out_zip="$DIST_DIR/${pkg_name}.zip"
-            rm -f "$out_zip"
+            local out_zip="$stage_root/${pkg_name}.zip"
             "$PYTHON_BIN" - "$stage_root" "$pkg_name" "$out_zip" <<'PY'
 import pathlib, sys, zipfile
 root = pathlib.Path(sys.argv[1])
@@ -1062,14 +1195,16 @@ with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         if item.is_file():
             zf.write(item, str(pathlib.Path(pkg) / item.relative_to(base)))
 PY
+            write_checksum "$out_zip"
+            mv "$out_zip" "$out_zip.sha256" "$DIST_DIR/"
+            out_zip="$DIST_DIR/$(basename "$out_zip")"
             printf '  -> 已生成 %s\n' "$out_zip"
-            sha256sum "$out_zip" >"$out_zip.sha256"
-            build_win_installer "$stage_root" "$pkg_name"
+            if [[ "$OFFLINE" != true ]]; then
+                build_win_installer "$stage_root" "$pkg_name"
+            fi
             # 发行资产形态：Setup.exe 外包一层 zip（含同名 sha256）
-            local setup_exe="$DIST_DIR/Mica-Setup-${VERSION}-x64.exe"
             if [[ -f "$setup_exe" ]]; then
                 "$PYTHON_BIN" - "$setup_exe" <<'PY'
-import hashlib
 import sys
 import zipfile
 from pathlib import Path
@@ -1080,39 +1215,59 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as zf:
     # arcname 必须显式给文件名：zf.write(绝对路径) 会把整条路径存成条目名
     # （v0.1.0 的公开 zip 里因此泄漏了构建机的 home/he/mica/dist/ 路径）。
     zf.write(exe, arcname=exe.name)
-Path(str(out) + ".sha256").write_text(f"{hashlib.sha256(out.read_bytes()).hexdigest()}  {out.name}\n")
 print(f"  -> 已生成 {out}（发行资产形态）")
 PY
+                write_checksum "${setup_exe%.exe}.zip"
             fi
             ;;
         linux)
             if [[ "$OFFLINE" == true ]]; then
                 printf '  [错误] linux .deb 为内嵌运行时形态，不支持 --offline。\n' >&2
-                rm -rf "$stage_root"
                 return 1
             fi
-            if ! prepare_linux_runtime "$stage/opt/mica"; then
-                rm -rf "$stage_root"
-                return 1
-            fi
+            prepare_linux_runtime "$stage/opt/mica"
             write_linux_deb_payload "$stage"
             build_linux_deb "$stage"
             ;;
     esac
 
-    rm -rf "$stage_root"
-}
+)
 
-build_native() {
+build_native() (
     if ! "$PYTHON_BIN" -m PyInstaller --version >/dev/null 2>&1; then
-        printf '[提示] 当前环境未安装 PyInstaller，跳过 --native 原生二进制打包（可执行 pip install pyinstaller 后重试）。\n'
-        return
+        printf '错误: --native 需要在构建环境安装 PyInstaller。\n' >&2
+        return 1
     fi
+    "$PYTHON_BIN" - "$BACKEND_DIR/pyproject.toml" <<'PY'
+import sys, tomllib
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+from packaging.requirements import Requirement
+
+project = tomllib.loads(Path(sys.argv[1]).read_text("utf-8"))["project"]
+missing = []
+for raw in project["dependencies"]:
+    req = Requirement(raw)
+    if req.marker and not req.marker.evaluate():
+        continue
+    try:
+        installed = req.specifier.contains(version(req.name), prereleases=True)
+    except PackageNotFoundError:
+        installed = False
+    if not installed:
+        missing.append(raw)
+if missing:
+    raise SystemExit("错误: --native 缺少项目运行依赖: " + ", ".join(missing))
+PY
     local host_os
     host_os="$(detect_host_os)"
     local native_dir="$DIST_DIR/native"
-    local work_dir="$native_dir/.work"
-    mkdir -p "$native_dir" "$work_dir"
+    mkdir -p "$native_dir"
+    local work_dir
+    work_dir="$(mktemp -d "$native_dir/.work.XXXXXX")"
+    trap 'rm -rf -- "$work_dir"' EXIT
+    local backend="$work_dir/backend"
+    copy_backend_payload "$backend"
     local sep=":"
     [[ "$host_os" == "win32" ]] && sep=";"
 
@@ -1127,19 +1282,20 @@ build_native() {
         --distpath "$native_dir" \
         --workpath "$work_dir" \
         --specpath "$work_dir" \
-        --paths "$BACKEND_DIR" \
+        --paths "$backend" \
         --add-data "${FRONTEND_DIST}${sep}frontend/build" \
-        --add-data "${BACKEND_DIR}/mica/packs/catalog.d${sep}mica/packs/catalog.d" \
-        --add-data "${BACKEND_DIR}/mica/config/defaults.toml${sep}mica/config" \
-        --add-data "${BACKEND_DIR}/mica/skills/builtin${sep}mica/skills/builtin" \
+        --add-data "${backend}/mica/packs/catalog.d${sep}mica/packs/catalog.d" \
+        --add-data "${backend}/mica/config/defaults.toml${sep}mica/config" \
+        --add-data "${backend}/mica/skills/builtin${sep}mica/skills/builtin" \
+        --add-data "${backend}/mica/knowledge/web_assets${sep}mica/knowledge/web_assets" \
         --collect-data tzdata \
+        --collect-submodules mica.channels.plugins \
         --hidden-import uvicorn.logging \
         --hidden-import uvicorn.loops.auto \
         --hidden-import uvicorn.protocols.http.auto \
-        "$BACKEND_DIR/mica/__main__.py"
-    rm -rf "$work_dir"
+        "$backend/mica/__main__.py"
     printf '  -> 已生成原生目录应用: %s/mica-%s-%s\n' "$native_dir" "$VERSION" "$host_os"
-}
+)
 
 mkdir -p "$DIST_DIR"
 build_frontend

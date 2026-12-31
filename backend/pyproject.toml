@@ -12,9 +12,10 @@ dependencies = [
   "beautifulsoup4[html5lib]>=4.12",
   "soupsieve>=2.5",
   "tzdata; sys_platform == 'win32'",
-  "PyMuPDF",
+  "PyMuPDF<2",
   "python-pptx",
   "Pillow",
+  "qrcode",
   "lark-oapi",
   "cryptography",
 ]

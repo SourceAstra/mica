@@ -148,7 +148,7 @@ class Migration:
             self.record(source=source, path=path, sha256=digest, domain=domain, result="error", error=f"{type(exc).__name__}: {str(exc)[:300]}")
 
     def run(self):
-        self.rows = {r["path"]: r for r in (json.loads(l) for l in (self.archive / "inventory.jsonl").read_text().splitlines())}
+        self.rows = {r["path"]: r for r in (json.loads(l) for l in (self.archive / "inventory.jsonl").read_text(encoding="utf-8").splitlines())}
         self.archive_categories = sorted({PurePosixPath(p).parts[1] for p in self.rows if p.startswith("archive/")}, key=len, reverse=True)
         with zipfile.ZipFile(self.archive / "legacy-files.zip") as files:
             if set(files.namelist()) != set(self.rows):
@@ -199,7 +199,7 @@ class Migration:
                         snapshot = (self.archive / "awiki-history.zip").stat().st_mtime_ns
                         self.ingest(source="awiki", path=entry["path"], data=data, date=min(dates) if dates else snapshot, updated=max(dates) if dates else snapshot, scope=owner.get("scope"), extra={"history_file_id": entry["id"], "time_basis": "awiki_release" if dates else "archive_snapshot", "historical_publication": "released" if members else "unpublished"})
                     self.record(source="awiki", path=entry["path"], sha256=digest, domain=domain, result="history_link" if (digest, domain) in self.by_pair else "history_unlinked", item_id=self.by_pair.get((digest, domain)), file_id=entry["id"], ownership=owner, members=members, historical_publication="released" if members else "unpublished")
-        chats = json.loads((self.archive / "chat-history.json").read_text())
+        chats = json.loads((self.archive / "chat-history.json").read_text(encoding="utf-8"))
         for session in chats["sessions"]:
             messages = [m for m in chats["messages"] if m["session_id"] == session["id"]]
             messages.sort(key=lambda m: (m["created_at"], str(m["id"])))
