@@ -64,9 +64,12 @@ export function LibraryView({
   onChanged: () => void;
 }) {
   type ColumnFilter = "all" | "active" | "anchored" | "archive";
+  type ColumnSort = "default" | "count" | "anchored" | "recent";
   const [domain, setDomain] = useState(initialDomain);
   const [initialSubtopic, setInitialSubtopic] = useState("");
   const [columnFilter, setColumnFilter] = useState<ColumnFilter>("all");
+  const [columnQuery, setColumnQuery] = useState("");
+  const [columnSort, setColumnSort] = useState<ColumnSort>("default");
 
   const [kError, setKError] = useState("");
 
@@ -232,16 +235,105 @@ export function LibraryView({
   const archiveClusters = clusters.filter((c) => c.is_archive);
   const activeCount = coreClusters.filter((c) => (c.recent_count ?? 0) > 0).length;
   const anchoredCount = coreClusters.filter((c) => (c.anchored_count ?? 0) > 0).length;
-  const activeCluster = domain
-    ? clusters.find((c) => c.topic === domain) || null
-    : null;
-  const filteredCoreClusters = coreClusters.filter((cl) => {
-    if (columnFilter === "active") return (cl.recent_count ?? 0) > 0;
-    if (columnFilter === "anchored") return (cl.anchored_count ?? 0) > 0;
-    return true;
-  });
-  const visibleClusters =
-    columnFilter === "archive" ? archiveClusters : filteredCoreClusters;
+  const effectiveFilter: ColumnFilter = columnFilter === "archive" && !archiveClusters.length ? "all" : columnFilter;
+  const filterItems: { id: ColumnFilter; label: string; count: number }[] = [
+    { id: "all", label: "全部专栏", count: coreClusters.length },
+    { id: "active", label: "近期活跃", count: activeCount },
+    { id: "anchored", label: "已有精选", count: anchoredCount },
+    ...(archiveClusters.length ? [{ id: "archive" as const, label: "历史归档", count: archiveClusters.length }] : []),
+  ];
+  const activeCluster = domain ? clusters.find((c) => c.topic === domain) || null : null;
+  const queryNorm = columnQuery.trim().toLowerCase();
+  const pool = effectiveFilter === "archive" ? archiveClusters : coreClusters.filter((c) =>
+    effectiveFilter === "active" ? (c.recent_count ?? 0) > 0
+      : effectiveFilter === "anchored" ? (c.anchored_count ?? 0) > 0 : true,
+  );
+  const matched = queryNorm
+    ? pool.filter((c) => [c.topic, ...c.top_concepts, ...c.sample_docs.map((d) => d.title)].some((s) => s.toLowerCase().includes(queryNorm)))
+    : pool;
+  const visibleClusters = columnSort === "default" ? matched : [...matched].sort((a, b) =>
+    columnSort === "count" ? b.count - a.count || (b.anchored_count ?? 0) - (a.anchored_count ?? 0)
+      : columnSort === "anchored" ? (b.anchored_count ?? 0) - (a.anchored_count ?? 0) || b.count - a.count
+      : (b.recent_count ?? 0) - (a.recent_count ?? 0) || b.count - a.count,
+  );
+  // 仅在默认无筛选无搜索时按主力/索引分层，避免破坏排序或检索预期。
+  const isFeatured = (c: VaultTopicCluster) => (c.recent_count ?? 0) > 0 || ((c.anchored_count ?? 0) > 0 && c.count >= 5);
+  const canTier = effectiveFilter === "all" && columnSort === "default" && !queryNorm;
+  const featured = canTier ? visibleClusters.filter(isFeatured) : [];
+  const indexed = canTier ? visibleClusters.filter((c) => !isFeatured(c)) : [];
+  const columnGroups: [string, string, VaultTopicCluster[], boolean][] =
+    canTier && featured.length && indexed.length
+      ? [
+          ["活跃与核心专栏", "近 7 天有更新，或已有精选沉淀的主力专栏", featured, false],
+          ["更多专栏索引", "紧凑视图 · 点击进入专栏工作台", indexed, true],
+        ]
+      : [["", "", visibleClusters, false]];
+
+  const renderColumnCard = (cl: VaultTopicCluster, compact: boolean) => {
+    const anchored = cl.anchored_count ?? 0;
+    const recent = cl.recent_count ?? 0;
+    const pct = cl.count ? Math.round((anchored / cl.count) * 100) : 0;
+    const tags = (
+      <div className="v5-column-tags">
+        {(cl.top_concepts || []).slice(0, 3).map((c) => <span key={c} className="v5-column-tag" title={c}>{c}</span>)}
+      </div>
+    );
+    const bar = (
+      <span className={`v5-column-bar${compact ? " is-mini" : ""}`} title={compact ? `精选率 ${pct}%` : undefined} aria-hidden={!compact}>
+        <i style={{ width: `${pct}%` }} />
+      </span>
+    );
+    return (
+      <article key={cl.topic} className={`workspace-card v5-column-card${compact ? " is-compact" : ""}`}>
+        <div className="v5-column-top">
+          <h2 className="v5-column-card-title">
+            <button type="button" className="v5-column-open" aria-label={`进入专栏 ${cl.topic}`} onClick={() => selectColumn(cl.topic)}>
+              {cl.topic}
+            </button>
+          </h2>
+          <div className="v5-column-top-right">
+            <span className="v5-column-meta v5-tabular">
+              {compact ? <><strong>{cl.count}</strong> 篇{anchored > 0 ? <> · <strong>{anchored}</strong> 精选</> : null}</>
+                : cl.is_archive ? <span className="v5-column-recent is-archived">归档</span>
+                : recent > 0 ? <span className="v5-column-recent">+{recent} 本周</span> : null}
+            </span>
+            <button
+              type="button"
+              className="v5-column-rename"
+              aria-label={`重命名 ${cl.topic}`}
+              title="重命名"
+              disabled={renameBusy}
+              onClick={() => { setRenameDraft(cl.topic); setRenameError(""); setRenamingColumn(cl); }}
+            >
+              <PenLine size={13} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+        {compact ? (
+          <div className="v5-column-mini-bottom">{tags}{anchored > 0 ? bar : <ArrowRight size={13} className="v5-column-mini-arrow" aria-hidden="true" />}</div>
+        ) : (
+          <>
+            <div className="v5-column-docs">
+              {(cl.sample_docs || []).slice(0, 2).map((d) => (
+                <div key={d.id} className="v5-column-doc" title={d.title}>
+                  <i className={d.trust_tier === "ai_anchored" || d.trust_tier === "human_verified" ? "is-anchored" : ""} aria-hidden="true" />
+                  <span>{d.title}</span>
+                </div>
+              ))}
+            </div>
+            {tags}
+            <div className="v5-column-foot">
+              <div className="v5-column-stats v5-tabular">
+                <span><strong>{cl.count}</strong> 资料 · <strong>{anchored}</strong> 精选 · <strong>{(cl.subtopics || []).length}</strong> 专题</span>
+                <span className={anchored ? "is-accent" : ""}>{anchored ? `${pct}% 精选` : "待精选"}</span>
+              </div>
+              {bar}
+            </div>
+          </>
+        )}
+      </article>
+    );
+  };
 
   const inColumnWorkbench = tab === "columns" && Boolean(domain);
 
@@ -334,82 +426,66 @@ export function LibraryView({
 
       {tab === "columns" && !domain && (
         <div className="workspace-stack v5-library-columns">
-          <Tabs
-            className="v5-segmented v5-column-filters"
-            label="专栏筛选"
-            active={columnFilter}
-            onChange={setColumnFilter}
-            items={[
-              { id: "all", label: "全部专栏", count: coreClusters.length },
-              { id: "active", label: "近期活跃", count: activeCount },
-              { id: "anchored", label: "已有精选", count: anchoredCount },
-              { id: "archive", label: "历史归档", count: archiveClusters.length },
-            ]}
-          />
+          <div className="v5-column-toolbar">
+            <Tabs
+              className="v5-segmented v5-column-filters"
+              label="专栏筛选"
+              active={effectiveFilter}
+              onChange={setColumnFilter}
+              items={filterItems}
+            />
+            <div className="v5-column-controls">
+              <label className="v5-notes-search v5-column-search">
+                <Search size={14} aria-hidden="true" />
+                <input
+                  value={columnQuery}
+                  onChange={(e) => setColumnQuery(e.target.value)}
+                  placeholder="搜索专栏、概念或文章…"
+                  aria-label="搜索知识专栏"
+                />
+                {columnQuery && (
+                  <button
+                    type="button"
+                    className="v5-library-clear"
+                    aria-label="清空搜索"
+                    onClick={() => setColumnQuery("")}
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                )}
+              </label>
+              <select
+                className="v5-column-sort"
+                aria-label="专栏排序"
+                value={columnSort}
+                onChange={(e) => setColumnSort(e.target.value as ColumnSort)}
+              >
+                <option value="default">排序：综合活跃</option>
+                <option value="count">排序：资料最多</option>
+                <option value="anchored">排序：精选最多</option>
+                <option value="recent">排序：最近更新</option>
+              </select>
+            </div>
+          </div>
 
           {clustersBusy && !clusters.length && (
             <p className="workspace-note" role="status">正在聚簇专题专栏与聚合选题…</p>
           )}
 
-          {visibleClusters.length > 0 ? (
-            <div className="v5-column-grid">
-              {visibleClusters.map((cl) => {
-                const subs = cl.subtopics || [];
-                const leadTitle = subs[0]?.title;
-                const concepts = cl.top_concepts.slice(0, leadTitle ? 3 : 4).join(" · ");
-                const focusLine = leadTitle ? `${leadTitle}${concepts ? `（${concepts}）` : ""}` : concepts;
-                const recentCount = cl.recent_count ?? 0;
-                const activity = cl.is_archive ? "历史归档" : recentCount > 0 ? `近 7 天更新 ${recentCount} 篇` : "";
-                return (
-                  <article key={cl.topic} className="workspace-card v5-column-card">
-                    <h2 className="v5-column-card-title">
-                      <button
-                        type="button"
-                        className="v5-column-open"
-                        aria-label={`进入专栏 ${cl.topic}`}
-                        onClick={() => selectColumn(cl.topic)}
-                      >
-                        <span>{cl.topic}</span>
-                        <ArrowRight size={18} aria-hidden="true" />
-                      </button>
-                    </h2>
-
-                    {focusLine && <p className="v5-column-desc">{focusLine}</p>}
-                    {activity && (
-                      <p className={`v5-column-activity v5-tabular${cl.is_archive ? " is-archived" : ""}`}>
-                        {activity}
-                      </p>
-                    )}
-
-                    <div className="v5-column-foot">
-                      <div className="v5-column-stats v5-tabular">
-                        <span>资料 <strong>{cl.count}</strong></span>
-                        <span>精选 <strong>{cl.anchored_count ?? 0}</strong></span>
-                        <span>衍生专题 <strong>{subs.length}</strong></span>
-                      </div>
-                      <button
-                        type="button"
-                        className="v5-btn v5-column-rename"
-                        aria-label={`重命名 ${cl.topic}`}
-                        disabled={renameBusy}
-                        onClick={() => {
-                          setRenameDraft(cl.topic);
-                          setRenameError("");
-                          setRenamingColumn(cl);
-                        }}
-                      >
-                        <PenLine size={15} aria-hidden="true" />
-                        重命名
-                      </button>
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
-          ) : (
-            !clustersBusy && (
-              <Empty>当前筛选范围暂无专题专栏。</Empty>
-            )
+          {visibleClusters.length > 0 ? columnGroups.map(([title, hint, list, compact]) => (
+            <section key={title || "all"} className="v5-column-section">
+              {title && (
+                <div className="v5-column-section-head">
+                  <h2>{title} <span className="v5-tabular">{list.length}</span></h2>
+                  <small>{hint}</small>
+                </div>
+              )}
+              <div className={`v5-column-grid${compact ? " is-compact" : ""}`}>
+                {list.map((cl) => renderColumnCard(cl, compact))}
+              </div>
+            </section>
+          )) : (
+            !clustersBusy && <Empty>{queryNorm ? "当前搜索下暂无匹配的专题专栏。" : "当前筛选范围暂无专题专栏。"}</Empty>
           )}
         </div>
       )}

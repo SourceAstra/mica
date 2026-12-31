@@ -52,6 +52,14 @@ def brief_hash(brief):
     return hashlib.sha256(_json(brief).encode()).hexdigest()
 
 
+def check_pending_push(db, output_id, *, automatic):
+    if db.execute("""SELECT 1 FROM studio_wechat_pushes w WHERE w.output_id=? AND w.receipt_json IS NULL
+        AND (? OR EXISTS(SELECT 1 FROM studio_pipeline_runs t
+                         WHERE t.output_id=w.output_id AND t.wechat_attempt=w.attempt_id))""",
+                  (output_id, automatic)).fetchone():
+        raise WorkspaceError("上次提交结果不确定，请先核对公众号草稿箱", 409)
+
+
 def page_topic_key(meta):
     return hashlib.sha256(f"{meta['primary_topic']}|{meta['id']}".encode()).hexdigest()[:20]
 
@@ -190,13 +198,17 @@ class StudioStore:
             db.execute("""CREATE TABLE IF NOT EXISTS studio_pipeline_runs(
                 id TEXT PRIMARY KEY, source_key TEXT NOT NULL UNIQUE, output_id TEXT NOT NULL UNIQUE,
                 revision_id TEXT NOT NULL, evidence TEXT NOT NULL, brief_hash TEXT NOT NULL,
-                model_revision TEXT NOT NULL, delivery TEXT NOT NULL, figures TEXT, profile_revision TEXT NOT NULL, target_length TEXT NOT NULL, max_rounds INTEGER NOT NULL,
+                delivery TEXT NOT NULL, figures TEXT, profile_revision TEXT NOT NULL, target_length TEXT NOT NULL, max_rounds INTEGER NOT NULL,
                 status TEXT NOT NULL DEFAULT 'queued', stage TEXT NOT NULL DEFAULT 'drafting',
                 rounds INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
             )""")
             run_columns = {r[1] for r in db.execute("PRAGMA table_info(studio_pipeline_runs)")}
             if "candidate_body" not in run_columns:
                 db.execute("ALTER TABLE studio_pipeline_runs ADD COLUMN candidate_body TEXT")
+            if "wechat_attempt" not in run_columns:
+                db.execute("ALTER TABLE studio_pipeline_runs ADD COLUMN wechat_attempt TEXT")
+            if "model_revision" in run_columns:
+                db.execute("ALTER TABLE studio_pipeline_runs DROP COLUMN model_revision")
             db.execute("""CREATE TRIGGER IF NOT EXISTS studio_clear_candidate AFTER UPDATE OF revision_id ON outputs
                 WHEN OLD.revision_id <> NEW.revision_id BEGIN
                     UPDATE studio_pipeline_runs SET candidate_body=NULL
@@ -276,6 +288,7 @@ class StudioStore:
                     attempt_id TEXT NOT NULL,
                     receipt_json TEXT)"""
             )
+            db.execute("CREATE INDEX IF NOT EXISTS studio_push_attempt ON studio_wechat_pushes(output_id,attempt_id)")
         self._migrate_studio_audits_drop_unique()
         self.workspace.inherit_revision = studio_evidence.inherit_applied
 
@@ -398,6 +411,7 @@ class StudioStore:
                 "use_primary_as_draft": bool(parsed.get("use_primary_as_draft", False)),
                 "primary_ref_id": str(parsed.get("primary_ref_id") or ""),
                 "target_length": str(parsed.get("target_length") or ""),
+                "evidence_brief": json.loads(row["evidence_brief_json"]) if ("evidence_brief_json" in row.keys() and row["evidence_brief_json"]) else None,
                 "wechat_draft": parsed.get("wechat_draft") if isinstance(parsed.get("wechat_draft"), dict) else None,
                 "external_drafts": parsed.get("external_drafts") if isinstance(parsed.get("external_drafts"), dict) else None,
                 "updated_at": str(parsed.get("updated_at") or row["updated_at"]),
@@ -417,6 +431,8 @@ class StudioStore:
         if not isinstance(existing, dict):
             existing = {}
         mutator(existing)
+        if _json(existing) == row["brief_json"]:
+            return existing
         existing["updated_at"] = _now()
         db.execute("UPDATE outputs SET brief_json=? WHERE id=?", (_json(existing), output_id))
         return existing
@@ -487,18 +503,22 @@ class StudioStore:
     def send_wechat_draft(
         self, output_id: str, variant_id: str, app_id: str, fingerprint: str, retry_token: str,
         send: Callable[[Callable[[], None]], dict[str, Any]],
-        *, validate_submission: Callable[[Connection], None] | None = None,
+        *, validate_submission: Callable[[Connection, str], None] | None = None,
     ) -> dict[str, Any]:
         with self._wechat_lock(output_id, "此文稿正在推送微信草稿箱，请稍后查询结果。"):
             with self.workspace.connection() as db:
+                check_pending_push(db, output_id, automatic=validate_submission is not None)
                 row = db.execute(
                     "SELECT attempt_id, receipt_json FROM studio_wechat_pushes WHERE fingerprint=?", (fingerprint,)
                 ).fetchone()
             if row and row["receipt_json"] is not None:
                 draft = json.loads(row["receipt_json"])
-                if variant_id:
-                    with self.workspace.connection(write=True) as db:
-                        self._record_wechat_push(db, output_id, variant_id, app_id, draft, reused=True)
+                if draft.get("confirmed_by_user_at"):
+                    raise WorkspaceError("此稿已人工确认送达，未重复提交", 409)
+                with self.workspace.connection(write=True) as db:
+                    if validate_submission:
+                        validate_submission(db, row["attempt_id"])
+                    self._record_wechat_push(db, output_id, variant_id, app_id, draft, reused=True)
                 return {**draft, "reused": True}
             if row and retry_token != row["attempt_id"]:
                 raise self._unconfirmed_wechat_push(row["attempt_id"])
@@ -511,7 +531,7 @@ class StudioStore:
                 nonlocal submitted
                 with self.workspace.connection(write=True) as db:
                     if validate_submission:
-                        validate_submission(db)
+                        validate_submission(db, attempt_id)
                     db.execute(
                         "INSERT OR REPLACE INTO studio_wechat_pushes VALUES (?,?,?,NULL)",
                         (fingerprint, output_id, attempt_id),
@@ -841,16 +861,26 @@ class StudioStore:
         used_model = ""
         ai_error = ""
         if mode == "ai" and self.settings is not None:
-            pool = self.settings.get_model_pool()
-            enabled = {
-                m["uid"]: m
-                for m in pool["models"]
-                if m.get("enabled") and (m.get("api_key_configured") or m.get("protocol") == "ollama")
-            }
+            enabled = studio_evidence.available_models(self.settings)
             if enabled:
                 pct = {k: round(100 * weights[k] / w_sum) for k in ("accuracy", "rigor", "depth", "clarity")}
                 has_local = pinned_local or any(r["visibility"] == "local_only" for r in refs)
                 has_local |= bool(evidence and evidence.get("visibility") == "local_only")
+                aligned_evidence = pinned_context
+                ledger = brief.get("evidence_brief") if refs else None
+                if refs:
+                    from mica.knowledge.releases import KnowledgeStore
+                    from mica.knowledge.retrieval_evidence import assemble_references
+                    assembled = assemble_references(
+                        self.workspace, KnowledgeStore(self.workspace, self.gate), refs,
+                        query=f"{brief['question']} {body[:1200]}".strip(), budget=20000, strict=False,
+                        primary_ref_id=brief["primary_ref_id"], use_primary_as_draft=brief["use_primary_as_draft"],
+                    )
+                    if ledger and ledger.get("reference_signature") != studio_evidence.reference_signature(assembled["items"]):
+                        ledger = None
+                    has_local |= assembled["has_local_only"]
+                    if assembled["corpus_text"]:
+                        aligned_evidence = "\n\n".join(filter(None, (assembled["corpus_text"], pinned_context)))
                 try:
                     reply = self.settings.invoke_pool_model(
                         app="writing",
@@ -865,6 +895,7 @@ class StudioStore:
                             f"当前文档用途类型：{doc_spec.get('label', brief['doc_type'])}（本类文体评审侧重点：{doc_spec.get('rubric', '')}）\n"
                             + (f"所属领域核查准则：{audit_rubric_custom}\n" if audit_rubric_custom else "")
                             + (studio_evidence.RECHECK if applied else "")
+                            + "须核对正文 [R#] 数值与适用条件是否忠实原文、是否把 [仅检索摘录] 冒充一手实测、是否存在简单逐篇复述拼盘。\n"
                             + f"请对以下文稿做四维打分（0.0-10.0 分）并加权计算 overall_score："
                             f"accuracy(事实准确性与溯源 {pct['accuracy']}%)、rigor(因果逻辑与边界严谨性 {pct['rigor']}%)、"
                             f"depth(专业深度与认知含金量 {pct['depth']}%)、clarity(结构节奏与表达质感 {pct['clarity']}%)。\n"
@@ -893,7 +924,8 @@ class StudioStore:
                                             "audience": brief["audience"],
                                             "falsifier_and_gaps": brief["falsifier_and_gaps"],
                                         },
-                                        "pinned_evidence": pinned_context[:6000] if pinned_context else "",
+                                        "pinned_evidence": aligned_evidence[:20000] if aligned_evidence else "",
+                                        **({"evidence_brief": ledger} if ledger else {}),
                                         "draft_body": body,
                                         **({"evidence_review": applied} if applied else {}),
                                     }
@@ -1750,13 +1782,7 @@ class StudioStore:
         parsed_ideas: list[dict[str, Any]] = []
         mode = "cluster_fallback"
         if self.settings is not None:
-            pool = self.settings.get_model_pool()
-            enabled = {
-                m["uid"]: m
-                for m in pool.get("models", [])
-                if m.get("enabled") and (m.get("api_key_configured") or m.get("protocol") == "ollama")
-            }
-            if enabled:
+            if studio_evidence.available_models(self.settings):
                 doc_lines = "\n".join(
                     f"[{idx + 1}] [{d['trust_tier']}] {d['title']} | 摘要：{d['summary'] or '无'}"
                     for idx, d in enumerate(col_docs)

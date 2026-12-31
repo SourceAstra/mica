@@ -4,7 +4,9 @@ import type { Output } from "./types";
 import { useAsyncAction } from "./useAsyncAction";
 import { confirmDialog, Empty, Modal, StatusPill, useElapsedSeconds } from "./ui";
 
-type Run = { id: string; revision_id: string; current_revision_id: string; output_id: string; status: string; stage: string; rounds: number; error: string; updated_at: string; delivery: 0 | 1; manual: 0 | 1; from_saved: 0 | 1; title: string; candidate_chars: number | null };
+type Run = { id: string; revision_id: string; current_revision_id: string; output_id: string; status: string; stage: string; rounds: number; error: string; updated_at: string; delivery: 0 | 1; local_deck: string | null; manual: 0 | 1; from_saved: 0 | 1; title: string; candidate_chars: number | null;
+  pending_account: string | null; pending_title: string | null; confirmed_by_user_at: string | null; can_retry?: boolean; changed_brief_hash?: string;
+};
 export type PipelineData = {
   runs: Run[];
   app_id: string;
@@ -38,32 +40,55 @@ const stageIndex = (run: Run) => {
 
 type WritingApproval = Pick<PipelineData, "config" | "app_id" | "revision" | "layouts"> & {
   manual?: boolean; cover?: string; images?: number;
+  prior_deck?: { name: string; version: string } | null;
+  decks?: { name: string; version: string; modified: number }[];
 };
 
 async function approveWriting(data: WritingApproval, count: number, title?: string) {
   if (!data.config.enabled) throw new Error("请先在设置 → 创作台 → 自动流水线中启用流水线");
   if (data.config.target === "wechat" && !data.app_id) throw new Error("请先在创作台设置中配置目标公众号");
-  const artwork = data.cover ? "复用已完成的配图" : data.images
-    ? `保留现有 ${data.images} 张图片，生成 PPT 并按需补图` : "生成 PPT、封面和正文配图";
+  const decks = data.decks ?? [];
+  const prior = data.prior_deck;
+  const missing = prior && !decks.some(d => d.name === prior.name && d.version === prior.version);
+  const chooseDeck = !!(decks.length || prior);
+  let local_deck = prior;
+  const artwork = data.cover ? "复用已完成的配图"
+    : `${data.images ? `保留现有 ${data.images} 张图片，` : ""}${chooseDeck ? "从 PPT 选取封面和正文配图" : "生成 PPT 并配图"}`;
   const target = data.config.target === "wechat"
     ? `${artwork}，采用「${data.layouts[data.config.layout]}」送入公众号 ${data.app_id} 的草稿箱` : "定稿到本地";
   const ok = await confirmDialog(data.manual !== undefined ? {
     title: "从当前稿继续", confirmLabel: "确认推进",
+    field: chooseDeck && <label>配图来源
+      <select style={{ width: "100%", minWidth: 0 }} defaultValue={missing ? "/" : prior?.name ?? ""} onChange={event => {
+        const file = decks.find(d => d.name === event.currentTarget.value);
+        local_deck = file && { name: file.name, version: file.version };
+      }}>
+        {missing && <option disabled value="/">上次的文件已变化，请重新选择</option>}
+        <option value="">自动匹配，未匹配时生成 PPT</option>
+        {decks.map(d => <option key={d.name} value={d.name}>仅用本地 · {new Date(d.modified * 1000).toLocaleString()} · {d.name}</option>)}
+      </select>
+    </label>,
     message: `《${title}》保留原文，不改写、不限制字数。${data.manual ? "检查" : "独立审计"}通过后${target}。`,
     hint: data.config.target === "local" ? "未通过检查时暂停，保留当前版本。"
+      : chooseDeck ? "指定本地文件后不会重新生成 PPT。选图模型会读取页面文字，请确认版本和内容可外发。缺图时暂停，不直接发布。"
       : `${data.cover ? "" : "生成 PPT 和选图会调用模型。指定图位缺图时暂停。"}保留原稿版本，不直接发布。`,
   } : { title: "自动开写", confirmLabel: "开始写稿",
     message: `对 ${count} 篇调用模型起草、独立审计并在通过后自动${target}，将消耗模型预算。` });
-  return ok ? { target: data.config.target, app_id: data.app_id, revision: data.revision } : null;
+  if (ok && missing && local_deck === prior) throw new Error("上次的演示文件已变化，请重新选择配图来源");
+  return ok ? { target: data.config.target, app_id: data.app_id, revision: data.revision, local_deck } : null;
+}
+
+function pipelineRequest<T = PipelineData>(action: string, extra: object = {}, signal?: AbortSignal) {
+  return api<T>("/studio/pipeline", action === "view" ? {} : {
+    method: "POST", signal, timeoutMs: action === "generate" ? 600000 : undefined, body: JSON.stringify({ ...extra, action }),
+  });
 }
 
 export async function queueWriting(payload: object, title?: string) {
-  const submit = <T,>(action: "prepare" | "write", extra = {}) =>
-    api<T>("/studio/pipeline", { method: "POST", body: JSON.stringify({ ...payload, action, ...extra }) });
-  const plan = await submit<WritingApproval & { binding: string }>("prepare");
+  const plan = await pipelineRequest<WritingApproval & { binding: string }>("prepare", payload);
   const approval = await approveWriting(plan, 1, title);
   if (!approval) return false;
-  await submit("write", { ...approval, binding: plan.binding });
+  await pipelineRequest("write", { ...payload, ...approval, binding: plan.binding });
   return true;
 }
 
@@ -81,8 +106,8 @@ export function MergeIdeas({ ideas, batch, merged }: {
         e.preventDefault();
         const fields = new FormData(e.currentTarget);
         void run(async () => {
-          await api("/studio/pipeline", { method: "POST", body: JSON.stringify({ action: "merge", batch,
-            title: fields.get("title"), angle: fields.get("angle"), ideas: Object.fromEntries(ideas.map(i => [i.id, i.updated_at])) }) });
+          await pipelineRequest("merge", { batch, title: fields.get("title"), angle: fields.get("angle"),
+            ideas: Object.fromEntries(ideas.map(i => [i.id, i.updated_at])) });
           setOpen(false);
           merged();
         });
@@ -99,6 +124,8 @@ export function MergeIdeas({ ideas, batch, merged }: {
 
 export const inFlight = (task?: Run) => task?.status === "queued" || task?.status === "running";
 export const finishedRun = (task: Run) => task.status === "completed" || task.status === "cancelled";
+export const deliveryLabel = (task: Run, label = task.delivery ? "已推送至公众号草稿箱" : "自动推进完成 · 已本地定稿") =>
+  task.confirmed_by_user_at ? "已人工确认送达" : label;
 
 export function usePipelineRuns(enabled: boolean, refreshKey: number) {
   const [data, setData] = useState<Pick<PipelineData, "runs" | "config">>();
@@ -112,9 +139,7 @@ export function usePipelineRuns(enabled: boolean, refreshKey: number) {
     let timer: number;
     const load = async () => {
       try {
-        const next = await api<Pick<PipelineData, "runs" | "config">>("/studio/pipeline", {
-          method: "POST", body: JSON.stringify({ action: "runs" }), signal: controller.signal,
-        });
+        const next = await pipelineRequest<Pick<PipelineData, "runs" | "config">>("runs", {}, controller.signal);
         if (controller.signal.aborted) return;
         setData(next);
         setPollError("");
@@ -135,7 +160,7 @@ export function usePipelineRuns(enabled: boolean, refreshKey: number) {
     };
   }, [enabled, refreshKey, busy, version]);
   const request = (action: string, extra: object) => run(async () => {
-    setData(await api<PipelineData>("/studio/pipeline", { method: "POST", body: JSON.stringify({ action, ...extra }) }));
+    setData(await pipelineRequest(action, extra));
   });
   return { runs: data?.runs ?? [], enabled: data?.config.enabled, target: data?.config.target,
     busy, error: error || pollError, refresh, request, run };
@@ -223,7 +248,31 @@ export function PipelineControls({ pipeline, task, output, save, disabled, loadC
   const resumable = paused || cancelled;
   const cancellable = Boolean(task && (paused || task.status === "queued" || (task.status === "running" && task.stage !== "wechat_pushing")));
   const changed = Boolean(save) || (task && task.revision_id !== revision);
+  const retryable = task?.can_retry && !save && task.current_revision_id === revision;
   const completed = task?.status === "completed" && !changed && (task.delivery || pipeline.target !== "wechat");
+  if (task?.pending_account && resumable) {
+    const resolve = async (received: boolean) => {
+      const message = `请核对公众号 ${task.pending_account} 草稿箱中的《${task.pending_title}》（版本 ${task.revision_id.slice(0, 8)}）。`;
+      if (await confirmDialog({
+        title: received ? "确认已在草稿箱找到本次稿件？" : "确认草稿箱没有本次稿件？",
+        message: message + (received ? "将记录为人工确认送达，不再提交。" : "将解除此次推送的重试限制，不会立即重发。"),
+        hint: "无法确定时请取消，避免重复提交或遗漏新版。",
+        confirmLabel: received ? "已收到，结束任务" : "未收到，允许重试",
+      })) await request("resolve_wechat", { run: task.id, updated_at: task.updated_at, received, confirmed: true });
+    };
+    return <>
+      <button type="button" className="workspace-btn" disabled={busy} onClick={() => void resolve(true)}>已收到草稿</button>
+      <button type="button" className="workspace-btn" disabled={busy} onClick={() => void resolve(false)}>未收到草稿</button>
+    </>;
+  }
+  const retry = async (current: Run) => {
+    if (current.changed_brief_hash && !await confirmDialog({
+      title: "写作要求已更新",
+      message: `《${current.title}》将按最新保存的写作要求重新起稿，沿用原任务的交付目标。`,
+      confirmLabel: "确认恢复",
+    })) return;
+    await request("retry", { run: current.id, updated_at: current.updated_at, brief_hash: current.changed_brief_hash });
+  };
   const resume = () => run(async () => {
     if (task?.candidate_chars && !save && !await confirmDialog({
       title: "从当前稿重新开始？", confirmLabel: "从当前稿开始",
@@ -237,8 +286,7 @@ export function PipelineControls({ pipeline, task, output, save, disabled, loadC
   return <>
     {task && loadCandidate && resumable && !!task.candidate_chars && task.revision_id === revision && <>
       <button type="button" className="workspace-btn" disabled={busy} onClick={() => void run(async () => {
-        const result = await api<{ body: string }>("/studio/pipeline", { method: "POST",
-          body: JSON.stringify({ action: "candidate", run: task.id, updated_at: task.updated_at }) });
+        const result = await pipelineRequest<{ body: string }>("candidate", { run: task.id, updated_at: task.updated_at });
         setCandidate({ run: task.id, version: task.updated_at, body: result.body });
       })}>查看候选稿</button>
       {candidate?.run === task.id && candidate.version === task.updated_at &&
@@ -256,12 +304,12 @@ export function PipelineControls({ pipeline, task, output, save, disabled, loadC
     </>}
     {cancellable && <button type="button" className="workspace-btn" disabled={busy}
       onClick={() => void request("cancel", { run: task!.id, updated_at: task!.updated_at })}>取消</button>}
-    {task && resumable && !changed && (task.stage === "wechat_pushing" || task.stage === "drafting" || (cancelled && !!task.candidate_chars))
-      ? <button type="button" className="workspace-primary" disabled={busy || disabled || !pipeline.enabled}
-          onClick={() => void request("retry", { run: task.id, updated_at: task.updated_at })}>
-          {task.candidate_chars ? "继续修订候选稿" : "恢复自动推进"}</button>
-      : (output || resumable) && !completed && !inFlight(task) &&
-        <button type="button" className="workspace-primary" disabled={busy || disabled}
+    {task && retryable &&
+        <button type="button" className="workspace-primary" disabled={busy || disabled || !pipeline.enabled}
+          onClick={() => void retry(task)}>
+          {task.candidate_chars ? "继续修订候选稿" : "恢复自动推进"}</button>}
+    {(!retryable || task?.candidate_chars) && (output || resumable) && !completed && !inFlight(task) &&
+        <button type="button" className={retryable ? "workspace-btn" : "workspace-primary"} disabled={busy || disabled}
           onClick={() => void resume()}>{save ? "保存并自动推进" : resumable ? "从当前稿恢复" : "自动推进后续流程"}</button>}
   </>;
 }
@@ -278,13 +326,14 @@ export function PipelineRuns({ pipeline, openOutput, task, preview }: {
       <div className="pipeline-run-main">
         {openOutput ? <button className="workspace-btn pipeline-title" disabled={busy} onClick={() => void run(async () =>
           openOutput?.((await api<{ output: Output }>(`/outputs/${task.output_id}`)).output))}>{task.title || "未命名稿件"}</button> : <strong>自动流水线</strong>}
-        <StatusPill tone={state.tone}>{state.label}</StatusPill>
+        <StatusPill tone={state.tone}>{deliveryLabel(task, state.label)}</StatusPill>
         {task.status === "running" && <StageProgress key={task.updated_at} task={task} preview={preview} />}
         {task.status !== "cancelled" && (openOutput || !finishedRun(task)) && <ol className="pipeline-track" aria-label="阶段进度">
           {track.map((stage, i) => <li key={stage} aria-current={i === current && task.status !== "completed" ? "step" : undefined}
             data-reached={i <= current ? "true" : "false"} data-current={i === current && task.status !== "completed" ? "true" : "false"}
             data-live={i === current && task.status === "running" ? "true" : "false"}>
-            <i className="pipeline-dot" aria-hidden="true" />{i === current && task.stage === "polishing" ? "打磨" : STAGE_LABEL[stage]}
+            <i className="pipeline-dot" aria-hidden="true" />{stage === "ppt_generating" && task.local_deck
+              ? <span title={task.local_deck}>本地 PPT</span> : i === current && task.stage === "polishing" ? "打磨" : STAGE_LABEL[stage]}
           </li>)}
         </ol>}
         {!task.manual && task.rounds > 0 && <span className="pipeline-rounds">第 {task.rounds} 轮打磨</span>}
@@ -332,10 +381,7 @@ export function PipelineReport({ onGenerate, onQueued }: { onGenerate?: () => vo
     let refreshList = false;
     try {
       for (const appearance of ids) {
-        const result = await api<PipelineData>("/studio/pipeline", action === "view" ? {} : {
-          method: "POST", timeoutMs: action === "generate" ? 600000 : undefined,
-          body: JSON.stringify({ action, revision: data?.revision, batch: data?.batch, appearance, ...extra }),
-        });
+        const result = await pipelineRequest(action, { revision: data?.revision, batch: data?.batch, appearance, ...extra });
         setData(result);
         setSelected(old => old.filter(id => result.items.some(item => item.appearance === id && item.title)));
         refreshList = ["generate", "promote", "queue"].includes(action);
@@ -399,7 +445,7 @@ export function PipelineReport({ onGenerate, onQueued }: { onGenerate?: () => vo
             <label>交付目标 <select name="target" defaultValue={cfg.target}>
               <option value="local">本地过审稿</option><option value="wechat">PPT 配图及公众号草稿</option>
             </select></label>
-            {cfg.target === "wechat" && <span>公众号 {data.app_id || "尚未配置"} · 需启用演讲 PPT</span>}
+            {cfg.target === "wechat" && <span>公众号 {data.app_id || "尚未配置"} · 继续当前稿时可选本地 PPT，自动生成需启用演讲 PPT</span>}
             <label>发布版式 <select name="layout" defaultValue={cfg.layout}>
               {Object.entries(data.layouts).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
             </select></label>

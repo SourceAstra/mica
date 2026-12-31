@@ -4,12 +4,13 @@ import time
 from contextlib import nullcontext
 
 from mica.platform_compat import file_lock
+from . import runlog
 from .cancellation import OPERATIONS, OperationCancelled, bind_token, check_cancelled, is_cancelled
-from .studio_evidence import check_review, inherit_applied
+from .studio_evidence import check_review
 from .studio_illustration import illustrate, push, verified_images
 from .profile import ProfileStore
 from .studio import brief_hash
-from .studio_pipeline import _bindings, _daily, _model_revision, _settings
+from .studio_pipeline import _bindings, _daily, _settings
 from .studio_service import (_TARGET_LENGTH_RANGES, _assert_external_privacy, accepted_bounds, fits_length,
                              prepare_output_stream_draft, revision_plan, stream_output_draft_events)
 from .workspace import MAX_OUTPUT_BYTES, WorkspaceError, _json, _now
@@ -22,8 +23,6 @@ def _guard(db, run, store=None):
         raise OperationCancelled()
     if not _settings(db)[0]["enabled"]:
         raise WorkspaceError("自动化已关闭", 409)
-    if run["model_revision"] and _model_revision(db) != run["model_revision"]:
-        raise WorkspaceError("模型池设置已变更，请人工接管", 409)
     task = ProfileStore._active(db)
     row = db.execute("SELECT revision_id,brief_json FROM outputs WHERE id=?", (run["output_id"],)).fetchone()
     if (not row or row["revision_id"] != run["revision_id"] or not task
@@ -32,19 +31,18 @@ def _guard(db, run, store=None):
         raise WorkspaceError("文章、画像或写作要求已变化，请人工接管", 409)
     refs = json.loads(run["evidence"])
     if not refs and run["stage"] != "drafting":
-        return []
-    current, sources = _bindings(db, refs, task["profile"]["domains"], _daily(db)[1], store)
+        return
+    current, _ = _bindings(db, refs, task["profile"]["domains"], _daily(db)[1], store)
     if current != refs:
         raise WorkspaceError("原文已变化，请重新核对证据", 409)
-    return sources
 
 
 def _check(state, run):
-    if run["figures"]:
-        verified_images(state.workspace, run)
+    paths = verified_images(state.workspace, run) if run["figures"] else None
     with state.workspace.connection() as db:
         db.execute("BEGIN")
-        return _guard(db, run, state.knowledge)
+        _guard(db, run, state.knowledge)
+    return paths
 
 
 def _move(ws, run, stage, *, status="running", revision=None, error="", polish=False, figures=None, transaction=None):
@@ -58,9 +56,10 @@ def _move(ws, run, stage, *, status="running", revision=None, error="", polish=F
                 raise OperationCancelled()
             raise WorkspaceError("任务状态已变更", 409)
         updated = db.execute("SELECT * FROM studio_pipeline_runs WHERE id=?", (run["id"],)).fetchone()
-    if transaction is None:
-        run.update(updated)
-    return updated
+    if transaction is not None:
+        # 文稿切版触发器在回调之后清除候选稿，提交前不能更新内存任务。
+        return lambda: run.update(updated, candidate_body=None)
+    run.update(updated)
 
 
 class _Preview:
@@ -141,8 +140,7 @@ def _write(state, run, *, body=None, audit=None, recheck=False):
 
     def on_rev(db, updated):
         validate(db)
-        if review:
-            inherit_applied(db, run["revision_id"], updated["revision_id"])
+        return _move(state.workspace, run, "auditing", revision=updated["revision_id"], transaction=db)
 
     prep["on_revision"] = on_rev
     state.studio_preview = preview = _Preview(run)
@@ -172,7 +170,6 @@ def _write(state, run, *, body=None, audit=None, recheck=False):
                     run["candidate_body"] = text
                 return False
             elif event["type"] == "done":
-                _move(state.workspace, run, "auditing", revision=event["output"]["revision_id"])
                 return True
     finally:
         state.studio_preview = None
@@ -187,10 +184,12 @@ def _execute(state, run):
     def advance(stage):
         _move(ws, run, stage)
 
+    def bind_attempt(db, attempt_id):
+        _guard(db, run)
+        db.execute("UPDATE studio_pipeline_runs SET wechat_attempt=? WHERE id=?", (attempt_id, run["id"]))
+
     def bind_images(db, updated, figures):
         _guard(db, run)
-        if updated["revision_id"] != run["revision_id"]:
-            inherit_applied(db, run["revision_id"], updated["revision_id"])
         stage = "final_audit" if updated.get("author_mode") == "ai" else "finalizing"
         return _move(ws, run, stage, revision=updated["revision_id"], figures=figures, transaction=db)
 
@@ -214,15 +213,12 @@ def _execute(state, run):
     if run["stage"] == "drafting":
         _write(state, run)
     while run["status"] == "running":
-        sources = check()
+        check()
         if run["stage"] in ("ppt_generating", "ppt_illustrating"):
-            run.update(illustrate(state, run, check, advance, bind_images))
+            illustrate(state, run, check, advance, bind_images)
             continue
         if run["stage"] == "wechat_pushing":
-            with ws.connection() as db:
-                if db.execute("SELECT 1 FROM studio_wechat_pushes WHERE output_id=? AND receipt_json IS NULL", (oid,)).fetchone():
-                    raise WorkspaceError("上次提交结果不确定，请到公众号草稿箱核对", 409)
-            push(state, run, check, lambda db: _guard(db, run))
+            push(state, run, check, bind_attempt)
             _move(ws, run, "wechat_pushing", status="completed")
             return
         doc = ws.get_output(oid)
@@ -235,11 +231,9 @@ def _execute(state, run):
         audit_stage = "final_audit" if illustrated else "auditing"
         if run["stage"] != audit_stage:
             advance(audit_stage)
-        size = 6000 // max(1, len(sources))
-        evidence = "\n".join(f"{s['title'][:size // 3]} · {s['excerpt'][:size * 2 // 3 - 4]}" for s in sources)
         audit = studio.get_audit(oid) if not illustrated else None
         if not (audit and audit["outlet"] == "external" and audit.get("review")):
-            audit = studio.audit(oid, revision_id=run["revision_id"], outlet="external", pinned_context=evidence)
+            audit = studio.audit(oid, revision_id=run["revision_id"], outlet="external")
         if audit["scope"] != "ai_isolated" or audit["ai_error"]:
             raise WorkspaceError("独立 AI 审计未完成，请检查模型和预算", 409)
         # 从已保存版本继续时没有写作篇幅，独立审计只能放行或暂停。
@@ -281,10 +275,9 @@ def run_one(state):
                     return
                 db.execute("""UPDATE studio_pipeline_runs AS t SET status='completed',updated_at=?
                     WHERE status='running' AND stage='wechat_pushing' AND EXISTS(
-                        SELECT 1 FROM outputs o JOIN studio_wechat_pushes w ON o.id=w.output_id
-                        WHERE o.id=t.output_id AND o.revision_id=t.revision_id
-                        AND json_extract(o.brief_json,'$.wechat_draft.app_id')=json_extract(t.delivery,'$.app_id')
-                        AND json_extract(o.brief_json,'$.wechat_draft.media_id')=json_extract(w.receipt_json,'$.media_id')
+                        SELECT 1 FROM studio_wechat_pushes w
+                        WHERE w.output_id=t.output_id AND w.attempt_id=t.wechat_attempt
+                        AND coalesce(json_array_length(w.receipt_json,'$.skipped_images'),0)=0
                         AND json_extract(w.receipt_json,'$.media_id')!='')""", (_now(),))
                 db.execute("""UPDATE studio_pipeline_runs SET status='needs_attention',updated_at=?,
                     error='上次执行中断，请核对文章及定稿后再操作' WHERE status='running'""", (_now(),))
@@ -301,6 +294,7 @@ def run_one(state):
             except OperationCancelled:
                 return
             except Exception as exc:
+                runlog.log("STUDIO", "pipeline", "paused", run=run["id"], step=run["stage"], error=f"{type(exc).__name__}: {exc}"[:240])
                 reason = str(exc)[:240] if isinstance(exc, WorkspaceError) else f"{type(exc).__name__}，请检查模型配置与运行日志"
                 _move(ws, run, run["stage"], status="needs_attention", error=reason)
             finally:

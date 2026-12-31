@@ -190,7 +190,7 @@ async def creator_profile(request: Request) -> JSONResponse:
 async def studio_pipeline(request: Request) -> Response:
     body = await _object_body(request) if request.method == "POST" else {}
     action = body.get("action", "view")
-    if action in ("preview", "candidate", "retry", "cancel"):
+    if action in ("preview", "candidate", "retry", "cancel", "resolve_wechat"):
         run_id, version = _field(body, "run"), _field(body, "updated_at")
         if not run_id or not version:
             raise WorkspaceError("需要任务编号与版本", 422)
@@ -201,7 +201,7 @@ async def studio_pipeline(request: Request) -> Response:
                 task="STUDIO", error_label="实时预览",
             )
     if action not in ("view", "save", "skip", "generate", "promote", "queue", "prepare", "write", "merge",
-                      "runs", "candidate", "retry", "cancel"):
+                      "runs", "candidate", "retry", "cancel", "resolve_wechat"):
         raise WorkspaceError("未知报告操作", 422)
     if action in ("skip", "promote", "queue") and not (_field(body, "appearance") and _field(body, "batch")):
         raise WorkspaceError("需要选题记录编号", 422)

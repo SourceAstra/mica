@@ -225,6 +225,7 @@ export function LocalBadge({ label = "仅本地", compact = false }: { label?: s
 export type ConfirmDialogOptions = {
   title: string;
   message: string;
+  field?: ReactNode;
   hint?: string;
   confirmLabel?: string;
   cancelLabel?: string;
@@ -271,6 +272,7 @@ export function ConfirmDialogHost() {
       <div className="workspace-form">
         {opts.privacy && <LocalBadge label="P01 本地隐私边界" />}
         <p className="workspace-confirm-msg">{opts.message}</p>
+        {opts.field}
         {opts.hint && <p className="workspace-confirm-hint">{opts.hint}</p>}
         <div className="workspace-dialog-actions">
           <button type="button" className="workspace-btn" onClick={() => finish(false)}>

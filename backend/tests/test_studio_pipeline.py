@@ -407,13 +407,13 @@ def test_mobile(client, setup, monkeypatch):
     cfg["enabled"] = False
 
 
-def test_changed_pool_stops_before_write(queued):
+def test_changed_pool_continues_pipeline(queued):
     _, tick, state, _ = queued
     with state.workspace.connection(write=True) as db:
         db.execute("UPDATE workspace_settings SET revision_id='different' WHERE key='model_pool'")
     run = tick()
-    assert run["status"] == "needs_attention" and "模型池" in run["error"]
-    assert run["stage"] == "drafting"
+    assert run["status"] == "completed", run
+    assert len(state.studio.list_releases(run["output_id"])) == 1
 
 
 def test_topic_domain_resolution(setup):
@@ -429,3 +429,85 @@ def test_topic_domain_resolution(setup):
     result = report(studio, {"domains": ["网络与互连"]}, "generate")
     # 桩环境无模型，规划必走降级，summary 带状态后缀
     assert len(result["items"]) == 1 and result["summary"].startswith("公开材料 2 分 · ")
+
+
+def test_references_ssot_and_drafting_retry(queued):
+    from mica.knowledge.retrieval_evidence import assemble_references
+
+    post, tick, state, _ = queued
+    runs = state.workspace.connection()
+    with runs as db:
+        oid = db.execute("SELECT output_id FROM studio_pipeline_runs").fetchone()[0]
+    extra = _publish_doc(state, title="长文参考", excerpt="表格核心参数说明。", domain="存储系统", req_id="ssot-long")
+    long_text = "# 引言\n" + ("背景介绍。" * 600) + "\n| 方案 | 带宽 |\n| --- | --- |\n| 单模 | 200G/lane |\n# 结论\n单模胜出。"
+    with state.workspace.connection(write=True) as db:
+        row = db.execute("SELECT ir.metadata, ir.text_hash FROM items i JOIN item_revisions ir ON ir.revision_id=i.revision_id WHERE i.id=?", (extra["source_item_id"],)).fetchone()
+    state.workspace.upgrade_item_text(extra["source_item_id"], text_hash=state.workspace.write_object(long_text.encode()),
+                                      text=long_text, expected_revision=extra["source_revision_id"])
+    assembled = assemble_references(state.workspace, state.knowledge, [{"type": "knowledge_page", "id": extra["id"]}],
+                                    query="", budget=1800, strict=True)
+    assert "[R1]" in assembled["index_text"] and "200G/lane" in assembled["corpus_text"] and "单模胜出" in assembled["corpus_text"]
+    with state.workspace.connection(write=True) as db:
+        db.execute("UPDATE studio_pipeline_runs SET status='needs_attention',stage='drafting',error='暂停'")
+    doc = state.workspace.get_output(oid)
+    pending = state.workspace.import_item(
+        filename="pending.txt", title="待核对公开稿", domain="存储系统", media_type="text/plain",
+        data="公开正文用于自动写作。".encode(), text="公开正文用于自动写作。",
+        origin="external_readonly", visibility="public_source",
+    )
+    updated = state.workspace.update_output_references(oid, [*doc["bound_references"], {"type": "knowledge_page", "id": extra["id"]}, {"type": "item", "id": pending["id"]}])
+    assert any(r["id"] == extra["id"] for r in updated["bound_references"])
+    assert any(r["id"] == pending["id"] for r in updated["bound_references"])
+    with state.workspace.connection() as db:
+        run_row = db.execute("SELECT id,updated_at FROM studio_pipeline_runs WHERE output_id=?", (oid,)).fetchone()
+    post("retry", run=run_row["id"], updated_at=run_row["updated_at"])
+    finished = tick()
+    assert finished["status"] == "completed", finished
+
+
+def test_evidence_brief_multiref_grounding(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from mica.knowledge import studio_evidence
+    from mica.knowledge.settings import SettingsStore
+    from mica.knowledge.workspace import WorkspaceStore
+
+    ws = WorkspaceStore(tmp_path)
+    ws.open()
+    settings = SettingsStore(ws)
+    settings.open()
+    out = ws.create_output(kind="research_memo", title="多源综合", source_id=None, request_id="eb-1",
+                           task_profile={"revision_id": "p1", "profile": {"task_title": "", "goal": "", "occupation": "",
+                                         "domains": ["存储系统"], "depth": "practical", "languages": ["zh"],
+                                         "task_question": "", "private_constraints": ""}},
+                           generated_body="")
+    oid = out["output"]["id"]
+    calls = []
+    monkeypatch.setattr(settings, "get_model_pool", lambda: {"models": [{"uid": "m", "enabled": True, "api_key_configured": True}]})
+
+    def fake_invoke_json(*a, **kw):
+        calls.append(1)
+        return ({
+            "facts": [
+                {"ref_id": "R1", "claim": "200G/lane", "conditions": "单模", "quote": "单模支持 200G/lane"},
+                {"ref_id": "R2", "claim": "编造数据", "conditions": "", "quote": "不存在的幻觉引文"},
+            ],
+            "tensions": ["单模与多模适用边界"],
+            "outline": [{"section": "选型边界", "refs": ["R1", "R2"], "focus": "参数对比表"}],
+            "gaps": ["缺少实测功耗"],
+        }, {})
+
+    monkeypatch.setattr(studio_evidence, "invoke_json", fake_invoke_json)
+    ctx = {
+        "draft_title": "多源综合", "question": "边界分析", "has_local_only": False,
+        "output_revision": ws.get_output(oid)["output"]["revision_id"],
+        "joined_corpus": "### [R1] A\n单模支持 200G/lane\n### [R2] B\n多模短距",
+        "ref_items": [
+            {"ref_id": "R1", "type": "item", "id": "i1", "revision_id": "r1", "coverage": "full_text", "visibility": "public_source", "text_body": "单模支持 200G/lane"},
+            {"ref_id": "R2", "type": "item", "id": "i2", "revision_id": "r2", "coverage": "full_text", "visibility": "public_source", "text_body": "多模短距"},
+        ],
+    }
+    state = SimpleNamespace(workspace=ws, settings=settings)
+    first = studio_evidence.ensure_evidence_brief(state, oid, ctx)
+    second = studio_evidence.ensure_evidence_brief(state, oid, ctx)
+    assert len(calls) == 1 and first == second
+    assert len(first["facts"]) == 1 and first["facts"][0]["ref_id"] == "R1"

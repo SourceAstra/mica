@@ -5,15 +5,16 @@ from datetime import date, datetime, time, timedelta
 from mica.channels.push import _tz, get_push_policy
 from .output_language import IDEA, read_value
 from .releases import KnowledgeStore
-from .studio_illustration import verified_images
-from .studio_service import _TARGET_LENGTH_RANGES, _assert_external_privacy, make_wechat_image_resolver
+from .studio_illustration import selected_deck, verified_images
+from .studio_ppt import find_slide_decks
+from .studio_service import _TARGET_LENGTH_RANGES, _assert_external_privacy, _ppt_deck_version, make_wechat_image_resolver
 from .wechat_mp import LAYOUTS, wechat_inline_image_digests
 from mica.skills.spec import validate_skill_name
 from mica.llm.runtime import invoke_json
 from mica.platform_compat import file_lock
 from . import runlog
 from .cancellation import OPERATIONS
-from .studio import _appear, _idea_tombstoned, brief_hash, page_topic_key
+from .studio import _appear, _idea_tombstoned, brief_hash, check_pending_push, page_topic_key
 from .workspace import WorkspaceError, WorkspaceStore, _id, _json, _now
 from .workspace_service import _field
 
@@ -222,16 +223,23 @@ def _binding(db, ref, domains, excluded, store):
     row = KnowledgeStore._current(db, rid) if page else WorkspaceStore._item(db, rid)
     meta = json.loads(row["metadata"])
     live = json.loads(WorkspaceStore._item(db, meta["source_item_id"])["metadata"]) if page else meta
-    if store:
-        meta = store._read_entry(row, source_db=db) if page else store._evidence(db, rid, row["revision_id"])
-    if (not meta.get("excerpt") or ref.get("revision_id", row["revision_id"]) != row["revision_id"]
+    if page and store:
+        meta = store._read_entry(row, source_db=db)
+    readable = bool((meta.get("excerpt") or "").strip())
+    if not page:
+        readable |= bool((meta.get("summary") or "").strip())
+        # 提交时只复核已验证的不可变版本，避免在写锁内读取原文。
+        if row["text_hash"]:
+            readable |= store is None or bool(store.workspace.read_object(row["text_hash"]).decode("utf-8", errors="replace").strip())
+    if (not readable or ref.get("revision_id", row["revision_id"]) != row["revision_id"]
             or not _allowed(db, meta, domains, excluded) or live["visibility"] != "public_source"
             or WorkspaceStore._inert(live) or live.get("revoked") or live.get("origin") == "feed_metadata"
+            or live.get("status") == "text_unavailable"
             or (page and (meta["status"] != "active" or not db.execute(
                 "SELECT 1 FROM knowledge_pages WHERE id=? AND status='active'", (rid,)).fetchone()))):
         raise WorkspaceError("公开证据已变化或超出当前范围，请重新核对", 409)
     return (dict(type=kind, id=rid, revision_id=row["revision_id"], live_revision=live["revision_id"]),
-            dict(title=meta["title"], excerpt=meta["excerpt"]))
+            meta["title"])
 
 
 def _merge(studio, db, body, last, domains):
@@ -265,13 +273,6 @@ def _merge(studio, db, body, last, domains):
     if batch:
         _appear(db, batch, idea["id"], last["local_date"], 0)
     return "已合并为一个选题，原材料保留在选题库"
-
-
-def _model_revision(db):
-    row = db.execute("SELECT revision_id FROM workspace_settings WHERE key='model_pool'").fetchone()
-    if not row:
-        raise WorkspaceError("请先配置写作模型", 409)
-    return row[0]
 
 
 def _saved_figures(ws, doc, prior):
@@ -371,24 +372,27 @@ def _promote(studio, task, body, topics, store):
         db.commit()
         figures = _saved_figures(studio.workspace, doc, entry["prior"]) if oid and cfg["target"] == "wechat" else None
         illustrated = bool(figures and figures.get("cover"))
-        needs_model = not manual or (cfg["target"] == "wechat" and not illustrated)
-        model_revision = _model_revision(db) if queue and needs_model else ""
     if custom:
         if oid:
             brief, prior = entry["brief"], entry["prior"]
             if (prior.get("revision_id") == entry["revision_id"] and prior["status"] == "completed"
                     and (json.loads(prior["delivery"]) or cfg["target"] == "local")):
                 raise WorkspaceError("当前版本已完成交付，无需重复推进", 409)
-        binding = brief_hash([refs, model_revision, task["revision_id"], entry if oid else None, figures])
+        binding = brief_hash([refs, task["revision_id"], entry if oid else None, figures])
         if body["action"] == "prepare":
             plan = _approval(studio, cfg, revision)
             if oid:
                 plan.update(manual=manual, sources=len(refs))
+                if cfg["target"] == "wechat" and not illustrated:
+                    plan["decks"] = [dict(name=p.name, version=_ppt_deck_version(p), modified=p.stat().st_mtime)
+                                     for p in find_slide_decks(studio.workspace, oid)]
+                    if prior.get("revision_id") == entry["revision_id"]:
+                        plan["prior_deck"] = json.loads(prior["delivery"]).get("local_deck")
                 if figures:
                     plan.update(cover=figures.get("cover"), images=len(figures["assets"]))
             return dict(binding=binding, **plan)
         if body.get("binding") != binding:
-            raise WorkspaceError("稿件、任务、证据或模型配置已变化，请重新确认", 409)
+            raise WorkspaceError("稿件、任务或证据已变化，请重新确认", 409)
     if oid:
         run_id = prior.get("id") or f"output:{oid}"
         source_key = prior.get("source_key") or run_id
@@ -401,12 +405,17 @@ def _promote(studio, task, body, topics, store):
             raise WorkspaceError("请启用自动流水线并确认最新设置", 409)
         if cfg["target"] != body.get("target"):
             raise WorkspaceError("请确认本次交付目标", 409)
+        local = body.get("local_deck")
+        if local is not None:
+            if not oid or illustrated or cfg["target"] != "wechat":
+                raise WorkspaceError("仅待配图的已保存稿件可选择已有演示文件", 422)
+            selected_deck(studio.workspace, oid, local)
         if cfg["target"] == "wechat":
             app_id, secret, _ = studio.settings.resolve_wechat_credentials()
             ppt = studio.settings.get_studio_channels()
-            if not app_id or not secret or (not illustrated and not ppt["ppt"]["enabled"]) or app_id != body.get("app_id"):
+            if not app_id or not secret or (not illustrated and not local and not ppt["ppt"]["enabled"]) or app_id != body.get("app_id"):
                 raise WorkspaceError("请检查公众号与演讲 PPT 配置后刷新", 409)
-            delivery = dict(app_id=app_id, ppt_revision=ppt["revision_id"],
+            delivery = dict(app_id=app_id, ppt_revision=ppt["revision_id"], local_deck=local,
                             **{k: cfg[k] for k in ("layout", "style", "skill", "pdf", "images", "cover")})
     if queue and not oid:
         title = _field(body, "title").strip() if custom else entry["title"]
@@ -424,29 +433,27 @@ def _promote(studio, task, body, topics, store):
         brief["question"] = (brief["instructions"] or title)[:500]
 
     def validate(db, output):
-        if snapshot(db) != original or (queue and (
-                _settings(db)[1] != revision or (needs_model and _model_revision(db) != model_revision))):
+        if snapshot(db) != original or (queue and _settings(db)[1] != revision):
             raise WorkspaceError("选题、来源或配置已变更，请刷新", 409)
         if queue:
             if not oid and list(map(_ref_key, output["references"])) != list(map(_ref_key, refs)):
                 raise WorkspaceError("写稿证据不完整", 409)
-            if oid and delivery and db.execute(
-                    "SELECT 1 FROM studio_wechat_pushes WHERE output_id=? AND receipt_json IS NULL", (oid,)).fetchone():
-                raise WorkspaceError("上次提交结果不确定，请先核对公众号草稿箱", 409)
+            if oid:
+                check_pending_push(db, oid, automatic=bool(delivery))
             stage = "final_audit" if illustrated else "auditing" if oid else "drafting"
             if manual:
                 stage = "finalizing" if illustrated else "ppt_generating" if delivery else "first_finalize"
             db.execute("""INSERT INTO studio_pipeline_runs
-                (id,source_key,output_id,revision_id,evidence,brief_hash,profile_revision,target_length,max_rounds,updated_at,delivery,model_revision,stage,figures)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                (id,source_key,output_id,revision_id,evidence,brief_hash,profile_revision,target_length,max_rounds,updated_at,delivery,stage,figures)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(output_id) DO UPDATE SET revision_id=excluded.revision_id,evidence=excluded.evidence,
                 brief_hash=excluded.brief_hash,profile_revision=excluded.profile_revision,target_length=excluded.target_length,
                 max_rounds=excluded.max_rounds,updated_at=excluded.updated_at,delivery=excluded.delivery,
-                model_revision=excluded.model_revision,stage=excluded.stage,status='queued',rounds=0,error='',
-                candidate_body=NULL,figures=excluded.figures""",
+                stage=excluded.stage,status='queued',rounds=0,error='',
+                candidate_body=NULL,figures=excluded.figures,wechat_attempt=NULL""",
                 (run_id, source_key, output["id"], output["revision_id"], _json(refs), brief_hash(brief),
                  task["revision_id"], "" if oid else brief["target_length"], 0 if oid else cfg["rounds"], _now(), _json(delivery),
-                 model_revision, stage, _json(figures) if figures else None))
+                 stage, _json(figures) if figures else None))
             if oid:
                 return
             db.execute("UPDATE outputs SET brief_json=? WHERE id=?", (_json(brief), output["id"]))
@@ -477,7 +484,7 @@ def report(studio, profile, action="view", body=None, task=None, *, topics=None)
     domains = profile["domains"]
     if action == "runs":
         with ws.connection() as db:
-            return dict(runs=_runs(db), config=_settings(db)[0])
+            return dict(runs=_runs(db, ws), config=_settings(db)[0])
     if action == "candidate":
         with ws.connection() as db:
             row = db.execute("""SELECT t.candidate_body FROM studio_pipeline_runs t JOIN outputs o ON o.id=t.output_id
@@ -502,26 +509,65 @@ def report(studio, profile, action="view", body=None, task=None, *, topics=None)
         if action in ("prepare", "write"):
             return result
         message = result["message"]
-    if action not in ("retry", "cancel", "skip", "save", "merge"):
+    if action not in ("retry", "cancel", "skip", "save", "merge", "resolve_wechat"):
         return _view(studio, store, domains, zone_name, message)
-    cancelled_run = ""
+    cancel_token = None
     with ws.connection(write=True, deferred=True) as db:
         cfg, revision = _settings(db)
+        if action == "resolve_wechat":
+            received = body.get("received")
+            if type(received) is not bool or body.get("confirmed") is not True:
+                raise WorkspaceError("请先人工核对公众号草稿箱", 422)
+            pending = db.execute("""SELECT w.fingerprint FROM studio_pipeline_runs t
+                JOIN studio_wechat_pushes w ON w.output_id=t.output_id AND w.attempt_id=t.wechat_attempt
+                WHERE t.id=? AND t.updated_at=? AND t.stage='wechat_pushing'
+                AND t.status IN ('needs_attention','cancelled') AND w.receipt_json IS NULL""",
+                (body["run"], body["updated_at"])).fetchone()
+            if not pending:
+                raise WorkspaceError("待核对的提交已变化，请刷新", 409)
+            now = _now()
+            if received:
+                db.execute("UPDATE studio_wechat_pushes SET receipt_json=? WHERE fingerprint=?",
+                           (_json(dict(confirmed_by_user_at=now)), pending))
+            else:
+                db.execute("DELETE FROM studio_wechat_pushes WHERE fingerprint=?", (pending["fingerprint"],))
+            db.execute("""UPDATE studio_pipeline_runs SET status=?,updated_at=?,error=? WHERE id=?""",
+                       ("completed" if received else "needs_attention", now,
+                        "" if received else "已核对未收到，尚未重发。可恢复自动推进。", body["run"]))
         if action == "retry":
             if not cfg["enabled"]:
                 raise WorkspaceError("请先启用自动流水线", 409)
-            if db.execute("""SELECT 1 FROM studio_pipeline_runs t JOIN outputs o ON o.id=t.output_id
-                    WHERE t.id=? AND t.revision_id!=o.revision_id""", (body["run"],)).fetchone():
-                raise WorkspaceError("文稿已有新版，请从当前稿件恢复自动推进", 409)
-            if not db.execute("""UPDATE studio_pipeline_runs SET status='queued',error='',updated_at=?,
+            saved = db.execute("""SELECT t.output_id,t.stage,t.brief_hash,t.target_length,t.evidence,t.revision_id,
+                o.brief_json,o.revision_id AS current_revision FROM studio_pipeline_runs t
+                JOIN outputs o ON o.id=t.output_id WHERE t.id=? AND t.updated_at=?
+                AND t.status IN ('needs_attention','cancelled')""",
+                (body["run"], body["updated_at"])).fetchone()
+            if not saved:
+                raise WorkspaceError("任务已变化，请刷新", 409)
+            changed = saved["current_revision"] != saved["revision_id"]
+            current_hash, target, evidence = saved["brief_hash"], saved["target_length"], saved["evidence"]
+            if changed or saved["stage"] == "drafting":
+                doc = ws.get_output(saved["output_id"])
+                if saved["stage"] != "drafting" or doc["body"].strip() or doc["output"]["revision_id"] != saved["current_revision"]:
+                    raise WorkspaceError("文稿已有新版，请从当前稿件恢复自动推进", 409)
+                brief = json.loads(saved["brief_json"])
+                current_hash = brief_hash(brief)
+                if current_hash != body.get("brief_hash", saved["brief_hash"]):
+                    raise WorkspaceError("写作要求已变化，请刷新并确认后恢复", 409)
+                target = brief.get("target_length") or target
+                if target not in _TARGET_LENGTH_RANGES:
+                    raise WorkspaceError("请先修正写作篇幅设置", 422)
+                if changed:
+                    bound, _ = _bindings(db, doc["bound_references"], domains, _daily(db)[1], store, review=True)
+                    evidence = _json(bound)
+            db.execute("""UPDATE studio_pipeline_runs SET status='queued',error='',updated_at=?,
+                revision_id=?,brief_hash=?,target_length=?,evidence=?,
                 rounds=CASE WHEN stage IN ('auditing','polishing') AND rounds>=max_rounds
                             THEN 0 ELSE rounds END
-                WHERE id=? AND updated_at=? AND status IN ('needs_attention','cancelled')""",
-                (_now(), body["run"], body["updated_at"])).rowcount:
-                raise WorkspaceError("任务已变化，请刷新", 409)
+                WHERE id=?""", (_now(), saved["current_revision"], current_hash, target, evidence, body["run"]))
         if action == "cancel":
             if not db.execute("""UPDATE studio_pipeline_runs SET status='cancelled',error='',updated_at=?
-                WHERE id=? AND ((status IN ('needs_attention','queued') AND updated_at=?)
+                WHERE id=? AND updated_at=? AND (status IN ('needs_attention','queued')
                     OR (status='running' AND stage!='wechat_pushing'))""",
                 (_now(), body["run"], body["updated_at"])).rowcount:
                 pushing = db.execute(
@@ -529,7 +575,7 @@ def report(studio, profile, action="view", body=None, task=None, *, topics=None)
                     (body["run"],),
                 ).fetchone()
                 raise WorkspaceError("正在推送公众号草稿箱，暂不支持取消" if pushing else "任务已变化，请刷新", 409)
-            cancelled_run = body["run"]
+            cancel_token = OPERATIONS.token_for(f"pipeline:{body['run']}")
         if action == "save":
             if body.get("revision") != revision:
                 raise WorkspaceError("设置已更改，请刷新", 409)
@@ -547,8 +593,8 @@ def report(studio, profile, action="view", body=None, task=None, *, topics=None)
                        (last["id"], body.get("appearance"), last["id"]))
         if action == "merge":
             message = _merge(studio, db, body, last, domains)
-    if cancelled_run:
-        OPERATIONS.cancel(f"pipeline:{cancelled_run}")
+    if cancel_token:
+        cancel_token.cancel()
     return _view(studio, store, domains, zone_name, message)
 
 
@@ -580,10 +626,10 @@ def _view(studio, store, domains, zone_name, message):
                 sources = []
             planned = entry["origin"] in ("pipeline_ai", "user_manual")
             items.append(dict(appearance=entry["appearance"], idea=entry["idea"], updated_at=entry["updated_at"],
-                              title=entry["title"] if sources else "", sources=[s["title"] for s in sources],
+                              title=entry["title"] if sources else "", sources=sources,
                               angle=entry["angle"] if sources and planned else "",
                               reason=entry["reason"] if sources and entry["origin"] == "pipeline_ai" else ""))
-        runs = _runs(db)
+        runs = _runs(db, ws)
     summary = last["reason"] if last else ""
     if summary and " · " not in summary:
         summary += " · 本地规则"
@@ -591,14 +637,43 @@ def _view(studio, store, domains, zone_name, message):
                 batch=last["id"] if last else "", summary=summary)
 
 
-def _runs(db):
-    return [dict(r) for r in db.execute("""SELECT t.id,t.output_id,t.revision_id,t.status,t.stage,t.rounds,t.error,t.updated_at,
-            o.revision_id AS current_revision_id,
+def _runs(db, ws):
+    runs = [dict(r) for r in db.execute("""SELECT t.id,t.output_id,t.revision_id,t.status,t.stage,t.rounds,t.error,t.updated_at,
+            o.revision_id AS current_revision_id,r.body_hash,
+            CASE WHEN t.status IN ('needs_attention','cancelled') AND
+                (t.stage='drafting' OR (t.revision_id=o.revision_id AND
+                    (t.stage='wechat_pushing' OR t.candidate_body IS NOT NULL)))
+                THEN o.brief_json END AS retry_brief,t.brief_hash,
+            CASE WHEN w.attempt_id IS NOT NULL AND w.receipt_json IS NULL
+                 THEN json_extract(t.delivery,'$.app_id') END AS pending_account,
+            CASE WHEN w.attempt_id IS NOT NULL AND w.receipt_json IS NULL
+                 THEN (SELECT json_extract(metadata,'$.title') FROM output_revisions WHERE revision_id=t.revision_id)
+                 END AS pending_title,
+            json_extract(w.receipt_json,'$.confirmed_by_user_at') AS confirmed_by_user_at,
             json_extract(r.metadata,'$.author_mode') IS NOT 'ai' AS manual,
             t.target_length='' AS from_saved,
+            json_extract(t.delivery,'$.local_deck.name') AS local_deck,
             CASE WHEN t.revision_id=o.revision_id AND t.status IN ('needs_attention','cancelled')
                  THEN length(t.candidate_body) END AS candidate_chars,
             json_extract(t.delivery,'$.app_id') IS NOT NULL AS delivery,json_extract(r.metadata,'$.title') AS title
             FROM studio_pipeline_runs t JOIN outputs o ON o.id=t.output_id
+            LEFT JOIN studio_wechat_pushes w ON w.output_id=t.output_id AND w.attempt_id=t.wechat_attempt
             JOIN output_revisions r ON r.revision_id=o.revision_id
             ORDER BY t.status IN ('completed','cancelled'),t.updated_at DESC""")]
+    for run in runs:
+        body_hash = run.pop("body_hash")
+        brief, previous = run.pop("retry_brief"), run.pop("brief_hash")
+        if not brief:
+            continue
+        current = brief_hash(json.loads(brief))
+        if run["stage"] == "drafting":
+            try:
+                if ws.read_object(body_hash).decode("utf-8").strip():
+                    continue
+            except WorkspaceError as exc:
+                run["error"] = str(exc)
+                continue
+            if current != previous:
+                run["changed_brief_hash"] = current
+        run["can_retry"] = current == previous or run["stage"] == "drafting"
+    return runs

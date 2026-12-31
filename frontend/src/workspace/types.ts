@@ -187,6 +187,9 @@ export type OutputReference = {
   domain?: string;
   source_item_id?: string | null;
   media_type?: string;
+  origin?: string;
+  origin_url?: string;
+  text_chars?: number;
   excerpt?: string;
   trust_tier?: "human_verified" | "ai_anchored" | "archived_vault";
   visibility?: "public_source" | "local_only";
@@ -1529,6 +1532,12 @@ export type OutputBrief = {
   primary_ref_id?: string;
   /** 目标篇幅：short | medium | long | xlong；空为不限。AI 撰稿时写入系统提示并封顶输出 token。 */
   target_length?: string;
+  evidence_brief?: {
+    facts?: { ref_id: string; claim: string; conditions?: string; quote?: string }[];
+    tensions?: string[];
+    outline?: { section: string; refs?: string[]; focus?: string }[];
+    gaps?: string[];
+  } | null;
   wechat_draft?: {
     media_id: string;
     pushed_at: string;

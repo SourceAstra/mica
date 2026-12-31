@@ -466,6 +466,7 @@ class WeChatMPClient:
         image_resolver: Callable[[str], Path | None] | None = None,
         allow_inline_cover: bool = True,
         preserve_text: bool = False,
+        require_images: bool = False,
         layout: str = "",
         need_open_comment: int = 1,
         only_fans_can_comment: int = 0,
@@ -511,7 +512,7 @@ class WeChatMPClient:
                 try:
                     uploaded_cache[img_path] = cls.upload_article_image(token, img_path)
                 except WorkspaceError:
-                    if preserve_text:
+                    if preserve_text or require_images:
                         raise
                     if img_path.name not in skipped_images:
                         skipped_images.append(img_path.name)
@@ -520,7 +521,7 @@ class WeChatMPClient:
 
         html_body = markdown_to_wechat_html(content_md, title="" if preserve_text else clean_title,
                                             image_uploader=_upload_inline, layout=layout)
-        if preserve_text and skipped_images:
+        if (preserve_text or require_images) and skipped_images:
             raise WorkspaceError("正文配图缺失，未提交公众号草稿，请核对配图后恢复", 409)
 
         payload = {

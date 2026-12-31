@@ -113,12 +113,15 @@ class OperationRegistry:
         with self._lock:
             self._operations.pop(operation, None)
 
-    def cancel(self, operation: str) -> bool:
+    def token_for(self, operation: str) -> CancelToken | None:
         with self._lock:
             entry = self._operations.get(operation)
-        if entry is None:
+            return entry[0] if entry else None
+
+    def cancel(self, operation: str) -> bool:
+        if (token := self.token_for(operation)) is None:
             return False
-        entry[0].cancel()
+        token.cancel()
         return True
 
 

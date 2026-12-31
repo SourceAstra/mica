@@ -1,4 +1,4 @@
-import { inFlight, PipelineControls, PipelineRuns, usePipelinePreview, type PipelineState } from "./PipelineReport";
+import { deliveryLabel, inFlight, PipelineControls, PipelineRuns, usePipelinePreview, type PipelineState } from "./PipelineReport";
 import { useAsyncAction } from "./useAsyncAction";
 import { createPortal } from "react-dom";
 import { TechnicalReadingWorkbench } from "./TechnicalReading";
@@ -81,7 +81,6 @@ type CanvasView =
   | "stage_publish";
 type AiPipelinePhase = "idle" | "drafting" | "auditing" | "finalizing" | "error";
 type RevisionRow = Output & { body_sha256: string };
-type PinnedRef = Pick<RelatedDoc, "id" | "title" | "summary" | "visibility"> & { target_type: OutputReference["type"] };
 
 const DEFAULT_DOC_TYPES: DomainDocTypeConfig[] = [
   { id: "tech_doc", label: "专业文档 / 报告", rubric: "" },
@@ -266,14 +265,7 @@ export function StudioWorkbench({
   const [dockSearch, setDockSearch] = useState("");
   const [readingRef, setReadingRef] = useState<{ type: "knowledge_page" | "item"; id: string } | null>(null);
   const [dockSearching, setDockSearching] = useState(false);
-  const [pinnedRefs, setPinnedRefs] = useState<PinnedRef[]>([]);
-  const pinnedLocal = pinnedRefs.some((p) => p.visibility === "local_only");
-  const auditContext = useCallback((refs: OutputReference[]) => [
-    ...pinnedRefs.map((p) => `[${p.title}] ${p.summary}`),
-    ...refs
-      .filter((r) => !pinnedRefs.some((p) => p.target_type === r.type && p.id === r.id))
-      .map((r) => `[参考材料:${r.title}] ${r.excerpt || ""}`),
-  ].join("\n"), [pinnedRefs]);
+  const [refsBusy, setRefsBusy] = useState(false);
 
   // 通用文档契约 Brief、本文主动深挖与 AI 视觉诊断
   const [brief, setBrief] = useState<OutputBrief | null>(null);
@@ -641,13 +633,13 @@ export function StudioWorkbench({
         method: "POST", timeoutMs: 120000, signal: op.controller.signal, operation: op.operation,
         body: JSON.stringify({
           revision_id: target.revision_id, outlet: scope, mode: "ai", model_uid: model,
-          pinned_context: auditContext(refs), pinned_local: pinnedLocal, allow_local: allowed || allowLocal,
+          pinned_local: refs.some((r) => r.visibility === "local_only"), allow_local: allowed || allowLocal,
         }),
       }),
     );
     op.controller.signal.throwIfAborted();
     return result.audit;
-  }, [auditContext, pinnedLocal]);
+  }, []);
 
   const runAuditAndFinalizePipeline = useCallback(
     async (
@@ -872,16 +864,42 @@ export function StudioWorkbench({
     if (seed) recallVaultForDraft(seed);
   }, [active, outputId, record.title, recallVaultForDraft]);
 
-  const togglePinned = (doc: PinnedRef) => {
-    setPinnedRefs((prev) => {
-      const exists = prev.some((p) => p.target_type === doc.target_type && p.id === doc.id);
-      if (exists) {
-        return prev.filter((p) => !(p.target_type === doc.target_type && p.id === doc.id));
-      }
-      if (prev.length >= 6) return prev;
-      return [...prev, doc];
-    });
+  const applyReferences = (next: Output, refs: OutputReference[]) => {
+    setBoundRefs(refs);
+    if (next.revision_id === record.revision_id) return;
+    setRecord(next);
+    setAudit(null);
+    setBrief(prev => prev && { ...prev, evidence_brief: null });
+    pipeline.refresh();
   };
+
+  const toggleRef = async (ref: { type: OutputReference["type"]; id: string }) => {
+    if (refsBusy) return;
+    const exists = boundRefs.some((r) => r.type === ref.type && r.id === ref.id);
+    if (!exists && boundRefs.length >= 24) {
+      setError("单篇文稿最多关联 24 篇参考材料");
+      return;
+    }
+    const next = exists
+      ? boundRefs.filter((r) => !(r.type === ref.type && r.id === ref.id))
+      : [...boundRefs, ref];
+    setRefsBusy(true);
+    setError("");
+    try {
+      const res = await api<{ output: Output; bound_references: OutputReference[] }>(
+        `/outputs/${encodeURIComponent(outputId)}/references`,
+        { method: "PUT", body: JSON.stringify({ references: next.map((r) => ({ type: r.type, id: r.id })) }) },
+      );
+      applyReferences(res.output, res.bound_references);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setRefsBusy(false);
+    }
+  };
+
+  const refGranularity = (r: OutputReference) =>
+    r.type === "item" && r.origin === "signal_snapshot" && (r.text_chars || 0) < 1500 ? "仅摘录" : (r.text_chars || 0) > 8000 ? "按段召回" : "全文";
 
   const insertEvidenceCitation = async (
     targetType: "signal_cluster" | "knowledge_page" | "item" | "deep_intel",
@@ -907,28 +925,21 @@ export function StudioWorkbench({
     setKeepingFindingId(f.id);
     setError("");
     try {
-      const kept = await api<{ kept_item_id?: string }>(`/deep-intel/${encodeURIComponent(f.id)}/keep`, {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
+      const kept = await api<{ kept_item_id?: string; output?: Output; bound_references?: OutputReference[]; bind_warning?: string }>(
+        `/deep-intel/${encodeURIComponent(f.id)}/keep`,
+        { method: "POST", body: JSON.stringify({ output_id: outputId }) },
+      );
       const patch = (x: DeepIntelFinding) => (x.id === f.id ? { ...x, status: "kept" as const, kept_item_id: kept.kept_item_id } : x);
       setDeepFindings((prev) => prev.map(patch));
       setHuntRuns((prev) => prev.map((r) => ({ ...r, findings: r.findings.map(patch) })));
-      setNotice(`已存入智库「${f.title}」。`);
+      if (kept.output && kept.bound_references) applyReferences(kept.output, kept.bound_references);
+      setNotice(kept.bind_warning ? `已存入智库「${f.title}」（未自动挂载：${kept.bind_warning}）` : `已存入智库并加入本文参考「${f.title}」。`);
     } catch (e) {
       setError(message(e));
     } finally {
       setKeepingFindingId("");
     }
   };
-
-  const toPinnedRef = (ref: OutputReference): PinnedRef => ({
-    id: ref.id,
-    target_type: ref.type,
-    title: ref.title,
-    summary: ref.excerpt || "",
-    visibility: ref.visibility || "local_only",
-  });
 
   const filteredDockRelated = useMemo(() => {
     const boundKeys = new Set(boundRefs.map((r) => `${r.type}:${r.id}`));
@@ -952,7 +963,8 @@ export function StudioWorkbench({
           }),
         },
       );
-      setBrief(res.brief);
+      setBrief(prev => ({ ...prev, ...res.brief }));
+      pipeline.refresh();
       setNotice("文档契约（Brief）已保存，后续审计与主动深挖将围绕此目标协同工作。");
       setBriefOpen(false);
     } catch (e) {
@@ -1590,7 +1602,6 @@ export function StudioWorkbench({
               audit_fix: followUp !== "none",
               evidence_review: selection,
               selected_excerpt: excerpt,
-              pinned_refs: pinnedRefs.map((p) => ({ target_type: p.target_type, id: p.id })),
               allow_local: allowLocal,
             }),
           },
@@ -2127,7 +2138,7 @@ export function StudioWorkbench({
                 <span className="studio-flowhint">{task.revision_id === record.revision_id && !dirty
                   ? "自动推进已取消，可随时恢复" : "上次任务已取消，当前稿已更新"}</span>
               ) : task?.status === "completed" && task.revision_id === record.revision_id && !dirty ? (
-                <span className="studio-flowhint">{task.delivery ? "已推送至公众号草稿箱" : "自动推进完成 · 已本地定稿"}</span>
+                <span className="studio-flowhint">{deliveryLabel(task)}</span>
               ) : isAiLocked ? (
                 <span>须依次完成 <b>撰稿 → 审计 → 定稿</b> 后即可发布</span>
               ) : (
@@ -2983,34 +2994,10 @@ export function StudioWorkbench({
                   <div className="studio-refbox">
                     <div className="studio-refbox-head">
                       <strong>
-                        <BookmarkCheck size={14} /> 参考材料（带入创作平台）({boundRefs.length})
+                        <BookmarkCheck size={14} /> 本文参考材料（起草 / 对话 / 审计共用）({boundRefs.length})
                       </strong>
-                      <button
-                        type="button"
-                        className="v5-btn soft"
-                        style={{ padding: "2px 8px", fontSize: 11 }}
-                        onClick={() => {
-                          setPinnedRefs((prev) => {
-                            const next = [...prev];
-                            for (const ref of boundRefs) {
-                              if (next.length >= 6) break;
-                              if (!next.some((p) => p.target_type === ref.type && p.id === ref.id)) {
-                                next.push(toPinnedRef(ref));
-                              }
-                            }
-                            return next;
-                          });
-                          setNotice(`已将参考材料钉选供 AI 共创参照（最多 6 篇）。`);
-                        }}
-                      >
-                        全部钉选供 AI
-                      </button>
                     </div>
                     {boundRefs.map((ref) => {
-                      const docObj = toPinnedRef(ref);
-                      const isPinned = pinnedRefs.some(
-                        (p) => p.target_type === ref.type && p.id === ref.id,
-                      );
                       const pdfUrl = ref.type === "item" && ref.media_type === "application/pdf" ? libraryPdfUrl(ref.id) : "";
                       return (
                         <div key={`${ref.type}:${ref.id}`} className="studio-refcard">
@@ -3018,6 +3005,7 @@ export function StudioWorkbench({
                             <span className="v5-badge mica">
                               {ref.type === "knowledge_page" ? "L2 知识页" : ref.type === "note" ? "精读笔记" : "原始资料"}
                             </span>
+                            <span className="v5-badge">{refGranularity(ref)}</span>
                             {ref.domain && <span>{ref.domain}</span>}
                             {ref.visibility === "local_only" && <LocalBadge />}
                           </div>
@@ -3028,11 +3016,12 @@ export function StudioWorkbench({
                           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                             <button
                               type="button"
-                              className={`v5-btn ${isPinned ? "primary" : "soft"}`}
+                              className="v5-btn soft"
                               style={{ padding: "3px 9px", fontSize: 11 }}
-                              onClick={() => togglePinned(docObj)}
+                              disabled={refsBusy}
+                              onClick={() => void toggleRef({ type: ref.type, id: ref.id })}
                             >
-                              {isPinned ? "已钉选供 AI 参考" : "钉选供 AI 参考"}
+                              移出参考
                             </button>
                             <button
                               type="button"
@@ -3144,7 +3133,7 @@ export function StudioWorkbench({
                                 disabled={keepingFindingId === f.id}
                                 onClick={() => void keepDeepFinding(f)}
                               >
-                                {keepingFindingId === f.id ? "存入中…" : "📥 存入智库"}
+                                {keepingFindingId === f.id ? "存入中…" : "📥 存入并参考"}
                               </button>
                             )}
                             <button
@@ -3173,7 +3162,6 @@ export function StudioWorkbench({
                   与当前草稿强关联的智库核心资料 ({filteredDockRelated.length})
                 </strong>
                 {filteredDockRelated.map((d) => {
-                  const isPinned = pinnedRefs.some((p) => p.target_type === d.target_type && p.id === d.id);
                   return (
                     <div key={`${d.target_type}:${d.id}`} className="workspace-card" style={{ padding: "9px 11px", marginBottom: 8 }}>
                       <b style={{ fontSize: 12.5, display: "block", marginBottom: 3 }}>{d.title}</b>
@@ -3183,11 +3171,12 @@ export function StudioWorkbench({
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                         <button
                           type="button"
-                          className={`v5-btn ${isPinned ? "primary" : "soft"}`}
+                          className="v5-btn soft"
                           style={{ padding: "3px 9px", fontSize: 11 }}
-                          onClick={() => togglePinned(d)}
+                          disabled={refsBusy}
+                          onClick={() => void toggleRef({ type: d.target_type, id: d.id })}
                         >
-                          {isPinned ? "已钉选供 AI 参考" : "钉选供 AI 参考"}
+                          加入参考
                         </button>
                         <button
                           type="button"
@@ -3245,11 +3234,11 @@ export function StudioWorkbench({
             )}
 {dockMode === "ai" && (
               <>
-            {pinnedRefs.length > 0 && (
+            {boundRefs.length > 0 && (
               <div className="v5-pinned-bar">
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
                   <small style={{ fontWeight: 600, color: "var(--v5-mica-strong)" }}>
-                    已钉选 {pinnedRefs.length} 篇智库资料供 AI 参照写作
+                    已关联 {boundRefs.length} 篇参考资料（起草/对话/审计共用）
                   </small>
                   <button
                     type="button"
@@ -3261,13 +3250,14 @@ export function StudioWorkbench({
                   </button>
                 </div>
                 <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
-                  {pinnedRefs.map((p) => (
-                    <span key={`${p.target_type}:${p.id}`} className="v5-badge mica">
-                      {p.title.slice(0, 18)}{p.title.length > 18 ? "…" : ""}
+                  {boundRefs.map((p) => (
+                    <span key={`${p.type}:${p.id}`} className="v5-badge mica" title={`${p.title}（${refGranularity(p)}）`}>
+                      {p.title.slice(0, 16)}{p.title.length > 16 ? "…" : ""} · {refGranularity(p)}
                       <button
                         type="button"
-                        onClick={() => togglePinned(p)}
-                        aria-label={`取消钉选 ${p.title}`}
+                        disabled={refsBusy}
+                        onClick={() => void toggleRef({ type: p.type, id: p.id })}
+                        aria-label={`移出参考 ${p.title}`}
                         style={{ background: "none", border: 0, color: "inherit", padding: "0 0 0 3px", cursor: "pointer" }}
                       >
                         ×
@@ -3276,6 +3266,15 @@ export function StudioWorkbench({
                   ))}
                 </div>
               </div>
+            )}
+            {brief?.evidence_brief && (
+              <details className="v5-pinned-bar" style={{ fontSize: 11.5 }}>
+                <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+                  证据账本（硬数据 {brief.evidence_brief.facts?.length ?? 0} · 张力 {brief.evidence_brief.tensions?.length ?? 0} · 缺口 {brief.evidence_brief.gaps?.length ?? 0}）
+                </summary>
+                {!!brief.evidence_brief.tensions?.length && <div style={{ marginTop: 4 }}><b>跨源张力：</b>{brief.evidence_brief.tensions.join("；")}</div>}
+                {!!brief.evidence_brief.gaps?.length && <div style={{ marginTop: 4 }}><b>待补证缺口：</b>{brief.evidence_brief.gaps.join("；")}</div>}
+              </details>
             )}
             {selectedExcerpt && (
               <div className="studio-excerpt">

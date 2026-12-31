@@ -305,6 +305,18 @@ async def keep_deep_intel(request: Request) -> JSONResponse:
         require_original=body.get("require_original") is True,
         on_action=partial(_record_deep_intel_usage, request, "deep_intel_keep"),
     )
+    output_id = str(body.get("output_id") or "").strip()
+    if output_id and res.get("kept_item_id"):
+        def _bind() -> dict:
+            ws = request.app.state.workspace
+            doc = ws.get_output(output_id)
+            next_refs = [*(doc.get("bound_references") or []), {"type": "item", "id": res["kept_item_id"]}]
+            return ws.update_output_references(output_id, next_refs)
+        try:
+            bound_doc = await run_in_threadpool(_bind)
+            res.update(output=bound_doc["output"], bound_references=bound_doc["bound_references"])
+        except Exception as exc:
+            res["bind_warning"] = str(exc)
     tk = str(res.get("target_id") or "") if res.get("target_type") == "branch" else ""
     await run_in_threadpool(_invalidate_topic_cache, request, topic_key=tk, domain="" if tk else str(body.get("domain") or res.get("domain") or ""))
     return JSONResponse(res)

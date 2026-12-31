@@ -743,6 +743,19 @@ async def save_output(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
+async def save_output_references(request: Request) -> JSONResponse:
+    body = await _object_body(request)
+    refs = body.get("references")
+    if not isinstance(refs, list):
+        raise WorkspaceError("references 须为列表", 422)
+    result = await run_in_threadpool(
+        _store(request).update_output_references,
+        request.path_params["output_id"],
+        refs,
+    )
+    return JSONResponse(result)
+
+
 async def delete_output(request: Request) -> JSONResponse:
     result = await run_in_threadpool(
         _store(request).delete_output, request.path_params["output_id"]
@@ -796,5 +809,6 @@ def workspace_routes() -> list[Route]:
         Route(f"{prefix}/outputs/compare", compare_outputs, methods=["POST"]),
         Route(f"{prefix}/outputs/{{output_id}}", read_output, methods=["GET"]),
         Route(f"{prefix}/outputs/{{output_id}}", save_output, methods=["PUT"]),
+        Route(f"{prefix}/outputs/{{output_id}}/references", save_output_references, methods=["PUT"]),
         Route(f"{prefix}/outputs/{{output_id}}", delete_output, methods=["DELETE"]),
     ]

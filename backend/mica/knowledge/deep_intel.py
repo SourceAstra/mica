@@ -1106,6 +1106,15 @@ class DeepIntelService:
                 LOGGER.warning("DeepIntel PDF 原件下载失败，降级暂存摘要快照")
         elif require_original:
             raise WorkspaceError("请先点击「取回原文」在阅读器中取回原文后再存入智库", 409)
+        elif finding.get("url"):
+            try:
+                from mica.knowledge import web_capture
+                page = web_capture.capture(finding["url"], title=finding["title"], budget=12.0)
+                captured = (page.text or "").strip()[:200_000]
+                if len(captured) >= 200:
+                    body_text, data, origin = captured, captured.encode("utf-8"), "external_readonly"
+            except Exception as exc:
+                LOGGER.warning("DeepIntel 网页正文抓取失败，降级暂存摘要快照: %s", exc)
 
         def mark_kept(db, imported_item):
             db.execute(

@@ -478,6 +478,9 @@ class WorkspaceStore:
                 db.execute(
                     "ALTER TABLE items ADD COLUMN anchor_confidence TEXT NOT NULL DEFAULT 'exact'"
                 )
+            out_cols = {r[1] for r in db.execute("PRAGMA table_info(outputs)")}
+            if "evidence_brief_json" not in out_cols:
+                db.execute("ALTER TABLE outputs ADD COLUMN evidence_brief_json TEXT")
             for statement in catalog.SCHEMA:
                 db.execute(statement)
             ensure_shared_schema(db)
@@ -497,6 +500,12 @@ class WorkspaceStore:
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise WorkspaceError("对象摘要无效", 500)
         return self.objects / digest[:2] / digest[2:]
+
+    def _object_size(self, digest: str | None) -> int:
+        try:
+            return self._path(digest).stat().st_size if digest else 0
+        except (OSError, WorkspaceError):
+            return 0
 
     def read_object(self, digest: str) -> bytes:
         try:
@@ -1868,13 +1877,27 @@ class WorkspaceStore:
                 ).fetchone()
                 if row is not None:
                     meta = json.loads(row["metadata"])
+                    sid = meta.get("source_item_id") or ref.get("source_item_id")
+                    src_origin, src_url, src_bytes = "", "", 0
+                    if sid:
+                        srow = db.execute(
+                            "SELECT ir.metadata, ir.text_hash FROM items it JOIN item_revisions ir ON ir.revision_id=it.revision_id WHERE it.id=?",
+                            (sid,),
+                        ).fetchone()
+                        if srow is not None:
+                            smeta = json.loads(srow["metadata"])
+                            src_origin, src_url = str(smeta.get("origin") or ""), str(smeta.get("origin_url") or "")
+                            src_bytes = self._object_size(srow["text_hash"])
                     out.append(
                         {
                             "type": "knowledge_page",
                             "id": ref_id,
                             "title": meta.get("title") or ref.get("title") or "未命名知识页",
                             "domain": self._topic_bound_domain(db, meta.get("primary_topic")) or "未分类",
-                            "source_item_id": meta.get("source_item_id") or ref.get("source_item_id"),
+                            "source_item_id": sid,
+                            "origin": src_origin,
+                            "origin_url": src_url,
+                            "text_chars": src_bytes,
                             "excerpt": (meta.get("conditions") or meta.get("excerpt") or ref.get("excerpt") or "")[:300],
                             "trust_tier": meta.get("trust_tier") or "ai_anchored",
                             "visibility": meta.get("visibility") or "local_only",
@@ -1883,12 +1906,13 @@ class WorkspaceStore:
                     continue
             else:
                 row = db.execute(
-                    """SELECT ir.metadata FROM items it
+                    """SELECT ir.metadata, ir.text_hash FROM items it
                        JOIN item_revisions ir ON ir.revision_id=it.revision_id WHERE it.id=?""",
                     (ref_id,),
                 ).fetchone()
                 if row is not None:
                     meta = json.loads(row["metadata"])
+                    text_bytes = self._object_size(row["text_hash"])
                     out.append(
                         {
                             "type": "item",
@@ -1897,6 +1921,9 @@ class WorkspaceStore:
                             "domain": self._topic_bound_domain(db, meta.get("primary_topic")) or "未分类",
                             "source_item_id": ref_id,
                             "media_type": meta.get("media_type") or "",
+                            "origin": str(meta.get("origin") or ""),
+                            "origin_url": str(meta.get("origin_url") or ""),
+                            "text_chars": text_bytes,
                             "excerpt": (meta.get("summary") or meta.get("excerpt") or ref.get("excerpt") or "")[:300],
                             "trust_tier": meta.get("trust_tier") or "ai_anchored",
                             "visibility": meta.get("visibility") or "local_only",
@@ -2000,15 +2027,7 @@ class WorkspaceStore:
         ):
             raise WorkspaceError("产物类型、标题或请求标识无效")
         # 多材料引用：入口「带入创作平台」时把知识页/资料/笔记挂进草稿。
-        clean_refs: list[dict[str, Any]] = []
-        for ref in (references or [])[:24]:
-            ref_type = str(ref.get("type") or "").strip()
-            ref_id = str(ref.get("id") or "").strip()
-            if ref_type not in ("knowledge_page", "item", "note") or not ref_id or ref_id == source_id:
-                continue
-            if any(r["id"] == ref_id and r["type"] == ref_type for r in clean_refs):
-                continue
-            clean_refs.append({"type": ref_type, "id": ref_id})
+        clean_refs = self._normalize_refs(references, source_id=source_id)
         payload_hash = hashlib.sha256(
             _json(
                 dict(
@@ -2030,51 +2049,7 @@ class WorkspaceStore:
                 else None
             )
             if receipt is None and clean_refs:
-                resolved: list[dict[str, Any]] = []
-                for ref in clean_refs:
-                    if ref["type"] == "note":
-                        row = db.execute(
-                            "SELECT * FROM user_notes WHERE id=?", (ref["id"],)
-                        ).fetchone()
-                        if row is None:
-                            continue
-                        resolved.append({
-                            "type": "note",
-                            "id": ref["id"],
-                            "title": row["title"] or "精读笔记",
-                            "source_item_id": None,
-                            "excerpt": str(row["body"] or "")[:300],
-                        })
-                    elif ref["type"] == "knowledge_page":
-                        row = db.execute(
-                            """SELECT kr.metadata FROM knowledge_pages kp
-                               JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id WHERE kp.id=?""",
-                            (ref["id"],),
-                        ).fetchone()
-                        if row is None:
-                            # 知识页可能已被清理/撤回：跳过失效引用，不让创作入口卡死。
-                            continue
-                        meta = json.loads(row["metadata"])
-                        item_ref = meta.get("source_item_id")
-                        resolved.append({
-                            "type": "knowledge_page", "id": ref["id"], "title": meta.get("title") or "未命名知识页",
-                            "source_item_id": item_ref,
-                            "excerpt": (meta.get("conditions") or "")[:300],
-                        })
-                    else:
-                        row = db.execute(
-                            "SELECT metadata FROM item_revisions WHERE revision_id=(SELECT revision_id FROM items WHERE id=?)",
-                            (ref["id"],),
-                        ).fetchone()
-                        if row is None:
-                            continue
-                        meta = json.loads(row["metadata"])
-                        resolved.append({
-                            "type": "item", "id": ref["id"], "title": meta.get("title") or "未命名资料",
-                            "source_item_id": meta.get("id"),
-                            "excerpt": (meta.get("summary") or "")[:300],
-                        })
-                clean_refs = resolved
+                clean_refs = self._resolve_clean_refs(db, clean_refs)
         if receipt:
             return self._output_response(receipt)
 
@@ -2201,7 +2176,7 @@ class WorkspaceStore:
         title: str,
         body: str,
         ai_draft_state: str | None = None,
-        on_revision: Callable[[sqlite3.Connection, dict[str, Any]], None] | None = None,
+        on_revision: Callable[[sqlite3.Connection, dict[str, Any]], Callable[[], None] | None] | None = None,
     ) -> dict[str, Any]:
         title = title.strip()
         body_bytes = body.encode("utf-8")
@@ -2229,15 +2204,86 @@ class WorkspaceStore:
                     output["source_revision_id"],
                 ),
             )
-            if on_revision:
-                on_revision(db, output)
-            elif ai_draft_state is None and self.inherit_revision:
+            after_commit = on_revision(db, output) if on_revision else None
+            if ai_draft_state is None and self.inherit_revision:
                 self.inherit_revision(db, revision_id, output["revision_id"])
             db.execute(
                 "UPDATE outputs SET revision_id=?,updated_at=? WHERE id=?",
                 (output["revision_id"], output["updated_at"], output_id),
             )
+        if after_commit:
+            after_commit()
         return {"output": output, "body": body}
+
+    @staticmethod
+    def _normalize_refs(references: list[dict[str, Any]] | None, *, source_id: str | None = None) -> list[dict[str, Any]]:
+        clean: list[dict[str, Any]] = []
+        for ref in (references or [])[:24]:
+            if not isinstance(ref, dict):
+                continue
+            ref_type = str(ref.get("type") or ref.get("target_type") or "").strip()
+            ref_id = str(ref.get("id") or "").strip()
+            if ref_type not in ("knowledge_page", "item", "note") or not ref_id or ref_id == source_id:
+                continue
+            if not any(r["id"] == ref_id and r["type"] == ref_type for r in clean):
+                clean.append({"type": ref_type, "id": ref_id})
+        return clean
+
+    @staticmethod
+    def _resolve_clean_refs(db: sqlite3.Connection, clean_refs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        resolved: list[dict[str, Any]] = []
+        for ref in clean_refs:
+            if ref["type"] == "note":
+                row = db.execute("SELECT * FROM user_notes WHERE id=?", (ref["id"],)).fetchone()
+                if row is not None:
+                    resolved.append({"type": "note", "id": ref["id"], "title": row["title"] or "精读笔记",
+                                     "source_item_id": None, "excerpt": str(row["body"] or "")[:300]})
+            elif ref["type"] == "knowledge_page":
+                row = db.execute(
+                    "SELECT kr.metadata FROM knowledge_pages kp JOIN knowledge_revisions kr ON kr.revision_id=kp.revision_id WHERE kp.id=?",
+                    (ref["id"],),
+                ).fetchone()
+                if row is not None:
+                    meta = json.loads(row["metadata"])
+                    resolved.append({"type": "knowledge_page", "id": ref["id"], "title": meta.get("title") or "未命名知识页",
+                                     "source_item_id": meta.get("source_item_id"), "excerpt": (meta.get("conditions") or "")[:300]})
+            else:
+                row = db.execute(
+                    "SELECT metadata FROM item_revisions WHERE revision_id=(SELECT revision_id FROM items WHERE id=?)",
+                    (ref["id"],),
+                ).fetchone()
+                if row is not None:
+                    meta = json.loads(row["metadata"])
+                    resolved.append({"type": "item", "id": ref["id"], "title": meta.get("title") or "未命名资料",
+                                     "source_item_id": meta.get("id"), "excerpt": (meta.get("summary") or "")[:300]})
+        return resolved
+
+    def update_output_references(self, output_id: str, references: list[dict[str, Any]]) -> dict[str, Any]:
+        with self.connection(write=True) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='studio_pipeline_runs'").fetchone():
+                if db.execute("SELECT 1 FROM studio_pipeline_runs WHERE output_id=? AND status IN ('queued','running')",
+                              (output_id,)).fetchone():
+                    raise WorkspaceError("自动流水线运行中，请先暂停或取消后再调整参考材料", 409)
+            row = self._output(db, output_id)
+            output = json.loads(row["metadata"])
+            old_rev, sid = output["revision_id"], output.get("source_id")
+            clean_refs = self._resolve_clean_refs(db, self._normalize_refs(references))
+            keep_source = bool(sid) and any(
+                (r["type"] == "item" and r["id"] == sid) or r.get("source_item_id") == sid for r in clean_refs
+            )
+            new_sid, new_srev = (sid, output.get("source_revision_id")) if keep_source else (None, None)
+            if keep_source:
+                clean_refs = [r for r in clean_refs if not (r["type"] == "item" and r["id"] == sid)]
+            if clean_refs == (output.get("references") or []) and new_sid == sid:
+                return self.get_output(output_id)
+            output.update(revision_id=_id(), references=clean_refs, source_id=new_sid, source_revision_id=new_srev, updated_at=_now())
+            db.execute("INSERT INTO output_revisions VALUES (?,?,?,?,?)",
+                       (output["revision_id"], output_id, _json(output), row["body_hash"], new_srev))
+            if self.inherit_revision:
+                self.inherit_revision(db, old_rev, output["revision_id"])
+            db.execute("UPDATE outputs SET revision_id=?,updated_at=?,evidence_brief_json=NULL WHERE id=?",
+                       (output["revision_id"], output["updated_at"], output_id))
+        return self.get_output(output_id)
 
     def withdraw_item(
         self, item_id: str, *, revision_id: str, reason: str
@@ -2587,8 +2633,9 @@ class WorkspaceStore:
             remaining = [rid for rid in all_ids if rid not in target_set]
             latest_id = remaining[-1]
             db.execute(
-                "UPDATE outputs SET revision_id=?, updated_at=? WHERE id=?",
-                (latest_id, _now(), output_id),
+                """UPDATE outputs SET revision_id=?, updated_at=?,
+                   evidence_brief_json=CASE WHEN revision_id=? THEN evidence_brief_json END WHERE id=?""",
+                (latest_id, _now(), latest_id, output_id),
             )
         return {
             "deleted": sorted(target_set),
